@@ -36,10 +36,13 @@ make test      # sqllogictests under test/sql against build/release/test/unittes
 Each seam is one commit on the fork branch carrying the trailers `Seam:`, `Seam-Tests:`, `Seam-Upstream:`
 and `Seam-Removal:` (18 §2.2). At LOAD the extension compares the running library with the Core it was
 compiled against and refuses with `UNSUPPORTED_DUCKDB_BUILD` when a required seam is missing (18 §2.6).
-Until all seams exist the extension is built as a loadable binary only (`DONT_LINK` in
-`extension_config.cmake`), so the shell and unittest built here are plain DuckDB.
+Until all seams exist the extension is not statically linked (`extension_config.cmake`), so the shell and
+unittest built here behave as plain DuckDB.
 
-Status: 0 of 13 seam commits. Next step: prototype P1, physical plan codec fidelity (18 §3.1).
+CMake prints the seam status at configure time (`duckskein Core seams: ...`). Core seams are developed and
+tested in `third_party/duckdb` with its own build (`GEN=ninja make reldebug` there): the seam tests are
+DuckDB unittests, for example `test/configs/verify_physical_plan_codec.json`, which runs the sqllogictests
+with every physical plan restored by the codec.
 
 ## License
 

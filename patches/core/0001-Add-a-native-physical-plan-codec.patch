@@ -1,0 +1,1139 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yuanyuanli615-ctrl <yuanyuanli615-ctrl@users.noreply.github.com>
+Date: Sat, 10 Oct 2026 22:51:38 +0800
+Subject: [PATCH] Add a native physical plan codec
+
+The codec encodes the static graph of a physical plan and restores it into a
+new PhysicalPlan in another ClientContext, without binding, optimizing or
+physical planning again. Execution state is never encoded: restored operators
+start without any state.
+
+This first part covers TABLE_SCAN, FILTER and PROJECTION. A plan with any
+other operator is refused with a NotImplementedException.
+
+- PhysicalPlanCodec encodes operators children first and refers to children
+  by position. Restore checks the child count of each operator and refuses
+  forward references, unreachable operators and missing expressions. A
+  subclass that reuses the operator type of a class with a codec is refused
+  rather than restored as that class.
+- Strict function serialization, marked by StrictFunctionSerialization on the
+  (de)serializer: a function is restored from the catalog overload it belongs
+  to, which the encoder locates and restore finds again by its declared
+  parameters instead of by overload resolution, and it is never bound again:
+  no bind, no bind_expression, and no cast on a return type mismatch. Its
+  bound name and return type are restored as encoded. A function without a
+  bind data codec is accepted only if binding cannot have changed it and it
+  has exactly the callbacks and properties of its catalog overload, so for
+  now functions whose implementation was picked from a setting or from
+  statistics are refused.
+- Table filter functions that hold runtime state are refused under strict
+  serialization. Optional filter functions are built with the signature of
+  their catalog overload, which is what deserializing them already gave.
+- The table scan bind data codec also encodes order_options and
+  partitions_to_scan, which the scan reads at execution: partitions_to_scan
+  excludes partitions whose aggregates were precomputed, so losing it would
+  double count.
+- Unordered maps with comparable keys are serialized sorted by key, so equal
+  maps serialize to equal bytes; logical types with extension properties
+  depended on hash table order.
+- SerializationData::TryGetCustom, used to find the marker.
+- debug_verify_physical_plan_codec restores every physical plan that has a
+  codec, requires the restored plan to re-encode to the same bytes and to
+  print the same, and executes it. test/configs/verify_physical_plan_codec.json
+  runs the sqllogictests that way.
+
+Seam: NATIVE_PHYSICAL_PLAN_CODEC
+Seam-Tests: DSK-IR-001 to DSK-IR-014, DSK-COVERAGE-009, DSK-OPT-018
+Seam-Upstream: none
+Seam-Removal: upstream provides an equivalent physical plan codec
+
+diff --git a/src/common/settings.json b/src/common/settings.json
+index 9d0dfbf0635..a18ca476c4b 100644
+--- a/src/common/settings.json
++++ b/src/common/settings.json
+@@ -530,6 +530,14 @@
+         "default_value": "false",
+         "is_debug": true
+     },
++    {
++        "name": "debug_verify_physical_plan_codec",
++        "description": "Verify the physical plan codec by executing restored physical plans.",
++        "type": "BOOLEAN",
++        "default_scope": "global",
++        "default_value": "false",
++        "is_debug": true
++    },
+     {
+         "name": "debug_verify_progress",
+         "description": "Verify that operators report well-formed, monotonic and complete progress during execution (NONE, LOG or ERROR).",
+diff --git a/src/execution/CMakeLists.txt b/src/execution/CMakeLists.txt
+index 9bd119a2864..8331ec18e7d 100644
+--- a/src/execution/CMakeLists.txt
++++ b/src/execution/CMakeLists.txt
+@@ -20,6 +20,7 @@ add_library_unity(
+   mark_join_row_comparison.cpp
+   perfect_aggregate_hashtable.cpp
+   physical_operator.cpp
++  physical_plan_codec.cpp
+   physical_plan_generator.cpp
+   row_id_deduplicator.cpp
+   radix_ht_adaptivity.cpp
+diff --git a/src/execution/physical_plan_codec.cpp b/src/execution/physical_plan_codec.cpp
+new file mode 100644
+index 00000000000..870d53a6c1e
+--- /dev/null
++++ b/src/execution/physical_plan_codec.cpp
+@@ -0,0 +1,338 @@
++#include "duckdb/execution/physical_plan_codec.hpp"
++
++#include "duckdb/common/error_data.hpp"
++#include "duckdb/common/map.hpp"
++#include "duckdb/common/reference_map.hpp"
++#include "duckdb/common/serializer/binary_deserializer.hpp"
++#include "duckdb/common/serializer/binary_serializer.hpp"
++#include "duckdb/common/serializer/memory_stream.hpp"
++#include "duckdb/execution/operator/filter/physical_filter.hpp"
++#include "duckdb/execution/operator/projection/physical_projection.hpp"
++#include "duckdb/execution/operator/scan/physical_table_scan.hpp"
++#include "duckdb/execution/physical_plan_generator.hpp"
++#include "duckdb/function/function_serialization.hpp"
++#include "duckdb/main/prepared_statement_data.hpp"
++#include "duckdb/planner/table_filter_set.hpp"
++
++#include <typeinfo>
++
++namespace duckdb {
++
++namespace {
++
++using operator_ids_t = reference_map_t<const PhysicalOperator, idx_t>;
++
++//! Collects the operators children first, so an operator is restored after all of its children
++void CollectOperators(const PhysicalOperator &op, vector<const_reference<PhysicalOperator>> &operators,
++                      operator_ids_t &ids) {
++	auto entry = ids.find(op);
++	if (entry != ids.end()) {
++		if (entry->second == DConstants::INVALID_INDEX) {
++			throw InternalException("Physical plan codec: the plan contains a cycle at operator %s", op.GetName());
++		}
++		return;
++	}
++	ids.emplace(op, DConstants::INVALID_INDEX);
++	for (auto &child : op.children) {
++		CollectOperators(child.get(), operators, ids);
++	}
++	ids[op] = operators.size();
++	operators.push_back(op);
++}
++
++//! A codec belongs to one operator class; a subclass that reuses its operator type needs a codec of its own
++template <class T>
++const T &CastExact(const PhysicalOperator &op) {
++	if (typeid(op) != typeid(T)) {
++		throw NotImplementedException("Physical plan codec: operator %s has no codec", op.GetName());
++	}
++	return op.Cast<T>();
++}
++
++void SerializeTableFilters(Serializer &serializer, const TableFilterSet &filters) {
++	vector<pair<ProjectionIndex, const_reference<TableFilter>>> column_filters;
++	for (auto &entry : filters) {
++		column_filters.emplace_back(entry.GetIndex(), entry.Filter());
++	}
++	serializer.WriteList(100, "column_filters", column_filters.size(), [&](Serializer::List &list, idx_t i) {
++		list.WriteObject([&](Serializer &object) {
++			object.WriteProperty(100, "index", column_filters[i].first);
++			object.WriteObject(101, "filter",
++			                   [&](Serializer &filter) { column_filters[i].second.get().Serialize(filter); });
++		});
++	});
++	serializer.WriteProperty(101, "multi_column_filters", filters.GetMultiColumnFilters());
++}
++
++unique_ptr<TableFilterSet> DeserializeTableFilters(Deserializer &deserializer) {
++	auto result = make_uniq<TableFilterSet>();
++	deserializer.ReadList(100, "column_filters", [&](Deserializer::List &list, idx_t) {
++		list.ReadObject([&](Deserializer &object) {
++			auto index = object.ReadProperty<ProjectionIndex>(100, "index");
++			unique_ptr<TableFilter> filter;
++			object.ReadObject(101, "filter", [&](Deserializer &entry) { filter = TableFilter::Deserialize(entry); });
++			result->PushFilter(index, std::move(filter));
++		});
++	});
++	auto multi_column_filters = deserializer.ReadProperty<vector<unique_ptr<TableFilter>>>(101, "multi_column_filters");
++	for (auto &filter : multi_column_filters) {
++		if (!filter) {
++			throw SerializationException("Physical plan codec: missing table filter");
++		}
++		result->PushMultiColumnFilter(std::move(filter));
++	}
++	return result;
++}
++
++void SerializeTableScan(Serializer &serializer, const PhysicalTableScan &scan) {
++	if (!scan.function.HasSerializationCallbacks()) {
++		throw NotImplementedException("Physical plan codec: table function %s has no bind data codec",
++		                              scan.function.GetName());
++	}
++	if (scan.dynamic_filters) {
++		throw NotImplementedException("Physical plan codec: dynamic table filters have no codec");
++	}
++	serializer.WriteObject(200, "function", [&](Serializer &object) {
++		FunctionSerializer::Serialize(object, scan.function, scan.bind_data.get());
++	});
++	serializer.WriteProperty(201, "returned_types", scan.returned_types);
++	serializer.WriteProperty(202, "column_ids", scan.column_ids);
++	serializer.WriteProperty(203, "projection_ids", scan.projection_ids);
++	serializer.WriteProperty(204, "names", scan.names);
++	serializer.WriteProperty(205, "has_table_filters", scan.table_filters != nullptr);
++	if (scan.table_filters) {
++		serializer.WriteObject(206, "table_filters",
++		                       [&](Serializer &object) { SerializeTableFilters(object, *scan.table_filters); });
++	}
++	serializer.WriteProperty(207, "extra_info", scan.extra_info);
++	serializer.WriteProperty(208, "parameters", scan.parameters);
++	// sorted, so that equal plans encode to equal bytes
++	map<column_t, TableColumn> virtual_columns(scan.virtual_columns.begin(), scan.virtual_columns.end());
++	serializer.WriteProperty(209, "virtual_columns", virtual_columns);
++}
++
++PhysicalOperator &DeserializeTableScan(Deserializer &deserializer, PhysicalPlan &plan, vector<LogicalType> types,
++                                       idx_t estimated_cardinality) {
++	BoundTableFunction function;
++	unique_ptr<FunctionData> bind_data;
++	deserializer.ReadObject(200, "function", [&](Deserializer &object) {
++		auto entry = FunctionSerializer::DeserializeTableFunction(object);
++		if (!entry.second) {
++			throw SerializationException("Physical plan codec: table function %s was serialized without bind data",
++			                             entry.first.GetName());
++		}
++		function = std::move(entry.first);
++		bind_data = FunctionSerializer::FunctionDeserialize(object, function);
++	});
++	auto returned_types = deserializer.ReadProperty<vector<LogicalType>>(201, "returned_types");
++	auto column_ids = deserializer.ReadProperty<vector<ColumnIndex>>(202, "column_ids");
++	auto projection_ids = deserializer.ReadProperty<vector<idx_t>>(203, "projection_ids");
++	auto names = deserializer.ReadProperty<vector<string>>(204, "names");
++	unique_ptr<TableFilterSet> table_filters;
++	if (deserializer.ReadProperty<bool>(205, "has_table_filters")) {
++		deserializer.ReadObject(206, "table_filters",
++		                        [&](Deserializer &object) { table_filters = DeserializeTableFilters(object); });
++	}
++	auto extra_info = deserializer.ReadProperty<ExtraOperatorInfo>(207, "extra_info");
++	auto parameters = deserializer.ReadProperty<vector<Value>>(208, "parameters");
++	auto sorted_virtual_columns = deserializer.ReadProperty<map<column_t, TableColumn>>(209, "virtual_columns");
++	virtual_column_map_t virtual_columns(sorted_virtual_columns.begin(), sorted_virtual_columns.end());
++	for (auto projection_id : projection_ids) {
++		if (projection_id >= column_ids.size()) {
++			throw SerializationException("Physical plan codec: table scan projection %llu is out of range",
++			                             projection_id);
++		}
++	}
++	return plan.Make<PhysicalTableScan>(std::move(types), std::move(function), std::move(bind_data),
++	                                    std::move(returned_types), std::move(column_ids), std::move(projection_ids),
++	                                    std::move(names), std::move(table_filters), estimated_cardinality,
++	                                    std::move(extra_info), std::move(parameters), std::move(virtual_columns));
++}
++
++unique_ptr<Expression> DeserializeExpression(Deserializer &deserializer, field_id_t field_id, const char *tag) {
++	auto expression = deserializer.ReadProperty<unique_ptr<Expression>>(field_id, tag);
++	if (!expression) {
++		throw SerializationException("Physical plan codec: missing expression %s", tag);
++	}
++	return expression;
++}
++
++vector<unique_ptr<Expression>> DeserializeExpressions(Deserializer &deserializer, field_id_t field_id,
++                                                      const char *tag) {
++	auto expressions = deserializer.ReadProperty<vector<unique_ptr<Expression>>>(field_id, tag);
++	for (auto &expression : expressions) {
++		if (!expression) {
++			throw SerializationException("Physical plan codec: missing expression in %s", tag);
++		}
++	}
++	return expressions;
++}
++
++void SerializeOperator(Serializer &serializer, const PhysicalOperator &op, const operator_ids_t &ids) {
++	vector<idx_t> children;
++	for (auto &child : op.children) {
++		children.push_back(ids.at(child.get()));
++	}
++	serializer.WriteProperty(100, "type", op.type);
++	serializer.WriteProperty(101, "types", op.types);
++	serializer.WriteProperty(102, "estimated_cardinality", op.estimated_cardinality);
++	serializer.WriteProperty(103, "children", children);
++	switch (op.type) {
++	case PhysicalOperatorType::TABLE_SCAN:
++		SerializeTableScan(serializer, CastExact<PhysicalTableScan>(op));
++		break;
++	case PhysicalOperatorType::FILTER:
++		serializer.WriteProperty(200, "expression", CastExact<PhysicalFilter>(op).expression);
++		break;
++	case PhysicalOperatorType::PROJECTION:
++		serializer.WriteProperty(200, "select_list", CastExact<PhysicalProjection>(op).select_list);
++		break;
++	default:
++		throw NotImplementedException("Physical plan codec: operator %s has no codec",
++		                              PhysicalOperatorToString(op.type));
++	}
++}
++
++idx_t GetChildCount(PhysicalOperatorType type) {
++	switch (type) {
++	case PhysicalOperatorType::TABLE_SCAN:
++		return 0;
++	case PhysicalOperatorType::FILTER:
++	case PhysicalOperatorType::PROJECTION:
++		return 1;
++	default:
++		throw SerializationException("Physical plan codec: operator %s has no codec", PhysicalOperatorToString(type));
++	}
++}
++
++//! Restores the operator-specific fields; children are attached by the caller
++PhysicalOperator &DeserializeOperator(Deserializer &deserializer, PhysicalPlan &plan, PhysicalOperatorType type,
++                                      vector<LogicalType> types, idx_t estimated_cardinality) {
++	switch (type) {
++	case PhysicalOperatorType::TABLE_SCAN:
++		return DeserializeTableScan(deserializer, plan, std::move(types), estimated_cardinality);
++	case PhysicalOperatorType::FILTER: {
++		vector<unique_ptr<Expression>> select_list;
++		select_list.push_back(DeserializeExpression(deserializer, 200, "expression"));
++		return plan.Make<PhysicalFilter>(std::move(types), std::move(select_list), estimated_cardinality);
++	}
++	case PhysicalOperatorType::PROJECTION: {
++		auto select_list = DeserializeExpressions(deserializer, 200, "select_list");
++		if (select_list.size() != types.size()) {
++			throw SerializationException("Physical plan codec: projection has %llu expressions for %llu columns",
++			                             select_list.size(), types.size());
++		}
++		return plan.Make<PhysicalProjection>(std::move(types), std::move(select_list), estimated_cardinality);
++	}
++	default:
++		throw InternalException("Physical plan codec: operator %s has no codec", PhysicalOperatorToString(type));
++	}
++}
++
++} // namespace
++
++void PhysicalPlanCodec::Serialize(ClientContext &context, const PhysicalOperator &root, WriteStream &stream) {
++	vector<const_reference<PhysicalOperator>> operators;
++	operator_ids_t ids;
++	CollectOperators(root, operators, ids);
++
++	StrictFunctionSerialization strict;
++	SerializationOptions options;
++	options.storage_compatibility = StorageCompatibility::Latest();
++	BinarySerializer serializer(stream, options);
++	serializer.GetSerializationData().Set<ClientContext &>(context);
++	serializer.GetSerializationData().SetCustom(strict);
++	serializer.Begin();
++	serializer.WriteList(100, "operators", operators.size(), [&](Serializer::List &list, idx_t i) {
++		list.WriteObject([&](Serializer &object) { SerializeOperator(object, operators[i].get(), ids); });
++	});
++	serializer.End();
++}
++
++unique_ptr<PhysicalPlan> PhysicalPlanCodec::Deserialize(ClientContext &context, ReadStream &stream,
++                                                        bound_parameter_map_t &parameters) {
++	StrictFunctionSerialization strict;
++	BinaryDeserializer deserializer(stream);
++	deserializer.Set<ClientContext &>(context);
++	deserializer.Set<bound_parameter_map_t &>(parameters);
++	deserializer.GetSerializationData().SetCustom(strict);
++
++	auto plan = make_uniq<PhysicalPlan>(Allocator::Get(context));
++	vector<reference<PhysicalOperator>> operators;
++	vector<bool> referenced;
++	deserializer.Begin();
++	deserializer.ReadList(100, "operators", [&](Deserializer::List &list, idx_t) {
++		list.ReadObject([&](Deserializer &object) {
++			auto type = object.ReadProperty<PhysicalOperatorType>(100, "type");
++			auto types = object.ReadProperty<vector<LogicalType>>(101, "types");
++			auto estimated_cardinality = object.ReadProperty<idx_t>(102, "estimated_cardinality");
++			auto children = object.ReadProperty<vector<idx_t>>(103, "children");
++			if (children.size() != GetChildCount(type)) {
++				throw SerializationException("Physical plan codec: operator %s has %llu children, expected %llu",
++				                             PhysicalOperatorToString(type), children.size(), GetChildCount(type));
++			}
++			for (auto child : children) {
++				// children come first, which also rules out cycles
++				if (child >= operators.size()) {
++					throw SerializationException("Physical plan codec: operator %llu has child %llu, which follows it",
++					                             operators.size(), child);
++				}
++			}
++			auto &op = DeserializeOperator(object, *plan, type, std::move(types), estimated_cardinality);
++			for (auto child : children) {
++				op.children.push_back(operators[child]);
++				referenced[child] = true;
++			}
++			operators.push_back(op);
++			referenced.push_back(false);
++		});
++	});
++	deserializer.End();
++
++	if (operators.empty()) {
++		throw SerializationException("Physical plan codec: the plan has no operators");
++	}
++	// the root comes last, and every other operator is reachable from it
++	for (idx_t i = 0; i + 1 < operators.size(); i++) {
++		if (!referenced[i]) {
++			throw SerializationException("Physical plan codec: operator %llu is not reachable from the root", i);
++		}
++	}
++	plan->SetRoot(operators.back());
++	return plan;
++}
++
++void PhysicalPlanCodec::Verify(ClientContext &context, PreparedStatementData &statement) {
++	auto &original = statement.physical_plan->Root();
++	auto &allocator = Allocator::Get(context);
++	MemoryStream encoded(allocator);
++	try {
++		Serialize(context, original, encoded);
++	} catch (std::exception &ex) {
++		ErrorData error(ex);
++		if (error.Type() == ExceptionType::NOT_IMPLEMENTED) {
++			// the plan contains an operator or a function without a codec
++			return;
++		}
++		throw;
++	}
++	auto encoded_size = encoded.GetPosition();
++	encoded.Rewind();
++	auto restored = Deserialize(context, encoded, statement.value_map);
++
++	MemoryStream reencoded(allocator);
++	Serialize(context, restored->Root(), reencoded);
++	if (reencoded.GetPosition() != encoded_size || memcmp(reencoded.GetData(), encoded.GetData(), encoded_size) != 0) {
++		throw InternalException("Physical plan codec: the restored plan encodes differently\n%s", original.ToString());
++	}
++	auto original_text = original.ToString();
++	auto restored_text = restored->Root().ToString();
++	if (restored_text != original_text) {
++		throw InternalException("Physical plan codec: the restored plan differs\nOriginal:\n%s\nRestored:\n%s",
++		                        original_text, restored_text);
++	}
++	restored->Root().Verify();
++	statement.physical_plan = std::move(restored);
++}
++
++} // namespace duckdb
+diff --git a/src/function/table/table_scan.cpp b/src/function/table/table_scan.cpp
+index e67d1b70d6b..55cfaef3bbd 100644
+--- a/src/function/table/table_scan.cpp
++++ b/src/function/table/table_scan.cpp
+@@ -1159,6 +1159,16 @@ static void TableScanSerialize(Serializer &serializer, const optional_ptr<Functi
+ 	serializer.WritePropertyWithDefault(105, "result_ids", unsafe_vector<row_t>());
+ 	serializer.WritePropertyWithDefault<QualifiedName>(
+ 	    106, "qualified_name", bind_data.table.schema.GetQualifiedName(bind_data.table.name), QualifiedName());
++	if (serializer.ShouldSerialize(StorageVersion::V2_0_0)) {
++		serializer.WritePropertyWithDefault(107, "order_options", bind_data.order_options);
++		optional<vector<idx_t>> partitions_to_scan;
++		if (bind_data.partitions_to_scan) {
++			vector<idx_t> partitions(bind_data.partitions_to_scan->begin(), bind_data.partitions_to_scan->end());
++			std::sort(partitions.begin(), partitions.end());
++			partitions_to_scan = std::move(partitions);
++		}
++		serializer.WritePropertyWithDefault(108, "partitions_to_scan", partitions_to_scan);
++	}
+ }
+ 
+ static unique_ptr<FunctionData> TableScanDeserialize(Deserializer &deserializer, BoundTableFunction &function) {
+@@ -1181,6 +1191,13 @@ static unique_ptr<FunctionData> TableScanDeserialize(Deserializer &deserializer,
+ 	auto result = make_uniq<TableScanBindData>(catalog_entry.Cast<DuckTableEntry>());
+ 	result->is_index_scan = is_index_scan;
+ 	result->is_create_index = is_create_index;
++	result->order_options =
++	    deserializer.ReadPropertyWithDefault<unique_ptr<RowGroupOrderOptions>>(107, "order_options");
++	auto partitions_to_scan = deserializer.ReadPropertyWithDefault<optional<vector<idx_t>>>(108, "partitions_to_scan");
++	if (partitions_to_scan) {
++		result->partitions_to_scan =
++		    make_uniq<unordered_set<idx_t>>(partitions_to_scan->begin(), partitions_to_scan->end());
++	}
+ 	return std::move(result);
+ }
+ 
+diff --git a/src/include/duckdb/common/serializer/serialization_data.hpp b/src/include/duckdb/common/serializer/serialization_data.hpp
+index 0178a0e40e6..59610750d3b 100644
+--- a/src/include/duckdb/common/serializer/serialization_data.hpp
++++ b/src/include/duckdb/common/serializer/serialization_data.hpp
+@@ -84,6 +84,15 @@ struct SerializationData {
+ 		return static_cast<T &>(stack.top().get());
+ 	}
+ 
++	template <typename T>
++	typename std::enable_if<std::is_base_of<CustomData, T>::value, optional_ptr<T>>::type TryGetCustom() const {
++		auto iter = customs.find(T::GetType());
++		if (iter == customs.end() || iter->second.empty()) {
++			return nullptr;
++		}
++		return &static_cast<T &>(iter->second.top().get());
++	}
++
+ 	template <typename T>
+ 	typename std::enable_if<std::is_base_of<CustomData, T>::value, void>::type SetCustom(T &data) {
+ 		std::string type = T::GetType();
+diff --git a/src/include/duckdb/common/serializer/serialization_traits.hpp b/src/include/duckdb/common/serializer/serialization_traits.hpp
+index 6f1d76d3b21..b83a33da8d6 100644
+--- a/src/include/duckdb/common/serializer/serialization_traits.hpp
++++ b/src/include/duckdb/common/serializer/serialization_traits.hpp
+@@ -188,6 +188,13 @@ struct is_atomic<std::atomic<T>> : std::true_type {
+ 	typedef T TYPE;
+ };
+ 
++template <typename T, typename = void>
++struct is_less_than_comparable : std::false_type {};
++
++template <typename T>
++struct is_less_than_comparable<T, decltype(void(std::declval<const T &>() < std::declval<const T &>()))>
++    : std::true_type {};
++
+ template <typename T>
+ struct is_duckdb_optional : std::false_type {};
+ 
+diff --git a/src/include/duckdb/common/serializer/serializer.hpp b/src/include/duckdb/common/serializer/serializer.hpp
+index 28bfafd84c5..61dff12062f 100644
+--- a/src/include/duckdb/common/serializer/serializer.hpp
++++ b/src/include/duckdb/common/serializer/serializer.hpp
+@@ -8,6 +8,7 @@
+ 
+ #pragma once
+ 
++#include "duckdb/common/algorithm.hpp"
+ #include "duckdb/common/enum_util.hpp"
+ #include "duckdb/common/serializer/serialization_traits.hpp"
+ #include "duckdb/common/serializer/serialization_data.hpp"
+@@ -293,12 +294,18 @@ protected:
+ 	// serialized as a list of pairs
+ 	template <class K, class V, class HASH, class CMP>
+ 	void WriteValue(const duckdb::unordered_map<K, V, HASH, CMP> &map) {
+-		auto count = map.size();
+-		OnListBegin(count);
+-		for (auto &item : map) {
++		using entry_t = typename duckdb::unordered_map<K, V, HASH, CMP>::value_type;
++		vector<const_reference<entry_t>> entries(map.begin(), map.end());
++		if constexpr (is_less_than_comparable<K>::value) {
++			// sorted by key, so that equal maps serialize to equal bytes
++			std::sort(entries.begin(), entries.end(),
++			          [](const entry_t &a, const entry_t &b) { return a.first < b.first; });
++		}
++		OnListBegin(entries.size());
++		for (auto &entry : entries) {
+ 			OnObjectBegin();
+-			WriteProperty(0, "key", item.first);
+-			WriteProperty(1, "value", item.second);
++			WriteProperty(0, "key", entry.get().first);
++			WriteProperty(1, "value", entry.get().second);
+ 			OnObjectEnd();
+ 		}
+ 		OnListEnd();
+diff --git a/src/include/duckdb/execution/physical_plan_codec.hpp b/src/include/duckdb/execution/physical_plan_codec.hpp
+new file mode 100644
+index 00000000000..3d30b6fcf15
+--- /dev/null
++++ b/src/include/duckdb/execution/physical_plan_codec.hpp
+@@ -0,0 +1,36 @@
++//===----------------------------------------------------------------------===//
++//                         DuckDB
++//
++// duckdb/execution/physical_plan_codec.hpp
++//
++//
++//===----------------------------------------------------------------------===//
++
++#pragma once
++
++#include "duckdb/common/common.hpp"
++#include "duckdb/planner/bound_parameter_map.hpp"
++
++namespace duckdb {
++class ClientContext;
++class PhysicalOperator;
++class PhysicalPlan;
++class PreparedStatementData;
++class ReadStream;
++class WriteStream;
++
++//! Encodes the static graph of a physical plan, and restores it into a new PhysicalPlan without binding, optimizing
++//! or planning again. Execution state is never encoded: restored operators start without any state.
++class PhysicalPlanCodec {
++public:
++	//! Throws a NotImplementedException if an operator or a function in the graph has no codec
++	static void Serialize(ClientContext &context, const PhysicalOperator &root, WriteStream &stream);
++	//! Bound parameters of the plan are restored into the entries of the parameter map
++	static unique_ptr<PhysicalPlan> Deserialize(ClientContext &context, ReadStream &stream,
++	                                            bound_parameter_map_t &parameters);
++
++	//! Replaces the physical plan of the statement with its restored copy (debug_verify_physical_plan_codec)
++	static void Verify(ClientContext &context, PreparedStatementData &statement);
++};
++
++} // namespace duckdb
+diff --git a/src/include/duckdb/function/function_serialization.hpp b/src/include/duckdb/function/function_serialization.hpp
+index 99a7504f1dc..564de1474fe 100644
+--- a/src/include/duckdb/function/function_serialization.hpp
++++ b/src/include/duckdb/function/function_serialization.hpp
+@@ -8,6 +8,7 @@
+ 
+ #pragma once
+ 
++#include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
+ #include "duckdb/catalog/catalog_entry/table_function_catalog_entry.hpp"
+ #include "duckdb/planner/binder.hpp"
+ #include "duckdb/catalog/catalog.hpp"
+@@ -18,18 +19,31 @@
+ namespace duckdb {
+ class ClientContext;
+ 
++//! Marks a (de)serializer that restores functions exactly as they were bound, without binding them again
++struct StrictFunctionSerialization : public SerializationData::CustomData {
++	static string GetType() {
++		return "strict_function_serialization";
++	}
++};
++
+ class FunctionSerializer {
+ private:
+-	static QualifiedName DeserializeQualifiedName(Deserializer &deserializer, Identifier name) {
++	//! The name a function is looked up by in the catalog: a function bound without a schema is a system function
++	static QualifiedName GetLookupName(const QualifiedName &qname) {
++		if (qname.Schema().empty()) {
++			return QualifiedName(qname.Catalog().empty() ? Identifier::SystemCatalog() : qname.Catalog(),
++			                     Identifier::DefaultSchema(), qname.Name());
++		}
++		return qname.Catalog().empty() ? qname.WithCatalog(Identifier::SystemCatalog()) : qname;
++	}
++
++	//! Returns the name to look the function up by; qname is set to the name as it was bound (empty before v2.0.0)
++	static QualifiedName DeserializeQualifiedName(Deserializer &deserializer, Identifier name, QualifiedName &qname) {
+ 		auto catalog = deserializer.ReadPropertyWithDefault<Identifier>(505, "catalog_name");
+ 		auto schema = deserializer.ReadPropertyWithDefault<Identifier>(506, "schema_name");
+-		auto qname = deserializer.ReadPropertyWithExplicitDefault<QualifiedName>(507, "qname", QualifiedName());
++		qname = deserializer.ReadPropertyWithExplicitDefault<QualifiedName>(507, "qname", QualifiedName());
+ 		if (!qname.Name().empty()) {
+-			if (qname.Schema().empty()) {
+-				return QualifiedName(qname.Catalog().empty() ? Identifier::SystemCatalog() : qname.Catalog(),
+-				                     Identifier::DefaultSchema(), qname.Name());
+-			}
+-			return qname.Catalog().empty() ? qname.WithCatalog(Identifier::SystemCatalog()) : qname;
++			return GetLookupName(qname);
+ 		}
+ 		return QualifiedName(catalog.empty() ? Identifier::SystemCatalog() : catalog,
+ 		                     schema.empty() ? Identifier::DefaultSchema() : schema, std::move(name));
+@@ -73,10 +87,119 @@ private:
+ 		function.SetLogicalReturnType(return_type.IsAggregateState() ? function.GetReturnType() : return_type);
+ 	}
+ 
++	//! Whether binding can change the function itself, e.g. pick its implementation from a setting
++	template <class FUNC>
++	static bool CanBindChangeFunction(const FUNC &function) {
++		if constexpr (std::is_same_v<FUNC, BoundScalarFunction>) {
++			if (function.HasResolveTypesCallback()) {
++				return true;
++			}
++		}
++		return function.HasBindCallback();
++	}
++
++	//! The declared parameters identify an overload in its set; binding may have specialized the return type
++	static string GetOverloadIdentity(const FunctionSignature &signature) {
++		auto parameters = signature;
++		parameters.SetReturnType(LogicalType::INVALID);
++		return parameters.ToString();
++	}
++
++	//! Finds the overload with the given identity, without overload resolution
++	template <class FUNCTION_SET>
++	static optional_idx FindOverload(const FUNCTION_SET &functions, const string &overload) {
++		optional_idx result;
++		for (idx_t i = 0; i < functions.functions.size(); i++) {
++			if (GetOverloadIdentity(functions.functions[i]->GetSignature()) != overload) {
++				continue;
++			}
++			if (result.IsValid()) {
++				// ambiguous
++				return optional_idx();
++			}
++			result = i;
++		}
++		return result;
++	}
++
++	//! Whether the bound function has exactly the callbacks and properties of the catalog overload
++	static bool IsCatalogFunction(const BoundScalarFunction &function, const ScalarFunction &overload) {
++		using execute_t = void (*)(DataChunk &, ExpressionState &, Vector &);
++		auto &bound = function.GetCallbacks();
++		auto &catalog = overload.GetCallbacks();
++		auto bound_execute = bound.function.target<execute_t>();
++		auto catalog_execute = catalog.function.target<execute_t>();
++		if (bool(bound.function) != bool(catalog.function) ||
++		    (bound.function && (!bound_execute || !catalog_execute || *bound_execute != *catalog_execute))) {
++			return false;
++		}
++		// the callbacks that the equality operator of the callbacks leaves out are compared one by one
++		return bound == catalog && bound.select_function == catalog.select_function &&
++		       bound.to_string == catalog.to_string && bound.get_expression_type == catalog.get_expression_type &&
++		       bound.legacy_serialize == catalog.legacy_serialize &&
++		       function.GetProperties() == overload.GetProperties();
++	}
++	static bool IsCatalogFunction(const BoundTableFunction &function, const TableFunction &overload) {
++		return false;
++	}
++
++	//! The catalog overload a function is restored from. Without a codec of its own, the function must be that
++	//! overload: a variant constructed elsewhere may carry other callbacks
++	template <class FUNCTION_SET, class FUNC>
++	static string GetCatalogOverload(const FUNCTION_SET &functions, const FUNC &function) {
++		auto overload = GetOverloadIdentity(function.GetDefinition()->GetSignature());
++		auto index = FindOverload(functions, overload);
++		if (!index.IsValid()) {
++			throw NotImplementedException("Function %s has no catalog overload %s", function.GetName(), overload);
++		}
++		if (!function.HasSerializationCallbacks() &&
++		    !IsCatalogFunction(function, *functions.functions[index.GetIndex()])) {
++			throw NotImplementedException("Function %s differs from its catalog overload", function.GetName());
++		}
++		return overload;
++	}
++
++	static CatalogEntry &GetCatalogEntry(Serializer &serializer, CatalogType type, const QualifiedName &name) {
++		auto &context = serializer.GetSerializationData().Get<ClientContext &>();
++		EntryLookupInfo lookup(type, GetLookupName(name));
++		auto entry = Catalog::GetEntry(context, lookup, OnEntryNotFound::RETURN_NULL);
++		if (!entry) {
++			throw NotImplementedException("Function %s is not in the catalog", name.ToString());
++		}
++		return *entry;
++	}
++
++	template <class FUNC>
++	static string GetCatalogOverload(Serializer &serializer, const FUNC &function) {
++		if constexpr (std::is_same_v<FUNC, BoundScalarFunction>) {
++			CatalogEntry &entry =
++			    GetCatalogEntry(serializer, CatalogType::SCALAR_FUNCTION_ENTRY, function.GetQualifiedName());
++			return GetCatalogOverload(entry.Cast<ScalarFunctionCatalogEntry>().functions, function);
++		} else if constexpr (std::is_same_v<FUNC, BoundTableFunction>) {
++			CatalogEntry &entry =
++			    GetCatalogEntry(serializer, CatalogType::TABLE_FUNCTION_ENTRY, function.GetQualifiedName());
++			return GetCatalogOverload(entry.Cast<TableFunctionCatalogEntry>().functions, function);
++		} else {
++			throw NotImplementedException("Function %s cannot be serialized strictly", function.GetName());
++		}
++	}
++
+ public:
++	template <class SERIALIZER>
++	static bool IsStrict(SERIALIZER &serializer) {
++		return serializer.GetSerializationData().template TryGetCustom<StrictFunctionSerialization>() != nullptr;
++	}
++
+ 	template <class FUNC>
+ 	static void Serialize(Serializer &serializer, const FUNC &function, optional_ptr<FunctionData> bind_info) {
+ 		D_ASSERT(!function.GetName().empty());
++		const auto strict = IsStrict(serializer);
++		bool has_serialize = function.HasSerializationCallbacks();
++		if (strict && !has_serialize && (bind_info || CanBindChangeFunction(function))) {
++			throw NotImplementedException("Function %s cannot be restored without binding it again",
++			                              function.GetName());
++		}
++		auto overload = strict ? GetCatalogOverload(serializer, function) : string();
+ 		if (!serializer.ShouldSerialize(StorageVersion::V2_0_0)) {
+ 			serializer.WriteProperty(500, "name", function.GetName());
+ 		}
+@@ -94,11 +217,14 @@ public:
+ 			serializer.WritePropertyWithDefault(506, "schema_name", function.GetSchemaName(), Identifier());
+ 		}
+ 
+-		bool has_serialize = function.HasSerializationCallbacks();
+ 		serializer.WriteProperty(503, "has_serialize", has_serialize);
+ 		if constexpr (std::is_base_of_v<BoundSimpleFunction, FUNC>) {
+ 			SerializeNamedArguments(serializer, function);
+ 		}
++		if (strict) {
++			// identifies the overload exactly, so restoring it needs no overload resolution
++			serializer.WriteProperty(510, "overload", overload);
++		}
+ 		if (has_serialize) {
+ 			serializer.WriteObject(504, "function_data",
+ 			                       [&](Serializer &obj) { function.GetSerializeCallback()(obj, bind_info, function); });
+@@ -214,10 +340,13 @@ public:
+ 		auto name = deserializer.ReadPropertyWithDefault<Identifier>(500, "name");
+ 		auto arguments = deserializer.ReadProperty<vector<LogicalType>>(501, "arguments");
+ 		auto original_arguments = deserializer.ReadPropertyWithDefault<vector<LogicalType>>(502, "original_arguments");
+-		auto qualified_name = DeserializeQualifiedName(deserializer, std::move(name));
++		QualifiedName bound_name;
++		auto qualified_name = DeserializeQualifiedName(deserializer, std::move(name), bound_name);
+ 		auto has_serialize = deserializer.ReadProperty<bool>(503, "has_serialize");
+ 		auto positional_count = deserializer.ReadPropertyWithDefault<idx_t>(508, "positional_arguments");
+ 		auto named_arguments = deserializer.ReadPropertyWithDefault<vector<Identifier>>(509, "named_arguments");
++		const auto strict = IsStrict(deserializer);
++		auto overload = strict ? deserializer.ReadProperty<string>(510, "overload") : string();
+ 
+ 		RestoreErasedArguments(arguments, original_arguments);
+ 		if (named_arguments.empty()) {
+@@ -238,8 +367,10 @@ public:
+ 		                   keyword_types);
+ 		FunctionBinder binder(context);
+ 		ErrorData error;
+-		auto func_idx = binder.BindFunction(qualified_name.Name(), functions, positional_types, keyword_types, error);
+-		if (!func_idx.IsValid() && named_arguments.empty()) {
++		auto func_idx =
++		    strict ? FindOverload(functions, overload)
++		           : binder.BindFunction(qualified_name.Name(), functions, positional_types, keyword_types, error);
++		if (!func_idx.IsValid() && named_arguments.empty() && !strict) {
+ 			func_idx = SelectWithoutNamedArguments(binder, qualified_name.Name(), functions, positional_types);
+ 		}
+ 		if (!func_idx.IsValid()) {
+@@ -248,6 +379,9 @@ public:
+ 		}
+ 
+ 		BoundTableFunction function(functions.GetFunctionByOffset(func_idx.GetIndex()));
++		if (strict && !bound_name.Name().empty()) {
++			function.SetQualifiedName(std::move(bound_name));
++		}
+ 		function.GetArguments() = std::move(arguments);
+ 		function.SetNamedArguments(positional_count, std::move(named_arguments));
+ 		return make_pair(std::move(function), has_serialize);
+@@ -340,10 +474,13 @@ public:
+ 		auto name = deserializer.ReadPropertyWithDefault<Identifier>(500, "name");
+ 		auto arguments = deserializer.ReadProperty<vector<LogicalType>>(501, "arguments");
+ 		auto original_arguments = deserializer.ReadPropertyWithDefault<vector<LogicalType>>(502, "original_arguments");
+-		auto qualified_name = DeserializeQualifiedName(deserializer, std::move(name));
++		QualifiedName bound_name;
++		auto qualified_name = DeserializeQualifiedName(deserializer, std::move(name), bound_name);
+ 		auto has_serialize = deserializer.ReadProperty<bool>(503, "has_serialize");
+ 		auto positional_count = deserializer.ReadPropertyWithDefault<idx_t>(508, "positional_arguments");
+ 		auto named_arguments = deserializer.ReadPropertyWithDefault<vector<Identifier>>(509, "named_arguments");
++		const auto strict = IsStrict(deserializer);
++		auto overload = strict ? deserializer.ReadProperty<string>(510, "overload") : string();
+ 
+ 		RestoreErasedArguments(arguments, original_arguments);
+ 
+@@ -398,7 +535,8 @@ public:
+ 		FunctionBinder binder(context);
+ 		ErrorData error;
+ 		const auto func_idx =
+-		    binder.BindFunction(qualified_name.Name(), functions, positional_types, keyword_types, error);
++		    strict ? FindOverload(functions, overload)
++		           : binder.BindFunction(qualified_name.Name(), functions, positional_types, keyword_types, error);
+ 
+ 		// Ensure the function overload was found
+ 		if (!func_idx.IsValid()) {
+@@ -408,8 +546,8 @@ public:
+ 
+ 		const auto function = functions.GetFunctionByOffset(func_idx.GetIndex());
+ 
+-		// Does this function support serializing its bound data?
+-		if (!has_serialize) {
++		// Does this function support serializing its bound data? A strict deserializer never binds again
++		if (!has_serialize && !strict) {
+ 			// No, then just rebind the function
+ 			try {
+ 				// Split children into positional and keyword args expression
+@@ -438,18 +576,29 @@ public:
+ 
+ 		// Otherwise, construct the bound function from its parts
+ 		FUNC bound_function(function);
++		if (!has_serialize && (bound_function.HasSerializationCallbacks() || CanBindChangeFunction(bound_function))) {
++			throw SerializationException("Function %s cannot be restored without binding it again",
++			                             qualified_name.ToString());
++		}
++		if (strict && !bound_name.Name().empty()) {
++			bound_function.SetQualifiedName(std::move(bound_name));
++		}
+ 		bound_function.GetArguments() = std::move(arguments);
+ 
+ 		bound_function.SetNamedArguments(positional_count, std::move(named_arguments));
+ 		RestoreLogicalSignature(bound_function, children, return_type);
++		if (strict && !return_type.IsAggregateState()) {
++			// the encoded return type is the bound one, also where binding resolved a template type
++			bound_function.SetReturnType(return_type);
++		}
+ 
+ 		// Invoke deserialization function
+-		const_expression_list_t child_references;
+-		for (auto &child : children) {
+-			child_references.emplace_back(*child);
+-		}
+ 		unique_ptr<FunctionData> bound_data;
+-		{
++		if (has_serialize) {
++			const_expression_list_t child_references;
++			for (auto &child : children) {
++				child_references.emplace_back(*child);
++			}
+ 			DeserializeContext scope(deserializer, return_type, child_references);
+ 			bound_data = FunctionDeserialize(deserializer, bound_function);
+ 		}
+diff --git a/src/include/duckdb/main/settings.hpp b/src/include/duckdb/main/settings.hpp
+index a2817c0ad17..9f5c3b2c562 100644
+--- a/src/include/duckdb/main/settings.hpp
++++ b/src/include/duckdb/main/settings.hpp
+@@ -908,6 +908,18 @@ struct DebugVerifyColumnBindingsSetting {
+ 	static constexpr idx_t SettingIndex = NEXT_SETTING_INDEX();
+ };
+ 
++struct DebugVerifyPhysicalPlanCodecSetting {
++	using RETURN_TYPE = bool;
++	static constexpr const char *Name = "debug_verify_physical_plan_codec";
++	static constexpr const char *Description = "Verify the physical plan codec by executing restored physical plans.";
++	static constexpr const char *InputType = "BOOLEAN";
++	static constexpr bool IsDebug = true;
++	static constexpr bool IsDeprecated = false;
++	static constexpr const char *DefaultValue = "false";
++	static constexpr SettingScopeTarget Scope = SettingScopeTarget::GLOBAL_DEFAULT;
++	static constexpr idx_t SettingIndex = NEXT_SETTING_INDEX();
++};
++
+ struct DebugVerifyProgressSetting {
+ 	using RETURN_TYPE = DebugProgressVerification;
+ 	static constexpr const char *Name = "debug_verify_progress";
+diff --git a/src/main/client_context.cpp b/src/main/client_context.cpp
+index e4feb494133..465bee93946 100644
+--- a/src/main/client_context.cpp
++++ b/src/main/client_context.cpp
+@@ -11,6 +11,7 @@
+ #include "duckdb/common/types/column/column_data_collection.hpp"
+ #include "duckdb/common/types/uuid.hpp"
+ #include "duckdb/execution/column_binding_resolver.hpp"
++#include "duckdb/execution/physical_plan_codec.hpp"
+ #include "duckdb/execution/physical_plan_generator.hpp"
+ #include "duckdb/main/appender.hpp"
+ #include "duckdb/main/attached_database.hpp"
+@@ -348,6 +349,9 @@ shared_ptr<PreparedStatementData> ClientContext::CreatePreparedStatementInternal
+ 		result->physical_plan = physical_planner.Plan(std::move(logical_plan));
+ 	}
+ 	D_ASSERT(result->physical_plan);
++	if (Settings::Get<DebugVerifyPhysicalPlanCodecSetting>(*this)) {
++		PhysicalPlanCodec::Verify(*this, *result);
++	}
+ 	return result;
+ }
+ 
+diff --git a/src/main/config.cpp b/src/main/config.cpp
+index 2d5338f65f1..83173a3141f 100644
+--- a/src/main/config.cpp
++++ b/src/main/config.cpp
+@@ -133,6 +133,7 @@ static const ConfigurationOption internal_options[] = {
+     DUCKDB_SETTING(DebugVerifyAggregateStateExportSetting),
+     DUCKDB_SETTING(DebugVerifyBlocksSetting),
+     DUCKDB_SETTING(DebugVerifyColumnBindingsSetting),
++    DUCKDB_SETTING(DebugVerifyPhysicalPlanCodecSetting),
+     DUCKDB_SETTING_CALLBACK(DebugVerifyProgressSetting),
+     DUCKDB_SETTING(DebugVerifyProgressIgnoreSetting),
+     DUCKDB_SETTING(DebugVerifySerializerSetting),
+diff --git a/src/planner/expression/bound_function_expression.cpp b/src/planner/expression/bound_function_expression.cpp
+index 07d90bcb79b..ef48f58c736 100644
+--- a/src/planner/expression/bound_function_expression.cpp
++++ b/src/planner/expression/bound_function_expression.cpp
+@@ -214,7 +214,7 @@ unique_ptr<Expression> BoundFunctionExpression::Deserialize(Deserializer &deseri
+ 
+ 	RestoreErasedLambdaChild(entry.first, entry.second.get(), children);
+ 
+-	if (entry.first.HasBindExpressionCallback()) {
++	if (entry.first.HasBindExpressionCallback() && !FunctionSerializer::IsStrict(deserializer)) {
+ 		// bind the function expression
+ 		auto &context = deserializer.Get<ClientContext &>();
+ 		auto bind_input = FunctionBindExpressionInput(context, entry.first, entry.second, children);
+@@ -232,6 +232,10 @@ unique_ptr<Expression> BoundFunctionExpression::Deserialize(Deserializer &deseri
+ 	    make_uniq<BoundFunctionExpression>(std::move(entry.first), std::move(children), std::move(entry.second));
+ 	result->is_operator = is_operator;
+ 	if (result->return_type != return_type) {
++		if (FunctionSerializer::IsStrict(deserializer)) {
++			throw SerializationException("Function %s was restored with return type %s instead of %s",
++			                             result->function.GetName(), result->return_type, return_type);
++		}
+ 		// return type mismatch - push a cast
+ 		auto &context = deserializer.Get<ClientContext &>();
+ 		return BoundCastExpression::AddCastToType(context, std::move(result), return_type);
+diff --git a/src/planner/filter/table_filter_functions.cpp b/src/planner/filter/table_filter_functions.cpp
+index a4237539e27..1af1135f3a5 100644
+--- a/src/planner/filter/table_filter_functions.cpp
++++ b/src/planner/filter/table_filter_functions.cpp
+@@ -10,6 +10,7 @@
+ #include "duckdb/planner/filter/table_filter_function_helpers.hpp"
+ 
+ #include "duckdb/common/exception/binder_exception.hpp"
++#include "duckdb/function/function_serialization.hpp"
+ #include "duckdb/planner/expression/bound_function_expression.hpp"
+ #include "duckdb/planner/expression/bound_reference_expression.hpp"
+ 
+@@ -62,20 +63,21 @@ void GetThresholdAndVectorsToCheck(SelectivityOptionalFilterType type, float &se
+ }
+ 
+ // The table filter functions are registered for (de)serialization only - TableFilterFunctions::Bind rejects
+-// ordinary binding - so they are constructed and specialized for the column type here rather than resolved
+-// through the catalog, and carry no catalog or schema name.
++// ordinary binding - so they are constructed here rather than resolved through the catalog, and carry no catalog
++// or schema name. The function has the signature of its catalog overload, and the column type as argument.
+ static unique_ptr<Expression> CreateSingleArgumentFunctionExpression(const ScalarFunction &function,
+                                                                      const LogicalType &target_type,
+                                                                      unique_ptr<FunctionData> bind_data) {
+ 	vector<unique_ptr<Expression>> arguments;
+ 	arguments.push_back(make_uniq<BoundReferenceExpression>(target_type, storage_t(0)));
+-	return make_uniq<BoundFunctionExpression>(BoundScalarFunction(function), std::move(arguments),
+-	                                          std::move(bind_data));
++	BoundScalarFunction bound_function(function);
++	bound_function.GetArguments() = {target_type};
++	return make_uniq<BoundFunctionExpression>(std::move(bound_function), std::move(arguments), std::move(bind_data));
+ }
+ 
+ unique_ptr<Expression> CreateOptionalFilterExpression(unique_ptr<Expression> child_expr,
+                                                       const LogicalType &target_type) {
+-	auto function = OptionalFilterScalarFun::GetFunction(target_type);
++	auto function = OptionalFilterScalarFun::GetFunction(LogicalType::ANY);
+ 	auto bind_data = make_uniq<OptionalFilterFunctionData>(std::move(child_expr));
+ 	return CreateSingleArgumentFunctionExpression(function, target_type, std::move(bind_data));
+ }
+@@ -84,7 +86,7 @@ unique_ptr<Expression> CreateSelectivityOptionalFilterExpression(unique_ptr<Expr
+                                                                  const LogicalType &target_type,
+                                                                  float selectivity_threshold,
+                                                                  idx_t n_vectors_to_check) {
+-	auto function = SelectivityOptionalFilterScalarFun::GetFunction(target_type);
++	auto function = SelectivityOptionalFilterScalarFun::GetFunction(LogicalType::ANY);
+ 	auto bind_data = make_uniq<SelectivityOptionalFilterFunctionData>(std::move(child_expr), selectivity_threshold,
+ 	                                                                  n_vectors_to_check);
+ 	return CreateSingleArgumentFunctionExpression(function, target_type, std::move(bind_data));
+@@ -112,6 +114,9 @@ unique_ptr<Expression> CreateDynamicFilterExpression(shared_ptr<DynamicFilterDat
+ 
+ void TableFilterFunctionSerialize(Serializer &serializer, const optional_ptr<FunctionData> bind_data,
+                                   const BoundScalarFunction &function) {
++	if (FunctionSerializer::IsStrict(serializer)) {
++		throw NotImplementedException("Table filter function %s holds runtime state", function.GetName());
++	}
+ 	// Runtime state cannot be serialized - write nothing
+ }
+ 
+diff --git a/test/api/CMakeLists.txt b/test/api/CMakeLists.txt
+index f823e902ede..5891e11bf83 100644
+--- a/test/api/CMakeLists.txt
++++ b/test/api/CMakeLists.txt
+@@ -36,6 +36,7 @@ set(TEST_API_OBJECTS
+     test_reset.cpp
+     test_get_table_names.cpp
+     test_prepared_api.cpp
++    test_physical_plan_codec.cpp
+     test_table_info.cpp
+     test_appender_api.cpp
+     test_lifecycle_hooks.cpp
+diff --git a/test/api/test_physical_plan_codec.cpp b/test/api/test_physical_plan_codec.cpp
+new file mode 100644
+index 00000000000..e225baf9b48
+--- /dev/null
++++ b/test/api/test_physical_plan_codec.cpp
+@@ -0,0 +1,100 @@
++#include "catch.hpp"
++#include "test_helpers.hpp"
++
++#include "duckdb/common/serializer/memory_stream.hpp"
++#include "duckdb/execution/physical_plan_codec.hpp"
++#include "duckdb/execution/physical_plan_generator.hpp"
++#include "duckdb/main/client_context.hpp"
++#include "duckdb/optimizer/optimizer.hpp"
++#include "duckdb/parser/parser.hpp"
++#include "duckdb/planner/planner.hpp"
++
++using namespace duckdb;
++
++namespace {
++
++//! Plans a query the way the client context does, which gives the original, never serialized physical plan
++unique_ptr<PhysicalPlan> PlanQuery(ClientContext &context, const string &query) {
++	Parser parser(context);
++	parser.ParseQuery(query);
++	Planner planner(context);
++	planner.CreatePlan(std::move(parser.statements[0]));
++	Optimizer optimizer(*planner.binder, context);
++	auto logical_plan = optimizer.Optimize(std::move(planner.plan));
++	PhysicalPlanGenerator physical_planner(context);
++	return physical_planner.Plan(std::move(logical_plan));
++}
++
++vector<data_t> Encode(ClientContext &context, const PhysicalOperator &root) {
++	MemoryStream stream;
++	PhysicalPlanCodec::Serialize(context, root, stream);
++	return vector<data_t>(stream.GetData(), stream.GetData() + stream.GetPosition());
++}
++
++unique_ptr<PhysicalPlan> Decode(ClientContext &context, vector<data_t> &bytes) {
++	MemoryStream stream(bytes.data(), bytes.size());
++	bound_parameter_map_t parameters;
++	return PhysicalPlanCodec::Deserialize(context, stream, parameters);
++}
++
++} // namespace
++
++TEST_CASE("Test that the physical plan codec restores plans exactly", "[api][physical_plan_codec]") {
++	DuckDB db(nullptr);
++	Connection coordinator(db);
++	Connection worker(db);
++	REQUIRE_NO_FAIL(
++	    coordinator.Query("CREATE TABLE t AS SELECT i AS a, i % 7 AS b, 'v' || i AS c FROM range(10000) r(i)"));
++
++	const vector<string> queries {
++	    "SELECT a, c FROM t",
++	    "SELECT b FROM t WHERE b = 3",
++	    "SELECT c FROM t WHERE a BETWEEN 100 AND 200",
++	    "SELECT a FROM t WHERE b IN (1, 2) OR c LIKE 'v1%'",
++	    "SELECT b::VARCHAR FROM t WHERE c NOT LIKE '%9'",
++	};
++	for (auto &query : queries) {
++		INFO(query);
++		vector<data_t> bytes;
++		string original;
++		coordinator.context->RunFunctionInTransaction([&]() {
++			auto plan = PlanQuery(*coordinator.context, query);
++			bytes = Encode(*coordinator.context, plan->Root());
++			original = plan->Root().ToString();
++		});
++		worker.context->RunFunctionInTransaction([&]() {
++			auto restored = Decode(*worker.context, bytes);
++			REQUIRE(Encode(*worker.context, restored->Root()) == bytes);
++			REQUIRE(restored->Root().ToString() == original);
++		});
++
++		// executing the restored plan gives the result of the original plan
++		auto expected = coordinator.Query(query);
++		REQUIRE_NO_FAIL(worker.Query("SET debug_verify_physical_plan_codec = true"));
++		auto actual = worker.Query(query);
++		REQUIRE_NO_FAIL(worker.Query("RESET debug_verify_physical_plan_codec"));
++		REQUIRE(actual->Equals(*expected));
++	}
++}
++
++TEST_CASE("Test that the physical plan codec refuses what it cannot restore", "[api][physical_plan_codec]") {
++	DuckDB db(nullptr);
++	Connection con(db);
++	REQUIRE_NO_FAIL(con.Query("CREATE TABLE t AS SELECT i AS a FROM range(100) r(i)"));
++	con.context->RunFunctionInTransaction([&]() {
++		// an operator without a codec
++		auto aggregate = PlanQuery(*con.context, "SELECT a, count(*) FROM t GROUP BY ALL");
++		REQUIRE_THROWS_AS(Encode(*con.context, aggregate->Root()), NotImplementedException);
++		// an implementation picked from statistics: the addition cannot overflow, so it does not check for it
++		auto unchecked = PlanQuery(*con.context, "SELECT a + 1 FROM t");
++		REQUIRE_THROWS_AS(Encode(*con.context, unchecked->Root()), NotImplementedException);
++		// an implementation picked by the bind, from the error_on_division_by_zero setting
++		auto modulo = PlanQuery(*con.context, "SELECT a % 3 FROM t");
++		REQUIRE_THROWS_AS(Encode(*con.context, modulo->Root()), NotImplementedException);
++		// a truncated payload
++		auto scan = PlanQuery(*con.context, "SELECT a FROM t WHERE a > 5");
++		auto bytes = Encode(*con.context, scan->Root());
++		bytes.resize(bytes.size() / 2);
++		REQUIRE_THROWS(Decode(*con.context, bytes));
++	});
++}
+diff --git a/test/configs/verify_physical_plan_codec.json b/test/configs/verify_physical_plan_codec.json
+new file mode 100644
+index 00000000000..3a04c2086ab
+--- /dev/null
++++ b/test/configs/verify_physical_plan_codec.json
+@@ -0,0 +1,5 @@
++{
++  "description": "Run with SET debug_verify_physical_plan_codec=true to test the physical plan codec",
++  "on_init": "SET debug_verify_physical_plan_codec=true",
++  "skip_compiled": "true"
++}
