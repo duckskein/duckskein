@@ -8,24 +8,45 @@ new PhysicalPlan in another ClientContext, without binding, optimizing or
 physical planning again. Execution state is never encoded: restored operators
 start without any state.
 
-This first part covers TABLE_SCAN, FILTER and PROJECTION. A plan with any
-other operator is refused with a NotImplementedException.
+It covers TABLE_SCAN, FILTER, PROJECTION, HASH_JOIN, HASH_GROUP_BY,
+PERFECT_HASH_GROUP_BY and UNGROUPED_AGGREGATE. A plan with any other operator
+is refused with a NotImplementedException.
 
 - PhysicalPlanCodec encodes operators children first and refers to children
   by position. Restore checks the child count of each operator and refuses
-  forward references, unreachable operators and missing expressions. A
-  subclass that reuses the operator type of a class with a codec is refused
-  rather than restored as that class.
+  forward references, unreachable operators, missing expressions and
+  aggregates without their state functions. A subclass that reuses the
+  operator type of a class with a codec is refused rather than restored as
+  that class.
+- Objects shared between operators are encoded once and referenced by id:
+  the dynamic filter set that a hash join fills and the probe side scan
+  applies. They must still be empty when the plan is encoded.
+- Hash joins are restored from their fields through a constructor that takes
+  static parameters instead of a logical operator, since the projection maps
+  they are built from are not kept. Join conditions are encoded with their
+  statistics, which decide at execution whether a perfect hash join is used.
+- Aggregates are restored by running their constructor again. The grouped
+  aggregates rewrite the column index of each aggregate filter on
+  construction, so the original index is encoded; they also keep the
+  validity of groups and distinct inputs they were built with. A perfect hash
+  aggregate is built from its group minima instead of the statistics they
+  came from.
 - Strict function serialization, marked by StrictFunctionSerialization on the
-  (de)serializer: a function is restored from the catalog overload it belongs
-  to, which the encoder locates and restore finds again by its declared
-  parameters instead of by overload resolution, and it is never bound again:
-  no bind, no bind_expression, and no cast on a return type mismatch. Its
-  bound name and return type are restored as encoded. A function without a
-  bind data codec is accepted only if binding cannot have changed it and it
-  has exactly the callbacks and properties of its catalog overload, so for
-  now functions whose implementation was picked from a setting or from
-  statistics are refused.
+  (de)serializer: a scalar, aggregate or table function is restored from the
+  catalog overload it belongs to, which the encoder locates and restore finds
+  again by its declared parameters instead of by overload resolution, and it
+  is never bound again: no bind, no bind_expression, and no cast on a return
+  type mismatch. Its bound name and return type are restored as encoded. A
+  function without a bind data codec is accepted only if binding cannot have
+  changed it and it has exactly the callbacks and properties of its catalog
+  overload, so for now functions whose implementation was picked from a
+  setting or from statistics are refused.
+- min and max get a codec: they are restored to the implementation for their
+  input type, through the same code as their bind. Collated min/max and
+  min/max on nested types are refused under strict serialization.
+- sum_no_overflow is restored with the implementation that the statistics
+  picked for the argument's storage type; the catalog overload it was
+  restored from has no implementation for decimals.
 - Table filter functions that hold runtime state are refused under strict
   serialization. Optional filter functions are built with the signature of
   their catalog overload, which is what deserializing them already gave.
@@ -47,6 +68,39 @@ Seam-Tests: DSK-IR-001 to DSK-IR-014, DSK-COVERAGE-009, DSK-OPT-018
 Seam-Upstream: none
 Seam-Removal: upstream provides an equivalent physical plan codec
 
+diff --git a/extension/core_functions/aggregate/distributive/sum.cpp b/extension/core_functions/aggregate/distributive/sum.cpp
+index 55a67fb589e..e0f331afcd2 100644
+--- a/extension/core_functions/aggregate/distributive/sum.cpp
++++ b/extension/core_functions/aggregate/distributive/sum.cpp
+@@ -256,6 +256,8 @@ void SumNoOverflowSerialize(Serializer &serializer, const optional_ptr<FunctionD
+ 	return;
+ }
+ 
++AggregateFunction GetSumAggregateNoOverflow(PhysicalType type);
++
+ unique_ptr<FunctionData> SumNoOverflowDeserialize(Deserializer &deserializer, BoundAggregateFunction &function) {
+ 	auto &context = deserializer.Get<ClientContext &>();
+ 	auto &return_type = deserializer.Get<const LogicalType &>();
+@@ -266,6 +268,9 @@ unique_ptr<FunctionData> SumNoOverflowDeserialize(Deserializer &deserializer, Bo
+ 		arguments.push_back(child.get().Copy());
+ 		argument_types.push_back(child.get().GetReturnType());
+ 	}
++	if (argument_types.size() != 1) {
++		throw SerializationException("sum_no_overflow expects one argument, got %llu", argument_types.size());
++	}
+ 	auto &entry = Catalog::GetEntry<AggregateFunctionCatalogEntry>(
+ 	    context, QualifiedName(Identifier::SystemCatalog(), Identifier::DefaultSchema(), Identifier("sum")));
+ 	FunctionBinder binder(context);
+@@ -273,7 +278,8 @@ unique_ptr<FunctionData> SumNoOverflowDeserialize(Deserializer &deserializer, Bo
+ 	if (logical.second || (!return_type.IsAggregateState() && logical.first.GetReturnType() != return_type)) {
+ 		throw SerializationException("Cannot reconstruct the logical sum signature");
+ 	}
+-	logical.first.ReplaceImplementation(function);
++	// the implementation that the statistics picked, see SumPropagateStats
++	logical.first.ReplaceImplementation(GetSumAggregateNoOverflow(argument_types[0].InternalType()));
+ 	function = std::move(logical.first);
+ 	function.SetReturnType(return_type);
+ 	return nullptr;
 diff --git a/src/common/settings.json b/src/common/settings.json
 index 9d0dfbf0635..a18ca476c4b 100644
 --- a/src/common/settings.json
@@ -78,12 +132,152 @@ index 9bd119a2864..8331ec18e7d 100644
    physical_plan_generator.cpp
    row_id_deduplicator.cpp
    radix_ht_adaptivity.cpp
+diff --git a/src/execution/operator/aggregate/physical_hash_aggregate.cpp b/src/execution/operator/aggregate/physical_hash_aggregate.cpp
+index bf8965b71a0..9fd2f6bdee2 100644
+--- a/src/execution/operator/aggregate/physical_hash_aggregate.cpp
++++ b/src/execution/operator/aggregate/physical_hash_aggregate.cpp
+@@ -130,10 +130,11 @@ PhysicalHashAggregate::PhysicalHashAggregate(PhysicalPlan &physical_plan, Client
+                                              vector<unique_ptr<Expression>> groups_p,
+                                              vector<GroupingSet> grouping_sets_p,
+                                              vector<unsafe_vector<ProjectionIndex>> grouping_functions_p,
+-                                             idx_t estimated_cardinality, TupleDataValidityType group_validity,
+-                                             TupleDataValidityType distinct_validity)
++                                             idx_t estimated_cardinality, TupleDataValidityType group_validity_p,
++                                             TupleDataValidityType distinct_validity_p)
+     : PhysicalOperator(physical_plan, PhysicalOperatorType::HASH_GROUP_BY, std::move(types), estimated_cardinality),
+-      grouping_sets(std::move(grouping_sets_p)) {
++      grouping_sets(std::move(grouping_sets_p)), group_validity(group_validity_p),
++      distinct_validity(distinct_validity_p) {
+ 	// get a list of all aggregates to be computed
+ 	const idx_t group_count = groups_p.size();
+ 	if (grouping_sets.empty()) {
+diff --git a/src/execution/operator/aggregate/physical_perfecthash_aggregate.cpp b/src/execution/operator/aggregate/physical_perfecthash_aggregate.cpp
+index c0a2efcc1d7..86f4cac0998 100644
+--- a/src/execution/operator/aggregate/physical_perfecthash_aggregate.cpp
++++ b/src/execution/operator/aggregate/physical_perfecthash_aggregate.cpp
+@@ -10,23 +10,38 @@
+ 
+ namespace duckdb {
+ 
++static vector<Value> GetGroupMinima(const vector<unique_ptr<BaseStatistics>> &group_stats) {
++	vector<Value> group_minima;
++	group_minima.reserve(group_stats.size());
++	for (auto &stats : group_stats) {
++		D_ASSERT(stats);
++		auto &nstats = *stats;
++		D_ASSERT(NumericStats::HasMin(nstats));
++		group_minima.push_back(NumericStats::Min(nstats));
++	}
++	return group_minima;
++}
++
+ PhysicalPerfectHashAggregate::PhysicalPerfectHashAggregate(PhysicalPlan &physical_plan, ClientContext &context,
+                                                            vector<LogicalType> types_p,
+                                                            vector<unique_ptr<Expression>> aggregates_p,
+                                                            vector<unique_ptr<Expression>> groups_p,
+                                                            const vector<unique_ptr<BaseStatistics>> &group_stats,
+                                                            vector<idx_t> required_bits_p, idx_t estimated_cardinality)
++    : PhysicalPerfectHashAggregate(physical_plan, std::move(types_p), std::move(aggregates_p), std::move(groups_p),
++                                   GetGroupMinima(group_stats), std::move(required_bits_p), estimated_cardinality) {
++}
++
++PhysicalPerfectHashAggregate::PhysicalPerfectHashAggregate(PhysicalPlan &physical_plan, vector<LogicalType> types_p,
++                                                           vector<unique_ptr<Expression>> aggregates_p,
++                                                           vector<unique_ptr<Expression>> groups_p,
++                                                           vector<Value> group_minima_p, vector<idx_t> required_bits_p,
++                                                           idx_t estimated_cardinality)
+     : PhysicalOperator(physical_plan, PhysicalOperatorType::PERFECT_HASH_GROUP_BY, std::move(types_p),
+                        estimated_cardinality),
+-      groups(std::move(groups_p)), aggregates(std::move(aggregates_p)), required_bits(std::move(required_bits_p)) {
+-	D_ASSERT(groups.size() == group_stats.size());
+-	group_minima.reserve(group_stats.size());
+-	for (auto &stats : group_stats) {
+-		D_ASSERT(stats);
+-		auto &nstats = *stats;
+-		D_ASSERT(NumericStats::HasMin(nstats));
+-		group_minima.push_back(NumericStats::Min(nstats));
+-	}
++      groups(std::move(groups_p)), aggregates(std::move(aggregates_p)), group_minima(std::move(group_minima_p)),
++      required_bits(std::move(required_bits_p)) {
++	D_ASSERT(groups.size() == group_minima.size());
+ 	for (auto &expr : groups) {
+ 		group_types.push_back(expr->GetReturnType());
+ 	}
+diff --git a/src/execution/operator/aggregate/physical_ungrouped_aggregate.cpp b/src/execution/operator/aggregate/physical_ungrouped_aggregate.cpp
+index 9a6619476e1..1a69977d538 100644
+--- a/src/execution/operator/aggregate/physical_ungrouped_aggregate.cpp
++++ b/src/execution/operator/aggregate/physical_ungrouped_aggregate.cpp
+@@ -30,10 +30,10 @@ namespace duckdb {
+ PhysicalUngroupedAggregate::PhysicalUngroupedAggregate(PhysicalPlan &physical_plan, vector<LogicalType> types,
+                                                        vector<unique_ptr<Expression>> expressions,
+                                                        idx_t estimated_cardinality,
+-                                                       TupleDataValidityType distinct_validity)
++                                                       TupleDataValidityType distinct_validity_p)
+     : PhysicalOperator(physical_plan, PhysicalOperatorType::UNGROUPED_AGGREGATE, std::move(types),
+                        estimated_cardinality),
+-      aggregates(std::move(expressions)) {
++      aggregates(std::move(expressions)), distinct_validity(distinct_validity_p) {
+ 	distinct_collection_info = DistinctAggregateCollectionInfo::Create(aggregates);
+ 	if (!distinct_collection_info) {
+ 		return;
+diff --git a/src/execution/operator/join/physical_comparison_join.cpp b/src/execution/operator/join/physical_comparison_join.cpp
+index 8c2db333dd9..5e988cf7799 100644
+--- a/src/execution/operator/join/physical_comparison_join.cpp
++++ b/src/execution/operator/join/physical_comparison_join.cpp
+@@ -28,6 +28,12 @@ PhysicalComparisonJoin::PhysicalComparisonJoin(PhysicalPlan &physical_plan, Logi
+ 	}
+ }
+ 
++PhysicalComparisonJoin::PhysicalComparisonJoin(PhysicalPlan &physical_plan, PhysicalOperatorType type,
++                                               vector<LogicalType> types, JoinType join_type,
++                                               idx_t estimated_cardinality)
++    : PhysicalJoin(physical_plan, type, std::move(types), join_type, estimated_cardinality) {
++}
++
+ InsertionOrderPreservingMap<string> PhysicalComparisonJoin::ParamsToString() const {
+ 	InsertionOrderPreservingMap<string> result;
+ 	result["Join Type"] = EnumUtil::ToString(join_type);
+diff --git a/src/execution/operator/join/physical_hash_join.cpp b/src/execution/operator/join/physical_hash_join.cpp
+index d1e502a2ba3..d31b94bc088 100644
+--- a/src/execution/operator/join/physical_hash_join.cpp
++++ b/src/execution/operator/join/physical_hash_join.cpp
+@@ -107,6 +107,12 @@ PhysicalHashJoin::PhysicalHashJoin(PhysicalPlan &physical_plan, LogicalOperator
+                        nullptr) {
+ }
+ 
++PhysicalHashJoin::PhysicalHashJoin(PhysicalPlan &physical_plan, vector<LogicalType> types, JoinType join_type,
++                                   idx_t estimated_cardinality)
++    : PhysicalComparisonJoin(physical_plan, PhysicalOperatorType::HASH_JOIN, std::move(types), join_type,
++                             estimated_cardinality) {
++}
++
+ void PhysicalHashJoin::ExtractResidualPredicateColumns(unique_ptr<Expression> &predicate, idx_t probe_column_count,
+                                                        vector<idx_t> &probe_column_ids,
+                                                        vector<idx_t> &build_column_ids) {
+diff --git a/src/execution/operator/join/physical_join.cpp b/src/execution/operator/join/physical_join.cpp
+index d7da8581332..d3f8d6749a6 100644
+--- a/src/execution/operator/join/physical_join.cpp
++++ b/src/execution/operator/join/physical_join.cpp
+@@ -8,7 +8,12 @@ namespace duckdb {
+ 
+ PhysicalJoin::PhysicalJoin(PhysicalPlan &physical_plan, LogicalOperator &op, PhysicalOperatorType type,
+                            JoinType join_type, idx_t estimated_cardinality)
+-    : CachingPhysicalOperator(physical_plan, type, op.types, estimated_cardinality), join_type(join_type) {
++    : PhysicalJoin(physical_plan, type, op.types, join_type, estimated_cardinality) {
++}
++
++PhysicalJoin::PhysicalJoin(PhysicalPlan &physical_plan, PhysicalOperatorType type, vector<LogicalType> types,
++                           JoinType join_type, idx_t estimated_cardinality)
++    : CachingPhysicalOperator(physical_plan, type, std::move(types), estimated_cardinality), join_type(join_type) {
+ }
+ 
+ bool PhysicalJoin::EmptyResultIfRHSIsEmpty() const {
 diff --git a/src/execution/physical_plan_codec.cpp b/src/execution/physical_plan_codec.cpp
 new file mode 100644
-index 00000000000..870d53a6c1e
+index 00000000000..89f4c8dea0a
 --- /dev/null
 +++ b/src/execution/physical_plan_codec.cpp
-@@ -0,0 +1,338 @@
+@@ -0,0 +1,793 @@
 +#include "duckdb/execution/physical_plan_codec.hpp"
 +
 +#include "duckdb/common/error_data.hpp"
@@ -92,12 +286,20 @@ index 00000000000..870d53a6c1e
 +#include "duckdb/common/serializer/binary_deserializer.hpp"
 +#include "duckdb/common/serializer/binary_serializer.hpp"
 +#include "duckdb/common/serializer/memory_stream.hpp"
++#include "duckdb/execution/operator/aggregate/physical_hash_aggregate.hpp"
++#include "duckdb/execution/operator/aggregate/physical_perfecthash_aggregate.hpp"
++#include "duckdb/execution/operator/aggregate/physical_ungrouped_aggregate.hpp"
 +#include "duckdb/execution/operator/filter/physical_filter.hpp"
++#include "duckdb/execution/operator/join/join_filter_pushdown.hpp"
++#include "duckdb/execution/operator/join/physical_hash_join.hpp"
 +#include "duckdb/execution/operator/projection/physical_projection.hpp"
 +#include "duckdb/execution/operator/scan/physical_table_scan.hpp"
 +#include "duckdb/execution/physical_plan_generator.hpp"
 +#include "duckdb/function/function_serialization.hpp"
 +#include "duckdb/main/prepared_statement_data.hpp"
++#include "duckdb/optimizer/runtime_filter_cast.hpp"
++#include "duckdb/planner/expression/bound_aggregate_expression.hpp"
++#include "duckdb/planner/expression/bound_reference_expression.hpp"
 +#include "duckdb/planner/table_filter_set.hpp"
 +
 +#include <typeinfo>
@@ -107,6 +309,21 @@ index 00000000000..870d53a6c1e
 +namespace {
 +
 +using operator_ids_t = reference_map_t<const PhysicalOperator, idx_t>;
++
++struct PhysicalPlanWriteState {
++	operator_ids_t operator_ids;
++	unordered_map<const DynamicTableFilterSet *, idx_t> dynamic_filter_ids;
++};
++
++struct PhysicalPlanReadState {
++	explicit PhysicalPlanReadState(PhysicalPlan &plan) : plan(plan) {
++	}
++
++	PhysicalPlan &plan;
++	vector<reference<PhysicalOperator>> operators;
++	vector<bool> referenced;
++	vector<shared_ptr<DynamicTableFilterSet>> dynamic_filters;
++};
 +
 +//! Collects the operators children first, so an operator is restored after all of its children
 +void CollectOperators(const PhysicalOperator &op, vector<const_reference<PhysicalOperator>> &operators,
@@ -135,6 +352,111 @@ index 00000000000..870d53a6c1e
 +	return op.Cast<T>();
 +}
 +
++unique_ptr<Expression> DeserializeExpression(Deserializer &deserializer, field_id_t field_id, const char *tag) {
++	auto expression = deserializer.ReadProperty<unique_ptr<Expression>>(field_id, tag);
++	if (!expression) {
++		throw SerializationException("Physical plan codec: missing expression %s", tag);
++	}
++	return expression;
++}
++
++vector<unique_ptr<Expression>> DeserializeExpressions(Deserializer &deserializer, field_id_t field_id,
++                                                      const char *tag) {
++	auto expressions = deserializer.ReadProperty<vector<unique_ptr<Expression>>>(field_id, tag);
++	for (auto &expression : expressions) {
++		if (!expression) {
++			throw SerializationException("Physical plan codec: missing expression in %s", tag);
++		}
++	}
++	return expressions;
++}
++
++void CheckExpressionClass(const vector<unique_ptr<Expression>> &expressions, ExpressionClass expression_class,
++                          const char *tag) {
++	for (auto &expression : expressions) {
++		if (expression->GetExpressionClass() != expression_class) {
++			throw SerializationException("Physical plan codec: unexpected %s in %s",
++			                             EnumUtil::ToString(expression->GetExpressionClass()), tag);
++		}
++	}
++}
++
++//! Statistics are read with the type they describe, which they do not encode themselves
++void SerializeStatistics(Serializer &serializer, field_id_t field_id, const char *tag,
++                         const unique_ptr<BaseStatistics> &stats) {
++	serializer.WriteObject(field_id, tag, [&](Serializer &object) {
++		object.WriteProperty(100, "present", stats != nullptr);
++		if (stats) {
++			object.WriteProperty(101, "type", stats->GetType());
++			object.WriteProperty(102, "stats", *stats);
++		}
++	});
++}
++
++unique_ptr<BaseStatistics> DeserializeStatistics(Deserializer &deserializer, field_id_t field_id, const char *tag) {
++	unique_ptr<BaseStatistics> result;
++	deserializer.ReadObject(field_id, tag, [&](Deserializer &object) {
++		if (!object.ReadProperty<bool>(100, "present")) {
++			return;
++		}
++		auto type = object.ReadProperty<LogicalType>(101, "type");
++		object.Set<const LogicalType &>(type);
++		result = object.ReadProperty<BaseStatistics>(102, "stats").ToUnique();
++		object.Unset<LogicalType>();
++	});
++	return result;
++}
++
++//! Dynamic filters are shared by the scan that applies them and the joins that push them; they are empty until
++//! execution fills them
++void SerializeDynamicFilters(Serializer &serializer, field_id_t field_id, const char *tag,
++                             const shared_ptr<DynamicTableFilterSet> &filters, PhysicalPlanWriteState &state) {
++	optional_idx id;
++	if (filters) {
++		if (filters->HasFilters()) {
++			throw NotImplementedException("Physical plan codec: dynamic table filters hold runtime state");
++		}
++		auto entry = state.dynamic_filter_ids.emplace(filters.get(), state.dynamic_filter_ids.size()).first;
++		id = entry->second;
++	}
++	serializer.WriteProperty(field_id, tag, id);
++}
++
++shared_ptr<DynamicTableFilterSet> DeserializeDynamicFilters(Deserializer &deserializer, field_id_t field_id,
++                                                            const char *tag, PhysicalPlanReadState &state) {
++	auto id = deserializer.ReadProperty<optional_idx>(field_id, tag);
++	if (!id.IsValid()) {
++		return nullptr;
++	}
++	auto index = id.GetIndex();
++	if (index == state.dynamic_filters.size()) {
++		state.dynamic_filters.push_back(make_shared_ptr<DynamicTableFilterSet>());
++	}
++	if (index >= state.dynamic_filters.size()) {
++		throw SerializationException("Physical plan codec: dynamic filters %llu are referenced before they exist",
++		                             index);
++	}
++	return state.dynamic_filters[index];
++}
++
++//! Aggregates execute through their state functions, which a faulty function codec could leave out
++vector<unique_ptr<Expression>> DeserializeAggregates(Deserializer &deserializer, field_id_t field_id, const char *tag) {
++	auto aggregates = DeserializeExpressions(deserializer, field_id, tag);
++	CheckExpressionClass(aggregates, ExpressionClass::BOUND_AGGREGATE, tag);
++	for (auto &aggregate : aggregates) {
++		auto &function = aggregate->Cast<BoundAggregateExpression>().Function();
++		if (!function.HasStateSizeCallback() || !function.HasStateInitCallback() ||
++		    !function.HasStateCombineCallback() || !function.HasStateFinalizeCallback()) {
++			throw SerializationException("Physical plan codec: aggregate %s was restored without its state functions",
++			                             function.GetName());
++		}
++	}
++	return aggregates;
++}
++
++//===--------------------------------------------------------------------===//
++// Table scan
++//===--------------------------------------------------------------------===//
 +void SerializeTableFilters(Serializer &serializer, const TableFilterSet &filters) {
 +	vector<pair<ProjectionIndex, const_reference<TableFilter>>> column_filters;
 +	for (auto &entry : filters) {
@@ -170,13 +492,10 @@ index 00000000000..870d53a6c1e
 +	return result;
 +}
 +
-+void SerializeTableScan(Serializer &serializer, const PhysicalTableScan &scan) {
++void SerializeTableScan(Serializer &serializer, const PhysicalTableScan &scan, PhysicalPlanWriteState &state) {
 +	if (!scan.function.HasSerializationCallbacks()) {
 +		throw NotImplementedException("Physical plan codec: table function %s has no bind data codec",
 +		                              scan.function.GetName());
-+	}
-+	if (scan.dynamic_filters) {
-+		throw NotImplementedException("Physical plan codec: dynamic table filters have no codec");
 +	}
 +	serializer.WriteObject(200, "function", [&](Serializer &object) {
 +		FunctionSerializer::Serialize(object, scan.function, scan.bind_data.get());
@@ -195,10 +514,11 @@ index 00000000000..870d53a6c1e
 +	// sorted, so that equal plans encode to equal bytes
 +	map<column_t, TableColumn> virtual_columns(scan.virtual_columns.begin(), scan.virtual_columns.end());
 +	serializer.WriteProperty(209, "virtual_columns", virtual_columns);
++	SerializeDynamicFilters(serializer, 210, "dynamic_filters", scan.dynamic_filters, state);
 +}
 +
 +PhysicalOperator &DeserializeTableScan(Deserializer &deserializer, PhysicalPlan &plan, vector<LogicalType> types,
-+                                       idx_t estimated_cardinality) {
++                                       idx_t estimated_cardinality, PhysicalPlanReadState &state) {
 +	BoundTableFunction function;
 +	unique_ptr<FunctionData> bind_data;
 +	deserializer.ReadObject(200, "function", [&](Deserializer &object) {
@@ -223,41 +543,344 @@ index 00000000000..870d53a6c1e
 +	auto parameters = deserializer.ReadProperty<vector<Value>>(208, "parameters");
 +	auto sorted_virtual_columns = deserializer.ReadProperty<map<column_t, TableColumn>>(209, "virtual_columns");
 +	virtual_column_map_t virtual_columns(sorted_virtual_columns.begin(), sorted_virtual_columns.end());
++	auto dynamic_filters = DeserializeDynamicFilters(deserializer, 210, "dynamic_filters", state);
 +	for (auto projection_id : projection_ids) {
 +		if (projection_id >= column_ids.size()) {
 +			throw SerializationException("Physical plan codec: table scan projection %llu is out of range",
 +			                             projection_id);
 +		}
 +	}
-+	return plan.Make<PhysicalTableScan>(std::move(types), std::move(function), std::move(bind_data),
-+	                                    std::move(returned_types), std::move(column_ids), std::move(projection_ids),
-+	                                    std::move(names), std::move(table_filters), estimated_cardinality,
-+	                                    std::move(extra_info), std::move(parameters), std::move(virtual_columns));
++	auto &scan = plan.Make<PhysicalTableScan>(
++	    std::move(types), std::move(function), std::move(bind_data), std::move(returned_types), std::move(column_ids),
++	    std::move(projection_ids), std::move(names), std::move(table_filters), estimated_cardinality,
++	    std::move(extra_info), std::move(parameters), std::move(virtual_columns));
++	scan.Cast<PhysicalTableScan>().dynamic_filters = std::move(dynamic_filters);
++	return scan;
 +}
 +
-+unique_ptr<Expression> DeserializeExpression(Deserializer &deserializer, field_id_t field_id, const char *tag) {
-+	auto expression = deserializer.ReadProperty<unique_ptr<Expression>>(field_id, tag);
-+	if (!expression) {
-+		throw SerializationException("Physical plan codec: missing expression %s", tag);
++//===--------------------------------------------------------------------===//
++// Hash join
++//===--------------------------------------------------------------------===//
++void SerializeJoinCondition(Serializer &serializer, const JoinCondition &condition) {
++	if (!condition.IsComparison()) {
++		throw NotImplementedException("Physical plan codec: join condition is not a comparison");
 +	}
-+	return expression;
++	serializer.WriteProperty(100, "left", condition.LeftReference());
++	serializer.WriteProperty(101, "right", condition.RightReference());
++	serializer.WriteProperty(102, "comparison", condition.GetComparisonType());
++	// the build side statistics decide at execution whether a perfect hash join can be used
++	SerializeStatistics(serializer, 103, "left_stats", condition.GetLeftStats());
++	SerializeStatistics(serializer, 104, "right_stats", condition.GetRightStats());
 +}
 +
-+vector<unique_ptr<Expression>> DeserializeExpressions(Deserializer &deserializer, field_id_t field_id,
-+                                                      const char *tag) {
-+	auto expressions = deserializer.ReadProperty<vector<unique_ptr<Expression>>>(field_id, tag);
-+	for (auto &expression : expressions) {
-+		if (!expression) {
-+			throw SerializationException("Physical plan codec: missing expression in %s", tag);
++JoinCondition DeserializeJoinCondition(Deserializer &deserializer) {
++	auto left = DeserializeExpression(deserializer, 100, "left");
++	auto right = DeserializeExpression(deserializer, 101, "right");
++	auto comparison = deserializer.ReadProperty<ExpressionType>(102, "comparison");
++	if (comparison == ExpressionType::INVALID) {
++		throw SerializationException("Physical plan codec: join condition without a comparison");
++	}
++	JoinCondition condition(std::move(left), std::move(right), comparison);
++	condition.SetLeftStats(DeserializeStatistics(deserializer, 103, "left_stats"));
++	condition.SetRightStats(DeserializeStatistics(deserializer, 104, "right_stats"));
++	return condition;
++}
++
++void SerializeProjectionColumns(Serializer &serializer, field_id_t field_id, const char *tag,
++                                const PhysicalHashJoin::JoinProjectionColumns &columns) {
++	serializer.WriteObject(field_id, tag, [&](Serializer &object) {
++		object.WriteProperty(100, "col_idxs", columns.col_idxs);
++		object.WriteProperty(101, "col_types", columns.col_types);
++	});
++}
++
++PhysicalHashJoin::JoinProjectionColumns DeserializeProjectionColumns(Deserializer &deserializer, field_id_t field_id,
++                                                                     const char *tag) {
++	PhysicalHashJoin::JoinProjectionColumns result;
++	deserializer.ReadObject(field_id, tag, [&](Deserializer &object) {
++		result.col_idxs = object.ReadProperty<vector<idx_t>>(100, "col_idxs");
++		result.col_types = object.ReadProperty<vector<LogicalType>>(101, "col_types");
++	});
++	if (result.col_idxs.size() != result.col_types.size()) {
++		throw SerializationException("Physical plan codec: %s has %llu columns and %llu types", tag,
++		                             result.col_idxs.size(), result.col_types.size());
++	}
++	return result;
++}
++
++void SerializePushdownColumn(Serializer &serializer, const JoinFilterPushdownColumn &column) {
++	serializer.WriteProperty(100, "join_filter_idx", column.join_filter_idx);
++	serializer.WriteProperty(101, "probe_column_index", column.probe_column_index);
++	serializer.WriteProperty(102, "storage_type", column.storage_type);
++	serializer.WriteProperty(103, "mode", column.mode);
++	auto &casts = column.runtime_filter_casts;
++	serializer.WriteList(104, "runtime_filter_casts", casts.size(), [&](Serializer::List &list, idx_t i) {
++		list.WriteObject([&](Serializer &object) {
++			object.WriteProperty(100, "target_type", casts[i].target_type);
++			object.WriteProperty(101, "mode", static_cast<uint8_t>(casts[i].mode));
++		});
++	});
++}
++
++JoinFilterPushdownColumn DeserializePushdownColumn(Deserializer &deserializer) {
++	JoinFilterPushdownColumn column;
++	column.join_filter_idx = deserializer.ReadProperty<idx_t>(100, "join_filter_idx");
++	column.probe_column_index = deserializer.ReadProperty<ColumnBinding>(101, "probe_column_index");
++	column.storage_type = deserializer.ReadProperty<LogicalType>(102, "storage_type");
++	column.mode = deserializer.ReadProperty<JoinFilterPushdownMode>(103, "mode");
++	deserializer.ReadList(104, "runtime_filter_casts", [&](Deserializer::List &list, idx_t) {
++		list.ReadObject([&](Deserializer &object) {
++			auto target_type = object.ReadProperty<LogicalType>(100, "target_type");
++			auto mode = object.ReadProperty<uint8_t>(101, "mode");
++			if (mode > static_cast<uint8_t>(RuntimeFilterCastMode::TRY_CAST)) {
++				throw SerializationException("Physical plan codec: unknown runtime filter cast mode %d", mode);
++			}
++			column.runtime_filter_casts.emplace_back(std::move(target_type), static_cast<RuntimeFilterCastMode>(mode));
++		});
++	});
++	return column;
++}
++
++void SerializeFilterPushdown(Serializer &serializer, const JoinFilterPushdownInfo &info,
++                             PhysicalPlanWriteState &state) {
++	serializer.WriteProperty(100, "join_condition", info.join_condition);
++	serializer.WriteList(101, "probe_info", info.probe_info.size(), [&](Serializer::List &list, idx_t i) {
++		auto &target = info.probe_info[i];
++		list.WriteObject([&](Serializer &object) {
++			SerializeDynamicFilters(object, 100, "dynamic_filters", target.dynamic_filters, state);
++			object.WriteList(101, "columns", target.columns.size(), [&](Serializer::List &columns, idx_t c) {
++				columns.WriteObject([&](Serializer &column) { SerializePushdownColumn(column, target.columns[c]); });
++			});
++		});
++	});
++	serializer.WriteProperty(102, "min_max_aggregates", info.min_max_aggregates);
++	serializer.WriteProperty(103, "build_side_has_filter", info.build_side_has_filter);
++}
++
++unique_ptr<JoinFilterPushdownInfo> DeserializeFilterPushdown(Deserializer &deserializer, PhysicalPlanReadState &state) {
++	auto info = make_uniq<JoinFilterPushdownInfo>();
++	info->join_condition = deserializer.ReadProperty<vector<idx_t>>(100, "join_condition");
++	deserializer.ReadList(101, "probe_info", [&](Deserializer::List &list, idx_t) {
++		list.ReadObject([&](Deserializer &object) {
++			JoinFilterPushdownFilter target;
++			target.dynamic_filters = DeserializeDynamicFilters(object, 100, "dynamic_filters", state);
++			if (!target.dynamic_filters) {
++				throw SerializationException("Physical plan codec: join filter pushdown without a target");
++			}
++			object.ReadList(101, "columns", [&](Deserializer::List &columns, idx_t) {
++				columns.ReadObject(
++				    [&](Deserializer &column) { target.columns.push_back(DeserializePushdownColumn(column)); });
++			});
++			info->probe_info.push_back(std::move(target));
++		});
++	});
++	info->min_max_aggregates = DeserializeAggregates(deserializer, 102, "min_max_aggregates");
++	info->build_side_has_filter = deserializer.ReadProperty<bool>(103, "build_side_has_filter");
++	return info;
++}
++
++void SerializeHashJoin(Serializer &serializer, const PhysicalHashJoin &join, PhysicalPlanWriteState &state) {
++	serializer.WriteProperty(200, "join_type", join.join_type);
++	serializer.WriteList(201, "conditions", join.conditions.size(), [&](Serializer::List &list, idx_t i) {
++		list.WriteObject([&](Serializer &object) { SerializeJoinCondition(object, join.conditions[i]); });
++	});
++	serializer.WriteProperty(202, "predicate", join.predicate);
++	serializer.WriteProperty(203, "condition_types", join.condition_types);
++	SerializeProjectionColumns(serializer, 204, "payload_columns", join.payload_columns);
++	SerializeProjectionColumns(serializer, 205, "lhs_output_columns", join.lhs_output_columns);
++	SerializeProjectionColumns(serializer, 206, "rhs_output_columns", join.rhs_output_columns);
++	SerializeProjectionColumns(serializer, 207, "lhs_probe_columns", join.lhs_probe_columns);
++	serializer.WriteProperty(208, "lhs_output_in_probe", join.lhs_output_in_probe);
++	serializer.WriteProperty(209, "delim_types", join.delim_types);
++	serializer.WriteProperty(210, "has_residual_info", join.residual_info != nullptr);
++	if (join.residual_info) {
++		auto &info = *join.residual_info;
++		serializer.WriteObject(211, "residual_info", [&](Serializer &object) {
++			object.WriteProperty(100, "build_input_to_layout_map", info.build_input_to_layout_map);
++			object.WriteProperty(101, "probe_input_to_probe_map", info.probe_input_to_probe_map);
++			object.WriteProperty(102, "probe_types", info.probe_types);
++		});
++	}
++	serializer.WriteProperty(212, "has_filter_pushdown", join.filter_pushdown != nullptr);
++	if (join.filter_pushdown) {
++		serializer.WriteObject(213, "filter_pushdown", [&](Serializer &object) {
++			SerializeFilterPushdown(object, *join.filter_pushdown, state);
++		});
++	}
++}
++
++PhysicalOperator &DeserializeHashJoin(Deserializer &deserializer, PhysicalPlan &plan, vector<LogicalType> types,
++                                      idx_t estimated_cardinality, PhysicalPlanReadState &state) {
++	auto join_type = deserializer.ReadProperty<JoinType>(200, "join_type");
++	auto &join =
++	    plan.Make<PhysicalHashJoin>(std::move(types), join_type, estimated_cardinality).Cast<PhysicalHashJoin>();
++	deserializer.ReadList(201, "conditions", [&](Deserializer::List &list, idx_t) {
++		list.ReadObject([&](Deserializer &object) { join.conditions.push_back(DeserializeJoinCondition(object)); });
++	});
++	join.predicate = deserializer.ReadProperty<unique_ptr<Expression>>(202, "predicate");
++	join.condition_types = deserializer.ReadProperty<vector<LogicalType>>(203, "condition_types");
++	join.payload_columns = DeserializeProjectionColumns(deserializer, 204, "payload_columns");
++	join.lhs_output_columns = DeserializeProjectionColumns(deserializer, 205, "lhs_output_columns");
++	join.rhs_output_columns = DeserializeProjectionColumns(deserializer, 206, "rhs_output_columns");
++	join.lhs_probe_columns = DeserializeProjectionColumns(deserializer, 207, "lhs_probe_columns");
++	join.lhs_output_in_probe = deserializer.ReadProperty<vector<idx_t>>(208, "lhs_output_in_probe");
++	join.delim_types = deserializer.ReadProperty<vector<LogicalType>>(209, "delim_types");
++	if (deserializer.ReadProperty<bool>(210, "has_residual_info")) {
++		auto info = make_uniq<ResidualPredicateInfo>();
++		deserializer.ReadObject(211, "residual_info", [&](Deserializer &object) {
++			info->build_input_to_layout_map =
++			    object.ReadProperty<unordered_map<idx_t, idx_t>>(100, "build_input_to_layout_map");
++			info->probe_input_to_probe_map =
++			    object.ReadProperty<unordered_map<idx_t, idx_t>>(101, "probe_input_to_probe_map");
++			info->probe_types = object.ReadProperty<vector<LogicalType>>(102, "probe_types");
++		});
++		join.residual_info = std::move(info);
++	}
++	if (deserializer.ReadProperty<bool>(212, "has_filter_pushdown")) {
++		deserializer.ReadObject(213, "filter_pushdown", [&](Deserializer &object) {
++			join.filter_pushdown = DeserializeFilterPushdown(object, state);
++		});
++	}
++	if (join.conditions.empty() || join.condition_types.size() != join.conditions.size()) {
++		throw SerializationException("Physical plan codec: hash join has %llu conditions and %llu condition types",
++		                             join.conditions.size(), join.condition_types.size());
++	}
++	if ((join.predicate == nullptr) != (join.residual_info == nullptr)) {
++		throw SerializationException("Physical plan codec: hash join residual predicate without its columns");
++	}
++	for (auto index : join.lhs_output_in_probe) {
++		if (index >= join.lhs_probe_columns.col_idxs.size()) {
++			throw SerializationException("Physical plan codec: hash join output column %llu is not probed", index);
 +		}
 +	}
-+	return expressions;
++	return join;
 +}
 +
-+void SerializeOperator(Serializer &serializer, const PhysicalOperator &op, const operator_ids_t &ids) {
++//===--------------------------------------------------------------------===//
++// Aggregates
++//===--------------------------------------------------------------------===//
++//! Constructing a grouped aggregate rewrites the column index of each aggregate filter into the payload; the original
++//! index is encoded separately, so that the constructor can rewrite it again on restore
++vector<idx_t> GetFilterIndexes(const vector<unique_ptr<Expression>> &aggregates,
++                               const reference_map_t<const Expression, size_t> &filter_indexes) {
++	vector<idx_t> result;
++	for (auto &aggregate : aggregates) {
++		auto &filter = aggregate->Cast<BoundAggregateExpression>().GetFilter();
++		result.push_back(filter ? filter_indexes.at(*filter) : DConstants::INVALID_INDEX);
++	}
++	return result;
++}
++
++void RestoreFilterIndexes(vector<unique_ptr<Expression>> &aggregates, const vector<idx_t> &filter_indexes) {
++	if (filter_indexes.size() != aggregates.size()) {
++		throw SerializationException("Physical plan codec: %llu filter indexes for %llu aggregates",
++		                             filter_indexes.size(), aggregates.size());
++	}
++	for (idx_t i = 0; i < aggregates.size(); i++) {
++		auto &filter = aggregates[i]->Cast<BoundAggregateExpression>().GetFilterMutable();
++		if (!filter) {
++			if (filter_indexes[i] != DConstants::INVALID_INDEX) {
++				throw SerializationException("Physical plan codec: filter index for an aggregate without a filter");
++			}
++			continue;
++		}
++		if (filter->GetExpressionClass() != ExpressionClass::BOUND_REF ||
++		    filter_indexes[i] == DConstants::INVALID_INDEX) {
++			throw SerializationException("Physical plan codec: aggregate filter is not a column reference");
++		}
++		filter->Cast<BoundReferenceExpression>().IndexMutable() = filter_indexes[i];
++	}
++}
++
++void CheckGroupIndexes(const set<ProjectionIndex> &indexes, idx_t group_count) {
++	for (auto &index : indexes) {
++		if (index.GetIndex() >= group_count) {
++			throw SerializationException("Physical plan codec: group %llu is out of range", index.GetIndex());
++		}
++	}
++}
++
++void SerializeHashAggregate(Serializer &serializer, const PhysicalHashAggregate &aggregate) {
++	auto &data = aggregate.grouped_aggregate_data;
++	serializer.WriteProperty(200, "aggregates", data.aggregates);
++	serializer.WriteProperty(201, "filter_indexes", GetFilterIndexes(data.aggregates, aggregate.filter_indexes));
++	serializer.WriteProperty(202, "groups", data.groups);
++	serializer.WriteProperty(203, "grouping_sets", aggregate.grouping_sets);
++	serializer.WriteProperty(204, "grouping_functions", data.grouping_functions);
++	serializer.WriteProperty(205, "group_validity", aggregate.group_validity);
++	serializer.WriteProperty(206, "distinct_validity", aggregate.distinct_validity);
++}
++
++PhysicalOperator &DeserializeHashAggregate(Deserializer &deserializer, PhysicalPlan &plan, vector<LogicalType> types,
++                                           idx_t estimated_cardinality) {
++	auto aggregates = DeserializeAggregates(deserializer, 200, "aggregates");
++	RestoreFilterIndexes(aggregates, deserializer.ReadProperty<vector<idx_t>>(201, "filter_indexes"));
++	auto groups = DeserializeExpressions(deserializer, 202, "groups");
++	CheckExpressionClass(groups, ExpressionClass::BOUND_REF, "groups");
++	auto grouping_sets = deserializer.ReadProperty<vector<GroupingSet>>(203, "grouping_sets");
++	auto stored_grouping_functions =
++	    deserializer.ReadProperty<vector<vector<ProjectionIndex>>>(204, "grouping_functions");
++	auto group_validity = deserializer.ReadProperty<TupleDataValidityType>(205, "group_validity");
++	auto distinct_validity = deserializer.ReadProperty<TupleDataValidityType>(206, "distinct_validity");
++	for (auto &grouping_set : grouping_sets) {
++		CheckGroupIndexes(grouping_set, groups.size());
++	}
++	vector<unsafe_vector<ProjectionIndex>> grouping_functions;
++	for (auto &grouping_function : stored_grouping_functions) {
++		CheckGroupIndexes(set<ProjectionIndex>(grouping_function.begin(), grouping_function.end()), groups.size());
++		grouping_functions.emplace_back(grouping_function.begin(), grouping_function.end());
++	}
++	auto &context = deserializer.Get<ClientContext &>();
++	return plan.Make<PhysicalHashAggregate>(context, std::move(types), std::move(aggregates), std::move(groups),
++	                                        std::move(grouping_sets), std::move(grouping_functions),
++	                                        estimated_cardinality, group_validity, distinct_validity);
++}
++
++void SerializePerfectHashAggregate(Serializer &serializer, const PhysicalPerfectHashAggregate &aggregate) {
++	serializer.WriteProperty(200, "aggregates", aggregate.aggregates);
++	serializer.WriteProperty(201, "filter_indexes", GetFilterIndexes(aggregate.aggregates, aggregate.filter_indexes));
++	serializer.WriteProperty(202, "groups", aggregate.groups);
++	serializer.WriteProperty(203, "group_minima", aggregate.group_minima);
++	serializer.WriteProperty(204, "required_bits", aggregate.required_bits);
++}
++
++PhysicalOperator &DeserializePerfectHashAggregate(Deserializer &deserializer, PhysicalPlan &plan,
++                                                  vector<LogicalType> types, idx_t estimated_cardinality) {
++	auto aggregates = DeserializeAggregates(deserializer, 200, "aggregates");
++	RestoreFilterIndexes(aggregates, deserializer.ReadProperty<vector<idx_t>>(201, "filter_indexes"));
++	auto groups = DeserializeExpressions(deserializer, 202, "groups");
++	auto group_minima = deserializer.ReadProperty<vector<Value>>(203, "group_minima");
++	auto required_bits = deserializer.ReadProperty<vector<idx_t>>(204, "required_bits");
++	if (group_minima.size() != groups.size() || required_bits.size() != groups.size()) {
++		throw SerializationException("Physical plan codec: perfect hash aggregate has %llu groups, %llu minima and "
++		                             "%llu bit widths",
++		                             groups.size(), group_minima.size(), required_bits.size());
++	}
++	return plan.Make<PhysicalPerfectHashAggregate>(std::move(types), std::move(aggregates), std::move(groups),
++	                                               std::move(group_minima), std::move(required_bits),
++	                                               estimated_cardinality);
++}
++
++void SerializeUngroupedAggregate(Serializer &serializer, const PhysicalUngroupedAggregate &aggregate) {
++	serializer.WriteProperty(200, "aggregates", aggregate.aggregates);
++	serializer.WriteProperty(201, "distinct_validity", aggregate.distinct_validity);
++}
++
++PhysicalOperator &DeserializeUngroupedAggregate(Deserializer &deserializer, PhysicalPlan &plan,
++                                                vector<LogicalType> types, idx_t estimated_cardinality) {
++	auto aggregates = DeserializeAggregates(deserializer, 200, "aggregates");
++	auto distinct_validity = deserializer.ReadProperty<TupleDataValidityType>(201, "distinct_validity");
++	return plan.Make<PhysicalUngroupedAggregate>(std::move(types), std::move(aggregates), estimated_cardinality,
++	                                             distinct_validity);
++}
++
++//===--------------------------------------------------------------------===//
++// Operators
++//===--------------------------------------------------------------------===//
++void SerializeOperator(Serializer &serializer, const PhysicalOperator &op, PhysicalPlanWriteState &state) {
 +	vector<idx_t> children;
 +	for (auto &child : op.children) {
-+		children.push_back(ids.at(child.get()));
++		children.push_back(state.operator_ids.at(child.get()));
 +	}
 +	serializer.WriteProperty(100, "type", op.type);
 +	serializer.WriteProperty(101, "types", op.types);
@@ -265,13 +888,25 @@ index 00000000000..870d53a6c1e
 +	serializer.WriteProperty(103, "children", children);
 +	switch (op.type) {
 +	case PhysicalOperatorType::TABLE_SCAN:
-+		SerializeTableScan(serializer, CastExact<PhysicalTableScan>(op));
++		SerializeTableScan(serializer, CastExact<PhysicalTableScan>(op), state);
 +		break;
 +	case PhysicalOperatorType::FILTER:
 +		serializer.WriteProperty(200, "expression", CastExact<PhysicalFilter>(op).expression);
 +		break;
 +	case PhysicalOperatorType::PROJECTION:
 +		serializer.WriteProperty(200, "select_list", CastExact<PhysicalProjection>(op).select_list);
++		break;
++	case PhysicalOperatorType::HASH_JOIN:
++		SerializeHashJoin(serializer, CastExact<PhysicalHashJoin>(op), state);
++		break;
++	case PhysicalOperatorType::HASH_GROUP_BY:
++		SerializeHashAggregate(serializer, CastExact<PhysicalHashAggregate>(op));
++		break;
++	case PhysicalOperatorType::PERFECT_HASH_GROUP_BY:
++		SerializePerfectHashAggregate(serializer, CastExact<PhysicalPerfectHashAggregate>(op));
++		break;
++	case PhysicalOperatorType::UNGROUPED_AGGREGATE:
++		SerializeUngroupedAggregate(serializer, CastExact<PhysicalUngroupedAggregate>(op));
 +		break;
 +	default:
 +		throw NotImplementedException("Physical plan codec: operator %s has no codec",
@@ -285,18 +920,25 @@ index 00000000000..870d53a6c1e
 +		return 0;
 +	case PhysicalOperatorType::FILTER:
 +	case PhysicalOperatorType::PROJECTION:
++	case PhysicalOperatorType::HASH_GROUP_BY:
++	case PhysicalOperatorType::PERFECT_HASH_GROUP_BY:
++	case PhysicalOperatorType::UNGROUPED_AGGREGATE:
 +		return 1;
++	case PhysicalOperatorType::HASH_JOIN:
++		return 2;
 +	default:
 +		throw SerializationException("Physical plan codec: operator %s has no codec", PhysicalOperatorToString(type));
 +	}
 +}
 +
 +//! Restores the operator-specific fields; children are attached by the caller
-+PhysicalOperator &DeserializeOperator(Deserializer &deserializer, PhysicalPlan &plan, PhysicalOperatorType type,
-+                                      vector<LogicalType> types, idx_t estimated_cardinality) {
++PhysicalOperator &DeserializeOperator(Deserializer &deserializer, PhysicalPlanReadState &state,
++                                      PhysicalOperatorType type, vector<LogicalType> types,
++                                      idx_t estimated_cardinality) {
++	auto &plan = state.plan;
 +	switch (type) {
 +	case PhysicalOperatorType::TABLE_SCAN:
-+		return DeserializeTableScan(deserializer, plan, std::move(types), estimated_cardinality);
++		return DeserializeTableScan(deserializer, plan, std::move(types), estimated_cardinality, state);
 +	case PhysicalOperatorType::FILTER: {
 +		vector<unique_ptr<Expression>> select_list;
 +		select_list.push_back(DeserializeExpression(deserializer, 200, "expression"));
@@ -310,6 +952,14 @@ index 00000000000..870d53a6c1e
 +		}
 +		return plan.Make<PhysicalProjection>(std::move(types), std::move(select_list), estimated_cardinality);
 +	}
++	case PhysicalOperatorType::HASH_JOIN:
++		return DeserializeHashJoin(deserializer, plan, std::move(types), estimated_cardinality, state);
++	case PhysicalOperatorType::HASH_GROUP_BY:
++		return DeserializeHashAggregate(deserializer, plan, std::move(types), estimated_cardinality);
++	case PhysicalOperatorType::PERFECT_HASH_GROUP_BY:
++		return DeserializePerfectHashAggregate(deserializer, plan, std::move(types), estimated_cardinality);
++	case PhysicalOperatorType::UNGROUPED_AGGREGATE:
++		return DeserializeUngroupedAggregate(deserializer, plan, std::move(types), estimated_cardinality);
 +	default:
 +		throw InternalException("Physical plan codec: operator %s has no codec", PhysicalOperatorToString(type));
 +	}
@@ -318,9 +968,9 @@ index 00000000000..870d53a6c1e
 +} // namespace
 +
 +void PhysicalPlanCodec::Serialize(ClientContext &context, const PhysicalOperator &root, WriteStream &stream) {
++	PhysicalPlanWriteState state;
 +	vector<const_reference<PhysicalOperator>> operators;
-+	operator_ids_t ids;
-+	CollectOperators(root, operators, ids);
++	CollectOperators(root, operators, state.operator_ids);
 +
 +	StrictFunctionSerialization strict;
 +	SerializationOptions options;
@@ -330,7 +980,7 @@ index 00000000000..870d53a6c1e
 +	serializer.GetSerializationData().SetCustom(strict);
 +	serializer.Begin();
 +	serializer.WriteList(100, "operators", operators.size(), [&](Serializer::List &list, idx_t i) {
-+		list.WriteObject([&](Serializer &object) { SerializeOperator(object, operators[i].get(), ids); });
++		list.WriteObject([&](Serializer &object) { SerializeOperator(object, operators[i].get(), state); });
 +	});
 +	serializer.End();
 +}
@@ -344,8 +994,7 @@ index 00000000000..870d53a6c1e
 +	deserializer.GetSerializationData().SetCustom(strict);
 +
 +	auto plan = make_uniq<PhysicalPlan>(Allocator::Get(context));
-+	vector<reference<PhysicalOperator>> operators;
-+	vector<bool> referenced;
++	PhysicalPlanReadState state(*plan);
 +	deserializer.Begin();
 +	deserializer.ReadList(100, "operators", [&](Deserializer::List &list, idx_t) {
 +		list.ReadObject([&](Deserializer &object) {
@@ -359,32 +1008,32 @@ index 00000000000..870d53a6c1e
 +			}
 +			for (auto child : children) {
 +				// children come first, which also rules out cycles
-+				if (child >= operators.size()) {
++				if (child >= state.operators.size()) {
 +					throw SerializationException("Physical plan codec: operator %llu has child %llu, which follows it",
-+					                             operators.size(), child);
++					                             state.operators.size(), child);
 +				}
 +			}
-+			auto &op = DeserializeOperator(object, *plan, type, std::move(types), estimated_cardinality);
++			auto &op = DeserializeOperator(object, state, type, std::move(types), estimated_cardinality);
 +			for (auto child : children) {
-+				op.children.push_back(operators[child]);
-+				referenced[child] = true;
++				op.children.push_back(state.operators[child]);
++				state.referenced[child] = true;
 +			}
-+			operators.push_back(op);
-+			referenced.push_back(false);
++			state.operators.push_back(op);
++			state.referenced.push_back(false);
 +		});
 +	});
 +	deserializer.End();
 +
-+	if (operators.empty()) {
++	if (state.operators.empty()) {
 +		throw SerializationException("Physical plan codec: the plan has no operators");
 +	}
 +	// the root comes last, and every other operator is reachable from it
-+	for (idx_t i = 0; i + 1 < operators.size(); i++) {
-+		if (!referenced[i]) {
++	for (idx_t i = 0; i + 1 < state.operators.size(); i++) {
++		if (!state.referenced[i]) {
 +			throw SerializationException("Physical plan codec: operator %llu is not reachable from the root", i);
 +		}
 +	}
-+	plan->SetRoot(operators.back());
++	plan->SetRoot(state.operators.back());
 +	return plan;
 +}
 +
@@ -422,6 +1071,119 @@ index 00000000000..870d53a6c1e
 +}
 +
 +} // namespace duckdb
+diff --git a/src/function/aggregate/distributive/minmax.cpp b/src/function/aggregate/distributive/minmax.cpp
+index e17231bc44a..a33d3ebde8a 100644
+--- a/src/function/aggregate/distributive/minmax.cpp
++++ b/src/function/aggregate/distributive/minmax.cpp
+@@ -12,6 +12,7 @@
+ #include "duckdb/function/aggregate/minmax_n_helpers.hpp"
+ #include "duckdb/function/aggregate/sort_key_helpers.hpp"
+ #include "duckdb/function/function_binder.hpp"
++#include "duckdb/function/function_serialization.hpp"
+ #include "duckdb/main/config.hpp"
+ #include "duckdb/planner/expression.hpp"
+ #include "duckdb/planner/expression/bound_comparison_expression.hpp"
+@@ -356,6 +357,64 @@ shared_ptr<const AggregateFunction> GetCollatedMinMaxFunction(ClientContext &con
+ 	return func->functions.GetFunctionByOffset(best_function.GetIndex());
+ }
+ 
++template <class OP, class OP_STRING, class OP_VECTOR>
++void MinMaxSerialize(Serializer &serializer, const optional_ptr<FunctionData> bind_data,
++                     const BoundAggregateFunction &function);
++template <class OP, class OP_STRING, class OP_VECTOR>
++unique_ptr<FunctionData> MinMaxDeserialize(Deserializer &deserializer, BoundAggregateFunction &function);
++
++//! Replaces the implementation with the one for the input type; restoring a bound min/max does the same
++template <class OP, class OP_STRING, class OP_VECTOR>
++unique_ptr<FunctionData> BindTypedMinMax(ClientContext &context, BoundAggregateFunction &function,
++                                         vector<unique_ptr<Expression>> &arguments) {
++	auto input_type = arguments[0]->GetReturnType();
++	auto name = function.GetName();
++
++	auto state_export_type = function.GetStateTypeCallback();
++	auto minmax_func = GetMinMaxOperator<OP, OP_STRING, OP_VECTOR>(input_type);
++
++	if (state_export_type) {
++		minmax_func.SetStructStateExport(state_export_type);
++	}
++	minmax_func.SetName(std::move(name));
++	minmax_func.SetOrderDependent(AggregateOrderDependent::NOT_ORDER_DEPENDENT);
++	minmax_func.SetDistinctDependent(AggregateDistinctDependent::NOT_DISTINCT_DEPENDENT);
++	minmax_func.SetSingleValueIdentity(true);
++	minmax_func.SetStatisticsCallback(AggregateFunction::PropagateInputValueStats);
++	minmax_func.SetSerializeCallback(MinMaxSerialize<OP, OP_STRING, OP_VECTOR>);
++	minmax_func.SetDeserializeCallback(MinMaxDeserialize<OP, OP_STRING, OP_VECTOR>);
++
++	auto expr = minmax_func.Bind(context, std::move(arguments));
++	arguments = std::move(expr->GetChildrenMutable());
++
++	function.ReplaceImplementation(expr->Function());
++	return std::move(expr->BindInfoMutable());
++}
++
++template <class OP, class OP_STRING, class OP_VECTOR>
++void MinMaxSerialize(Serializer &serializer, const optional_ptr<FunctionData> bind_data,
++                     const BoundAggregateFunction &function) {
++	// the implementation for nested types has a bind of its own
++	auto &input_type = function.GetArguments()[0];
++	if (FunctionSerializer::IsStrict(serializer) &&
++	    GetMinMaxOperator<OP, OP_STRING, OP_VECTOR>(input_type).HasBindCallback()) {
++		throw NotImplementedException("Function %s on %s cannot be restored without binding it again",
++		                              function.GetName(), input_type);
++	}
++}
++
++template <class OP, class OP_STRING, class OP_VECTOR>
++unique_ptr<FunctionData> MinMaxDeserialize(Deserializer &deserializer, BoundAggregateFunction &function) {
++	auto &context = deserializer.Get<ClientContext &>();
++	auto &children = deserializer.Get<const const_expression_list_t &>();
++	if (children.size() != 1) {
++		throw SerializationException("Function %s expects one argument, got %llu", function.GetName(), children.size());
++	}
++	vector<unique_ptr<Expression>> arguments;
++	arguments.push_back(children[0].get().Copy());
++	return BindTypedMinMax<OP, OP_STRING, OP_VECTOR>(context, function, arguments);
++}
++
+ template <class OP, class OP_STRING, class OP_VECTOR>
+ unique_ptr<FunctionData> BindMinMax(BindAggregateFunctionInput &input) {
+ 	auto &context = input.GetClientContext();
+@@ -391,25 +450,7 @@ unique_ptr<FunctionData> BindMinMax(BindAggregateFunctionInput &input) {
+ 	if (input_type.id() == LogicalTypeId::UNKNOWN) {
+ 		throw ParameterNotResolvedException();
+ 	}
+-	auto name = function.GetName();
+-
+-	auto state_export_type = function.GetStateTypeCallback();
+-	auto minmax_func = GetMinMaxOperator<OP, OP_STRING, OP_VECTOR>(input_type);
+-
+-	if (state_export_type) {
+-		minmax_func.SetStructStateExport(state_export_type);
+-	}
+-	minmax_func.SetName(std::move(name));
+-	minmax_func.SetOrderDependent(AggregateOrderDependent::NOT_ORDER_DEPENDENT);
+-	minmax_func.SetDistinctDependent(AggregateDistinctDependent::NOT_DISTINCT_DEPENDENT);
+-	minmax_func.SetSingleValueIdentity(true);
+-	minmax_func.SetStatisticsCallback(AggregateFunction::PropagateInputValueStats);
+-
+-	auto expr = minmax_func.Bind(context, std::move(arguments));
+-	arguments = std::move(expr->GetChildrenMutable());
+-
+-	function.ReplaceImplementation(expr->Function());
+-	return std::move(expr->BindInfoMutable());
++	return BindTypedMinMax<OP, OP_STRING, OP_VECTOR>(context, function, arguments);
+ }
+ 
+ //! BindMinMax replaces a collated min/max with arg_min/arg_max over the collation key, so the bound call has one
+@@ -431,6 +472,8 @@ AggregateFunction GetMinMaxOperator(const string &name) {
+ 	                      BindMinMax<OP, OP_STRING, OP_VECTOR>);
+ 	fun.GetSignature().AddParameter("arg", LogicalTypeId::ANY);
+ 	fun.SetUnbindCallback(MinMaxUnbind);
++	fun.SetSerializeCallback(MinMaxSerialize<OP, OP_STRING, OP_VECTOR>);
++	fun.SetDeserializeCallback(MinMaxDeserialize<OP, OP_STRING, OP_VECTOR>);
+ 	return fun;
+ }
+ 
 diff --git a/src/function/table/table_scan.cpp b/src/function/table/table_scan.cpp
 index e67d1b70d6b..55cfaef3bbd 100644
 --- a/src/function/table/table_scan.cpp
@@ -531,6 +1293,89 @@ index 28bfafd84c5..61dff12062f 100644
  			OnObjectEnd();
  		}
  		OnListEnd();
+diff --git a/src/include/duckdb/execution/operator/aggregate/physical_hash_aggregate.hpp b/src/include/duckdb/execution/operator/aggregate/physical_hash_aggregate.hpp
+index 0fb4a54a392..ba047ffc524 100644
+--- a/src/include/duckdb/execution/operator/aggregate/physical_hash_aggregate.hpp
++++ b/src/include/duckdb/execution/operator/aggregate/physical_hash_aggregate.hpp
+@@ -90,6 +90,10 @@ public:
+ 
+ 	reference_map_t<const Expression, size_t> filter_indexes;
+ 
++	//! Whether the groups, and the inputs of distinct aggregates, can be NULL
++	TupleDataValidityType group_validity;
++	TupleDataValidityType distinct_validity;
++
+ public:
+ 	// Source interface
+ 	unique_ptr<GlobalSourceState> GetGlobalSourceState(ClientContext &context) const override;
+diff --git a/src/include/duckdb/execution/operator/aggregate/physical_perfecthash_aggregate.hpp b/src/include/duckdb/execution/operator/aggregate/physical_perfecthash_aggregate.hpp
+index ee191422aa9..00de24842c2 100644
+--- a/src/include/duckdb/execution/operator/aggregate/physical_perfecthash_aggregate.hpp
++++ b/src/include/duckdb/execution/operator/aggregate/physical_perfecthash_aggregate.hpp
+@@ -26,6 +26,9 @@ public:
+ 	                             vector<unique_ptr<Expression>> aggregates, vector<unique_ptr<Expression>> groups,
+ 	                             const vector<unique_ptr<BaseStatistics>> &group_stats, vector<idx_t> required_bits,
+ 	                             idx_t estimated_cardinality);
++	PhysicalPerfectHashAggregate(PhysicalPlan &physical_plan, vector<LogicalType> types,
++	                             vector<unique_ptr<Expression>> aggregates, vector<unique_ptr<Expression>> groups,
++	                             vector<Value> group_minima, vector<idx_t> required_bits, idx_t estimated_cardinality);
+ 
+ 	//! The groups
+ 	vector<unique_ptr<Expression>> groups;
+diff --git a/src/include/duckdb/execution/operator/aggregate/physical_ungrouped_aggregate.hpp b/src/include/duckdb/execution/operator/aggregate/physical_ungrouped_aggregate.hpp
+index f2ff51ad73b..7430b1c3139 100644
+--- a/src/include/duckdb/execution/operator/aggregate/physical_ungrouped_aggregate.hpp
++++ b/src/include/duckdb/execution/operator/aggregate/physical_ungrouped_aggregate.hpp
+@@ -32,6 +32,8 @@ public:
+ 	vector<unique_ptr<Expression>> aggregates;
+ 	unique_ptr<DistinctAggregateData> distinct_data;
+ 	unique_ptr<DistinctAggregateCollectionInfo> distinct_collection_info;
++	//! Whether the inputs of distinct aggregates can be NULL
++	TupleDataValidityType distinct_validity;
+ 
+ public:
+ 	// Source interface
+diff --git a/src/include/duckdb/execution/operator/join/physical_comparison_join.hpp b/src/include/duckdb/execution/operator/join/physical_comparison_join.hpp
+index ede809f81f2..bf0f304c235 100644
+--- a/src/include/duckdb/execution/operator/join/physical_comparison_join.hpp
++++ b/src/include/duckdb/execution/operator/join/physical_comparison_join.hpp
+@@ -22,6 +22,9 @@ class PhysicalComparisonJoin : public PhysicalJoin {
+ public:
+ 	PhysicalComparisonJoin(PhysicalPlan &physical_plan, LogicalOperator &op, PhysicalOperatorType type,
+ 	                       vector<JoinCondition> cond, JoinType join_type, idx_t estimated_cardinality);
++	//! The caller sets the conditions and the predicate
++	PhysicalComparisonJoin(PhysicalPlan &physical_plan, PhysicalOperatorType type, vector<LogicalType> types,
++	                       JoinType join_type, idx_t estimated_cardinality);
+ 
+ 	vector<JoinCondition> conditions;
+ 	//! Non-comparison predicate for additional filtering (can be nullptr)
+diff --git a/src/include/duckdb/execution/operator/join/physical_hash_join.hpp b/src/include/duckdb/execution/operator/join/physical_hash_join.hpp
+index 733ca89e61a..dcd78bc6ad9 100644
+--- a/src/include/duckdb/execution/operator/join/physical_hash_join.hpp
++++ b/src/include/duckdb/execution/operator/join/physical_hash_join.hpp
+@@ -48,6 +48,9 @@ public:
+ 	                 idx_t estimated_cardinality, unique_ptr<JoinFilterPushdownInfo> pushdown_info);
+ 	PhysicalHashJoin(PhysicalPlan &physical_plan, LogicalOperator &op, PhysicalOperator &left, PhysicalOperator &right,
+ 	                 vector<JoinCondition> cond, JoinType join_type, idx_t estimated_cardinality);
++	//! Restores a hash join from its static fields, which the caller sets; see PhysicalPlanCodec
++	PhysicalHashJoin(PhysicalPlan &physical_plan, vector<LogicalType> types, JoinType join_type,
++	                 idx_t estimated_cardinality);
+ 
+ 	//! Initialize HT for this operator
+ 	unique_ptr<JoinHashTable> InitializeHashTable(ClientContext &context, idx_t initial_radix_bits) const;
+diff --git a/src/include/duckdb/execution/operator/join/physical_join.hpp b/src/include/duckdb/execution/operator/join/physical_join.hpp
+index c68832828af..b828cd1084a 100644
+--- a/src/include/duckdb/execution/operator/join/physical_join.hpp
++++ b/src/include/duckdb/execution/operator/join/physical_join.hpp
+@@ -21,6 +21,8 @@ public:
+ public:
+ 	PhysicalJoin(PhysicalPlan &physical_plan, LogicalOperator &op, PhysicalOperatorType type, JoinType join_type,
+ 	             idx_t estimated_cardinality);
++	PhysicalJoin(PhysicalPlan &physical_plan, PhysicalOperatorType type, vector<LogicalType> types, JoinType join_type,
++	             idx_t estimated_cardinality);
+ 
+ 	JoinType join_type;
+ 
 diff --git a/src/include/duckdb/execution/physical_plan_codec.hpp b/src/include/duckdb/execution/physical_plan_codec.hpp
 new file mode 100644
 index 00000000000..3d30b6fcf15
@@ -574,18 +1419,19 @@ index 00000000000..3d30b6fcf15
 +
 +} // namespace duckdb
 diff --git a/src/include/duckdb/function/function_serialization.hpp b/src/include/duckdb/function/function_serialization.hpp
-index 99a7504f1dc..564de1474fe 100644
+index 99a7504f1dc..15ba4179a91 100644
 --- a/src/include/duckdb/function/function_serialization.hpp
 +++ b/src/include/duckdb/function/function_serialization.hpp
-@@ -8,6 +8,7 @@
+@@ -8,6 +8,8 @@
  
  #pragma once
  
++#include "duckdb/catalog/catalog_entry/aggregate_function_catalog_entry.hpp"
 +#include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
  #include "duckdb/catalog/catalog_entry/table_function_catalog_entry.hpp"
  #include "duckdb/planner/binder.hpp"
  #include "duckdb/catalog/catalog.hpp"
-@@ -18,18 +19,31 @@
+@@ -18,18 +20,31 @@
  namespace duckdb {
  class ClientContext;
  
@@ -624,7 +1470,7 @@ index 99a7504f1dc..564de1474fe 100644
  		}
  		return QualifiedName(catalog.empty() ? Identifier::SystemCatalog() : catalog,
  		                     schema.empty() ? Identifier::DefaultSchema() : schema, std::move(name));
-@@ -73,10 +87,119 @@ private:
+@@ -73,10 +88,127 @@ private:
  		function.SetLogicalReturnType(return_type.IsAggregateState() ? function.GetReturnType() : return_type);
  	}
  
@@ -680,6 +1526,10 @@ index 99a7504f1dc..564de1474fe 100644
 +		       bound.legacy_serialize == catalog.legacy_serialize &&
 +		       function.GetProperties() == overload.GetProperties();
 +	}
++	static bool IsCatalogFunction(const BoundAggregateFunction &function, const AggregateFunction &overload) {
++		return function.GetCallbacks() == overload.GetCallbacks() &&
++		       function.GetProperties() == overload.GetProperties();
++	}
 +	static bool IsCatalogFunction(const BoundTableFunction &function, const TableFunction &overload) {
 +		return false;
 +	}
@@ -716,6 +1566,10 @@ index 99a7504f1dc..564de1474fe 100644
 +			CatalogEntry &entry =
 +			    GetCatalogEntry(serializer, CatalogType::SCALAR_FUNCTION_ENTRY, function.GetQualifiedName());
 +			return GetCatalogOverload(entry.Cast<ScalarFunctionCatalogEntry>().functions, function);
++		} else if constexpr (std::is_same_v<FUNC, BoundAggregateFunction>) {
++			CatalogEntry &entry =
++			    GetCatalogEntry(serializer, CatalogType::AGGREGATE_FUNCTION_ENTRY, function.GetQualifiedName());
++			return GetCatalogOverload(entry.Cast<AggregateFunctionCatalogEntry>().functions, function);
 +		} else if constexpr (std::is_same_v<FUNC, BoundTableFunction>) {
 +			CatalogEntry &entry =
 +			    GetCatalogEntry(serializer, CatalogType::TABLE_FUNCTION_ENTRY, function.GetQualifiedName());
@@ -744,7 +1598,7 @@ index 99a7504f1dc..564de1474fe 100644
  		if (!serializer.ShouldSerialize(StorageVersion::V2_0_0)) {
  			serializer.WriteProperty(500, "name", function.GetName());
  		}
-@@ -94,11 +217,14 @@ public:
+@@ -94,11 +226,14 @@ public:
  			serializer.WritePropertyWithDefault(506, "schema_name", function.GetSchemaName(), Identifier());
  		}
  
@@ -760,7 +1614,7 @@ index 99a7504f1dc..564de1474fe 100644
  		if (has_serialize) {
  			serializer.WriteObject(504, "function_data",
  			                       [&](Serializer &obj) { function.GetSerializeCallback()(obj, bind_info, function); });
-@@ -214,10 +340,13 @@ public:
+@@ -214,10 +349,13 @@ public:
  		auto name = deserializer.ReadPropertyWithDefault<Identifier>(500, "name");
  		auto arguments = deserializer.ReadProperty<vector<LogicalType>>(501, "arguments");
  		auto original_arguments = deserializer.ReadPropertyWithDefault<vector<LogicalType>>(502, "original_arguments");
@@ -775,7 +1629,7 @@ index 99a7504f1dc..564de1474fe 100644
  
  		RestoreErasedArguments(arguments, original_arguments);
  		if (named_arguments.empty()) {
-@@ -238,8 +367,10 @@ public:
+@@ -238,8 +376,10 @@ public:
  		                   keyword_types);
  		FunctionBinder binder(context);
  		ErrorData error;
@@ -788,7 +1642,7 @@ index 99a7504f1dc..564de1474fe 100644
  			func_idx = SelectWithoutNamedArguments(binder, qualified_name.Name(), functions, positional_types);
  		}
  		if (!func_idx.IsValid()) {
-@@ -248,6 +379,9 @@ public:
+@@ -248,6 +388,9 @@ public:
  		}
  
  		BoundTableFunction function(functions.GetFunctionByOffset(func_idx.GetIndex()));
@@ -798,7 +1652,7 @@ index 99a7504f1dc..564de1474fe 100644
  		function.GetArguments() = std::move(arguments);
  		function.SetNamedArguments(positional_count, std::move(named_arguments));
  		return make_pair(std::move(function), has_serialize);
-@@ -340,10 +474,13 @@ public:
+@@ -340,10 +483,13 @@ public:
  		auto name = deserializer.ReadPropertyWithDefault<Identifier>(500, "name");
  		auto arguments = deserializer.ReadProperty<vector<LogicalType>>(501, "arguments");
  		auto original_arguments = deserializer.ReadPropertyWithDefault<vector<LogicalType>>(502, "original_arguments");
@@ -813,7 +1667,7 @@ index 99a7504f1dc..564de1474fe 100644
  
  		RestoreErasedArguments(arguments, original_arguments);
  
-@@ -398,7 +535,8 @@ public:
+@@ -398,7 +544,8 @@ public:
  		FunctionBinder binder(context);
  		ErrorData error;
  		const auto func_idx =
@@ -823,7 +1677,7 @@ index 99a7504f1dc..564de1474fe 100644
  
  		// Ensure the function overload was found
  		if (!func_idx.IsValid()) {
-@@ -408,8 +546,8 @@ public:
+@@ -408,8 +555,8 @@ public:
  
  		const auto function = functions.GetFunctionByOffset(func_idx.GetIndex());
  
@@ -834,7 +1688,7 @@ index 99a7504f1dc..564de1474fe 100644
  			// No, then just rebind the function
  			try {
  				// Split children into positional and keyword args expression
-@@ -438,18 +576,29 @@ public:
+@@ -438,18 +585,29 @@ public:
  
  		// Otherwise, construct the bound function from its parts
  		FUNC bound_function(function);
@@ -926,6 +1780,21 @@ index 2d5338f65f1..83173a3141f 100644
      DUCKDB_SETTING_CALLBACK(DebugVerifyProgressSetting),
      DUCKDB_SETTING(DebugVerifyProgressIgnoreSetting),
      DUCKDB_SETTING(DebugVerifySerializerSetting),
+diff --git a/src/planner/expression/bound_aggregate_expression.cpp b/src/planner/expression/bound_aggregate_expression.cpp
+index f98bd5d4446..d3bf8e4b7b6 100644
+--- a/src/planner/expression/bound_aggregate_expression.cpp
++++ b/src/planner/expression/bound_aggregate_expression.cpp
+@@ -156,6 +156,10 @@ unique_ptr<Expression> BoundAggregateExpression::Deserialize(Deserializer &deser
+ 		}
+ 		ExportAggregateFunction::SetStateExport(*result, return_type);
+ 	} else if (result->return_type != return_type) {
++		if (FunctionSerializer::IsStrict(deserializer)) {
++			throw SerializationException("Aggregate %s was restored with return type %s instead of %s",
++			                             result->function.GetName(), result->return_type, return_type);
++		}
+ 		// return type mismatch - push a cast
+ 		auto &context = deserializer.Get<ClientContext &>();
+ 		return BoundCastExpression::AddCastToType(context, std::move(result), return_type);
 diff --git a/src/planner/expression/bound_function_expression.cpp b/src/planner/expression/bound_function_expression.cpp
 index 07d90bcb79b..ef48f58c736 100644
 --- a/src/planner/expression/bound_function_expression.cpp
@@ -1022,14 +1891,16 @@ index f823e902ede..5891e11bf83 100644
      test_lifecycle_hooks.cpp
 diff --git a/test/api/test_physical_plan_codec.cpp b/test/api/test_physical_plan_codec.cpp
 new file mode 100644
-index 00000000000..e225baf9b48
+index 00000000000..3a595924775
 --- /dev/null
 +++ b/test/api/test_physical_plan_codec.cpp
-@@ -0,0 +1,100 @@
+@@ -0,0 +1,170 @@
 +#include "catch.hpp"
 +#include "test_helpers.hpp"
 +
 +#include "duckdb/common/serializer/memory_stream.hpp"
++#include "duckdb/execution/operator/join/physical_hash_join.hpp"
++#include "duckdb/execution/operator/scan/physical_table_scan.hpp"
 +#include "duckdb/execution/physical_plan_codec.hpp"
 +#include "duckdb/execution/physical_plan_generator.hpp"
 +#include "duckdb/main/client_context.hpp"
@@ -1065,6 +1936,40 @@ index 00000000000..e225baf9b48
 +	return PhysicalPlanCodec::Deserialize(context, stream, parameters);
 +}
 +
++//! The rows of a result as text, sorted, since most of the queries do not define an order
++vector<string> SortedRows(QueryResult &result) {
++	vector<string> rows;
++	while (true) {
++		auto chunk = result.FetchRaw();
++		if (!chunk || chunk->size() == 0) {
++			break;
++		}
++		for (idx_t row_idx = 0; row_idx < chunk->size(); row_idx++) {
++			string row;
++			for (idx_t col_idx = 0; col_idx < chunk->ColumnCount(); col_idx++) {
++				row += chunk->GetValue(col_idx, row_idx).ToString() + "|";
++			}
++			rows.push_back(std::move(row));
++		}
++	}
++	std::sort(rows.begin(), rows.end());
++	return rows;
++}
++
++template <class T>
++optional_ptr<T> FindOperator(PhysicalOperator &op) {
++	if (op.type == T::TYPE) {
++		return op.Cast<T>();
++	}
++	for (auto &child : op.children) {
++		auto result = FindOperator<T>(child.get());
++		if (result) {
++			return result;
++		}
++	}
++	return nullptr;
++}
++
 +} // namespace
 +
 +TEST_CASE("Test that the physical plan codec restores plans exactly", "[api][physical_plan_codec]") {
@@ -1073,6 +1978,7 @@ index 00000000000..e225baf9b48
 +	Connection worker(db);
 +	REQUIRE_NO_FAIL(
 +	    coordinator.Query("CREATE TABLE t AS SELECT i AS a, i % 7 AS b, 'v' || i AS c FROM range(10000) r(i)"));
++	REQUIRE_NO_FAIL(coordinator.Query("CREATE TABLE u AS SELECT i AS k, i % 3 AS g FROM range(500) r(i)"));
 +
 +	const vector<string> queries {
 +	    "SELECT a, c FROM t",
@@ -1080,6 +1986,15 @@ index 00000000000..e225baf9b48
 +	    "SELECT c FROM t WHERE a BETWEEN 100 AND 200",
 +	    "SELECT a FROM t WHERE b IN (1, 2) OR c LIKE 'v1%'",
 +	    "SELECT b::VARCHAR FROM t WHERE c NOT LIKE '%9'",
++	    // perfect hash, hash and ungrouped aggregates
++	    "SELECT b, count(*), min(c), max(a) FROM t GROUP BY b",
++	    "SELECT c, count(*) FROM t WHERE a < 100 GROUP BY c",
++	    "SELECT count(*), min(a), max(c) FROM t WHERE b = 1",
++	    "SELECT b, count(DISTINCT a) FILTER (WHERE a > 10) FROM t GROUP BY b",
++	    // hash joins: with a join filter pushed into the probe side, an inequality and a residual predicate
++	    "SELECT t.a, u.g FROM t JOIN u ON t.a = u.k",
++	    "SELECT t.b, count(*) FROM t JOIN u ON t.a = u.k AND t.b < u.g GROUP BY t.b",
++	    "SELECT t.a, u.g FROM t LEFT JOIN u ON t.a = u.k AND (t.b = u.g OR t.b > 3)",
 +	};
 +	for (auto &query : queries) {
 +		INFO(query);
@@ -1101,8 +2016,32 @@ index 00000000000..e225baf9b48
 +		REQUIRE_NO_FAIL(worker.Query("SET debug_verify_physical_plan_codec = true"));
 +		auto actual = worker.Query(query);
 +		REQUIRE_NO_FAIL(worker.Query("RESET debug_verify_physical_plan_codec"));
-+		REQUIRE(actual->Equals(*expected));
++		REQUIRE(!expected->HasError());
++		REQUIRE(!actual->HasError());
++		REQUIRE(SortedRows(*actual) == SortedRows(*expected));
 +	}
++}
++
++TEST_CASE("Test that the physical plan codec keeps shared join filters shared", "[api][physical_plan_codec]") {
++	DuckDB db(nullptr);
++	Connection con(db);
++	REQUIRE_NO_FAIL(con.Query("CREATE TABLE t AS SELECT i AS a FROM range(10000) r(i)"));
++	REQUIRE_NO_FAIL(con.Query("CREATE TABLE u AS SELECT i AS k FROM range(500) r(i)"));
++	con.context->RunFunctionInTransaction([&]() {
++		auto plan = PlanQuery(*con.context, "SELECT t.a FROM t JOIN u ON t.a = u.k");
++		auto bytes = Encode(*con.context, plan->Root());
++		auto restored = Decode(*con.context, bytes);
++
++		auto join = FindOperator<PhysicalHashJoin>(restored->Root());
++		REQUIRE(join);
++		REQUIRE(join->filter_pushdown);
++		REQUIRE(join->filter_pushdown->probe_info.size() == 1);
++		// the probe side scan applies the filters that the join pushes
++		auto scan = FindOperator<PhysicalTableScan>(join->children[0].get());
++		REQUIRE(scan);
++		REQUIRE(scan->dynamic_filters);
++		REQUIRE(join->filter_pushdown->probe_info[0].dynamic_filters.get() == scan->dynamic_filters.get());
++	});
 +}
 +
 +TEST_CASE("Test that the physical plan codec refuses what it cannot restore", "[api][physical_plan_codec]") {
@@ -1111,8 +2050,8 @@ index 00000000000..e225baf9b48
 +	REQUIRE_NO_FAIL(con.Query("CREATE TABLE t AS SELECT i AS a FROM range(100) r(i)"));
 +	con.context->RunFunctionInTransaction([&]() {
 +		// an operator without a codec
-+		auto aggregate = PlanQuery(*con.context, "SELECT a, count(*) FROM t GROUP BY ALL");
-+		REQUIRE_THROWS_AS(Encode(*con.context, aggregate->Root()), NotImplementedException);
++		auto order = PlanQuery(*con.context, "SELECT a FROM t ORDER BY a DESC");
++		REQUIRE_THROWS_AS(Encode(*con.context, order->Root()), NotImplementedException);
 +		// an implementation picked from statistics: the addition cannot overflow, so it does not check for it
 +		auto unchecked = PlanQuery(*con.context, "SELECT a + 1 FROM t");
 +		REQUIRE_THROWS_AS(Encode(*con.context, unchecked->Root()), NotImplementedException);
