@@ -1,0 +1,7 @@
+build/
+.cache/
+duckdb_unittest_tempdir/
+testext/
+__pycache__/
+.DS_Store
+.idea/
