@@ -35,17 +35,23 @@ if [ "$COUNT" -gt 0 ]; then
 	fi
 fi
 
-i=0
+# the seam commits follow the order of scripts/core_seams.txt; seams that are not on the branch yet are skipped
+i=1
 while IFS=$'\t' read -r names kind; do
 	case "$names" in '' | \#*) continue ;; esac
-	i=$((i + 1))
 	patch=$(ls "$OUT"/"$(printf '%04d' "$i")"-*.patch 2>/dev/null | head -1 || true)
-	[ -n "$patch" ] || continue
+	[ -n "$patch" ] || break
+	grep -q "^Seam: ${names%% *}\$" "$patch" || continue
 	for n in $names; do
 		if ! grep -q "^Seam: $n\$" "$patch"; then
 			echo "check FAILED: patch $i lacks the trailer 'Seam: $n'" >&2
 			status=1
 		fi
 	done
+	i=$((i + 1))
 done < "$ROOT/scripts/core_seams.txt"
+if [ "$i" -le "$COUNT" ]; then
+	echo "check FAILED: patch $i is not a seam of scripts/core_seams.txt in its order" >&2
+	status=1
+fi
 exit $status
