@@ -26,7 +26,9 @@ constexpr uint8_t MAX_ADAPTIVE_FILTER_MODE = 4U;
 
 constexpr idx_t MAX_IDLE_CONNECTIONS_PER_ENDPOINT = 8;
 constexpr idx_t MAX_TOTAL_IDLE_CONNECTIONS = 64;
-constexpr int64_t CONNECTION_POOL_IDLE_TTL_SECONDS = 60;
+// Keep client pool idle TTL well below server idle connection timeout so clients retire idle sockets first.
+constexpr int64_t CONNECTION_POOL_IDLE_TTL_SECONDS = 15;
+constexpr uint32_t SERVER_IDLE_CONNECTION_TIMEOUT_MS = 120000;
 
 void CheckWireLimit(idx_t actual, idx_t limit, const char *field_name) {
 	if (actual > limit) {
@@ -256,6 +258,7 @@ public:
 	vector<string> ReadStringVector() {
 		const uint32_t count = ReadU32();
 		CheckWireLimit(count, MAX_RPC_VECTOR_ELEMENTS, "string vector");
+		RequireBytes(static_cast<idx_t>(count) * 4);
 		vector<string> out;
 		out.reserve(count);
 		for (uint32_t i = 0; i < count; i++) {
@@ -444,7 +447,7 @@ public:
 					total_idle--;
 					const bool expired =
 					    (now - entry.last_used) > std::chrono::seconds(CONNECTION_POOL_IDLE_TTL_SECONDS);
-					if (!expired && entry.stream && entry.stream->IsOpen()) {
+					if (!expired && entry.stream && entry.stream->IsPeerAlive()) {
 						reused = std::move(entry.stream);
 						pool_hits++;
 						break;
@@ -1096,6 +1099,34 @@ PublishRuntimeFilterRequest DecodePublishRuntimeFilterRequest(const vector<data_
 	return req;
 }
 
+vector<data_t> EncodeCleanupQueryRequest(const CleanupQueryRequest &req) {
+	WireWriter w;
+	w.WriteString(req.query_id);
+	return w.Take();
+}
+
+CleanupQueryRequest DecodeCleanupQueryRequest(const vector<data_t> &bytes) {
+	WireReader r(bytes);
+	CleanupQueryRequest req;
+	req.query_id = r.ReadString();
+	r.ExpectEnd();
+	return req;
+}
+
+vector<data_t> EncodeCleanupQueryResponse(const CleanupQueryResponse &resp) {
+	WireWriter w;
+	w.WriteBool(resp.ok);
+	return w.Take();
+}
+
+CleanupQueryResponse DecodeCleanupQueryResponse(const vector<data_t> &bytes) {
+	WireReader r(bytes);
+	CleanupQueryResponse resp;
+	resp.ok = r.ReadBool();
+	r.ExpectEnd();
+	return resp;
+}
+
 vector<data_t> EncodeErrorPayload(const string &error_message) {
 	WireWriter w;
 	w.WriteString(error_message);
@@ -1177,6 +1208,17 @@ idx_t WorkerRpcServer::TrackedConnectionThreadCount() const {
 	return connection_threads.size();
 }
 
+bool WorkerRpcServer::IsCurrentThreadConnectionWorker() const {
+	const auto self_id = std::this_thread::get_id();
+	std::lock_guard<std::mutex> lk(conn_mutex);
+	for (const auto &slot : connection_threads) {
+		if (slot.worker.get_id() == self_id) {
+			return true;
+		}
+	}
+	return false;
+}
+
 void WorkerRpcServer::ReapFinishedConnections() {
 	vector<std::thread> finished_workers;
 	{
@@ -1204,21 +1246,29 @@ void WorkerRpcServer::ReapFinishedConnections() {
 
 void WorkerRpcServer::AcceptLoop() {
 	while (!stopping.load()) {
-		auto stream = listener->Accept();
-		if (!stream) {
-			break;
+		try {
+			auto stream = listener->Accept();
+			if (!stream) {
+				break;
+			}
+			ReapFinishedConnections();
+			std::lock_guard<std::mutex> lk(conn_mutex);
+			if (stopping.load()) {
+				stream->Close();
+				break;
+			}
+			// Reserve before spawning so push_back cannot throw and terminate a joinable thread.
+			connection_threads.reserve(connection_threads.size() + 1);
+			auto finished = make_shared_ptr<std::atomic<bool>>(false);
+			ConnectionThreadSlot slot;
+			slot.finished = finished;
+			slot.worker = std::thread(&WorkerRpcServer::HandleConnection, this, std::move(stream), std::move(finished));
+			connection_threads.push_back(std::move(slot));
+		} catch (...) {
+			if (stopping.load()) {
+				break;
+			}
 		}
-		ReapFinishedConnections();
-		std::lock_guard<std::mutex> lk(conn_mutex);
-		if (stopping.load()) {
-			stream->Close();
-			break;
-		}
-		auto finished = make_shared_ptr<std::atomic<bool>>(false);
-		ConnectionThreadSlot slot;
-		slot.finished = finished;
-		slot.worker = std::thread(&WorkerRpcServer::HandleConnection, this, std::move(stream), std::move(finished));
-		connection_threads.push_back(std::move(slot));
 	}
 }
 
@@ -1251,7 +1301,7 @@ void WorkerRpcServer::HandleConnection(unique_ptr<TcpStream> stream, shared_ptr<
 	while (!stopping.load() && stream->IsOpen()) {
 		RpcFrame frame;
 		try {
-			if (!stream->RecvRpcFrame(frame)) {
+			if (!stream->RecvRpcFrame(frame, DEFAULT_MAX_RPC_PAYLOAD_BYTES, SERVER_IDLE_CONNECTION_TIMEOUT_MS)) {
 				break;
 			}
 		} catch (const std::exception &) {
@@ -1335,6 +1385,13 @@ void WorkerRpcServer::DispatchFrame(TcpStream &stream, const RpcFrame &frame) {
 		const auto req = DecodePublishRuntimeFilterRequest(frame.payload);
 		handlers.on_publish_runtime_filter(req);
 		stream.SendRpcFrame(static_cast<uint16_t>(RpcMessageType::PUBLISH_RUNTIME_FILTER_RESP), 0, {});
+		return;
+	}
+	case RpcMessageType::CLEANUP_QUERY_REQ: {
+		const auto req = DecodeCleanupQueryRequest(frame.payload);
+		const auto resp = handlers.on_cleanup_query ? handlers.on_cleanup_query(req) : CleanupQueryResponse {true};
+		stream.SendRpcFrame(static_cast<uint16_t>(RpcMessageType::CLEANUP_QUERY_RESP), 0,
+		                    EncodeCleanupQueryResponse(resp));
 		return;
 	}
 	default:
@@ -1493,6 +1550,15 @@ void WorkerRpcClient::PublishRuntimeFilter(const NormalizedEndpoint &endpoint, c
 	(void)ExecutePooledRpc(endpoint, settings, RpcMessageType::PUBLISH_RUNTIME_FILTER_REQ,
 	                       RpcMessageType::PUBLISH_RUNTIME_FILTER_RESP, EncodePublishRuntimeFilterRequest(req),
 	                       timeout_ms, /*allow_recv_retry=*/true);
+}
+
+CleanupQueryResponse WorkerRpcClient::CleanupQuery(const NormalizedEndpoint &endpoint,
+                                                   const GlobalWorkerSettings &settings, const CleanupQueryRequest &req,
+                                                   uint32_t timeout_ms) {
+	const auto resp_frame =
+	    ExecutePooledRpc(endpoint, settings, RpcMessageType::CLEANUP_QUERY_REQ, RpcMessageType::CLEANUP_QUERY_RESP,
+	                     EncodeCleanupQueryRequest(req), timeout_ms, /*allow_recv_retry=*/true);
+	return DecodeCleanupQueryResponse(resp_frame.payload);
 }
 
 WorkerConnectionPoolStats WorkerRpcClient::GetConnectionPoolStats() {

@@ -22,6 +22,7 @@
 #include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/table_filter_set.hpp"
 #include "duckskein/error.hpp"
+#include "utf8proc_wrapper.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -780,7 +781,8 @@ MultiProducerExchangeChannel::MultiProducerExchangeChannel(uint32_t expected_pro
 
 bool MultiProducerExchangeChannel::PushFrameBlocking(uint32_t /*producer_partition*/, vector<data_t> frame_bytes,
                                                      uint32_t timeout_ms) {
-	// Lock ordering invariant: `state_mutex` is always outer to `channel.mutex`.
+	// Lock ordering invariant: `state_mutex` is strictly outer to `channel.mutex` and is NEVER held while calling
+	// `channel.PushFrame`, because `channel.PushFrame` wakes consumer InterruptState callbacks outside `channel.mutex`.
 	const uint64_t frame_size = static_cast<uint64_t>(frame_bytes.size());
 	const uint64_t credit_limit = channel.CreditLimitBytes();
 	if (frame_size > credit_limit) {
@@ -790,23 +792,40 @@ bool MultiProducerExchangeChannel::PushFrameBlocking(uint32_t /*producer_partiti
 	}
 
 	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-	PushStatus status = PushStatus::BLOCKED;
 	{
 		std::unique_lock<std::mutex> lock(state_mutex);
 		const bool ready = producer_cv.wait_until(lock, deadline, [&]() {
 			if (channel.IsFailed() || channel.IsClosed()) {
 				return true;
 			}
-			const uint64_t in_flight = channel.InFlightBytes();
-			return in_flight == 0 || (in_flight <= credit_limit && frame_size <= credit_limit - in_flight);
+			const uint64_t committed = channel.InFlightBytes() + pending_push_bytes;
+			return committed == 0 || (committed <= credit_limit && frame_size <= credit_limit - committed);
 		});
 		if (!ready || channel.IsFailed() || channel.IsClosed()) {
 			return false;
 		}
-		// Holding state_mutex serializes concurrent producers so in_flight cannot grow before PushFrame.
-		status = channel.PushFrame(std::move(frame_bytes), InterruptState());
+		// Reserve credit across the unlocked PushFrame call so concurrent producers cannot oversubscribe credit.
+		pending_push_bytes += frame_size;
 	}
 
+	PushStatus status = PushStatus::FAILED;
+	try {
+		status = channel.PushFrame(std::move(frame_bytes), InterruptState());
+	} catch (...) {
+		{
+			std::lock_guard<std::mutex> lock(state_mutex);
+			pending_push_bytes -= frame_size;
+		}
+		producer_cv.notify_all();
+		throw;
+	}
+
+	{
+		std::lock_guard<std::mutex> lock(state_mutex);
+		pending_push_bytes -= frame_size;
+	}
+	// Wake producers that may have waited on our transient pending_push_bytes reservation.
+	producer_cv.notify_all();
 	if (status == PushStatus::ACCEPTED) {
 		consumer_cv.notify_all();
 		return true;
@@ -1111,12 +1130,22 @@ void QueryExchangeHub::PublishRuntimeFilter(const PublishRuntimeFilterRequest &r
 		    DuckSkeinErrorClass::INVALID_ARGUMENT, "INVALID_RUNTIME_FILTER_MODE",
 		    StringUtil::Format("Invalid adaptive filter mode %u", static_cast<uint32_t>(req.effective_mode)));
 	}
+	if (req.has_bounds && req.min_val > req.max_val) {
+		ThrowDuckSkeinError(
+		    DuckSkeinErrorClass::INVALID_ARGUMENT, "INVALID_RUNTIME_FILTER_BOUNDS",
+		    StringUtil::Format("PublishRuntimeFilter min_val (%lld) exceeds max_val (%lld)", req.min_val, req.max_val));
+	}
 
 	auto filter = make_shared_ptr<PublishedRuntimeFilter>();
 	filter->filter_id = req.filter_id;
 	filter->kind = static_cast<RuntimeFilterKind>(req.filter_kind);
 
 	const auto req_mode = static_cast<AdaptiveFilterMode>(req.effective_mode);
+	if (!req.disabled && !req.complete_empty && req_mode == AdaptiveFilterMode::EXACT_IN_SET &&
+	    req.bloom_keys.empty() && req.string_keys.empty()) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "EMPTY_EXACT_RUNTIME_FILTER",
+		                    "PublishRuntimeFilter EXACT_IN_SET requires non-empty bloom_keys or string_keys");
+	}
 	if (req.disabled || req_mode == AdaptiveFilterMode::DISABLED) {
 		filter->state = FilterPublishState::DISABLED;
 		filter->effective_mode = AdaptiveFilterMode::DISABLED;
@@ -1208,8 +1237,23 @@ uint64_t QueryExchangeHub::RegisterCancelCallback(const string &query_id, std::f
 		                    "RegisterCancelCallback requires non-empty query_id and callable callback");
 	}
 	const uint64_t handle = next_cancel_handle.fetch_add(1, std::memory_order_relaxed);
-	std::lock_guard<std::mutex> guard(lock);
-	cancel_callbacks[query_id].emplace(handle, std::move(callback));
+	bool already_cancelled = false;
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		if (cancelled_queries.find(query_id) != cancelled_queries.end()) {
+			already_cancelled = true;
+		} else {
+			cancel_callbacks[query_id].emplace(handle, std::move(callback));
+		}
+	}
+	// If CancelQuery arrived before registration, fire immediately outside lock rather than storing an orphan.
+	if (already_cancelled) {
+		try {
+			callback();
+		} catch (...) {
+			// Best-effort cancellation mirrors CancelQuery exception isolation.
+		}
+	}
 	return handle;
 }
 
@@ -1260,6 +1304,11 @@ void QueryExchangeHub::CancelQuery(const string &query_id, const string &reason)
 	}
 }
 
+bool QueryExchangeHub::IsQueryCancelled(const string &query_id) const {
+	std::lock_guard<std::mutex> guard(lock);
+	return cancelled_queries.find(query_id) != cancelled_queries.end();
+}
+
 void QueryExchangeHub::CleanupQuery(const string &query_id) {
 	vector<shared_ptr<MultiProducerExchangeChannel>> removed_channels;
 	{
@@ -1290,6 +1339,25 @@ void QueryExchangeHub::CleanupQuery(const string &query_id) {
 idx_t QueryExchangeHub::ActiveChannelCount() const {
 	std::lock_guard<std::mutex> guard(lock);
 	return channels.size();
+}
+
+idx_t QueryExchangeHub::ActiveRuntimeFilterCount() const {
+	std::lock_guard<std::mutex> guard(lock);
+	return runtime_filters.size();
+}
+
+idx_t QueryExchangeHub::CancelledQueryCount() const {
+	std::lock_guard<std::mutex> guard(lock);
+	return cancelled_queries.size();
+}
+
+idx_t QueryExchangeHub::ActiveCancelCallbackCount() const {
+	std::lock_guard<std::mutex> guard(lock);
+	idx_t total = 0;
+	for (const auto &entry : cancel_callbacks) {
+		total += entry.second.size();
+	}
+	return total;
 }
 
 //===--------------------------------------------------------------------===//
@@ -1915,12 +1983,19 @@ bool TryPushRuntimeFilterToTableScan(PhysicalTableScan &scan, idx_t scan_output_
 				std::sort(sorted_keys.begin(), sorted_keys.end());
 				vector<Value> in_values;
 				in_values.reserve(sorted_keys.size());
+				bool all_valid_utf8 = true;
 				for (const auto &s : sorted_keys) {
+					if (!Utf8Proc::IsValid(s.data(), s.size())) {
+						all_valid_utf8 = false;
+						break;
+					}
 					in_values.emplace_back(s);
 				}
-				auto in_expr = ExpressionFilter::CreateInExpression(make_uniq<BoundReferenceExpression>(col_type, 0ULL),
-				                                                    std::move(in_values));
-				to_push.push_back(make_uniq<ExpressionFilter>(std::move(in_expr)));
+				if (all_valid_utf8) {
+					auto in_expr = ExpressionFilter::CreateInExpression(
+					    make_uniq<BoundReferenceExpression>(col_type, 0ULL), std::move(in_values));
+					to_push.push_back(make_uniq<ExpressionFilter>(std::move(in_expr)));
+				}
 			}
 		} else if (RuntimeFilterTypeSupportsMinMax(col_type)) {
 			if (filter.has_bounds) {

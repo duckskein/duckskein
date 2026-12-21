@@ -52,6 +52,8 @@ public:
 	void Close();
 
 	bool IsOpen() const;
+	// Non-blocking liveness probe detecting locally closed or peer-closed (EOF/HUP/ERR) sockets before pool reuse.
+	bool IsPeerAlive() const;
 	bool IsTls() const;
 	string PeerEndpoint() const;
 

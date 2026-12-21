@@ -707,6 +707,35 @@ bool TcpStream::IsOpen() const {
 	return !impl->closed.load() && impl->fd >= 0;
 }
 
+bool TcpStream::IsPeerAlive() const {
+	if (!impl) {
+		return false;
+	}
+	std::lock_guard<std::mutex> lk(impl->state_mutex);
+	if (impl->closed.load() || impl->fd < 0) {
+		return false;
+	}
+	struct pollfd pfd {impl->fd, POLLIN, 0};
+	int rc = 0;
+	do {
+		rc = ::poll(&pfd, 1, 0);
+	} while (rc < 0 && errno == EINTR);
+	if (rc == 0) {
+		return true;
+	}
+	if (rc < 0 || (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0) {
+		return false;
+	}
+	if ((pfd.revents & POLLIN) != 0) {
+		char peek_byte = 0;
+		const ssize_t n = ::recv(impl->fd, &peek_byte, 1, MSG_PEEK | MSG_DONTWAIT);
+		if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+			return false;
+		}
+	}
+	return true;
+}
+
 bool TcpStream::IsTls() const {
 	return impl && impl->is_tls;
 }
