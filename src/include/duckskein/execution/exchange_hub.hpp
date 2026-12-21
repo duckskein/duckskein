@@ -100,6 +100,8 @@ private:
 	std::condition_variable producer_cv;
 	std::condition_variable consumer_cv;
 	unordered_set<uint32_t> finished_producers;
+	// Credit reserved by producers currently executing channel.PushFrame outside state_mutex.
+	uint64_t pending_push_bytes = 0;
 };
 
 // Published immutable distributed Runtime Filter stored per (query_id, filter_id) on a Worker.
@@ -189,11 +191,15 @@ public:
 
 	// Fails every channel and triggers every cancel callback registered for `query_id`.
 	void CancelQuery(const string &query_id, const string &reason);
+	bool IsQueryCancelled(const string &query_id) const;
 
 	// Releases all channels and cancellation callbacks belonging to `query_id`.
 	void CleanupQuery(const string &query_id);
 
 	idx_t ActiveChannelCount() const;
+	idx_t ActiveRuntimeFilterCount() const;
+	idx_t CancelledQueryCount() const;
+	idx_t ActiveCancelCallbackCount() const;
 
 private:
 	mutable std::mutex lock;

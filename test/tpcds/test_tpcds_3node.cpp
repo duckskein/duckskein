@@ -847,7 +847,7 @@ void AttachParquetTpcdsViews(Connection &con, const std::filesystem::path &dir, 
 
 bool IsApproxNumericType(const LogicalType &type) {
 	const auto id = type.id();
-	return id == LogicalTypeId::FLOAT || id == LogicalTypeId::DOUBLE || id == LogicalTypeId::DECIMAL;
+	return id == LogicalTypeId::FLOAT || id == LogicalTypeId::DOUBLE;
 }
 
 vector<vector<Value>> ExtractAllRows(QueryResult &res) {
@@ -955,18 +955,25 @@ bool CellsMatchWithTolerance(const Value &expected, const Value &actual) {
 	return expected == actual;
 }
 
+bool SingleRowMatchesWithTolerance(const vector<Value> &expected, const vector<Value> &actual) {
+	if (expected.size() != actual.size()) {
+		return false;
+	}
+	for (idx_t c = 0; c < expected.size(); c++) {
+		if (!CellsMatchWithTolerance(expected[c], actual[c])) {
+			return false;
+		}
+	}
+	return true;
+}
+
 bool RowsMatchWithTolerance(const vector<vector<Value>> &expected, const vector<vector<Value>> &actual) {
 	if (expected.size() != actual.size()) {
 		return false;
 	}
 	for (idx_t r = 0; r < expected.size(); r++) {
-		if (expected[r].size() != actual[r].size()) {
+		if (!SingleRowMatchesWithTolerance(expected[r], actual[r])) {
 			return false;
-		}
-		for (idx_t c = 0; c < expected[r].size(); c++) {
-			if (!CellsMatchWithTolerance(expected[r][c], actual[r][c])) {
-				return false;
-			}
 		}
 	}
 	return true;
@@ -1233,10 +1240,6 @@ bool RowSortKeysMatch(const vector<Value> &expected_row, const vector<Value> &ac
 		if (!CellsMatchWithTolerance(lv, rv)) {
 			return false;
 		}
-		if (!lv.IsNull() && !rv.IsNull() && IsApproxNumericType(lv.type()) && IsApproxNumericType(rv.type())) {
-			// Subsequent tie-breakers after an approximate numeric key can legally swap under rounding jitter.
-			return true;
-		}
 	}
 	return true;
 }
@@ -1291,6 +1294,39 @@ bool HasLimitClause(const string &sql) {
 	return ContainsWordInsensitive(StringUtil::Lower(sql), "limit");
 }
 
+bool TryStripTrailingLimit100(const string &sql, string &out_sql) {
+	size_t end = sql.size();
+	while (end > 0 && (std::isspace(static_cast<unsigned char>(sql[end - 1])) != 0 || sql[end - 1] == ';')) {
+		end--;
+	}
+	const size_t num_end = end;
+	while (end > 0 && std::isdigit(static_cast<unsigned char>(sql[end - 1])) != 0) {
+		end--;
+	}
+	if (num_end - end != 3 || sql.compare(end, 3, "100") != 0) {
+		return false;
+	}
+	const size_t ws_end = end;
+	while (end > 0 && std::isspace(static_cast<unsigned char>(sql[end - 1])) != 0) {
+		end--;
+	}
+	if (end == ws_end || end < 5) {
+		return false;
+	}
+	const size_t kw_start = end - 5;
+	if (!StringUtil::CIEquals(sql.substr(kw_start, 5), "limit")) {
+		return false;
+	}
+	if (kw_start > 0) {
+		const char prev = sql[kw_start - 1];
+		if (std::isalnum(static_cast<unsigned char>(prev)) != 0 || prev == '_') {
+			return false;
+		}
+	}
+	out_sql = sql.substr(0, kw_start);
+	return true;
+}
+
 void VerifyOrderSpecMonotonicity(const vector<vector<Value>> &rows, const OrderBySpec &spec, int query_nr) {
 	for (idx_t r = 1; r < rows.size(); r++) {
 		const int cmp = CompareRowsForOrderMonotonicity(rows[r - 1], rows[r], spec);
@@ -1299,7 +1335,8 @@ void VerifyOrderSpecMonotonicity(const vector<vector<Value>> &rows, const OrderB
 	}
 }
 
-void CompareTpcdsQueryResults(QueryResult &expected, QueryResult &actual, int query_nr, const string &stmt_sql) {
+void CompareTpcdsQueryResults(Connection &local_oracle_con, QueryResult &expected, QueryResult &actual, int query_nr,
+                              const string &stmt_sql) {
 	INFO("TPC-DS Q" << query_nr);
 	if (expected.HasError()) {
 		INFO("Expected (local) error: " << expected.GetError());
@@ -1353,7 +1390,9 @@ void CompareTpcdsQueryResults(QueryResult &expected, QueryResult &actual, int qu
 
 	// Tie-at-LIMIT boundary check: if a LIMIT 100 query has multiple rows tied on every ORDER BY key at row 99,
 	// different execution orders may legally select a different subset of tied boundary rows while all rows strictly
-	// before the boundary key MUST match 100% cell-for-cell and every sort-key tuple 0..99 MUST match.
+	// before the boundary key MUST match 100% cell-for-cell, every sort-key tuple 0..99 MUST match, and every actual
+	// boundary row MUST uniquely match (1-to-1) a row from the full unlimited single-node boundary tie pool across ALL
+	// columns (sort keys and non-sort payload columns).
 	if (expected_rows.size() == 100 && HasLimitClause(stmt_sql) && has_spec) {
 		VerifyOrderSpecMonotonicity(actual_rows, spec, query_nr);
 		bool sort_keys_match = true;
@@ -1367,8 +1406,8 @@ void CompareTpcdsQueryResults(QueryResult &expected, QueryResult &actual, int qu
 			const auto &boundary_row = expected_rows.back();
 			vector<vector<Value>> exp_strict;
 			vector<vector<Value>> act_strict;
+			vector<vector<Value>> act_boundary;
 			idx_t exp_boundary_cnt = 0;
-			idx_t act_boundary_cnt = 0;
 			for (const auto &row : expected_rows) {
 				if (RowStrictlyBeforeBoundary(row, boundary_row, spec)) {
 					exp_strict.push_back(row);
@@ -1380,10 +1419,10 @@ void CompareTpcdsQueryResults(QueryResult &expected, QueryResult &actual, int qu
 				if (RowStrictlyBeforeBoundary(row, boundary_row, spec)) {
 					act_strict.push_back(row);
 				} else {
-					act_boundary_cnt++;
+					act_boundary.push_back(row);
 				}
 			}
-			if (exp_strict.size() == act_strict.size() && exp_boundary_cnt == act_boundary_cnt &&
+			if (exp_strict.size() == act_strict.size() && exp_boundary_cnt == act_boundary.size() &&
 			    exp_boundary_cnt > 0) {
 				SortRowsCanonically(exp_strict, expected.GetTypes());
 				SortRowsCanonically(act_strict, actual.GetTypes());
@@ -1391,6 +1430,43 @@ void CompareTpcdsQueryResults(QueryResult &expected, QueryResult &actual, int qu
 					for (idx_t c = 0; c < expected.ColumnCount(); c++) {
 						CompareCell(exp_strict[r][c], act_strict[r][c], query_nr, r, c);
 					}
+				}
+
+				string unlimited_sql;
+				INFO("TPC-DS Q" << query_nr << " failed to strip trailing LIMIT 100 for boundary tie verification");
+				REQUIRE(TryStripTrailingLimit100(stmt_sql, unlimited_sql));
+
+				QueryOk(local_oracle_con, "SET duckskein_execution = 'off'");
+				auto unlimited_res = QueryOk(local_oracle_con, unlimited_sql);
+				QueryOk(local_oracle_con, "SET duckskein_execution = 'force'");
+
+				const auto all_oracle_rows = ExtractAllRows(*unlimited_res);
+				vector<vector<Value>> boundary_pool;
+				for (const auto &oracle_row : all_oracle_rows) {
+					if (!RowStrictlyBeforeBoundary(oracle_row, boundary_row, spec) &&
+					    !RowStrictlyBeforeBoundary(boundary_row, oracle_row, spec)) {
+						boundary_pool.push_back(oracle_row);
+					}
+				}
+				REQUIRE(boundary_pool.size() >= act_boundary.size());
+
+				vector<bool> pool_consumed(boundary_pool.size(), false);
+				for (idx_t b = 0; b < act_boundary.size(); b++) {
+					bool matched = false;
+					for (idx_t p = 0; p < boundary_pool.size(); p++) {
+						if (pool_consumed[p]) {
+							continue;
+						}
+						if (SingleRowMatchesWithTolerance(boundary_pool[p], act_boundary[b])) {
+							pool_consumed[p] = true;
+							matched = true;
+							break;
+						}
+					}
+					INFO("TPC-DS Q" << query_nr << " LIMIT 100 boundary row " << b
+					                << " did not match any remaining row in full single-node tie pool (pool_size="
+					                << boundary_pool.size() << ")");
+					REQUIRE(matched);
 				}
 				return;
 			}
@@ -1760,7 +1836,7 @@ void AnalyzeExplainJsonAndAudit(Connection &con, const string &stmt_sql, const s
 				} else if (in_hash > 0 && in_bcast == 0 && (left_hp || right_hp)) {
 					const auto &other = left_hp ? node.children[1] : node.children[0];
 					if (OutlineContainsOp(
-					        other, [](const string &n) { return n == "TABLE_SCAN[duckskein_exchange_source]"; })) {
+					        other, [](const string &n) { return n == "TABLE_SCAN[__duckskein_exchange_source]"; })) {
 						audit.copart_eliminated += 1;
 					}
 				}
@@ -2043,7 +2119,7 @@ TEST_CASE("TPC-DS all 99 queries (Q01-Q99) execute bit-exact across 3 real Worke
 			auto actual = QueryOk(con, stmt);
 			VerifyAndRecordExecutionSummary(*coord_db.instance, "tpcds3", 3, q, prev_query_id, audit);
 
-			CompareTpcdsQueryResults(*expected, *actual, q, stmt);
+			CompareTpcdsQueryResults(con, *expected, *actual, q, stmt);
 			audit.result_rows += static_cast<uint64_t>(actual->RowCount());
 		}
 
@@ -2213,7 +2289,7 @@ TEST_CASE("TPC-DS complex queries (ROLLUP, WINDOW, CTE, INTERSECT, FULL OUTER JO
 			auto actual = QueryOk(con, stmt);
 			VerifyAndRecordExecutionSummary(*coord_db.instance, "tpcds3_spool", 3, q, prev_query_id, audit);
 
-			CompareTpcdsQueryResults(*expected, *actual, q, stmt);
+			CompareTpcdsQueryResults(con, *expected, *actual, q, stmt);
 
 			// Spool segments must be removed once the distributed query finishes.
 			INFO("Checking SHARED_SPOOL cleanup after TPC-DS Q" << q);

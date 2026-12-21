@@ -683,7 +683,7 @@ void AttachParquetTpchViews(Connection &con, const std::filesystem::path &dir) {
 
 bool IsApproxNumericType(const LogicalType &type) {
 	const auto id = type.id();
-	return id == LogicalTypeId::FLOAT || id == LogicalTypeId::DOUBLE || id == LogicalTypeId::DECIMAL;
+	return id == LogicalTypeId::FLOAT || id == LogicalTypeId::DOUBLE;
 }
 
 vector<vector<Value>> ExtractAllRows(QueryResult &res) {

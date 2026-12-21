@@ -370,7 +370,14 @@ PushStatus ExchangeChannel::PushFrame(vector<data_t> frame_bytes, const Interrup
 			// Reserve before mutating queue state so OOM leaves channel accounting untouched.
 			buffer_manager->ReserveMemory(frame_size);
 		}
-		queue.push_back(std::move(frame_bytes));
+		try {
+			queue.push_back(std::move(frame_bytes));
+		} catch (...) {
+			if (buffer_manager && frame_size > 0) {
+				buffer_manager->FreeReservedMemory(frame_size);
+			}
+			throw;
+		}
 		in_flight_bytes += frame_size;
 		total_bytes_exchanged += frame_size;
 		consumers_to_wake.swap(consumer_waiters);

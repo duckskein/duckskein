@@ -129,9 +129,9 @@ bool IsAssociative(const JoinOperatorTreeNode &a, const JoinOperatorTreeNode &b)
 			return b.rejects_nulls_left;
 		}
 		return b.join_type == JoinType::OUTER && a.rejects_nulls_right && b.rejects_nulls_left;
-	case JoinType::SEMI:
-		return b.join_type == JoinType::SEMI && b.rejects_nulls_left;
 	default:
+		// SEMI, ANTI, MARK, and SINGLE drop right-hand columns (or break associativity), per Moerkotte & Neumann
+		// 2013 Table 2.
 		return false;
 	}
 }
@@ -304,6 +304,13 @@ bool IsOperatorConstrained(const Hyperedge &edge) {
 	       !edge.conflict_rules.empty();
 }
 
+// Pure-INNER multi-relation hyperedge (e.g. (t0.a + t1.b) = t2.c) with no CD-C TES expansion or conflict rules.
+// It applies at the unique join step where its final referenced relation enters the join tree.
+bool IsUnconstrainedInnerHyperedge(const Hyperedge &edge) {
+	return edge.join_type == JoinType::INNER && edge.conflict_rules.empty() && edge.tes_left == edge.left_mask &&
+	       edge.tes_right == edge.right_mask && (Popcount64(edge.left_mask) > 1 || Popcount64(edge.right_mask) > 1);
+}
+
 double EstimateJoinRows(JoinType join_type, double left_rows, double right_rows, double selectivity) {
 	const double raw_matches = left_rows * right_rows * selectivity;
 	switch (join_type) {
@@ -438,11 +445,15 @@ void EvaluateJoinStep(const DistributedJoinHypergraph &graph, const DistributedJ
 		if (edge.has_equality && edge.left_key_id != INVALID_JOIN_KEY_ID && edge.right_key_id != INVALID_JOIN_KEY_ID) {
 			const bool direct =
 			    (left_mask & edge.tes_left) == edge.tes_left && (right_mask & edge.tes_right) == edge.tes_right;
-			const uint32_t k_left = direct ? edge.left_key_id : edge.right_key_id;
-			const uint32_t k_right = direct ? edge.right_key_id : edge.left_key_id;
-			const std::pair<uint32_t, uint32_t> key_pair {k_left, k_right};
-			if (std::find(eq_keys.begin(), eq_keys.end(), key_pair) == eq_keys.end()) {
-				eq_keys.push_back(key_pair);
+			const bool inverted =
+			    (left_mask & edge.tes_right) == edge.tes_right && (right_mask & edge.tes_left) == edge.tes_left;
+			if (direct || inverted) {
+				const uint32_t k_left = direct ? edge.left_key_id : edge.right_key_id;
+				const uint32_t k_right = direct ? edge.right_key_id : edge.left_key_id;
+				const std::pair<uint32_t, uint32_t> key_pair {k_left, k_right};
+				if (std::find(eq_keys.begin(), eq_keys.end(), key_pair) == eq_keys.end()) {
+					eq_keys.push_back(key_pair);
+				}
 			}
 		}
 	}
@@ -493,41 +504,49 @@ void EvaluateJoinStep(const DistributedJoinHypergraph &graph, const DistributedJ
 		emit_candidate(DistributedJoinStrategy::CO_LOCATED, DistProperty::Replicated(), 0.0, 0.0, cpu);
 	}
 
-	// 2. Co-located zero-shuffle hash join when inputs are already hash-partitioned on matching join keys.
-	for (const auto &kp : eq_keys) {
-		const bool l_aligned =
-		    left.prop.kind == DistPropertyKind::HASH_PARTITIONED && left.prop.hash_key_id == kp.first;
-		const bool r_aligned =
-		    right.prop.kind == DistPropertyKind::HASH_PARTITIONED && right.prop.hash_key_id == kp.second;
-		const uint32_t out_key = (join_type == JoinType::RIGHT) ? kp.second : kp.first;
-		const DistProperty out_prop = DistProperty::HashPartitioned(out_key);
+	// 2. Co-located zero-shuffle hash join and hash-repartition for equality joins.
+	// JoinType::MARK is excluded because a single NULL key on the RHS affects unmatched LHS rows across all workers.
+	const bool allow_hash_join = !eq_keys.empty() && join_type != JoinType::MARK;
+	if (allow_hash_join) {
+		for (const auto &kp : eq_keys) {
+			const bool l_aligned =
+			    left.prop.kind == DistPropertyKind::HASH_PARTITIONED && left.prop.hash_key_id == kp.first;
+			const bool r_aligned =
+			    right.prop.kind == DistPropertyKind::HASH_PARTITIONED && right.prop.hash_key_id == kp.second;
+			const uint32_t out_key = (join_type == JoinType::RIGHT) ? kp.second : kp.first;
+			const DistProperty out_prop = DistProperty::HashPartitioned(out_key);
 
-		if (l_aligned && r_aligned) {
-			const double busiest_share = std::max(inv_w, out_skew_f_max);
-			const double cpu =
-			    ComputeLocalJoinCpuCost(left.estimated_rows, right.estimated_rows, busiest_share, config);
-			const double skew_risk =
-			    (out_skew_f_max > inv_w) ? (config.skew_penalty_weight * (out_skew_f_max - inv_w) * cpu) : 0.0;
-			emit_candidate(DistributedJoinStrategy::CO_LOCATED, out_prop, 0.0, skew_risk, cpu + skew_risk);
-		} else {
-			// 3. Hash-repartition: only non-aligned side(s) are shuffled across workers.
-			const double raw_shuffled = (l_aligned ? 0.0 : l_bytes) + (r_aligned ? 0.0 : r_bytes);
-			const double step_net = shuffle_frac * raw_shuffled;
-			const double net_cost = step_net * net_unit;
-			double skew_risk = config.skew_penalty_weight * out_skew_f_max * step_net * net_unit;
-			if (out_skew_uncertain && w > 1.0) {
-				skew_risk += 0.05 * net_cost;
+			if (l_aligned && r_aligned) {
+				const double busiest_share = std::max(inv_w, out_skew_f_max);
+				const double cpu =
+				    ComputeLocalJoinCpuCost(left.estimated_rows, right.estimated_rows, busiest_share, config);
+				const double skew_risk =
+				    (out_skew_f_max > inv_w) ? (config.skew_penalty_weight * (out_skew_f_max - inv_w) * cpu) : 0.0;
+				emit_candidate(DistributedJoinStrategy::CO_LOCATED, out_prop, 0.0, skew_risk, cpu + skew_risk);
+			} else {
+				// 3. Hash-repartition: only non-aligned side(s) are shuffled across workers.
+				const double raw_shuffled = (l_aligned ? 0.0 : l_bytes) + (r_aligned ? 0.0 : r_bytes);
+				const double step_net = shuffle_frac * raw_shuffled;
+				const double net_cost = step_net * net_unit;
+				double skew_risk = config.skew_penalty_weight * out_skew_f_max * step_net * net_unit;
+				if (out_skew_uncertain && w > 1.0) {
+					skew_risk += 0.05 * net_cost;
+				}
+				const double busiest_share = std::max(inv_w, out_skew_f_max);
+				const double cpu =
+				    ComputeLocalJoinCpuCost(left.estimated_rows, right.estimated_rows, busiest_share, config);
+				emit_candidate(DistributedJoinStrategy::HASH_REPARTITION, out_prop, step_net, skew_risk,
+				               net_cost + skew_risk + cpu);
 			}
-			const double busiest_share = std::max(inv_w, out_skew_f_max);
-			const double cpu =
-			    ComputeLocalJoinCpuCost(left.estimated_rows, right.estimated_rows, busiest_share, config);
-			emit_candidate(DistributedJoinStrategy::HASH_REPARTITION, out_prop, step_net, skew_risk,
-			               net_cost + skew_risk + cpu);
 		}
 	}
 
+	const double max_broadcast_bytes = static_cast<double>(config.broadcast_threshold_bytes);
+
 	// 4. Broadcast right side (build) to all workers, keeping left probe side in-place and preserving its distribution.
-	if (!both_replicated && DistributedJoinHypergraph::CanBroadcastRight(join_type)) {
+	const bool right_broadcast_allowed =
+	    right.prop.kind == DistPropertyKind::REPLICATED || r_bytes <= max_broadcast_bytes;
+	if (!both_replicated && DistributedJoinHypergraph::CanBroadcastRight(join_type) && right_broadcast_allowed) {
 		const double step_net = (right.prop.kind == DistPropertyKind::REPLICATED || w <= 1.0) ? 0.0 : (w * r_bytes);
 		const double net_cost = step_net * net_unit;
 		const double l_share = (left.prop.kind == DistPropertyKind::REPLICATED) ? 1.0 : inv_w;
@@ -537,7 +556,9 @@ void EvaluateJoinStep(const DistributedJoinHypergraph &graph, const DistributedJ
 	}
 
 	// 5. Broadcast left side (build) to all workers, keeping right probe side in-place (INNER and RIGHT only).
-	if (!both_replicated && DistributedJoinHypergraph::CanBroadcastLeft(join_type)) {
+	const bool left_broadcast_allowed =
+	    left.prop.kind == DistPropertyKind::REPLICATED || l_bytes <= max_broadcast_bytes;
+	if (!both_replicated && DistributedJoinHypergraph::CanBroadcastLeft(join_type) && left_broadcast_allowed) {
 		const double step_net = (left.prop.kind == DistPropertyKind::REPLICATED || w <= 1.0) ? 0.0 : (w * l_bytes);
 		const double net_cost = step_net * net_unit;
 		const double r_share = (right.prop.kind == DistPropertyKind::REPLICATED) ? 1.0 : inv_w;
@@ -546,8 +567,8 @@ void EvaluateJoinStep(const DistributedJoinHypergraph &graph, const DistributedJ
 		emit_candidate(DistributedJoinStrategy::BROADCAST_LEFT, right.prop, step_net, 0.0, net_cost + cpu);
 	}
 
-	// 6. Coordinator gather fallback for non-equality / cross joins (e.g. non-equality FULL OUTER).
-	if (!both_replicated && eq_keys.empty()) {
+	// 6. Coordinator gather fallback for non-equality, cross, and MARK joins (when broadcast exceeds threshold).
+	if (!both_replicated && !allow_hash_join) {
 		const double step_net = (left.prop.kind == DistPropertyKind::REPLICATED ? 0.0 : l_bytes) +
 		                        (right.prop.kind == DistPropertyKind::REPLICATED ? 0.0 : r_bytes);
 		const double net_cost = step_net * net_unit * config.gather_penalty_factor;
@@ -755,6 +776,12 @@ class DistributedDPhypSolver {
 public:
 	DistributedDPhypSolver(const DistributedJoinHypergraph &graph_p, const DistributedJoinOrderConfig &config_p)
 	    : graph(graph_p), config(config_p), num_relations(graph_p.RelationCount()) {
+		constexpr uint64_t STEP_MULTIPLIER = 16ULL;
+		constexpr uint64_t STEP_SLACK = 64ULL;
+		const uint64_t pair_cap = std::min(config.max_csg_cmp_pairs, config.max_dp_pairs);
+		const uint64_t safe_cap =
+		    std::min(pair_cap, (std::numeric_limits<uint64_t>::max() - STEP_SLACK) / STEP_MULTIPLIER);
+		max_enumeration_steps = safe_cap * STEP_MULTIPLIER + STEP_SLACK;
 		PrecomputeNeighborhoodEdges();
 	}
 
@@ -842,6 +869,8 @@ private:
 				const uint32_t v_idx = HighestBitIndex(v);
 				simple_adj[u_idx] |= v;
 				simple_adj[v_idx] |= u;
+			} else if (IsUnconstrainedInnerHyperedge(edge)) {
+				unconstrained_inner_hyperedges.push_back(u | v);
 			} else {
 				complex_edges.push_back({u, v, LowestBit(v)});
 				complex_edges.push_back({v, u, LowestBit(u)});
@@ -865,11 +894,20 @@ private:
 				n_mask |= he.target_min_bit;
 			}
 		}
+		for (uint64_t all_rel : unconstrained_inner_hyperedges) {
+			if ((s & all_rel) != 0ULL) {
+				const uint64_t rem = all_rel & ~s;
+				if (rem != 0ULL && (rem & exclusion) == 0ULL) {
+					n_mask |= LowestBit(rem);
+				}
+			}
+		}
 		return n_mask;
 	}
 
 	bool CheckBudget() const {
-		return csg_cmp_pairs_evaluated < config.max_csg_cmp_pairs && dp_state_transitions < config.max_dp_pairs;
+		return csg_cmp_pairs_evaluated < config.max_csg_cmp_pairs && dp_state_transitions < config.max_dp_pairs &&
+		       enumeration_steps < max_enumeration_steps;
 	}
 
 	// Interesting Distributions pruning: an intermediate subset only needs to preserve HASH_PARTITIONED(k) in its
@@ -951,6 +989,10 @@ private:
 		uint64_t x_cmp = x_base | n_mask;
 		uint64_t remaining = n_mask;
 		while (remaining != 0) {
+			enumeration_steps++;
+			if (!CheckBudget()) {
+				return false;
+			}
 			const uint32_t v = HighestBitIndex(remaining);
 			const uint64_t v_bit = 1ULL << v;
 			remaining ^= v_bit;
@@ -978,6 +1020,7 @@ private:
 			if (sub == 0ULL) {
 				break;
 			}
+			enumeration_steps++;
 			if (!CheckBudget()) {
 				return false;
 			}
@@ -995,6 +1038,10 @@ private:
 			sub = (sub - n_mask) & n_mask;
 			if (sub == 0ULL) {
 				break;
+			}
+			enumeration_steps++;
+			if (!CheckBudget()) {
+				return false;
 			}
 			if (!EnumerateCmpRec(s1, s2 | sub, next_x)) {
 				return false;
@@ -1015,6 +1062,7 @@ private:
 			if (sub == 0ULL) {
 				break;
 			}
+			enumeration_steps++;
 			if (!CheckBudget()) {
 				return false;
 			}
@@ -1032,6 +1080,10 @@ private:
 			sub = (sub - n_mask) & n_mask;
 			if (sub == 0ULL) {
 				break;
+			}
+			enumeration_steps++;
+			if (!CheckBudget()) {
+				return false;
 			}
 			if (!EnumerateCsgRec(s1 | sub, next_x)) {
 				return false;
@@ -1073,31 +1125,58 @@ private:
 			double best_cost = std::numeric_limits<double>::infinity();
 			SubsetFrontier best_frontier;
 
+			auto consider_pair = [&](idx_t i, idx_t j, uint64_t l_mask, uint64_t r_mask,
+			                         const vector<uint32_t> &edges) {
+				SubsetFrontier merged;
+				for (const auto &le : dp_table.at(l_mask)) {
+					for (const auto &re : dp_table.at(r_mask)) {
+						step_candidates.clear();
+						EvaluateJoinStep(graph, config, l_mask, le, r_mask, re, edges, step_candidates);
+						for (auto &cand : step_candidates) {
+							UpsertFrontier(merged, std::move(cand));
+						}
+					}
+				}
+				if (!merged.empty()) {
+					const double c = BestEntryInFrontier(merged).total_cost;
+					if (!found || c < best_cost) {
+						found = true;
+						best_i = i;
+						best_j = j;
+						best_cost = c;
+						best_frontier = std::move(merged);
+					}
+				}
+			};
+
+			// First prefer any constrained/regular hyperedges newly unlocked by previously merged cross-products.
 			for (idx_t i = 0; i < components.size(); i++) {
 				for (idx_t j = i + 1; j < components.size(); j++) {
 					const uint64_t m1 = components[i];
 					const uint64_t m2 = components[j];
-					if (!CrossProductPreservesConstraints(graph, m1, m2)) {
-						continue;
+					auto direct = graph.FindConnectingEdges(m1, m2);
+					if (!direct.empty()) {
+						consider_pair(i, j, m1, m2, direct);
 					}
-					SubsetFrontier merged;
-					for (const auto &le : dp_table.at(m1)) {
-						for (const auto &re : dp_table.at(m2)) {
-							step_candidates.clear();
-							EvaluateJoinStep(graph, config, m1, le, m2, re, no_edges, step_candidates);
-							for (auto &cand : step_candidates) {
-								UpsertFrontier(merged, std::move(cand));
-							}
+					const bool check_rev = direct.empty() || !DistributedJoinHypergraph::IsCommutative(
+					                                             graph.GetHyperedge(direct[0]).join_type);
+					if (check_rev) {
+						auto rev = graph.FindConnectingEdges(m2, m1);
+						if (!rev.empty()) {
+							consider_pair(i, j, m2, m1, rev);
 						}
 					}
-					if (!merged.empty()) {
-						const double c = BestEntryInFrontier(merged).total_cost;
-						if (!found || c < best_cost) {
-							found = true;
-							best_i = i;
-							best_j = j;
-							best_cost = c;
-							best_frontier = std::move(merged);
+				}
+			}
+
+			// Otherwise merge the cheapest TES-compatible cross-product pair so downstream outer edges can unlock.
+			if (!found) {
+				for (idx_t i = 0; i < components.size(); i++) {
+					for (idx_t j = i + 1; j < components.size(); j++) {
+						const uint64_t m1 = components[i];
+						const uint64_t m2 = components[j];
+						if (CrossProductPreservesConstraints(graph, m1, m2)) {
+							consider_pair(i, j, m1, m2, no_edges);
 						}
 					}
 				}
@@ -1118,11 +1197,14 @@ private:
 	const uint32_t num_relations;
 	vector<uint64_t> simple_adj;
 	vector<DirectedNeighborhoodEdge> complex_edges;
+	vector<uint64_t> unconstrained_inner_hyperedges;
 	unordered_map<uint32_t, uint64_t> key_incident_mask;
 	unordered_map<uint64_t, SubsetFrontier> dp_table;
 	vector<PlanEntry> step_candidates;
 	uint64_t csg_cmp_pairs_evaluated = 0;
 	uint64_t dp_state_transitions = 0;
+	uint64_t enumeration_steps = 0;
+	uint64_t max_enumeration_steps = 0;
 };
 
 // Builds a cardinality-only left-deep/greedy single-node join tree (oblivious to distribution, co-partitioning,
@@ -1723,14 +1805,51 @@ unique_ptr<LogicalOperator> RebuildLogicalJoinTree(const DistributedJoinPlanNode
 	}
 
 	unique_ptr<LogicalOperator> result_op;
-	if (combined_conditions.empty()) {
-		if (plan_node.join_type != JoinType::INNER) {
-			ok = false;
-			return nullptr;
+	vector<unique_ptr<Expression>> post_join_filters;
+	if (plan_node.join_type == JoinType::INNER) {
+		const uint64_t combined_mask = left_mask | right_mask;
+		vector<JoinCondition> oriented_conditions;
+		for (auto &cond : combined_conditions) {
+			uint64_t l_mask = 0ULL;
+			uint64_t r_mask = 0ULL;
+			bool cond_valid = false;
+			if (cond.IsComparison()) {
+				cond_valid = ExtractExpressionRelationMask(cond.GetLHS(), table_to_rel, l_mask) &&
+				             ExtractExpressionRelationMask(cond.GetRHS(), table_to_rel, r_mask) &&
+				             (((l_mask | r_mask) & ~combined_mask) == 0ULL);
+			} else {
+				cond_valid = ExtractExpressionRelationMask(cond.GetJoinExpression(), table_to_rel, l_mask) &&
+				             ((l_mask & ~combined_mask) == 0ULL);
+			}
+			if (!cond_valid) {
+				ok = false;
+				return nullptr;
+			}
+			if (cond.IsComparison() && l_mask != 0ULL && r_mask != 0ULL && (l_mask & left_mask) == l_mask &&
+			    (r_mask & right_mask) == r_mask) {
+				oriented_conditions.push_back(std::move(cond));
+			} else if (cond.IsComparison() && l_mask != 0ULL && r_mask != 0ULL && (l_mask & right_mask) == l_mask &&
+			           (r_mask & left_mask) == r_mask) {
+				cond.Swap();
+				oriented_conditions.push_back(std::move(cond));
+			} else {
+				// Pure-INNER multi-relation or non-comparison predicate whose references lie inside combined_mask:
+				// lift it to a LogicalFilter directly above this INNER join.
+				post_join_filters.push_back(JoinCondition::CreateExpression(std::move(cond)));
+			}
 		}
-		result_op = LogicalCrossProduct::Create(std::move(left_op), std::move(right_op));
+		if (oriented_conditions.empty()) {
+			result_op = LogicalCrossProduct::Create(std::move(left_op), std::move(right_op));
+		} else {
+			auto comp_join = make_uniq<LogicalComparisonJoin>(JoinType::INNER);
+			comp_join->children.push_back(std::move(left_op));
+			comp_join->children.push_back(std::move(right_op));
+			comp_join->conditions = std::move(oriented_conditions);
+			result_op = std::move(comp_join);
+		}
 	} else {
-		if (!OrientConditionsForSplit(combined_conditions, left_mask, right_mask, table_to_rel)) {
+		if (combined_conditions.empty() ||
+		    !OrientConditionsForSplit(combined_conditions, left_mask, right_mask, table_to_rel)) {
 			ok = false;
 			return nullptr;
 		}
@@ -1743,6 +1862,13 @@ unique_ptr<LogicalOperator> RebuildLogicalJoinTree(const DistributedJoinPlanNode
 
 	const double clamped_card = std::clamp(plan_node.estimated_rows, 1.0, 1.0e15);
 	result_op->SetEstimatedCardinality(static_cast<idx_t>(clamped_card));
+	if (!post_join_filters.empty()) {
+		auto filter = make_uniq<LogicalFilter>();
+		filter->expressions = std::move(post_join_filters);
+		filter->children.push_back(std::move(result_op));
+		filter->SetEstimatedCardinality(static_cast<idx_t>(clamped_card));
+		result_op = std::move(filter);
+	}
 	return result_op;
 }
 
@@ -1775,17 +1901,51 @@ double DiscountFilteredLeafCardinality(const LogicalOperator &op, double base_ca
 bool TryReorderRegionSlot(ClientContext &context, unique_ptr<LogicalOperator> &slot,
                           optional_ptr<unique_ptr<LogicalOperator>> parent_slot, idx_t child_idx,
                           const unordered_map<TableIndex, const RelationStats *> &stats_by_table,
-                          const CoreSeam8HookOptions &options, bool &any_reordered) {
-	const bool is_filter_inner = IsFilterOverPureInnerJoins(*slot);
-	const bool is_join_root = is_filter_inner || slot->type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT ||
-	                          IsExtractableComparisonJoin(*slot);
+                          const CoreSeam8HookOptions &options, bool &any_reordered);
 
-	if (!is_join_root) {
+void RecurseIntoRebuiltLeaves(ClientContext &context, unique_ptr<LogicalOperator> &cur_slot,
+                              const unordered_set<const LogicalOperator *> &leaf_set,
+                              const unordered_map<TableIndex, const RelationStats *> &stats_by_table,
+                              const CoreSeam8HookOptions &options, bool &any_reordered) {
+	if (leaf_set.find(cur_slot.get()) != leaf_set.end()) {
+		for (idx_t c = 0; c < cur_slot->children.size(); c++) {
+			if (cur_slot->children[c]) {
+				TryReorderRegionSlot(context, cur_slot->children[c], &cur_slot, c, stats_by_table, options,
+				                     any_reordered);
+			}
+		}
+		return;
+	}
+	for (auto &child : cur_slot->children) {
+		if (child) {
+			RecurseIntoRebuiltLeaves(context, child, leaf_set, stats_by_table, options, any_reordered);
+		}
+	}
+}
+
+bool TryReorderRegionSlot(ClientContext &context, unique_ptr<LogicalOperator> &slot,
+                          optional_ptr<unique_ptr<LogicalOperator>> parent_slot, idx_t child_idx,
+                          const unordered_map<TableIndex, const RelationStats *> &stats_by_table,
+                          const CoreSeam8HookOptions &options, bool &any_reordered) {
+	auto recurse_children = [&]() {
 		for (idx_t i = 0; i < slot->children.size(); i++) {
 			if (slot->children[i]) {
 				TryReorderRegionSlot(context, slot->children[i], &slot, i, stats_by_table, options, any_reordered);
 			}
 		}
+	};
+
+	auto decline_and_recurse = [&]() -> bool {
+		recurse_children();
+		return false;
+	};
+
+	const bool is_filter_inner = IsFilterOverPureInnerJoins(*slot);
+	const bool is_join_root = is_filter_inner || slot->type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT ||
+	                          IsExtractableComparisonJoin(*slot);
+
+	if (!is_join_root) {
+		recurse_children();
 		return true;
 	}
 
@@ -1800,17 +1960,12 @@ bool TryReorderRegionSlot(ClientContext &context, unique_ptr<LogicalOperator> &s
 	bool has_non_inner = false;
 	TreeBuildResult tree_build;
 	if (!ExtractJoinTreeStructure(*join_root, region, has_non_inner, tree_build)) {
-		return false;
+		return decline_and_recurse();
 	}
 
 	const uint32_t num_leaves = static_cast<uint32_t>(region.leaf_ptrs.size());
 	if (num_leaves < options.min_relations_to_reorder) {
-		for (idx_t i = 0; i < slot->children.size(); i++) {
-			if (slot->children[i]) {
-				TryReorderRegionSlot(context, slot->children[i], &slot, i, stats_by_table, options, any_reordered);
-			}
-		}
-		return false;
+		return decline_and_recurse();
 	}
 
 	// Register base relations with exact RelationStats cardinalities from NativeJoinPlanningView.
@@ -1967,30 +2122,25 @@ bool TryReorderRegionSlot(ClientContext &context, unique_ptr<LogicalOperator> &s
 			}
 		}
 	} else {
-		if (region.top_filter != nullptr) {
-			return false;
-		}
 		// General join tree (INNER, LEFT, RIGHT, OUTER, SEMI, ANTI): populate metadata and run CD-C SES -> TES.
 		idx_t cursor = 0;
 		uint64_t full_mask = 0ULL;
-		if (!PopulateTreeNodeMetadata(*tree_build.tree_node, tree_build.post_order_joins, cursor, region, key_equiv,
+		if (region.top_filter != nullptr ||
+		    !PopulateTreeNodeMetadata(*tree_build.tree_node, tree_build.post_order_joins, cursor, region, key_equiv,
 		                              stats_by_table, full_mask)) {
-			return false;
+			return decline_and_recurse();
 		}
 		vector<Hyperedge> cdc_edges;
 		CollectTreeOperators(*tree_build.tree_node, region.hypergraph.AllRelationsMask(), cdc_edges);
 		if (cdc_edges.size() != tree_build.post_order_joins.size()) {
-			return false;
+			return decline_and_recurse();
 		}
 		for (idx_t i = 0; i < cdc_edges.size(); i++) {
-			auto *join = tree_build.post_order_joins[i];
-			if (!join) {
-				// Pure cross product node carries no join condition; DPhyp/greedy reconnects if needed.
-				continue;
-			}
+			// Preserve LOGICAL_CROSS_PRODUCT nodes (join == nullptr) as explicit INNER cross-product hyperedges
+			// so outer-join CD-C TES constraints spanning cross-joined leaves remain directly solvable.
 			region.hypergraph.AddHyperedge(std::move(cdc_edges[i]));
 			ExtractedEdgeSource src;
-			src.source_join = join;
+			src.source_join = tree_build.post_order_joins[i];
 			region.edge_sources.push_back(std::move(src));
 		}
 	}
@@ -1999,11 +2149,13 @@ bool TryReorderRegionSlot(ClientContext &context, unique_ptr<LogicalOperator> &s
 	solver_config.worker_count = options.available_workers;
 	auto dphyp_result = DistributedHypergraphJoinOptimizer::Solve(region.hypergraph, solver_config);
 	if (!dphyp_result.root || dphyp_result.root->subset_mask != region.hypergraph.AllRelationsMask()) {
-		return false;
+		return decline_and_recurse();
 	}
 
-	// Phase 2: move ownership of leaves and join conditions, reconstruct, and verify column bindings.
+	// Phase 2 (transactional): snapshot slot before moving leaves/conditions so any validation failure rolls back
+	// without leaving moved-from conditions or nullptr children in the parent plan.
 	auto old_bindings = slot->GetColumnBindings();
+	auto backup_slot = slot->Copy(context);
 
 	for (auto &src : region.edge_sources) {
 		if (src.source_join != nullptr) {
@@ -2029,55 +2181,50 @@ bool TryReorderRegionSlot(ClientContext &context, unique_ptr<LogicalOperator> &s
 	}
 
 	unordered_map<const LogicalOperator *, uint32_t> ptr_to_rel;
+	unordered_set<const LogicalOperator *> leaf_ptr_set;
 	for (uint32_t i = 0; i < num_leaves; i++) {
 		ptr_to_rel.emplace(region.leaf_ptrs[i], i);
+		leaf_ptr_set.insert(region.leaf_ptrs[i]);
 	}
 	vector<unique_ptr<LogicalOperator>> owned_leaves(num_leaves);
 	DetachLeavesFromSubtree(slot, ptr_to_rel, owned_leaves);
 
-	for (auto &leaf_op : owned_leaves) {
-		if (!leaf_op) {
-			return false;
-		}
-		for (idx_t c = 0; c < leaf_op->children.size(); c++) {
-			if (leaf_op->children[c]) {
-				TryReorderRegionSlot(context, leaf_op->children[c], &leaf_op, c, stats_by_table, options,
-				                     any_reordered);
-			}
-		}
+	bool phase2_valid = true;
+	for (const auto &leaf_op : owned_leaves) {
+		phase2_valid = phase2_valid && (leaf_op != nullptr);
 	}
-
-	bool rebuild_ok = true;
+	bool rebuild_ok = phase2_valid;
 	auto rebuilt =
 	    RebuildLogicalJoinTree(*dphyp_result.root, owned_leaves, region.edge_sources, region.table_to_rel, rebuild_ok);
-	if (!rebuild_ok || !rebuilt) {
-		return false;
-	}
-	for (const auto &src : region.edge_sources) {
-		if (!src.consumed) {
-			return false;
+	phase2_valid = rebuild_ok && rebuilt != nullptr;
+	if (phase2_valid) {
+		for (const auto &src : region.edge_sources) {
+			phase2_valid = phase2_valid && src.consumed;
 		}
 	}
-
-	if (!residual_exprs.empty()) {
+	if (phase2_valid && !residual_exprs.empty()) {
 		auto filter = make_uniq<LogicalFilter>();
 		filter->expressions = std::move(residual_exprs);
 		filter->children.push_back(std::move(rebuilt));
 		rebuilt = std::move(filter);
 	}
-
-	auto new_bindings = rebuilt->GetColumnBindings();
-	column_binding_set_t new_binding_set(new_bindings.begin(), new_bindings.end());
-	for (const auto &b : old_bindings) {
-		if (new_binding_set.find(b) == new_binding_set.end()) {
-			return false;
+	if (phase2_valid) {
+		auto new_bindings = rebuilt->GetColumnBindings();
+		column_binding_set_t new_binding_set(new_bindings.begin(), new_bindings.end());
+		for (const auto &b : old_bindings) {
+			phase2_valid = phase2_valid && (new_binding_set.find(b) != new_binding_set.end());
+		}
+		if (!parent_slot && new_bindings != old_bindings) {
+			phase2_valid = false;
 		}
 	}
-	if (!parent_slot && new_bindings != old_bindings) {
-		return false;
+	if (!phase2_valid) {
+		slot = std::move(backup_slot);
+		return decline_and_recurse();
 	}
 
 	slot = std::move(rebuilt);
+	backup_slot.reset();
 	if (parent_slot) {
 		ColumnBindingRewrite::ApplyToChild(*parent_slot, child_idx, std::move(old_bindings), BindingReplacementGraph());
 	}
@@ -2085,6 +2232,7 @@ bool TryReorderRegionSlot(ClientContext &context, unique_ptr<LogicalOperator> &s
 	if (options.on_plan_accepted) {
 		options.on_plan_accepted(dphyp_result);
 	}
+	RecurseIntoRebuiltLeaves(context, slot, leaf_ptr_set, stats_by_table, options, any_reordered);
 	return true;
 }
 
@@ -2332,13 +2480,17 @@ bool DistributedJoinHypergraph::CanReorderEdge(const Hyperedge &edge, uint64_t s
 	if (s1 == 0ULL || s2 == 0ULL || (s1 & s2) != 0ULL || ((s1 | s2) & ~all_mask) != 0ULL) {
 		return false;
 	}
+	const uint64_t combined = s1 | s2;
+	if (IsUnconstrainedInnerHyperedge(edge)) {
+		const uint64_t all_rel = edge.left_mask | edge.right_mask;
+		return (combined & all_rel) == all_rel && (s1 & all_rel) != 0ULL && (s2 & all_rel) != 0ULL;
+	}
 	const bool direct = (s1 & edge.tes_left) == edge.tes_left && (s2 & edge.tes_right) == edge.tes_right;
 	const bool inverted = IsCommutative(edge.join_type) && (s1 & edge.tes_right) == edge.tes_right &&
 	                      (s2 & edge.tes_left) == edge.tes_left;
 	if (!direct && !inverted) {
 		return false;
 	}
-	const uint64_t combined = s1 | s2;
 	for (const auto &rule : edge.conflict_rules) {
 		if ((combined & rule.trigger) != 0ULL && (combined & rule.requirement) != rule.requirement) {
 			return false;
@@ -2405,6 +2557,10 @@ void DistributedJoinOrderConfig::Validate() const {
 	if (worker_count == 0) {
 		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "INVALID_WORKER_COUNT",
 		                    "DistributedJoinOrderConfig.worker_count must be >= 1");
+	}
+	if (broadcast_threshold_bytes == 0) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "INVALID_BROADCAST_THRESHOLD",
+		                    "DistributedJoinOrderConfig.broadcast_threshold_bytes must be >= 1");
 	}
 	if (max_dp_relations == 0 || max_dp_relations > MAX_HYPERGRAPH_RELATIONS) {
 		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "INVALID_MAX_DP_RELATIONS",
@@ -2504,75 +2660,79 @@ join_order_replacement_hook_t BuildCoreSeam8JoinOrderHook(CoreSeam8HookOptions o
 	options.optimizer_config.Validate();
 	return [options = std::move(options)](ClientContext &context, Optimizer &,
 	                                      const NativeJoinPlanningView &view) -> JoinOrderReplacementResult {
-		if (!view.root || view.truncated_by_depth_limit) {
-			return JoinOrderReplacementResult::Decline();
-		}
-
-		CoreSeam8HookOptions effective_options = options;
-		if (effective_options.worker_count_provider) {
-			const uint64_t live_workers = effective_options.worker_count_provider(context);
-			effective_options.available_workers = live_workers;
-			if (live_workers >= 2) {
-				effective_options.optimizer_config.worker_count = live_workers;
+		try {
+			if (!view.root || view.truncated_by_depth_limit) {
+				return JoinOrderReplacementResult::Decline();
 			}
-		}
-		if (effective_options.available_workers < 2) {
-			return JoinOrderReplacementResult::Decline();
-		}
 
-		ExecutionMode mode = ExecutionMode::AUTO;
-		if (effective_options.execution_mode_override.has_value()) {
-			mode = *effective_options.execution_mode_override;
-		} else {
-			Value val;
-			if (context.TryGetCurrentSetting("duckskein_execution", val) && !val.IsNull()) {
-				mode = ParseExecutionMode(val.ToString());
-			}
-		}
-		if (mode == ExecutionMode::OFF) {
-			return JoinOrderReplacementResult::Decline();
-		}
-
-		// Fast-decline queries without any qualifying reorderable region before cloning view.root.
-		bool has_qualifying_region = false;
-		unordered_map<TableIndex, const RelationStats *> stats_by_table;
-		for (const auto &region : view.regions) {
-			if (region.is_reorderable && region.relations.size() >= effective_options.min_relations_to_reorder) {
-				has_qualifying_region = true;
-			}
-			for (const auto &rel : region.relations) {
-				if (rel.table_index.IsValid() && rel.stats.stats_initialized) {
-					stats_by_table[rel.table_index] = &rel.stats;
+			CoreSeam8HookOptions effective_options = options;
+			if (effective_options.worker_count_provider) {
+				const uint64_t live_workers = effective_options.worker_count_provider(context);
+				effective_options.available_workers = live_workers;
+				if (live_workers >= 2) {
+					effective_options.optimizer_config.worker_count = live_workers;
 				}
 			}
-		}
-		if (!has_qualifying_region) {
+			if (effective_options.available_workers < 2) {
+				return JoinOrderReplacementResult::Decline();
+			}
+
+			ExecutionMode mode = ExecutionMode::AUTO;
+			if (effective_options.execution_mode_override.has_value()) {
+				mode = *effective_options.execution_mode_override;
+			} else {
+				Value val;
+				if (context.TryGetCurrentSetting("duckskein_execution", val) && !val.IsNull()) {
+					mode = ParseExecutionMode(val.ToString());
+				}
+			}
+			if (mode == ExecutionMode::OFF) {
+				return JoinOrderReplacementResult::Decline();
+			}
+
+			// Fast-decline queries without any qualifying reorderable region before cloning view.root.
+			bool has_qualifying_region = false;
+			unordered_map<TableIndex, const RelationStats *> stats_by_table;
+			for (const auto &region : view.regions) {
+				if (region.is_reorderable && region.relations.size() >= effective_options.min_relations_to_reorder) {
+					has_qualifying_region = true;
+				}
+				for (const auto &rel : region.relations) {
+					if (rel.table_index.IsValid() && rel.stats.stats_initialized) {
+						stats_by_table[rel.table_index] = &rel.stats;
+					}
+				}
+			}
+			if (!has_qualifying_region) {
+				return JoinOrderReplacementResult::Decline();
+			}
+
+			auto plan_copy = view.root->Copy(context);
+			// LogicalExplain::Serialize does not round-trip ProfilerPrintFormat or cached plan strings;
+			// preserve them explicitly so EXPLAIN (FORMAT duckskein | duckskein_json) retains its format.
+			if (view.root->type == LogicalOperatorType::LOGICAL_EXPLAIN &&
+			    plan_copy->type == LogicalOperatorType::LOGICAL_EXPLAIN) {
+				const auto &src_ex = view.root->Cast<LogicalExplain>();
+				auto &dst_ex = plan_copy->Cast<LogicalExplain>();
+				dst_ex.explain_type = src_ex.explain_type;
+				dst_ex.format = src_ex.format;
+				dst_ex.physical_plan = src_ex.physical_plan;
+				dst_ex.logical_plan_unopt = src_ex.logical_plan_unopt;
+				dst_ex.logical_plan_opt = src_ex.logical_plan_opt;
+				dst_ex.sql_output_names = src_ex.sql_output_names;
+				dst_ex.allow_unsupported_sql = src_ex.allow_unsupported_sql;
+			}
+			bool any_reordered = false;
+			TryReorderRegionSlot(context, plan_copy, nullptr, 0, stats_by_table, effective_options, any_reordered);
+			if (!any_reordered) {
+				return JoinOrderReplacementResult::Decline();
+			}
+
+			plan_copy->ResolveOperatorTypes();
+			return JoinOrderReplacementResult::Accept(std::move(plan_copy));
+		} catch (const std::exception &) {
 			return JoinOrderReplacementResult::Decline();
 		}
-
-		auto plan_copy = view.root->Copy(context);
-		// LogicalExplain::Serialize does not round-trip ProfilerPrintFormat or cached plan strings;
-		// preserve them explicitly so EXPLAIN (FORMAT duckskein | duckskein_json) retains its format.
-		if (view.root->type == LogicalOperatorType::LOGICAL_EXPLAIN &&
-		    plan_copy->type == LogicalOperatorType::LOGICAL_EXPLAIN) {
-			const auto &src_ex = view.root->Cast<LogicalExplain>();
-			auto &dst_ex = plan_copy->Cast<LogicalExplain>();
-			dst_ex.explain_type = src_ex.explain_type;
-			dst_ex.format = src_ex.format;
-			dst_ex.physical_plan = src_ex.physical_plan;
-			dst_ex.logical_plan_unopt = src_ex.logical_plan_unopt;
-			dst_ex.logical_plan_opt = src_ex.logical_plan_opt;
-			dst_ex.sql_output_names = src_ex.sql_output_names;
-			dst_ex.allow_unsupported_sql = src_ex.allow_unsupported_sql;
-		}
-		bool any_reordered = false;
-		TryReorderRegionSlot(context, plan_copy, nullptr, 0, stats_by_table, effective_options, any_reordered);
-		if (!any_reordered) {
-			return JoinOrderReplacementResult::Decline();
-		}
-
-		plan_copy->ResolveOperatorTypes();
-		return JoinOrderReplacementResult::Accept(std::move(plan_copy));
 	};
 }
 

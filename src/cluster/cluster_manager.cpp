@@ -477,7 +477,10 @@ void LocalClusterManager::ReleaseActiveWorkerQuery() {
 		if (active_query_count == 0 && worker_state == WorkerServiceState::DRAINING) {
 			worker_state = WorkerServiceState::STOPPED;
 			worker_session_id.clear();
-			stop_copy = service_stop_hook;
+			// Defer service_stop_hook to an active StopWorker waiter so a Worker RPC thread does not race or self-join.
+			if (active_drain_waiters == 0) {
+				stop_copy = service_stop_hook;
+			}
 			drain_cv.notify_all();
 		}
 	}
@@ -593,7 +596,9 @@ WorkerServiceStatus LocalClusterManager::StopWorker(bool drain, uint64_t wait_ms
 	} else {
 		worker_state = WorkerServiceState::DRAINING;
 		if (active_query_count > 0 && wait_ms > 0) {
+			active_drain_waiters++;
 			drain_cv.wait_for(guard, std::chrono::milliseconds(wait_ms), [this]() { return active_query_count == 0; });
+			active_drain_waiters--;
 		}
 		if (active_query_count == 0) {
 			worker_state = WorkerServiceState::STOPPED;

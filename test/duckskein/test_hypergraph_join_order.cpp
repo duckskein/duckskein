@@ -12,14 +12,20 @@
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/optimizer/optimizer_extension.hpp"
+#include "duckdb/parser/parser.hpp"
 #include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
+#include "duckdb/planner/operator/logical_set_operation.hpp"
+#include "duckdb/planner/planner.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <functional>
 #include <limits>
 #include <set>
+#include <stdexcept>
 
 using namespace duckdb;
 using namespace duckdb::duckskein;
@@ -1540,6 +1546,615 @@ TEST_CASE("Core Seam #8 live DuckDB integration via BuildCoreSeam8JoinOrderHook"
 			g_bad.AddHyperedge(std::move(e1));
 			REQUIRE_THROWS_WITH(DistributedHypergraphJoinOptimizer::CompareWithSingleNodeOrder(g_bad, {}),
 			                    Catch::Matchers::Contains("UNSATISFIABLE_HYPERGRAPH_CONSTRAINTS"));
+		}
+	}
+}
+
+TEST_CASE("DPhyp adversarial hardening regressions (C-2-1 through C-2-6)",
+          "[duckskein][optimizer][hypergraph][hardening]") {
+	auto collect_applied_edges = [](const DistributedJoinPlanNode &node, vector<uint32_t> &out) {
+		std::function<void(const DistributedJoinPlanNode &)> visit = [&](const DistributedJoinPlanNode &cur) {
+			if (cur.is_leaf) {
+				return;
+			}
+			for (uint32_t eid : cur.applied_edge_ids) {
+				out.push_back(eid);
+			}
+			visit(*cur.left);
+			visit(*cur.right);
+		};
+		visit(node);
+	};
+
+	SECTION("C-2-1: IsAssociative(SEMI, SEMI) is false in direct Solve() and live SQL") {
+		// Direct Solve() on R0 SEMI (R1 SEMI R2) with R0/R1 tiny and R2 huge:
+		// (R0 SEMI R1) SEMI R2 MUST NEVER be emitted because R0 SEMI R1 drops R1's columns.
+		DistributedJoinHypergraph g;
+		g.AddRelation(MakeRel(50.0, 32.0));       // 0: R0 (small)
+		g.AddRelation(MakeRel(10.0, 32.0));       // 1: R1 (tiny)
+		g.AddRelation(MakeRel(10000000.0, 64.0)); // 2: R2 (huge)
+		auto r1_semi_r2 = JoinOperatorTreeNode::MakeJoin(JoinType::SEMI, JoinOperatorTreeNode::MakeLeaf(1),
+		                                                 JoinOperatorTreeNode::MakeLeaf(2), Bit(1), Bit(2), 2, 2, 1e-4,
+		                                                 true, true, true);
+		auto root_semi =
+		    JoinOperatorTreeNode::MakeJoin(JoinType::SEMI, JoinOperatorTreeNode::MakeLeaf(0), std::move(r1_semi_r2),
+		                                   Bit(0), Bit(1), 1, 1, 1e-2, true, true, true);
+		auto edge_ids = g.AddEdgesFromOperatorTree(*root_semi);
+		REQUIRE(edge_ids.size() == 2);
+		const auto &outer_semi = g.GetHyperedge(edge_ids[1]);
+		REQUIRE(outer_semi.tes_left == Bit(0));
+		REQUIRE(outer_semi.tes_right == (Bit(1) | Bit(2)));
+		REQUIRE(g.FindConnectingEdges(Bit(0), Bit(1)).empty());
+
+		auto plan = DistributedHypergraphJoinOptimizer::Solve(g);
+		REQUIRE(plan.search_mode == "EXACT_DPHYP");
+		RequireValidFullPlan(*plan.root, 3);
+		REQUIRE_FALSE(ContainsSubset(*plan.root, Bit(0) | Bit(1)));
+		REQUIRE(ContainsSubset(*plan.root, Bit(1) | Bit(2)));
+		REQUIRE(plan.root->join_type == JoinType::SEMI);
+		REQUIRE(plan.root->left->subset_mask == Bit(0));
+		REQUIRE(plan.root->right->subset_mask == (Bit(1) | Bit(2)));
+
+		// Live SQL tests (disabled projection_pullup AND default-optimizer derived-table PullUpNonColrefProjection).
+		DuckDB base_db(nullptr);
+		Connection base_con(base_db);
+		DuckDB hooked_db(nullptr);
+		Connection hooked_con(hooked_db);
+		{
+			ExtensionLoader loader(*hooked_db.instance, "duckskein");
+			DuckskeinExtension ext;
+			ext.Load(loader);
+		}
+		auto setup_semi_tables = [](Connection &con) {
+			QueryOk(con, "CREATE TABLE r0 AS SELECT i::BIGINT AS a, (i % 20)::BIGINT AS c FROM range(1, 30) t(i)");
+			QueryOk(con, "CREATE TABLE r3 AS SELECT i::BIGINT AS c FROM range(0, 25) t(i)");
+			QueryOk(con, "CREATE TABLE r1 AS SELECT i::BIGINT AS a, (i * 10)::BIGINT AS b FROM range(1, 12) t(i)");
+			QueryOk(con, "CREATE TABLE r2 AS SELECT (CASE WHEN i <= 5 THEN i * 10 ELSE 10000 + i END)::BIGINT AS b "
+			             "FROM range(1, 2000) t(i)");
+		};
+		setup_semi_tables(base_con);
+		setup_semi_tables(hooked_con);
+
+		auto accepts = make_shared_ptr<std::atomic<idx_t>>(0);
+		CoreSeam8HookOptions opts;
+		opts.available_workers = 4;
+		opts.execution_mode_override = ExecutionMode::FORCE;
+		opts.on_plan_accepted = [accepts](const DPhypPlanResult &) {
+			accepts->fetch_add(1);
+		};
+		DistributedOptimizer::InstallJoinOrderHook(DBConfig::GetConfig(*hooked_db.instance),
+		                                           BuildCoreSeam8JoinOrderHook(opts));
+
+		// Case 1: disabled projection_pullup exposes SEMI JOIN (r1 SEMI JOIN r2) directly to Core Seam #8.
+		const string semi_sql = "SELECT r0.a FROM (r0 JOIN r3 ON r0.c = r3.c) "
+		                        "SEMI JOIN (r1 SEMI JOIN r2 ON r1.b = r2.b) ON r0.a = r1.a ORDER BY r0.a";
+		auto expected_semi = QueryOk(base_con, semi_sql);
+		QueryOk(hooked_con, "SET disabled_optimizers = 'projection_pullup'");
+		accepts->store(0);
+		auto actual_semi = QueryOk(hooked_con, semi_sql);
+		REQUIRE(accepts->load() >= 1);
+		REQUIRE(actual_semi->Equals(*expected_semi, true));
+		QueryOk(hooked_con, "RESET disabled_optimizers");
+
+		// Case 2: default optimizers with derived-table non-colref expression (coalesce) wrapping SEMI JOIN
+		// (r1 SEMI JOIN r2) inside an outer join: ProjectionPullup::PullUpNonColrefProjection pulls the projection
+		// above the outer join without visiting the SEMI JOIN RHS barrier, exposing SEMI(SEMI) directly to Seam #8!
+		QueryOk(base_con, "CREATE TABLE r4 AS SELECT i::BIGINT AS a, (i * 3)::BIGINT AS v FROM range(1, 20) t(i)");
+		QueryOk(hooked_con, "CREATE TABLE r4 AS SELECT i::BIGINT AS a, (i * 3)::BIGINT AS v FROM range(1, 20) t(i)");
+		const string derived_semi_sql = "SELECT sub.a, sub.a_nz, r4.v FROM ("
+		                                "  SELECT r0.a, coalesce(r0.a, 0) AS a_nz FROM (r0 JOIN r3 ON r0.c = r3.c) "
+		                                "  SEMI JOIN (r1 SEMI JOIN r2 ON r1.b = r2.b) ON r0.a = r1.a"
+		                                ") sub JOIN r4 ON sub.a = r4.a ORDER BY sub.a";
+		auto expected_derived = QueryOk(base_con, derived_semi_sql);
+		accepts->store(0);
+		auto actual_derived = QueryOk(hooked_con, derived_semi_sql);
+		REQUIRE(accepts->load() >= 1);
+		REQUIRE(actual_derived->Equals(*expected_derived, true));
+	}
+
+	SECTION("C-2-2: Cross-product combined with LEFT/RIGHT/FULL OUTER joins solves cleanly and hook catches errors") {
+		// Direct Solve() on disconnected relations feeding a constrained LEFT/RIGHT outer hyperedge
+		// (exercises CombineDisconnectedComponents retrying FindConnectingEdges after cross-product merge).
+		{
+			DistributedJoinHypergraph g_left;
+			g_left.AddRelation(MakeRel(200.0, 16.0)); // 0
+			g_left.AddRelation(MakeRel(100.0, 16.0)); // 1
+			g_left.AddRelation(MakeRel(500.0, 16.0)); // 2
+			g_left.AddHyperedge(MakeEdge(Bit(0) | Bit(1), Bit(2), JoinType::LEFT, 1, 1, 0.1));
+			auto plan_left = DistributedHypergraphJoinOptimizer::Solve(g_left);
+			REQUIRE(plan_left.search_mode == "EXACT_DPHYP");
+			RequireValidFullPlan(*plan_left.root, 3);
+			REQUIRE(ContainsSubset(*plan_left.root, Bit(0) | Bit(1)));
+			REQUIRE(plan_left.root->join_type == JoinType::LEFT);
+
+			DistributedJoinHypergraph g_right;
+			g_right.AddRelation(MakeRel(200.0, 16.0)); // 0
+			g_right.AddRelation(MakeRel(100.0, 16.0)); // 1
+			g_right.AddRelation(MakeRel(500.0, 16.0)); // 2
+			g_right.AddRelation(MakeRel(50.0, 16.0));  // 3
+			g_right.AddHyperedge(MakeEdge(Bit(0) | Bit(1), Bit(2), JoinType::RIGHT, 1, 1, 0.1));
+			g_right.AddHyperedge(MakeEdge(Bit(2), Bit(3), JoinType::INNER, 2, 2, 0.1));
+			auto plan_right = DistributedHypergraphJoinOptimizer::Solve(g_right);
+			REQUIRE(plan_right.search_mode == "EXACT_DPHYP");
+			RequireValidFullPlan(*plan_right.root, 4);
+			REQUIRE(ContainsSubset(*plan_right.root, Bit(0) | Bit(1)));
+		}
+
+		// All 4 live default-optimizer SQL queries combining CROSS JOIN with LEFT/RIGHT/FULL OUTER JOIN.
+		DuckDB base_db(nullptr);
+		Connection base_con(base_db);
+		DuckDB hooked_db(nullptr);
+		Connection hooked_con(hooked_db);
+		{
+			ExtensionLoader loader(*hooked_db.instance, "duckskein");
+			DuckskeinExtension ext;
+			ext.Load(loader);
+		}
+		auto setup_cross_outer = [](Connection &con) {
+			QueryOk(con, "CREATE TABLE t0 AS SELECT i::BIGINT AS a FROM range(1, 6) t(i)");
+			QueryOk(con, "CREATE TABLE t1 AS SELECT i::BIGINT AS a, (i * 2)::BIGINT AS b FROM range(1, 5) t(i)");
+			QueryOk(con, "CREATE TABLE t2 AS SELECT (i % 7)::BIGINT AS a, ((i % 4) * 2)::BIGINT AS b, "
+			             "(i * 10)::BIGINT AS c FROM range(1, 9) t(i)");
+			QueryOk(con, "CREATE TABLE t3 AS SELECT (i * 10)::BIGINT AS c, (i + 100)::BIGINT AS d "
+			             "FROM range(1, 7) t(i)");
+			QueryOk(con, "CREATE TABLE t4 AS SELECT (i + 100)::BIGINT AS d, (i * 1000)::BIGINT AS z "
+			             "FROM range(1, 6) t(i)");
+		};
+		setup_cross_outer(base_con);
+		setup_cross_outer(hooked_con);
+
+		auto accepts = make_shared_ptr<std::atomic<idx_t>>(0);
+		CoreSeam8HookOptions opts;
+		opts.available_workers = 4;
+		opts.execution_mode_override = ExecutionMode::FORCE;
+		opts.on_plan_accepted = [accepts](const DPhypPlanResult &) {
+			accepts->fetch_add(1);
+		};
+		DistributedOptimizer::InstallJoinOrderHook(DBConfig::GetConfig(*hooked_db.instance),
+		                                           BuildCoreSeam8JoinOrderHook(opts));
+
+		const vector<std::pair<string, bool>> queries = {
+		    {"SELECT t0.a, t1.b, t2.c FROM (t0 CROSS JOIN t1) LEFT JOIN t2 ON t0.a = t2.a AND t1.b = t2.b "
+		     "ORDER BY ALL",
+		     true},
+		    // Plain t0 LEFT JOIN (t1 CROSS JOIN t2) splits into two 2-relation regions in NativeJoinPlanningView
+		    // (so hook fast-declines at min_relations_to_reorder = 3); verify exact parity AND test with +JOIN t3
+		    // so the hook accepts and solves t1 CROSS JOIN t2 on the RHS of LEFT JOIN directly!
+		    {"SELECT t0.a, t1.b, t2.c FROM t0 LEFT JOIN (t1 CROSS JOIN t2) ON t0.a = t1.a ORDER BY ALL", false},
+		    {"SELECT t0.a, t1.b, t2.c, t3.d FROM t0 LEFT JOIN (t1 CROSS JOIN t2) ON t0.a = t1.a "
+		     "JOIN t3 ON t0.a = t3.c ORDER BY ALL",
+		     true},
+		    {"SELECT t0.a, t1.b, t2.c, t3.d, t4.z FROM (t0 CROSS JOIN t1) "
+		     "RIGHT JOIN t2 ON t0.a = t2.a AND t1.b = t2.b "
+		     "JOIN t3 ON t2.c = t3.c JOIN t4 ON t3.d = t4.d ORDER BY ALL",
+		     true},
+		    {"SELECT t0.a, t1.b, t2.c, t3.d, t4.z FROM (t0 CROSS JOIN t1) "
+		     "FULL OUTER JOIN t2 ON t0.a = t2.a "
+		     "JOIN t3 ON t2.c = t3.c JOIN t4 ON t3.d = t4.d ORDER BY ALL",
+		     true},
+		};
+		for (const auto &entry : queries) {
+			INFO("C-2-2 SQL: " << entry.first);
+			auto expected = QueryOk(base_con, entry.first);
+			accepts->store(0);
+			auto actual = QueryOk(hooked_con, entry.first);
+			if (entry.second) {
+				REQUIRE(accepts->load() >= 1);
+			}
+			REQUIRE(actual->Equals(*expected, true));
+		}
+
+		// Defensive hook catch: an unexpected exception inside the hook declines cleanly without aborting SQL.
+		DuckDB err_db(nullptr);
+		Connection err_con(err_db);
+		setup_cross_outer(err_con);
+		CoreSeam8HookOptions err_opts;
+		err_opts.execution_mode_override = ExecutionMode::FORCE;
+		err_opts.worker_count_provider = [](ClientContext &) -> uint64_t {
+			throw std::runtime_error("simulated transient cluster telemetry error");
+		};
+		DistributedOptimizer::InstallJoinOrderHook(DBConfig::GetConfig(*err_db.instance),
+		                                           BuildCoreSeam8JoinOrderHook(std::move(err_opts)));
+		const string fallback_sql = "SELECT t0.a, t1.b, t2.c FROM t0 JOIN t1 ON t0.a = t1.a "
+		                            "JOIN t2 ON t1.b = t2.b ORDER BY ALL";
+		auto expected_fb = QueryOk(base_con, fallback_sql);
+		auto actual_fb = QueryOk(err_con, fallback_sql);
+		REQUIRE(actual_fb->Equals(*expected_fb, true));
+	}
+
+	SECTION("C-2-3a: Pure-INNER multi-relation hyperedges are never dropped in Solve(), Greedy, or live SQL") {
+		// Direct Solve() on e0={0}-{2}, e1={1}-{2}, e2={0,1}-{2}: all 3 edge IDs MUST appear exactly once.
+		{
+			DistributedJoinHypergraph g;
+			g.AddRelation(MakeRel(10000.0, 32.0)); // 0
+			g.AddRelation(MakeRel(5.0, 32.0));     // 1
+			g.AddRelation(MakeRel(5.0, 32.0));     // 2
+			g.AddHyperedge(MakeEdge(Bit(0), Bit(2), JoinType::INNER, 1, 1, 0.1));
+			g.AddHyperedge(MakeEdge(Bit(1), Bit(2), JoinType::INNER, 2, 2, 0.1));
+			g.AddHyperedge(MakeEdge(Bit(0) | Bit(1), Bit(2), JoinType::INNER, 3, 3, 0.1));
+
+			auto exact = DistributedHypergraphJoinOptimizer::Solve(g);
+			REQUIRE(exact.search_mode == "EXACT_DPHYP");
+			RequireValidFullPlan(*exact.root, 3);
+			vector<uint32_t> exact_edges;
+			collect_applied_edges(*exact.root, exact_edges);
+			std::sort(exact_edges.begin(), exact_edges.end());
+			REQUIRE(exact_edges == vector<uint32_t> {0, 1, 2});
+
+			DistributedJoinOrderConfig greedy_cfg;
+			greedy_cfg.max_dp_relations = 2;
+			auto greedy = DistributedHypergraphJoinOptimizer::Solve(g, greedy_cfg);
+			REQUIRE(greedy.search_mode == "GREEDY_FALLBACK");
+			RequireValidFullPlan(*greedy.root, 3);
+			vector<uint32_t> greedy_edges;
+			collect_applied_edges(*greedy.root, greedy_edges);
+			std::sort(greedy_edges.begin(), greedy_edges.end());
+			REQUIRE(greedy_edges == vector<uint32_t> {0, 1, 2});
+
+			// Multi-relation pure-INNER hyperedge without any binary edge on R1: e0={0}-{2}, e1={0,1}-{2}.
+			DistributedJoinHypergraph g_only_he;
+			g_only_he.AddRelation(MakeRel(1000.0, 32.0)); // 0
+			g_only_he.AddRelation(MakeRel(10.0, 32.0));   // 1
+			g_only_he.AddRelation(MakeRel(20.0, 32.0));   // 2
+			g_only_he.AddHyperedge(MakeEdge(Bit(0), Bit(2), JoinType::INNER, 1, 1, 0.1));
+			g_only_he.AddHyperedge(MakeEdge(Bit(0) | Bit(1), Bit(2), JoinType::INNER, 0, 0, 0.1, false));
+			auto he_res = DistributedHypergraphJoinOptimizer::Solve(g_only_he);
+			REQUIRE(he_res.search_mode == "EXACT_DPHYP");
+			RequireValidFullPlan(*he_res.root, 3);
+			vector<uint32_t> he_edges;
+			collect_applied_edges(*he_res.root, he_edges);
+			std::sort(he_edges.begin(), he_edges.end());
+			REQUIRE(he_edges == vector<uint32_t> {0, 1});
+		}
+
+		// Live SQL: t0(10000) JOIN t1(5) ON t0.k1=t1.k1 JOIN t2(5) ON t1.k2=t2.k2 AND (t0.a+t1.b)=t2.c.
+		DuckDB base_db(nullptr);
+		Connection base_con(base_db);
+		DuckDB hooked_db(nullptr);
+		Connection hooked_con(hooked_db);
+		{
+			ExtensionLoader loader(*hooked_db.instance, "duckskein");
+			DuckskeinExtension ext;
+			ext.Load(loader);
+		}
+		auto setup_hyper_tables = [](Connection &con) {
+			QueryOk(con, "CREATE TABLE ht0 AS SELECT i::BIGINT AS id, (i % 5)::BIGINT AS k1, "
+			             "(i % 7)::BIGINT AS a FROM range(10000) t(i)");
+			QueryOk(con, "CREATE TABLE ht1 AS SELECT i::BIGINT AS k1, i::BIGINT AS k2, "
+			             "(i * 2)::BIGINT AS b FROM range(5) t(i)");
+			QueryOk(con, "CREATE TABLE ht2 AS SELECT i::BIGINT AS k2, (i * 2 + 3)::BIGINT AS c FROM range(5) t(i)");
+		};
+		setup_hyper_tables(base_con);
+		setup_hyper_tables(hooked_con);
+
+		auto accepts = make_shared_ptr<std::atomic<idx_t>>(0);
+		CoreSeam8HookOptions opts;
+		opts.available_workers = 4;
+		opts.execution_mode_override = ExecutionMode::FORCE;
+		opts.on_plan_accepted = [accepts](const DPhypPlanResult &) {
+			accepts->fetch_add(1);
+		};
+		DistributedOptimizer::InstallJoinOrderHook(DBConfig::GetConfig(*hooked_db.instance),
+		                                           BuildCoreSeam8JoinOrderHook(opts));
+
+		const string hyper_sql = "SELECT count(*), sum(ht0.id) FROM ht0 "
+		                         "JOIN ht1 ON ht0.k1 = ht1.k1 "
+		                         "JOIN ht2 ON ht1.k2 = ht2.k2 AND (ht0.a + ht1.b) = ht2.c";
+		auto expected = QueryOk(base_con, hyper_sql);
+		accepts->store(0);
+		auto actual = QueryOk(hooked_con, hyper_sql);
+		REQUIRE(accepts->load() >= 1);
+		REQUIRE(actual->Equals(*expected, true));
+
+		// Pure cross-product + multi-relation predicate (no binary join condition between ht0 and ht1).
+		const string cross_hyper_sql = "SELECT count(*), sum(ht0.a) FROM (SELECT * FROM ht0 WHERE id < 200) ht0 "
+		                               "CROSS JOIN ht1 JOIN ht2 ON (ht0.a + ht1.b) = ht2.c";
+		auto expected_ch = QueryOk(base_con, cross_hyper_sql);
+		accepts->store(0);
+		auto actual_ch = QueryOk(hooked_con, cross_hyper_sql);
+		REQUIRE(accepts->load() >= 1);
+		REQUIRE(actual_ch->Equals(*expected_ch, true));
+
+		// Top LogicalFilter over INNER join with non-comparison condition (exercises decline_and_recurse on
+		// region.top_filter != nullptr in general branch, then reorders the inner 3-way join beneath the filter).
+		QueryOk(hooked_con, "SET disabled_optimizers = 'filter_pushdown'");
+		const string non_cmp_inner_sql = "SELECT count(*) FROM ht0 JOIN ht1 ON ht0.k1 = ht1.k1 AND (ht0.a + ht1.b > 2) "
+		                                 "JOIN ht2 ON ht1.k2 = ht2.k2 WHERE ht0.id < 500";
+		auto expected_nc = QueryOk(base_con, non_cmp_inner_sql);
+		accepts->store(0);
+		auto actual_nc = QueryOk(hooked_con, non_cmp_inner_sql);
+		REQUIRE(accepts->load() >= 1);
+		REQUIRE(actual_nc->Equals(*expected_nc, true));
+		QueryOk(hooked_con, "RESET disabled_optimizers");
+	}
+
+	SECTION("C-2-3b: Transactional Phase 2 rollback and missing child recursion") {
+		DuckDB base_db(nullptr);
+		Connection base_con(base_db);
+		DuckDB hooked_db(nullptr);
+		Connection hooked_con(hooked_db);
+		{
+			ExtensionLoader loader(*hooked_db.instance, "duckskein");
+			DuckskeinExtension ext;
+			ext.Load(loader);
+		}
+		auto setup_trans_tables = [](Connection &con) {
+			QueryOk(con, "CREATE TABLE u0 AS SELECT i::BIGINT AS id, (i % 5)::BIGINT AS k1, "
+			             "(i % 7)::BIGINT AS a FROM range(5000) t(i)");
+			QueryOk(con, "CREATE TABLE u1 AS SELECT i::BIGINT AS k1, i::BIGINT AS k2, "
+			             "(i * 2)::BIGINT AS b FROM range(5) t(i)");
+			QueryOk(con, "CREATE TABLE u2 AS SELECT i::BIGINT AS k2, (i * 2 + 3)::BIGINT AS c FROM range(5) t(i)");
+			QueryOk(con, "CREATE TABLE tiny1 AS SELECT 1::BIGINT AS id, 10::BIGINT AS v");
+		};
+		setup_trans_tables(base_con);
+		setup_trans_tables(hooked_con);
+
+		auto accepts = make_shared_ptr<std::atomic<idx_t>>(0);
+		CoreSeam8HookOptions opts;
+		opts.available_workers = 4;
+		opts.execution_mode_override = ExecutionMode::FORCE;
+		opts.on_plan_accepted = [accepts](const DPhypPlanResult &) {
+			accepts->fetch_add(1);
+		};
+		DistributedOptimizer::InstallJoinOrderHook(DBConfig::GetConfig(*hooked_db.instance),
+		                                           BuildCoreSeam8JoinOrderHook(opts));
+
+		// Repro 1: UNION ALL of normal 3-way INNER join + 3-way join with (u0.a + u1.b) = u2.c.
+		const string union_sql = "SELECT u0.id, u2.c FROM u0 JOIN u1 ON u0.k1 = u1.k1 "
+		                         "JOIN u2 ON u1.k2 = u2.k2 WHERE u0.id < 50 "
+		                         "UNION ALL "
+		                         "SELECT u0.id, u2.c FROM u0 JOIN u1 ON u0.k1 = u1.k1 "
+		                         "JOIN u2 ON u1.k2 = u2.k2 AND (u0.a + u1.b) = u2.c WHERE u0.id < 50 "
+		                         "ORDER BY ALL";
+		auto expected_union = QueryOk(base_con, union_sql);
+		accepts->store(0);
+		auto actual_union = QueryOk(hooked_con, union_sql);
+		REQUIRE(accepts->load() >= 2);
+		REQUIRE(actual_union->Equals(*expected_union, true));
+
+		// Repro 2: Nested 3-way subquery leaf under outer (sub.a + u1.b) = u2.c.
+		const string nested_sql = "SELECT sub.k1, u2.c, count(*) AS cnt FROM ("
+		                          "  SELECT u0.k1, sum(u0.a) % 7 AS a FROM u0 "
+		                          "  JOIN u1 ON u0.k1 = u1.k1 JOIN u2 ON u1.k2 = u2.k2 GROUP BY u0.k1"
+		                          ") sub "
+		                          "JOIN u1 ON sub.k1 = u1.k1 "
+		                          "JOIN u2 ON u1.k2 = u2.k2 AND (sub.a + u1.b) = u2.c "
+		                          "GROUP BY sub.k1, u2.c ORDER BY ALL";
+		auto expected_nested = QueryOk(base_con, nested_sql);
+		accepts->store(0);
+		auto actual_nested = QueryOk(hooked_con, nested_sql);
+		REQUIRE(accepts->load() >= 1);
+		REQUIRE(actual_nested->Equals(*expected_nested, true));
+
+		// Repro 3: 65-way outer join wrapping a 3-way inner subquery (ExtractJoinTreeStructure returns false at >64
+		// leaves, MUST still recurse into children so the inner 3-way subquery is reordered!).
+		string sql_65 = "SELECT sub.k1, t0.v FROM ("
+		                "  SELECT u0.k1, count(*) AS cnt FROM u0 JOIN u1 ON u0.k1 = u1.k1 "
+		                "  JOIN u2 ON u1.k2 = u2.k2 GROUP BY u0.k1"
+		                ") sub ";
+		for (idx_t i = 0; i < 65; i++) {
+			sql_65 += "JOIN tiny1 AS t" + std::to_string(i) + " ON sub.k1 = t" + std::to_string(i) + ".id ";
+		}
+		sql_65 += "ORDER BY sub.k1";
+		auto expected_65 = QueryOk(base_con, sql_65);
+		accepts->store(0);
+		auto actual_65 = QueryOk(hooked_con, sql_65);
+		REQUIRE(accepts->load() >= 1);
+		REQUIRE(actual_65->Equals(*expected_65, true));
+
+		// Direct transactional rollback test: UNION of a valid 3-way INNER branch + a 3-way LEFT branch whose
+		// comparison condition is mutated to have a constant RHS (forcing Phase 2 failure after branch 0 accepted).
+		// Without transactional rollback, branch 1 leaves nullptr children in plan_copy and crashes
+		// ResolveOperatorTypes.
+		QueryOk(hooked_con, "CREATE TABLE u_mid AS SELECT i::BIGINT AS k1, (i * 3)::BIGINT AS m "
+		                    "FROM range(1000) t(i)");
+		hooked_con.context->RunFunctionInTransaction([&]() {
+			Parser parser_ok(*hooked_con.context);
+			parser_ok.ParseQuery("SELECT u0.id FROM u0 JOIN u1 ON u0.k1 = u1.k1 JOIN u2 ON u1.k2 = u2.k2");
+			Planner p_ok(*hooked_con.context);
+			p_ok.CreatePlan(std::move(parser_ok.statements[0]));
+			Parser parser_fail(*hooked_con.context);
+			parser_fail.ParseQuery("SELECT u0.id FROM u0 LEFT JOIN u1 ON u0.k1 = u1.k1 JOIN u2 ON u0.k1 = u2.k2");
+			Planner p_fail(*hooked_con.context);
+			p_fail.CreatePlan(std::move(parser_fail.statements[0]));
+
+			// Mutate the top LEFT/INNER join condition in p_fail to a constant RHS so Phase 2 OrientConditionsForSplit
+			// fails cleanly while Phase 1 PopulateTreeNodeMetadata succeeds.
+			auto *fail_join = p_fail.plan->children[0].get();
+			REQUIRE(fail_join->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
+			auto &fail_left = fail_join->children[0]->Cast<LogicalComparisonJoin>();
+			REQUIRE(fail_left.join_type == JoinType::LEFT);
+			REQUIRE(!fail_left.conditions.empty());
+			fail_left.conditions[0].RightReference() = make_uniq<BoundConstantExpression>(Value::BIGINT(1));
+
+			auto union_root =
+			    make_uniq<LogicalSetOperation>(TableIndex(9999), idx_t(1), std::move(p_ok.plan), std::move(p_fail.plan),
+			                                   LogicalOperatorType::LOGICAL_UNION, true, true);
+			NativeJoinPlanningView view;
+			view.root = union_root.get();
+			NativeReorderableRegion dummy_region;
+			dummy_region.is_reorderable = true;
+			dummy_region.relations.resize(3);
+			view.regions.push_back(std::move(dummy_region));
+
+			CoreSeam8HookOptions direct_opts;
+			direct_opts.available_workers = 4;
+			direct_opts.execution_mode_override = ExecutionMode::FORCE;
+			auto hook = BuildCoreSeam8JoinOrderHook(direct_opts);
+			auto binder = Binder::CreateBinder(*hooked_con.context);
+			Optimizer opt(*binder, *hooked_con.context);
+			auto res = hook(*hooked_con.context, opt, view);
+			REQUIRE(res.accepted);
+			REQUIRE(res.replacement_plan != nullptr);
+			// Verify ZERO null child pointers anywhere in the returned plan after branch 1 rolled back.
+			std::function<void(const LogicalOperator &)> check_no_nulls = [&](const LogicalOperator &op) {
+				for (const auto &ch : op.children) {
+					REQUIRE(ch != nullptr);
+					check_no_nulls(*ch);
+				}
+			};
+			check_no_nulls(*res.replacement_plan);
+
+			// Also test root LogicalComparisonJoin without parent projection (!parent_slot && new_bindings !=
+			// old_bindings), verifying clean rollback + Decline().
+			Parser parser_root(*hooked_con.context);
+			parser_root.ParseQuery("SELECT u2.c, u_mid.m, u0.id FROM u2 "
+			                       "JOIN u_mid ON u2.k2 = u_mid.k1 JOIN u0 ON u_mid.k1 = u0.k1");
+			Planner p_root(*hooked_con.context);
+			p_root.CreatePlan(std::move(parser_root.statements[0]));
+			auto bare_join_root = std::move(p_root.plan->children[0]);
+			auto root_view = NativeJoinPlanningView::Build(*hooked_con.context, *bare_join_root);
+			auto root_res = hook(*hooked_con.context, opt, root_view);
+			REQUIRE_FALSE(root_res.accepted);
+			check_no_nulls(*bare_join_root);
+		});
+	}
+
+	SECTION("C-2-4: JoinType::MARK never selects HASH_REPARTITION or hash-CO_LOCATED") {
+		// 32 MB x 32 MB PARTITIONED MARK equality join: must use BROADCAST_RIGHT (or GATHER), never HASH_REPARTITION.
+		{
+			DistributedJoinHypergraph g;
+			g.AddRelation(MakeRel(1000000.0, 32.0)); // 32 MB
+			g.AddRelation(MakeRel(1000000.0, 32.0)); // 32 MB
+			g.AddHyperedge(MakeEdge(Bit(0), Bit(1), JoinType::MARK, 1, 1, 0.1));
+			DistributedJoinOrderConfig cfg;
+			cfg.worker_count = 4;
+			auto plan = DistributedHypergraphJoinOptimizer::Solve(g, cfg);
+			REQUIRE(plan.root->strategy != DistributedJoinStrategy::HASH_REPARTITION);
+			REQUIRE(plan.root->strategy != DistributedJoinStrategy::CO_LOCATED);
+			REQUIRE(plan.root->strategy == DistributedJoinStrategy::BROADCAST_RIGHT);
+		}
+		// Pre-aligned HASH_PARTITIONED(1) x HASH_PARTITIONED(1) MARK equality join: still must NOT use hash-CO_LOCATED!
+		{
+			DistributedJoinHypergraph g;
+			g.AddRelation(MakeRel(1000000.0, 32.0, false, 0.0, false, 1));
+			g.AddRelation(MakeRel(1000000.0, 32.0, false, 0.0, false, 1));
+			g.AddHyperedge(MakeEdge(Bit(0), Bit(1), JoinType::MARK, 1, 1, 0.1));
+			DistributedJoinOrderConfig cfg;
+			cfg.worker_count = 4;
+			auto plan = DistributedHypergraphJoinOptimizer::Solve(g, cfg);
+			REQUIRE(plan.root->strategy != DistributedJoinStrategy::CO_LOCATED);
+			REQUIRE(plan.root->strategy != DistributedJoinStrategy::HASH_REPARTITION);
+			REQUIRE(plan.root->strategy == DistributedJoinStrategy::BROADCAST_RIGHT);
+		}
+		// REPLICATED x REPLICATED MARK join can still execute locally as CO_LOCATED (0 bytes).
+		{
+			DistributedJoinHypergraph g;
+			g.AddRelation(MakeRel(1000.0, 32.0, true));
+			g.AddRelation(MakeRel(1000.0, 32.0, true));
+			g.AddHyperedge(MakeEdge(Bit(0), Bit(1), JoinType::MARK, 1, 1, 0.1));
+			auto plan = DistributedHypergraphJoinOptimizer::Solve(g);
+			REQUIRE(plan.root->strategy == DistributedJoinStrategy::CO_LOCATED);
+			REQUIRE(plan.total_network_bytes == 0.0);
+		}
+	}
+
+	SECTION("C-2-5: Constrained FULL OUTER star (N=26) obeys tight DP budget without O(2^d) blowup") {
+		// Hub R1 connected to R2..R25 via constrained FULL OUTER edges requiring R0, plus R0 LEFT R1.
+		// Before fixing EnumerateCsgRec/EnumerateCmpRec step budgets, EnumerateCsgRec(R1) spins 2^24 iterations
+		// with csg_cmp_pairs_evaluated == 0 even when max_csg_cmp_pairs = 1, max_dp_pairs = 1.
+		DistributedJoinHypergraph star26;
+		for (uint32_t i = 0; i < 26; i++) {
+			star26.AddRelation(MakeRel(1000.0 + static_cast<double>(i) * 10.0, 32.0));
+		}
+		star26.AddHyperedge(MakeEdge(Bit(0), Bit(1), JoinType::LEFT, 1, 1, 0.1));
+		for (uint32_t i = 2; i < 26; i++) {
+			Hyperedge e = MakeEdge(Bit(1), Bit(i), JoinType::OUTER, i, i, 0.1);
+			e.conflict_rules.push_back({Bit(1), Bit(0) | Bit(1)});
+			star26.AddHyperedge(std::move(e));
+		}
+
+		DistributedJoinOrderConfig cfg;
+		cfg.max_dp_relations = 32;
+		cfg.max_csg_cmp_pairs = 1;
+		cfg.max_dp_pairs = 1;
+
+		const auto t0 = std::chrono::steady_clock::now();
+		auto res = DistributedHypergraphJoinOptimizer::Solve(star26, cfg);
+		const auto elapsed_ms =
+		    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+		REQUIRE(res.search_mode == "GREEDY_FALLBACK");
+		REQUIRE(res.used_greedy_fallback);
+		REQUIRE(res.budget_exceeded);
+		RequireValidFullPlan(*res.root, 26);
+		INFO("Constrained N=26 star elapsed_ms = " << elapsed_ms);
+		REQUIRE(elapsed_ms < 5);
+
+		// Sweep tight budgets across a 4-clique to exercise budget termination in EmitCsg, EnumerateCmpRec, and
+		// EnumerateCsgRec.
+		DistributedJoinHypergraph k4_budget;
+		for (uint32_t i = 0; i < 4; i++) {
+			k4_budget.AddRelation(MakeRel(1000.0 * static_cast<double>(i + 1), 32.0));
+		}
+		uint32_t k_id = 1;
+		for (uint32_t i = 0; i < 4; i++) {
+			for (uint32_t j = i + 1; j < 4; j++) {
+				k4_budget.AddHyperedge(MakeEdge(Bit(i), Bit(j), JoinType::INNER, k_id, k_id, 0.1));
+				k_id++;
+			}
+		}
+		for (uint64_t lim = 1; lim <= 12; lim++) {
+			DistributedJoinOrderConfig tight;
+			tight.max_csg_cmp_pairs = lim;
+			auto r = DistributedHypergraphJoinOptimizer::Solve(k4_budget, tight);
+			REQUIRE(r.budget_exceeded);
+			REQUIRE(r.search_mode == "GREEDY_FALLBACK");
+			RequireValidFullPlan(*r.root, 4);
+		}
+	}
+
+	SECTION("C-2-6: broadcast_threshold_bytes is validated and enforced in EvaluateJoinStep") {
+		DistributedJoinOrderConfig zero_cfg;
+		zero_cfg.broadcast_threshold_bytes = 0;
+		REQUIRE_THROWS_WITH(zero_cfg.Validate(), Catch::Matchers::Contains("INVALID_BROADCAST_THRESHOLD"));
+
+		// Equi-join 10 GB x 100 MB with broadcast_threshold_bytes = 1024 -> must choose HASH_REPARTITION.
+		{
+			DistributedJoinHypergraph g;
+			g.AddRelation(MakeRel(100000000.0, 100.0)); // 10 GB
+			g.AddRelation(MakeRel(1000000.0, 100.0));   // 100 MB
+			g.AddHyperedge(MakeEdge(Bit(0), Bit(1), JoinType::INNER, 1, 1, 1e-6));
+			DistributedJoinOrderConfig cfg;
+			cfg.worker_count = 4;
+			cfg.broadcast_threshold_bytes = 1024;
+			auto plan = DistributedHypergraphJoinOptimizer::Solve(g, cfg);
+			REQUIRE(plan.root->strategy == DistributedJoinStrategy::HASH_REPARTITION);
+		}
+		// Symmetric BROADCAST_LEFT gate: 100 MB x 10 GB RIGHT equi-join with broadcast_threshold_bytes = 1024.
+		{
+			DistributedJoinHypergraph g;
+			g.AddRelation(MakeRel(1000000.0, 100.0));   // 100 MB
+			g.AddRelation(MakeRel(100000000.0, 100.0)); // 10 GB
+			g.AddHyperedge(MakeEdge(Bit(0), Bit(1), JoinType::RIGHT, 1, 1, 1e-6));
+			DistributedJoinOrderConfig cfg;
+			cfg.worker_count = 4;
+			cfg.broadcast_threshold_bytes = 1024;
+			auto plan = DistributedHypergraphJoinOptimizer::Solve(g, cfg);
+			REQUIRE(plan.root->strategy == DistributedJoinStrategy::HASH_REPARTITION);
+		}
+		// Non-equi join 10 GB x 100 MB with broadcast_threshold_bytes = 1024 -> must fall back to COORDINATOR_GATHER.
+		{
+			DistributedJoinHypergraph g;
+			g.AddRelation(MakeRel(100000000.0, 100.0)); // 10 GB
+			g.AddRelation(MakeRel(1000000.0, 100.0));   // 100 MB
+			g.AddHyperedge(MakeEdge(Bit(0), Bit(1), JoinType::INNER, 0, 0, 1e-3, false));
+			DistributedJoinOrderConfig cfg;
+			cfg.worker_count = 4;
+			cfg.broadcast_threshold_bytes = 1024;
+			auto plan = DistributedHypergraphJoinOptimizer::Solve(g, cfg);
+			REQUIRE(plan.root->strategy == DistributedJoinStrategy::COORDINATOR_GATHER);
+		}
+		// MARK join 10 GB x 100 MB with broadcast_threshold_bytes = 1024 -> must fall back to COORDINATOR_GATHER.
+		{
+			DistributedJoinHypergraph g;
+			g.AddRelation(MakeRel(100000000.0, 100.0)); // 10 GB
+			g.AddRelation(MakeRel(1000000.0, 100.0));   // 100 MB
+			g.AddHyperedge(MakeEdge(Bit(0), Bit(1), JoinType::MARK, 1, 1, 1e-6));
+			DistributedJoinOrderConfig cfg;
+			cfg.worker_count = 4;
+			cfg.broadcast_threshold_bytes = 1024;
+			auto plan = DistributedHypergraphJoinOptimizer::Solve(g, cfg);
+			REQUIRE(plan.root->strategy == DistributedJoinStrategy::COORDINATOR_GATHER);
 		}
 	}
 }

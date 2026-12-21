@@ -17,13 +17,16 @@
 #include "duckdb/execution/partition_info.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/config.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/physical_plan_start.hpp"
 #include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/parallel/interrupt.hpp"
+#include "duckdb/parallel/task.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/planner/planner.hpp"
+#include "duckdb/storage/buffer_manager.hpp"
 #include "duckskein/cluster/cluster_manager.hpp"
 #include "duckskein/config.hpp"
 #include "duckskein/error.hpp"
@@ -34,6 +37,7 @@
 #include "duckskein/network/worker_rpc.hpp"
 
 #include <algorithm>
+#include <arpa/inet.h>
 #include <atomic>
 #include <condition_variable>
 #include <csignal>
@@ -46,10 +50,12 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <netinet/in.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdexcept>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
 
@@ -547,6 +553,13 @@ TEST_CASE("Worker RPC binary wire codecs round-trip and reject malformed inputs"
 		WriteLeU32(crafted_str_vec.data() + 33, 70000U);
 		ExpectThrowsContaining([&]() { (void)DecodeStartStageRequest(crafted_str_vec); }, "RPC_FIELD_TOO_LARGE");
 
+		// Craft a compact payload claiming 1000 target_endpoints (under count limit, but 1000*4 exceeds payload bytes)
+		// to exercise WireReader::ReadStringVector's RequireBytes guard before out.reserve(count).
+		auto crafted_str_vec_trunc = EncodeStartStageRequest(empty_req);
+		WriteLeU32(crafted_str_vec_trunc.data() + 33, 1000U);
+		ExpectThrowsContaining([&]() { (void)DecodeStartStageRequest(crafted_str_vec_trunc); },
+		                       "TRUNCATED_RPC_PAYLOAD");
+
 		// Runtime filter spec bounds and kind validation on StartStageRequest (writer & reader).
 		StartStageRequest too_many_build_filters;
 		too_many_build_filters.build_filters.resize(1025);
@@ -796,6 +809,32 @@ TEST_CASE("Worker RPC binary wire codecs round-trip and reject malformed inputs"
 		const auto decoded_resp = DecodeHeartbeatResponse(EncodeHeartbeatResponse(resp));
 		REQUIRE(decoded_resp.ok == resp.ok);
 		REQUIRE(decoded_resp.worker_active_queries == resp.worker_active_queries);
+	}
+
+	// 10b. CleanupQueryRequest & CleanupQueryResponse
+	{
+		CleanupQueryRequest req {"q-cleanup-42"};
+		const auto req_bytes = EncodeCleanupQueryRequest(req);
+		const auto decoded_req = DecodeCleanupQueryRequest(req_bytes);
+		REQUIRE(decoded_req.query_id == req.query_id);
+
+		auto trunc_req = req_bytes;
+		trunc_req.pop_back();
+		ExpectThrowsContaining([&]() { (void)DecodeCleanupQueryRequest(trunc_req); }, "TRUNCATED_RPC_PAYLOAD");
+
+		auto trailing_req = req_bytes;
+		trailing_req.push_back(0x01);
+		ExpectThrowsContaining([&]() { (void)DecodeCleanupQueryRequest(trailing_req); }, "CORRUPT_RPC_PAYLOAD");
+
+		CleanupQueryResponse resp_ok {true};
+		REQUIRE(DecodeCleanupQueryResponse(EncodeCleanupQueryResponse(resp_ok)).ok);
+		CleanupQueryResponse resp_false {false};
+		REQUIRE_FALSE(DecodeCleanupQueryResponse(EncodeCleanupQueryResponse(resp_false)).ok);
+
+		ExpectThrowsContaining([&]() { (void)DecodeCleanupQueryResponse({}); }, "TRUNCATED_RPC_PAYLOAD");
+		ExpectThrowsContaining([&]() { (void)DecodeCleanupQueryResponse(vector<data_t> {2}); }, "CORRUPT_RPC_PAYLOAD");
+		ExpectThrowsContaining([&]() { (void)DecodeCleanupQueryResponse(vector<data_t> {1, 0}); },
+		                       "CORRUPT_RPC_PAYLOAD");
 	}
 
 	// 11. ErrorPayload + oversized string length check
@@ -1302,11 +1341,14 @@ TEST_CASE("WorkerRpcServer, WorkerRpcClient, and PersistentExchangeSender over T
 		PrepareExchangeRequest recorded_prepare;
 		StartStageRequest recorded_stage;
 		CancelQueryRequest recorded_cancel;
+		CleanupQueryRequest recorded_cleanup;
 		PublishRuntimeFilterRequest recorded_publish;
 		vector<ExchangeDataRequest> recorded_data;
 		vector<ExchangeEosRequest> recorded_eos;
 		vector<ExchangeErrorRequest> recorded_err;
 		std::atomic<bool> fail_next_heartbeat {false};
+		std::atomic<bool> saw_worker_thread_in_handler {false};
+		WorkerRpcServer *server_ptr = nullptr;
 
 		WorkerRpcHandlers handlers;
 		handlers.on_hello = [](const HelloRequest &req) {
@@ -1363,6 +1405,9 @@ TEST_CASE("WorkerRpcServer, WorkerRpcClient, and PersistentExchangeSender over T
 			recorded_cancel = req;
 		};
 		handlers.on_heartbeat = [&](const HeartbeatRequest &req) {
+			if (server_ptr != nullptr && server_ptr->IsCurrentThreadConnectionWorker()) {
+				saw_worker_thread_in_handler.store(true, std::memory_order_release);
+			}
 			if (fail_next_heartbeat.load()) {
 				throw std::runtime_error("simulated heartbeat handler failure");
 			}
@@ -1375,12 +1420,19 @@ TEST_CASE("WorkerRpcServer, WorkerRpcClient, and PersistentExchangeSender over T
 			std::lock_guard<std::mutex> lk(rec_mutex);
 			recorded_publish = req;
 		};
+		handlers.on_cleanup_query = [&](const CleanupQueryRequest &req) {
+			std::lock_guard<std::mutex> lk(rec_mutex);
+			recorded_cleanup = req;
+			return CleanupQueryResponse {true};
+		};
 
 		TlsMode actual_tls = TlsMode::PLAINTEXT_LOOPBACK;
 		auto listener = TcpListener::Bind(MakeLoopbackEphemeral(/*is_ipv6=*/false), server_settings, actual_tls);
 		REQUIRE(actual_tls == expected_tls);
 
 		WorkerRpcServer server(std::move(listener), std::move(handlers));
+		server_ptr = &server;
+		REQUIRE_FALSE(server.IsCurrentThreadConnectionWorker());
 		REQUIRE(server.ActiveTlsMode() == expected_tls);
 		server.Start();
 		server.Start(); // Idempotent.
@@ -1473,18 +1525,25 @@ TEST_CASE("WorkerRpcServer, WorkerRpcClient, and PersistentExchangeSender over T
 			REQUIRE(recorded_publish.bloom_keys == vector<int64_t> {10, 20, 30});
 		}
 
-		// 4. CancelQuery
+		// 4. CancelQuery & CleanupQuery
 		WorkerRpcClient::CancelQuery(ep, client_settings, CancelQueryRequest {"q-1", "timeout"});
 		{
 			std::lock_guard<std::mutex> lk(rec_mutex);
 			REQUIRE(recorded_cancel.query_id == "q-1");
 			REQUIRE(recorded_cancel.reason == "timeout");
 		}
+		const auto cleanup_resp = WorkerRpcClient::CleanupQuery(ep, client_settings, CleanupQueryRequest {"q-1"});
+		REQUIRE(cleanup_resp.ok);
+		{
+			std::lock_guard<std::mutex> lk(rec_mutex);
+			REQUIRE(recorded_cleanup.query_id == "q-1");
+		}
 
 		// 5. Heartbeat + handler exception -> ERROR_RESP
 		const auto hb_resp = WorkerRpcClient::Heartbeat(ep, client_settings, HeartbeatRequest {"q-1", 12345});
 		REQUIRE(hb_resp.ok);
 		REQUIRE(hb_resp.worker_active_queries == 2);
+		REQUIRE(saw_worker_thread_in_handler.load(std::memory_order_acquire));
 
 		fail_next_heartbeat.store(true);
 		ExpectThrowsContaining(
@@ -1559,6 +1618,8 @@ TEST_CASE("WorkerRpcServer, WorkerRpcClient, and PersistentExchangeSender over T
 		ExpectThrowsContaining(
 		    [&]() { WorkerRpcClient::PublishRuntimeFilter(ep, plain_settings, PublishRuntimeFilterRequest {}); },
 		    "UNHANDLED_RPC");
+		// CLEANUP_QUERY without a custom handler defaults cleanly to CleanupQueryResponse{true}.
+		REQUIRE(WorkerRpcClient::CleanupQuery(ep, plain_settings, CleanupQueryRequest {"q-default-cleanup"}).ok);
 
 		PersistentExchangeSender sender(plain_settings, 5000);
 		ExpectThrowsContaining([&]() { sender.SendData(ep.canonical, ExchangeDataRequest {}); }, "UNHANDLED_RPC");
@@ -4421,5 +4482,609 @@ TEST_CASE("TcpTransport timeouts, write backpressure, concurrent Close, mTLS edg
 		REQUIRE(connect_socket_err.find("CONNECT_FAILED") != string::npos);
 		REQUIRE(accept_returned_null);
 		REQUIRE(pipe_create_err.find("PIPE_CREATE_FAILED") != string::npos);
+	}
+}
+
+namespace {
+
+// Deterministic custom Task whose Reschedule() callback synchronously re-enters MultiProducerExchangeChannel.
+class ReentrantConsumerTask : public Task {
+public:
+	explicit ReentrantConsumerTask(std::function<void()> on_reschedule_p) : on_reschedule(std::move(on_reschedule_p)) {
+	}
+
+	TaskExecutionResult Execute(TaskExecutionMode) override {
+		return TaskExecutionResult::TASK_FINISHED;
+	}
+
+	void Reschedule() override {
+		reschedule_count.fetch_add(1, std::memory_order_acq_rel);
+		if (on_reschedule) {
+			on_reschedule();
+		}
+	}
+
+	std::function<void()> on_reschedule;
+	std::atomic<uint64_t> reschedule_count {0};
+};
+
+void WaitUntilPeerDead(const TcpStream &stream) {
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+	while (stream.IsPeerAlive() && std::chrono::steady_clock::now() < deadline) {
+		std::this_thread::yield();
+	}
+}
+
+} // namespace
+
+TEST_CASE("Worker drain handoff, IsPeerAlive pool eviction, retry race, AcceptLoop resilience, "
+          "QueryExchangeHub cancel/RF guards, and PushFrameBlocking lock order",
+          "[duckskein][network][execution][cluster]") {
+	RaiseSoftFdLimitForPoolTest();
+	WorkerRpcClient::ClearConnectionPool();
+	GlobalWorkerSettings plain;
+
+	// 1. C-1-1: LocalClusterManager drain-waiter handoff + real WorkerRpcServer without self-join crash.
+	{
+		std::atomic<uint64_t> stop_hook_calls {0};
+		std::mutex hook_mu;
+		std::thread::id stop_hook_tid;
+		unique_ptr<WorkerRpcServer> rpc_server;
+		LocalClusterManager mgr;
+
+		std::promise<void> handler_entered;
+		auto handler_entered_fut = handler_entered.get_future();
+		std::atomic<bool> handler_saw_worker_thread {false};
+
+		mgr.SetServiceLifecycleHooks(
+		    [&](const NormalizedEndpoint &ep, const GlobalWorkerSettings &settings, TlsMode, const string &) {
+			    WorkerRpcHandlers handlers;
+			    handlers.on_heartbeat = [&](const HeartbeatRequest &) {
+				    handler_saw_worker_thread.store(rpc_server && rpc_server->IsCurrentThreadConnectionWorker(),
+				                                    std::memory_order_release);
+				    mgr.AcquireActiveWorkerQuery();
+				    handler_entered.set_value();
+				    // Wait deterministically until StopWorker enters DRAINING (active_drain_waiters == 1).
+				    while (mgr.GetWorkerStatus().worker_state != WorkerServiceState::DRAINING) {
+					    std::this_thread::yield();
+				    }
+				    // Releasing on the RPC connection thread must defer service_stop_hook to StopWorker.
+				    mgr.ReleaseActiveWorkerQuery();
+				    return HeartbeatResponse {true, 0};
+			    };
+			    TlsMode mode = TlsMode::PLAINTEXT_LOOPBACK;
+			    auto listener = TcpListener::Bind(ep, settings, mode);
+			    rpc_server = make_uniq<WorkerRpcServer>(std::move(listener), std::move(handlers));
+			    rpc_server->Start();
+		    },
+		    [&]() {
+			    {
+				    std::lock_guard<std::mutex> lk(hook_mu);
+				    stop_hook_tid = std::this_thread::get_id();
+			    }
+			    stop_hook_calls.fetch_add(1, std::memory_order_acq_rel);
+			    if (rpc_server) {
+				    rpc_server->Stop();
+				    rpc_server.reset();
+			    }
+		    });
+
+		// Start listener on ephemeral loopback port.
+		TlsMode probe_mode = TlsMode::PLAINTEXT_LOOPBACK;
+		auto tmp_bind = TcpListener::Bind(MakeLoopbackEphemeral(false), plain, probe_mode);
+		const string ep_str = tmp_bind->BoundEndpoint().canonical;
+		tmp_bind->Stop();
+		tmp_bind.reset();
+
+		const auto started = mgr.StartWorker(ep_str, plain);
+		REQUIRE(started.worker_state == WorkerServiceState::READY);
+		const auto bound_ep = ParseAndNormalizeEndpoint(started.endpoint);
+
+		// Launch RPC on a client thread; RPC handler acquires an active query and waits for DRAINING.
+		auto rpc_fut = std::async(std::launch::async, [&]() {
+			return WorkerRpcClient::Heartbeat(bound_ep, plain, HeartbeatRequest {"q_drain", 1}, 5000);
+		});
+		handler_entered_fut.wait();
+
+		const std::thread::id caller_tid = std::this_thread::get_id();
+		const auto stopped = mgr.StopWorker(/*drain=*/true, /*wait_ms=*/5000);
+		REQUIRE(stopped.worker_state == WorkerServiceState::STOPPED);
+		REQUIRE(stopped.active_query_count == 0);
+		REQUIRE(stop_hook_calls.load(std::memory_order_acquire) == 1);
+		{
+			std::lock_guard<std::mutex> lk(hook_mu);
+			REQUIRE(stop_hook_tid == caller_tid);
+		}
+		REQUIRE(handler_saw_worker_thread.load(std::memory_order_acquire));
+		// RPC response may complete before or race with server Stop(); wait for client thread cleanly.
+		try {
+			(void)rpc_fut.get();
+		} catch (const std::exception &) {
+		}
+		WorkerRpcClient::ClearConnectionPool();
+
+		// Also verify wait_ms == 0 path (active_drain_waiters == 0): ReleaseActiveWorkerQuery invokes stop hook once.
+		std::atomic<uint64_t> async_stop_calls {0};
+		LocalClusterManager mgr_nowait;
+		mgr_nowait.SetServiceLifecycleHooks(nullptr,
+		                                    [&]() { async_stop_calls.fetch_add(1, std::memory_order_acq_rel); });
+		REQUIRE(mgr_nowait.StartWorker("127.0.0.1:7499", plain).worker_state == WorkerServiceState::READY);
+		mgr_nowait.AcquireActiveWorkerQuery();
+		const auto draining = mgr_nowait.StopWorker(/*drain=*/true, /*wait_ms=*/0);
+		REQUIRE(draining.worker_state == WorkerServiceState::DRAINING);
+		REQUIRE(async_stop_calls.load(std::memory_order_acquire) == 0);
+		mgr_nowait.ReleaseActiveWorkerQuery();
+		REQUIRE(mgr_nowait.GetWorkerStatus().worker_state == WorkerServiceState::STOPPED);
+		REQUIRE(async_stop_calls.load(std::memory_order_acquire) == 1);
+	}
+
+	// 2. C-1-6: TcpStream::IsPeerAlive across live, unread-data, moved-from, locally closed, peer-FIN, peer-RST, and
+	//    mTLS; plus proactive pool eviction allowing non-idempotent StartStageTask to succeed after peer close.
+	{
+		// 2a. Direct TcpStream::IsPeerAlive checks.
+		{
+			auto pair = EstablishLoopbackPair(/*is_ipv6=*/false, plain, plain);
+			REQUIRE(pair.client->IsPeerAlive());
+			REQUIRE(pair.server->IsPeerAlive());
+
+			// Unread byte from live peer: IsPeerAlive() returns true AND MSG_PEEK does not consume the byte.
+			const data_t marker = 0x5A;
+			pair.server->WriteExact(&marker, 1, 5000);
+			REQUIRE(pair.client->IsPeerAlive());
+			data_t read_back = 0;
+			pair.client->ReadExact(&read_back, 1, 5000);
+			REQUIRE(read_back == marker);
+
+			// Clean peer close (FIN): IsPeerAlive() detects EOF/HUP and returns false.
+			pair.server->Close();
+			WaitUntilPeerDead(*pair.client);
+			REQUIRE_FALSE(pair.client->IsPeerAlive());
+
+			// Locally closed and moved-from streams return false.
+			pair.client->Close();
+			REQUIRE_FALSE(pair.client->IsPeerAlive());
+			TcpStream moved_out(std::move(*pair.client));
+			REQUIRE_FALSE(pair.client->IsPeerAlive());
+			REQUIRE_FALSE(moved_out.IsPeerAlive());
+		}
+
+		// Abrupt peer close with unread data (TCP RST): IsPeerAlive() returns false.
+		{
+			auto pair = EstablishLoopbackPair(/*is_ipv6=*/false, plain, plain);
+			const vector<data_t> unread(1024, 0xCC);
+			pair.client->WriteExact(unread.data(), unread.size(), 5000);
+			pair.server->Close();
+			WaitUntilPeerDead(*pair.client);
+			REQUIRE_FALSE(pair.client->IsPeerAlive());
+		}
+
+#ifdef DUCKSKEIN_HAS_OPENSSL
+		// mTLS stream IsPeerAlive() transitions from true to false on peer close.
+		{
+			TestMtlsPki pki;
+			auto pair = EstablishLoopbackPair(/*is_ipv6=*/false, pki.ServerSettings(), pki.ValidClientSettings());
+			REQUIRE(pair.client->IsPeerAlive());
+			pair.server->Close();
+			WaitUntilPeerDead(*pair.client);
+			REQUIRE_FALSE(pair.client->IsPeerAlive());
+		}
+#endif
+
+		// 2b. Proactive eviction in WorkerConnectionPool::Acquire: non-idempotent StartStageTask succeeds even after
+		//     peer closed the idle pooled socket (before C-1-6 this threw UNEXPECTED_EOF!).
+		{
+			WorkerRpcClient::ClearConnectionPool();
+			TlsMode mode = TlsMode::PLAINTEXT_LOOPBACK;
+			auto listener = TcpListener::Bind(MakeLoopbackEphemeral(false), plain, mode);
+			const auto ep = listener->BoundEndpoint();
+
+			std::promise<void> first_closed;
+			std::promise<void> allow_s2_close;
+			auto allow_s2_fut = allow_s2_close.get_future();
+			auto srv_fut = std::async(std::launch::async, [&]() -> bool {
+				auto s1 = listener->Accept();
+				if (!s1) {
+					first_closed.set_value();
+					return false;
+				}
+				RpcFrame f1;
+				if (!s1->RecvRpcFrame(f1)) {
+					s1->Close();
+					first_closed.set_value();
+					return false;
+				}
+				s1->SendRpcFrame(static_cast<uint16_t>(RpcMessageType::HEARTBEAT_RESP), 0,
+				                 EncodeHeartbeatResponse(HeartbeatResponse {true, 1}));
+				s1->Close();
+				first_closed.set_value();
+
+				auto s2 = listener->Accept();
+				if (!s2) {
+					return false;
+				}
+				RpcFrame f2;
+				if (!s2->RecvRpcFrame(f2) || f2.msg_type != static_cast<uint16_t>(RpcMessageType::START_STAGE_REQ)) {
+					s2->Close();
+					return false;
+				}
+				StartStageResponse sresp;
+				sresp.ok = true;
+				sresp.rows_produced = 77;
+				s2->SendRpcFrame(static_cast<uint16_t>(RpcMessageType::START_STAGE_RESP), 0,
+				                 EncodeStartStageResponse(sresp));
+				allow_s2_fut.wait();
+				s2->Close();
+				return true;
+			});
+
+			REQUIRE(WorkerRpcClient::Heartbeat(ep, plain, HeartbeatRequest {"q_evict", 1}).ok);
+			first_closed.get_future().wait();
+			const auto stats_before = WorkerRpcClient::GetConnectionPoolStats();
+			REQUIRE(stats_before.idle_connections == 1);
+			// StartStageTask has allow_recv_retry == false; it can only succeed if Acquire discards dead s1 first.
+			StartStageRequest sreq;
+			sreq.query_id = "q_evict";
+			sreq.worker_session_id = "ws-1";
+			const auto sresp = WorkerRpcClient::StartStageTask(ep, plain, sreq, 5000);
+			REQUIRE(sresp.ok);
+			REQUIRE(sresp.rows_produced == 77);
+			const auto stats_after = WorkerRpcClient::GetConnectionPoolStats();
+			REQUIRE(stats_after.evictions >= stats_before.evictions + 1ULL);
+
+			allow_s2_close.set_value();
+			REQUIRE(srv_fut.get());
+			listener->Stop();
+			WorkerRpcClient::ClearConnectionPool();
+		}
+
+		// 2c. Post-Acquire mid-flight peer close race: s1 stays alive during Acquire() (from_pool=true), then server
+		//     closes s1 after receiving request #2 -> exercises transparent retry for ExecutePooledRpc (CleanupQuery,
+		//     Heartbeat success + EOF/ERROR/wrong-opcode) and PersistentExchangeSender (SendEos + SendError).
+		{
+			enum class PostAcquireCase : uint8_t {
+				CLEANUP_OK = 0,
+				HB_EOF = 1,
+				HB_ERROR = 2,
+				HB_WRONG_OP = 3,
+				EOS_OK = 4,
+				ERR_FAIL = 5
+			};
+			auto run_post_acquire_race = [&](PostAcquireCase tc) {
+				WorkerRpcClient::ClearConnectionPool();
+				TlsMode mode = TlsMode::PLAINTEXT_LOOPBACK;
+				auto listener = TcpListener::Bind(MakeLoopbackEphemeral(false), plain, mode);
+				const auto ep = listener->BoundEndpoint();
+
+				std::promise<void> allow_s2_close;
+				auto allow_s2_fut = allow_s2_close.get_future();
+				auto srv_fut = std::async(std::launch::async, [&]() -> bool {
+					auto s1 = listener->Accept();
+					if (!s1) {
+						return false;
+					}
+					RpcFrame f1;
+					if (!s1->RecvRpcFrame(f1)) {
+						s1->Close();
+						return false;
+					}
+					s1->SendRpcFrame(static_cast<uint16_t>(RpcMessageType::HEARTBEAT_RESP), 0,
+					                 EncodeHeartbeatResponse(HeartbeatResponse {true, 1}));
+					// Keep s1 open so Acquire() sees IsPeerAlive() == true; then read request #2 and close without
+					// replying to force the transparent retry path.
+					RpcFrame f_drop;
+					if (!s1->RecvRpcFrame(f_drop)) {
+						s1->Close();
+						return false;
+					}
+					s1->Close();
+
+					auto s2 = listener->Accept();
+					if (!s2) {
+						return false;
+					}
+					RpcFrame f2;
+					if (!s2->RecvRpcFrame(f2)) {
+						s2->Close();
+						return false;
+					}
+					if (tc == PostAcquireCase::CLEANUP_OK) {
+						s2->SendRpcFrame(static_cast<uint16_t>(RpcMessageType::CLEANUP_QUERY_RESP), 0,
+						                 EncodeCleanupQueryResponse(CleanupQueryResponse {true}));
+						allow_s2_fut.wait();
+					} else if (tc == PostAcquireCase::HB_ERROR) {
+						s2->SendRpcFrame(static_cast<uint16_t>(RpcMessageType::ERROR_RESP), 0,
+						                 EncodeErrorPayload("post-acquire retry error"));
+					} else if (tc == PostAcquireCase::HB_WRONG_OP) {
+						s2->SendRpcFrame(static_cast<uint16_t>(RpcMessageType::HELLO_RESP), 0, {});
+					} else if (tc == PostAcquireCase::EOS_OK) {
+						s2->SendRpcFrame(static_cast<uint16_t>(RpcMessageType::EXCHANGE_EOS_RESP), 0, {});
+						allow_s2_fut.wait();
+					} else if (tc == PostAcquireCase::ERR_FAIL) {
+						s2->SendRpcFrame(static_cast<uint16_t>(RpcMessageType::ERROR_RESP), 0,
+						                 EncodeErrorPayload("sender post-acquire boom"));
+					}
+					s2->Close();
+					return true;
+				});
+
+				REQUIRE(WorkerRpcClient::Heartbeat(ep, plain, HeartbeatRequest {"q_race", 1}).ok);
+
+				if (tc == PostAcquireCase::CLEANUP_OK) {
+					const auto cresp = WorkerRpcClient::CleanupQuery(ep, plain, CleanupQueryRequest {"q_race"}, 5000);
+					REQUIRE(cresp.ok);
+					allow_s2_close.set_value();
+				} else if (tc == PostAcquireCase::HB_EOF) {
+					ExpectThrowsContaining(
+					    [&]() { (void)WorkerRpcClient::Heartbeat(ep, plain, HeartbeatRequest {"q_race", 2}); },
+					    "UNEXPECTED_EOF");
+					allow_s2_close.set_value();
+				} else if (tc == PostAcquireCase::HB_ERROR) {
+					ExpectThrowsContaining(
+					    [&]() { (void)WorkerRpcClient::Heartbeat(ep, plain, HeartbeatRequest {"q_race", 2}); },
+					    "post-acquire retry error");
+					allow_s2_close.set_value();
+				} else if (tc == PostAcquireCase::HB_WRONG_OP) {
+					ExpectThrowsContaining(
+					    [&]() { (void)WorkerRpcClient::Heartbeat(ep, plain, HeartbeatRequest {"q_race", 2}); },
+					    "UNEXPECTED_RPC_RESPONSE");
+					allow_s2_close.set_value();
+				} else if (tc == PostAcquireCase::EOS_OK) {
+					PersistentExchangeSender sender(plain, 5000);
+					sender.SendEos(ep.canonical, ExchangeEosRequest {"q_race", 1, 0, 0});
+					sender.CloseAll();
+					allow_s2_close.set_value();
+				} else if (tc == PostAcquireCase::ERR_FAIL) {
+					PersistentExchangeSender sender(plain, 5000);
+					ExpectThrowsContaining(
+					    [&]() { sender.SendError(ep.canonical, ExchangeErrorRequest {"q_race", 1, 0, "abort"}); },
+					    "sender post-acquire boom");
+					allow_s2_close.set_value();
+				}
+
+				REQUIRE(srv_fut.get());
+				listener->Stop();
+				WorkerRpcClient::ClearConnectionPool();
+			};
+
+			run_post_acquire_race(PostAcquireCase::CLEANUP_OK);
+			run_post_acquire_race(PostAcquireCase::HB_EOF);
+			run_post_acquire_race(PostAcquireCase::HB_ERROR);
+			run_post_acquire_race(PostAcquireCase::HB_WRONG_OP);
+			run_post_acquire_race(PostAcquireCase::EOS_OK);
+			run_post_acquire_race(PostAcquireCase::ERR_FAIL);
+		}
+	}
+
+	// 3. C-1-8a: WorkerRpcServer::AcceptLoop survives CreateWakeupPipe EMFILE exception without std::terminate().
+	{
+		WorkerRpcHandlers handlers;
+		handlers.on_heartbeat = [](const HeartbeatRequest &) {
+			return HeartbeatResponse {true, 9};
+		};
+		TlsMode mode = TlsMode::PLAINTEXT_LOOPBACK;
+		auto listener = TcpListener::Bind(MakeLoopbackEphemeral(false), plain, mode);
+		WorkerRpcServer server(std::move(listener), std::move(handlers));
+		server.Start();
+		const auto ep = server.BoundEndpoint();
+
+		// Pre-allocate an unconnected client socket BEFORE lowering RLIMIT_NOFILE to leave exactly 1 free FD:
+		// connecting then wakes AcceptLoop(), ::accept() takes the last FD, and CreateWakeupPipe(::pipe) fails
+		// deterministically with EMFILE (throwing PIPE_CREATE_FAILED inside AcceptLoop()).
+		const int raw_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+		REQUIRE(raw_fd >= 0);
+		sockaddr_in addr {};
+		addr.sin_family = AF_INET;
+		addr.sin_port = htons(ep.port);
+		REQUIRE(::inet_pton(AF_INET, ep.host.c_str(), &addr.sin_addr) == 1);
+
+		const int next_fd = ProbeNextAvailableFd();
+		REQUIRE(next_fd >= 0);
+		{
+			ScopedTemporaryFdLimit limit_one(static_cast<rlim_t>(next_fd + 1));
+			if (limit_one.active) {
+				REQUIRE(::connect(raw_fd, reinterpret_cast<const sockaddr *>(&addr), sizeof(addr)) == 0);
+				// Server closes the accepted FD on PIPE_CREATE_FAILED unwind; client observes clean EOF.
+				char eof_buf = 0;
+				const ssize_t n = ::recv(raw_fd, &eof_buf, 1, 0);
+				REQUIRE(n <= 0);
+			}
+		}
+		::close(raw_fd);
+
+		// After FD limit is restored, the SAME server must still be alive and serving RPCs!
+		const auto alive_resp = WorkerRpcClient::Heartbeat(ep, plain, HeartbeatRequest {"q_after_emfile", 1}, 5000);
+		REQUIRE(alive_resp.ok);
+		REQUIRE(alive_resp.worker_active_queries == 9);
+		server.Stop();
+		WorkerRpcClient::ClearConnectionPool();
+	}
+
+	// 4. C-1-8b: QueryExchangeHub::RegisterCancelCallback after early CancelQuery fires immediately without orphans.
+	{
+		QueryExchangeHub hub;
+		REQUIRE_FALSE(hub.IsQueryCancelled("q_early_cancel"));
+		REQUIRE(hub.ActiveChannelCount() == 0);
+		REQUIRE(hub.ActiveRuntimeFilterCount() == 0);
+		REQUIRE(hub.CancelledQueryCount() == 0);
+		REQUIRE(hub.ActiveCancelCallbackCount() == 0);
+
+		hub.PrepareChannel("q_early_cancel", 1, 0, 1, 1024);
+		PublishRuntimeFilterRequest rf_req;
+		rf_req.query_id = "q_early_cancel";
+		rf_req.filter_id = 3;
+		rf_req.filter_kind = 0;
+		rf_req.has_bounds = true;
+		rf_req.min_val = 1;
+		rf_req.max_val = 10;
+		hub.PublishRuntimeFilter(rf_req);
+
+		std::atomic<uint64_t> pre_cb_calls {0};
+		(void)hub.RegisterCancelCallback("q_early_cancel", [&]() { pre_cb_calls++; });
+		REQUIRE(hub.ActiveChannelCount() == 1);
+		REQUIRE(hub.ActiveRuntimeFilterCount() == 1);
+		REQUIRE(hub.ActiveCancelCallbackCount() == 1);
+
+		hub.CancelQuery("q_early_cancel", "cancelled early");
+		REQUIRE(hub.IsQueryCancelled("q_early_cancel"));
+		REQUIRE(hub.CancelledQueryCount() == 1);
+		REQUIRE(pre_cb_calls.load() == 1);
+		REQUIRE(hub.ActiveCancelCallbackCount() == 0);
+
+		// Late RegisterCancelCallback fires immediately (outside hub lock) and stores zero orphaned callbacks.
+		std::atomic<uint64_t> late_cb_calls {0};
+		bool queried_hub_inside_cb = false;
+		const uint64_t late_handle = hub.RegisterCancelCallback("q_early_cancel", [&]() {
+			late_cb_calls++;
+			queried_hub_inside_cb = hub.IsQueryCancelled("q_early_cancel");
+		});
+		REQUIRE(late_cb_calls.load() == 1);
+		REQUIRE(queried_hub_inside_cb);
+		REQUIRE(hub.ActiveCancelCallbackCount() == 0);
+		hub.UnregisterCancelCallback("q_early_cancel", late_handle);
+
+		// Exception thrown by late cancel callback is isolated cleanly.
+		REQUIRE_NOTHROW(hub.RegisterCancelCallback("q_early_cancel", []() { throw std::runtime_error("cb error"); }));
+		REQUIRE(hub.ActiveCancelCallbackCount() == 0);
+
+		hub.CleanupQuery("q_early_cancel");
+		REQUIRE_FALSE(hub.IsQueryCancelled("q_early_cancel"));
+		REQUIRE(hub.ActiveChannelCount() == 0);
+		REQUIRE(hub.ActiveRuntimeFilterCount() == 0);
+		REQUIRE(hub.CancelledQueryCount() == 0);
+		REQUIRE(hub.ActiveCancelCallbackCount() == 0);
+	}
+
+	// 5. C-1-8e: MultiProducerExchangeChannel::PushFrameBlocking releases state_mutex before waking consumer callbacks,
+	//    serializes concurrent producers under tight credit, and rolls back pending_push_bytes on OOM.
+	{
+		DataChunk src;
+		src.Initialize(Allocator::DefaultAllocator(), {LogicalType::BIGINT}, 4);
+		for (idx_t r = 0; r < 4; r++) {
+			FlatVector::GetDataMutable<int64_t>(src.data[0])[r] = static_cast<int64_t>(r + 10);
+		}
+		src.SetChildCardinality(4);
+		const auto frame = DataChunkWireCodec::EncodeChunk(src, 1, 0, 0, optional_idx(), false);
+
+		// 5a. Reentrant Task::Reschedule() synchronously calls PopChunkAsync() (acquiring state_mutex) during
+		//     PushFrameBlocking() — deadlocked before C-1-8e, succeeds cleanly after.
+		{
+			MultiProducerExchangeChannel ch(1, frame.size() * 2);
+			DataChunk popped_in_cb;
+			DataChunkFrameHeader popped_hdr;
+			PopStatus cb_pop_status = PopStatus::BLOCKED;
+
+			auto reentrant_task = make_shared_ptr<ReentrantConsumerTask>([&]() {
+				cb_pop_status =
+				    ch.PopChunkAsync(Allocator::DefaultAllocator(), popped_in_cb, popped_hdr, InterruptState());
+			});
+			InterruptState consumer_int {weak_ptr<Task>(reentrant_task)};
+
+			DataChunk initial_out;
+			DataChunkFrameHeader initial_hdr;
+			REQUIRE(ch.PopChunkAsync(Allocator::DefaultAllocator(), initial_out, initial_hdr, consumer_int) ==
+			        PopStatus::BLOCKED);
+			REQUIRE(ch.PushFrameBlocking(0, frame, 5000));
+			REQUIRE(reentrant_task->reschedule_count.load(std::memory_order_acquire) == 1);
+			REQUIRE(cb_pop_status == PopStatus::CHUNK);
+			REQUIRE(popped_in_cb.size() == 4);
+			REQUIRE(popped_in_cb.GetValue(0, 0).GetValue<int64_t>() == 10);
+		}
+
+		// 5b. Concurrent producers competing for a 1-frame credit limit with async consumer draining.
+		{
+			MultiProducerExchangeChannel ch(2, frame.size());
+			constexpr idx_t PER_PRODUCER = 8;
+			std::atomic<idx_t> pushed {0};
+			auto p0 = std::async(std::launch::async, [&]() {
+				for (idx_t i = 0; i < PER_PRODUCER; i++) {
+					REQUIRE(ch.PushFrameBlocking(0, frame, 5000));
+					pushed.fetch_add(1, std::memory_order_relaxed);
+				}
+				ch.MarkProducerEos(0);
+			});
+			auto p1 = std::async(std::launch::async, [&]() {
+				for (idx_t i = 0; i < PER_PRODUCER; i++) {
+					REQUIRE(ch.PushFrameBlocking(1, frame, 5000));
+					pushed.fetch_add(1, std::memory_order_relaxed);
+				}
+				ch.MarkProducerEos(1);
+			});
+
+			DuckDB db(nullptr);
+			Connection con(db);
+			idx_t popped = 0;
+			while (true) {
+				DataChunk out;
+				DataChunkFrameHeader hdr;
+				const auto st = ch.PopChunkBlocking(Allocator::DefaultAllocator(), out, hdr, *con.context);
+				if (st == PopStatus::FINISHED) {
+					break;
+				}
+				REQUIRE(st == PopStatus::CHUNK);
+				REQUIRE(out.size() == 4);
+				popped++;
+			}
+			p0.get();
+			p1.get();
+			REQUIRE(pushed.load() == PER_PRODUCER * 2);
+			REQUIRE(popped == PER_PRODUCER * 2);
+		}
+
+		// 5c. BufferManager OOM inside PushFrameBlocking rolls back pending_push_bytes cleanly.
+		{
+			DBConfig config;
+			config.options.maximum_memory = 1ULL * 1024ULL * 1024ULL;
+			DuckDB tight_db(nullptr, &config);
+			auto &tight_bm = BufferManager::GetBufferManager(*tight_db.instance);
+
+			MultiProducerExchangeChannel oom_ch(1, 4ULL * 1024ULL * 1024ULL, &tight_bm);
+			vector<data_t> huge_frame(2ULL * 1024ULL * 1024ULL, 0);
+			REQUIRE_THROWS_AS(oom_ch.PushFrameBlocking(0, std::move(huge_frame), 5000), OutOfMemoryException);
+			// Small frame still succeeds immediately afterward (proving pending_push_bytes was rolled back to 0).
+			REQUIRE(oom_ch.PushFrameBlocking(0, frame, 5000));
+		}
+	}
+
+	// 6. C-1-3: QueryExchangeHub::PublishRuntimeFilter validation & TryPushRuntimeFilterToTableScan invalid UTF-8.
+	{
+		QueryExchangeHub hub;
+
+		// Inverted bounds (min_val > max_val) rejected.
+		PublishRuntimeFilterRequest inverted_bounds;
+		inverted_bounds.query_id = "q_rf_val";
+		inverted_bounds.filter_id = 1;
+		inverted_bounds.filter_kind = 0;
+		inverted_bounds.effective_mode = static_cast<uint8_t>(AdaptiveFilterMode::MIN_MAX);
+		inverted_bounds.has_bounds = true;
+		inverted_bounds.min_val = 100;
+		inverted_bounds.max_val = 50;
+		ExpectThrowsContaining([&]() { hub.PublishRuntimeFilter(inverted_bounds); }, "INVALID_RUNTIME_FILTER_BOUNDS");
+
+		// EXACT_IN_SET with empty bloom_keys and empty string_keys rejected.
+		PublishRuntimeFilterRequest empty_exact;
+		empty_exact.query_id = "q_rf_val";
+		empty_exact.filter_id = 2;
+		empty_exact.filter_kind = 1;
+		empty_exact.effective_mode = static_cast<uint8_t>(AdaptiveFilterMode::EXACT_IN_SET);
+		ExpectThrowsContaining([&]() { hub.PublishRuntimeFilter(empty_exact); }, "EMPTY_EXACT_RUNTIME_FILTER");
+
+		// TryPushRuntimeFilterToTableScan fails open cleanly on invalid UTF-8 string_keys without throwing or mutating.
+		auto scan_fn = CreateExchangeSourceTableFunction();
+		scan_fn.filter_pushdown = true;
+		scan_fn.projection_pushdown = true;
+		PhysicalPlan dummy_plan(Allocator::DefaultAllocator());
+		auto &scan_op = dummy_plan.Make<PhysicalTableScan>(
+		    vector<LogicalType> {LogicalType::VARCHAR}, BoundTableFunction(scan_fn),
+		    make_uniq<ExchangeSourceBindData>(), vector<LogicalType> {LogicalType::VARCHAR},
+		    vector<ColumnIndex> {ColumnIndex(0)}, vector<idx_t> {}, vector<string> {"s"}, nullptr, 10,
+		    ExtraOperatorInfo {}, vector<Value> {}, virtual_column_map_t {});
+		auto &scan = scan_op.Cast<PhysicalTableScan>();
+
+		PublishedRuntimeFilter bad_utf8_rf;
+		bad_utf8_rf.state = FilterPublishState::PUBLISHED;
+		bad_utf8_rf.effective_mode = AdaptiveFilterMode::EXACT_IN_SET;
+		bad_utf8_rf.string_keys = {"valid_ascii", string("\xFF\xFE", 2)};
+		REQUIRE_FALSE(TryPushRuntimeFilterToTableScan(scan, 0, bad_utf8_rf));
+		REQUIRE(scan.table_filters == nullptr);
 	}
 }

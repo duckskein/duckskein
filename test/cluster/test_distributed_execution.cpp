@@ -3402,3 +3402,545 @@ TEST_CASE("PhysicalPlanFragmenter and DistributedQueryCoordinator edge-case and 
 	REQUIRE(Cell(*QueryOk(con, "CALL duckskein_stop_worker(drain := true, wait_ms := 5000)"), 0, 0).ToString() ==
 	        "STOPPED");
 }
+
+TEST_CASE("Adversarial review regressions: drain self-join, Hive partition_info, LateMaterialization, remote cleanup, "
+          "and pre-start cancellation",
+          "[duckskein][distributed][cluster][regression]") {
+	ScopedTempDir data_dir("duckskein_l3_data");
+	ScopedTempDir spool_dir("duckskein_l3_spool");
+
+	const auto ports = PickFreeLoopbackPorts(2);
+	const string ep0 = "127.0.0.1:" + std::to_string(ports[0]);
+	const string ep1 = "127.0.0.1:" + std::to_string(ports[1]);
+
+	DuckDB db0(nullptr);
+	DuckDB db1(nullptr);
+	LoadDuckSkeinFull(db0);
+	LoadDuckSkeinFull(db1);
+
+	Connection con(db0);
+	Connection w1_con(db1);
+	Connection w1_stop_con(db1);
+
+	REQUIRE(Cell(*QueryOk(con, "CALL duckskein_start_worker('" + ep0 + "')"), 0, 0).ToString() == "READY");
+	REQUIRE(Cell(*QueryOk(w1_con, "CALL duckskein_start_worker('" + ep1 + "')"), 0, 0).ToString() == "READY");
+
+	QueryOk(con, "CALL duckskein_create_cluster('reg2')");
+	QueryOk(con, "CALL duckskein_add_worker('reg2', '" + ep1 + "')");
+
+	auto &w1_mgr = GetDatabaseState(*db1.instance)->GetClusterManager();
+	auto coord_hub = QueryExchangeHub::Get(*db0.instance);
+	auto w1_hub = QueryExchangeHub::Get(*db1.instance);
+
+	const auto frozen = ReadFrozenQuerySettings(*con.context);
+	const auto wsettings = ReadGlobalWorkerSettings(*con.context);
+	const string abs_spool = std::filesystem::absolute(spool_dir.dir).string();
+
+	auto make_blocking_exchange_stage_req = [&](const string &query_id, const string &worker_session_id) {
+		const vector<LogicalType> types = {LogicalType::BIGINT};
+		const vector<string> names = {"id"};
+
+		PhysicalPlan phys_plan(Allocator::Get(*con.context));
+		auto bd = make_uniq<ExchangeSourceBindData>();
+		bd->query_id = query_id;
+		bd->exchange_id = 1;
+		bd->partition_id = 0;
+		bd->column_names = names;
+		bd->column_types = types;
+		bd->use_shared_spool = false;
+		bd->producer_count = 1;
+
+		vector<ColumnIndex> col_ids = {ColumnIndex(0)};
+		BoundTableFunction bfn(CreateExchangeSourceTableFunction());
+		auto &scan = phys_plan.Make<PhysicalTableScan>(types, bfn, std::move(bd), types, col_ids, vector<idx_t> {},
+		                                               names, nullptr, 1, ExtraOperatorInfo {}, vector<Value> {},
+		                                               virtual_column_map_t {});
+		phys_plan.SetRoot(scan);
+
+		PhysicalPlanStartMetadata meta;
+		meta.query_label = "blocking_exchange_stage:" + query_id;
+		meta.types = types;
+		meta.names = names;
+
+		PlanEnvelope env;
+		con.context->RunFunctionInTransaction([&]() {
+			env = PlanEnvelopeCodec::SealFromPhysicalPlan(*con.context, query_id, worker_session_id, 0,
+			                                              phys_plan.Root(), meta, frozen, 60000);
+		});
+
+		StartStageRequest req;
+		req.query_id = query_id;
+		req.worker_session_id = worker_session_id;
+		req.stage_id = 0;
+		req.worker_position = 0;
+		req.plan_envelope_bytes = PlanEnvelopeCodec::Encode(env);
+		req.output_routing.kind = StageOutputRoutingKind::SHARED_SPOOL;
+		req.output_routing.exchange_id = 2;
+		req.output_routing.producer_partition = 0;
+		req.output_routing.spool_uri = abs_spool;
+		return req;
+	};
+
+	auto run_and_compare_exact = [&](const string &sql, bool ordered, const string &label,
+	                                 DistributedQueryExecutionSummary *out_summary = nullptr) {
+		QueryOk(con, "SET duckskein_execution = 'off'");
+		auto expected = QueryOk(con, sql);
+
+		QueryOk(con, "SET duckskein_execution = 'force'");
+		QueryOk(con, "SET duckskein_cluster = 'reg2'");
+		auto actual = QueryOk(con, sql);
+		AssertResultsEqual(*expected, *actual, ordered, label);
+		if (out_summary) {
+			REQUIRE(DistributedQueryCoordinator::GetLastExecutionSummary(*db0.instance, *out_summary));
+		}
+		QueryOk(con, "SET duckskein_execution = 'off'");
+		return actual;
+	};
+
+	// 1. C-1-1: duckskein_stop_worker(drain := true, wait_ms := 0) AND wait_ms := 5000 while a stage is actively
+	//    executing over TCP must drain cleanly with zero self-join std::terminate().
+	{
+		LocalFileSystem fs;
+
+		// 1a. wait_ms := 0 triggers StopServer() from inside the HandleConnection worker thread on stage release.
+		const string qid0 = "q_c11_drain_zero";
+		fs.CreateDirectoriesRecursive(SharedSpoolExchange::BuildQueryDirectoryPath(abs_spool, qid0));
+		w1_hub->PrepareChannel(qid0, 1, 0, 1, 1024ULL * 1024ULL);
+		const string w1_session0 = w1_mgr.GetWorkerStatus().worker_session_id;
+		auto req0 = make_blocking_exchange_stage_req(qid0, w1_session0);
+
+		std::thread client_t0([&]() {
+			try {
+				(void)WorkerRpcClient::StartStageTask(ParseAndNormalizeEndpoint(ep1), wsettings, req0, 15000);
+			} catch (const std::exception &) {
+				// Acceptable if deferred server Stop() closes socket right after stage completes.
+			}
+		});
+
+		while (w1_mgr.GetWorkerStatus().active_query_count == 0) {
+			std::this_thread::yield();
+		}
+
+		auto drain0 = QueryOk(w1_con, "CALL duckskein_stop_worker(drain := true, wait_ms := 0)");
+		REQUIRE(Cell(*drain0, 0, 0).ToString() == "DRAINING");
+		REQUIRE(Cell(*drain0, 2, 0).GetValue<uint64_t>() == 1);
+
+		// Deterministic unblock: release the active stage on the HandleConnection worker thread.
+		w1_hub->MarkProducerEos(qid0, 1, 0, 0);
+		client_t0.join();
+
+		while (w1_mgr.GetWorkerStatus().worker_state != WorkerServiceState::STOPPED) {
+			std::this_thread::yield();
+		}
+		REQUIRE(w1_mgr.GetWorkerStatus().active_query_count == 0);
+		w1_hub->CleanupQuery(qid0);
+		SharedSpoolExchange::CleanupQuerySpool(fs, abs_spool, qid0);
+
+		// Immediate restart on the same endpoint must reap retired stoppers and rebind cleanly.
+		REQUIRE(Cell(*QueryOk(w1_con, "CALL duckskein_start_worker('" + ep1 + "')"), 0, 0).ToString() == "READY");
+
+		// 1b. wait_ms := 5000 waits until the active stage finishes and stops cleanly on the caller thread.
+		const string qid5 = "q_c11_drain_5000";
+		fs.CreateDirectoriesRecursive(SharedSpoolExchange::BuildQueryDirectoryPath(abs_spool, qid5));
+		w1_hub->PrepareChannel(qid5, 1, 0, 1, 1024ULL * 1024ULL);
+		const string w1_session5 = w1_mgr.GetWorkerStatus().worker_session_id;
+		auto req5 = make_blocking_exchange_stage_req(qid5, w1_session5);
+
+		std::thread client_t5([&]() {
+			try {
+				(void)WorkerRpcClient::StartStageTask(ParseAndNormalizeEndpoint(ep1), wsettings, req5, 15000);
+			} catch (const std::exception &) {
+				// Acceptable if Stop() closes idle/finishing socket concurrently with response flush.
+			}
+		});
+
+		while (w1_mgr.GetWorkerStatus().active_query_count == 0) {
+			std::this_thread::yield();
+		}
+
+		string stop5_state;
+		uint64_t stop5_active = 999;
+		std::thread stop_t5([&]() {
+			auto res = QueryOk(w1_stop_con, "CALL duckskein_stop_worker(drain := true, wait_ms := 5000)");
+			stop5_state = Cell(*res, 0, 0).ToString();
+			stop5_active = Cell(*res, 2, 0).GetValue<uint64_t>();
+		});
+
+		while (w1_mgr.GetWorkerStatus().worker_state != WorkerServiceState::DRAINING) {
+			std::this_thread::yield();
+		}
+
+		w1_hub->MarkProducerEos(qid5, 1, 0, 0);
+		stop_t5.join();
+		client_t5.join();
+
+		REQUIRE(stop5_state == "STOPPED");
+		REQUIRE(stop5_active == 0);
+		w1_hub->CleanupQuery(qid5);
+		SharedSpoolExchange::CleanupQuerySpool(fs, abs_spool, qid5);
+
+		// Restart Worker 1 for the remaining regression tests.
+		REQUIRE(Cell(*QueryOk(w1_con, "CALL duckskein_start_worker('" + ep1 + "')"), 0, 0).ToString() == "READY");
+		// Invalidate cached health probe from before restart so reg2 observes the new worker_session_id immediately.
+		GetDatabaseState(*db0.instance)->GetClusterManager().ClearHealthCache();
+		(void)QueryOk(con, "SELECT * FROM duckskein_cluster_check('reg2')");
+	}
+
+	// 2. C-1-4: Hive-partitioned Parquet PhysicalWindow, PhysicalAsOfJoin, and PhysicalPartitionedAggregate.
+	{
+		const auto hive_l_root = std::filesystem::absolute(data_dir.dir / "hive_l");
+		const auto hive_r_root = std::filesystem::absolute(data_dir.dir / "hive_r");
+		const vector<string> parts = {"a", "b", "c", "d"};
+		for (idx_t p = 0; p < parts.size(); p++) {
+			const auto l_dir = hive_l_root / ("part=" + parts[p]);
+			const auto r_dir = hive_r_root / ("part=" + parts[p]);
+			std::filesystem::create_directories(l_dir);
+			std::filesystem::create_directories(r_dir);
+			const int64_t base_id = static_cast<int64_t>(p * 50);
+			QueryOk(con, "COPY (SELECT (i + " + std::to_string(base_id) +
+			                 ") AS id, (i * 10)::BIGINT AS ts, "
+			                 "((i * 7 + " +
+			                 std::to_string(p) +
+			                 ") % 100)::BIGINT AS val, "
+			                 "CASE WHEN (i % 2) = 0 THEN 'TagA' ELSE 'taga' END AS tag "
+			                 "FROM range(1, 51) t(i)) TO '" +
+			                 (l_dir / "data.parquet").string() + "' (FORMAT PARQUET)");
+			QueryOk(con, "COPY (SELECT (i * 15)::BIGINT AS ts, (i * 100 + " + std::to_string(p) +
+			                 ")::BIGINT AS rval FROM range(1, 35) t(i)) TO '" + (r_dir / "data.parquet").string() +
+			                 "' (FORMAT PARQUET)");
+		}
+
+		const string hive_l_glob = (hive_l_root / "*" / "*.parquet").string();
+		const string hive_r_glob = (hive_r_root / "*" / "*.parquet").string();
+
+		// 2a. Hive-partitioned PhysicalWindow (HASH_REPARTITION path) clears partition_info.partition_columns.
+		DistributedQueryExecutionSummary win_hash_summary;
+		run_and_compare_exact("SELECT part, id, SUM(val) OVER (PARTITION BY part ORDER BY id) AS run_sum "
+		                      "FROM read_parquet('" +
+		                          hive_l_glob + "', hive_partitioning = true) ORDER BY part, id",
+		                      true, "c14_hive_window_hash_repartition", &win_hash_summary);
+		REQUIRE(win_hash_summary.total_stages >= 2);
+		REQUIRE(win_hash_summary.total_worker_optimizer_invocations == 0);
+
+		// 2b. Hive-partitioned PhysicalWindow (GATHER fallback due to non-binary collation on secondary key).
+		DistributedQueryExecutionSummary win_gather_summary;
+		run_and_compare_exact("SELECT part, id, SUM(val) OVER (PARTITION BY part, tag COLLATE NOCASE ORDER BY id) "
+		                      "AS run_sum FROM read_parquet('" +
+		                          hive_l_glob + "', hive_partitioning = true) ORDER BY part, id",
+		                      true, "c14_hive_window_gather", &win_gather_summary);
+		REQUIRE(win_gather_summary.total_stages >= 2);
+		REQUIRE(win_gather_summary.total_worker_optimizer_invocations == 0);
+
+		// 2c. Hive-partitioned PhysicalAsOfJoin clears partition_infos when children are cut to exchanges.
+		DistributedQueryExecutionSummary asof_summary;
+		run_and_compare_exact("SELECT l.part, l.id, l.ts, r.rval "
+		                      "FROM read_parquet('" +
+		                          hive_l_glob +
+		                          "', hive_partitioning = true) l "
+		                          "ASOF JOIN read_parquet('" +
+		                          hive_r_glob +
+		                          "', hive_partitioning = true) r "
+		                          "ON l.part = r.part AND l.ts >= r.ts ORDER BY l.part, l.id",
+		                      true, "c14_hive_asof_join", &asof_summary);
+		REQUIRE(asof_summary.total_stages >= 2);
+
+		// 2d. Hive-partitioned PhysicalPartitionedAggregate stays intact (local fallback) with zero OOB crash.
+		run_and_compare_exact("SELECT part, SUM(val) AS s, COUNT(*) AS c "
+		                      "FROM read_parquet('" +
+		                          hive_l_glob + "', hive_partitioning = true) GROUP BY part ORDER BY part",
+		                      true, "c14_hive_partitioned_aggregate_fallback");
+	}
+
+	// 3. C-1-5: HandleOrder LateMaterialization false-match rejection vs genuine LateMaterialization TopN.
+	{
+		const string w0_path = std::filesystem::absolute(data_dir.dir / "lm_w0.parquet").string();
+		const string w1_path = std::filesystem::absolute(data_dir.dir / "lm_w1.parquet").string();
+		QueryOk(con, "COPY (SELECT i::BIGINT AS id, i::BIGINT AS col_a, (1001 - i)::BIGINT AS col_b, "
+		             "'p1_' || i AS pad1, 'p2_' || i AS pad2, 'p3_' || i AS pad3, 'p4_' || i AS pad4, "
+		             "(i * 3)::BIGINT AS pad5, (i * 5)::BIGINT AS pad6 "
+		             "FROM range(1, 501) t(i)) TO '" +
+		                 w0_path + "' (FORMAT PARQUET)");
+		QueryOk(con, "COPY (SELECT i::BIGINT AS id, i::BIGINT AS col_a, (1001 - i)::BIGINT AS col_b, "
+		             "'p1_' || i AS pad1, 'p2_' || i AS pad2, 'p3_' || i AS pad3, 'p4_' || i AS pad4, "
+		             "(i * 3)::BIGINT AS pad5, (i * 5)::BIGINT AS pad6 "
+		             "FROM range(501, 1001) t(i)) TO '" +
+		                 w1_path + "' (FORMAT PARQUET)");
+		const string file_list = "['" + w0_path + "', '" + w1_path + "']";
+
+		// 3a. Single file_index SEMI JOIN + mismatched ORDER BY must return all 1000 rows (NOT truncated to 600).
+		auto res_1000 = run_and_compare_exact("SELECT p.id, p.col_b FROM read_parquet(" + file_list +
+		                                          ") p "
+		                                          "SEMI JOIN (SELECT file_index FROM read_parquet(" +
+		                                          file_list +
+		                                          ") ORDER BY file_index LIMIT 600) k "
+		                                          "ON p.file_index = k.file_index ORDER BY p.col_b, p.id",
+		                                      true, "c15_file_index_semi_join_1000_rows");
+		REQUIRE(res_1000->RowCount() == 1000);
+
+		// 3b. Single file_index SEMI JOIN with LIMIT 100 must return all 500 rows of file 0 (NOT truncated to 100).
+		auto res_500 = run_and_compare_exact("SELECT p.id, p.col_b FROM read_parquet(" + file_list +
+		                                         ") p "
+		                                         "SEMI JOIN (SELECT file_index FROM read_parquet(" +
+		                                         file_list +
+		                                         ") ORDER BY file_index LIMIT 100) k "
+		                                         "ON p.file_index = k.file_index ORDER BY p.col_b",
+		                                     true, "c15_file_index_semi_join_500_rows");
+		REQUIRE(res_500->RowCount() == 500);
+
+		// 3c. Two-key SEMI JOINs that do NOT match LateMaterialization's exact (file_index, file_row_number)
+		//     equality keys must reject LateMaterialization cleanly (project only join keys on RHS so TOP_N sits
+		//     directly under the SEMI HASH_JOIN with no intervening PROJECTION).
+		auto res_wrong_pair =
+		    run_and_compare_exact("SELECT p.id, p.col_a, p.col_b FROM read_parquet(" + file_list +
+		                              ") p "
+		                              "SEMI JOIN (SELECT file_index, col_a FROM read_parquet(" +
+		                              file_list +
+		                              ") ORDER BY col_a ASC LIMIT 100) k "
+		                              "ON p.file_index = k.file_index AND p.col_a = k.col_a ORDER BY p.col_a ASC",
+		                          true, "c15_wrong_two_key_semi_join");
+		REQUIRE(res_wrong_pair->RowCount() == 100);
+
+		auto res_non_eq =
+		    run_and_compare_exact("SELECT p.id, p.col_a, p.col_b FROM read_parquet(" + file_list +
+		                              ") p "
+		                              "SEMI JOIN (SELECT file_index, file_row_number FROM read_parquet(" +
+		                              file_list +
+		                              ") ORDER BY file_index ASC LIMIT 100) k "
+		                              "ON p.file_index = k.file_index AND p.file_row_number <= k.file_row_number "
+		                              "ORDER BY p.col_a ASC",
+		                          true, "c15_non_eq_two_key_semi_join");
+		REQUIRE(res_non_eq->RowCount() >= 100);
+
+		auto res_swapped =
+		    run_and_compare_exact("SELECT p.id, p.col_a, p.col_b FROM read_parquet(" + file_list +
+		                              ") p "
+		                              "SEMI JOIN (SELECT file_index, file_row_number FROM read_parquet(" +
+		                              file_list +
+		                              ") ORDER BY file_index ASC LIMIT 100) k "
+		                              "ON p.file_index = k.file_row_number AND p.file_row_number = k.file_index "
+		                              "ORDER BY p.col_a ASC",
+		                          true, "c15_swapped_row_id_semi_join");
+		REQUIRE(res_swapped->RowCount() <= 4);
+
+		// 3d. Explicit (file_index, file_row_number) SEMI JOIN with mismatched ORDER BY keys (col_b vs file_index)
+		//     must fall back safely instead of selecting top-K by col_b instead of global top-K by file_index.
+		auto res_mismatch =
+		    run_and_compare_exact("SELECT p.id, p.col_a, p.col_b FROM read_parquet(" + file_list +
+		                              ") p "
+		                              "SEMI JOIN (SELECT file_index, file_row_number FROM read_parquet(" +
+		                              file_list +
+		                              ") "
+		                              "ORDER BY file_index ASC LIMIT 100) k "
+		                              "ON p.file_index = k.file_index AND p.file_row_number = k.file_row_number "
+		                              "ORDER BY p.col_b ASC",
+		                          true, "c15_row_id_semi_join_order_key_mismatch");
+		REQUIRE(res_mismatch->RowCount() == 100);
+
+		// 3e. Genuine DuckDB LateMaterialization TopN (both simple and expression ORDER BY) still optimizes cleanly.
+		DistributedQueryExecutionSummary lm_simple_summary;
+		auto res_lm =
+		    run_and_compare_exact("SELECT * FROM read_parquet(" + file_list + ") ORDER BY col_b DESC, id ASC LIMIT 10",
+		                          true, "c15_genuine_late_mat_simple", &lm_simple_summary);
+		REQUIRE(res_lm->RowCount() == 10);
+		REQUIRE(lm_simple_summary.total_stages >= 2);
+		REQUIRE(lm_simple_summary.total_worker_optimizer_invocations == 0);
+
+		DistributedQueryExecutionSummary lm_expr_summary;
+		auto res_lm_expr = run_and_compare_exact("SELECT * FROM read_parquet(" + file_list +
+		                                             ") ORDER BY (col_a * 2 + col_b) DESC, id ASC LIMIT 10",
+		                                         true, "c15_genuine_late_mat_expr", &lm_expr_summary);
+		REQUIRE(res_lm_expr->RowCount() == 10);
+		REQUIRE(lm_expr_summary.total_stages >= 2);
+		REQUIRE(lm_expr_summary.total_worker_optimizer_invocations == 0);
+	}
+
+	// 4. C-1-7 & C-1-8c: Multi-stage distributed join and early-stop LIMIT clean up remote worker QueryExchangeHub.
+	{
+		const string lhs0 = std::filesystem::absolute(data_dir.dir / "join_l0.parquet").string();
+		const string lhs1 = std::filesystem::absolute(data_dir.dir / "join_l1.parquet").string();
+		const string rhs0 = std::filesystem::absolute(data_dir.dir / "join_r0.parquet").string();
+		const string rhs1 = std::filesystem::absolute(data_dir.dir / "join_r1.parquet").string();
+		QueryOk(con, "COPY (SELECT i::BIGINT AS k, (i * 10)::BIGINT AS lv FROM range(1, 2001) t(i)) TO '" + lhs0 +
+		                 "' (FORMAT PARQUET)");
+		QueryOk(con, "COPY (SELECT i::BIGINT AS k, (i * 10)::BIGINT AS lv FROM range(2001, 4001) t(i)) TO '" + lhs1 +
+		                 "' (FORMAT PARQUET)");
+		QueryOk(con, "COPY (SELECT i::BIGINT AS k, (i * 3)::BIGINT AS rv FROM range(1, 1501) t(i)) TO '" + rhs0 +
+		                 "' (FORMAT PARQUET)");
+		QueryOk(con, "COPY (SELECT i::BIGINT AS k, (i * 3)::BIGINT AS rv FROM range(1501, 3001) t(i)) TO '" + rhs1 +
+		                 "' (FORMAT PARQUET)");
+
+		const string l_glob = "['" + lhs0 + "', '" + lhs1 + "']";
+		const string r_glob = "['" + rhs0 + "', '" + rhs1 + "']";
+
+		// Multi-stage hash join across 2 workers: triggers PrepareExchange + RuntimeFilter on remote Worker 1, then
+		// CLEANUP_QUERY_REQ must release all remote QueryExchangeHub state on completion.
+		DistributedQueryExecutionSummary join_summary;
+		run_and_compare_exact("SELECT COUNT(*) AS cnt, SUM(l.lv + r.rv) AS total "
+		                      "FROM read_parquet(" +
+		                          l_glob + ") l JOIN read_parquet(" + r_glob + ") r ON l.k = r.k",
+		                      true, "c17_remote_hub_cleanup_join", &join_summary);
+		REQUIRE(join_summary.total_stages >= 3);
+		REQUIRE(join_summary.total_worker_optimizer_invocations == 0);
+
+		REQUIRE(w1_hub->ActiveChannelCount() == 0);
+		REQUIRE(w1_hub->ActiveRuntimeFilterCount() == 0);
+		REQUIRE(w1_hub->CancelledQueryCount() == 0);
+		REQUIRE(w1_hub->ActiveCancelCallbackCount() == 0);
+		REQUIRE(coord_hub->ActiveChannelCount() == 0);
+		REQUIRE(coord_hub->ActiveRuntimeFilterCount() == 0);
+		REQUIRE(coord_hub->CancelledQueryCount() == 0);
+		REQUIRE(coord_hub->ActiveCancelCallbackCount() == 0);
+
+		// Early-stop LIMIT (C-1-8c): Coordinator cancels workers without prematurely ripping out hub state before
+		// worker threads join, then cleanup_guard cleans both local and remote hubs.
+		QueryOk(con, "SET duckskein_execution = 'force'");
+		QueryOk(con, "SET duckskein_cluster = 'reg2'");
+		auto lim_res = QueryOk(con, "SELECT k, lv FROM read_parquet(" + l_glob + ") LIMIT 5");
+		REQUIRE(lim_res->RowCount() == 5);
+		QueryOk(con, "SET duckskein_execution = 'off'");
+
+		REQUIRE(w1_hub->ActiveChannelCount() == 0);
+		REQUIRE(w1_hub->CancelledQueryCount() == 0);
+		REQUIRE(w1_hub->ActiveCancelCallbackCount() == 0);
+		REQUIRE(coord_hub->ActiveChannelCount() == 0);
+		REQUIRE(coord_hub->CancelledQueryCount() == 0);
+		REQUIRE(coord_hub->ActiveCancelCallbackCount() == 0);
+	}
+
+	// 5. C-1-8b: Early cancellation before stage registration or during RF wait prevents stage execution.
+	{
+		// Build a trivial 1-row scalar stage plan for Worker 1.
+		unique_ptr<PhysicalPlan> scalar_phys;
+		con.context->RunFunctionInTransaction([&]() {
+			Parser parser(*con.context);
+			parser.ParseQuery("SELECT 42 AS v");
+			Planner planner(*con.context);
+			planner.CreatePlan(std::move(parser.statements[0]));
+			Optimizer optimizer(*planner.binder, *con.context);
+			auto logical = optimizer.Optimize(std::move(planner.plan));
+			PhysicalPlanGenerator gen(*con.context);
+			scalar_phys = gen.Plan(std::move(logical));
+		});
+		REQUIRE(scalar_phys != nullptr);
+
+		const string w1_session = w1_mgr.GetWorkerStatus().worker_session_id;
+		PhysicalPlanStartMetadata meta;
+		meta.query_label = "c18b_scalar_stage";
+		meta.types = {LogicalType::INTEGER};
+		meta.names = {"v"};
+
+		// 5a. Cancel arrives BEFORE ExecuteStageTaskOnWorker registers its cancel callback.
+		const string pre_qid = "q_c18b_pre_cancelled";
+		PlanEnvelope pre_env;
+		con.context->RunFunctionInTransaction([&]() {
+			pre_env = PlanEnvelopeCodec::SealFromPhysicalPlan(*con.context, pre_qid, w1_session, 0, scalar_phys->Root(),
+			                                                  meta, frozen, 60000);
+		});
+		StartStageRequest pre_req;
+		pre_req.query_id = pre_qid;
+		pre_req.worker_session_id = w1_session;
+		pre_req.plan_envelope_bytes = PlanEnvelopeCodec::Encode(pre_env);
+		pre_req.output_routing.kind = StageOutputRoutingKind::SHARED_SPOOL;
+		pre_req.output_routing.exchange_id = 1;
+		pre_req.output_routing.spool_uri = abs_spool;
+
+		w1_hub->CancelQuery(pre_qid, "cancelled before stage start");
+		REQUIRE(w1_hub->IsQueryCancelled(pre_qid));
+
+		auto pre_resp = DistributedQueryCoordinator::ExecuteStageTaskOnWorker(*db1.instance, wsettings, pre_req);
+		REQUIRE(!pre_resp.ok);
+		REQUIRE(pre_resp.error_message.find("QUERY_CANCELLED") != string::npos);
+		REQUIRE(pre_resp.rows_produced == 0);
+		REQUIRE(pre_resp.bytes_sent == 0);
+		REQUIRE(w1_hub->ActiveCancelCallbackCount() == 0);
+		w1_hub->CleanupQuery(pre_qid);
+		REQUIRE(!w1_hub->IsQueryCancelled(pre_qid));
+
+		// 5b. Cancel arrives AFTER RegisterCancelCallback while blocked in WaitForRuntimeFilter.
+		const string rf_qid = "q_c18b_rf_wait_cancelled";
+		PlanEnvelope rf_env;
+		con.context->RunFunctionInTransaction([&]() {
+			rf_env = PlanEnvelopeCodec::SealFromPhysicalPlan(*con.context, rf_qid, w1_session, 0, scalar_phys->Root(),
+			                                                 meta, frozen, 60000);
+		});
+		StartStageRequest rf_req;
+		rf_req.query_id = rf_qid;
+		rf_req.worker_session_id = w1_session;
+		rf_req.plan_envelope_bytes = PlanEnvelopeCodec::Encode(rf_env);
+		rf_req.output_routing.kind = StageOutputRoutingKind::SHARED_SPOOL;
+		rf_req.output_routing.exchange_id = 1;
+		rf_req.output_routing.spool_uri = abs_spool;
+		ProbeRuntimeFilterSpec pf;
+		pf.filter_id = 888;
+		pf.key_column_idx = 0;
+		pf.wait_timeout_ms = 5000;
+		rf_req.probe_filters.push_back(pf);
+
+		StartStageResponse rf_resp;
+		std::thread worker_t([&]() {
+			rf_resp = DistributedQueryCoordinator::ExecuteStageTaskOnWorker(*db1.instance, wsettings, rf_req);
+		});
+		while (w1_hub->ActiveCancelCallbackCount() == 0) {
+			std::this_thread::yield();
+		}
+		w1_hub->CancelQuery(rf_qid, "cancelled during runtime filter wait");
+		worker_t.join();
+
+		REQUIRE(!rf_resp.ok);
+		REQUIRE(rf_resp.error_message.find("QUERY_CANCELLED") != string::npos);
+		REQUIRE(rf_resp.rows_produced == 0);
+		REQUIRE(rf_resp.bytes_sent == 0);
+		REQUIRE(w1_hub->ActiveCancelCallbackCount() == 0);
+		w1_hub->CleanupQuery(rf_qid);
+
+		// 5c. C-1-2: Live duckskein_cancel_query exercises weak_ptr<ClientContext> cancel callback in
+		//     DistributedPlanInitGlobal without raw-reference UAF even under concurrent execution teardown.
+		{
+			const string cancel_f0 = std::filesystem::absolute(data_dir.dir / "cancel_f0.parquet").string();
+			const string cancel_f1 = std::filesystem::absolute(data_dir.dir / "cancel_f1.parquet").string();
+			QueryOk(con, "COPY (SELECT i::BIGINT AS k, (i * 2)::BIGINT AS v FROM range(1, 50001) t(i)) TO '" +
+			                 cancel_f0 + "' (FORMAT PARQUET)");
+			QueryOk(con, "COPY (SELECT i::BIGINT AS k, (i * 2)::BIGINT AS v FROM range(50001, 100001) t(i)) TO '" +
+			                 cancel_f1 + "' (FORMAT PARQUET)");
+			const string c_glob = "['" + cancel_f0 + "', '" + cancel_f1 + "']";
+
+			Connection query_con(db0);
+			Connection cancel_con(db0);
+			QueryOk(query_con, "SET duckskein_execution = 'force'");
+			QueryOk(query_con, "SET duckskein_cluster = 'reg2'");
+			auto db_state = GetDatabaseState(*db0.instance);
+
+			std::atomic<bool> query_done {false};
+			std::atomic<bool> cancel_invoked {false};
+			std::thread cancel_watcher([&]() {
+				while (!query_done.load(std::memory_order_acquire)) {
+					const auto active = db_state->ListQueries();
+					for (const auto &entry : active) {
+						if (entry.state == "RUNNING") {
+							auto cres = cancel_con.Query("CALL duckskein_cancel_query('" + entry.query_id + "')");
+							if (cres && !cres->HasError()) {
+								cancel_invoked.store(true, std::memory_order_release);
+								return;
+							}
+						}
+					}
+					std::this_thread::yield();
+				}
+			});
+
+			// Heavy self-join ensures RUNNING registration stays active long enough for duckskein_cancel_query to fire.
+			auto heavy_res = query_con.Query("SELECT COUNT(*) FROM read_parquet(" + c_glob + ") a JOIN read_parquet(" +
+			                                 c_glob + ") b ON (a.k % 50) = (b.k % 50)");
+			query_done.store(true, std::memory_order_release);
+			cancel_watcher.join();
+			REQUIRE(cancel_invoked.load(std::memory_order_acquire));
+			REQUIRE(heavy_res != nullptr);
+			REQUIRE(heavy_res->HasError());
+		}
+	}
+
+	REQUIRE(Cell(*QueryOk(w1_con, "CALL duckskein_stop_worker(drain := true, wait_ms := 5000)"), 0, 0).ToString() ==
+	        "STOPPED");
+	REQUIRE(Cell(*QueryOk(con, "CALL duckskein_stop_worker(drain := true, wait_ms := 5000)"), 0, 0).ToString() ==
+	        "STOPPED");
+}
