@@ -29,5 +29,10 @@ struct CorePatchSet {
 	vector<string> MissingRequiredSeams() const;
 };
 
+// Validates that the running DuckDB binary matches `core.source_id` and provides every required Core seam.
+// Throws InvalidInputException with UNSUPPORTED_DUCKDB_BUILD on any mismatch (no degraded mode).
+void ValidateCoreBuild(const CorePatchSet &core, const char *running_source_id,
+                       const vector<string> &missing_required_seams);
+
 } // namespace duckskein
 } // namespace duckdb

@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.5)
+cmake_minimum_required(VERSION 3.14...3.29)
 
 set(TARGET_NAME duckskein)
 set(EXTENSION_NAME ${TARGET_NAME}_extension)
@@ -11,14 +11,19 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/core_seam_manifest.cmake)
 
-include_directories(src/include ${DUCKSKEIN_GENERATED_INCLUDE_DIR})
-
 set(EXTENSION_SOURCES
     src/duckskein_extension.cpp
     src/plan_ir/core_seam_manifest.cpp)
 
 build_static_extension(${TARGET_NAME} ${EXTENSION_SOURCES})
 build_loadable_extension(${TARGET_NAME} " " ${EXTENSION_SOURCES})
+
+target_include_directories(${EXTENSION_NAME} PRIVATE
+    ${CMAKE_CURRENT_LIST_DIR}/src/include
+    ${DUCKSKEIN_GENERATED_INCLUDE_DIR})
+target_include_directories(${LOADABLE_EXTENSION_NAME} PRIVATE
+    ${CMAKE_CURRENT_LIST_DIR}/src/include
+    ${DUCKSKEIN_GENERATED_INCLUDE_DIR})
 
 install(
   TARGETS ${EXTENSION_NAME}

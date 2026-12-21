@@ -131,17 +131,17 @@ Seam-Upstream: none
 Seam-Removal: upstream provides an equivalent physical plan codec
 
 diff --git a/extension/core_functions/aggregate/algebraic/avg.cpp b/extension/core_functions/aggregate/algebraic/avg.cpp
-index bbe22c410bb..28cdbba8594 100644
+index 7c2fc82b1bf..0b86444d6d1 100644
 --- a/extension/core_functions/aggregate/algebraic/avg.cpp
 +++ b/extension/core_functions/aggregate/algebraic/avg.cpp
-@@ -317,18 +317,41 @@ AggregateFunction GetAverageAggregate(PhysicalType type) {
+@@ -532,18 +532,42 @@ AggregateFunction GetAverageAggregate(PhysicalType type) {
  	}
  }
  
 -unique_ptr<FunctionData> BindDecimalAvg(BindAggregateFunctionInput &input) {
 -	auto &function = input.GetBoundFunction();
 -	auto &arguments = input.GetArguments();
--	auto decimal_type = arguments[0]->GetReturnType();
+-	auto decimal_type = BindDecimalArgument(input.GetClientContext(), arguments[0], "avg");
 +void DecimalAvgSerialize(Serializer &serializer, const optional_ptr<FunctionData> bind_data,
 +                         const BoundAggregateFunction &function) {
 +}
@@ -174,13 +174,14 @@ index bbe22c410bb..28cdbba8594 100644
 +unique_ptr<FunctionData> BindDecimalAvg(BindAggregateFunctionInput &input) {
 +	auto &function = input.GetBoundFunction();
 +	auto &arguments = input.GetArguments();
-+	return SetDecimalAvgImplementation(function, arguments[0]->GetReturnType());
++	auto decimal_type = BindDecimalArgument(input.GetClientContext(), arguments[0], "avg");
++	return SetDecimalAvgImplementation(function, decimal_type);
 +}
 +
  } // namespace
  
  AggregateFunctionSet AvgFun::GetFunctions() {
-@@ -338,6 +361,8 @@ AggregateFunctionSet AvgFun::GetFunctions() {
+@@ -553,6 +577,8 @@ AggregateFunctionSet AvgFun::GetFunctions() {
  	AggregateFunction decimal_avg({}, LogicalTypeId::DECIMAL, nullptr, nullptr, nullptr, nullptr, nullptr,
  	                              FunctionNullHandling::DEFAULT_NULL_HANDLING, nullptr, BindDecimalAvg);
  	decimal_avg.GetSignature().AddParameter("x", LogicalTypeId::DECIMAL);
@@ -190,7 +191,7 @@ index bbe22c410bb..28cdbba8594 100644
  	avg.AddFunction(GetAverageAggregate(PhysicalType::INT16));
  	avg.AddFunction(GetAverageAggregate(PhysicalType::INT32));
 diff --git a/extension/core_functions/aggregate/distributive/arg_min_max.cpp b/extension/core_functions/aggregate/distributive/arg_min_max.cpp
-index e8a10f9d661..a7d7ebc32cf 100644
+index 4059847d24c..7e001242756 100644
 --- a/extension/core_functions/aggregate/distributive/arg_min_max.cpp
 +++ b/extension/core_functions/aggregate/distributive/arg_min_max.cpp
 @@ -1,6 +1,8 @@
@@ -202,7 +203,7 @@ index e8a10f9d661..a7d7ebc32cf 100644
  #include "duckdb/common/smaller_binary.hpp"
  #include "duckdb/common/vector_operations/vector_operations.hpp"
  #include "duckdb/function/aggregate/minmax_n_helpers.hpp"
-@@ -391,6 +393,32 @@ struct VectorArgMinMaxBase : ArgMinMaxBase<COMPARATOR> {
+@@ -387,6 +389,32 @@ struct VectorArgMinMaxBase : ArgMinMaxBase<COMPARATOR> {
  	}
  };
  
@@ -235,7 +236,7 @@ index e8a10f9d661..a7d7ebc32cf 100644
  template <class OP>
  bind_aggregate_function_t GetBindFunction(const ArgMinMaxNullHandling null_handling) {
  	switch (null_handling) {
-@@ -414,6 +442,7 @@ AggregateFunction GetGenericArgMinMaxFunction(const ArgMinMaxNullHandling null_h
+@@ -410,6 +438,7 @@ AggregateFunction GetGenericArgMinMaxFunction(const ArgMinMaxNullHandling null_h
  	function.GetSignature().AddParameter("arg", LogicalType::ANY).AddParameter("val", LogicalType::ANY);
  	AggregateFunction::WireStructStateType<STATE>(function);
  	function.SetStatisticsCallback(AggregateFunction::PropagateInputValueStats);
@@ -243,7 +244,7 @@ index e8a10f9d661..a7d7ebc32cf 100644
  	return function;
  }
  
-@@ -430,6 +459,7 @@ AggregateFunction GetVectorArgMinMaxFunctionInternal(const LogicalType &by_type,
+@@ -426,6 +455,7 @@ AggregateFunction GetVectorArgMinMaxFunctionInternal(const LogicalType &by_type,
  	function.GetSignature().AddParameter("arg", type).AddParameter("val", by_type);
  	AggregateFunction::WireStructStateType<STATE>(function);
  	function.SetStatisticsCallback(AggregateFunction::PropagateInputValueStats);
@@ -251,7 +252,7 @@ index e8a10f9d661..a7d7ebc32cf 100644
  	return function;
  #else
  	auto function = GetGenericArgMinMaxFunction<OP>(null_handling);
-@@ -491,6 +521,7 @@ AggregateFunction GetArgMinMaxFunctionInternal(const LogicalType &by_type, const
+@@ -487,6 +517,7 @@ AggregateFunction GetArgMinMaxFunctionInternal(const LogicalType &by_type, const
  	function.GetSignature().GetParameter(1).SetName("val");
  	function.SetBindCallback(GetBindFunction<OP>(null_handling));
  	function.SetStatisticsCallback(AggregateFunction::PropagateInputValueStats);
@@ -259,7 +260,7 @@ index e8a10f9d661..a7d7ebc32cf 100644
  #else
  	auto function = GetGenericArgMinMaxFunction<OP>(null_handling);
  	function.GetSignature().GetParameter(0).SetType(type);
-@@ -553,6 +584,36 @@ AggregateFunction GetDecimalArgMinMaxFunction(const LogicalType &by_type, const
+@@ -549,6 +580,38 @@ AggregateFunction GetDecimalArgMinMaxFunction(const LogicalType &by_type, const
  #endif
  }
  
@@ -271,14 +272,15 @@ index e8a10f9d661..a7d7ebc32cf 100644
 +template <class OP>
 +unique_ptr<FunctionData> SetDecimalArgMinMaxImplementation(BoundAggregateFunction &function,
 +                                                           const LogicalType &decimal_type, const LogicalType &by_type,
-+                                                           ArgMinMaxNullHandling null_handling) {
++                                                           ArgMinMaxNullHandling null_handling,
++                                                           bool nulls_last = true) {
 +	auto name = function.GetName();
 +	function.ReplaceImplementation(GetDecimalArgMinMaxFunction<OP>(by_type, decimal_type, null_handling));
 +	function.SetName(std::move(name));
 +	function.SetStatisticsCallback(AggregateFunction::PropagateInputValueStats);
 +	function.SetReturnType(decimal_type);
 +	function.SetDeserializeCallback(DecimalArgMinMaxDeserialize<OP>);
-+	return make_uniq<ArgMinMaxFunctionData>(null_handling);
++	return make_uniq<ArgMinMaxFunctionData>(null_handling, nulls_last);
 +}
 +
 +template <class OP>
@@ -290,13 +292,14 @@ index e8a10f9d661..a7d7ebc32cf 100644
 +	// replacing the implementation resets the arguments
 +	auto decimal_type = function.GetArguments()[0];
 +	auto by_type = function.GetArguments()[1];
-+	return SetDecimalArgMinMaxImplementation<OP>(function, decimal_type, by_type, data->null_handling);
++	return SetDecimalArgMinMaxImplementation<OP>(function, decimal_type, by_type, data->null_handling,
++	                                             data->nulls_last);
 +}
 +
  template <class OP, ArgMinMaxNullHandling NULL_HANDLING>
  unique_ptr<FunctionData> BindDecimalArgMinMax(BindAggregateFunctionInput &input) {
  	auto &context = input.GetClientContext();
-@@ -585,15 +646,7 @@ unique_ptr<FunctionData> BindDecimalArgMinMax(BindAggregateFunctionInput &input)
+@@ -581,15 +644,7 @@ unique_ptr<FunctionData> BindDecimalArgMinMax(BindAggregateFunctionInput &input)
  	if (best_target != DConstants::INVALID_INDEX) {
  		by_type = by_types[best_target];
  	}
@@ -313,7 +316,7 @@ index e8a10f9d661..a7d7ebc32cf 100644
  }
  
  template <class OP>
-@@ -613,6 +666,8 @@ void AddDecimalArgMinMaxFunctionBy(AggregateFunctionSet &fun, const LogicalType
+@@ -609,6 +664,8 @@ void AddDecimalArgMinMaxFunctionBy(AggregateFunctionSet &fun, const LogicalType
  	}
  	AggregateFunction function({}, LogicalTypeId::DECIMAL, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, bind);
  	function.GetSignature().AddParameter("arg", LogicalTypeId::DECIMAL).AddParameter("val", by_type);
@@ -322,7 +325,7 @@ index e8a10f9d661..a7d7ebc32cf 100644
  	fun.AddFunction(function);
  }
  
-@@ -884,6 +939,18 @@ void SpecializeArgMinMaxNullNFunction(PhysicalType val_type, PhysicalType arg_ty
+@@ -880,6 +937,18 @@ void SpecializeArgMinMaxNullNFunction(PhysicalType val_type, PhysicalType arg_ty
  	}
  }
  
@@ -340,11 +343,11 @@ index e8a10f9d661..a7d7ebc32cf 100644
 +
  template <ArgMinMaxNullHandling NULL_HANDLING, bool NULLS_LAST, class COMPARATOR>
  unique_ptr<FunctionData> ArgMinMaxNBind(BindAggregateFunctionInput &input) {
- 	auto &function = input.GetBoundFunction();
-@@ -893,20 +960,21 @@ unique_ptr<FunctionData> ArgMinMaxNBind(BindAggregateFunctionInput &input) {
- 			throw ParameterNotResolvedException();
+ 	auto &context = input.GetClientContext();
+@@ -891,20 +960,21 @@ unique_ptr<FunctionData> ArgMinMaxNBind(BindAggregateFunctionInput &input) {
  		}
  	}
+ 	ExpressionBinder::PushCollation(context, arguments[1], arguments[1]->GetReturnType());
 +	SpecializeArgMinMaxN<NULL_HANDLING, NULLS_LAST, COMPARATOR>(function, arguments[0]->GetReturnType(),
 +	                                                            arguments[1]->GetReturnType());
 +	return make_uniq<ArgMinMaxFunctionData>(NULL_HANDLING, NULLS_LAST);
@@ -375,7 +378,7 @@ index e8a10f9d661..a7d7ebc32cf 100644
  }
  
  template <ArgMinMaxNullHandling NULL_HANDLING, bool NULLS_LAST, class COMPARATOR>
-@@ -917,6 +985,8 @@ void AddArgMinMaxNFunction(AggregateFunctionSet &set) {
+@@ -915,6 +985,8 @@ void AddArgMinMaxNFunction(AggregateFunctionSet &set) {
  	    .AddParameter("arg", LogicalTypeId::ANY)
  	    .AddParameter("val", LogicalTypeId::ANY)
  	    .AddParameter("N", LogicalType::BIGINT);
@@ -385,10 +388,10 @@ index e8a10f9d661..a7d7ebc32cf 100644
  	set.AddFunction(function);
  }
 diff --git a/extension/core_functions/aggregate/distributive/sum.cpp b/extension/core_functions/aggregate/distributive/sum.cpp
-index 55a67fb589e..c2b311f7f18 100644
+index 883a5d71c83..9706411fa97 100644
 --- a/extension/core_functions/aggregate/distributive/sum.cpp
 +++ b/extension/core_functions/aggregate/distributive/sum.cpp
-@@ -256,6 +256,8 @@ void SumNoOverflowSerialize(Serializer &serializer, const optional_ptr<FunctionD
+@@ -265,6 +265,8 @@ void SumNoOverflowSerialize(Serializer &serializer, const optional_ptr<FunctionD
  	return;
  }
  
@@ -397,34 +400,36 @@ index 55a67fb589e..c2b311f7f18 100644
  unique_ptr<FunctionData> SumNoOverflowDeserialize(Deserializer &deserializer, BoundAggregateFunction &function) {
  	auto &context = deserializer.Get<ClientContext &>();
  	auto &return_type = deserializer.Get<const LogicalType &>();
-@@ -266,6 +268,9 @@ unique_ptr<FunctionData> SumNoOverflowDeserialize(Deserializer &deserializer, Bo
+@@ -273,11 +275,20 @@ unique_ptr<FunctionData> SumNoOverflowDeserialize(Deserializer &deserializer, Bo
+ 	for (auto &child : children) {
  		arguments.push_back(child.get().Copy());
- 		argument_types.push_back(child.get().GetReturnType());
  	}
-+	if (argument_types.size() != 1) {
-+		throw SerializationException("sum_no_overflow expects one argument, got %llu", argument_types.size());
++	if (arguments.size() != 1) {
++		throw SerializationException("sum_no_overflow expects one argument, got %llu", arguments.size());
 +	}
- 	auto &entry = Catalog::GetEntry<AggregateFunctionCatalogEntry>(
- 	    context, QualifiedName(Identifier::SystemCatalog(), Identifier::DefaultSchema(), Identifier("sum")));
- 	FunctionBinder binder(context);
-@@ -273,7 +278,8 @@ unique_ptr<FunctionData> SumNoOverflowDeserialize(Deserializer &deserializer, Bo
++	auto input_type = arguments[0]->GetReturnType().InternalType();
++	if (input_type != PhysicalType::INT32 && input_type != PhysicalType::INT64) {
++		throw SerializationException("sum_no_overflow expects an INT32 or INT64 argument, got %s",
++		                             arguments[0]->GetReturnType().ToString());
++	}
+ 	auto logical = BindLogicalSum(context, arguments);
  	if (logical.second || (!return_type.IsAggregateState() && logical.first.GetReturnType() != return_type)) {
  		throw SerializationException("Cannot reconstruct the logical sum signature");
  	}
 -	logical.first.ReplaceImplementation(function);
 +	// the implementation that the statistics picked, see SumPropagateStats
-+	logical.first.ReplaceImplementation(GetSumAggregateNoOverflow(argument_types[0].InternalType()));
++	logical.first.ReplaceImplementation(GetSumAggregateNoOverflow(input_type));
  	function = std::move(logical.first);
  	function.SetReturnType(return_type);
  	return nullptr;
-@@ -458,15 +464,38 @@ AggregateFunction GetDecimalSumAggregate(PhysicalType type) {
+@@ -478,15 +489,39 @@ AggregateFunction GetDecimalSumAggregate(PhysicalType type) {
  	}
  }
  
 -unique_ptr<FunctionData> BindDecimalSum(BindAggregateFunctionInput &input) {
 -	auto &function = input.GetBoundFunction();
 -	auto &arguments = input.GetArguments();
--	auto decimal_type = arguments[0]->GetReturnType();
+-	auto decimal_type = BindDecimalArgument(input.GetClientContext(), arguments[0], "sum");
 +void DecimalSumSerialize(Serializer &serializer, const optional_ptr<FunctionData> bind_data,
 +                         const BoundAggregateFunction &function) {
 +}
@@ -456,11 +461,12 @@ index 55a67fb589e..c2b311f7f18 100644
 +unique_ptr<FunctionData> BindDecimalSum(BindAggregateFunctionInput &input) {
 +	auto &function = input.GetBoundFunction();
 +	auto &arguments = input.GetArguments();
-+	SetDecimalSumImplementation(function, arguments[0]->GetReturnType());
++	auto decimal_type = BindDecimalArgument(input.GetClientContext(), arguments[0], "sum");
++	SetDecimalSumImplementation(function, decimal_type);
  	return nullptr;
  }
  
-@@ -527,6 +556,8 @@ AggregateFunctionSet SumFun::GetFunctions() {
+@@ -547,6 +582,8 @@ AggregateFunctionSet SumFun::GetFunctions() {
  	// decimal
  	AggregateFunction decimal_sum({}, LogicalTypeId::DECIMAL, nullptr, nullptr, nullptr, nullptr, nullptr,
  	                              FunctionNullHandling::DEFAULT_NULL_HANDLING, nullptr, BindDecimalSum);
@@ -470,10 +476,10 @@ index 55a67fb589e..c2b311f7f18 100644
  	sum.AddFunction(decimal_sum);
  	sum.AddFunction(GetSumAggregate(PhysicalType::BOOL));
 diff --git a/extension/core_functions/aggregate/holistic/approx_top_k.cpp b/extension/core_functions/aggregate/holistic/approx_top_k.cpp
-index ab354bb1aae..ebc99d42716 100644
+index 6e9b645382d..c43d40c12d5 100644
 --- a/extension/core_functions/aggregate/holistic/approx_top_k.cpp
 +++ b/extension/core_functions/aggregate/holistic/approx_top_k.cpp
-@@ -554,6 +554,20 @@ void ApproxTopKImportState(AggregateImportInputData &input) {
+@@ -569,6 +569,20 @@ void ApproxTopKImportState(AggregateImportInputData &input) {
  	}
  }
  
@@ -494,7 +500,7 @@ index ab354bb1aae..ebc99d42716 100644
  unique_ptr<FunctionData> ApproxTopKBind(BindAggregateFunctionInput &input) {
  	auto &function = input.GetBoundFunction();
  	auto &arguments = input.GetArguments();
-@@ -564,15 +578,20 @@ unique_ptr<FunctionData> ApproxTopKBind(BindAggregateFunctionInput &input) {
+@@ -579,15 +593,20 @@ unique_ptr<FunctionData> ApproxTopKBind(BindAggregateFunctionInput &input) {
  	}
  	//	k must be constant
  	auto k = input.GetConstant(1);
@@ -523,7 +529,7 @@ index ab354bb1aae..ebc99d42716 100644
  	return nullptr;
  }
  
-@@ -588,6 +607,8 @@ AggregateFunction ApproxTopKFun::GetFunction() {
+@@ -603,6 +622,8 @@ AggregateFunction ApproxTopKFun::GetFunction() {
  	fun.GetSignature().AddParameter("val", LogicalTypeId::ANY).AddParameter("k", LogicalType::BIGINT);
  	fun.SetStateExportCallbacks(ApproxTopKGetStateType, ApproxTopKExportState<HistogramGenericFunctor>,
  	                            ApproxTopKImportState<HistogramGenericFunctor>);
@@ -533,10 +539,10 @@ index ab354bb1aae..ebc99d42716 100644
  }
  
 diff --git a/extension/core_functions/aggregate/holistic/mad.cpp b/extension/core_functions/aggregate/holistic/mad.cpp
-index 9e26ed530b8..1c3c01cd5c4 100644
+index ff14efccdcb..102d395235d 100644
 --- a/extension/core_functions/aggregate/holistic/mad.cpp
 +++ b/extension/core_functions/aggregate/holistic/mad.cpp
-@@ -255,10 +255,23 @@ struct MedianAbsoluteDeviationOperation : QuantileOperation {
+@@ -268,10 +268,23 @@ struct MedianAbsoluteDeviationOperation : QuantileOperation {
  	}
  };
  
@@ -561,7 +567,7 @@ index 9e26ed530b8..1c3c01cd5c4 100644
  template <typename INPUT_TYPE, typename MEDIAN_TYPE, typename TARGET_TYPE>
  AggregateFunction GetTypedMedianAbsoluteDeviationAggregateFunction(const LogicalType &input_type,
                                                                     const LogicalType &target_type) {
-@@ -266,6 +279,8 @@ AggregateFunction GetTypedMedianAbsoluteDeviationAggregateFunction(const Logical
+@@ -279,6 +292,8 @@ AggregateFunction GetTypedMedianAbsoluteDeviationAggregateFunction(const Logical
  	using OP = MedianAbsoluteDeviationOperation<MEDIAN_TYPE>;
  	auto fun = QuantileBufferingAggregate<STATE, TARGET_TYPE, OP>(input_type, target_type);
  	fun.SetBindCallback(BindMAD);
@@ -570,7 +576,7 @@ index 9e26ed530b8..1c3c01cd5c4 100644
  	fun.SetStructStateExport(QuantileStateLayout<STATE>);
  	fun.SetOrderDependent(AggregateOrderDependent::NOT_ORDER_DEPENDENT);
  	fun.SetIsHolistic(true);
-@@ -320,15 +335,33 @@ AggregateFunction GetMedianAbsoluteDeviationAggregateFunction(const LogicalType
+@@ -333,15 +348,33 @@ AggregateFunction GetMedianAbsoluteDeviationAggregateFunction(const LogicalType
  	return result;
  }
  
@@ -610,7 +616,7 @@ index 9e26ed530b8..1c3c01cd5c4 100644
  }
  
  } // namespace
-@@ -339,6 +372,8 @@ AggregateFunctionSet MadFun::GetFunctions() {
+@@ -352,6 +385,8 @@ AggregateFunctionSet MadFun::GetFunctions() {
  	                              FunctionNullHandling::DEFAULT_NULL_HANDLING, AggregateFunction::NoClusterUpdate(),
  	                              BindMedianAbsoluteDeviationDecimal);
  	decimal_mad.GetSignature().AddParameter("x", LogicalTypeId::DECIMAL);
@@ -675,7 +681,7 @@ index 68f27d6ad39..d1e19b31676 100644
  	return mode;
  }
 diff --git a/extension/core_functions/aggregate/nested/binned_histogram.cpp b/extension/core_functions/aggregate/nested/binned_histogram.cpp
-index 3158a924ac0..7c3f9618df4 100644
+index 078ea887cd2..cb9d32caf9a 100644
 --- a/extension/core_functions/aggregate/nested/binned_histogram.cpp
 +++ b/extension/core_functions/aggregate/nested/binned_histogram.cpp
 @@ -2,6 +2,7 @@
@@ -686,7 +692,7 @@ index 3158a924ac0..7c3f9618df4 100644
  #include "duckdb/common/smaller_binary.hpp"
  #include "duckdb/common/types/vector.hpp"
  #include "duckdb/common/vector/flat_vector.hpp"
-@@ -382,6 +383,33 @@ AggregateFunction GetHistogramBinFunction(const LogicalType &type) {
+@@ -391,6 +392,33 @@ AggregateFunction GetHistogramBinFunction(const LogicalType &type) {
  	}
  }
  
@@ -720,48 +726,50 @@ index 3158a924ac0..7c3f9618df4 100644
  template <class HIST>
  unique_ptr<FunctionData> HistogramBinBindFunction(BindAggregateFunctionInput &input) {
  	auto &function = input.GetBoundFunction();
-@@ -391,8 +419,7 @@ unique_ptr<FunctionData> HistogramBinBindFunction(BindAggregateFunctionInput &in
+@@ -400,9 +428,9 @@ unique_ptr<FunctionData> HistogramBinBindFunction(BindAggregateFunctionInput &in
  			throw ParameterNotResolvedException();
  		}
  	}
 -
--	function.ReplaceImplementation(GetHistogramBinFunction<HIST>(arguments[0]->GetReturnType()));
-+	SetHistogramBinImplementation<HIST>(function, arguments[0]->GetReturnType());
+ 	// the template signature resolved both parameters to the deduced bin type
+-	function.ReplaceImplementation(GetHistogramBinFunction<HIST>(function.GetArguments()[0]));
++	auto input_type = function.GetArguments()[0];
++	SetHistogramBinImplementation<HIST>(function, input_type);
  	return nullptr;
  }
  
-@@ -404,6 +431,8 @@ AggregateFunction HistogramFun::BinnedHistogramFunction() {
+@@ -414,6 +442,8 @@ AggregateFunction HistogramFun::BinnedHistogramFunction() {
  	function.GetSignature()
- 	    .AddParameter("arg", LogicalType::ANY)
- 	    .AddParameter("bins", LogicalType::LIST(LogicalType::ANY));
+ 	    .AddParameter("arg", LogicalType::TEMPLATE("T"))
+ 	    .AddParameter("bins", LogicalType::LIST(LogicalType::TEMPLATE("T")));
 +	function.SetSerializeCallback(HistogramBinSerialize);
 +	function.SetDeserializeCallback(HistogramBinDeserialize<HistogramRange>);
  	return function;
  }
  
-@@ -413,6 +442,8 @@ AggregateFunction HistogramExactFun::GetFunction() {
+@@ -423,6 +453,8 @@ AggregateFunction HistogramExactFun::GetFunction() {
  	function.GetSignature()
- 	    .AddParameter("arg", LogicalType::ANY)
- 	    .AddParameter("bins", LogicalType::LIST(LogicalType::ANY));
+ 	    .AddParameter("arg", LogicalType::TEMPLATE("T"))
+ 	    .AddParameter("bins", LogicalType::LIST(LogicalType::TEMPLATE("T")));
 +	function.SetSerializeCallback(HistogramBinSerialize);
 +	function.SetDeserializeCallback(HistogramBinDeserialize<HistogramExact>);
  	return function;
  }
  
 diff --git a/extension/core_functions/aggregate/nested/histogram.cpp b/extension/core_functions/aggregate/nested/histogram.cpp
-index 8891708602d..53269022fd1 100644
+index 8891708602d..0ff2c92cbe9 100644
 --- a/extension/core_functions/aggregate/nested/histogram.cpp
 +++ b/extension/core_functions/aggregate/nested/histogram.cpp
-@@ -264,6 +264,35 @@ static unique_ptr<AggregateRewritePlan> RewriteHistogram(AggregateRewriteInput &
+@@ -264,6 +264,36 @@ static unique_ptr<AggregateRewritePlan> RewriteHistogram(AggregateRewriteInput &
  	return FrequencyAggregateRewrite::Create(input, true, false, FinalizeHistogramRewrite);
  }
  
 +template <bool IS_ORDERED>
 +void HistogramSerialize(Serializer &serializer, const optional_ptr<FunctionData> bind_data,
 +                        const BoundAggregateFunction &function) {
++	serializer.WritePropertyWithDefault<bool>(100, "ordered", IS_ORDERED, true);
 +}
 +
-+template <bool IS_ORDERED>
 +unique_ptr<FunctionData> HistogramDeserialize(Deserializer &deserializer, BoundAggregateFunction &function);
 +
 +//! Replaces the implementation with the one for the input type; restoring a bound histogram does the same, from the
@@ -771,24 +779,25 @@ index 8891708602d..53269022fd1 100644
 +	function.ReplaceImplementation(GetHistogramFunction<IS_ORDERED>(input_type));
 +	function.SetRewriteCallback(RewriteHistogram, AggregateRewritePolicy::MANDATORY);
 +	function.SetSerializeCallback(HistogramSerialize<IS_ORDERED>);
-+	function.SetDeserializeCallback(HistogramDeserialize<IS_ORDERED>);
++	function.SetDeserializeCallback(HistogramDeserialize);
 +	return make_uniq<VariableReturnBindData>(function.GetReturnType());
 +}
 +
-+template <bool IS_ORDERED>
 +unique_ptr<FunctionData> HistogramDeserialize(Deserializer &deserializer, BoundAggregateFunction &function) {
++	auto ordered = deserializer.ReadPropertyWithExplicitDefault<bool>(100, "ordered", true);
 +	if (function.GetArguments().size() != 1) {
 +		throw SerializationException("Function %s expects one argument", function.GetName());
 +	}
 +	// replacing the implementation resets the arguments
 +	auto input_type = function.GetArguments()[0];
-+	return SetHistogramImplementation<IS_ORDERED>(function, input_type);
++	return ordered ? SetHistogramImplementation<true>(function, input_type)
++	               : SetHistogramImplementation<false>(function, input_type);
 +}
 +
  template <bool IS_ORDERED = true>
  unique_ptr<FunctionData> HistogramBindFunction(BindAggregateFunctionInput &input) {
  	auto &function = input.GetBoundFunction();
-@@ -273,9 +302,7 @@ unique_ptr<FunctionData> HistogramBindFunction(BindAggregateFunctionInput &input
+@@ -273,9 +303,7 @@ unique_ptr<FunctionData> HistogramBindFunction(BindAggregateFunctionInput &input
  	if (arguments[0]->GetReturnType().id() == LogicalTypeId::UNKNOWN) {
  		throw ParameterNotResolvedException();
  	}
@@ -799,26 +808,46 @@ index 8891708602d..53269022fd1 100644
  }
  
  } // namespace
-@@ -285,6 +312,8 @@ AggregateFunctionSet HistogramFun::GetFunctions() {
+@@ -285,6 +313,8 @@ AggregateFunctionSet HistogramFun::GetFunctions() {
  	AggregateFunction histogram_function("histogram", {}, LogicalTypeId::MAP, nullptr, nullptr, nullptr, nullptr,
  	                                     nullptr, nullptr, HistogramBindFunction, nullptr);
  	histogram_function.GetSignature().AddParameter("arg", LogicalType::ANY);
 +	histogram_function.SetSerializeCallback(HistogramSerialize<true>);
-+	histogram_function.SetDeserializeCallback(HistogramDeserialize<true>);
++	histogram_function.SetDeserializeCallback(HistogramDeserialize);
  	fun.AddFunction(HistogramFun::BinnedHistogramFunction());
  	fun.AddFunction(histogram_function);
  	return fun;
-@@ -294,6 +323,8 @@ AggregateFunction HistogramFun::GetHistogramUnorderedMap(LogicalType &type) {
+@@ -294,6 +324,8 @@ AggregateFunction HistogramFun::GetHistogramUnorderedMap(LogicalType &type) {
  	AggregateFunction function("histogram", {}, LogicalTypeId::MAP, nullptr, nullptr, nullptr, nullptr, nullptr,
  	                           nullptr, HistogramBindFunction<false>, nullptr);
  	function.GetSignature().AddParameter("arg", LogicalType::ANY);
 +	function.SetSerializeCallback(HistogramSerialize<false>);
-+	function.SetDeserializeCallback(HistogramDeserialize<false>);
++	function.SetDeserializeCallback(HistogramDeserialize);
  	return function;
  }
  
+diff --git a/extension/core_functions/scalar/array/array_functions.cpp b/extension/core_functions/scalar/array/array_functions.cpp
+index e794f2a2936..b84c475aacb 100644
+--- a/extension/core_functions/scalar/array/array_functions.cpp
++++ b/extension/core_functions/scalar/array/array_functions.cpp
+@@ -1,5 +1,6 @@
+ #include "duckdb/common/vector/array_vector.hpp"
+ #include "core_functions/scalar/array_functions.hpp"
++#include "duckdb/function/function_serialization.hpp"
+ #include "core_functions/array_kernels.hpp"
+ #include "duckdb/planner/expression/bound_function_expression.hpp"
+ #include "duckdb/storage/statistics/array_stats.hpp"
+@@ -235,6 +236,8 @@ template <class OP>
+ static void AddArrayFoldFunction(ScalarFunctionSet &set, const LogicalType &type) {
+ 	ScalarFunction func({}, type, GetArrayFoldFunction<OP>(type), nullptr, ArrayGenericFoldStats);
+ 	func.SetResolveTypesCallback(ArrayGenericBinaryResolveTypes);
++	func.SetSerializeCallback(FunctionSerializer::SerializeErrorMode);
++	func.SetDeserializeCallback(FunctionSerializer::DeserializeErrorMode);
+ 	auto array = LogicalType::ARRAY(type, optional_idx());
+ 
+ 	func.SetFallible();
 diff --git a/extension/core_functions/scalar/array/array_value.cpp b/extension/core_functions/scalar/array/array_value.cpp
-index 91105869d40..64fa87b4f22 100644
+index 08e1a0abfb2..605be28bfd5 100644
 --- a/extension/core_functions/scalar/array/array_value.cpp
 +++ b/extension/core_functions/scalar/array/array_value.cpp
 @@ -93,6 +93,8 @@ ScalarFunction ArrayValueFun::GetFunction() {
@@ -829,12 +858,21 @@ index 91105869d40..64fa87b4f22 100644
 +	fun.SetDeserializeCallback(VariableReturnBindData::Deserialize);
  	fun.GetSignature().AddArgs("args", LogicalType::ANY);
  	fun.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
- 	return fun;
+ 	// casting the arguments to the common child type can fail, e.g. for arrays of different sizes
 diff --git a/extension/core_functions/scalar/date/date_part.cpp b/extension/core_functions/scalar/date/date_part.cpp
-index 3b8f8ae2e1a..e46a2383d71 100644
+index 70a543a25a0..1bfc0a2c220 100644
 --- a/extension/core_functions/scalar/date/date_part.cpp
 +++ b/extension/core_functions/scalar/date/date_part.cpp
-@@ -2161,6 +2161,47 @@ unique_ptr<FunctionData> DatePartBind(BindScalarFunctionInput &input) {
+@@ -2334,6 +2334,8 @@ unique_ptr<FunctionData> DatePartBind(BindScalarFunctionInput &input) {
+ 	const auto part_name = part_constant->ToString();
+ 	arguments.erase(arguments.begin());
+ 	bound_function.GetArguments().erase(bound_function.GetArguments().begin());
++	// Keep positional_arguments consistent with the erased leading part argument.
++	bound_function.SetNamedArguments(bound_function.GetArguments().size(), {});
+ 	const auto type = (arguments[0]->GetReturnType().id());
+ 	const auto part_code = GetDateTypePartSpecifier(part_name, type);
+ 	bound_function.SetName(Identifier(StringUtil::Lower(DatePartUnaryFunctionName(part_code))));
+@@ -2349,6 +2351,47 @@ unique_ptr<FunctionData> DatePartBind(BindScalarFunctionInput &input) {
  	return nullptr;
  }
  
@@ -882,7 +920,7 @@ index 3b8f8ae2e1a..e46a2383d71 100644
  template <init_local_state_t DATE_CACHE = nullptr>
  ScalarFunctionSet GetGenericDatePartFunction(scalar_function_t date_func, scalar_function_t ts_func,
                                               scalar_function_t interval_func, function_statistics_t date_stats,
-@@ -2746,6 +2787,8 @@ static unique_ptr<ParsedExpression> DatePartUnbind(FunctionUnbindInput &input) {
+@@ -2948,6 +2991,8 @@ static unique_ptr<ParsedExpression> DatePartUnbind(FunctionUnbindInput &input) {
  static ScalarFunction NamePartTsArguments(ScalarFunction fun, const LogicalType &type) {
  	fun.GetSignature().AddParameter("part", LogicalType::VARCHAR).AddParameter("ts", type);
  	fun.SetUnbindCallback(DatePartUnbind);
@@ -892,10 +930,10 @@ index 3b8f8ae2e1a..e46a2383d71 100644
  }
  
 diff --git a/extension/core_functions/scalar/date/date_trunc.cpp b/extension/core_functions/scalar/date/date_trunc.cpp
-index 41643d8c066..7973b961a3d 100644
+index 7547113cd43..38a9c4e30f4 100644
 --- a/extension/core_functions/scalar/date/date_trunc.cpp
 +++ b/extension/core_functions/scalar/date/date_trunc.cpp
-@@ -7,6 +7,7 @@
+@@ -8,6 +8,7 @@
  #include "duckdb/common/types/timestamp.hpp"
  #include "duckdb/common/types/value.hpp"
  #include "duckdb/execution/expression_executor.hpp"
@@ -903,7 +941,7 @@ index 41643d8c066..7973b961a3d 100644
  
  namespace duckdb {
  
-@@ -601,6 +602,9 @@ ScalarFunctionSet DateTruncFun::GetFunctions() {
+@@ -612,6 +613,9 @@ ScalarFunctionSet DateTruncFun::GetFunctions() {
  	date_trunc.ApplyToFunctions([](ScalarFunction &func) {
  		func.SetFallible();
  		func.SetArgProperties(1, ArgProperties().NonDecreasing());
@@ -1088,6 +1126,28 @@ index 32cfada0a4b..0ebf67c6cc6 100644
  	fun.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
  	fun.SetFallible();
  	ScalarFunctionSet set;
+diff --git a/extension/core_functions/scalar/list/list_aggregates.cpp b/extension/core_functions/scalar/list/list_aggregates.cpp
+index e7c38d8f23d..be396ff3ae1 100644
+--- a/extension/core_functions/scalar/list/list_aggregates.cpp
++++ b/extension/core_functions/scalar/list/list_aggregates.cpp
+@@ -613,6 +613,8 @@ ScalarFunction ListDistinctFun::GetFunction() {
+ 	                   ListAggregatesBind<false>, nullptr, ListAggregatesInitLocalState);
+ 	fun.GetSignature().AddParameter("list", LogicalType::LIST(LogicalType::TEMPLATE("T")));
+ 	fun.SetResolveTypesCallback(ListAggregatesResolveTypes<false>);
++	fun.SetSerializeCallback(ListAggregatesBindData::SerializeFunction);
++	fun.SetDeserializeCallback(ListAggregatesBindData::DeserializeFunction);
+ 	return fun;
+ }
+ 
+@@ -621,6 +623,8 @@ ScalarFunction ListUniqueFun::GetFunction() {
+ 	                   ListAggregatesInitLocalState);
+ 	fun.GetSignature().AddParameter("list", LogicalType::LIST(LogicalType::ANY));
+ 	fun.SetResolveTypesCallback(ListAggregatesResolveTypes<false>);
++	fun.SetSerializeCallback(ListAggregatesBindData::SerializeFunction);
++	fun.SetDeserializeCallback(ListAggregatesBindData::DeserializeFunction);
+ 	return fun;
+ }
+ 
 diff --git a/extension/core_functions/scalar/list/list_value.cpp b/extension/core_functions/scalar/list/list_value.cpp
 index 53256134ba8..866cb210c1d 100644
 --- a/extension/core_functions/scalar/list/list_value.cpp
@@ -1120,7 +1180,7 @@ index 53256134ba8..866cb210c1d 100644
  	fun.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
  	return fun;
 diff --git a/extension/core_functions/scalar/math/numeric.cpp b/extension/core_functions/scalar/math/numeric.cpp
-index f71b80a0e74..41eb34d6b7e 100644
+index 3468f0fec4e..4b51566dc92 100644
 --- a/extension/core_functions/scalar/math/numeric.cpp
 +++ b/extension/core_functions/scalar/math/numeric.cpp
 @@ -3,6 +3,8 @@
@@ -1226,7 +1286,7 @@ index f71b80a0e74..41eb34d6b7e 100644
  // Names the unary argument "x", shared by most math functions/operators in this file.
  static ScalarFunction NameXArgument(ScalarFunction fun, const LogicalType &type) {
  	fun.GetSignature().AddParameter("x", type);
-@@ -222,28 +279,55 @@ static unique_ptr<BaseStatistics> PropagateAbsStats(ClientContext &context, Func
+@@ -222,28 +279,58 @@ static unique_ptr<BaseStatistics> PropagateAbsStats(ClientContext &context, Func
  	return stats.ToUnique();
  }
  
@@ -1284,6 +1344,9 @@ index f71b80a0e74..41eb34d6b7e 100644
 +
 +template <class OP>
 +static unique_ptr<FunctionData> DecimalUnaryOpDeserialize(Deserializer &, BoundScalarFunction &function) {
++	if (function.GetArguments().empty() || function.GetArguments()[0].id() != LogicalTypeId::DECIMAL) {
++		throw SerializationException("Decimal unary operator %s expects a decimal argument", function.GetName());
++	}
 +	auto decimal_type = function.GetArguments()[0];
 +	function.SetFunctionCallback(GetDecimalUnaryFunction<OP>(decimal_type));
 +	function.SetReturnType(std::move(decimal_type));
@@ -1293,7 +1356,7 @@ index f71b80a0e74..41eb34d6b7e 100644
  ScalarFunctionSet AbsOperatorFun::GetFunctions() {
  	ScalarFunctionSet abs;
  	for (auto &type : LogicalType::Numeric()) {
-@@ -251,6 +335,8 @@ ScalarFunctionSet AbsOperatorFun::GetFunctions() {
+@@ -251,6 +338,8 @@ ScalarFunctionSet AbsOperatorFun::GetFunctions() {
  		case LogicalTypeId::DECIMAL: {
  			ScalarFunction function({}, type, nullptr);
  			function.SetResolveTypesCallback(DecimalUnaryOpResolveTypes<AbsOperator>);
@@ -1302,7 +1365,7 @@ index f71b80a0e74..41eb34d6b7e 100644
  			abs.AddFunction(NameXArgument(std::move(function), type));
  			break;
  		}
-@@ -262,6 +348,8 @@ ScalarFunctionSet AbsOperatorFun::GetFunctions() {
+@@ -262,6 +351,8 @@ ScalarFunctionSet AbsOperatorFun::GetFunctions() {
  			auto function = NameXArgument(
  			    ScalarFunction({}, type, ScalarFunction::GetScalarUnaryFunction<TryAbsOperator>(type)), type);
  			function.SetStatisticsCallback(PropagateAbsStats);
@@ -1311,7 +1374,7 @@ index f71b80a0e74..41eb34d6b7e 100644
  			abs.AddFunction(function);
  			break;
  		}
-@@ -1395,7 +1483,7 @@ unique_ptr<BaseStatistics> PropagatePowStats(ClientContext &context, FunctionSta
+@@ -1423,7 +1514,7 @@ unique_ptr<BaseStatistics> PropagatePowStats(ClientContext &context, FunctionSta
  
  } // namespace
  ScalarFunction PowOperatorFun::GetFunction() {
@@ -1320,7 +1383,7 @@ index f71b80a0e74..41eb34d6b7e 100644
  	function.GetSignature().AddParameter("x", LogicalType::DOUBLE).AddParameter("y", LogicalType::DOUBLE);
  	function.SetStatisticsCallback(PropagatePowStats);
  	function.SetFallible();
-@@ -1425,9 +1513,7 @@ struct IEEESqrtOperator {
+@@ -1453,9 +1544,7 @@ struct IEEESqrtOperator {
  } // namespace
  
  ScalarFunction SqrtFun::GetFunction() {
@@ -1331,7 +1394,7 @@ index f71b80a0e74..41eb34d6b7e 100644
  	function.SetFallible();
  	function.SetUnaryArgProperties(ArgProperties().NonDecreasing());
  	return function;
-@@ -1482,9 +1568,7 @@ struct IEEELnOperator {
+@@ -1510,9 +1599,7 @@ struct IEEELnOperator {
  
  } // namespace
  ScalarFunction LnFun::GetFunction() {
@@ -1342,7 +1405,7 @@ index f71b80a0e74..41eb34d6b7e 100644
  	function.SetFallible();
  	function.SetUnaryArgProperties(ArgProperties().NonDecreasing());
  	return function;
-@@ -1518,9 +1602,7 @@ struct IEEELog10Operator {
+@@ -1546,9 +1633,7 @@ struct IEEELog10Operator {
  } // namespace
  
  ScalarFunction Log10Fun::GetFunction() {
@@ -1353,7 +1416,7 @@ index f71b80a0e74..41eb34d6b7e 100644
  	function.SetFallible();
  	function.SetUnaryArgProperties(ArgProperties().NonDecreasing());
  	return function;
-@@ -1553,15 +1635,12 @@ struct IEEELogBaseOperator {
+@@ -1581,15 +1666,12 @@ struct IEEELogBaseOperator {
  
  ScalarFunctionSet LogFun::GetFunctions() {
  	ScalarFunctionSet funcs;
@@ -1371,7 +1434,7 @@ index f71b80a0e74..41eb34d6b7e 100644
  	log_base.GetSignature().AddParameter("b", LogicalType::DOUBLE).AddParameter("x", LogicalType::DOUBLE);
  	funcs.AddFunction(log_base);
  	funcs.SetFallible();
-@@ -1594,9 +1673,7 @@ struct IEEELog2Operator {
+@@ -1622,9 +1704,7 @@ struct IEEELog2Operator {
  } // namespace
  
  ScalarFunction Log2Fun::GetFunction() {
@@ -1382,7 +1445,7 @@ index f71b80a0e74..41eb34d6b7e 100644
  	function.SetFallible();
  	function.SetUnaryArgProperties(ArgProperties().NonDecreasing());
  	return function;
-@@ -1844,9 +1921,7 @@ struct SinOperator {
+@@ -1872,9 +1952,7 @@ struct SinOperator {
  
  ScalarFunction SinFun::GetFunction() {
  	auto function =
@@ -1393,7 +1456,7 @@ index f71b80a0e74..41eb34d6b7e 100644
  	function.SetFallible();
  	return function;
  }
-@@ -1865,9 +1940,7 @@ struct CosOperator {
+@@ -1893,9 +1971,7 @@ struct CosOperator {
  
  ScalarFunction CosFun::GetFunction() {
  	auto function =
@@ -1404,7 +1467,7 @@ index f71b80a0e74..41eb34d6b7e 100644
  	function.SetFallible();
  	return function;
  }
-@@ -1886,9 +1959,7 @@ struct TanOperator {
+@@ -1914,9 +1990,7 @@ struct TanOperator {
  
  ScalarFunction TanFun::GetFunction() {
  	auto function =
@@ -1415,7 +1478,7 @@ index f71b80a0e74..41eb34d6b7e 100644
  	function.SetFallible();
  	return function;
  }
-@@ -1916,10 +1987,8 @@ struct IEEEASinOperator {
+@@ -1944,10 +2018,8 @@ struct IEEEASinOperator {
  } // namespace
  
  ScalarFunction AsinFun::GetFunction() {
@@ -1428,7 +1491,7 @@ index f71b80a0e74..41eb34d6b7e 100644
  	function.SetFallible();
  	return function;
  }
-@@ -1985,9 +2054,7 @@ struct IEEEACos {
+@@ -2013,9 +2085,7 @@ struct IEEEACos {
  } // namespace
  
  ScalarFunction AcosFun::GetFunction() {
@@ -1439,7 +1502,7 @@ index f71b80a0e74..41eb34d6b7e 100644
  	function.SetFallible();
  	return function;
  }
-@@ -2117,9 +2184,7 @@ struct IEEEAtanhOperator {
+@@ -2145,9 +2215,7 @@ struct IEEEAtanhOperator {
  } // namespace
  
  ScalarFunction AtanhFun::GetFunction() {
@@ -1450,7 +1513,7 @@ index f71b80a0e74..41eb34d6b7e 100644
  	function.SetFallible();
  	return function;
  }
-@@ -2153,10 +2218,8 @@ struct CotOperator {
+@@ -2181,10 +2249,8 @@ struct CotOperator {
  };
  } // namespace
  ScalarFunction CotFun::GetFunction() {
@@ -1463,7 +1526,7 @@ index f71b80a0e74..41eb34d6b7e 100644
  	function.SetFallible();
  	return function;
  }
-@@ -2184,9 +2247,7 @@ struct IEEEGammaOperator {
+@@ -2212,9 +2278,7 @@ struct IEEEGammaOperator {
  } // namespace
  
  ScalarFunction GammaFun::GetFunction() {
@@ -1474,7 +1537,7 @@ index f71b80a0e74..41eb34d6b7e 100644
  	func.SetFallible();
  	return func;
  }
-@@ -2214,9 +2275,7 @@ struct IEEELogGammaOperator {
+@@ -2242,9 +2306,7 @@ struct IEEELogGammaOperator {
  } // namespace
  
  ScalarFunction LogGammaFun::GetFunction() {
@@ -1530,7 +1593,7 @@ index 58c66873b92..964a8190bd2 100644
  }
  
 diff --git a/extension/core_functions/scalar/string/printf.cpp b/extension/core_functions/scalar/string/printf.cpp
-index ac89c8ce010..d10065297e7 100644
+index 2d03283869d..a07ce64e023 100644
 --- a/extension/core_functions/scalar/string/printf.cpp
 +++ b/extension/core_functions/scalar/string/printf.cpp
 @@ -1,4 +1,5 @@
@@ -1539,7 +1602,7 @@ index ac89c8ce010..d10065297e7 100644
  #include "duckdb/planner/expression/bound_function_expression.hpp"
  #include "duckdb/common/limits.hpp"
  #include "fmt/format.h"
-@@ -184,6 +185,8 @@ ScalarFunction PrintfFun::GetFunction() {
+@@ -188,6 +189,8 @@ ScalarFunction PrintfFun::GetFunction() {
  	// duckdb_fmt::printf_context, duckdb_fmt::vsprintf
  	ScalarFunction printf_fun({}, LogicalType::VARCHAR, PrintfFunction<FMTPrintf, duckdb_fmt::printf_context>);
  	printf_fun.SetResolveTypesCallback(PrintfResolveTypes);
@@ -1548,7 +1611,7 @@ index ac89c8ce010..d10065297e7 100644
  	printf_fun.GetSignature().AddParameter("format", LogicalType::VARCHAR);
  	printf_fun.GetSignature().AddArgs("args", LogicalType::ANY);
  	printf_fun.SetFallible();
-@@ -194,6 +197,8 @@ ScalarFunction FormatFun::GetFunction() {
+@@ -198,6 +201,8 @@ ScalarFunction FormatFun::GetFunction() {
  	// duckdb_fmt::format_context, duckdb_fmt::vformat
  	ScalarFunction format_fun({}, LogicalType::VARCHAR, PrintfFunction<FMTFormat, duckdb_fmt::format_context>);
  	format_fun.SetResolveTypesCallback(PrintfResolveTypes);
@@ -1557,6 +1620,33 @@ index ac89c8ce010..d10065297e7 100644
  	format_fun.GetSignature().AddParameter("format", LogicalType::VARCHAR);
  	format_fun.GetSignature().AddArgs("args", LogicalType::ANY);
  	format_fun.SetFallible();
+diff --git a/extension/core_functions/scalar/string/repeat.cpp b/extension/core_functions/scalar/string/repeat.cpp
+index 23ddfcaba37..81d63b12066 100644
+--- a/extension/core_functions/scalar/string/repeat.cpp
++++ b/extension/core_functions/scalar/string/repeat.cpp
+@@ -1,6 +1,7 @@
+ #include "duckdb/common/vector/list_vector.hpp"
+ #include "duckdb/common/vector_operations/binary_executor.hpp"
+ #include "core_functions/scalar/string_functions.hpp"
++#include "duckdb/function/function_serialization.hpp"
+ #include "duckdb/common/operator/add.hpp"
+ #include "duckdb/common/operator/multiply.hpp"
+ #include "duckdb/planner/expression/bound_constant_expression.hpp"
+@@ -111,10 +112,14 @@ ScalarFunctionSet RepeatFun::GetFunctions() {
+ 
+ 	ScalarFunction string_fun({}, LogicalType::VARCHAR, RepeatFunction, nullptr, RepeatStringStats);
+ 	string_fun.GetSignature().AddParameter("string", LogicalType::VARCHAR).AddParameter("count", LogicalType::BIGINT);
++	string_fun.SetSerializeCallback(FunctionSerializer::SerializeErrorMode);
++	string_fun.SetDeserializeCallback(FunctionSerializer::DeserializeErrorMode);
+ 	repeat.AddFunction(string_fun);
+ 
+ 	ScalarFunction blob_fun({}, LogicalType::BLOB, RepeatFunction, nullptr, RepeatStringStats);
+ 	blob_fun.GetSignature().AddParameter("blob", LogicalType::BLOB).AddParameter("count", LogicalType::BIGINT);
++	blob_fun.SetSerializeCallback(FunctionSerializer::SerializeErrorMode);
++	blob_fun.SetDeserializeCallback(FunctionSerializer::DeserializeErrorMode);
+ 	repeat.AddFunction(blob_fun);
+ 
+ 	ScalarFunction list_fun({}, LogicalType::LIST(LogicalType::TEMPLATE("T")), RepeatListFunction);
 diff --git a/extension/core_functions/scalar/union/union_extract.cpp b/extension/core_functions/scalar/union/union_extract.cpp
 index 7edb6ecc9ed..85868265875 100644
 --- a/extension/core_functions/scalar/union/union_extract.cpp
@@ -1626,10 +1716,10 @@ index fd88729a461..7fa3f2fd1e4 100644
  }
  
 diff --git a/extension/icu/icu-dateadd.cpp b/extension/icu/icu-dateadd.cpp
-index 5f291e1463c..82252ecb319 100644
+index 9a697edab56..2867cf20188 100644
 --- a/extension/icu/icu-dateadd.cpp
 +++ b/extension/icu/icu-dateadd.cpp
-@@ -232,7 +232,8 @@ struct ICUDateAdd : public ICUDateFunc {
+@@ -253,7 +253,8 @@ struct ICUDateAdd : public ICUDateFunc {
  	template <typename TA, typename TR, typename OP>
  	inline static ScalarFunction GetUnaryDateFunction(const LogicalTypeId &left_type,
  	                                                  const LogicalTypeId &result_type) {
@@ -1639,7 +1729,7 @@ index 5f291e1463c..82252ecb319 100644
  	}
  
  	template <typename TA, typename TB, typename TR, typename OP>
-@@ -251,8 +252,8 @@ struct ICUDateAdd : public ICUDateFunc {
+@@ -272,8 +273,8 @@ struct ICUDateAdd : public ICUDateFunc {
  	template <typename TA, typename TB, typename TR, typename OP>
  	inline static ScalarFunction GetBinaryDateFunction(const LogicalTypeId &left_type, const LogicalTypeId &right_type,
  	                                                   const LogicalTypeId &result_type) {
@@ -1649,9 +1739,9 @@ index 5f291e1463c..82252ecb319 100644
 +		    ScalarFunction({left_type, right_type}, result_type, ExecuteBinary<TA, TB, TR, OP>, ICUBindIntervalMonths));
  	}
  
- 	template <typename TA, typename TB, typename OP>
+ 	template <typename TA, typename TB, typename TR, typename OP>
 diff --git a/extension/icu/icu-datefunc.cpp b/extension/icu/icu-datefunc.cpp
-index 1b681ff47fb..80f7224d4a8 100644
+index c2c0ebb5e01..d6c702b42f4 100644
 --- a/extension/icu/icu-datefunc.cpp
 +++ b/extension/icu/icu-datefunc.cpp
 @@ -3,6 +3,8 @@
@@ -1663,8 +1753,8 @@ index 1b681ff47fb..80f7224d4a8 100644
  #include "duckdb/common/types/timestamp.hpp"
  #include "duckdb/common/exception/conversion_exception.hpp"
  #include "icu-helpers.hpp"
-@@ -48,6 +50,31 @@ unique_ptr<FunctionData> ICUDateFunc::Bind(BindScalarFunctionInput &input) {
- 	return make_uniq<BindData>(input.GetClientContext());
+@@ -53,6 +55,31 @@ unique_ptr<ICUDateFunc::CastData> ICUDateFunc::BindCastData(BindCastInput &input
+ 	return make_uniq<CastData>(make_uniq<BindData>(*input.context));
  }
  
 +void ICUDateFunc::SerializeBindData(Serializer &serializer, const optional_ptr<FunctionData> bind_data,
@@ -1696,18 +1786,18 @@ index 1b681ff47fb..80f7224d4a8 100644
  	if (last && last->first.size() == tz_id.GetSize() &&
  	    memcmp(last->first.data(), tz_id.GetData(), tz_id.GetSize()) == 0) {
 diff --git a/extension/icu/icu-datepart.cpp b/extension/icu/icu-datepart.cpp
-index fa7228c51e3..6ab911ab878 100644
+index 893ab526e17..c41676901b5 100644
 --- a/extension/icu/icu-datepart.cpp
 +++ b/extension/icu/icu-datepart.cpp
-@@ -9,6 +9,7 @@
+@@ -11,6 +11,7 @@
  #include "duckdb/common/types/timestamp.hpp"
  #include "duckdb/common/vector_operations/unary_executor.hpp"
  #include "duckdb/common/vector_operations/binary_executor.hpp"
 +#include "duckdb/common/serializer/deserializer.hpp"
  #include "duckdb/execution/expression_executor.hpp"
+ #include "duckdb/function/function_binder.hpp"
  #include "duckdb/main/client_context.hpp"
- #include "duckdb/planner/expression/bound_function_expression.hpp"
-@@ -275,6 +276,9 @@ struct ICUDatePart : public ICUDateFunc {
+@@ -279,6 +280,9 @@ struct ICUDatePart : public ICUDateFunc {
  		}
  		BindAdapterData(ClientContext &context, adapters_t &adapters_p) : BindData(context), adapters(adapters_p) {
  		}
@@ -1717,7 +1807,7 @@ index fa7228c51e3..6ab911ab878 100644
  		BindAdapterData(const BindAdapterData &other) : BindData(other), adapters(other.adapters) {
  		}
  
-@@ -467,6 +471,27 @@ struct ICUDatePart : public ICUDateFunc {
+@@ -471,6 +475,27 @@ struct ICUDatePart : public ICUDateFunc {
  		}
  	}
  
@@ -1745,23 +1835,32 @@ index fa7228c51e3..6ab911ab878 100644
  	static duckdb::unique_ptr<FunctionData> BindBinaryDatePart(BindScalarFunctionInput &input) {
  		auto &bound_function = input.GetBoundFunction();
  		auto &context = input.GetClientContext();
-@@ -500,6 +525,26 @@ struct ICUDatePart : public ICUDateFunc {
- 		return BindAdapter<data_t>(context, bound_function, arguments, nullptr);
+@@ -518,6 +543,35 @@ struct ICUDatePart : public ICUDateFunc {
+ 		bound_function.SetStability(FunctionStability::CONSISTENT);
  	}
  
 +	static duckdb::unique_ptr<FunctionData> DeserializeBinaryDatePart(Deserializer &deserializer,
 +	                                                                  BoundScalarFunction &bound_function) {
 +		if (bound_function.GetArguments().size() == 1) {
-+			// binding patched a constant part into the function of that part, which reads the timestamp alone
++			// Legacy 1-arg form where a constant part was folded into the binary overload; dispatch by argument type.
 +			const auto part_code = GetDatePartSpecifier(bound_function.GetName().GetIdentifierName());
++			const auto arg_type = bound_function.GetArguments()[0].id();
++			const bool is_ns = arg_type == LogicalTypeId::TIMESTAMP_TZ_NS;
 +			if (IsBigintDatepart(part_code)) {
 +				bound_function.SetReturnType(LogicalType::BIGINT);
-+				bound_function.SetFunctionCallback(UnaryTimestampFunction<timestamp_tz_t, int64_t>);
++				bound_function.SetFunctionCallback(is_ns ? UnaryTimestampFunction<timestamp_tz_ns_t, int64_t>
++				                                         : UnaryTimestampFunction<timestamp_tz_t, int64_t>);
 +			} else {
 +				bound_function.SetReturnType(LogicalType::DOUBLE);
-+				bound_function.SetFunctionCallback(UnaryTimestampFunction<timestamp_tz_t, double>);
++				bound_function.SetFunctionCallback(is_ns ? UnaryTimestampFunction<timestamp_tz_ns_t, double>
++				                                         : UnaryTimestampFunction<timestamp_tz_t, double>);
 +			}
++			bound_function.SetStability(PartCodeStability(part_code));
 +			return DeserializeUnaryDatePart(deserializer, bound_function);
++		}
++		if (bound_function.GetArguments().size() != 2) {
++			throw SerializationException("ICU binary date_part expects 2 arguments, got %llu",
++			                             bound_function.GetArguments().size());
 +		}
 +		string tz_setting;
 +		string cal_setting;
@@ -1772,7 +1871,7 @@ index fa7228c51e3..6ab911ab878 100644
  	static duckdb::unique_ptr<FunctionData> BindStruct(BindScalarFunctionInput &input) {
  		auto &bound_function = input.GetBoundFunction();
  		auto &context = input.GetClientContext();
-@@ -566,6 +611,8 @@ struct ICUDatePart : public ICUDateFunc {
+@@ -586,6 +640,8 @@ struct ICUDatePart : public ICUDateFunc {
  	                                               const LogicalType &result_type = LogicalType::BIGINT) {
  		ScalarFunction fun({}, result_type, UnaryTimestampFunction<INPUT_TYPE, RESULT_TYPE>, BindUnaryDatePart);
  		fun.GetSignature().AddParameter("ts", temporal_type);
@@ -1781,7 +1880,7 @@ index fa7228c51e3..6ab911ab878 100644
  		return fun;
  	}
  
-@@ -585,6 +632,8 @@ struct ICUDatePart : public ICUDateFunc {
+@@ -611,6 +667,8 @@ struct ICUDatePart : public ICUDateFunc {
  		ScalarFunction fun({}, LogicalType::DOUBLE, BinaryTimestampFunction<INPUT_TYPE, RESULT_TYPE>,
  		                   BindBinaryDatePart);
  		fun.GetSignature().AddParameter("part", LogicalType::VARCHAR).AddParameter("ts", temporal_type);
@@ -1790,7 +1889,7 @@ index fa7228c51e3..6ab911ab878 100644
  		return fun;
  	}
  
-@@ -620,6 +669,8 @@ struct ICUDatePart : public ICUDateFunc {
+@@ -649,6 +707,8 @@ struct ICUDatePart : public ICUDateFunc {
  	static ScalarFunction GetLastDayFunction(const LogicalType &temporal_type) {
  		ScalarFunction fun({}, LogicalType::DATE, UnaryTimestampFunction<INPUT_TYPE, date_t>, BindLastDate);
  		fun.GetSignature().AddParameter("ts", temporal_type);
@@ -1799,7 +1898,7 @@ index fa7228c51e3..6ab911ab878 100644
  		return fun;
  	}
  	static void AddLastDayFunctions(const Identifier &name, ExtensionLoader &loader) {
-@@ -641,6 +692,8 @@ struct ICUDatePart : public ICUDateFunc {
+@@ -672,6 +732,8 @@ struct ICUDatePart : public ICUDateFunc {
  	static ScalarFunction GetMonthNameFunction(const LogicalType &temporal_type) {
  		ScalarFunction fun({}, LogicalType::VARCHAR, UnaryTimestampFunction<INPUT_TYPE, string_t>, BindMonthName);
  		fun.GetSignature().AddParameter("ts", temporal_type);
@@ -1808,7 +1907,7 @@ index fa7228c51e3..6ab911ab878 100644
  		return fun;
  	}
  	static void AddMonthNameFunctions(const Identifier &name, ExtensionLoader &loader) {
-@@ -662,6 +715,8 @@ struct ICUDatePart : public ICUDateFunc {
+@@ -695,6 +757,8 @@ struct ICUDatePart : public ICUDateFunc {
  	static ScalarFunction GetDayNameFunction(const LogicalType &temporal_type) {
  		ScalarFunction fun({}, LogicalType::VARCHAR, UnaryTimestampFunction<INPUT_TYPE, string_t>, BindDayName);
  		fun.GetSignature().AddParameter("ts", temporal_type);
@@ -1818,10 +1917,10 @@ index fa7228c51e3..6ab911ab878 100644
  	}
  	static void AddDayNameFunctions(const Identifier &name, ExtensionLoader &loader) {
 diff --git a/extension/icu/icu-datesub.cpp b/extension/icu/icu-datesub.cpp
-index d80be2ce80d..399e9fcd67b 100644
+index c2fc3ae2f07..7f5b7c49b47 100644
 --- a/extension/icu/icu-datesub.cpp
 +++ b/extension/icu/icu-datesub.cpp
-@@ -149,7 +149,7 @@ struct ICUCalendarSub : public ICUDateFunc {
+@@ -159,7 +159,7 @@ struct ICUCalendarSub : public ICUDateFunc {
  		    .AddParameter("part", LogicalType::VARCHAR)
  		    .AddParameter("startdate", type)
  		    .AddParameter("enddate", type);
@@ -1830,7 +1929,7 @@ index d80be2ce80d..399e9fcd67b 100644
  	}
  
  	static void AddFunctions(const Identifier &name, ExtensionLoader &loader) {
-@@ -318,7 +318,7 @@ struct ICUCalendarDiff : public ICUDateFunc {
+@@ -344,7 +344,7 @@ struct ICUCalendarDiff : public ICUDateFunc {
  		    .AddParameter("part", LogicalType::VARCHAR)
  		    .AddParameter("startdate", type)
  		    .AddParameter("enddate", type);
@@ -1840,10 +1939,10 @@ index d80be2ce80d..399e9fcd67b 100644
  
  	static void AddFunctions(const Identifier &name, ExtensionLoader &loader) {
 diff --git a/extension/icu/icu-datetrunc.cpp b/extension/icu/icu-datetrunc.cpp
-index 13562cc8551..838a067c656 100644
+index d4a18bffc33..352e1f76f16 100644
 --- a/extension/icu/icu-datetrunc.cpp
 +++ b/extension/icu/icu-datetrunc.cpp
-@@ -167,7 +167,7 @@ struct ICUDateTrunc : public ICUDateFunc {
+@@ -183,7 +183,7 @@ struct ICUDateTrunc : public ICUDateFunc {
  	static ScalarFunction GetDateTruncFunction(const LogicalTypeId &type) {
  		ScalarFunction fun({}, LogicalType::TIMESTAMP_TZ, ICUDateTruncFunction<TA>, Bind);
  		fun.GetSignature().AddParameter("part", LogicalType::VARCHAR).AddParameter("timestamp", type);
@@ -1853,7 +1952,7 @@ index 13562cc8551..838a067c656 100644
  
  	static void AddBinaryTimestampFunction(const Identifier &name, ExtensionLoader &loader) {
 diff --git a/extension/icu/icu-list-range.cpp b/extension/icu/icu-list-range.cpp
-index e16e2eb7c59..7e499f13dba 100644
+index 797100c1b99..797485042f8 100644
 --- a/extension/icu/icu-list-range.cpp
 +++ b/extension/icu/icu-list-range.cpp
 @@ -159,7 +159,7 @@ struct ICUListRange : public ICUDateFunc {
@@ -1864,8 +1963,8 @@ index e16e2eb7c59..7e499f13dba 100644
 +		range.AddFunction(WithBindDataSerialization(std::move(range_fun)));
  		// throws for infinite or mixed-sign intervals
  		range.SetFallible();
- 		loader.RegisterFunction(range);
-@@ -172,7 +172,7 @@ struct ICUListRange : public ICUDateFunc {
+ 		range.SetStability(FunctionStability::CONSISTENT_WITHIN_QUERY);
+@@ -173,7 +173,7 @@ struct ICUListRange : public ICUDateFunc {
  		    .AddParameter("start", LogicalType::TIMESTAMP_TZ)
  		    .AddParameter("stop", LogicalType::TIMESTAMP_TZ)
  		    .AddParameter("step", LogicalType::INTERVAL);
@@ -1874,33 +1973,57 @@ index e16e2eb7c59..7e499f13dba 100644
  
  		// throws for infinite or mixed-sign intervals
  		generate_series.SetFallible();
+diff --git a/extension/icu/icu-makedate.cpp b/extension/icu/icu-makedate.cpp
+index 8b792a7a094..d4a073fb3ff 100644
+--- a/extension/icu/icu-makedate.cpp
++++ b/extension/icu/icu-makedate.cpp
+@@ -178,7 +178,7 @@ struct ICUMakeTimestampTZFunc : public ICUDateFunc {
+ 		function.SetFallible();
+ 		function.SetStability(FunctionStability::CONSISTENT_WITHIN_QUERY);
+ 		function.SetInitStateCallback(InitCalendarCache);
+-		return function;
++		return WithBindDataSerialization(std::move(function));
+ 	}
+ 
+ 	template <typename TA>
+@@ -195,7 +195,7 @@ struct ICUMakeTimestampTZFunc : public ICUDateFunc {
+ 		function.SetFallible();
+ 		function.SetStability(FunctionStability::CONSISTENT_WITHIN_QUERY);
+ 		function.SetInitStateCallback(InitCalendarCache);
+-		return function;
++		return WithBindDataSerialization(std::move(function));
+ 	}
+ 
+ 	static void AddFunction(const Identifier &name, ExtensionLoader &loader) {
 diff --git a/extension/icu/icu-strptime.cpp b/extension/icu/icu-strptime.cpp
-index 8a98b426fb8..67c068223c2 100644
+index a4cbf76adf0..b5e6b6d5674 100644
 --- a/extension/icu/icu-strptime.cpp
 +++ b/extension/icu/icu-strptime.cpp
-@@ -291,9 +291,7 @@ struct ICUStrptime : public ICUDateFunc {
+@@ -292,10 +292,7 @@ struct ICUStrptime : public ICUDateFunc {
  				if (has_ns) {
  					function = is_try ? TryParse<timestamp_tz_ns_t> : Parse<timestamp_tz_ns_t>;
  				}
 -				bound_function.SetFunctionCallback(function);
 -				bound_function.SetInitStateCallback(InitCalendarCache);
 -				bound_function.SetReturnType(has_ns ? LogicalType::TIMESTAMP_TZ_NS : LogicalType::TIMESTAMP_TZ);
+-				bound_function.SetStability(FunctionStability::CONSISTENT_WITHIN_QUERY);
 +				SetICUImplementation(bound_function, function, has_ns);
  				return make_uniq<ICUStrptimeBindData>(context, format);
  			}
  		} else if (format_value.type() == LogicalType::LIST(LogicalType::VARCHAR)) {
-@@ -319,9 +317,7 @@ struct ICUStrptime : public ICUDateFunc {
+@@ -321,10 +318,7 @@ struct ICUStrptime : public ICUDateFunc {
  				if (has_ns) {
  					function = is_try ? TryParse<timestamp_tz_ns_t> : Parse<timestamp_tz_ns_t>;
  				}
 -				bound_function.SetFunctionCallback(function);
 -				bound_function.SetInitStateCallback(InitCalendarCache);
 -				bound_function.SetReturnType(has_ns ? LogicalType::TIMESTAMP_TZ_NS : LogicalType::TIMESTAMP_TZ);
+-				bound_function.SetStability(FunctionStability::CONSISTENT_WITHIN_QUERY);
 +				SetICUImplementation(bound_function, function, has_ns);
  				return make_uniq<ICUStrptimeBindData>(context, formats);
  			}
  		}
-@@ -334,6 +330,15 @@ struct ICUStrptime : public ICUDateFunc {
+@@ -337,6 +331,16 @@ struct ICUStrptime : public ICUDateFunc {
  		return bound_function.GetBindCallback()(new_input);
  	}
  
@@ -1909,6 +2032,7 @@ index 8a98b426fb8..67c068223c2 100644
 +		bound_function.SetFunctionCallback(function);
 +		bound_function.SetInitStateCallback(InitCalendarCache);
 +		bound_function.SetReturnType(has_ns ? LogicalType::TIMESTAMP_TZ_NS : LogicalType::TIMESTAMP_TZ);
++		bound_function.SetStability(FunctionStability::CONSISTENT_WITHIN_QUERY);
 +		bound_function.SetSerializeCallback(nullptr);
 +		bound_function.SetDeserializeCallback(nullptr);
 +	}
@@ -1916,7 +2040,7 @@ index 8a98b426fb8..67c068223c2 100644
  	static void TailPatch(const Identifier &name, ExtensionLoader &loader, const vector<LogicalType> &types) {
  		// Find the old function
  		auto &scalar_function = loader.GetFunction(name);
-@@ -632,12 +637,12 @@ struct ICUStrftime : public ICUDateFunc {
+@@ -650,12 +654,12 @@ struct ICUStrftime : public ICUDateFunc {
  		tstz_fun.GetSignature()
  		    .AddParameter("data", LogicalType::TIMESTAMP_TZ)
  		    .AddParameter("format", LogicalType::VARCHAR);
@@ -1930,28 +2054,123 @@ index 8a98b426fb8..67c068223c2 100644
 +		set.AddFunction(WithBindDataSerialization(std::move(tstz_ns_fun)));
  		// throws for unsupported format specifiers
  		set.SetFallible();
- 		loader.RegisterFunction(set);
+ 		set.SetStability(FunctionStability::CONSISTENT_WITHIN_QUERY);
+diff --git a/extension/icu/icu-table-range.cpp b/extension/icu/icu-table-range.cpp
+index 560db9780e4..6758602ba8b 100644
+--- a/extension/icu/icu-table-range.cpp
++++ b/extension/icu/icu-table-range.cpp
+@@ -1,6 +1,8 @@
+ #include "duckdb/common/atomic.hpp"
+ #include "duckdb/common/exception.hpp"
+ #include "duckdb/common/operator/subtract.hpp"
++#include "duckdb/common/serializer/deserializer.hpp"
++#include "duckdb/common/serializer/serializer.hpp"
+ #include "duckdb/common/types/interval.hpp"
+ #include "duckdb/main/client_context.hpp"
+ #include "duckdb/main/extension/extension_loader.hpp"
+@@ -54,12 +56,36 @@ struct ICUTableRange {
+ 			cardinality = idx_t(delta / increment);
+ 		}
+ 
++		explicit ICURangeBindData(string tz_setting_p, string cal_setting_p, idx_t cardinality_p)
++		    : tz_setting(std::move(tz_setting_p)), cal_setting(std::move(cal_setting_p)), cardinality(cardinality_p) {
++			auto tz = TimeZone::TryCreate(tz_setting);
++			calendar = Calendar::TryCreate(cal_setting, tz ? std::move(tz) : TimeZone::TryCreate("UTC"));
++			if (!calendar) {
++				throw SerializationException("Unable to restore ICU range calendar '%s'", cal_setting);
++			}
++		}
++
+ 		string tz_setting;
+ 		string cal_setting;
+ 		CalendarPtr calendar;
+-		idx_t cardinality;
++		idx_t cardinality = 0;
+ 	};
+ 
++	static void SerializeRangeBindData(Serializer &serializer, const optional_ptr<FunctionData> bind_data_p,
++	                                   const BoundTableFunction &) {
++		auto &bind_data = bind_data_p->Cast<ICURangeBindData>();
++		serializer.WriteProperty(100, "tz_setting", bind_data.tz_setting);
++		serializer.WriteProperty(101, "cal_setting", bind_data.cal_setting);
++		serializer.WriteProperty(102, "cardinality", bind_data.cardinality);
++	}
++
++	static unique_ptr<FunctionData> DeserializeRangeBindData(Deserializer &deserializer, BoundTableFunction &) {
++		auto tz_setting = deserializer.ReadProperty<string>(100, "tz_setting");
++		auto cal_setting = deserializer.ReadProperty<string>(101, "cal_setting");
++		auto cardinality = deserializer.ReadProperty<idx_t>(102, "cardinality");
++		return make_uniq<ICURangeBindData>(std::move(tz_setting), std::move(cal_setting), cardinality);
++	}
++
+ 	//! Progress of a range used as a source (i.e. with a single input row)
+ 	struct ICURangeGlobalState : public GlobalTableFunctionState {
+ 		//! The bounds of the range, and the timestamp that is generated next
+@@ -272,6 +298,8 @@ struct ICUTableRange {
+ 		range_function.table_scan_progress = Progress;
+ 		range_function.cardinality = Cardinality;
+ 		range_function.return_type = TableFunctionReturnType::SET_RETURNING_FUNCTION;
++		range_function.serialize = SerializeRangeBindData;
++		range_function.deserialize = DeserializeRangeBindData;
+ 		range.AddFunction(range_function);
+ 
+ 		loader.RegisterFunction(range);
+@@ -284,6 +312,8 @@ struct ICUTableRange {
+ 		generate_series_function.table_scan_progress = Progress;
+ 		generate_series_function.cardinality = Cardinality;
+ 		generate_series_function.return_type = TableFunctionReturnType::SET_RETURNING_FUNCTION;
++		generate_series_function.serialize = SerializeRangeBindData;
++		generate_series_function.deserialize = DeserializeRangeBindData;
+ 		generate_series.AddFunction(generate_series_function);
+ 
+ 		loader.RegisterFunction(generate_series);
 diff --git a/extension/icu/icu-timebucket.cpp b/extension/icu/icu-timebucket.cpp
-index 0a9586ab1be..b8409c5c243 100644
+index 07db449759b..92b7abfb470 100644
 --- a/extension/icu/icu-timebucket.cpp
 +++ b/extension/icu/icu-timebucket.cpp
-@@ -639,6 +639,8 @@ struct ICUTimeBucket : public ICUDateFunc {
- 		set.ApplyToFunctions([](ScalarFunction &func) {
+@@ -714,6 +714,8 @@ struct ICUTimeBucket : public ICUDateFunc {
  			func.SetFallible();
+ 			func.SetStability(FunctionStability::CONSISTENT_WITHIN_QUERY);
  			func.SetInitStateCallback(InitCalendarCache);
 +			func.SetSerializeCallback(SerializeBindData);
 +			func.SetDeserializeCallback(DeserializeBindData);
  			func.SetArgProperties(1, ArgProperties().NonDecreasing());
  		});
  		loader.RegisterFunction(set);
+diff --git a/extension/icu/icu-timezone.cpp b/extension/icu/icu-timezone.cpp
+index 5a80154af25..d3f174032e4 100644
+--- a/extension/icu/icu-timezone.cpp
++++ b/extension/icu/icu-timezone.cpp
+@@ -725,6 +725,8 @@ struct ICUTimeZoneFunc : public ICUDateFunc {
+ 			func.SetFallible();
+ 			func.SetStability(FunctionStability::CONSISTENT_WITHIN_QUERY);
+ 			func.SetInitStateCallback(InitCalendarCache);
++			func.SetSerializeCallback(SerializeBindData);
++			func.SetDeserializeCallback(DeserializeBindData);
+ 		});
+ 		loader.RegisterFunction(set);
+ 	}
+diff --git a/extension/icu/icu_extension.cpp b/extension/icu/icu_extension.cpp
+index 3fb65567a86..0c5df88201d 100644
+--- a/extension/icu/icu_extension.cpp
++++ b/extension/icu/icu_extension.cpp
+@@ -428,6 +428,8 @@ static void LoadInternal(ExtensionLoader &loader) {
+ 	ScalarFunction sort_key("icu_sort_key", {}, LogicalType::VARCHAR, ICUCollateFunction<true>, ICUSortKeyBind);
+ 	sort_key.GetSignature().AddParameter("str", LogicalType::VARCHAR).AddParameter("collator", LogicalType::VARCHAR);
+ 	sort_key.SetInitStateCallback(CollatorLocalState::Init);
++	sort_key.SetSerializeCallback(IcuBindData::Serialize);
++	sort_key.SetDeserializeCallback(IcuBindData::Deserialize);
+ 	loader.RegisterFunction(sort_key);
+ 
+ 	// Time Zones
 diff --git a/extension/icu/include/icu-datefunc.hpp b/extension/icu/include/icu-datefunc.hpp
-index 04ad57f5b00..8e837b252cb 100644
+index 0ee8876aedf..52c52a92732 100644
 --- a/extension/icu/include/icu-datefunc.hpp
 +++ b/extension/icu/include/icu-datefunc.hpp
-@@ -83,6 +83,14 @@ struct ICUDateFunc {
- 
- 	//! Binds a default calendar object for use by the function
+@@ -102,6 +102,14 @@ struct ICUDateFunc {
  	static duckdb::unique_ptr<FunctionData> Bind(BindScalarFunctionInput &input);
+ 	//! Binds the calendar of the TimeZone and Calendar settings for a cast, whose result then depends on them
+ 	static duckdb::unique_ptr<CastData> BindCastData(BindCastInput &input);
 +	//! The codec of the bind data: the time zone and the calendar that the settings named when the function was bound
 +	static void SerializeBindData(Serializer &serializer, const optional_ptr<FunctionData> bind_data,
 +	                              const BoundScalarFunction &function);
@@ -1963,30 +2182,11 @@ index 04ad57f5b00..8e837b252cb 100644
  	//! Initializes a CalendarCacheState from the function's BindData
  	static duckdb::unique_ptr<FunctionLocalState>
  	InitCalendarCache(ExpressionState &state, const BoundFunctionExpression &expr, FunctionData *bind_data);
-diff --git a/extension/parquet/include/parquet.json b/extension/parquet/include/parquet.json
-index 2a2a885c0f6..027a9c2cd62 100644
---- a/extension/parquet/include/parquet.json
-+++ b/extension/parquet/include/parquet.json
-@@ -155,6 +155,14 @@
-         "type": "ParquetInt96AsOption",
-         "default": "ParquetInt96AsOption::TIMESTAMP",
-         "property": "parquet_options.int96_as"
-+      },
-+      {
-+        "id": 111,
-+        "name": "variant_legacy_encoding",
-+        "type": "bool",
-+        "default": "false",
-+        "property": "parquet_options.variant_legacy_encoding",
-+        "version": "v2.0.0"
-       }
-     ],
-     "pointer_type": "none"
 diff --git a/extension/parquet/parquet_multi_file_info.cpp b/extension/parquet/parquet_multi_file_info.cpp
-index 29b46043488..e6eed1e53cd 100644
+index 18ec4822bcf..8c7bb6543cb 100644
 --- a/extension/parquet/parquet_multi_file_info.cpp
 +++ b/extension/parquet/parquet_multi_file_info.cpp
-@@ -267,10 +267,19 @@ static unique_ptr<FunctionData> ParquetMultiFileBind(ClientContext &context, Tab
+@@ -279,12 +279,21 @@ static unique_ptr<FunctionData> ParquetMultiFileBind(ClientContext &context, Tab
  	                                                        ParquetScanFunction::GetMultiFileSettings());
  }
  
@@ -2001,13 +2201,15 @@ index 29b46043488..e6eed1e53cd 100644
  	// the multi-file parquet reader is the single-file parquet reader wrapped into a multi-file function
  	auto result = TableFunctionMultiFileWrapper::CreateFunction(GetSingleFileFunction(), std::move(name),
  	                                                            GetMultiFileSettings(), ParquetMultiFileBind);
+ 	result.GetSignature().ExtendTypedKwargs(
+ 	    [](TypedKwargs &options) { options.Add("bound_schema", LogicalType::ANY); });
 +	result.serialize = TableFunctionMultiFileWrapper::MultiFileSerialize;
 +	result.deserialize = ParquetMultiFileDeserialize;
  	// the callbacks below describe the scan rather than one of its files, so they are set on the wrapper
  	result.get_row_id_columns = ParquetGetRowIdColumns;
  	result.supports_pushdown_extract = ParquetScanSupportPushdownExtract;
 diff --git a/extension/parquet/read_single_parquet_file.cpp b/extension/parquet/read_single_parquet_file.cpp
-index 9447a8aaaf1..3fb535d48a1 100644
+index a476ef70a35..90935c45a5d 100644
 --- a/extension/parquet/read_single_parquet_file.cpp
 +++ b/extension/parquet/read_single_parquet_file.cpp
 @@ -1,5 +1,7 @@
@@ -2018,7 +2220,7 @@ index 9447a8aaaf1..3fb535d48a1 100644
  #include "parquet_multi_file_info.hpp"
  #include "duckdb/common/enum_util.hpp"
  #include "parquet_reader.hpp"
-@@ -392,6 +394,10 @@ static virtual_column_map_t ReadSingleParquetFileVirtualColumns(ClientContext &c
+@@ -422,6 +424,10 @@ static vector<column_t> ReadSingleParquetFileRowIdColumns(ClientContext &context
  static unique_ptr<BaseStatistics>
  ReadSingleParquetFileStatistics(ClientContext &context, const FunctionData *bind_data_p, column_t column_index) {
  	auto &parquet_data = bind_data_p->Cast<ReadSingleParquetFileData>();
@@ -2029,7 +2231,7 @@ index 9447a8aaaf1..3fb535d48a1 100644
  	if (IsVirtualColumn(column_index)) {
  		return ParquetReader::ReadVirtualColumnStatistics(context, parquet_data.options, parquet_data.metadata,
  		                                                  column_index);
-@@ -428,6 +434,34 @@ static vector<PartitionStatistics> ReadSingleParquetFilePartitionStats(ClientCon
+@@ -458,6 +464,38 @@ static vector<PartitionStatistics> ReadSingleParquetFilePartitionStats(ClientCon
  	return result;
  }
  
@@ -2045,6 +2247,8 @@ index 9447a8aaaf1..3fb535d48a1 100644
 +	serializer.WriteProperty(104, "columns", parquet_data.columns);
 +	serializer.WriteProperty(105, "cardinality", parquet_data.cardinality);
 +	serializer.WriteProperty(106, "projection_expressions", parquet_data.projection_expressions);
++	serializer.WritePropertyWithDefault<bool>(107, "variant_legacy_encoding",
++	                                          parquet_data.options.variant_legacy_encoding, false);
 +}
 +
 +static unique_ptr<FunctionData> ReadSingleParquetFileDeserialize(Deserializer &deserializer,
@@ -2058,14 +2262,16 @@ index 9447a8aaaf1..3fb535d48a1 100644
 +	result->cardinality = deserializer.ReadProperty<optional_idx>(105, "cardinality");
 +	result->projection_expressions = deserializer.ReadProperty<unordered_map<idx_t, ParquetReaderProjectionExpression>>(
 +	    106, "projection_expressions");
++	result->options.variant_legacy_encoding =
++	    deserializer.ReadPropertyWithExplicitDefault<bool>(107, "variant_legacy_encoding", false);
 +	return std::move(result);
 +}
 +
  bool ParquetScanFunction::ProjectionExpressionPushdown(ClientContext &context,
                                                         const TableFunctionProjectionExpressionInput &input) {
  	if (input.expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
-@@ -523,6 +557,8 @@ TableFunction ParquetScanFunction::GetSingleFileFunction() {
- 	read_parquet.late_materialization = true;
+@@ -555,6 +593,8 @@ TableFunction ParquetScanFunction::GetSingleFileFunction() {
+ 	read_parquet.get_row_id_columns = ReadSingleParquetFileRowIdColumns;
  	read_parquet.filter_pushdown = true;
  	read_parquet.filter_prune = true;
 +	read_parquet.serialize = ReadSingleParquetFileSerialize;
@@ -2073,28 +2279,6 @@ index 9447a8aaaf1..3fb535d48a1 100644
  	ParquetScanFunction::AddNamedParameters(read_parquet);
  	return read_parquet;
  }
-diff --git a/extension/parquet/serialize_parquet.cpp b/extension/parquet/serialize_parquet.cpp
-index 4dfe51da199..da6f2c27f00 100644
---- a/extension/parquet/serialize_parquet.cpp
-+++ b/extension/parquet/serialize_parquet.cpp
-@@ -90,6 +90,9 @@ void ParquetOptionsSerialization::Serialize(Serializer &serializer) const {
- 	serializer.WritePropertyWithDefault<ParquetPrefetchStrategyOption>(108, "prefetch_strategy", parquet_options.prefetch_strategy, ParquetPrefetchStrategyOption::AUTO);
- 	serializer.WritePropertyWithDefault<StringColumnReader::Utf8ValidationOption>(109, "utf8_validation", parquet_options.utf8_validation_option, StringColumnReader::Utf8ValidationOption::STRICT_UTF8);
- 	serializer.WritePropertyWithDefault<ParquetInt96AsOption>(110, "int96_as", parquet_options.int96_as, ParquetInt96AsOption::TIMESTAMP);
-+	if (serializer.ShouldSerialize(StorageVersion::V2_0_0)) {
-+		serializer.WritePropertyWithDefault<bool>(111, "variant_legacy_encoding", parquet_options.variant_legacy_encoding, false);
-+	}
- }
- 
- ParquetOptionsSerialization ParquetOptionsSerialization::Deserialize(Deserializer &deserializer) {
-@@ -105,6 +108,7 @@ ParquetOptionsSerialization ParquetOptionsSerialization::Deserialize(Deserialize
- 	deserializer.ReadPropertyWithExplicitDefault<ParquetPrefetchStrategyOption>(108, "prefetch_strategy", result.parquet_options.prefetch_strategy, ParquetPrefetchStrategyOption::AUTO);
- 	deserializer.ReadPropertyWithExplicitDefault<StringColumnReader::Utf8ValidationOption>(109, "utf8_validation", result.parquet_options.utf8_validation_option, StringColumnReader::Utf8ValidationOption::STRICT_UTF8);
- 	deserializer.ReadPropertyWithExplicitDefault<ParquetInt96AsOption>(110, "int96_as", result.parquet_options.int96_as, ParquetInt96AsOption::TIMESTAMP);
-+	deserializer.ReadPropertyWithExplicitDefault<bool>(111, "variant_legacy_encoding", result.parquet_options.variant_legacy_encoding, false);
- 	return result;
- }
- 
 diff --git a/scripts/physical_plan_codec_coverage.py b/scripts/physical_plan_codec_coverage.py
 new file mode 100644
 index 00000000000..073a8d6b579
@@ -2475,7 +2659,7 @@ index 00000000000..cc3c783eb06
 +if __name__ == '__main__':
 +    sys.exit(main())
 diff --git a/src/common/multi_file/table_function_multi_file.cpp b/src/common/multi_file/table_function_multi_file.cpp
-index 500215099ef..66e3e5945a1 100644
+index c1298e6cbb8..c617603696e 100644
 --- a/src/common/multi_file/table_function_multi_file.cpp
 +++ b/src/common/multi_file/table_function_multi_file.cpp
 @@ -1,8 +1,11 @@
@@ -2490,7 +2674,7 @@ index 500215099ef..66e3e5945a1 100644
  
  #include "duckdb/execution/execution_context.hpp"
  #include "duckdb/function/function_set.hpp"
-@@ -779,6 +782,113 @@ static void TableFunctionMultiFileGetMetrics(TableFunctionGetMetricsInput &input
+@@ -847,6 +850,130 @@ static void TableFunctionMultiFileGetMetrics(TableFunctionGetMetricsInput &input
  	input.operator_metrics.total_row_groups_to_scan = scan_state.collected_total;
  }
  
@@ -2534,6 +2718,14 @@ index 500215099ef..66e3e5945a1 100644
 +		cardinality = bind_data.initial_reader->Cast<TableFunctionFileReader>().GetCardinality();
 +	}
 +	serializer.WriteProperty(112, "cardinality", cardinality);
++	serializer.WritePropertyWithDefault<MultiFileColumnMappingMode>(115, "mapping", bind_data.file_options.mapping,
++	                                                                MultiFileColumnMappingMode::BY_NAME);
++	serializer.WritePropertyWithDefault<case_insensitive_map_t<Value>>(116, "custom_options",
++	                                                                   bind_data.file_options.custom_options);
++	serializer.WritePropertyWithDefault<vector<MultiFileColumnDefinition>>(117, "reader_schema",
++	                                                                       bind_data.reader_bind.schema);
++	serializer.WritePropertyWithDefault<MultiFileColumnMappingMode>(
++	    118, "reader_mapping", bind_data.reader_bind.mapping, MultiFileColumnMappingMode::BY_NAME);
 +	auto &schema_bind_data = data.options.schema_bind_data;
 +	serializer.WriteProperty(113, "has_schema_bind_data", schema_bind_data != nullptr);
 +	if (!schema_bind_data) {
@@ -2585,6 +2777,15 @@ index 500215099ef..66e3e5945a1 100644
 +	data->options.expected_types = deserializer.ReadProperty<vector<LogicalType>>(110, "expected_types");
 +	data->options.multi_file_scan = deserializer.ReadProperty<bool>(111, "multi_file_scan");
 +	data->cardinality = deserializer.ReadProperty<optional_idx>(112, "cardinality");
++	result->file_options.mapping = deserializer.ReadPropertyWithExplicitDefault<MultiFileColumnMappingMode>(
++	    115, "mapping", MultiFileColumnMappingMode::BY_NAME);
++	result->file_options.custom_options =
++	    deserializer.ReadPropertyWithDefault<case_insensitive_map_t<Value>>(116, "custom_options");
++	result->reader_bind.schema =
++	    deserializer.ReadPropertyWithDefault<vector<MultiFileColumnDefinition>>(117, "reader_schema");
++	result->reader_bind.mapping = deserializer.ReadPropertyWithExplicitDefault<MultiFileColumnMappingMode>(
++	    118, "reader_mapping", MultiFileColumnMappingMode::BY_NAME);
++	result->file_options.ValidateBoundSchema();
 +	if (deserializer.ReadProperty<bool>(113, "has_schema_bind_data")) {
 +		if (!single_file_function.HasSerializationCallbacks()) {
 +			throw SerializationException("Table function %s cannot deserialize the bind data of %s", function.GetName(),
@@ -2605,10 +2806,10 @@ index 500215099ef..66e3e5945a1 100644
                                                                               GetPartitionStatsInput &input) {
  	vector<PartitionStatistics> result;
 diff --git a/src/common/settings.json b/src/common/settings.json
-index 9d0dfbf0635..a18ca476c4b 100644
+index ee353c6245a..3178eac914b 100644
 --- a/src/common/settings.json
 +++ b/src/common/settings.json
-@@ -530,6 +530,14 @@
+@@ -546,6 +546,14 @@
          "default_value": "false",
          "is_debug": true
      },
@@ -2656,7 +2857,7 @@ index bf8965b71a0..9fd2f6bdee2 100644
  	const idx_t group_count = groups_p.size();
  	if (grouping_sets.empty()) {
 diff --git a/src/execution/operator/aggregate/physical_perfecthash_aggregate.cpp b/src/execution/operator/aggregate/physical_perfecthash_aggregate.cpp
-index c0a2efcc1d7..86f4cac0998 100644
+index 8f8d3f94443..257b7972eb7 100644
 --- a/src/execution/operator/aggregate/physical_perfecthash_aggregate.cpp
 +++ b/src/execution/operator/aggregate/physical_perfecthash_aggregate.cpp
 @@ -10,23 +10,38 @@
@@ -2708,7 +2909,7 @@ index c0a2efcc1d7..86f4cac0998 100644
  		group_types.push_back(expr->GetReturnType());
  	}
 diff --git a/src/execution/operator/aggregate/physical_ungrouped_aggregate.cpp b/src/execution/operator/aggregate/physical_ungrouped_aggregate.cpp
-index 9a6619476e1..1a69977d538 100644
+index 414e3f8a45d..42bb1204604 100644
 --- a/src/execution/operator/aggregate/physical_ungrouped_aggregate.cpp
 +++ b/src/execution/operator/aggregate/physical_ungrouped_aggregate.cpp
 @@ -30,10 +30,10 @@ namespace duckdb {
@@ -2776,7 +2977,7 @@ index 676be10a0dd..05489dc37ba 100644
  	return other.columns.size() == columns.size() || empty || other.empty;
  }
 diff --git a/src/execution/operator/csv_scanner/table_function/read_single_csv_file.cpp b/src/execution/operator/csv_scanner/table_function/read_single_csv_file.cpp
-index 9330822eefa..9ea6af6ab8c 100644
+index 0f768c747f0..6bc8cba70d8 100644
 --- a/src/execution/operator/csv_scanner/table_function/read_single_csv_file.cpp
 +++ b/src/execution/operator/csv_scanner/table_function/read_single_csv_file.cpp
 @@ -1,5 +1,7 @@
@@ -2804,7 +3005,7 @@ index 9330822eefa..9ea6af6ab8c 100644
  struct ReadSingleCSVFileGlobalState : public GlobalTableFunctionState {
  public:
  	ReadSingleCSVFileGlobalState(ClientContext &context, ReadSingleCSVFileData &csv_data,
-@@ -141,7 +151,11 @@ static unique_ptr<FunctionData> ReadSingleCSVFileBind(ClientContext &context, Ta
+@@ -144,7 +154,11 @@ static unique_ptr<FunctionData> ReadSingleCSVFileBind(ClientContext &context, Ta
  			// determined with, so that this file is read with the same dialect
  			schema_source = file_input.expected_bind_data->Cast<ReadSingleCSVFileData>();
  			options = schema_source->options;
@@ -2817,7 +3018,7 @@ index 9330822eefa..9ea6af6ab8c 100644
  			names = *file_input.expected_names;
  			return_types = *file_input.expected_types;
  		} else {
-@@ -175,7 +189,8 @@ static unique_ptr<FunctionData> ReadSingleCSVFileBind(ClientContext &context, Ta
+@@ -178,7 +192,8 @@ static unique_ptr<FunctionData> ReadSingleCSVFileBind(ClientContext &context, Ta
  	if (schema_source) {
  		// the schema of this file must be reconcilable with the schema of the scan
  		result->csv_schema = schema_source->csv_schema;
@@ -2827,15 +3028,20 @@ index 9330822eefa..9ea6af6ab8c 100644
  			SniffCSVFile(context, *result, result->csv_schema, file_options, return_types, names);
  		}
  	} else if (file_input.HasExpectedSchema()) {
-@@ -216,6 +231,7 @@ static unique_ptr<FunctionData> ReadSingleCSVFileBind(ClientContext &context, Ta
+@@ -219,6 +234,12 @@ static unique_ptr<FunctionData> ReadSingleCSVFileBind(ClientContext &context, Ta
  	result->Finalize();
  	result->csv_names = names;
  	result->csv_types = return_types;
-+	result->known_buffer_ranges = HasKnownBufferRanges(result->buffer_manager);
++	// Preserve known_buffer_ranges from the schema source when re-binding a restored first file without sniffing.
++	if (schema_source && !result->buffer_manager && schema_source->file.path == result->file.path) {
++		result->known_buffer_ranges = schema_source->known_buffer_ranges;
++	} else {
++		result->known_buffer_ranges = HasKnownBufferRanges(result->buffer_manager);
++	}
  	return std::move(result);
  }
  
-@@ -293,6 +309,7 @@ static unique_ptr<FunctionData> ReadSingleCSVFileCombineSchema(ClientContext &co
+@@ -296,6 +317,7 @@ static unique_ptr<FunctionData> ReadSingleCSVFileCombineSchema(ClientContext &co
  	// the buffer manager of the first file is kept, like the multi-file sniffer does - it tells the scan whether
  	// the files can be read ahead, and the first file does not need to be opened again
  	result->buffer_manager = first_file->buffer_manager;
@@ -2843,7 +3049,7 @@ index 9330822eefa..9ea6af6ab8c 100644
  	result->csv_schema = best_schema;
  	result->csv_names = names;
  	result->csv_types = return_types;
-@@ -384,12 +401,7 @@ static bool ReadSingleCSVFileClaimBatch(ClientContext &context, TableFunctionInp
+@@ -387,12 +409,7 @@ static bool ReadSingleCSVFileClaimBatch(ClientContext &context, TableFunctionInp
  
  //! The CSV scanner can be read ahead when the buffers of the file can be addressed individually
  static bool ReadSingleCSVFileSupportsReadAhead(optional_ptr<const FunctionData> bind_data) {
@@ -2857,7 +3063,7 @@ index 9330822eefa..9ea6af6ab8c 100644
  }
  
  //! Load the buffers of the claimed part of the file that are not in memory yet
-@@ -472,6 +484,35 @@ static unique_ptr<NodeStatistics> ReadSingleCSVFileCardinality(ClientContext &co
+@@ -494,6 +511,35 @@ static unique_ptr<NodeStatistics> ReadSingleCSVFileCardinality(ClientContext &co
  	return make_uniq<NodeStatistics>(per_file_cardinality);
  }
  
@@ -2893,19 +3099,19 @@ index 9330822eefa..9ea6af6ab8c 100644
  TableFunction ReadCSVTableFunction::GetSingleFileFunction() {
  	TableFunction read_csv("read_single_csv_file", FunctionSignature().AddPositionalOnly("file", LogicalType::ANY),
  	                       ReadSingleCSVFileFunction, ReadSingleCSVFileBind, ReadSingleCSVFileInitGlobal,
-@@ -479,6 +520,8 @@ TableFunction ReadCSVTableFunction::GetSingleFileFunction() {
- 	read_csv.table_scan_progress = ReadSingleCSVFileProgress;
+@@ -502,6 +548,8 @@ TableFunction ReadCSVTableFunction::GetSingleFileFunction() {
  	read_csv.cardinality = ReadSingleCSVFileCardinality;
+ 	read_csv.get_metrics = ReadSingleCSVFileGetMetrics;
  	read_csv.projection_pushdown = true;
 +	read_csv.serialize = ReadSingleCSVFileSerialize;
 +	read_csv.deserialize = ReadSingleCSVFileDeserialize;
  	ReadCSVAddNamedParameters(read_csv);
  	return read_csv;
  }
-@@ -500,7 +543,11 @@ TableFunction ReadCSVTableFunction::GetMultiFileFunction(Identifier name) {
- 	settings.schedule_io = ReadSingleCSVFileScheduleIO;
+@@ -524,7 +572,11 @@ TableFunction ReadCSVTableFunction::GetMultiFileFunction(Identifier name) {
  	// the scanner converts to the types the scan asks for while parsing, rather than casting its output
  	settings.supports_cast_map = true;
+ 	settings.reports_bytes_scanned = true;
 -	return TableFunctionMultiFileWrapper::CreateFunction(GetSingleFileFunction(), std::move(name), std::move(settings));
 +	auto result =
 +	    TableFunctionMultiFileWrapper::CreateFunction(GetSingleFileFunction(), std::move(name), std::move(settings));
@@ -2916,7 +3122,7 @@ index 9330822eefa..9ea6af6ab8c 100644
  
  } // namespace duckdb
 diff --git a/src/execution/operator/join/physical_asof_join.cpp b/src/execution/operator/join/physical_asof_join.cpp
-index 81df617a61c..a60736dd0e0 100644
+index 4660cd0e58e..5d458672617 100644
 --- a/src/execution/operator/join/physical_asof_join.cpp
 +++ b/src/execution/operator/join/physical_asof_join.cpp
 @@ -16,6 +16,13 @@
@@ -2973,10 +3179,10 @@ index 8c2db333dd9..5e988cf7799 100644
  	InsertionOrderPreservingMap<string> result;
  	result["Join Type"] = EnumUtil::ToString(join_type);
 diff --git a/src/execution/operator/join/physical_hash_join.cpp b/src/execution/operator/join/physical_hash_join.cpp
-index d1e502a2ba3..d31b94bc088 100644
+index 0f53b8dab03..a114d12767f 100644
 --- a/src/execution/operator/join/physical_hash_join.cpp
 +++ b/src/execution/operator/join/physical_hash_join.cpp
-@@ -107,6 +107,12 @@ PhysicalHashJoin::PhysicalHashJoin(PhysicalPlan &physical_plan, LogicalOperator
+@@ -110,6 +110,12 @@ PhysicalHashJoin::PhysicalHashJoin(PhysicalPlan &physical_plan, LogicalOperator
                         nullptr) {
  }
  
@@ -2990,7 +3196,7 @@ index d1e502a2ba3..d31b94bc088 100644
                                                         vector<idx_t> &probe_column_ids,
                                                         vector<idx_t> &build_column_ids) {
 diff --git a/src/execution/operator/join/physical_iejoin.cpp b/src/execution/operator/join/physical_iejoin.cpp
-index 0a525e3c2cb..230e0eda8ad 100644
+index 40b93de2554..77ea277b7c7 100644
 --- a/src/execution/operator/join/physical_iejoin.cpp
 +++ b/src/execution/operator/join/physical_iejoin.cpp
 @@ -71,6 +71,12 @@ PhysicalIEJoin::PhysicalIEJoin(PhysicalPlan &physical_plan, LogicalComparisonJoi
@@ -3044,7 +3250,7 @@ index b4829f05962..6f915ca3fbc 100644
  // Sink
  //===--------------------------------------------------------------------===//
 diff --git a/src/execution/operator/join/physical_nested_loop_join.cpp b/src/execution/operator/join/physical_nested_loop_join.cpp
-index 4797ca49c99..80e71dfaee8 100644
+index 9eea640173d..ac30ae2d00b 100644
 --- a/src/execution/operator/join/physical_nested_loop_join.cpp
 +++ b/src/execution/operator/join/physical_nested_loop_join.cpp
 @@ -38,6 +38,12 @@ PhysicalNestedLoopJoin::PhysicalNestedLoopJoin(PhysicalPlan &physical_plan, Logi
@@ -3139,10 +3345,10 @@ index 2f1c27bef3a..f3868b7be75 100644
  // Sink
  //===--------------------------------------------------------------------===//
 diff --git a/src/execution/physical_plan/plan_asof_join.cpp b/src/execution/physical_plan/plan_asof_join.cpp
-index c22e2cf4ff6..d6cb051ef02 100644
+index 5c2c0e0a1dd..13f4c1d7add 100644
 --- a/src/execution/physical_plan/plan_asof_join.cpp
 +++ b/src/execution/physical_plan/plan_asof_join.cpp
-@@ -437,7 +437,7 @@ optional_ptr<PhysicalOperator> PhysicalPlanGenerator::PlanAsOfInequalityJoin(Log
+@@ -471,7 +471,7 @@ optional_ptr<PhysicalOperator> PhysicalPlanGenerator::PlanAsOfInequalityJoin(Log
  		throw InternalException("Invalid ASOF JOIN ordering for WINDOW");
  	}
  
@@ -3153,10 +3359,10 @@ index c22e2cf4ff6..d6cb051ef02 100644
  
 diff --git a/src/execution/physical_plan_codec.cpp b/src/execution/physical_plan_codec.cpp
 new file mode 100644
-index 00000000000..84cd9dca836
+index 00000000000..319f846793e
 --- /dev/null
 +++ b/src/execution/physical_plan_codec.cpp
-@@ -0,0 +1,2191 @@
+@@ -0,0 +1,2258 @@
 +#include "duckdb/execution/physical_plan_codec.hpp"
 +
 +#include "duckdb/common/error_data.hpp"
@@ -3412,6 +3618,10 @@ index 00000000000..84cd9dca836
 +//! The exchange that a CTE streams its rows through to the scans that consume them, with their registrations
 +void SerializeExchange(Serializer &serializer, field_id_t field_id, const char *tag,
 +                       const PipelineBroadcastExchange &exchange, PhysicalPlanWriteState &state) {
++	if (exchange.GetConsumerSummary().unresolved != exchange.RegisteredConsumerCount() ||
++	    !exchange.GetProducerPipelines().empty()) {
++		throw NotImplementedException("Physical plan codec: broadcast exchange holds runtime or pipeline state");
++	}
 +	SerializeShared(serializer, field_id, tag, exchange, state.exchange_ids, [&](Serializer &definition) {
 +		definition.WriteProperty(100, "types", exchange.Types());
 +		definition.WriteProperty(101, "run_to_completion", exchange.RunToCompletion());
@@ -3498,6 +3708,18 @@ index 00000000000..84cd9dca836
 +	});
 +}
 +
++struct ScopedLogicalTypeBinding {
++	Deserializer &deserializer;
++	ScopedLogicalTypeBinding(Deserializer &deserializer_p, const LogicalType &type) : deserializer(deserializer_p) {
++		deserializer.Set<const LogicalType &>(type);
++	}
++	~ScopedLogicalTypeBinding() {
++		deserializer.Unset<LogicalType>();
++	}
++	ScopedLogicalTypeBinding(const ScopedLogicalTypeBinding &) = delete;
++	ScopedLogicalTypeBinding &operator=(const ScopedLogicalTypeBinding &) = delete;
++};
++
 +unique_ptr<BaseStatistics> DeserializeStatistics(Deserializer &deserializer, field_id_t field_id, const char *tag) {
 +	unique_ptr<BaseStatistics> result;
 +	deserializer.ReadObject(field_id, tag, [&](Deserializer &object) {
@@ -3505,9 +3727,8 @@ index 00000000000..84cd9dca836
 +			return;
 +		}
 +		auto type = object.ReadProperty<LogicalType>(101, "type");
-+		object.Set<const LogicalType &>(type);
++		ScopedLogicalTypeBinding guard(object, type);
 +		result = object.ReadProperty<BaseStatistics>(102, "stats").ToUnique();
-+		object.Unset<LogicalType>();
 +	});
 +	return result;
 +}
@@ -3650,6 +3871,9 @@ index 00000000000..84cd9dca836
 +			auto index = object.ReadProperty<ProjectionIndex>(100, "index");
 +			unique_ptr<TableFilter> filter;
 +			object.ReadObject(101, "filter", [&](Deserializer &entry) { filter = TableFilter::Deserialize(entry); });
++			if (!filter) {
++				throw SerializationException("Physical plan codec: missing column table filter");
++			}
 +			result->PushFilter(index, std::move(filter));
 +		});
 +	});
@@ -3876,6 +4100,7 @@ index 00000000000..84cd9dca836
 +			object.WriteList(101, "columns", target.columns.size(), [&](Serializer::List &columns, idx_t c) {
 +				columns.WriteObject([&](Serializer &column) { SerializePushdownColumn(column, target.columns[c]); });
 +			});
++			object.WriteProperty(102, "estimated_scan_cardinality", target.estimated_scan_cardinality);
 +		});
 +	});
 +	serializer.WriteProperty(102, "min_max_aggregates", info.min_max_aggregates);
@@ -3896,6 +4121,7 @@ index 00000000000..84cd9dca836
 +				columns.ReadObject(
 +				    [&](Deserializer &column) { target.columns.push_back(DeserializePushdownColumn(column)); });
 +			});
++			target.estimated_scan_cardinality = object.ReadProperty<idx_t>(102, "estimated_scan_cardinality");
 +			info->probe_info.push_back(std::move(target));
 +		});
 +	});
@@ -4165,10 +4391,17 @@ index 00000000000..84cd9dca836
 +	auto groups = DeserializeExpressions(deserializer, 202, "groups");
 +	auto group_minima = deserializer.ReadProperty<vector<Value>>(203, "group_minima");
 +	auto required_bits = deserializer.ReadProperty<vector<idx_t>>(204, "required_bits");
-+	if (group_minima.size() != groups.size() || required_bits.size() != groups.size()) {
++	if (groups.empty() || group_minima.size() != groups.size() || required_bits.size() != groups.size()) {
 +		throw SerializationException("Physical plan codec: perfect hash aggregate has %llu groups, %llu minima and "
 +		                             "%llu bit widths",
 +		                             groups.size(), group_minima.size(), required_bits.size());
++	}
++	idx_t total_required_bits = 0;
++	for (auto bits : required_bits) {
++		if (bits >= 64 || total_required_bits > 63 - bits) {
++			throw SerializationException("Physical plan codec: perfect hash aggregate required_bits exceeds 63");
++		}
++		total_required_bits += bits;
 +	}
 +	return plan.Make<PhysicalPerfectHashAggregate>(std::move(types), std::move(aggregates), std::move(groups),
 +	                                               std::move(group_minima), std::move(required_bits),
@@ -4292,9 +4525,19 @@ index 00000000000..84cd9dca836
 +		}
 +	}
 +	auto &plan = state.plan;
-+	auto &scan = (rows ? plan.Make<PhysicalColumnDataScan>(std::move(types), type, estimated_cardinality,
-+	                                                       std::move(rows), std::move(column_ids))
-+	                   : plan.Make<PhysicalColumnDataScan>(std::move(types), type, estimated_cardinality, cte_index))
++	if (rows) {
++		auto &scan = plan.Make<PhysicalColumnDataScan>(std::move(types), type, estimated_cardinality, std::move(rows),
++		                                               std::move(column_ids))
++		                 .Cast<PhysicalColumnDataScan>();
++		scan.cte_index = cte_index;
++		scan.delim_index = delim_index;
++		scan.source_order = source_order;
++		if (cte_source) {
++			scan.cte_source = cte_source.get();
++		}
++		return scan;
++	}
++	auto &scan = plan.Make<PhysicalColumnDataScan>(std::move(types), type, estimated_cardinality, cte_index)
 +	                 .Cast<PhysicalColumnDataScan>();
 +	if (!column_ids.empty()) {
 +		scan.column_ids = std::move(column_ids);
@@ -4487,6 +4730,10 @@ index 00000000000..84cd9dca836
 +	cte.ref_recurring = deserializer.ReadProperty<bool>(203, "ref_recurring");
 +	cte.working_table = DeserializeWorkingTable(deserializer, 204, "working_table", state);
 +	cte.recurring_table = DeserializeWorkingTable(deserializer, 205, "recurring_table", state);
++	if (cte.working_table && cte.working_table.get() == cte.recurring_table.get()) {
++		throw SerializationException("Physical plan codec: recursive CTE %s aliases working_table and recurring_table",
++		                             cte.ctename);
++	}
 +	cte.using_key = deserializer.ReadProperty<bool>(206, "using_key");
 +	cte.internal_types = deserializer.ReadProperty<vector<LogicalType>>(207, "internal_types");
 +	cte.payload_types = deserializer.ReadProperty<vector<LogicalType>>(208, "payload_types");
@@ -5300,9 +5547,35 @@ index 00000000000..84cd9dca836
 +			throw SerializationException("Physical plan codec: a working table is not owned by a CTE");
 +		}
 +	}
-+	// the root comes last, and every other operator is reachable from it
-+	for (idx_t i = 0; i + 1 < state.operators.size(); i++) {
-+		if (!state.referenced[i]) {
++	// The root comes last; verify every operator is reachable from the root via structural edges (children and
++	// GetReferencedOperators) so disconnected back-reference cycles cannot bypass reachability.
++	reference_map_t<const PhysicalOperator, idx_t> op_index;
++	for (idx_t i = 0; i < state.operators.size(); i++) {
++		op_index.emplace(state.operators[i].get(), i);
++	}
++	vector<bool> reachable(state.operators.size(), false);
++	vector<idx_t> stack;
++	auto mark = [&](const PhysicalOperator &target) {
++		auto it = op_index.find(target);
++		if (it != op_index.end() && !reachable[it->second]) {
++			reachable[it->second] = true;
++			stack.push_back(it->second);
++		}
++	};
++	mark(state.operators.back().get());
++	while (!stack.empty()) {
++		auto idx = stack.back();
++		stack.pop_back();
++		auto &op = state.operators[idx].get();
++		for (auto &child : op.children) {
++			mark(child.get());
++		}
++		for (auto &referenced : GetReferencedOperators(op)) {
++			mark(referenced.get());
++		}
++	}
++	for (idx_t i = 0; i < state.operators.size(); i++) {
++		if (!reachable[i]) {
 +			throw SerializationException("Physical plan codec: operator %llu is not reachable from the root", i);
 +		}
 +	}
@@ -5350,10 +5623,10 @@ index 00000000000..84cd9dca836
 +} // namespace duckdb
 diff --git a/src/execution/physical_plan_static_fields.cpp b/src/execution/physical_plan_static_fields.cpp
 new file mode 100644
-index 00000000000..4c341795013
+index 00000000000..49521dab63a
 --- /dev/null
 +++ b/src/execution/physical_plan_static_fields.cpp
-@@ -0,0 +1,1031 @@
+@@ -0,0 +1,1034 @@
 +#include "duckdb/execution/physical_plan_codec.hpp"
 +
 +#include "duckdb/common/serializer/binary_serializer.hpp"
@@ -5524,6 +5797,7 @@ index 00000000000..4c341795013
 +void VisitOperator(StaticFields &fields, const PhysicalOperator &op);
 +
 +StaticFields::StaticFields(ClientContext &context, const PhysicalOperator &root) : context(context) {
++	strict.include_function_properties = true;
 +	GetId(root);
 +	Traverse();
 +	collecting = false;
@@ -5735,6 +6009,7 @@ index 00000000000..4c341795013
 +		serializer.WriteProperty(100, "has_filters", filter.dynamic_filters->HasFilters());
 +	});
 +	fields.NestedList("columns", filter.columns);
++	fields.Encoded("estimated_scan_cardinality", filter.estimated_scan_cardinality);
 +}
 +
 +void Visit(StaticFields &fields, const JoinFilterPushdownInfo &info) {
@@ -5797,8 +6072,9 @@ index 00000000000..4c341795013
 +//===--------------------------------------------------------------------===//
 +void Visit(StaticFields &fields, const PhysicalTableScan &op) {
 +	Visit(fields, static_cast<const PhysicalOperator &>(op));
++	// WriteFunction encodes both the table function and its bind_data via FunctionSerializer::Serialize.
 +	fields.Write("function", [&](Serializer &serializer) { WriteFunction(serializer, op.function, op.bind_data); });
-+	fields.Write("bind_data", [&](Serializer &serializer) { WriteBindData(serializer, op.function, op.bind_data); });
++	fields.Constructed("bind_data", "serialized together with function");
 +	fields.Encoded("returned_types", op.returned_types);
 +	fields.Encoded("column_ids", op.column_ids);
 +	fields.Encoded("projection_ids", op.projection_ids);
@@ -5878,7 +6154,7 @@ index 00000000000..4c341795013
 +	Visit(fields, static_cast<const PhysicalOperator &>(op));
 +	fields.Encoded("ordinality_idx", op.ordinality_idx);
 +	fields.Write("function", [&](Serializer &serializer) { WriteFunction(serializer, op.function, op.bind_data); });
-+	fields.Write("bind_data", [&](Serializer &serializer) { WriteBindData(serializer, op.function, op.bind_data); });
++	fields.Constructed("bind_data", "serialized together with function");
 +	fields.Encoded("column_ids", op.column_ids);
 +	fields.Encoded("projection_ids", op.projection_ids);
 +	fields.Write("table_filters", [&](Serializer &serializer) { WriteTableFilters(serializer, op.table_filters); });
@@ -6488,7 +6764,7 @@ index c6e16c6bc55..a184b4b7bef 100644
  }
  
 diff --git a/src/function/aggregate/distributive/minmax.cpp b/src/function/aggregate/distributive/minmax.cpp
-index e17231bc44a..e8c99116d61 100644
+index fb6ba80b71d..df049d754ed 100644
 --- a/src/function/aggregate/distributive/minmax.cpp
 +++ b/src/function/aggregate/distributive/minmax.cpp
 @@ -12,6 +12,7 @@
@@ -6499,8 +6775,8 @@ index e17231bc44a..e8c99116d61 100644
  #include "duckdb/main/config.hpp"
  #include "duckdb/planner/expression.hpp"
  #include "duckdb/planner/expression/bound_comparison_expression.hpp"
-@@ -356,6 +357,64 @@ shared_ptr<const AggregateFunction> GetCollatedMinMaxFunction(ClientContext &con
- 	return func->functions.GetFunctionByOffset(best_function.GetIndex());
+@@ -369,6 +370,64 @@ static bool MinMaxUsesCollation(ClientContext &context, const LogicalType &input
+ 	       input_type.id() == LogicalTypeId::VARIANT || varchar_collation || nested_collation;
  }
  
 +template <class OP, class OP_STRING, class OP_VECTOR>
@@ -6564,7 +6840,7 @@ index e17231bc44a..e8c99116d61 100644
  template <class OP, class OP_STRING, class OP_VECTOR>
  unique_ptr<FunctionData> BindMinMax(BindAggregateFunctionInput &input) {
  	auto &context = input.GetClientContext();
-@@ -391,25 +450,7 @@ unique_ptr<FunctionData> BindMinMax(BindAggregateFunctionInput &input) {
+@@ -396,25 +455,7 @@ unique_ptr<FunctionData> BindMinMax(BindAggregateFunctionInput &input) {
  	if (input_type.id() == LogicalTypeId::UNKNOWN) {
  		throw ParameterNotResolvedException();
  	}
@@ -6591,7 +6867,7 @@ index e17231bc44a..e8c99116d61 100644
  }
  
  //! BindMinMax replaces a collated min/max with arg_min/arg_max over the collation key, so the bound call has one
-@@ -431,6 +472,8 @@ AggregateFunction GetMinMaxOperator(const string &name) {
+@@ -436,6 +477,8 @@ AggregateFunction GetMinMaxOperator(const string &name) {
  	                      BindMinMax<OP, OP_STRING, OP_VECTOR>);
  	fun.GetSignature().AddParameter("arg", LogicalTypeId::ANY);
  	fun.SetUnbindCallback(MinMaxUnbind);
@@ -6600,7 +6876,7 @@ index e17231bc44a..e8c99116d61 100644
  	return fun;
  }
  
-@@ -587,21 +630,40 @@ unique_ptr<FunctionData> MinMaxNBind(BindAggregateFunctionInput &input) {
+@@ -592,21 +635,40 @@ unique_ptr<FunctionData> MinMaxNBind(BindAggregateFunctionInput &input) {
  		}
  	}
  
@@ -6645,7 +6921,7 @@ index e17231bc44a..e8c99116d61 100644
  }
  
 diff --git a/src/function/aggregate/sorted_aggregate_function.cpp b/src/function/aggregate/sorted_aggregate_function.cpp
-index a2e21e8ae86..718d051112c 100644
+index 0706b6faa63..f840b3ab173 100644
 --- a/src/function/aggregate/sorted_aggregate_function.cpp
 +++ b/src/function/aggregate/sorted_aggregate_function.cpp
 @@ -8,6 +8,7 @@
@@ -6656,7 +6932,7 @@ index a2e21e8ae86..718d051112c 100644
  #include "duckdb/function/scalar/generic_common.hpp"
  #include "duckdb/planner/expression/bound_window_expression.hpp"
  #include "duckdb/storage/buffer_manager.hpp"
-@@ -115,6 +116,31 @@ struct SortedAggregateBindData : public FunctionData {
+@@ -127,6 +128,31 @@ struct SortedAggregateBindData : public FunctionData {
  		BuildSort(order_spec);
  	}
  
@@ -6688,7 +6964,7 @@ index a2e21e8ae86..718d051112c 100644
  	//! Builds the sort once the buffered columns and per-key (column, modifiers) are known: prefixes the group number,
  	//! lays out the buffered struct and creates the sort. Sort keys reference buffered columns, offset by the prefix.
  	void BuildSort(const vector<SortedAggregateStateOrder> &order_spec) {
-@@ -583,6 +609,103 @@ FunctionBinder::BindSortedAggregateState(ClientContext &context, const BoundAggr
+@@ -627,6 +653,103 @@ FunctionBinder::BindSortedAggregateState(ClientContext &context, const BoundAggr
  	return make_pair(std::move(result_function), std::move(bind_data));
  }
  
@@ -7135,7 +7411,7 @@ index 710509c2403..f738f99ceee 100644
  
  	return try_strptime;
 diff --git a/src/function/scalar/generic/constant_or_null.cpp b/src/function/scalar/generic/constant_or_null.cpp
-index ffd58766109..aa011530c90 100644
+index 05c08e76662..db0d6177075 100644
 --- a/src/function/scalar/generic/constant_or_null.cpp
 +++ b/src/function/scalar/generic/constant_or_null.cpp
 @@ -2,6 +2,7 @@
@@ -7147,7 +7423,7 @@ index ffd58766109..aa011530c90 100644
  
  namespace duckdb {
 @@ -80,6 +81,18 @@ unique_ptr<FunctionData> ConstantOrNullBind(BindScalarFunctionInput &input) {
- 	return make_uniq<ConstantOrNullBindData>(std::move(value));
+ 	return make_uniq<ConstantOrNullBindData>(input.GetConstant(0));
  }
  
 +//! The bind keeps the value of the constant argument
@@ -7165,9 +7441,9 @@ index ffd58766109..aa011530c90 100644
  } // namespace
  
  bool ConstantOrNull::IsConstantOrNull(BoundFunctionExpression &expr, const Value &val) {
-@@ -96,6 +109,8 @@ ScalarFunction ConstantOrNullFun::GetFunction() {
- 	auto fun = ScalarFunction("constant_or_null", {}, LogicalType::ANY, ConstantOrNullFunction);
+@@ -97,6 +110,8 @@ ScalarFunction ConstantOrNullFun::GetFunction() {
  	fun.GetSignature().AddParameter("arg1", LogicalType::ANY).AddParameter("arg2", LogicalType::ANY);
+ 	fun.SetResolveTypesCallback(ConstantOrNullResolveTypes);
  	fun.SetBindCallback(ConstantOrNullBind);
 +	fun.SetSerializeCallback(ConstantOrNullSerialize);
 +	fun.SetDeserializeCallback(ConstantOrNullDeserialize);
@@ -7219,10 +7495,10 @@ index 5c79100776a..ebcbf3c47d2 100644
  	array_extract_set.AddFunction(sfun);
  	array_extract_set.AddFunction(GetKeyExtractFunction());
 diff --git a/src/function/scalar/list/list_resize.cpp b/src/function/scalar/list/list_resize.cpp
-index 6651ce2e0c9..4db9c12d22b 100644
+index 07d7ff2e713..863f184baaa 100644
 --- a/src/function/scalar/list/list_resize.cpp
 +++ b/src/function/scalar/list/list_resize.cpp
-@@ -126,6 +126,8 @@ ScalarFunctionSet ListResizeFun::GetFunctions() {
+@@ -131,6 +131,8 @@ ScalarFunctionSet ListResizeFun::GetFunctions() {
  	simple_fun.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
  	simple_fun.SetFallible();
  	simple_fun.SetResolveTypesCallback(ListResizeResolveTypes);
@@ -7231,7 +7507,7 @@ index 6651ce2e0c9..4db9c12d22b 100644
  	ScalarFunction default_value_fun({}, LogicalType::LIST(LogicalTypeId::ANY), ListResizeFunction,
  	                                 VariableReturnBindData::Bind);
  	default_value_fun.GetSignature()
-@@ -135,6 +137,8 @@ ScalarFunctionSet ListResizeFun::GetFunctions() {
+@@ -140,6 +142,8 @@ ScalarFunctionSet ListResizeFun::GetFunctions() {
  	default_value_fun.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
  	default_value_fun.SetFallible();
  	default_value_fun.SetResolveTypesCallback(ListResizeResolveTypes);
@@ -7241,10 +7517,18 @@ index 6651ce2e0c9..4db9c12d22b 100644
  	list_resize_set.AddFunction(simple_fun);
  	list_resize_set.AddFunction(default_value_fun);
 diff --git a/src/function/scalar/operator/arithmetic.cpp b/src/function/scalar/operator/arithmetic.cpp
-index d3a2d693b25..c8ea9ba3e51 100644
+index 53bc2149c53..487e9d47340 100644
 --- a/src/function/scalar/operator/arithmetic.cpp
 +++ b/src/function/scalar/operator/arithmetic.cpp
-@@ -439,6 +439,23 @@ unique_ptr<FunctionData> DeserializeDecimalArithmetic(Deserializer &deserializer
+@@ -2,6 +2,7 @@
+ #include "duckdb/common/types.hpp"
+ #include "duckdb/common/types/value.hpp"
+ #include "duckdb/common/unique_ptr.hpp"
++#include "duckdb/function/function_serialization.hpp"
+ #include "duckdb/function/scalar_function.hpp"
+ #include "duckdb/main/settings.hpp"
+ 
+@@ -445,6 +446,26 @@ unique_ptr<FunctionData> DeserializeDecimalArithmetic(Deserializer &deserializer
  	return std::move(bind_data);
  }
  
@@ -7262,13 +7546,25 @@ index d3a2d693b25..c8ea9ba3e51 100644
 +	auto type = function.GetReturnType().InternalType();
 +	function.SetFunctionCallback(check_overflow ? GetScalarIntegerFunction<OPOVERFLOWCHECK>(type)
 +	                                            : GetScalarIntegerFunction<OP>(type));
++	if (!check_overflow) {
++		function.SetErrorMode(FunctionErrors::CANNOT_ERROR);
++	}
 +	return nullptr;
 +}
 +
  void NopDecimalResolveTypes(ResolveScalarFunctionTypesInput &input) {
  	auto &bound_function = input.GetBoundFunction();
  	auto &decimal_type = input.GetArgumentType(0);
-@@ -507,6 +524,8 @@ ScalarFunction AddFunction::GetFunction(const LogicalType &left_type, const Logi
+@@ -459,6 +480,8 @@ ScalarFunction AddFunction::GetFunction(const LogicalType &type) {
+ 	ScalarFunction fn("+", {type}, type, ScalarFunction::NopFunction);
+ 	if (type.id() == LogicalTypeId::DECIMAL) {
+ 		fn.SetResolveTypesCallback(NopDecimalResolveTypes);
++		fn.SetSerializeCallback(FunctionSerializer::SerializeResolvedTypes<BoundScalarFunction>);
++		fn.SetDeserializeCallback(FunctionSerializer::DeserializeResolvedTypes<BoundScalarFunction>);
+ 	}
+ 	fn.SetUnaryArgProperties(ArgProperties().StrictlyIncreasing());
+ 	return fn;
+@@ -515,6 +538,8 @@ ScalarFunction AddFunction::GetFunction(const LogicalType &left_type, const Logi
  			                        nullptr,
  			                        PropagateNumericStats<TryAddOperator, AddPropagateStatistics, AddOperator>);
  			function.SetFallible();
@@ -7277,7 +7573,7 @@ index d3a2d693b25..c8ea9ba3e51 100644
  			function.SetArgProperties({inc, inc});
  			return function;
  		} else if (left_type.IsFloating()) {
-@@ -726,24 +745,23 @@ interval_t NegateOperator::Operation(interval_t input) {
+@@ -800,24 +825,23 @@ interval_t NegateOperator::Operation(interval_t input) {
  	return result;
  }
  
@@ -7314,7 +7610,7 @@ index d3a2d693b25..c8ea9ba3e51 100644
  	decimal_type.Verify();
  	bound_function.GetArguments()[0] = decimal_type;
  	bound_function.SetReturnType(decimal_type);
-@@ -784,6 +802,19 @@ static void IntegerNegateResolveTypes(ResolveScalarFunctionTypesInput &input) {
+@@ -858,6 +882,22 @@ static void IntegerNegateResolveTypes(ResolveScalarFunctionTypesInput &input) {
  	bound_function.SetFunctionCallback(ScalarFunction::GetScalarUnaryFunction<NegateOperator>(promoted_type));
  }
  
@@ -7323,6 +7619,9 @@ index d3a2d693b25..c8ea9ba3e51 100644
 +}
 +
 +static unique_ptr<FunctionData> DeserializeNegate(Deserializer &, BoundScalarFunction &function) {
++	if (function.GetArguments().empty()) {
++		throw SerializationException("Negate function expects one argument");
++	}
 +	auto type = function.GetArguments()[0];
 +	function.SetFunctionCallback(type.id() == LogicalTypeId::DECIMAL
 +	                                 ? GetDecimalNegateFunction(type)
@@ -7334,7 +7633,7 @@ index d3a2d693b25..c8ea9ba3e51 100644
  ScalarFunction SubtractFunction::GetFunction(const LogicalType &type) {
  	if (type.id() == LogicalTypeId::INTERVAL) {
  		ScalarFunction func("-", {type}, type, ScalarFunction::UnaryFunction<interval_t, interval_t, NegateOperator>);
-@@ -793,6 +824,8 @@ ScalarFunction SubtractFunction::GetFunction(const LogicalType &type) {
+@@ -867,6 +907,8 @@ ScalarFunction SubtractFunction::GetFunction(const LogicalType &type) {
  	} else if (type.id() == LogicalTypeId::DECIMAL) {
  		ScalarFunction func("-", {type}, type, nullptr);
  		func.SetResolveTypesCallback(DecimalNegateResolveTypes);
@@ -7343,7 +7642,7 @@ index d3a2d693b25..c8ea9ba3e51 100644
  		func.SetUnaryArgProperties(ArgProperties().StrictlyDecreasing());
  		return func;
  	} else if (type.id() == LogicalTypeId::BIGNUM) {
-@@ -803,6 +836,8 @@ ScalarFunction SubtractFunction::GetFunction(const LogicalType &type) {
+@@ -877,6 +919,8 @@ ScalarFunction SubtractFunction::GetFunction(const LogicalType &type) {
  		D_ASSERT(type.IsNumeric());
  		ScalarFunction func("-", {type}, type, ScalarFunction::GetScalarUnaryFunction<NegateOperator>(type));
  		func.SetResolveTypesCallback(IntegerNegateResolveTypes);
@@ -7352,7 +7651,7 @@ index d3a2d693b25..c8ea9ba3e51 100644
  		func.SetFallible();
  		func.SetUnaryArgProperties(ArgProperties().StrictlyDecreasing());
  		return func;
-@@ -827,6 +862,9 @@ ScalarFunction SubtractFunction::GetFunction(const LogicalType &left_type, const
+@@ -901,6 +945,9 @@ ScalarFunction SubtractFunction::GetFunction(const LogicalType &left_type, const
  			    GetScalarIntegerFunction<SubtractOperatorOverflowCheck>(left_type.InternalType()), nullptr,
  			    PropagateNumericStats<TrySubtractOperator, SubtractPropagateStatistics, SubtractOperator>);
  			function.SetFallible();
@@ -7362,7 +7661,7 @@ index d3a2d693b25..c8ea9ba3e51 100644
  			function.SetArgProperties({ArgProperties().StrictlyIncreasing(), ArgProperties().StrictlyDecreasing()});
  			return function;
  
-@@ -1097,9 +1135,13 @@ ScalarFunctionSet OperatorMultiplyFun::GetFunctions() {
+@@ -1216,9 +1263,13 @@ ScalarFunctionSet OperatorMultiplyFun::GetFunctions() {
  			    DeserializeDecimalArithmetic<MultiplyOperator, DecimalMultiplyOverflowCheck>);
  			multiply.AddFunction(function);
  		} else if (TypeIsIntegral(type.InternalType())) {
@@ -7378,7 +7677,7 @@ index d3a2d693b25..c8ea9ba3e51 100644
  		} else if (type.IsFloating()) {
  			multiply.AddFunction(ScalarFunction({type, type}, type,
  			                                    GetScalarBinaryFunction<MultiplyOperator>(type.InternalType()), nullptr,
-@@ -1280,6 +1322,25 @@ scalar_function_t GetBinaryFunctionZeroCheck(PhysicalType type, bool null_on_zer
+@@ -1409,6 +1460,29 @@ scalar_function_t GetBinaryFunctionZeroCheck(PhysicalType type, bool null_on_zer
  	return GetBinaryFunctionZeroCheck<OP, false>(type);
  }
  
@@ -7389,22 +7688,26 @@ index d3a2d693b25..c8ea9ba3e51 100644
 +	serializer.WriteProperty(100, "check_zero", !function.HasFunctionCallback(GetScalarBinaryFunction<OP>(type)));
 +	serializer.WriteProperty(101, "null_on_zero",
 +	                         function.HasFunctionCallback(GetBinaryFunctionZeroCheck<OP, true>(type)));
++	serializer.WriteProperty(102, "errors", function.GetErrorMode());
 +}
 +
 +template <class OP>
 +unique_ptr<FunctionData> DeserializeDivision(Deserializer &deserializer, BoundScalarFunction &function) {
 +	auto check_zero = deserializer.ReadProperty<bool>(100, "check_zero");
 +	auto null_on_zero = deserializer.ReadProperty<bool>(101, "null_on_zero");
++	auto errors = deserializer.ReadPropertyWithExplicitDefault<FunctionErrors>(102, "errors",
++	                                                                           FunctionErrors::CAN_THROW_RUNTIME_ERROR);
 +	auto type = function.GetReturnType().InternalType();
 +	function.SetFunctionCallback(check_zero ? GetBinaryFunctionZeroCheck<OP>(type, null_on_zero)
 +	                                        : GetScalarBinaryFunction<OP>(type));
++	function.SetErrorMode(errors);
 +	return nullptr;
 +}
 +
  template <class OP>
  unique_ptr<FunctionData> BindDivisionByZero(BindScalarFunctionInput &input) {
  	auto &context = input.GetClientContext();
-@@ -1290,16 +1351,27 @@ unique_ptr<FunctionData> BindDivisionByZero(BindScalarFunctionInput &input) {
+@@ -1419,16 +1493,27 @@ unique_ptr<FunctionData> BindDivisionByZero(BindScalarFunctionInput &input) {
  	return nullptr;
  }
  
@@ -7441,7 +7744,7 @@ index d3a2d693b25..c8ea9ba3e51 100644
  	return nullptr;
  }
  
-@@ -1368,14 +1440,18 @@ unique_ptr<BaseStatistics> PropagateIntegerDivideStats(ClientContext &context, F
+@@ -1502,14 +1587,18 @@ unique_ptr<BaseStatistics> PropagateIntegerDivideStats(ClientContext &context, F
  } // namespace
  ScalarFunctionSet OperatorFloatDivideFun::GetFunctions() {
  	ScalarFunctionSet fp_divide("/");
@@ -7468,7 +7771,7 @@ index d3a2d693b25..c8ea9ba3e51 100644
  	fp_divide.SetFallible();
  	fp_divide.ApplyToFunctions(NameOperatorParameters);
  	return fp_divide;
-@@ -1394,6 +1470,10 @@ ScalarFunctionSet OperatorIntegerDivideFun::GetFunctions() {
+@@ -1528,6 +1617,10 @@ ScalarFunctionSet OperatorIntegerDivideFun::GetFunctions() {
  		}
  	}
  	full_divide.SetFallible();
@@ -7479,17 +7782,17 @@ index d3a2d693b25..c8ea9ba3e51 100644
  	full_divide.ApplyToFunctions(NameOperatorParameters);
  	return full_divide;
  }
-@@ -1412,12 +1492,35 @@ static void DecimalModuloResolveTypes(ResolveScalarFunctionTypesInput &input) {
+@@ -1541,7 +1634,8 @@ static void DecimalModuloResolveTypes(ResolveScalarFunctionTypesInput &input) {
+ 	auto check_overflow = ResolveDecimalArithmeticTypes<true>(input);
+ 	// now select the physical function to execute
+ 	if (check_overflow) {
+-		// fallback to DOUBLE if the decimal type is not guaranteed to fit within the max decimal width
++		// fallback to DOUBLE if the decimal type is not guaranteed to fit within the max decimal width;
++		// keep SerializeDecimalModulo / DeserializeDecimalModulo so strict deserialization restores DOUBLE directly.
+ 		for (auto &arg : bound_function.GetArguments()) {
  			arg = LogicalType::DOUBLE;
  		}
- 		bound_function.SetReturnType(LogicalType::DOUBLE);
-+		// deserializing looks the function up by these arguments, which finds the DOUBLE overload: bind that one
-+		// again instead of decoding with the codec of the DECIMAL overload
-+		bound_function.SetSerializeCallback(nullptr);
-+		bound_function.SetDeserializeCallback(nullptr);
- 	}
- 	auto &result_type = bound_function.GetReturnType();
- 	auto null_on_zero = !Settings::Get<ErrorOnDivisionByZeroSetting>(input.GetClientContext());
+@@ -1552,6 +1646,25 @@ static void DecimalModuloResolveTypes(ResolveScalarFunctionTypesInput &input) {
  	bound_function.SetFunctionCallback(GetBinaryFunctionZeroCheck<OP>(result_type.InternalType(), null_on_zero));
  }
  
@@ -7515,31 +7818,98 @@ index d3a2d693b25..c8ea9ba3e51 100644
  template <>
  float ModuloOperator::Operation(float left, float right) {
  	auto result = std::fmod(left, right);
-@@ -1441,15 +1544,20 @@ hugeint_t ModuloOperator::Operation(hugeint_t left, hugeint_t right) {
+@@ -1808,17 +1921,20 @@ unique_ptr<BaseStatistics> PropagateModuloStats(ClientContext &context, Function
  ScalarFunctionSet OperatorModuloFun::GetFunctions() {
  	ScalarFunctionSet modulo("%");
  	for (auto &type : LogicalType::Numeric()) {
 -		if (type.id() == LogicalTypeId::FLOAT || type.id() == LogicalTypeId::DOUBLE) {
--			modulo.AddFunction(ScalarFunction({type, type}, type, nullptr, BindBinaryFloatingPoint<ModuloOperator>));
+-			modulo.AddFunction(ScalarFunction({type, type}, type, nullptr, BindBinaryFloatingPoint<ModuloOperator>,
+-			                                  PropagateModuloStats));
 -		} else if (type.id() == LogicalTypeId::DECIMAL) {
 +		if (type.id() == LogicalTypeId::DECIMAL) {
- 			ScalarFunction function({type, type}, type, nullptr, BindDecimalArithmetic<true>);
+ 			ScalarFunction function({type, type}, type, nullptr, BindDecimalArithmetic<true>, PropagateModuloStats);
  			function.SetResolveTypesCallback(DecimalModuloResolveTypes<ModuloOperator>);
 +			function.SetSerializeCallback(SerializeDecimalModulo);
 +			function.SetDeserializeCallback(DeserializeDecimalModulo);
  			modulo.AddFunction(std::move(function));
 -		} else {
--			modulo.AddFunction(ScalarFunction({type, type}, type, nullptr, BindDivisionByZero<ModuloOperator>));
+-			modulo.AddFunction(
+-			    ScalarFunction({type, type}, type, nullptr, BindDivisionByZero<ModuloOperator>, PropagateModuloStats));
 +			continue;
  		}
 +		bind_scalar_function_t bind =
 +		    type.IsFloating() ? BindBinaryFloatingPoint<ModuloOperator> : BindDivisionByZero<ModuloOperator>;
-+		ScalarFunction function({type, type}, type, nullptr, bind);
++		ScalarFunction function({type, type}, type, nullptr, bind, PropagateModuloStats);
 +		function.SetSerializeCallback(SerializeDivision<ModuloOperator>);
 +		function.SetDeserializeCallback(DeserializeDivision<ModuloOperator>);
 +		modulo.AddFunction(std::move(function));
  	}
  	modulo.SetFallible();
+ 
+@@ -1850,6 +1966,8 @@ ScalarFunctionSet FmodFun::GetFunctions() {
+ 	for (auto &type : {LogicalType::FLOAT, LogicalType::DOUBLE}) {
+ 		ScalarFunction function({}, type, nullptr, BindBinaryFloatingPoint<FlooredModuloOperator>);
+ 		function.GetSignature().AddParameter("x", type).AddParameter("y", type);
++		function.SetSerializeCallback(SerializeDivision<FlooredModuloOperator>);
++		function.SetDeserializeCallback(DeserializeDivision<FlooredModuloOperator>);
+ 		fmod.AddFunction(std::move(function));
+ 	}
+ 	fmod.SetFallible();
+diff --git a/src/function/scalar/operator/decimal_division.cpp b/src/function/scalar/operator/decimal_division.cpp
+index d46cc67478d..fa29966366a 100644
+--- a/src/function/scalar/operator/decimal_division.cpp
++++ b/src/function/scalar/operator/decimal_division.cpp
+@@ -1,4 +1,6 @@
+ #include "duckdb/common/exception.hpp"
++#include "duckdb/common/serializer/deserializer.hpp"
++#include "duckdb/common/serializer/serializer.hpp"
+ #include "duckdb/common/hugeint.hpp"
+ #include "duckdb/common/operator/cast_operators.hpp"
+ #include "duckdb/common/types/cast_helpers.hpp"
+@@ -321,6 +323,26 @@ static unique_ptr<FunctionData> DecimalDivisionBind(BindScalarFunctionInput &inp
+ 	return make_uniq<DecimalDivBindData>(int32_t(rhs_scale) + int32_t(result_scale) - int32_t(lhs_scale));
+ }
+ 
++static void DecimalDivisionSerialize(Serializer &serializer, const optional_ptr<FunctionData> bind_data_p,
++                                     const BoundScalarFunction &function) {
++	auto &bind_data = bind_data_p->Cast<DecimalDivBindData>();
++	serializer.WriteProperty(100, "scale_exp", bind_data.scale_exp);
++}
++
++static unique_ptr<FunctionData> DecimalDivisionDeserialize(Deserializer &deserializer,
++                                                           BoundScalarFunction &bound_function) {
++	auto scale_exp = deserializer.ReadProperty<int32_t>(100, "scale_exp");
++	auto &return_type = deserializer.Get<const LogicalType &>();
++	auto &args = bound_function.GetArguments();
++	if (args.size() < 2 || args[0].id() != LogicalTypeId::DECIMAL || args[1].id() != LogicalTypeId::DECIMAL ||
++	    return_type.id() != LogicalTypeId::DECIMAL) {
++		throw SerializationException("decimal_division expects decimal arguments and decimal return type");
++	}
++	bound_function.SetReturnType(return_type);
++	SelectDecimalDivFunction(bound_function);
++	return make_uniq<DecimalDivBindData>(scale_exp);
++}
++
+ //===--------------------------------------------------------------------===//
+ // Registration
+ //===--------------------------------------------------------------------===//
+@@ -332,6 +354,8 @@ ScalarFunctionSet DecimalDivisionFun::GetFunctions() {
+ 	ScalarFunction two_arg({}, decimal_type, DecimalDivExecute<hugeint_t, hugeint_t, hugeint_t>, DecimalDivisionBind);
+ 	two_arg.GetSignature().AddParameter("x", decimal_type).AddParameter("y", decimal_type);
+ 	two_arg.SetResolveTypesCallback(DecimalDivisionResolveTypes);
++	two_arg.SetSerializeCallback(DecimalDivisionSerialize);
++	two_arg.SetDeserializeCallback(DecimalDivisionDeserialize);
+ 	two_arg.SetFallible();
+ 	set.AddFunction(two_arg);
+ 
+@@ -341,6 +365,8 @@ ScalarFunctionSet DecimalDivisionFun::GetFunctions() {
+ 	    .AddParameter("y", decimal_type)
+ 	    .AddParameter("scale", LogicalType::INTEGER);
+ 	three_arg.SetResolveTypesCallback(DecimalDivisionResolveTypes);
++	three_arg.SetSerializeCallback(DecimalDivisionSerialize);
++	three_arg.SetDeserializeCallback(DecimalDivisionDeserialize);
+ 	three_arg.SetFallible();
+ 	set.AddFunction(three_arg);
  
 diff --git a/src/function/scalar/string/caseconvert.cpp b/src/function/scalar/string/caseconvert.cpp
 index d02addb8615..fe5ebeb0296 100644
@@ -7648,7 +8018,7 @@ index f2b19406782..d830e1700bb 100644
  }
  
 diff --git a/src/function/scalar/string/length.cpp b/src/function/scalar/string/length.cpp
-index 8fddb43751b..680c0865e25 100644
+index e1e3e440e7a..d4c8be6d7bc 100644
 --- a/src/function/scalar/string/length.cpp
 +++ b/src/function/scalar/string/length.cpp
 @@ -1,5 +1,7 @@
@@ -7657,9 +8027,9 @@ index 8fddb43751b..680c0865e25 100644
 +#include "duckdb/common/serializer/deserializer.hpp"
 +#include "duckdb/common/serializer/serializer.hpp"
  #include "duckdb/common/types/bit.hpp"
- #include "duckdb/common/vector_operations/vector_operations.hpp"
- #include "duckdb/storage/statistics/base_statistics.hpp"
-@@ -269,6 +271,20 @@ unique_ptr<FunctionData> ArrayOrListLengthBinaryBind(BindScalarFunctionInput &in
+ #include "duckdb/common/vector/vector_iterator.hpp"
+ #include "duckdb/common/vector/vector_writer.hpp"
+@@ -282,6 +284,20 @@ unique_ptr<FunctionData> ArrayOrListLengthBinaryBind(BindScalarFunctionInput &in
  
  } // namespace
  
@@ -7680,7 +8050,7 @@ index 8fddb43751b..680c0865e25 100644
  ScalarFunctionSet LengthFun::GetFunctions() {
  	ScalarFunctionSet length("length");
  
-@@ -276,6 +292,8 @@ ScalarFunctionSet LengthFun::GetFunctions() {
+@@ -289,6 +305,8 @@ ScalarFunctionSet LengthFun::GetFunctions() {
  	                          ScalarFunction::UnaryFunction<string_t, int64_t, StringLengthOperator>, nullptr,
  	                          LengthPropagateStats<true>);
  	string_fun.GetSignature().AddParameter("string", LogicalType::VARCHAR);
@@ -7689,7 +8059,7 @@ index 8fddb43751b..680c0865e25 100644
  	length.AddFunction(string_fun);
  
  	ScalarFunction bit_fun({}, LogicalType::BIGINT,
-@@ -296,6 +314,8 @@ ScalarFunctionSet LengthGraphemeFun::GetFunctions() {
+@@ -309,6 +327,8 @@ ScalarFunctionSet LengthGraphemeFun::GetFunctions() {
  	ScalarFunction fun({}, LogicalType::BIGINT, ScalarFunction::UnaryFunction<string_t, int64_t, GraphemeCountOperator>,
  	                   nullptr, LengthPropagateStats<false>);
  	fun.GetSignature().AddParameter("string", LogicalType::VARCHAR);
@@ -7699,7 +8069,7 @@ index 8fddb43751b..680c0865e25 100644
  	return (length_grapheme);
  }
 diff --git a/src/function/scalar/string/like.cpp b/src/function/scalar/string/like.cpp
-index 133b1738bd5..fb8db8598fa 100644
+index edfe6c4ba0f..5cf98cefaf8 100644
 --- a/src/function/scalar/string/like.cpp
 +++ b/src/function/scalar/string/like.cpp
 @@ -1,4 +1,6 @@
@@ -7709,7 +8079,7 @@ index 133b1738bd5..fb8db8598fa 100644
  #include "duckdb/common/string_util.hpp"
  #include "duckdb/common/vector_operations/vector_operations.hpp"
  #include "duckdb/function/scalar/string_common.hpp"
-@@ -366,6 +368,10 @@ struct LikeMatcher : public FunctionData {
+@@ -391,6 +393,10 @@ struct LikeMatcher : public FunctionData {
  		return like_pattern == other.like_pattern;
  	}
  
@@ -7720,7 +8090,7 @@ index 133b1738bd5..fb8db8598fa 100644
  private:
  	string like_pattern;
  	vector<LikeSegment> segments;
-@@ -390,6 +396,26 @@ unique_ptr<FunctionData> LikeBindFunction(BindScalarFunctionInput &input) {
+@@ -415,6 +421,26 @@ unique_ptr<FunctionData> LikeBindFunction(BindScalarFunctionInput &input) {
  	return nullptr;
  }
  
@@ -7747,7 +8117,7 @@ index 133b1738bd5..fb8db8598fa 100644
  bool LikeOperatorFunction(const char *s, idx_t slen, const char *pattern, idx_t plen, char escape) {
  	return TemplatedLikeOperator<'%', '_', true>(s, slen, pattern, plen, escape);
  }
-@@ -610,6 +636,21 @@ unique_ptr<BaseStatistics> ILikePropagateStats(ClientContext &context, FunctionS
+@@ -637,6 +663,21 @@ unique_ptr<BaseStatistics> ILikePropagateStats(ClientContext &context, FunctionS
  	return nullptr;
  }
  
@@ -7769,7 +8139,7 @@ index 133b1738bd5..fb8db8598fa 100644
  // Execution function for ILIKE / NOT ILIKE on the (possibly) Unicode path.
  // When the pattern is constant we lowercase it exactly once instead of once per row, and we reuse a single
  // scratch buffer to lowercase each string value instead of heap-allocating per row. This avoids two heap
-@@ -673,6 +714,8 @@ ScalarFunction NotLikeFun::GetFunction() {
+@@ -700,6 +741,8 @@ ScalarFunction NotLikeFun::GetFunction() {
  	ScalarFunction not_like("!~~", {LogicalType::VARCHAR, LogicalType::VARCHAR}, LogicalType::BOOLEAN,
  	                        RegularLikeFunction<NotLikeOperator, true>, LikeBindFunction);
  	not_like.SetCollationHandling(FunctionCollationHandling::PUSH_COMBINABLE_COLLATIONS);
@@ -7778,7 +8148,7 @@ index 133b1738bd5..fb8db8598fa 100644
  	not_like.GetSignature().GetParameter(0).SetName("string");
  	not_like.GetSignature().GetParameter(1).SetName("pattern");
  	return not_like;
-@@ -691,6 +734,8 @@ ScalarFunction ILikeFun::GetFunction() {
+@@ -718,6 +761,8 @@ ScalarFunction ILikeFun::GetFunction() {
  	ScalarFunction ilike("~~*", {LogicalType::VARCHAR, LogicalType::VARCHAR}, LogicalType::BOOLEAN,
  	                     ILikeFunction<ILikeOperator, false>, nullptr, ILikePropagateStats<ILikeOperatorASCII>);
  	ilike.SetCollationHandling(FunctionCollationHandling::PUSH_COMBINABLE_COLLATIONS);
@@ -7787,7 +8157,7 @@ index 133b1738bd5..fb8db8598fa 100644
  	ilike.GetSignature().GetParameter(0).SetName("string");
  	ilike.GetSignature().GetParameter(1).SetName("pattern");
  	return ilike;
-@@ -701,6 +746,8 @@ ScalarFunction NotILikeFun::GetFunction() {
+@@ -728,6 +773,8 @@ ScalarFunction NotILikeFun::GetFunction() {
  	                         ILikeFunction<NotILikeOperator, true>, nullptr,
  	                         ILikePropagateStats<NotILikeOperatorASCII>);
  	not_ilike.SetCollationHandling(FunctionCollationHandling::PUSH_COMBINABLE_COLLATIONS);
@@ -7796,7 +8166,7 @@ index 133b1738bd5..fb8db8598fa 100644
  	not_ilike.GetSignature().GetParameter(0).SetName("string");
  	not_ilike.GetSignature().GetParameter(1).SetName("pattern");
  	return not_ilike;
-@@ -710,6 +757,8 @@ ScalarFunction LikeFun::GetFunction() {
+@@ -737,6 +784,8 @@ ScalarFunction LikeFun::GetFunction() {
  	ScalarFunction like("~~", {LogicalType::VARCHAR, LogicalType::VARCHAR}, LogicalType::BOOLEAN,
  	                    RegularLikeFunction<LikeOperator, false>, LikeBindFunction);
  	like.SetCollationHandling(FunctionCollationHandling::PUSH_COMBINABLE_COLLATIONS);
@@ -7806,7 +8176,7 @@ index 133b1738bd5..fb8db8598fa 100644
  	like.GetSignature().GetParameter(1).SetName("pattern");
  	return like;
 diff --git a/src/function/scalar/string/regexp.cpp b/src/function/scalar/string/regexp.cpp
-index e75fdddd625..c1fa71573ac 100644
+index 97e54c83f8b..245d7e0d7d0 100644
 --- a/src/function/scalar/string/regexp.cpp
 +++ b/src/function/scalar/string/regexp.cpp
 @@ -6,6 +6,8 @@
@@ -7818,7 +8188,7 @@ index e75fdddd625..c1fa71573ac 100644
  #include "duckdb/common/vector_operations/binary_executor.hpp"
  #include "duckdb/common/vector_operations/ternary_executor.hpp"
  #include "duckdb/common/vector_operations/unary_executor.hpp"
-@@ -416,6 +418,122 @@ static unique_ptr<FunctionData> RegexExtractBind(BindScalarFunctionInput &input)
+@@ -437,6 +439,130 @@ static unique_ptr<FunctionData> RegexExtractBind(BindScalarFunctionInput &input)
  	                                        no_match_returns_input);
  }
  
@@ -7883,27 +8253,32 @@ index e75fdddd625..c1fa71573ac 100644
 +}
 +
 +static void RegexpReplaceSerialize(Serializer &serializer, const optional_ptr<FunctionData> bind_data,
-+                                   const BoundScalarFunction &) {
++                                   const BoundScalarFunction &function) {
 +	auto &data = bind_data->Cast<RegexpReplaceBindData>();
 +	SerializeRegexBase(serializer, data);
 +	serializer.WriteProperty(200, "global_replace", data.global_replace);
++	serializer.WriteProperty(201, "errors", function.GetErrorMode());
 +}
 +
-+static unique_ptr<FunctionData> RegexpReplaceDeserialize(Deserializer &deserializer, BoundScalarFunction &) {
++static unique_ptr<FunctionData> RegexpReplaceDeserialize(Deserializer &deserializer, BoundScalarFunction &function) {
 +	duckdb_re2::RE2::Options options;
 +	string constant_string;
 +	bool constant_pattern;
 +	DeserializeRegexBase(deserializer, options, constant_string, constant_pattern);
 +	auto global_replace = deserializer.ReadProperty<bool>(200, "global_replace");
++	auto errors = deserializer.ReadPropertyWithExplicitDefault<FunctionErrors>(201, "errors",
++	                                                                           FunctionErrors::CAN_THROW_RUNTIME_ERROR);
++	function.SetErrorMode(errors);
 +	return make_uniq<RegexpReplaceBindData>(options, std::move(constant_string), constant_pattern, global_replace);
 +}
 +
 +static void RegexpExtractSerialize(Serializer &serializer, const optional_ptr<FunctionData> bind_data,
-+                                   const BoundScalarFunction &) {
++                                   const BoundScalarFunction &function) {
 +	auto &data = bind_data->Cast<RegexpExtractBindData>();
 +	SerializeRegexBase(serializer, data);
 +	serializer.WriteProperty(200, "group_index", data.group_index);
 +	serializer.WriteProperty(201, "no_match_returns_input", data.no_match_returns_input);
++	serializer.WriteProperty(202, "errors", function.GetErrorMode());
 +}
 +
 +//! The return type, a struct for a list of group names, is the one that the plan holds
@@ -7914,6 +8289,9 @@ index e75fdddd625..c1fa71573ac 100644
 +	DeserializeRegexBase(deserializer, options, constant_string, constant_pattern);
 +	auto group_index = deserializer.ReadProperty<int8_t>(200, "group_index");
 +	auto no_match_returns_input = deserializer.ReadProperty<bool>(201, "no_match_returns_input");
++	auto errors = deserializer.ReadPropertyWithExplicitDefault<FunctionErrors>(202, "errors",
++	                                                                           FunctionErrors::CAN_THROW_RUNTIME_ERROR);
++	function.SetErrorMode(errors);
 +	function.SetReturnType(deserializer.Get<const LogicalType &>());
 +	return make_uniq<RegexpExtractBindData>(options, std::move(constant_string), constant_pattern, group_index,
 +	                                        no_match_returns_input);
@@ -7941,7 +8319,7 @@ index e75fdddd625..c1fa71573ac 100644
  // Constructs a regex-family ScalarFunction and names its (up to 4) parameters via the builder pattern, since these
  // functions share the same string/regex/group/options/name_list/replacement parameter names across many overloads.
  static ScalarFunction MakeRegexFunction(const vector<pair<Identifier, LogicalType>> &params, LogicalType return_type,
-@@ -429,6 +547,14 @@ static ScalarFunction MakeRegexFunction(const vector<pair<Identifier, LogicalTyp
+@@ -450,6 +576,14 @@ static ScalarFunction MakeRegexFunction(const vector<pair<Identifier, LogicalTyp
  	return fun;
  }
  
@@ -7956,7 +8334,7 @@ index e75fdddd625..c1fa71573ac 100644
  ScalarFunctionSet RegexpFun::GetFunctions() {
  	ScalarFunctionSet regexp_full_match("regexp_full_match");
  	regexp_full_match.AddFunction(MakeRegexFunction({{"string", LogicalType::VARCHAR}, {"regex", LogicalType::VARCHAR}},
-@@ -438,6 +564,7 @@ ScalarFunctionSet RegexpFun::GetFunctions() {
+@@ -459,6 +593,7 @@ ScalarFunctionSet RegexpFun::GetFunctions() {
  	    {{"string", LogicalType::VARCHAR}, {"regex", LogicalType::VARCHAR}, {"options", LogicalType::VARCHAR}},
  	    LogicalType::BOOLEAN, RegexpMatchesFunction<RegexFullMatch>, RegexpMatchesBind, RegexInitLocalState));
  	regexp_full_match.SetFallible();
@@ -7964,7 +8342,7 @@ index e75fdddd625..c1fa71573ac 100644
  	return (regexp_full_match);
  }
  
-@@ -450,6 +577,7 @@ ScalarFunctionSet RegexpMatchesFun::GetFunctions() {
+@@ -471,6 +606,7 @@ ScalarFunctionSet RegexpMatchesFun::GetFunctions() {
  	    {{"string", LogicalType::VARCHAR}, {"regex", LogicalType::VARCHAR}, {"options", LogicalType::VARCHAR}},
  	    LogicalType::BOOLEAN, RegexpMatchesFunction<RegexPartialMatch>, RegexpMatchesBind, RegexInitLocalState));
  	regexp_partial_match.SetFallible();
@@ -7972,7 +8350,7 @@ index e75fdddd625..c1fa71573ac 100644
  	return (regexp_partial_match);
  }
  
-@@ -466,6 +594,7 @@ ScalarFunctionSet RegexpReplaceFun::GetFunctions() {
+@@ -487,6 +623,7 @@ ScalarFunctionSet RegexpReplaceFun::GetFunctions() {
  	                                             RegexInitLocalState));
  	// throws for invalid replacement strings
  	regexp_replace.SetFallible();
@@ -7980,7 +8358,7 @@ index e75fdddd625..c1fa71573ac 100644
  	return (regexp_replace);
  }
  
-@@ -501,6 +630,7 @@ ScalarFunctionSet RegexpExtractFun::GetFunctions() {
+@@ -522,6 +659,7 @@ ScalarFunctionSet RegexpExtractFun::GetFunctions() {
  	                                             RegexInitLocalState));
  	// throws when \C splits a character
  	regexp_extract.SetFallible();
@@ -7988,7 +8366,7 @@ index e75fdddd625..c1fa71573ac 100644
  	return (regexp_extract);
  }
  
-@@ -536,6 +666,16 @@ ScalarFunctionSet RegexpExtractAllFun::GetFunctions() {
+@@ -557,6 +695,16 @@ ScalarFunctionSet RegexpExtractAllFun::GetFunctions() {
  	                                                 RegexpExtractAllStruct::InitLocalState));
  	// throws when accessing a group that the pattern does not have
  	regexp_extract_all.SetFallible();
@@ -8006,7 +8384,7 @@ index e75fdddd625..c1fa71573ac 100644
  }
  
 diff --git a/src/function/scalar/string/substring.cpp b/src/function/scalar/string/substring.cpp
-index b2e3a6bf50b..1041a30b702 100644
+index b96c2bedc27..fa97edf0e20 100644
 --- a/src/function/scalar/string/substring.cpp
 +++ b/src/function/scalar/string/substring.cpp
 @@ -1,6 +1,8 @@
@@ -8018,7 +8396,7 @@ index b2e3a6bf50b..1041a30b702 100644
  #include "duckdb/common/vector_operations/vector_operations.hpp"
  #include "duckdb/common/vector_operations/ternary_executor.hpp"
  #include "duckdb/function/scalar/string_common.hpp"
-@@ -445,6 +447,26 @@ unique_ptr<BaseStatistics> SubstringGraphemePropagateStats(ClientContext &contex
+@@ -444,6 +446,26 @@ unique_ptr<BaseStatistics> SubstringGraphemePropagateStats(ClientContext &contex
  	return result.ToUnique();
  }
  
@@ -8045,7 +8423,7 @@ index b2e3a6bf50b..1041a30b702 100644
  } // namespace
  
  ScalarFunctionSet SubstringFun::GetFunctions() {
-@@ -465,6 +487,7 @@ ScalarFunctionSet SubstringFun::GetFunctions() {
+@@ -464,6 +486,7 @@ ScalarFunctionSet SubstringFun::GetFunctions() {
  
  	// throws if the offset or length are out of the supported range
  	substr.SetFallible();
@@ -8053,7 +8431,7 @@ index b2e3a6bf50b..1041a30b702 100644
  	return (substr);
  }
  
-@@ -486,6 +509,7 @@ ScalarFunctionSet SubstringGraphemeFun::GetFunctions() {
+@@ -485,6 +508,7 @@ ScalarFunctionSet SubstringGraphemeFun::GetFunctions() {
  
  	// throws if the offset or length are out of the supported range
  	substr_grapheme.SetFallible();
@@ -8062,7 +8440,7 @@ index b2e3a6bf50b..1041a30b702 100644
  }
  
 diff --git a/src/function/scalar/struct/struct_extract.cpp b/src/function/scalar/struct/struct_extract.cpp
-index 030f8a72133..4d6dd0e9a3a 100644
+index 67037601712..634d1d048a8 100644
 --- a/src/function/scalar/struct/struct_extract.cpp
 +++ b/src/function/scalar/struct/struct_extract.cpp
 @@ -2,6 +2,7 @@
@@ -8073,7 +8451,7 @@ index 030f8a72133..4d6dd0e9a3a 100644
  #include "duckdb/function/scalar/struct_functions.hpp"
  #include "duckdb/function/scalar/nested_functions.hpp"
  #include "duckdb/planner/expression/bound_function_expression.hpp"
-@@ -119,11 +120,33 @@ unique_ptr<FunctionData> StructExtractAtFun::GetBindData(idx_t index) {
+@@ -136,11 +137,33 @@ unique_ptr<FunctionData> StructExtractAtFun::GetBindData(idx_t index) {
  	return make_uniq<StructExtractBindData>(index);
  }
  
@@ -8107,7 +8485,7 @@ index 030f8a72133..4d6dd0e9a3a 100644
  	return fun;
  }
  
-@@ -132,6 +155,7 @@ ScalarFunction GetIndexExtractFunction() {
+@@ -149,6 +172,7 @@ ScalarFunction GetIndexExtractFunction() {
  	                   PropagateStructExtractStats);
  	fun.GetSignature().AddParameter("tuple", LogicalTypeId::TUPLE).AddParameter("index", LogicalType::BIGINT);
  	fun.SetResolveTypesCallback(StructExtractResolveTypes<StructExtractKey::INDEX>);
@@ -8115,7 +8493,7 @@ index 030f8a72133..4d6dd0e9a3a 100644
  	return fun;
  }
  
-@@ -140,6 +164,7 @@ ScalarFunction GetExtractAtFunction() {
+@@ -157,6 +181,7 @@ ScalarFunction GetExtractAtFunction() {
  	                   PropagateStructExtractStats);
  	fun.GetSignature().AddParameter("struct", LogicalTypeId::STRUCT).AddParameter("index", LogicalType::BIGINT);
  	fun.SetResolveTypesCallback(StructExtractResolveTypes<StructExtractKey::INDEX_AT>);
@@ -8124,7 +8502,7 @@ index 030f8a72133..4d6dd0e9a3a 100644
  }
  
 diff --git a/src/function/scalar/system/aggregate_export.cpp b/src/function/scalar/system/aggregate_export.cpp
-index 584ec1bfb03..b2efc7dc774 100644
+index cfb6bec31fb..f5c03341583 100644
 --- a/src/function/scalar/system/aggregate_export.cpp
 +++ b/src/function/scalar/system/aggregate_export.cpp
 @@ -12,6 +12,7 @@
@@ -8135,7 +8513,7 @@ index 584ec1bfb03..b2efc7dc774 100644
  #include "duckdb/function/scalar/generic_common.hpp"
  #include "duckdb/function/scalar/system_functions.hpp"
  #include "duckdb/main/client_context.hpp"
-@@ -483,23 +484,102 @@ void CombineAggrStateDestroy(Vector &state, AggregateInputData &aggr_input_data,
+@@ -488,23 +489,105 @@ void CombineAggrStateDestroy(Vector &state, AggregateInputData &aggr_input_data,
  	bind_data.aggr.GetStateDestructorCallback()(state, destroy_input, count);
  }
  
@@ -8192,7 +8570,7 @@ index 584ec1bfb03..b2efc7dc774 100644
 +	vector<unique_ptr<Expression>> children;
 +	for (auto &type : arguments) {
 +		children.push_back(make_uniq<BoundConstantExpression>(Value(type)));
- 	}
++	}
 +	unique_ptr<ExportAggregateBindData> result;
 +	deserializer.ReadObject(103, "aggregate", [&](Deserializer &object) {
 +		auto entry = sorted ? FunctionBinder::DeserializeSortedAggregate(object, children)
@@ -8203,8 +8581,7 @@ index 584ec1bfb03..b2efc7dc774 100644
 +	});
 +	return result;
 +}
- 
--	function.SetReturnType(arguments[0]->GetReturnType());
++
 +//! A plain deserializer binds the aggregate again from the type of the states, as binding did
 +unique_ptr<ExportAggregateBindData> BindAggregateStateAgain(Deserializer &deserializer, BoundSimpleFunction &function) {
 +	auto &context = deserializer.Get<ClientContext &>();
@@ -8212,25 +8589,29 @@ index 584ec1bfb03..b2efc7dc774 100644
 +	vector<unique_ptr<Expression>> arguments;
 +	for (auto &child : children) {
 +		arguments.push_back(child.get().Copy());
-+	}
+ 	}
 +	return BindAggregateStateInternal(context, function, arguments);
 +}
-+
+ 
+-	function.SetReturnType(arguments[0]->GetReturnType());
 +void CombineAggrSerialize(Serializer &serializer, const optional_ptr<FunctionData> bind_data,
 +                          const BoundAggregateFunction &function) {
 +	if (FunctionSerializer::IsStrict(serializer)) {
 +		SerializeExportedAggregate(serializer, bind_data->Cast<ExportAggregateBindData>());
 +	}
 +}
- 
++
 +unique_ptr<FunctionData> CombineAggrDeserialize(Deserializer &deserializer, BoundAggregateFunction &function) {
++	if (function.GetArguments().empty()) {
++		throw SerializationException("combine_aggr expects at least one argument");
++	}
 +	auto bind_data = FunctionSerializer::IsStrict(deserializer) ? DeserializeExportedAggregate(deserializer)
 +	                                                            : BindAggregateStateAgain(deserializer, function);
 +	SetCombineAggrCallbacks(function, *bind_data);
 +	function.SetReturnType(function.GetArguments()[0]);
 +	return std::move(bind_data);
 +}
-+
+ 
 +void AggregateStateSerialize(Serializer &serializer, const optional_ptr<FunctionData> bind_data,
 +                             const BoundScalarFunction &function) {
 +	if (FunctionSerializer::IsStrict(serializer)) {
@@ -8245,8 +8626,31 @@ index 584ec1bfb03..b2efc7dc774 100644
  	return std::move(bind_data);
  }
  
-@@ -887,8 +967,7 @@ unique_ptr<ParsedExpression> ExportAggregateFunction::StateToSQL(const LogicalTy
- 	return make_uniq<FunctionExpression>(QualifiedName("system", "main", "to_aggregate_state"), std::move(arguments));
+@@ -849,6 +932,22 @@ void ToAggregateStateFunction(DataChunk &input, ExpressionState &state, Vector &
+ 	result.Reinterpret(input.data[0]);
+ }
+ 
++void ToAggregateStateSerialize(Serializer &serializer, const optional_ptr<FunctionData> bind_data,
++                               const BoundScalarFunction &function) {
++	if (FunctionSerializer::IsStrict(serializer)) {
++		SerializeExportedAggregate(serializer, bind_data->Cast<ExportAggregateBindData>());
++	}
++}
++
++unique_ptr<FunctionData> ToAggregateStateDeserialize(Deserializer &deserializer, BoundScalarFunction &function) {
++	auto &return_type = deserializer.Get<const LogicalType &>();
++	function.SetReturnType(return_type);
++	if (FunctionSerializer::IsStrict(deserializer)) {
++		return DeserializeExportedAggregate(deserializer);
++	}
++	return nullptr;
++}
++
+ } // namespace
+ 
+ unique_ptr<ParsedExpression> ExportAggregateFunction::StateToSQL(const LogicalType &type,
+@@ -923,8 +1022,7 @@ void ExportAggregateFunction::GetSortedStateOrders(const LogicalType &state_type
+ 	ParseOrderBys(order_entry->second, StructType::GetChildTypes(buffer_struct).size(), orders);
  }
  
 -void ExportAggregateFunction::SetStateExport(BoundAggregateExpression &aggregate, LogicalType state_layout) {
@@ -8255,7 +8659,7 @@ index 584ec1bfb03..b2efc7dc774 100644
  	// functions with an explicit export callback use it as the finalize; others use the field-based serialization
  	bound_function.SetStateFinalizeCallback(bound_function.HasExportAggregateStateCallback()
  	                                            ? bound_function.GetExportAggregateStateCallback()
-@@ -898,10 +977,24 @@ void ExportAggregateFunction::SetStateExport(BoundAggregateExpression &aggregate
+@@ -934,10 +1032,24 @@ void ExportAggregateFunction::SetStateExport(BoundAggregateExpression &aggregate
  	bound_function.SetReturnType(state_layout);
  	// exported state always produces a valid (non-NULL) struct even for empty inputs
  	bound_function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
@@ -8280,7 +8684,7 @@ index 584ec1bfb03..b2efc7dc774 100644
  unique_ptr<BoundAggregateExpression>
  ExportAggregateFunction::Bind(unique_ptr<BoundAggregateExpression> child_aggregate) {
  	auto &bound_function = child_aggregate->Function();
-@@ -955,6 +1048,8 @@ ScalarFunction FinalizeFun::GetFunction() {
+@@ -993,6 +1105,8 @@ ScalarFunction FinalizeFun::GetFunction() {
  	                               nullptr, InitFinalizeState);
  	function.GetSignature().AddParameter("state", LogicalTypeId::ANY);
  	function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
@@ -8289,7 +8693,7 @@ index 584ec1bfb03..b2efc7dc774 100644
  
  	return function;
  }
-@@ -964,6 +1059,8 @@ ScalarFunction CombineFun::GetFunction() {
+@@ -1002,6 +1116,8 @@ ScalarFunction CombineFun::GetFunction() {
  	                               nullptr, InitCombineState);
  	function.GetSignature().AddParameter("state1", LogicalTypeId::ANY).AddParameter("state2", LogicalTypeId::ANY);
  	function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
@@ -8298,7 +8702,16 @@ index 584ec1bfb03..b2efc7dc774 100644
  	return function;
  }
  
-@@ -1005,6 +1102,8 @@ AggregateFunction CombineAggrFun::GetFunction() {
+@@ -1032,6 +1148,8 @@ ScalarFunctionSet ToAggregateStateFun::GetFunctions() {
+ 			sig.GetParameter(4).SetName("order_by");
+ 		}
+ 		function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
++		function.SetSerializeCallback(ToAggregateStateSerialize);
++		function.SetDeserializeCallback(ToAggregateStateDeserialize);
+ 		set.AddFunction(std::move(function));
+ 	}
+ 	return set;
+@@ -1043,6 +1161,8 @@ AggregateFunction CombineAggrFun::GetFunction() {
  	                                  CombineAggrBind, nullptr, nullptr, nullptr);
  	function.GetSignature().AddParameter("arg", LogicalTypeId::ANY);
  	function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
@@ -8307,7 +8720,7 @@ index 584ec1bfb03..b2efc7dc774 100644
  	return function;
  }
  
-@@ -1016,6 +1115,8 @@ AggregateFunctionSet CombineAggrFun::GetFunctions() {
+@@ -1054,6 +1174,8 @@ AggregateFunctionSet CombineAggrFun::GetFunctions() {
  	                                  CombineAggrBind, nullptr, nullptr, nullptr);
  	repeated.GetSignature().AddParameter("arg", LogicalTypeId::ANY).AddParameter("multiplicities", LogicalType::BIGINT);
  	repeated.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
@@ -8368,7 +8781,7 @@ index bd3807cfde7..c88664e713b 100644
  	variant_extract.GetSignature().AddParameter("input_variant", variant_type);
  	variant_extract.GetSignature().AddParameter("field", LogicalType::VARCHAR);
 diff --git a/src/function/table/range.cpp b/src/function/table/range.cpp
-index 8af91754c72..6d8ba9fb984 100644
+index 53f85e07ef2..05107c15ca5 100644
 --- a/src/function/table/range.cpp
 +++ b/src/function/table/range.cpp
 @@ -5,6 +5,8 @@
@@ -8389,7 +8802,7 @@ index 8af91754c72..6d8ba9fb984 100644
  	explicit RangeFunctionBindData(const vector<Value> &inputs, bool generate_series) : cardinality(0) {
  		int64_t values[3];
  		for (idx_t i = 0; i < inputs.size(); i++) {
-@@ -239,6 +243,8 @@ unique_ptr<NodeStatistics> RangeCardinality(ClientContext &context, const Functi
+@@ -244,6 +248,8 @@ unique_ptr<NodeStatistics> RangeCardinality(ClientContext &context, const Functi
  // Range (timestamp)
  //===--------------------------------------------------------------------===//
  struct RangeDateTimeBindData : public TableFunctionData {
@@ -8398,7 +8811,7 @@ index 8af91754c72..6d8ba9fb984 100644
  	explicit RangeDateTimeBindData(const vector<Value> &inputs) : cardinality(0) {
  		timestamp_t bounds[2];
  		interval_t step;
-@@ -475,6 +481,26 @@ static bool RangeIsRepeatable(optional_ptr<const FunctionData>) {
+@@ -494,6 +500,26 @@ static bool RangeIsRepeatable(optional_ptr<const FunctionData>) {
  	return true;
  }
  
@@ -8425,7 +8838,7 @@ index 8af91754c72..6d8ba9fb984 100644
  void RangeTableFunction::RegisterFunction(BuiltinFunctions &set) {
  	TableFunctionSet range("range");
  
-@@ -497,6 +523,8 @@ void RangeTableFunction::RegisterFunction(BuiltinFunctions &set) {
+@@ -516,6 +542,8 @@ void RangeTableFunction::RegisterFunction(BuiltinFunctions &set) {
  	range_function.is_repeatable = RangeIsRepeatable;
  	range_function.parallelism = TableFunctionParallelism::FORCE_SINGLE_THREADED;
  	range_function.return_type = TableFunctionReturnType::SET_RETURNING_FUNCTION;
@@ -8434,7 +8847,7 @@ index 8af91754c72..6d8ba9fb984 100644
  
  	// single argument range: (end) - implicit start = 0 and increment = 1
  	range.AddFunction(range_function);
-@@ -514,6 +542,8 @@ void RangeTableFunction::RegisterFunction(BuiltinFunctions &set) {
+@@ -533,6 +561,8 @@ void RangeTableFunction::RegisterFunction(BuiltinFunctions &set) {
  	range_in_out.is_repeatable = RangeIsRepeatable;
  	range_in_out.parallelism = TableFunctionParallelism::FORCE_SINGLE_THREADED;
  	range_in_out.return_type = TableFunctionReturnType::SET_RETURNING_FUNCTION;
@@ -8443,7 +8856,7 @@ index 8af91754c72..6d8ba9fb984 100644
  	range.AddFunction(range_in_out);
  	set.AddFunction(range);
  	// generate_series: similar to range, but inclusive instead of exclusive bounds on the RHS
-@@ -534,6 +564,8 @@ void RangeTableFunction::RegisterFunction(BuiltinFunctions &set) {
+@@ -553,6 +583,8 @@ void RangeTableFunction::RegisterFunction(BuiltinFunctions &set) {
  	generate_series_in_out.is_repeatable = RangeIsRepeatable;
  	generate_series_in_out.parallelism = TableFunctionParallelism::FORCE_SINGLE_THREADED;
  	generate_series_in_out.return_type = TableFunctionReturnType::SET_RETURNING_FUNCTION;
@@ -8453,7 +8866,7 @@ index 8af91754c72..6d8ba9fb984 100644
  	set.AddFunction(generate_series);
  }
 diff --git a/src/function/table/read_csv.cpp b/src/function/table/read_csv.cpp
-index 3512dfef3ec..c4e4f041e83 100644
+index c0d7ca173a8..2071732b347 100644
 --- a/src/function/table/read_csv.cpp
 +++ b/src/function/table/read_csv.cpp
 @@ -5,8 +5,6 @@
@@ -8513,7 +8926,7 @@ index 3512dfef3ec..c4e4f041e83 100644
  static bool PushdownProjectionExpression(ClientContext &context, const TableFunctionProjectionExpressionInput &input) {
  	if (!BoundCastExpression::IsCast(input.expr)) {
  		return false;
-@@ -195,8 +152,6 @@ static bool PushdownProjectionExpressionMultiFile(ClientContext &context,
+@@ -201,8 +158,6 @@ static bool PushdownProjectionExpressionMultiFile(ClientContext &context,
  TableFunction ReadCSVTableFunction::GetFunction() {
  	// the multi-file CSV reader is the single-file CSV reader wrapped into a multi-file function
  	auto read_csv = ReadCSVTableFunction::GetMultiFileFunction("read_csv");
@@ -8523,14 +8936,22 @@ index 3512dfef3ec..c4e4f041e83 100644
  	return read_csv;
  }
 diff --git a/src/function/table/table_scan.cpp b/src/function/table/table_scan.cpp
-index e67d1b70d6b..55cfaef3bbd 100644
+index d63877c85b6..ef9177bc96e 100644
 --- a/src/function/table/table_scan.cpp
 +++ b/src/function/table/table_scan.cpp
-@@ -1159,6 +1159,16 @@ static void TableScanSerialize(Serializer &serializer, const optional_ptr<Functi
+@@ -13,6 +13,7 @@
+ #include "duckdb/common/types/value_map.hpp"
+ #include "duckdb/common/unique_ptr.hpp"
+ #include "duckdb/execution/index/art/art.hpp"
++#include "duckdb/function/function_serialization.hpp"
+ #include "duckdb/function/function_set.hpp"
+ #include "duckdb/function/table_function.hpp"
+ #include "duckdb/main/attached_database.hpp"
+@@ -1178,6 +1179,16 @@ static void TableScanSerialize(Serializer &serializer, const optional_ptr<Functi
  	serializer.WritePropertyWithDefault(105, "result_ids", unsafe_vector<row_t>());
  	serializer.WritePropertyWithDefault<QualifiedName>(
  	    106, "qualified_name", bind_data.table.schema.GetQualifiedName(bind_data.table.name), QualifiedName());
-+	if (serializer.ShouldSerialize(StorageVersion::V2_0_0)) {
++	if (FunctionSerializer::IsStrict(serializer)) {
 +		serializer.WritePropertyWithDefault(107, "order_options", bind_data.order_options);
 +		optional<vector<idx_t>> partitions_to_scan;
 +		if (bind_data.partitions_to_scan) {
@@ -8543,16 +8964,19 @@ index e67d1b70d6b..55cfaef3bbd 100644
  }
  
  static unique_ptr<FunctionData> TableScanDeserialize(Deserializer &deserializer, BoundTableFunction &function) {
-@@ -1181,6 +1191,13 @@ static unique_ptr<FunctionData> TableScanDeserialize(Deserializer &deserializer,
+@@ -1200,6 +1211,16 @@ static unique_ptr<FunctionData> TableScanDeserialize(Deserializer &deserializer,
  	auto result = make_uniq<TableScanBindData>(catalog_entry.Cast<DuckTableEntry>());
  	result->is_index_scan = is_index_scan;
  	result->is_create_index = is_create_index;
-+	result->order_options =
-+	    deserializer.ReadPropertyWithDefault<unique_ptr<RowGroupOrderOptions>>(107, "order_options");
-+	auto partitions_to_scan = deserializer.ReadPropertyWithDefault<optional<vector<idx_t>>>(108, "partitions_to_scan");
-+	if (partitions_to_scan) {
-+		result->partitions_to_scan =
-+		    make_uniq<unordered_set<idx_t>>(partitions_to_scan->begin(), partitions_to_scan->end());
++	if (FunctionSerializer::IsStrict(deserializer)) {
++		result->order_options =
++		    deserializer.ReadPropertyWithDefault<unique_ptr<RowGroupOrderOptions>>(107, "order_options");
++		auto partitions_to_scan =
++		    deserializer.ReadPropertyWithDefault<optional<vector<idx_t>>>(108, "partitions_to_scan");
++		if (partitions_to_scan) {
++			result->partitions_to_scan =
++			    make_uniq<unordered_set<idx_t>>(partitions_to_scan->begin(), partitions_to_scan->end());
++		}
 +	}
  	return std::move(result);
  }
@@ -8570,18 +8994,18 @@ index 09e78e23087..0168f438c36 100644
      },
      {
 diff --git a/src/function/window/window_value_function.cpp b/src/function/window/window_value_function.cpp
-index a9735aa088a..3b5a418bf0b 100644
+index cdf4215ecd0..f15b984b07a 100644
 --- a/src/function/window/window_value_function.cpp
 +++ b/src/function/window/window_value_function.cpp
-@@ -3,6 +3,7 @@
- #include "duckdb/common/operator/cast_operators.hpp"
+@@ -4,6 +4,7 @@
  #include "duckdb/common/operator/interpolate.hpp"
+ #include "duckdb/common/operator/multiply.hpp"
  #include "duckdb/common/operator/subtract.hpp"
 +#include "duckdb/common/serializer/deserializer.hpp"
  #include "duckdb/function/window/window_aggregator.hpp"
  #include "duckdb/function/window/window_collection.hpp"
  #include "duckdb/function/window/window_index_tree.hpp"
-@@ -204,6 +205,21 @@ unique_ptr<FunctionData> WindowValueExecutor::Bind(BindWindowFunctionInput &inpu
+@@ -205,6 +206,21 @@ unique_ptr<FunctionData> WindowValueExecutor::Bind(BindWindowFunctionInput &inpu
  	return nullptr;
  }
  
@@ -8603,7 +9027,7 @@ index a9735aa088a..3b5a418bf0b 100644
  void WindowValueExecutor::GetBounds(WindowBoundsSet &required, const BoundWindowExpression &wexpr) {
  	required.insert(FRAME_BEGIN);
  	required.insert(FRAME_END);
-@@ -595,6 +611,7 @@ static WindowFunction GetLeadLagFunction(const char *name, const ExpressionType
+@@ -599,6 +615,7 @@ static WindowFunction GetLeadLagFunction(const char *name, const ExpressionType
  	func.SetCanStreamCallback(WindowLeadLagExecutor::CanStream);
  	func.SetStreamingStateCallback(WindowLeadLagExecutor::GetStreamingState);
  	func.SetStreamingDataCallback(WindowLeadLagExecutor::StreamData);
@@ -8611,7 +9035,7 @@ index a9735aa088a..3b5a418bf0b 100644
  
  	return func;
  }
-@@ -603,15 +620,6 @@ WindowFunction LeadFun::GetFunction() {
+@@ -607,15 +624,6 @@ WindowFunction LeadFun::GetFunction() {
  	return GetLeadLagFunction(Name, ExpressionType::WINDOW_LEAD);
  }
  
@@ -8627,7 +9051,7 @@ index a9735aa088a..3b5a418bf0b 100644
  WindowFunction LagFun::GetFunction() {
  	return GetLeadLagFunction(Name, ExpressionType::WINDOW_LAG);
  }
-@@ -869,6 +877,7 @@ WindowFunction FirstValueFun::GetFunction() {
+@@ -896,6 +904,7 @@ WindowFunction FirstValueFun::GetFunction() {
  	fun.SetStreamingStateCallback(WindowFirstValueExecutor::GetStreamingState);
  	fun.SetStreamingDataCallback(WindowFirstValueExecutor::StreamData);
  	fun.SetCanExclude(true);
@@ -8635,7 +9059,7 @@ index a9735aa088a..3b5a418bf0b 100644
  	return fun;
  }
  
-@@ -994,6 +1003,7 @@ WindowFunction LastValueFun::GetFunction() {
+@@ -1021,6 +1030,7 @@ WindowFunction LastValueFun::GetFunction() {
  	fun.SetStreamingStateCallback(WindowLastValueExecutor::GetStreamingState);
  	fun.SetStreamingDataCallback(WindowLastValueExecutor::StreamData);
  	fun.SetCanExclude(true);
@@ -8643,7 +9067,7 @@ index a9735aa088a..3b5a418bf0b 100644
  	return fun;
  }
  
-@@ -1174,6 +1184,7 @@ WindowFunction NthValueFun::GetFunction() {
+@@ -1201,6 +1211,7 @@ WindowFunction NthValueFun::GetFunction() {
  	fun.SetStreamingStateCallback(WindowNthValueExecutor::GetStreamingState);
  	fun.SetStreamingDataCallback(WindowNthValueExecutor::StreamData);
  	fun.SetCanExclude(true);
@@ -8651,7 +9075,7 @@ index a9735aa088a..3b5a418bf0b 100644
  	return fun;
  }
  
-@@ -1628,6 +1639,7 @@ WindowFunction FillFun::GetFunction() {
+@@ -1740,6 +1751,7 @@ WindowFunction FillFun::GetFunction() {
  
  	//! Never ignore nulls (that's the point!)
  	fun.SetCanIgnoreNulls(false);
@@ -8660,10 +9084,10 @@ index a9735aa088a..3b5a418bf0b 100644
  	return fun;
  }
 diff --git a/src/include/duckdb/common/multi_file/table_function_multi_file.hpp b/src/include/duckdb/common/multi_file/table_function_multi_file.hpp
-index f6fc9b4878d..3d840af37d5 100644
+index cd6f21ef710..607284e804d 100644
 --- a/src/include/duckdb/common/multi_file/table_function_multi_file.hpp
 +++ b/src/include/duckdb/common/multi_file/table_function_multi_file.hpp
-@@ -377,6 +377,20 @@ public:
+@@ -389,6 +389,20 @@ public:
  	                                                      TableFunction single_file_function,
  	                                                      TableFunctionMultiFileSettings settings);
  
@@ -8723,7 +9147,7 @@ index 6f1d76d3b21..b83a33da8d6 100644
  struct is_duckdb_optional : std::false_type {};
  
 diff --git a/src/include/duckdb/common/serializer/serializer.hpp b/src/include/duckdb/common/serializer/serializer.hpp
-index 28bfafd84c5..490dc8d731b 100644
+index ab043aa4fb5..9006df5b9d7 100644
 --- a/src/include/duckdb/common/serializer/serializer.hpp
 +++ b/src/include/duckdb/common/serializer/serializer.hpp
 @@ -8,6 +8,7 @@
@@ -8890,7 +9314,7 @@ index ede809f81f2..bf0f304c235 100644
  	vector<JoinCondition> conditions;
  	//! Non-comparison predicate for additional filtering (can be nullptr)
 diff --git a/src/include/duckdb/execution/operator/join/physical_hash_join.hpp b/src/include/duckdb/execution/operator/join/physical_hash_join.hpp
-index 733ca89e61a..dcd78bc6ad9 100644
+index ac634db4941..427c05382a6 100644
 --- a/src/include/duckdb/execution/operator/join/physical_hash_join.hpp
 +++ b/src/include/duckdb/execution/operator/join/physical_hash_join.hpp
 @@ -48,6 +48,9 @@ public:
@@ -9094,10 +9518,10 @@ index 00000000000..b74dc313735
 +
 +} // namespace duckdb
 diff --git a/src/include/duckdb/function/function_binder.hpp b/src/include/duckdb/function/function_binder.hpp
-index 413e6ea8a28..95799785f99 100644
+index 6bc03ded8c3..a5500276b7d 100644
 --- a/src/include/duckdb/function/function_binder.hpp
 +++ b/src/include/duckdb/function/function_binder.hpp
-@@ -242,6 +242,15 @@ public:
+@@ -244,6 +244,15 @@ public:
  	                         unique_ptr<FunctionData> inner_bind_info, const LogicalType &buffer_struct,
  	                         const vector<SortedAggregateStateOrder> &orders, idx_t argument_count);
  
@@ -9114,7 +9538,7 @@ index 413e6ea8a28..95799785f99 100644
  	BindWindowFunction(shared_ptr<const WindowFunction> function, vector<unique_ptr<Expression>> children,
  	                   vector<pair<Identifier, unique_ptr<Expression>>> keyword_args, vector<LogicalType> &order_types,
 diff --git a/src/include/duckdb/function/function_serialization.hpp b/src/include/duckdb/function/function_serialization.hpp
-index 99a7504f1dc..b192cf90587 100644
+index b2593883d50..628791c29ab 100644
 --- a/src/include/duckdb/function/function_serialization.hpp
 +++ b/src/include/duckdb/function/function_serialization.hpp
 @@ -8,7 +8,10 @@
@@ -9128,7 +9552,7 @@ index 99a7504f1dc..b192cf90587 100644
  #include "duckdb/planner/binder.hpp"
  #include "duckdb/catalog/catalog.hpp"
  #include "duckdb/common/serializer/serializer.hpp"
-@@ -17,19 +20,38 @@
+@@ -17,19 +20,40 @@
  
  namespace duckdb {
  class ClientContext;
@@ -9144,6 +9568,8 @@ index 99a7504f1dc..b192cf90587 100644
 +	//! by their id - the order of their first reference
 +	unordered_map<const DynamicFilterData *, idx_t> dynamic_filter_ids;
 +	vector<shared_ptr<DynamicFilterData>> dynamic_filters;
++	//! When true (used by StaticFields comparison and digest), include function properties in the serialized stream.
++	bool include_function_properties = false;
 +};
  
  class FunctionSerializer {
@@ -9174,7 +9600,7 @@ index 99a7504f1dc..b192cf90587 100644
  		}
  		return QualifiedName(catalog.empty() ? Identifier::SystemCatalog() : catalog,
  		                     schema.empty() ? Identifier::DefaultSchema() : schema, std::move(name));
-@@ -73,10 +95,186 @@ private:
+@@ -73,10 +97,202 @@ private:
  		function.SetLogicalReturnType(return_type.IsAggregateState() ? function.GetReturnType() : return_type);
  	}
  
@@ -9213,12 +9639,15 @@ index 99a7504f1dc..b192cf90587 100644
 +		return result;
 +	}
 +
-+	//! Whether the bound function has exactly the callbacks and properties of the catalog overload
++	//! Whether the bound function has exactly the callbacks, function_info, and properties of the catalog overload
 +	static bool IsCatalogFunction(const BoundScalarFunction &function, const ScalarFunction &overload) {
 +		auto &bound = function.GetCallbacks();
 +		auto &catalog = overload.GetCallbacks();
 +		if (function.HasFunctionCallback() != overload.HasFunctionCallback() ||
 +		    (function.HasFunctionCallback() && !function.HasFunctionCallback(catalog.function))) {
++			return false;
++		}
++		if (function.GetFunctionInfo().get() != overload.GetFunctionInfo().get()) {
 +			return false;
 +		}
 +		// the callbacks that the equality operator of the callbacks leaves out are compared one by one
@@ -9229,6 +9658,7 @@ index 99a7504f1dc..b192cf90587 100644
 +	}
 +	static bool IsCatalogFunction(const BoundAggregateFunction &function, const AggregateFunction &overload) {
 +		return function.GetCallbacks() == overload.GetCallbacks() &&
++		       function.GetFunctionInfo().get() == overload.GetFunctionInfo().get() &&
 +		       function.GetProperties() == overload.GetProperties();
 +	}
 +	static bool IsCatalogFunction(const BoundWindowFunction &function, const WindowFunction &overload) {
@@ -9241,8 +9671,9 @@ index 99a7504f1dc..b192cf90587 100644
 +		       bound.finalize == catalog.finalize && bound.evaluate == catalog.evaluate &&
 +		       bound.can_stream == catalog.can_stream && bound.streaming_state == catalog.streaming_state &&
 +		       bound.stream == catalog.stream && bound.serialize == catalog.serialize &&
-+		       bound.deserialize == catalog.deserialize && properties == catalog_properties &&
-+		       properties.can_distinct == catalog_properties.can_distinct &&
++		       bound.deserialize == catalog.deserialize &&
++		       function.GetFunctionInfo().get() == overload.GetFunctionInfo().get() &&
++		       properties == catalog_properties && properties.can_distinct == catalog_properties.can_distinct &&
 +		       properties.can_filter == catalog_properties.can_filter &&
 +		       properties.can_order_by == catalog_properties.can_order_by &&
 +		       properties.can_exclude == catalog_properties.can_exclude &&
@@ -9256,13 +9687,23 @@ index 99a7504f1dc..b192cf90587 100644
 +	//! overload: a variant constructed elsewhere may carry other callbacks
 +	template <class FUNCTION_SET, class FUNC>
 +	static string GetCatalogOverload(const FUNCTION_SET &functions, const FUNC &function) {
-+		auto overload = GetOverloadIdentity(function.GetDefinition()->GetSignature());
++		auto definition = function.GetDefinition();
++		if (!definition) {
++			throw NotImplementedException("Function %s has no catalog definition", function.GetName());
++		}
++		auto overload = GetOverloadIdentity(definition->GetSignature());
 +		auto index = FindOverload(functions, overload);
 +		if (!index.IsValid()) {
 +			throw NotImplementedException("Function %s has no catalog overload %s", function.GetName(), overload);
 +		}
-+		if (!function.HasSerializationCallbacks() &&
-+		    !IsCatalogFunction(function, *functions.functions[index.GetIndex()])) {
++		auto &catalog_overload = *functions.functions[index.GetIndex()];
++		if (function.HasSerializationCallbacks()) {
++			if (!catalog_overload.HasSerializationCallbacks() ||
++			    catalog_overload.GetDeserializeCallback() != function.GetDeserializeCallback()) {
++				throw NotImplementedException("Function %s catalog overload lacks matching deserialization callback",
++				                              function.GetName());
++			}
++		} else if (!IsCatalogFunction(function, catalog_overload)) {
 +			throw NotImplementedException("Function %s differs from its catalog overload", function.GetName());
 +		}
 +		return overload;
@@ -9283,14 +9724,15 @@ index 99a7504f1dc..b192cf90587 100644
 +	//! year, and keep the codec of its overload
 +	template <class FUNC>
 +	static QualifiedName GetOverloadEntryName(const FUNC &function) {
-+		auto &definition = *function.GetDefinition();
-+		if (definition.GetName().empty() || function.GetSerializeCallback() != definition.GetSerializeCallback()) {
++		auto definition = function.GetDefinition();
++		if (!definition || definition->GetName().empty() ||
++		    function.GetSerializeCallback() != definition->GetSerializeCallback()) {
 +			return GetLookupName(function.GetQualifiedName());
 +		}
-+		auto name = definition.GetQualifiedName();
++		auto name = definition->GetQualifiedName();
 +		if (name.Catalog().empty() && name.Schema().empty()) {
 +			// a definition without a schema keeps the schema the function was bound in
-+			return GetLookupName(function.GetQualifiedName().WithName(definition.GetName()));
++			return GetLookupName(function.GetQualifiedName().WithName(definition->GetName()));
 +		}
 +		return GetLookupName(name);
 +	}
@@ -9362,7 +9804,7 @@ index 99a7504f1dc..b192cf90587 100644
  		if (!serializer.ShouldSerialize(StorageVersion::V2_0_0)) {
  			serializer.WriteProperty(500, "name", function.GetName());
  		}
-@@ -94,16 +292,21 @@ public:
+@@ -94,16 +310,37 @@ public:
  			serializer.WritePropertyWithDefault(506, "schema_name", function.GetSchemaName(), Identifier());
  		}
  
@@ -9381,11 +9823,27 @@ index 99a7504f1dc..b192cf90587 100644
  			                       [&](Serializer &obj) { function.GetSerializeCallback()(obj, bind_info, function); });
  			D_ASSERT(function.GetDeserializeCallback());
  		}
++		if (auto strict_ctx = serializer.GetSerializationData().TryGetCustom<StrictFunctionSerialization>()) {
++			if (strict_ctx->include_function_properties) {
++				if constexpr (std::is_same_v<FUNC, BoundScalarFunction> ||
++				              std::is_same_v<FUNC, BoundAggregateFunction> ||
++				              std::is_same_v<FUNC, BoundWindowFunction>) {
++					auto &props = function.GetProperties();
++					serializer.WriteProperty(512, "error_mode", props.errors);
++					serializer.WriteProperty(513, "stability", props.stability);
++					serializer.WriteProperty(514, "null_handling", props.null_handling);
++				}
++				if constexpr (std::is_same_v<FUNC, BoundAggregateFunction>) {
++					serializer.WriteProperty(515, "order_dependent", function.GetOrderDependent());
++					serializer.WriteProperty(516, "distinct_dependent", function.GetDistinctDependent());
++				}
++			}
++		}
 +		return has_serialize;
  	}
  
  	//! Older versions select a table function by its positional arguments alone
-@@ -214,10 +417,16 @@ public:
+@@ -237,10 +474,16 @@ public:
  		auto name = deserializer.ReadPropertyWithDefault<Identifier>(500, "name");
  		auto arguments = deserializer.ReadProperty<vector<LogicalType>>(501, "arguments");
  		auto original_arguments = deserializer.ReadPropertyWithDefault<vector<LogicalType>>(502, "original_arguments");
@@ -9396,27 +9854,27 @@ index 99a7504f1dc..b192cf90587 100644
  		auto positional_count = deserializer.ReadPropertyWithDefault<idx_t>(508, "positional_arguments");
  		auto named_arguments = deserializer.ReadPropertyWithDefault<vector<Identifier>>(509, "named_arguments");
 +		const auto strict = IsStrict(deserializer);
-+		auto overload = strict ? deserializer.ReadProperty<string>(510, "overload") : string();
++		auto overload_sig = strict ? deserializer.ReadProperty<string>(510, "overload") : string();
 +		if (strict) {
 +			qualified_name = GetLookupName(deserializer.ReadProperty<QualifiedName>(511, "overload_entry"));
 +		}
  
  		RestoreErasedArguments(arguments, original_arguments);
  		if (named_arguments.empty()) {
-@@ -238,8 +447,10 @@ public:
+@@ -261,8 +504,10 @@ public:
  		                   keyword_types);
  		FunctionBinder binder(context);
  		ErrorData error;
 -		auto func_idx = binder.BindFunction(qualified_name.Name(), functions, positional_types, keyword_types, error);
 -		if (!func_idx.IsValid() && named_arguments.empty()) {
 +		auto func_idx =
-+		    strict ? FindOverload(functions, overload)
++		    strict ? FindOverload(functions, overload_sig)
 +		           : binder.BindFunction(qualified_name.Name(), functions, positional_types, keyword_types, error);
 +		if (!func_idx.IsValid() && named_arguments.empty() && !strict) {
  			func_idx = SelectWithoutNamedArguments(binder, qualified_name.Name(), functions, positional_types);
  		}
  		if (!func_idx.IsValid()) {
-@@ -248,6 +459,9 @@ public:
+@@ -271,6 +516,9 @@ public:
  		}
  
  		BoundTableFunction function(functions.GetFunctionByOffset(func_idx.GetIndex()));
@@ -9426,7 +9884,7 @@ index 99a7504f1dc..b192cf90587 100644
  		function.GetArguments() = std::move(arguments);
  		function.SetNamedArguments(positional_count, std::move(named_arguments));
  		return make_pair(std::move(function), has_serialize);
-@@ -340,10 +554,16 @@ public:
+@@ -375,10 +623,16 @@ public:
  		auto name = deserializer.ReadPropertyWithDefault<Identifier>(500, "name");
  		auto arguments = deserializer.ReadProperty<vector<LogicalType>>(501, "arguments");
  		auto original_arguments = deserializer.ReadPropertyWithDefault<vector<LogicalType>>(502, "original_arguments");
@@ -9437,37 +9895,38 @@ index 99a7504f1dc..b192cf90587 100644
  		auto positional_count = deserializer.ReadPropertyWithDefault<idx_t>(508, "positional_arguments");
  		auto named_arguments = deserializer.ReadPropertyWithDefault<vector<Identifier>>(509, "named_arguments");
 +		const auto strict = IsStrict(deserializer);
-+		auto overload = strict ? deserializer.ReadProperty<string>(510, "overload") : string();
++		auto overload_sig = strict ? deserializer.ReadProperty<string>(510, "overload") : string();
 +		if (strict) {
 +			qualified_name = GetLookupName(deserializer.ReadProperty<QualifiedName>(511, "overload_entry"));
 +		}
  
+ 		const bool legacy_without_original_arguments = original_arguments.empty() && positional_count == 0;
  		RestoreErasedArguments(arguments, original_arguments);
- 
-@@ -370,7 +590,9 @@ public:
- 		// If there are no argument names serialized, treat all arguments as positional
- 		if (named_arguments.empty()) {
+@@ -409,7 +663,7 @@ public:
+ 			// names were serialized leaves both fields empty and holds the names in the aliases of its children
+ 			const bool argument_names_serialized = positional_count != 0;
  			positional_count = arguments.size();
--			RestoreNamesFromAliases(functions, children, positional_count, named_arguments);
-+			if (!strict) {
-+				RestoreNamesFromAliases(functions, children, positional_count, named_arguments);
-+			}
+-			if (!argument_names_serialized) {
++			if (!strict && !argument_names_serialized) {
+ 				RestoreNamesFromAliases(functions, children, return_type, positional_count, named_arguments);
+ 			}
  		}
- 
- 		// Sanity check: The named arguments are the last arguments, so the number of arguments has to add up
-@@ -398,7 +620,8 @@ public:
+@@ -439,8 +693,10 @@ public:
  		FunctionBinder binder(context);
+ 		binder.arguments_collated = true;
  		ErrorData error;
- 		const auto func_idx =
--		    binder.BindFunction(qualified_name.Name(), functions, positional_types, keyword_types, error);
-+		    strict ? FindOverload(functions, overload)
+-		auto overload = binder.BindFunction(qualified_name.Name(), functions, positional_types, keyword_types, error);
+-		if (!overload.IsValid() && catalog_type == CatalogType::AGGREGATE_FUNCTION_ENTRY &&
++		auto overload =
++		    strict ? FindOverload(functions, overload_sig)
 +		           : binder.BindFunction(qualified_name.Name(), functions, positional_types, keyword_types, error);
++		if (!strict && !overload.IsValid() && catalog_type == CatalogType::AGGREGATE_FUNCTION_ENTRY &&
+ 		    legacy_without_original_arguments && named_arguments.empty() && !arguments.empty()) {
+ 			overload = SelectByLeadingArguments(functions, arguments, return_type);
+ 			positional_count = arguments.size();
+@@ -454,8 +710,8 @@ public:
  
- 		// Ensure the function overload was found
- 		if (!func_idx.IsValid()) {
-@@ -408,8 +631,8 @@ public:
- 
- 		const auto function = functions.GetFunctionByOffset(func_idx.GetIndex());
+ 		const auto function = functions.GetFunctionByOffset(overload.GetIndex());
  
 -		// Does this function support serializing its bound data?
 -		if (!has_serialize) {
@@ -9476,7 +9935,7 @@ index 99a7504f1dc..b192cf90587 100644
  			// No, then just rebind the function
  			try {
  				// Split children into positional and keyword args expression
-@@ -438,18 +661,29 @@ public:
+@@ -484,18 +740,29 @@ public:
  
  		// Otherwise, construct the bound function from its parts
  		FUNC bound_function(function);
@@ -9512,10 +9971,10 @@ index 99a7504f1dc..b192cf90587 100644
  			bound_data = FunctionDeserialize(deserializer, bound_function);
  		}
 diff --git a/src/include/duckdb/function/scalar/generic_common.hpp b/src/include/duckdb/function/scalar/generic_common.hpp
-index 4a4361232ac..599ba40bca4 100644
+index 6e77374f955..258acb875fe 100644
 --- a/src/include/duckdb/function/scalar/generic_common.hpp
 +++ b/src/include/duckdb/function/scalar/generic_common.hpp
-@@ -31,6 +31,10 @@ struct ExportAggregateFunctionBindData : public FunctionData {
+@@ -32,6 +32,10 @@ struct ExportAggregateFunctionBindData : public FunctionData {
  struct ExportAggregateFunction {
  	static unique_ptr<BoundAggregateExpression> Bind(unique_ptr<BoundAggregateExpression> child_aggregate);
  	static void SetStateExport(BoundAggregateExpression &aggregate, LogicalType state_layout);
@@ -9524,10 +9983,10 @@ index 4a4361232ac..599ba40bca4 100644
 +	//! The function as it was before SetStateExport, for a function that is exactly its catalog overload otherwise
 +	static BoundAggregateFunction WithoutStateExport(const BoundAggregateFunction &function);
  	static unique_ptr<ParsedExpression> StateToSQL(const LogicalType &type, unique_ptr<ParsedExpression> value);
- };
- 
+ 	//! The per-key (column, modifiers) of the AGGREGATE_STATE type of an ordered aggregate
+ 	static void GetSortedStateOrders(const LogicalType &state_type, vector<SortedAggregateStateOrder> &orders);
 diff --git a/src/include/duckdb/function/scalar_function.hpp b/src/include/duckdb/function/scalar_function.hpp
-index 1cc218b7400..328afadfd48 100644
+index 6baa6ca1d33..7de3f1089c5 100644
 --- a/src/include/duckdb/function/scalar_function.hpp
 +++ b/src/include/duckdb/function/scalar_function.hpp
 @@ -275,6 +275,13 @@ public: // Callbacks
@@ -9579,10 +10038,10 @@ index ef48263c1f6..d2a19e34b13 100644
  	auto SetDeserializeCallback(window_deserialize_t callback) -> void { callbacks.deserialize = callback; }
  	auto GetSerializeCallback() const -> window_serialize_t { return callbacks.serialize; }
 diff --git a/src/include/duckdb/main/settings.hpp b/src/include/duckdb/main/settings.hpp
-index a2817c0ad17..9f5c3b2c562 100644
+index 4c640cf3b7e..eced955154a 100644
 --- a/src/include/duckdb/main/settings.hpp
 +++ b/src/include/duckdb/main/settings.hpp
-@@ -908,6 +908,18 @@ struct DebugVerifyColumnBindingsSetting {
+@@ -936,6 +936,18 @@ struct DebugVerifyColumnBindingsSetting {
  	static constexpr idx_t SettingIndex = NEXT_SETTING_INDEX();
  };
  
@@ -9602,7 +10061,7 @@ index a2817c0ad17..9f5c3b2c562 100644
  	using RETURN_TYPE = DebugProgressVerification;
  	static constexpr const char *Name = "debug_verify_progress";
 diff --git a/src/include/duckdb/parallel/pipeline_broadcast_exchange.hpp b/src/include/duckdb/parallel/pipeline_broadcast_exchange.hpp
-index acaf571fb46..dcd8095299b 100644
+index 1198a19a690..93fa69c6cc9 100644
 --- a/src/include/duckdb/parallel/pipeline_broadcast_exchange.hpp
 +++ b/src/include/duckdb/parallel/pipeline_broadcast_exchange.hpp
 @@ -111,6 +111,9 @@ public:
@@ -9616,10 +10075,10 @@ index acaf571fb46..dcd8095299b 100644
  	unique_ptr<PipelineBroadcastExchangeLocalState> GetLocalState(ClientContext &context,
  	                                                              idx_t producer_base_batch_index) const;
 diff --git a/src/include/duckdb/planner/filter/table_filter_functions.hpp b/src/include/duckdb/planner/filter/table_filter_functions.hpp
-index 0c2e3c14755..94200888ae6 100644
+index aa07f449119..f0f1c4c77a8 100644
 --- a/src/include/duckdb/planner/filter/table_filter_functions.hpp
 +++ b/src/include/duckdb/planner/filter/table_filter_functions.hpp
-@@ -202,6 +202,10 @@ public:
+@@ -229,6 +229,10 @@ public:
  
  	void SetValue(Value val);
  	void Reset();
@@ -9631,50 +10090,10 @@ index 0c2e3c14755..94200888ae6 100644
  	static FilterPropagateResult CheckStatistics(const BaseStatistics &stats, ExpressionType comparison_type,
  	                                             const Value &constant);
 diff --git a/src/include/duckdb/storage/serialization/nodes.json b/src/include/duckdb/storage/serialization/nodes.json
-index d5fbe901453..76bc9b223b2 100644
+index 7695c6d448f..ffa78b30297 100644
 --- a/src/include/duckdb/storage/serialization/nodes.json
 +++ b/src/include/duckdb/storage/serialization/nodes.json
-@@ -751,6 +751,19 @@
-         "id": 112,
-         "name": "column_statistics",
-         "type": "Value"
-+      },
-+      {
-+        "id": 113,
-+        "name": "mapping",
-+        "type": "MultiFileColumnMappingMode",
-+        "default": "MultiFileColumnMappingMode::BY_NAME",
-+        "version": "v2.0.0"
-+      },
-+      {
-+        "id": 114,
-+        "name": "custom_options",
-+        "type": "case_insensitive_map_t<Value>",
-+        "version": "v2.0.0"
-       }
-     ],
-     "pointer_type": "none"
-@@ -775,6 +788,19 @@
-         "id": 102,
-         "name": "file_row_number_idx",
-         "type": "optional_idx"
-+      },
-+      {
-+        "id": 103,
-+        "name": "schema",
-+        "type": "vector<MultiFileColumnDefinition>",
-+        "version": "v2.0.0"
-+      },
-+      {
-+        "id": 104,
-+        "name": "mapping",
-+        "type": "MultiFileColumnMappingMode",
-+        "default": "MultiFileColumnMappingMode::BY_NAME",
-+        "version": "v2.0.0"
-       }
-     ],
-     "pointer_type": "none"
-@@ -856,6 +882,287 @@
+@@ -871,6 +871,287 @@
      ],
      "pointer_type": "none"
    },
@@ -9963,7 +10382,7 @@ index d5fbe901453..76bc9b223b2 100644
      "class": "SerializedCSVReaderOptions",
      "includes": [
 diff --git a/src/main/client_context.cpp b/src/main/client_context.cpp
-index e4feb494133..465bee93946 100644
+index b9705b01d20..ebee18ef494 100644
 --- a/src/main/client_context.cpp
 +++ b/src/main/client_context.cpp
 @@ -11,6 +11,7 @@
@@ -9974,7 +10393,7 @@ index e4feb494133..465bee93946 100644
  #include "duckdb/execution/physical_plan_generator.hpp"
  #include "duckdb/main/appender.hpp"
  #include "duckdb/main/attached_database.hpp"
-@@ -348,6 +349,9 @@ shared_ptr<PreparedStatementData> ClientContext::CreatePreparedStatementInternal
+@@ -357,6 +358,9 @@ shared_ptr<PreparedStatementData> ClientContext::CreatePreparedStatementInternal
  		result->physical_plan = physical_planner.Plan(std::move(logical_plan));
  	}
  	D_ASSERT(result->physical_plan);
@@ -9985,10 +10404,10 @@ index e4feb494133..465bee93946 100644
  }
  
 diff --git a/src/main/config.cpp b/src/main/config.cpp
-index 2d5338f65f1..83173a3141f 100644
+index ab302f786a9..df6d05ee35d 100644
 --- a/src/main/config.cpp
 +++ b/src/main/config.cpp
-@@ -133,6 +133,7 @@ static const ConfigurationOption internal_options[] = {
+@@ -136,6 +136,7 @@ static const ConfigurationOption internal_options[] = {
      DUCKDB_SETTING(DebugVerifyAggregateStateExportSetting),
      DUCKDB_SETTING(DebugVerifyBlocksSetting),
      DUCKDB_SETTING(DebugVerifyColumnBindingsSetting),
@@ -9997,10 +10416,10 @@ index 2d5338f65f1..83173a3141f 100644
      DUCKDB_SETTING(DebugVerifyProgressIgnoreSetting),
      DUCKDB_SETTING(DebugVerifySerializerSetting),
 diff --git a/src/planner/expression/bound_aggregate_expression.cpp b/src/planner/expression/bound_aggregate_expression.cpp
-index f98bd5d4446..277db64704f 100644
+index 07437da74b3..6cc5f5e3da2 100644
 --- a/src/planner/expression/bound_aggregate_expression.cpp
 +++ b/src/planner/expression/bound_aggregate_expression.cpp
-@@ -130,7 +130,25 @@ void BoundAggregateExpression::Serialize(Serializer &serializer) const {
+@@ -136,7 +136,25 @@ void BoundAggregateExpression::Serialize(Serializer &serializer) const {
  	Expression::Serialize(serializer);
  	serializer.WriteProperty(200, "return_type", return_type);
  	serializer.WriteProperty(201, "children", children);
@@ -10027,7 +10446,7 @@ index f98bd5d4446..277db64704f 100644
  	serializer.WriteProperty(203, "aggregate_type", aggr_type);
  	serializer.WritePropertyWithDefault(204, "filter", filter, unique_ptr<Expression>());
  	serializer.WritePropertyWithDefault(205, "order_bys", order_bys, unique_ptr<BoundOrderModifier>());
-@@ -140,8 +158,17 @@ void BoundAggregateExpression::Serialize(Serializer &serializer) const {
+@@ -146,8 +164,17 @@ void BoundAggregateExpression::Serialize(Serializer &serializer) const {
  unique_ptr<Expression> BoundAggregateExpression::Deserialize(Deserializer &deserializer) {
  	auto return_type = deserializer.ReadProperty<LogicalType>(200, "return_type");
  	auto children = deserializer.ReadProperty<vector<unique_ptr<Expression>>>(201, "children");
@@ -10047,7 +10466,7 @@ index f98bd5d4446..277db64704f 100644
  	auto aggregate_type = deserializer.ReadProperty<AggregateType>(203, "aggregate_type");
  	auto filter =
  	    deserializer.ReadPropertyWithExplicitDefault<unique_ptr<Expression>>(204, "filter", unique_ptr<Expression>());
-@@ -156,6 +183,10 @@ unique_ptr<Expression> BoundAggregateExpression::Deserialize(Deserializer &deser
+@@ -162,6 +189,10 @@ unique_ptr<Expression> BoundAggregateExpression::Deserialize(Deserializer &deser
  		}
  		ExportAggregateFunction::SetStateExport(*result, return_type);
  	} else if (result->return_type != return_type) {
@@ -10059,10 +10478,10 @@ index f98bd5d4446..277db64704f 100644
  		auto &context = deserializer.Get<ClientContext &>();
  		return BoundCastExpression::AddCastToType(context, std::move(result), return_type);
 diff --git a/src/planner/expression/bound_function_expression.cpp b/src/planner/expression/bound_function_expression.cpp
-index 07d90bcb79b..ef48f58c736 100644
+index 0e4e9cdcc84..3a353bde846 100644
 --- a/src/planner/expression/bound_function_expression.cpp
 +++ b/src/planner/expression/bound_function_expression.cpp
-@@ -214,7 +214,7 @@ unique_ptr<Expression> BoundFunctionExpression::Deserialize(Deserializer &deseri
+@@ -220,7 +220,7 @@ unique_ptr<Expression> BoundFunctionExpression::Deserialize(Deserializer &deseri
  
  	RestoreErasedLambdaChild(entry.first, entry.second.get(), children);
  
@@ -10071,7 +10490,7 @@ index 07d90bcb79b..ef48f58c736 100644
  		// bind the function expression
  		auto &context = deserializer.Get<ClientContext &>();
  		auto bind_input = FunctionBindExpressionInput(context, entry.first, entry.second, children);
-@@ -232,6 +232,10 @@ unique_ptr<Expression> BoundFunctionExpression::Deserialize(Deserializer &deseri
+@@ -238,6 +238,10 @@ unique_ptr<Expression> BoundFunctionExpression::Deserialize(Deserializer &deseri
  	    make_uniq<BoundFunctionExpression>(std::move(entry.first), std::move(children), std::move(entry.second));
  	result->is_operator = is_operator;
  	if (result->return_type != return_type) {
@@ -10111,7 +10530,7 @@ index 1771cc97711..5244ddde7fb 100644
  		auto entry = FunctionSerializer::Deserialize<BoundWindowFunction, WindowFunctionCatalogEntry>(
  		    deserializer, CatalogType::WINDOW_FUNCTION_ENTRY, children, return_type);
 diff --git a/src/planner/filter/table_filter_dynamic_function.cpp b/src/planner/filter/table_filter_dynamic_function.cpp
-index 13e56d61d37..e78a382f8ef 100644
+index 4b0a0cbf8fd..a26227e9940 100644
 --- a/src/planner/filter/table_filter_dynamic_function.cpp
 +++ b/src/planner/filter/table_filter_dynamic_function.cpp
 @@ -10,6 +10,7 @@
@@ -10122,7 +10541,7 @@ index 13e56d61d37..e78a382f8ef 100644
  #include "duckdb/planner/expression/bound_function_expression.hpp"
  #include "duckdb/planner/expression/bound_comparison_expression.hpp"
  #include "duckdb/planner/expression/bound_constant_expression.hpp"
-@@ -20,6 +21,49 @@ DynamicFilterData::DynamicFilterData(ExpressionType comparison_type_p, Value con
+@@ -20,6 +21,62 @@ DynamicFilterData::DynamicFilterData(ExpressionType comparison_type_p, Value con
      : comparison_type(comparison_type_p), constant(std::move(constant_p)) {
  }
  
@@ -10136,6 +10555,7 @@ index 13e56d61d37..e78a382f8ef 100644
 +		serializer.WriteProperty(100, "id", optional_idx());
 +		return;
 +	}
++	annotated_shared_lock<annotated_shared_mutex> guard(data->lock);
 +	if (data->initialized) {
 +		throw NotImplementedException("Dynamic filter data holds runtime state");
 +	}
@@ -10160,6 +10580,18 @@ index 13e56d61d37..e78a382f8ef 100644
 +	auto &filters = strict->dynamic_filters;
 +	if (id == filters.size()) {
 +		auto comparison_type = deserializer.ReadProperty<ExpressionType>(101, "comparison_type");
++		switch (comparison_type) {
++		case ExpressionType::COMPARE_EQUAL:
++		case ExpressionType::COMPARE_NOTEQUAL:
++		case ExpressionType::COMPARE_GREATERTHAN:
++		case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
++		case ExpressionType::COMPARE_LESSTHAN:
++		case ExpressionType::COMPARE_LESSTHANOREQUALTO:
++			break;
++		default:
++			throw SerializationException("Invalid comparison type %s for DynamicFilterData",
++			                             EnumUtil::ToString(comparison_type));
++		}
 +		auto constant = deserializer.ReadProperty<Value>(102, "constant");
 +		filters.push_back(make_shared_ptr<DynamicFilterData>(comparison_type, std::move(constant)));
 +	}
@@ -10170,10 +10602,10 @@ index 13e56d61d37..e78a382f8ef 100644
 +}
 +
  unique_ptr<Expression> DynamicFilterData::ToExpression(const Expression &column) const {
+ 	annotated_shared_lock<annotated_shared_mutex> guard(lock);
  	return BoundComparisonExpression::Create(comparison_type, column.Copy(),
- 	                                         make_uniq<BoundConstantExpression>(constant));
 diff --git a/src/planner/filter/table_filter_functions.cpp b/src/planner/filter/table_filter_functions.cpp
-index a4237539e27..d4e638f16f4 100644
+index 8566b503dea..96287f1dfd2 100644
 --- a/src/planner/filter/table_filter_functions.cpp
 +++ b/src/planner/filter/table_filter_functions.cpp
 @@ -10,6 +10,7 @@
@@ -10263,12 +10695,12 @@ index a4237539e27..d4e638f16f4 100644
 +	}
  	auto key_type = function.GetArguments().empty() ? LogicalType::ANY : function.GetArguments()[0];
  	if (function.GetName() == BloomFilterScalarFun::NAME) {
- 		return make_uniq<BloomFilterFunctionData>(nullptr, false, string(), key_type, 0.0f, idx_t(0));
+ 		return make_uniq<BloomFilterFunctionData>(shared_ptr<const BloomFilter>(), false, string(), key_type, 0.0f,
 diff --git a/src/planner/operator/logical_get.cpp b/src/planner/operator/logical_get.cpp
-index c840296a13f..f53e6c6a54f 100644
+index 2ca48ea25a1..2f3f3c8194f 100644
 --- a/src/planner/operator/logical_get.cpp
 +++ b/src/planner/operator/logical_get.cpp
-@@ -351,8 +351,9 @@ void LogicalGet::Serialize(Serializer &serializer) const {
+@@ -350,8 +350,9 @@ void LogicalGet::Serialize(Serializer &serializer) const {
  	/* [Deleted] (vector<column_t>) "column_ids" */
  	serializer.WriteProperty(204, "projection_ids", projection_ids);
  	serializer.WriteProperty(205, "table_filters", table_filters);
@@ -10281,7 +10713,7 @@ index c840296a13f..f53e6c6a54f 100644
  		serializer.WriteProperty(207, "named_parameters", named_parameters);
  		serializer.WriteProperty(208, "input_table_types", input_table_types);
 diff --git a/src/storage/serialization/serialize_nodes.cpp b/src/storage/serialization/serialize_nodes.cpp
-index 07759010f02..96b11707ed6 100644
+index 83c94fd3dbe..25b66e5837a 100644
 --- a/src/storage/serialization/serialize_nodes.cpp
 +++ b/src/storage/serialization/serialize_nodes.cpp
 @@ -32,6 +32,7 @@
@@ -10410,55 +10842,11 @@ index 07759010f02..96b11707ed6 100644
  void CaseCheck::Serialize(Serializer &serializer) const {
  	serializer.WritePropertyWithDefault<unique_ptr<ParsedExpression>>(100, "when_expr", when_expr);
  	serializer.WritePropertyWithDefault<unique_ptr<ParsedExpression>>(101, "then_expr", then_expr);
-@@ -466,6 +578,12 @@ void MultiFileOptions::Serialize(Serializer &serializer) const {
- 	serializer.WritePropertyWithDefault<vector<MultiFileColumnDefinition>>(110, "schema", schema);
- 	serializer.WritePropertyWithDefault<bool>(111, "file_row_number", file_row_number);
- 	serializer.WriteProperty<Value>(112, "column_statistics", column_statistics);
-+	if (serializer.ShouldSerialize(StorageVersion::V2_0_0)) {
-+		serializer.WritePropertyWithDefault<MultiFileColumnMappingMode>(113, "mapping", mapping, MultiFileColumnMappingMode::BY_NAME);
-+	}
-+	if (serializer.ShouldSerialize(StorageVersion::V2_0_0)) {
-+		serializer.WritePropertyWithDefault<case_insensitive_map_t<Value>>(114, "custom_options", custom_options);
-+	}
- }
- 
- MultiFileOptions MultiFileOptions::Deserialize(Deserializer &deserializer) {
-@@ -483,6 +601,8 @@ MultiFileOptions MultiFileOptions::Deserialize(Deserializer &deserializer) {
- 	deserializer.ReadPropertyWithDefault<vector<MultiFileColumnDefinition>>(110, "schema", result.schema);
- 	deserializer.ReadPropertyWithDefault<bool>(111, "file_row_number", result.file_row_number);
- 	deserializer.ReadProperty<Value>(112, "column_statistics", result.column_statistics);
-+	deserializer.ReadPropertyWithExplicitDefault<MultiFileColumnMappingMode>(113, "mapping", result.mapping, MultiFileColumnMappingMode::BY_NAME);
-+	deserializer.ReadPropertyWithDefault<case_insensitive_map_t<Value>>(114, "custom_options", result.custom_options);
- 	return result;
- }
- 
-@@ -490,6 +610,12 @@ void MultiFileReaderBindData::Serialize(Serializer &serializer) const {
- 	serializer.WriteProperty<optional_idx>(100, "filename_idx", filename_idx);
- 	serializer.WritePropertyWithDefault<vector<HivePartitioningIndex>>(101, "hive_partitioning_indexes", hive_partitioning_indexes);
- 	serializer.WriteProperty<optional_idx>(102, "file_row_number_idx", file_row_number_idx);
-+	if (serializer.ShouldSerialize(StorageVersion::V2_0_0)) {
-+		serializer.WritePropertyWithDefault<vector<MultiFileColumnDefinition>>(103, "schema", schema);
-+	}
-+	if (serializer.ShouldSerialize(StorageVersion::V2_0_0)) {
-+		serializer.WritePropertyWithDefault<MultiFileColumnMappingMode>(104, "mapping", mapping, MultiFileColumnMappingMode::BY_NAME);
-+	}
- }
- 
- MultiFileReaderBindData MultiFileReaderBindData::Deserialize(Deserializer &deserializer) {
-@@ -497,6 +623,8 @@ MultiFileReaderBindData MultiFileReaderBindData::Deserialize(Deserializer &deser
- 	deserializer.ReadProperty<optional_idx>(100, "filename_idx", result.filename_idx);
- 	deserializer.ReadPropertyWithDefault<vector<HivePartitioningIndex>>(101, "hive_partitioning_indexes", result.hive_partitioning_indexes);
- 	deserializer.ReadProperty<optional_idx>(102, "file_row_number_idx", result.file_row_number_idx);
-+	deserializer.ReadPropertyWithDefault<vector<MultiFileColumnDefinition>>(103, "schema", result.schema);
-+	deserializer.ReadPropertyWithExplicitDefault<MultiFileColumnMappingMode>(104, "mapping", result.mapping, MultiFileColumnMappingMode::BY_NAME);
- 	return result;
- }
- 
 diff --git a/test/api/CMakeLists.txt b/test/api/CMakeLists.txt
-index 9e1fe9951b0..63d2d734405 100644
+index a89e01dda43..bce5b8c0e80 100644
 --- a/test/api/CMakeLists.txt
 +++ b/test/api/CMakeLists.txt
-@@ -37,6 +37,7 @@ set(TEST_API_OBJECTS
+@@ -49,6 +49,7 @@ set(TEST_API_OBJECTS
      test_reset.cpp
      test_get_table_names.cpp
      test_prepared_api.cpp
@@ -10468,10 +10856,10 @@ index 9e1fe9951b0..63d2d734405 100644
      test_lifecycle_hooks.cpp
 diff --git a/test/api/test_physical_plan_codec.cpp b/test/api/test_physical_plan_codec.cpp
 new file mode 100644
-index 00000000000..751edf76714
+index 00000000000..49dab23fb3b
 --- /dev/null
 +++ b/test/api/test_physical_plan_codec.cpp
-@@ -0,0 +1,850 @@
+@@ -0,0 +1,862 @@
 +#include "catch.hpp"
 +#include "test_config.hpp"
 +#include "test_helpers.hpp"
@@ -10787,11 +11175,23 @@ index 00000000000..751edf76714
 +	     "SELECT a, (SELECT max(k) FROM u WHERE u.g = t.b AND u.k < t.a) FROM t WHERE a < 50"},
 +	    {"delim_join_as_cte", "false",
 +	     "SELECT * FROM u, LATERAL (SELECT a FROM t WHERE t.b = u.g AND t.a > u.k) s WHERE u.k < 3"},
++	    {"delim_join_as_cte", "false", "SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.g = t.b AND u.k < t.a)"},
 +	    "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 10) SELECT * FROM r",
 +	    "WITH RECURSIVE r(k, v) USING KEY (k) AS (SELECT i, 0 FROM range(100) r(i) UNION ALL SELECT n.k, r.v + 1 "
 +	    "FROM r n JOIN recurring.r r USING (k) WHERE n.v < 3) SELECT * FROM r",
 +	    "WITH RECURSIVE r(n, v) USING KEY (n) AS (SELECT 1, 1 UNION SELECT r.n + 1, (SELECT max(v) FROM recurring.r) "
 +	    "FROM r WHERE r.n < 5) SELECT * FROM r",
++	    // v2.0.1 functions and error-mode restorations
++	    "SELECT fmod(a::DOUBLE, 3.0), decimal_division((a / 10)::DECIMAL(10,2), (b + 1)::DECIMAL(5,2)), +((a / "
++	    "10)::DECIMAL(10,2)) FROM t WHERE a < 20",
++	    "SELECT repeat(c, 2), regexp_replace(c, 'v', 'w'), regexp_extract(c, '([0-9]+)', 1) FROM t WHERE a < 20",
++	    "SELECT list_distinct([a, b, a]), list_unique([a, b, a]), array_distance(array_value(a::FLOAT, b::FLOAT), "
++	    "array_value(1.0::FLOAT, 2.0::FLOAT)) FROM t WHERE a < 20",
++	    "SELECT timezone('UTC', TIMESTAMP '2025-01-01 00:00:00' + to_days(b::INT)), make_timestamptz(2025, 1, 1 + b, "
++	    "0, 0, 0.0, 'UTC'), icu_sort_key(c, 'en') FROM t WHERE a < 20",
++	    "SELECT * FROM range(TIMESTAMPTZ '2025-01-01 00:00:00+00', TIMESTAMPTZ '2025-01-04 00:00:00+00', INTERVAL 1 "
++	    "DAY)",
++	    "SELECT arg_min((a / 10)::DECIMAL(10,2), b) FROM t",
 +	    // the vectors that a verification operator produces
 +	    {"debug_verify_vector", "'constant_operator'", "SELECT a, c FROM t WHERE b = 1"},
 +	};
@@ -11343,12 +11743,12 @@ index 00000000000..096da53e6bc
 +  ]
 +}
 diff --git a/test/configs/verify_serializer.json b/test/configs/verify_serializer.json
-index c30bfd5a5d7..5bf3841c8e7 100644
+index 61c67d494f7..37bbfb74cb6 100644
 --- a/test/configs/verify_serializer.json
 +++ b/test/configs/verify_serializer.json
-@@ -15,6 +15,20 @@
+@@ -21,6 +21,20 @@
        "paths": [
-         "test/extension/test_extensible_filter.test"
+         "test/sql/cte/materialized/cte_buffered_consumer_cycle_demotion.test"
        ]
 +    },
 +    {

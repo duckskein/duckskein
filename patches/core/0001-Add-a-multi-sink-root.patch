@@ -27,10 +27,10 @@ Seam-Upstream: none
 Seam-Removal: upstream provides a multi-sink root operator
 
 diff --git a/src/common/enum_util.cpp b/src/common/enum_util.cpp
-index c8bac2a28e4..059c8c86033 100644
+index d1acd525cdf..5ac23e37dc9 100644
 --- a/src/common/enum_util.cpp
 +++ b/src/common/enum_util.cpp
-@@ -3641,6 +3641,7 @@ const StringUtil::EnumStringLiteral *GetLogicalOperatorTypeValues() {
+@@ -3666,6 +3666,7 @@ const StringUtil::EnumStringLiteral *GetLogicalOperatorTypeValues() {
  		{ static_cast<uint32_t>(LogicalOperatorType::LOGICAL_PIVOT), "LOGICAL_PIVOT" },
  		{ static_cast<uint32_t>(LogicalOperatorType::LOGICAL_COPY_DATABASE), "LOGICAL_COPY_DATABASE" },
  		{ static_cast<uint32_t>(LogicalOperatorType::LOGICAL_SECURE_VIEW), "LOGICAL_SECURE_VIEW" },
@@ -38,7 +38,7 @@ index c8bac2a28e4..059c8c86033 100644
  		{ static_cast<uint32_t>(LogicalOperatorType::LOGICAL_GET), "LOGICAL_GET" },
  		{ static_cast<uint32_t>(LogicalOperatorType::LOGICAL_CHUNK_GET), "LOGICAL_CHUNK_GET" },
  		{ static_cast<uint32_t>(LogicalOperatorType::LOGICAL_DELIM_GET), "LOGICAL_DELIM_GET" },
-@@ -3700,12 +3701,12 @@ const StringUtil::EnumStringLiteral *GetLogicalOperatorTypeValues() {
+@@ -3725,12 +3726,12 @@ const StringUtil::EnumStringLiteral *GetLogicalOperatorTypeValues() {
  
  template<>
  const char* EnumUtil::ToChars<LogicalOperatorType>(LogicalOperatorType value) {
@@ -53,7 +53,7 @@ index c8bac2a28e4..059c8c86033 100644
  }
  
  const StringUtil::EnumStringLiteral *GetLogicalPlanVerificationIssueCodeValues() {
-@@ -4788,19 +4789,20 @@ const StringUtil::EnumStringLiteral *GetPhysicalOperatorTypeValues() {
+@@ -4815,19 +4816,20 @@ const StringUtil::EnumStringLiteral *GetPhysicalOperatorTypeValues() {
  		{ static_cast<uint32_t>(PhysicalOperatorType::CREATE_SECRET), "CREATE_SECRET" },
  		{ static_cast<uint32_t>(PhysicalOperatorType::RECURSIVE_KEY_JOIN), "RECURSIVE_KEY_JOIN" },
  		{ static_cast<uint32_t>(PhysicalOperatorType::SECURE_VIEW), "SECURE_VIEW" },
@@ -117,10 +117,10 @@ index c93698b02fa..d573b295304 100644
    physical_streaming_sample.cpp
 diff --git a/src/execution/operator/helper/physical_multi_sink_root.cpp b/src/execution/operator/helper/physical_multi_sink_root.cpp
 new file mode 100644
-index 00000000000..4b38525b6d9
+index 00000000000..526c126d909
 --- /dev/null
 +++ b/src/execution/operator/helper/physical_multi_sink_root.cpp
-@@ -0,0 +1,47 @@
+@@ -0,0 +1,63 @@
 +#include "duckdb/execution/operator/helper/physical_multi_sink_root.hpp"
 +
 +#include "duckdb/parallel/meta_pipeline.hpp"
@@ -134,7 +134,7 @@ index 00000000000..4b38525b6d9
 +}
 +
 +bool PhysicalMultiSinkRoot::IsSubtreeSink(const PhysicalOperator &op) {
-+	return op.IsSink() && op.children.size() == 1;
++	return op.SupportsMultiSinkSubtree();
 +}
 +
 +SourceResultType PhysicalMultiSinkRoot::GetDataInternal(ExecutionContext &context, DataChunk &chunk,
@@ -144,6 +144,9 @@ index 00000000000..4b38525b6d9
 +
 +vector<const_reference<PhysicalOperator>> PhysicalMultiSinkRoot::GetSources() const {
 +	if (has_result) {
++		if (children.empty()) {
++			throw InternalException("PhysicalMultiSinkRoot with has_result requires a result subtree child");
++		}
 +		return children[0].get().GetSources();
 +	}
 +	return {*this};
@@ -151,6 +154,9 @@ index 00000000000..4b38525b6d9
 +
 +void PhysicalMultiSinkRoot::BuildPipelines(Pipeline &current, MetaPipeline &meta_pipeline) {
 +	op_state.reset();
++	if (children.empty()) {
++		throw InternalException("PhysicalMultiSinkRoot requires at least one subtree child");
++	}
 +	if (has_result) {
 +		children[0].get().BuildPipelines(current, meta_pipeline);
 +	} else {
@@ -159,12 +165,22 @@ index 00000000000..4b38525b6d9
 +	// every sink subtree is a child MetaPipeline that depends on no other subtree, and no other subtree depends on it
 +	for (idx_t child_idx = has_result ? 1 : 0; child_idx < children.size(); child_idx++) {
 +		auto &sink = children[child_idx].get();
-+		D_ASSERT(IsSubtreeSink(sink));
++		if (!IsSubtreeSink(sink)) {
++			throw InternalException("Sink subtree child %llu of PhysicalMultiSinkRoot must be a supported "
++			                        "single-child sink (got %s)",
++			                        child_idx, PhysicalOperatorToString(sink.type));
++		}
 +		sink.sink_state.reset();
 +		auto &child_meta_pipeline = meta_pipeline.CreateChildMetaPipeline(current, sink, MetaPipelineType::REGULAR,
 +		                                                                  MetaPipelineDependencyMode::NO_DEPENDENCY);
 +		child_meta_pipeline.Build(sink.children[0]);
 +	}
++}
++
++InsertionOrderPreservingMap<string> PhysicalMultiSinkRoot::ParamsToString() const {
++	InsertionOrderPreservingMap<string> result;
++	result["Has Result"] = has_result ? "true" : "false";
++	return result;
 +}
 +
 +} // namespace duckdb
@@ -181,14 +197,17 @@ index c6a87e8752b..0e57d78966c 100644
    plan_alter.cpp
    plan_attach.cpp
 diff --git a/src/execution/physical_plan/plan_insert.cpp b/src/execution/physical_plan/plan_insert.cpp
-index 2846c5d4bf6..7546188f706 100644
+index 2846c5d4bf6..821e2df3e88 100644
 --- a/src/execution/physical_plan/plan_insert.cpp
 +++ b/src/execution/physical_plan/plan_insert.cpp
-@@ -18,6 +18,10 @@ OrderPreservationType PhysicalPlanGenerator::OrderPreservationRecursive(Physical
+@@ -18,6 +18,13 @@ OrderPreservationType PhysicalPlanGenerator::OrderPreservationRecursive(Physical
  	if (op.IsSource()) {
  		return op.SourceOrder();
  	}
 +	if (op.type == PhysicalOperatorType::MULTI_SINK_ROOT) {
++		if (op.children.empty()) {
++			return OrderPreservationType::NO_ORDER;
++		}
 +		// only the result subtree produces rows
 +		return OrderPreservationRecursive(op.children[0]);
 +	}
@@ -267,10 +286,10 @@ index 8a0fa86e46d..727ed5b5a75 100644
  string PhysicalOperatorToString(PhysicalOperatorType type);
 diff --git a/src/include/duckdb/execution/operator/helper/physical_multi_sink_root.hpp b/src/include/duckdb/execution/operator/helper/physical_multi_sink_root.hpp
 new file mode 100644
-index 00000000000..99598f28ac4
+index 00000000000..58e661adabc
 --- /dev/null
 +++ b/src/include/duckdb/execution/operator/helper/physical_multi_sink_root.hpp
-@@ -0,0 +1,44 @@
+@@ -0,0 +1,48 @@
 +//===----------------------------------------------------------------------===//
 +//                         DuckDB
 +//
@@ -300,7 +319,7 @@ index 00000000000..99598f28ac4
 +	bool has_result;
 +
 +public:
-+	//! Whether an operator can be the root of a sink subtree: a sink that reads one child
++	//! Whether an operator can be the root of a sink subtree: a standard single-child sink
 +	static bool IsSubtreeSink(const PhysicalOperator &op);
 +
 +	// Source interface, used without a result subtree
@@ -309,12 +328,74 @@ index 00000000000..99598f28ac4
 +	bool IsSource() const override {
 +		return !has_result;
 +	}
++	OrderPreservationType SourceOrder() const override {
++		return OrderPreservationType::NO_ORDER;
++	}
 +
 +	vector<const_reference<PhysicalOperator>> GetSources() const override;
 +	void BuildPipelines(Pipeline &current, MetaPipeline &meta_pipeline) override;
++	InsertionOrderPreservingMap<string> ParamsToString() const override;
 +};
 +
 +} // namespace duckdb
+diff --git a/src/include/duckdb/execution/operator/helper/physical_result_collector.hpp b/src/include/duckdb/execution/operator/helper/physical_result_collector.hpp
+index 68cf0f7ee6e..e35a732a579 100644
+--- a/src/include/duckdb/execution/operator/helper/physical_result_collector.hpp
++++ b/src/include/duckdb/execution/operator/helper/physical_result_collector.hpp
+@@ -39,6 +39,9 @@ public:
+ 	bool IsSink() const override {
+ 		return true;
+ 	}
++	bool SupportsMultiSinkSubtree() const override {
++		return false;
++	}
+ 
+ public:
+ 	vector<const_reference<PhysicalOperator>> GetChildren() const override;
+diff --git a/src/include/duckdb/execution/operator/persistent/physical_export.hpp b/src/include/duckdb/execution/operator/persistent/physical_export.hpp
+index 1268829b223..607f6f4c8e3 100644
+--- a/src/include/duckdb/execution/operator/persistent/physical_export.hpp
++++ b/src/include/duckdb/execution/operator/persistent/physical_export.hpp
+@@ -69,6 +69,9 @@ public:
+ 	bool IsSink() const override {
+ 		return true;
+ 	}
++	bool SupportsMultiSinkSubtree() const override {
++		return false;
++	}
+ 
+ public:
+ 	void BuildPipelines(Pipeline &current, MetaPipeline &meta_pipeline) override;
+diff --git a/src/include/duckdb/execution/operator/persistent/physical_merge_into.hpp b/src/include/duckdb/execution/operator/persistent/physical_merge_into.hpp
+index bcbafe214e1..3fc772511ea 100644
+--- a/src/include/duckdb/execution/operator/persistent/physical_merge_into.hpp
++++ b/src/include/duckdb/execution/operator/persistent/physical_merge_into.hpp
+@@ -140,6 +140,9 @@ public:
+ 	bool IsSink() const override {
+ 		return true;
+ 	}
++	bool SupportsMultiSinkSubtree() const override {
++		return false;
++	}
+ 	bool ParallelSink() const override {
+ 		return parallel;
+ 	}
+diff --git a/src/include/duckdb/execution/physical_operator.hpp b/src/include/duckdb/execution/physical_operator.hpp
+index 7db1c509fce..fca67397fc0 100644
+--- a/src/include/duckdb/execution/physical_operator.hpp
++++ b/src/include/duckdb/execution/physical_operator.hpp
+@@ -236,6 +236,11 @@ public:
+ 	virtual bool IsSink() const {
+ 		return false;
+ 	}
++	//! Whether this operator can serve as the root of an independent sink subtree under PhysicalMultiSinkRoot.
++	//! Operators that override BuildPipelines with custom multi-pipeline wiring (e.g. MERGE INTO) must return false.
++	virtual bool SupportsMultiSinkSubtree() const {
++		return IsSink() && children.size() == 1;
++	}
+ 
+ 	virtual bool ParallelSink() const {
+ 		return false;
 diff --git a/src/include/duckdb/execution/physical_plan_generator.hpp b/src/include/duckdb/execution/physical_plan_generator.hpp
 index efccfac14fd..a87a9e31677 100644
 --- a/src/include/duckdb/execution/physical_plan_generator.hpp
@@ -420,11 +501,13 @@ index d2a351c23c4..1d42206c4de 100644
    logical_pragma.cpp
 diff --git a/src/planner/operator/logical_multi_sink_root.cpp b/src/planner/operator/logical_multi_sink_root.cpp
 new file mode 100644
-index 00000000000..495bb39e294
+index 00000000000..7475e0c66f5
 --- /dev/null
 +++ b/src/planner/operator/logical_multi_sink_root.cpp
-@@ -0,0 +1,22 @@
+@@ -0,0 +1,32 @@
 +#include "duckdb/planner/operator/logical_multi_sink_root.hpp"
++
++#include "duckdb/common/exception.hpp"
 +
 +namespace duckdb {
 +
@@ -436,34 +519,42 @@ index 00000000000..495bb39e294
 +	if (!has_result) {
 +		return {};
 +	}
++	if (children.empty()) {
++		throw InternalException("LogicalMultiSinkRoot with has_result requires a result subtree child");
++	}
 +	return children[0]->GetColumnBindings();
 +}
 +
 +void LogicalMultiSinkRoot::ResolveTypes() {
-+	if (has_result) {
-+		types = children[0]->types;
++	if (!has_result) {
++		types.clear();
++		return;
 +	}
++	if (children.empty()) {
++		throw InternalException("LogicalMultiSinkRoot with has_result requires a result subtree child");
++	}
++	types = children[0]->types;
 +}
 +
 +} // namespace duckdb
 diff --git a/test/api/CMakeLists.txt b/test/api/CMakeLists.txt
-index f823e902ede..9e1fe9951b0 100644
+index 777a56fe732..a89e01dda43 100644
 --- a/test/api/CMakeLists.txt
 +++ b/test/api/CMakeLists.txt
-@@ -28,6 +28,7 @@ set(TEST_API_OBJECTS
-     test_extension_setting_autoload.cpp
+@@ -40,6 +40,7 @@ set(TEST_API_OBJECTS
      test_instance_cache.cpp
      test_metadata_pin_race.cpp
+     test_metadata_chain_old_readers.cpp
 +    test_multi_sink_root.cpp
      test_storage_extension_alias.cpp
      test_storage_extension_remote_path.cpp
      test_static_database_callback.cpp
 diff --git a/test/api/test_multi_sink_root.cpp b/test/api/test_multi_sink_root.cpp
 new file mode 100644
-index 00000000000..b101b4f0748
+index 00000000000..a304c580766
 --- /dev/null
 +++ b/test/api/test_multi_sink_root.cpp
-@@ -0,0 +1,149 @@
+@@ -0,0 +1,208 @@
 +#include "catch.hpp"
 +#include "test_helpers.hpp"
 +
@@ -611,5 +702,64 @@ index 00000000000..b101b4f0748
 +	}
 +	SECTION("without a result subtree") {
 +		TestMultiSinkRoot(con, {copy_first, copy_second}, false, check);
++	}
++	SECTION("single-child degenerate roots") {
++		auto third = TestCreatePath("multi_sink_root_third.csv");
++		const string copy_third = "COPY (SELECT count(*) AS n FROM u) TO '" + third + "'";
++		const string check_third = "SELECT (SELECT n FROM '" + third + "') = 1000";
++		TestMultiSinkRoot(con, {"SELECT g, count(*) FROM t GROUP BY g ORDER BY g"}, true, "SELECT true");
++		TestMultiSinkRoot(con, {copy_third}, false, check_third);
++	}
++	SECTION("order preservation and ParamsToString") {
++		auto &context = *con.context;
++		REQUIRE_NO_FAIL(con.Query("BEGIN"));
++		auto ordered_with_unordered_sink = PlanRoot(context, {"SELECT i FROM u ORDER BY i", copy_first}, true);
++		auto ordered_plan = PhysicalPlanGenerator(context).Plan(std::move(ordered_with_unordered_sink));
++		REQUIRE(PhysicalPlanGenerator::OrderPreservationRecursive(ordered_plan->Root()) ==
++		        OrderPreservationType::FIXED_ORDER);
++		REQUIRE(ordered_plan->Root().ParamsToString()["Has Result"] == "true");
++
++		auto sink_only = PlanRoot(context, {copy_first}, false);
++		auto sink_only_plan = PhysicalPlanGenerator(context).Plan(std::move(sink_only));
++		REQUIRE(PhysicalPlanGenerator::OrderPreservationRecursive(sink_only_plan->Root()) ==
++		        OrderPreservationType::NO_ORDER);
++		REQUIRE(sink_only_plan->Root().ParamsToString()["Has Result"] == "false");
++		REQUIRE_NO_FAIL(con.Query("COMMIT"));
++	}
++	SECTION("invalid subtrees and custom-BuildPipelines sinks are rejected") {
++		auto &context = *con.context;
++		REQUIRE_NO_FAIL(con.Query("CREATE TABLE merge_target (k INT, v INT)"));
++		REQUIRE_NO_FAIL(con.Query("BEGIN"));
++		// 0 children rejected
++		auto empty_root = make_uniq<LogicalMultiSinkRoot>(true);
++		REQUIRE_THROWS_AS(empty_root->GetColumnBindings(), InternalException);
++		REQUIRE_THROWS_AS(empty_root->ResolveOperatorTypes(), InternalException);
++		REQUIRE_THROWS_AS(PhysicalPlanGenerator(context).Plan(std::move(empty_root)), InternalException);
++		// non-sink child rejected as sink subtree
++		REQUIRE_THROWS_AS(PhysicalPlanGenerator(context).Plan(PlanRoot(context, {"SELECT i FROM u"}, false)),
++		                  InternalException);
++		// 2-child sink (hash join) rejected as sink subtree
++		REQUIRE_THROWS_AS(
++		    PhysicalPlanGenerator(context).Plan(PlanRoot(context, {"SELECT t.i FROM t JOIN u USING (i)"}, false)),
++		    InternalException);
++		// 1-child sink with custom BuildPipelines (MERGE INTO) rejected as sink subtree
++		const string merge_sql = "MERGE INTO merge_target USING (SELECT 1 AS k, 2 AS v) s ON merge_target.k = s.k "
++		                         "WHEN MATCHED THEN UPDATE SET v = s.v WHEN NOT MATCHED THEN INSERT VALUES (s.k, s.v)";
++		REQUIRE_THROWS_AS(PhysicalPlanGenerator(context).Plan(PlanRoot(context, {merge_sql}, false)),
++		                  InternalException);
++		REQUIRE_NO_FAIL(con.Query("COMMIT"));
++	}
++	SECTION("error in one sink subtree propagates cleanly") {
++		auto &context = *con.context;
++		auto ok_out = TestCreatePath("multi_sink_root_ok_err.csv");
++		const string copy_ok = "COPY (SELECT i FROM u) TO '" + ok_out + "'";
++		const string copy_fail = "COPY (SELECT 1 // (i - i) FROM u) TO '" + TestCreatePath("multi_sink_err.csv") + "'";
++		REQUIRE_NO_FAIL(con.Query("SET debug_disable_optimizer = true"));
++		REQUIRE_NO_FAIL(con.Query("BEGIN"));
++		auto root = PlanRoot(context, {copy_ok, copy_fail}, false);
++		auto res = con.Query(make_uniq<LogicalPlanStatement>(std::move(root)));
++		REQUIRE_NO_FAIL(con.Query("ROLLBACK"));
++		REQUIRE_NO_FAIL(con.Query("RESET debug_disable_optimizer"));
++		REQUIRE(res->HasError());
 +	}
 +}

@@ -11,7 +11,7 @@ checkout: `../duckdb/duckskein_design/` (Chinese) and `../duckdb/duckskein_desig
 
 | Path | Purpose |
 | --- | --- |
-| `third_party/duckdb` | submodule on the fork branch `duckskein/core-v2.0-cyanoptera-d8b295d88e3`: upstream `v2.0-cyanoptera` at `d8b295d88e3` plus one commit per Core seam (18 §2.2) |
+| `third_party/duckdb` | submodule on the fork branch `duckskein/core-v2.0.1`: upstream `v2.0.1` at `8d78114e90a` plus one commit per Core seam (18 §2.2) |
 | `third_party/duckdb-python` | submodule pinned to an upstream duckdb-python commit; the Compute Build wheel is built from it (18 §2.5) |
 | `third_party/extension-ci-tools` | DuckDB's out-of-tree extension build scripts, included by the Makefile (18 §2.6) |
 | `src/` | the extension, one directory per subsystem (18 §2.7) |

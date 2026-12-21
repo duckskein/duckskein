@@ -23,15 +23,26 @@ def git(duckdb, *args):
 
 def read_expected(path):
     rows = []
-    for line in open(path, encoding="utf-8"):
-        line = line.rstrip("\n")
-        if not line.strip() or line.lstrip().startswith("#"):
-            continue
-        names, kind = line.split("\t")
-        if kind not in ("required", "conditional"):
-            sys.exit(f"{path}: unknown kind {kind!r}")
-        rows.append((names.split(), kind == "required"))
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.rstrip("\n")
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            names, kind = line.split("\t")
+            if kind not in ("required", "conditional"):
+                sys.exit(f"{path}: unknown kind {kind!r}")
+            rows.append((names.split(), kind == "required"))
     return rows
+
+
+def check_linear_ancestry(duckdb, base):
+    res = subprocess.run(["git", "-C", duckdb, "merge-base", "--is-ancestor", base, "HEAD"],
+                         capture_output=True, text=True)
+    if res.returncode != 0:
+        sys.exit(f"HEAD of {duckdb} is not a descendant of upstream base {base}")
+    merges = git(duckdb, "rev-list", "--merges", f"{base}..HEAD").strip()
+    if merges:
+        sys.exit(f"fork branch history must be linear; found merge commit(s): {merges.splitlines()}")
 
 
 def read_commits(duckdb, base):
@@ -50,7 +61,7 @@ def read_commits(duckdb, base):
         commits.append({
             "commit": sha,
             "patch_id": patch_id[0] if patch_id else "",
-            "seams": [s for s in seams.split("\n") if s.strip()],
+            "seams": [s.strip() for s in seams.split("\n") if s.strip()],
             "tests": " ".join(tests.split()),
             "upstream": " ".join(upstream.split()),
             "removal": " ".join(removal.split()),
@@ -58,8 +69,68 @@ def read_commits(duckdb, base):
     return commits
 
 
+def validate_commits(commits, expected):
+    expected_rows = [tuple(names) for names, _ in expected]
+    expected_names = {n for names, _ in expected for n in names}
+
+    seen = set()
+    duplicates = []
+    unexpected = []
+    untagged = []
+    for c in commits:
+        if not c["seams"]:
+            untagged.append(c["commit"])
+            continue
+        for s in c["seams"]:
+            if s not in expected_names:
+                unexpected.append(s)
+            if s in seen:
+                duplicates.append(s)
+            seen.add(s)
+
+    if unexpected or untagged or duplicates:
+        sys.exit(f"fork branch violates scripts/core_seams.txt: "
+                 f"unexpected={unexpected} untagged={untagged} duplicates={duplicates}")
+
+    # Verify commits match a subsequence of rows in core_seams.txt with complete per-row seam sets.
+    row_idx = 0
+    for c in commits:
+        commit_set = set(c["seams"])
+        matched = False
+        while row_idx < len(expected_rows):
+            row_set = set(expected_rows[row_idx])
+            if commit_set == row_set:
+                row_idx += 1
+                matched = True
+                break
+            if commit_set & row_set:
+                sys.exit(f"commit {c['commit'][:12]} has partial/mismatched seam set {sorted(commit_set)} "
+                         f"for expected row {list(expected_rows[row_idx])}")
+            row_idx += 1
+        if not matched:
+            sys.exit(f"commit {c['commit'][:12]} with seams {sorted(commit_set)} is out of order "
+                     f"relative to scripts/core_seams.txt")
+
+
 def cstr(s):
-    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    out = ['"']
+    for ch in s:
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == '"':
+            out.append('\\"')
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ord(ch) < 0x20 or ord(ch) == 0x7F:
+            out.append(f"\\x{ord(ch):02x}")
+        else:
+            out.append(ch)
+    out.append('"')
+    return "".join(out)
 
 
 def write_header(path, source_id, base_sha, base_ref, patch_set_id, commits, expected):
@@ -88,9 +159,14 @@ def write_header(path, source_id, base_sha, base_ref, patch_set_id, commits, exp
             lines.append(f"    {{{cstr(n)}, {'true' if req else 'false'}}},")
     lines += ["    {nullptr, false}};", "", "} // namespace generated", "} // namespace duckskein",
               "} // namespace duckdb", ""]
+    content = "\n".join(lines)
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            if f.read() == content:
+                return
     with open(path, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines))
+        f.write(content)
 
 
 def main():
@@ -102,35 +178,34 @@ def main():
     ap.add_argument("--json", action="store_true", help="print the manifest as JSON instead of a summary")
     args = ap.parse_args()
 
-    base_sha, base_ref = open(args.base, encoding="utf-8").read().split()[:2]
+    with open(args.base, encoding="utf-8") as f:
+        base_sha, base_ref = f.read().split()[:2]
+    check_linear_ancestry(args.duckdb, base_sha)
     source_id = git(args.duckdb, "rev-parse", "HEAD").strip()
     expected = read_expected(args.seams)
     commits = read_commits(args.duckdb, base_sha)
+    validate_commits(commits, expected)
     patch_set_id = (hashlib.sha256("\n".join(c["patch_id"] for c in commits).encode()).hexdigest()
                     if commits else "none")
 
     present = {s: c for c in commits for s in c["seams"]}
     expected_names = {n for names, _ in expected for n in names}
     missing_required = [n for names, req in expected if req for n in names if n not in present]
-    unexpected = [s for s in present if s not in expected_names]
-    untagged = [c["commit"] for c in commits if not c["seams"]]
+
+    if args.out:
+        write_header(args.out, source_id, base_sha, base_ref, patch_set_id, commits, expected)
 
     if args.json:
         print(json.dumps({
             "source_id": source_id, "upstream_base": base_sha, "upstream_ref": base_ref,
             "core_patch_set_id": patch_set_id, "commits": commits,
             "expected": [{"names": names, "required": req} for names, req in expected],
-            "missing_required": missing_required, "unexpected": unexpected, "untagged": untagged,
+            "missing_required": missing_required,
         }, indent=2))
     else:
         print(f"source {source_id[:12]} on {base_ref}@{base_sha[:12]}: {len(commits)} seam commit(s), "
               f"{len(present)}/{len(expected_names)} seam names present, "
               f"{len(missing_required)} required missing, patch set {patch_set_id[:12]}")
-    if args.out:
-        write_header(args.out, source_id, base_sha, base_ref, patch_set_id, commits, expected)
-    if unexpected or untagged:
-        sys.exit(f"fork branch has commits outside scripts/core_seams.txt: "
-                 f"unexpected={unexpected} untagged={untagged}")
 
 
 if __name__ == "__main__":

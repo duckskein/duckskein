@@ -1,9 +1,27 @@
 #include "duckskein/core_seam_manifest.hpp"
 
+#include "duckdb/common/exception.hpp"
+#include "duckdb/common/string_util.hpp"
 #include "duckskein/core_seam_manifest_generated.hpp"
+
+#include <cctype>
 
 namespace duckdb {
 namespace duckskein {
+
+static constexpr idx_t MIN_SOURCE_ID_HEX_LENGTH = 10;
+
+static bool IsValidHexId(const string &value, idx_t min_len) {
+	if (value.size() < min_len) {
+		return false;
+	}
+	for (unsigned char c : value) {
+		if (!std::isxdigit(c)) {
+			return false;
+		}
+	}
+	return true;
+}
 
 static CorePatchSet BuildCorePatchSet() {
 	CorePatchSet result;
@@ -39,6 +57,27 @@ vector<string> CorePatchSet::MissingRequiredSeams() const {
 		}
 	}
 	return missing;
+}
+
+void ValidateCoreBuild(const CorePatchSet &core, const char *running_source_id,
+                       const vector<string> &missing_required_seams) {
+	const string running = running_source_id ? string(running_source_id) : string();
+	const string expected_lower = StringUtil::Lower(core.source_id);
+	const string running_lower = StringUtil::Lower(running);
+	// DuckDB::SourceID() emits the 10-char lowercase git prefix; reject null, empty, short, or non-hex IDs.
+	const bool valid_expected = IsValidHexId(expected_lower, MIN_SOURCE_ID_HEX_LENGTH);
+	const bool valid_running =
+	    IsValidHexId(running_lower, MIN_SOURCE_ID_HEX_LENGTH) && running_lower.size() <= expected_lower.size();
+	if (!valid_expected || !valid_running || !StringUtil::StartsWith(expected_lower, running_lower)) {
+		throw InvalidInputException("UNSUPPORTED_DUCKDB_BUILD: duckskein was compiled against DuckDB %s but the "
+		                            "running library is %s (LOCAL_BINARY_ABI_MISMATCH)",
+		                            core.source_id, running.empty() ? "<unknown>" : running);
+	}
+	if (!missing_required_seams.empty()) {
+		throw InvalidInputException("UNSUPPORTED_DUCKDB_BUILD: DuckDB %s lacks %llu required Core seam(s): %s",
+		                            core.source_id, missing_required_seams.size(),
+		                            StringUtil::Join(missing_required_seams, ", "));
+	}
 }
 
 } // namespace duckskein

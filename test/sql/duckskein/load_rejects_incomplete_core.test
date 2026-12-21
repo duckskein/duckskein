@@ -5,4 +5,4 @@
 statement error
 LOAD '{BUILD_DIRECTORY}/extension/duckskein/duckskein.duckdb_extension';
 ----
-UNSUPPORTED_DUCKDB_BUILD
+required Core seam(s):
