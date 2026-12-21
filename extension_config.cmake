@@ -9,3 +9,10 @@ duckdb_extension_load(duckskein
 
 duckdb_extension_load(parquet)
 duckdb_extension_statically_link(parquet)
+
+if(DUCKSKEIN_BUILD_CPP_TESTS)
+    duckdb_extension_load(tpch)
+    duckdb_extension_statically_link(tpch)
+    duckdb_extension_load(tpcds)
+    duckdb_extension_statically_link(tpcds)
+endif()

@@ -12,6 +12,17 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 option(DUCKSKEIN_BUILD_CPP_TESTS "Build DuckSkein Catch2 C++ unit test executable" OFF)
 option(DUCKSKEIN_ENABLE_COVERAGE "Enable LLVM source-based coverage on DuckSkein targets" OFF)
 
+# Detect OpenSSL for mutual TLS (mTLS) transport (optional; falls back cleanly if absent).
+if(APPLE AND NOT DEFINED OPENSSL_ROOT_DIR)
+    foreach(_openssl_hint /opt/homebrew/opt/openssl@3 /usr/local/opt/openssl@3 /opt/homebrew/opt/openssl)
+        if(EXISTS "${_openssl_hint}")
+            set(OPENSSL_ROOT_DIR "${_openssl_hint}")
+            break()
+        endif()
+    endforeach()
+endif()
+find_package(OpenSSL QUIET)
+
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/core_seam_manifest.cmake)
 
 set(EXTENSION_SOURCES
@@ -28,7 +39,11 @@ set(EXTENSION_SOURCES
     src/runtime/query_runtime.cpp
     src/cluster/cluster_manager.cpp
     src/interface/explain_snapshot.cpp
-    src/interface/sql_interface.cpp)
+    src/interface/sql_interface.cpp
+    src/network/tcp_transport.cpp
+    src/network/worker_rpc.cpp
+    src/execution/exchange_hub.cpp
+    src/execution/distributed_executor.cpp)
 
 build_static_extension(${TARGET_NAME} ${EXTENSION_SOURCES})
 build_loadable_extension(${TARGET_NAME} " " ${EXTENSION_SOURCES})
@@ -46,6 +61,16 @@ if(TARGET duckdb_mbedtls)
     target_link_libraries(${LOADABLE_EXTENSION_NAME} duckdb_mbedtls)
 endif()
 
+if(OpenSSL_FOUND)
+    message(STATUS "duckskein: enabling OpenSSL mTLS transport (${OPENSSL_VERSION})")
+    target_compile_definitions(${EXTENSION_NAME} PUBLIC DUCKSKEIN_HAS_OPENSSL=1)
+    target_compile_definitions(${LOADABLE_EXTENSION_NAME} PRIVATE DUCKSKEIN_HAS_OPENSSL=1)
+    target_link_libraries(${EXTENSION_NAME} OpenSSL::SSL OpenSSL::Crypto)
+    target_link_libraries(${LOADABLE_EXTENSION_NAME} OpenSSL::SSL OpenSSL::Crypto)
+else()
+    message(STATUS "duckskein: OpenSSL not found; non-loopback mTLS listener/client unavailable")
+endif()
+
 if(DUCKSKEIN_ENABLE_COVERAGE)
     target_compile_options(${EXTENSION_NAME} PRIVATE -fprofile-instr-generate -fcoverage-mapping)
     target_link_options(${EXTENSION_NAME} PRIVATE -fprofile-instr-generate -fcoverage-mapping)
@@ -59,7 +84,9 @@ if(DUCKSKEIN_BUILD_CPP_TESTS)
         test/duckskein/test_plan_ir_and_statistics.cpp
         test/duckskein/test_optimizer_filter_provider.cpp
         test/duckskein/test_exchange_and_runtime.cpp
-        test/duckskein/test_cluster_and_interface.cpp)
+        test/duckskein/test_cluster_and_interface.cpp
+        test/cluster/test_network_and_rpc.cpp
+        test/cluster/test_distributed_execution.cpp)
     target_include_directories(duckskein_unittest PRIVATE
         ${DUCKSKEIN_INCLUDE_DIRS}
         ${CMAKE_CURRENT_LIST_DIR}/third_party/duckdb/third_party/catch)
@@ -71,9 +98,73 @@ if(DUCKSKEIN_BUILD_CPP_TESTS)
     if(TARGET duckdb_cpp_api)
         target_link_libraries(duckskein_unittest duckdb_cpp_api)
     endif()
+    if(OpenSSL_FOUND)
+        target_link_libraries(duckskein_unittest OpenSSL::SSL OpenSSL::Crypto)
+    endif()
+
+    # Standalone OS Worker daemon for real multi-process cluster and 3-node TPC-H tests.
+    add_executable(duckskein_worker
+        test/cluster/duckskein_worker_main.cpp)
+    target_include_directories(duckskein_worker PRIVATE ${DUCKSKEIN_INCLUDE_DIRS})
+    target_link_libraries(duckskein_worker
+        ${EXTENSION_NAME}
+        duckdb_static
+        duckdb_mbedtls)
+    link_extension_libraries(duckskein_worker "")
+    if(TARGET duckdb_cpp_api)
+        target_link_libraries(duckskein_worker duckdb_cpp_api)
+    endif()
+    if(OpenSSL_FOUND)
+        target_link_libraries(duckskein_worker OpenSSL::SSL OpenSSL::Crypto)
+    endif()
+
+    # Real 3-node multi-process TPC-H (Q01-Q22) correctness and mTLS test executable.
+    add_executable(duckskein_tpch_test
+        test/tpch/test_tpch_3node.cpp)
+    target_include_directories(duckskein_tpch_test PRIVATE
+        ${DUCKSKEIN_INCLUDE_DIRS}
+        ${CMAKE_CURRENT_LIST_DIR}/third_party/duckdb/third_party/catch)
+    target_compile_definitions(duckskein_tpch_test PRIVATE
+        DUCKSKEIN_WORKER_BIN_PATH="$<TARGET_FILE:duckskein_worker>")
+    target_link_libraries(duckskein_tpch_test
+        ${EXTENSION_NAME}
+        duckdb_static
+        duckdb_mbedtls)
+    link_extension_libraries(duckskein_tpch_test "")
+    if(TARGET duckdb_cpp_api)
+        target_link_libraries(duckskein_tpch_test duckdb_cpp_api)
+    endif()
+    if(OpenSSL_FOUND)
+        target_link_libraries(duckskein_tpch_test OpenSSL::SSL OpenSSL::Crypto)
+    endif()
+    add_dependencies(duckskein_tpch_test duckskein_worker)
+
+    # Real 3-node multi-process TPC-DS (Q01-Q99) correctness and plan optimality test executable.
+    add_executable(duckskein_tpcds_test
+        test/tpcds/test_tpcds_3node.cpp)
+    target_include_directories(duckskein_tpcds_test PRIVATE
+        ${DUCKSKEIN_INCLUDE_DIRS}
+        ${CMAKE_CURRENT_LIST_DIR}/third_party/duckdb/third_party/catch)
+    target_compile_definitions(duckskein_tpcds_test PRIVATE
+        DUCKSKEIN_WORKER_BIN_PATH="$<TARGET_FILE:duckskein_worker>")
+    target_link_libraries(duckskein_tpcds_test
+        ${EXTENSION_NAME}
+        duckdb_static
+        duckdb_mbedtls)
+    link_extension_libraries(duckskein_tpcds_test "")
+    if(TARGET duckdb_cpp_api)
+        target_link_libraries(duckskein_tpcds_test duckdb_cpp_api)
+    endif()
+    if(OpenSSL_FOUND)
+        target_link_libraries(duckskein_tpcds_test OpenSSL::SSL OpenSSL::Crypto)
+    endif()
+    add_dependencies(duckskein_tpcds_test duckskein_worker)
+
     if(DUCKSKEIN_ENABLE_COVERAGE)
-        target_compile_options(duckskein_unittest PRIVATE -fprofile-instr-generate -fcoverage-mapping)
-        target_link_options(duckskein_unittest PRIVATE -fprofile-instr-generate -fcoverage-mapping)
+        foreach(_test_target duckskein_unittest duckskein_worker duckskein_tpch_test duckskein_tpcds_test)
+            target_compile_options(${_test_target} PRIVATE -fprofile-instr-generate -fcoverage-mapping)
+            target_link_options(${_test_target} PRIVATE -fprofile-instr-generate -fcoverage-mapping)
+        endforeach()
     endif()
 endif()
 

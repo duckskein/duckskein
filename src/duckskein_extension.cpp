@@ -5,6 +5,7 @@
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckskein/core_seam_manifest.hpp"
+#include "duckskein/execution/distributed_executor.hpp"
 #include "duckskein/interface/sql_interface.hpp"
 
 namespace duckdb {
@@ -19,6 +20,7 @@ static void CheckCoreBuild() {
 static void LoadInternal(ExtensionLoader &loader) {
 	CheckCoreBuild();
 	duckskein::RegisterDuckSkeinInterface(loader);
+	duckskein::RegisterDistributedExecution(loader);
 }
 
 void DuckskeinExtension::Load(ExtensionLoader &loader) {

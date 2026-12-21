@@ -429,9 +429,27 @@ string LocalClusterManager::GenerateSessionIdLocked() {
 	return "ws-" + std::to_string(session_counter) + "-" + digest.substr(0, 12);
 }
 
+LocalClusterManager::~LocalClusterManager() {
+	worker_service_stop_fn_t stop_copy;
+	{
+		lock_guard<mutex> guard(lock);
+		stop_copy = service_stop_hook;
+	}
+	if (stop_copy) {
+		stop_copy();
+	}
+}
+
 void LocalClusterManager::SetProbeFunction(worker_probe_fn_t probe_fn) {
 	lock_guard<mutex> guard(lock);
 	custom_probe_fn = std::move(probe_fn);
+}
+
+void LocalClusterManager::SetServiceLifecycleHooks(worker_service_start_fn_t on_start,
+                                                   worker_service_stop_fn_t on_stop) {
+	lock_guard<mutex> guard(lock);
+	service_start_hook = std::move(on_start);
+	service_stop_hook = std::move(on_stop);
 }
 
 void LocalClusterManager::SetProbeCacheTtlMs(uint64_t ttl_ms) {
@@ -450,14 +468,21 @@ void LocalClusterManager::AcquireActiveWorkerQuery() {
 }
 
 void LocalClusterManager::ReleaseActiveWorkerQuery() {
-	lock_guard<mutex> guard(lock);
-	if (active_query_count > 0) {
-		active_query_count--;
+	worker_service_stop_fn_t stop_copy;
+	{
+		lock_guard<mutex> guard(lock);
+		if (active_query_count > 0) {
+			active_query_count--;
+		}
+		if (active_query_count == 0 && worker_state == WorkerServiceState::DRAINING) {
+			worker_state = WorkerServiceState::STOPPED;
+			worker_session_id.clear();
+			stop_copy = service_stop_hook;
+			drain_cv.notify_all();
+		}
 	}
-	if (active_query_count == 0 && worker_state == WorkerServiceState::DRAINING) {
-		worker_state = WorkerServiceState::STOPPED;
-		worker_session_id.clear();
-		drain_cv.notify_all();
+	if (stop_copy) {
+		stop_copy();
 	}
 }
 
@@ -513,12 +538,16 @@ WorkerServiceStatus LocalClusterManager::StartWorkerLocked(const string &endpoin
 	}
 
 	const TlsMode tls_mode = ValidateTransportSecurity(requested, settings, /*is_listener=*/true);
+	const string new_session_id = GenerateSessionIdLocked();
+	if (service_start_hook) {
+		service_start_hook(requested, settings, tls_mode, new_session_id);
+	}
 
 	local_endpoint = requested;
 	has_local_endpoint = true;
 	active_tls_mode = tls_mode;
 	worker_state = WorkerServiceState::READY;
-	worker_session_id = GenerateSessionIdLocked();
+	worker_session_id = new_session_id;
 
 	CachedWorkerHealth local_health;
 	local_health.status = WorkerAvailability::AVAILABLE;
@@ -584,6 +613,14 @@ WorkerServiceStatus LocalClusterManager::StopWorker(bool drain, uint64_t wait_ms
 	status.tls_mode = active_tls_mode;
 	status.message = (worker_state == WorkerServiceState::DRAINING) ? "Local Worker service draining active queries"
 	                                                                : "Local Worker service stopped";
+	worker_service_stop_fn_t stop_copy;
+	if (worker_state == WorkerServiceState::STOPPED) {
+		stop_copy = service_stop_hook;
+	}
+	guard.unlock();
+	if (stop_copy) {
+		stop_copy();
+	}
 	return status;
 }
 
