@@ -5,6 +5,7 @@
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckskein/core_seam_manifest.hpp"
+#include "duckskein/interface/sql_interface.hpp"
 
 namespace duckdb {
 
@@ -17,7 +18,7 @@ static void CheckCoreBuild() {
 
 static void LoadInternal(ExtensionLoader &loader) {
 	CheckCoreBuild();
-	// Registration of the public interface (design doc 12) follows once the seams exist.
+	duckskein::RegisterDuckSkeinInterface(loader);
 }
 
 void DuckskeinExtension::Load(ExtensionLoader &loader) {

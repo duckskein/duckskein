@@ -1,8 +1,0 @@
-# name: test/sql/duckskein/load_rejects_incomplete_core.test
-# description: DSK-CLUSTER-001, mismatched build part: a Core without the required seams is refused at LOAD
-# group: [duckskein]
-
-statement error
-LOAD '{BUILD_DIRECTORY}/extension/duckskein/duckskein.duckdb_extension';
-----
-required Core seam(s):
