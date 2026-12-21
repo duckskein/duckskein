@@ -32,6 +32,7 @@ set(EXTENSION_SOURCES
     src/plan_ir/plan_envelope.cpp
     src/statistics/statistics_catalog.cpp
     src/optimizer/distributed_optimizer.cpp
+    src/optimizer/hypergraph_join_order.cpp
     src/filter/runtime_filter.cpp
     src/provider/split_planner.cpp
     src/provider/write_coordinator.cpp
@@ -83,6 +84,7 @@ if(DUCKSKEIN_BUILD_CPP_TESTS)
         test/duckskein/test_main.cpp
         test/duckskein/test_plan_ir_and_statistics.cpp
         test/duckskein/test_optimizer_filter_provider.cpp
+        test/duckskein/test_hypergraph_join_order.cpp
         test/duckskein/test_exchange_and_runtime.cpp
         test/duckskein/test_cluster_and_interface.cpp
         test/cluster/test_network_and_rpc.cpp
