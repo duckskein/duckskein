@@ -1,0 +1,790 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yuanyuanli615-ctrl <yuanyuanli615-ctrl@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 05:53:13 +0000
+Subject: [PATCH 13/13] Add tri-state commit outcome to TransactionManager and
+ MetaTransaction
+
+Add TransactionManager::CommitTransactionWithOutcome returning COMMITTED,
+NOT_COMMITTED, or UNKNOWN with a write_request_id, plus
+TransactionState::OUTCOME_UNKNOWN and ClientContextState::TransactionOutcomeUnknown
+so unknown remote commits leave the transaction without calling rollback or
+invalidating the database.
+
+Seam: PROVIDER_TRISTATE_COMMIT
+Seam-Tests: DSK-WRITE-003, DSK-WRITE-004, DSK-WRITE-005, DSK-WRITE-008
+Seam-Upstream: none
+Seam-Removal: upstream TransactionManager commit returns a tri-state outcome
+
+diff --git a/src/include/duckdb/main/client_context_state.hpp b/src/include/duckdb/main/client_context_state.hpp
+index d3bee58b1c7..a493df6b4c4 100644
+--- a/src/include/duckdb/main/client_context_state.hpp
++++ b/src/include/duckdb/main/client_context_state.hpp
+@@ -18,6 +18,7 @@
+ #include <mutex>
+ 
+ namespace duckdb {
++class AttachedDatabase;
+ class ClientContext;
+ class ErrorData;
+ class MetaTransaction;
+@@ -67,6 +68,11 @@ public:
+ 	                                 optional_ptr<ErrorData> error) {
+ 		TransactionRollback(transaction, context);
+ 	}
++	//! Invoked when MetaTransaction::Commit encounters CommitOutcomeState::UNKNOWN for a database transaction.
++	//! The transaction is left in OUTCOME_UNKNOWN state without rolling back or invalidating the database.
++	virtual void TransactionOutcomeUnknown(MetaTransaction &transaction, ClientContext &context, AttachedDatabase &db,
++	                                       const string &write_request_id, const ErrorData &error) {
++	}
+ 	virtual bool CanRequestRebind() {
+ 		return false;
+ 	}
+@@ -116,7 +122,7 @@ public:
+ class RegisteredStateManager {
+ public:
+ 	template <class T, typename... ARGS>
+-	shared_ptr<T> GetOrCreate(const string &key, ARGS &&... args) {
++	shared_ptr<T> GetOrCreate(const string &key, ARGS &&...args) {
+ 		lock_guard<mutex> l(lock);
+ 		auto lookup = registered_state.find(key);
+ 		if (lookup != registered_state.end()) {
+diff --git a/src/include/duckdb/transaction/meta_transaction.hpp b/src/include/duckdb/transaction/meta_transaction.hpp
+index d3a9116f480..5ae9c5fcd7d 100644
+--- a/src/include/duckdb/transaction/meta_transaction.hpp
++++ b/src/include/duckdb/transaction/meta_transaction.hpp
+@@ -25,7 +25,7 @@ class SecretStorage;
+ struct DatabaseModificationType;
+ class Transaction;
+ 
+-enum class TransactionState { UNCOMMITTED, COMMITTED, ROLLED_BACK };
++enum class TransactionState { UNCOMMITTED, COMMITTED, ROLLED_BACK, OUTCOME_UNKNOWN };
+ 
+ struct TransactionReference {
+ 	explicit TransactionReference(Transaction &transaction_p)
+diff --git a/src/include/duckdb/transaction/transaction_manager.hpp b/src/include/duckdb/transaction/transaction_manager.hpp
+index c9bef2daf30..022be6a5983 100644
+--- a/src/include/duckdb/transaction/transaction_manager.hpp
++++ b/src/include/duckdb/transaction/transaction_manager.hpp
+@@ -24,6 +24,19 @@ struct ClientLockWrapper;
+ class DatabaseInstance;
+ class Transaction;
+ 
++enum class CommitOutcomeState : uint8_t { COMMITTED = 0, NOT_COMMITTED = 1, UNKNOWN = 2 };
++
++struct CommitOutcome {
++	CommitOutcomeState state = CommitOutcomeState::COMMITTED;
++	ErrorData error;
++	//! Opaque caller/provider write request identifier (safe to log/surface; never a raw secret token).
++	string write_request_id;
++
++	DUCKDB_API static CommitOutcome Committed(string write_request_id = string());
++	DUCKDB_API static CommitOutcome NotCommitted(ErrorData error, string write_request_id = string());
++	DUCKDB_API static CommitOutcome Unknown(ErrorData error, string write_request_id);
++};
++
+ //! The Transaction Manager is responsible for creating and managing
+ //! transactions
+ class TransactionManager {
+@@ -35,6 +48,9 @@ public:
+ 	virtual Transaction &StartTransaction(ClientContext &context) = 0;
+ 	//! Commit the given transaction. Returns a non-empty error message on failure.
+ 	virtual ErrorData CommitTransaction(ClientContext &context, Transaction &transaction) = 0;
++	//! Commit with tri-state outcome (COMMITTED / NOT_COMMITTED / UNKNOWN).
++	//! Default implementation delegates to CommitTransaction and maps success -> COMMITTED, error -> NOT_COMMITTED.
++	DUCKDB_API virtual CommitOutcome CommitTransactionWithOutcome(ClientContext &context, Transaction &transaction);
+ 	//! Rollback the given transaction
+ 	virtual void RollbackTransaction(Transaction &transaction) = 0;
+ 
+diff --git a/src/transaction/meta_transaction.cpp b/src/transaction/meta_transaction.cpp
+index c66efde63e0..2bf0ca1b2d3 100644
+--- a/src/transaction/meta_transaction.cpp
++++ b/src/transaction/meta_transaction.cpp
+@@ -148,9 +148,40 @@ ErrorData MetaTransaction::Commit() {
+ 		auto &transaction = transaction_ref.transaction;
+ 		try {
+ 			if (!error.HasError()) {
+-				// Commit the transaction.
+-				error = transaction_manager.CommitTransaction(context, transaction);
+-				transaction_ref.state = error.HasError() ? TransactionState::ROLLED_BACK : TransactionState::COMMITTED;
++				// Commit the transaction with tri-state outcome reporting.
++				auto outcome = transaction_manager.CommitTransactionWithOutcome(context, transaction);
++				switch (outcome.state) {
++				case CommitOutcomeState::COMMITTED:
++					transaction_ref.state = TransactionState::COMMITTED;
++					break;
++				case CommitOutcomeState::NOT_COMMITTED:
++					error = outcome.error.HasError()
++					            ? std::move(outcome.error)
++					            : ErrorData(TransactionException("Transaction commit returned NOT_COMMITTED"));
++					transaction_ref.state = TransactionState::ROLLED_BACK;
++					break;
++				case CommitOutcomeState::UNKNOWN: {
++					transaction_ref.state = TransactionState::OUTCOME_UNKNOWN;
++					const auto unknown_error = outcome.error.HasError()
++					                               ? std::move(outcome.error)
++					                               : ErrorData(TransactionException(
++					                                     "Transaction commit outcome is UNKNOWN (write_request_id: %s)",
++					                                     outcome.write_request_id));
++					error = unknown_error;
++					// Leave this transaction in OUTCOME_UNKNOWN without rolling back or invalidating db.
++					for (auto &state : context.registered_state->States()) {
++						try {
++							state->TransactionOutcomeUnknown(*this, context, db, outcome.write_request_id,
++							                                 unknown_error);
++						} catch (std::exception &ex) {
++							error.Merge(ErrorData(ex));
++						}
++					}
++					break;
++				}
++				default:
++					throw InternalException("Unknown CommitOutcomeState value");
++				}
+ 			} else {
+ 				// Rollback due to previous error.
+ 				transaction_manager.RollbackTransaction(transaction);
+@@ -158,7 +189,9 @@ ErrorData MetaTransaction::Commit() {
+ 			}
+ 		} catch (std::exception &ex) {
+ 			error.Merge(ErrorData(ex));
+-			transaction_ref.state = TransactionState::ROLLED_BACK;
++			if (transaction_ref.state != TransactionState::OUTCOME_UNKNOWN) {
++				transaction_ref.state = TransactionState::ROLLED_BACK;
++			}
+ 		}
+ 	}
+ 	return error;
+diff --git a/src/transaction/transaction_manager.cpp b/src/transaction/transaction_manager.cpp
+index 90ec3a42540..58d405ed405 100644
+--- a/src/transaction/transaction_manager.cpp
++++ b/src/transaction/transaction_manager.cpp
+@@ -1,11 +1,48 @@
+ #include "duckdb/transaction/transaction_manager.hpp"
+ 
++#include "duckdb/common/exception/transaction_exception.hpp"
++
+ namespace duckdb {
+ 
++CommitOutcome CommitOutcome::Committed(string write_request_id) {
++	CommitOutcome outcome;
++	outcome.state = CommitOutcomeState::COMMITTED;
++	outcome.write_request_id = std::move(write_request_id);
++	return outcome;
++}
++
++CommitOutcome CommitOutcome::NotCommitted(ErrorData error, string write_request_id) {
++	CommitOutcome outcome;
++	outcome.state = CommitOutcomeState::NOT_COMMITTED;
++	outcome.error = error.HasError() ? std::move(error)
++	                                 : ErrorData(TransactionException("Transaction commit returned NOT_COMMITTED"));
++	outcome.write_request_id = std::move(write_request_id);
++	return outcome;
++}
++
++CommitOutcome CommitOutcome::Unknown(ErrorData error, string write_request_id) {
++	CommitOutcome outcome;
++	outcome.state = CommitOutcomeState::UNKNOWN;
++	outcome.error = error.HasError()
++	                    ? std::move(error)
++	                    : ErrorData(TransactionException("Transaction commit outcome is UNKNOWN (write_request_id: %s)",
++	                                                     write_request_id));
++	outcome.write_request_id = std::move(write_request_id);
++	return outcome;
++}
++
+ TransactionManager::TransactionManager(AttachedDatabase &db) : db(db) {
+ }
+ 
+ TransactionManager::~TransactionManager() {
+ }
+ 
++CommitOutcome TransactionManager::CommitTransactionWithOutcome(ClientContext &context, Transaction &transaction) {
++	auto error = CommitTransaction(context, transaction);
++	if (!error.HasError()) {
++		return CommitOutcome::Committed();
++	}
++	return CommitOutcome::NotCommitted(std::move(error));
++}
++
+ } // namespace duckdb
+diff --git a/test/api/CMakeLists.txt b/test/api/CMakeLists.txt
+index c391ffbb52a..75c33430303 100644
+--- a/test/api/CMakeLists.txt
++++ b/test/api/CMakeLists.txt
+@@ -58,6 +58,7 @@ set(TEST_API_OBJECTS
+     test_selected_physical_planning.cpp
+     test_sealed_file_list_scan.cpp
+     test_explain_snapshot.cpp
++    test_provider_tristate_commit.cpp
+     test_table_info.cpp
+     test_appender_api.cpp
+     test_lifecycle_hooks.cpp
+diff --git a/test/api/test_provider_tristate_commit.cpp b/test/api/test_provider_tristate_commit.cpp
+new file mode 100644
+index 00000000000..14421940f54
+--- /dev/null
++++ b/test/api/test_provider_tristate_commit.cpp
+@@ -0,0 +1,563 @@
++#include "catch.hpp"
++#include "test_helpers.hpp"
++
++#include "duckdb/catalog/duck_catalog.hpp"
++#include "duckdb/common/case_insensitive_map.hpp"
++#include "duckdb/common/exception/transaction_exception.hpp"
++#include "duckdb/main/attached_database.hpp"
++#include "duckdb/main/client_context.hpp"
++#include "duckdb/main/client_context_state.hpp"
++#include "duckdb/main/config.hpp"
++#include "duckdb/main/connection.hpp"
++#include "duckdb/main/database.hpp"
++#include "duckdb/main/database_manager.hpp"
++#include "duckdb/main/valid_checker.hpp"
++#include "duckdb/storage/storage_extension.hpp"
++#include "duckdb/transaction/duck_transaction_manager.hpp"
++#include "duckdb/transaction/meta_transaction.hpp"
++#include "duckdb/transaction/transaction_manager.hpp"
++
++using namespace duckdb;
++
++namespace {
++
++enum class InjectedCommitMode : uint8_t {
++	DEFAULT_DELEGATE = 0,
++	COMMITTED = 1,
++	NOT_COMMITTED = 2,
++	NOT_COMMITTED_EMPTY_ERROR = 3,
++	UNKNOWN_AFTER_PERSIST = 4,
++	UNKNOWN_BEFORE_PERSIST = 5,
++	UNKNOWN_EMPTY_ERROR = 6,
++	THROW_ON_COMMIT = 7,
++	INVALID_OUTCOME_STATE = 8,
++	BASE_COMMIT_ERROR = 9
++};
++
++struct TristateController {
++	InjectedCommitMode mode = InjectedCommitMode::DEFAULT_DELEGATE;
++	string write_request_id;
++	string error_message = "injected commit error";
++	idx_t commit_calls = 0;
++	idx_t rollback_calls = 0;
++	idx_t base_commit_calls = 0;
++
++	void ResetCounts() {
++		commit_calls = 0;
++		rollback_calls = 0;
++		base_commit_calls = 0;
++	}
++};
++
++struct TristateStorageExtensionInfo : public StorageExtensionInfo {
++	case_insensitive_map_t<shared_ptr<TristateController>> controllers;
++
++	shared_ptr<TristateController> GetOrCreateController(const string &db_name) {
++		auto entry = controllers.find(db_name);
++		if (entry != controllers.end()) {
++			return entry->second;
++		}
++		auto controller = make_shared_ptr<TristateController>();
++		controllers[db_name] = controller;
++		return controller;
++	}
++};
++
++class TristateTestTransactionManager : public DuckTransactionManager {
++public:
++	TristateTestTransactionManager(AttachedDatabase &db, shared_ptr<TristateController> controller_p)
++	    : DuckTransactionManager(db), controller(std::move(controller_p)) {
++	}
++
++	ErrorData CommitTransaction(ClientContext &context, Transaction &transaction) override {
++		controller->base_commit_calls++;
++		if (controller->mode == InjectedCommitMode::BASE_COMMIT_ERROR) {
++			DuckTransactionManager::RollbackTransaction(transaction);
++			return ErrorData(TransactionException("%s", controller->error_message));
++		}
++		return DuckTransactionManager::CommitTransaction(context, transaction);
++	}
++
++	CommitOutcome CommitTransactionWithOutcome(ClientContext &context, Transaction &transaction) override {
++		controller->commit_calls++;
++		switch (controller->mode) {
++		case InjectedCommitMode::DEFAULT_DELEGATE:
++		case InjectedCommitMode::BASE_COMMIT_ERROR:
++			return TransactionManager::CommitTransactionWithOutcome(context, transaction);
++		case InjectedCommitMode::COMMITTED: {
++			auto err = DuckTransactionManager::CommitTransaction(context, transaction);
++			if (err.HasError()) {
++				return CommitOutcome::NotCommitted(std::move(err), controller->write_request_id);
++			}
++			return CommitOutcome::Committed(controller->write_request_id);
++		}
++		case InjectedCommitMode::NOT_COMMITTED: {
++			// Clean up local DuckTransactionManager bookkeeping directly without triggering virtual
++			// RollbackTransaction.
++			DuckTransactionManager::RollbackTransaction(transaction);
++			return CommitOutcome::NotCommitted(ErrorData(TransactionException("%s", controller->error_message)),
++			                                   controller->write_request_id);
++		}
++		case InjectedCommitMode::NOT_COMMITTED_EMPTY_ERROR: {
++			DuckTransactionManager::RollbackTransaction(transaction);
++			CommitOutcome raw_outcome;
++			raw_outcome.state = CommitOutcomeState::NOT_COMMITTED;
++			raw_outcome.write_request_id = controller->write_request_id;
++			return raw_outcome;
++		}
++		case InjectedCommitMode::UNKNOWN_AFTER_PERSIST: {
++			// Simulates response lost after atomic commit: storage persisted, outcome unknown to caller.
++			auto err = DuckTransactionManager::CommitTransaction(context, transaction);
++			REQUIRE_FALSE(err.HasError());
++			return CommitOutcome::Unknown(ErrorData(TransactionException("%s", controller->error_message)),
++			                              controller->write_request_id);
++		}
++		case InjectedCommitMode::UNKNOWN_BEFORE_PERSIST: {
++			// Simulates transport timeout before atomic boundary: clean local bookkeeping without external rollback.
++			DuckTransactionManager::RollbackTransaction(transaction);
++			return CommitOutcome::Unknown(ErrorData(TransactionException("%s", controller->error_message)),
++			                              controller->write_request_id);
++		}
++		case InjectedCommitMode::UNKNOWN_EMPTY_ERROR: {
++			DuckTransactionManager::RollbackTransaction(transaction);
++			CommitOutcome raw_outcome;
++			raw_outcome.state = CommitOutcomeState::UNKNOWN;
++			raw_outcome.write_request_id = controller->write_request_id;
++			return raw_outcome;
++		}
++		case InjectedCommitMode::THROW_ON_COMMIT: {
++			DuckTransactionManager::RollbackTransaction(transaction);
++			throw TransactionException("%s", controller->error_message);
++		}
++		case InjectedCommitMode::INVALID_OUTCOME_STATE: {
++			DuckTransactionManager::RollbackTransaction(transaction);
++			CommitOutcome invalid_outcome;
++			invalid_outcome.state = static_cast<CommitOutcomeState>(99);
++			return invalid_outcome;
++		}
++		}
++		throw InternalException("Unhandled InjectedCommitMode");
++	}
++
++	void RollbackTransaction(Transaction &transaction) override {
++		controller->rollback_calls++;
++		DuckTransactionManager::RollbackTransaction(transaction);
++	}
++
++private:
++	shared_ptr<TristateController> controller;
++};
++
++struct TristateStorageExtension : public StorageExtension {
++	explicit TristateStorageExtension(shared_ptr<TristateStorageExtensionInfo> info_p) {
++		storage_info = std::move(info_p);
++		attach = [](optional_ptr<StorageExtensionInfo>, ClientContext &, AttachedDatabase &db, const string &,
++		            AttachInfo &, AttachOptions &) -> unique_ptr<Catalog> {
++			return make_uniq_base<Catalog, DuckCatalog>(db);
++		};
++		create_transaction_manager = [](optional_ptr<StorageExtensionInfo> info, AttachedDatabase &db,
++		                                Catalog &) -> unique_ptr<TransactionManager> {
++			auto &ext_info = static_cast<TristateStorageExtensionInfo &>(*info);
++			auto controller = ext_info.GetOrCreateController(db.GetName().GetIdentifierName());
++			return make_uniq<TristateTestTransactionManager>(db, std::move(controller));
++		};
++	}
++};
++
++struct UnknownOutcomeRecord {
++	AttachedDatabase *db = nullptr;
++	string db_name;
++	string write_request_id;
++	string error_message;
++};
++
++struct OutcomeObserverState : public ClientContextState {
++	vector<UnknownOutcomeRecord> unknown_records;
++	idx_t commit_notifications = 0;
++	idx_t rollback_notifications = 0;
++	bool throw_on_unknown = false;
++
++	void Reset() {
++		unknown_records.clear();
++		commit_notifications = 0;
++		rollback_notifications = 0;
++		throw_on_unknown = false;
++	}
++
++	void TransactionCommit(MetaTransaction &, ClientContext &) override {
++		commit_notifications++;
++	}
++
++	void TransactionRollback(MetaTransaction &, ClientContext &, optional_ptr<ErrorData>) override {
++		rollback_notifications++;
++	}
++
++	void TransactionOutcomeUnknown(MetaTransaction &, ClientContext &, AttachedDatabase &db,
++	                               const string &write_request_id, const ErrorData &error) override {
++		unknown_records.push_back({&db, db.GetName().GetIdentifierName(), write_request_id, error.RawMessage()});
++		if (throw_on_unknown) {
++			throw InvalidInputException("observer failure on unknown outcome");
++		}
++	}
++};
++
++} // namespace
++
++TEST_CASE("Default CommitTransactionWithOutcome preserves ordinary transaction semantics",
++          "[provider_tristate_commit]") {
++	// Validates DSK-WRITE-003.
++	SECTION("CommitOutcome factory helpers populate expected states and fallback errors") {
++		auto committed = CommitOutcome::Committed("wr-ok-1");
++		REQUIRE(committed.state == CommitOutcomeState::COMMITTED);
++		REQUIRE_FALSE(committed.error.HasError());
++		REQUIRE(committed.write_request_id == "wr-ok-1");
++
++		auto not_committed_default = CommitOutcome::NotCommitted(ErrorData(), "wr-nc-1");
++		REQUIRE(not_committed_default.state == CommitOutcomeState::NOT_COMMITTED);
++		REQUIRE(not_committed_default.error.HasError());
++		REQUIRE(not_committed_default.error.Type() == ExceptionType::TRANSACTION);
++		REQUIRE(not_committed_default.write_request_id == "wr-nc-1");
++
++		auto not_committed_explicit =
++		    CommitOutcome::NotCommitted(ErrorData(TransactionException("conflict")), "wr-nc-2");
++		REQUIRE(not_committed_explicit.state == CommitOutcomeState::NOT_COMMITTED);
++		REQUIRE(not_committed_explicit.error.RawMessage() == "conflict");
++
++		auto unknown_default = CommitOutcome::Unknown(ErrorData(), "wr-unk-1");
++		REQUIRE(unknown_default.state == CommitOutcomeState::UNKNOWN);
++		REQUIRE(unknown_default.error.HasError());
++		REQUIRE(unknown_default.error.Type() == ExceptionType::TRANSACTION);
++		REQUIRE(unknown_default.error.RawMessage().find("wr-unk-1") != string::npos);
++		REQUIRE(unknown_default.write_request_id == "wr-unk-1");
++	}
++
++	SECTION("Default delegation matches normal commit, rollback, and base commit error behavior") {
++		DBConfig config;
++		auto ext_info = make_shared_ptr<TristateStorageExtensionInfo>();
++		StorageExtension::Register(config, "test_tristate", make_shared_ptr<TristateStorageExtension>(ext_info));
++
++		DuckDB db(nullptr, &config);
++		Connection con(db);
++		auto observer = con.context->registered_state->GetOrCreate<OutcomeObserverState>("tristate_observer");
++
++		REQUIRE_NO_FAIL(con.Query("ATTACH ':memory:' AS prov (TYPE test_tristate)"));
++		auto controller = ext_info->GetOrCreateController("prov");
++		auto attached = DatabaseManager::Get(*db.instance).GetDatabase(Identifier("prov"));
++		REQUIRE(attached);
++
++		REQUIRE_NO_FAIL(con.Query("CREATE TABLE prov.t (i INT)"));
++
++		// Autocommit write delegates through CommitTransaction -> COMMITTED.
++		controller->mode = InjectedCommitMode::DEFAULT_DELEGATE;
++		controller->ResetCounts();
++		observer->Reset();
++		REQUIRE_NO_FAIL(con.Query("INSERT INTO prov.t VALUES (1), (2)"));
++		REQUIRE(controller->commit_calls == 1);
++		REQUIRE(controller->base_commit_calls == 1);
++		REQUIRE(controller->rollback_calls == 0);
++		REQUIRE(observer->unknown_records.empty());
++		REQUIRE(observer->commit_notifications == 1);
++		REQUIRE_FALSE(ValidChecker::IsInvalidated(*attached));
++
++		// Explicit ROLLBACK rolls back normally.
++		controller->ResetCounts();
++		observer->Reset();
++		REQUIRE_NO_FAIL(con.Query("BEGIN"));
++		REQUIRE_NO_FAIL(con.Query("INSERT INTO prov.t VALUES (3)"));
++		REQUIRE_NO_FAIL(con.Query("ROLLBACK"));
++		REQUIRE(controller->commit_calls == 0);
++		REQUIRE(controller->rollback_calls == 1);
++		REQUIRE(observer->unknown_records.empty());
++
++		auto count_res = con.Query("SELECT count(*) FROM prov.t");
++		REQUIRE_NO_FAIL(*count_res);
++		REQUIRE(CHECK_COLUMN(count_res, 0, {2}));
++
++		// Base CommitTransaction returning an ErrorData maps to NOT_COMMITTED via default delegation.
++		controller->mode = InjectedCommitMode::BASE_COMMIT_ERROR;
++		controller->error_message = "base commit rejected";
++		controller->ResetCounts();
++		observer->Reset();
++		auto err_res = con.Query("INSERT INTO prov.t VALUES (4)");
++		REQUIRE(err_res->HasError());
++		REQUIRE(err_res->GetError().find("base commit rejected") != string::npos);
++		REQUIRE(controller->commit_calls == 1);
++		REQUIRE(controller->base_commit_calls == 1);
++		REQUIRE(controller->rollback_calls == 0);
++		REQUIRE(observer->unknown_records.empty());
++		REQUIRE_FALSE(con.context->HasActiveTransaction());
++		REQUIRE_FALSE(ValidChecker::IsInvalidated(*attached));
++	}
++}
++
++TEST_CASE("Custom TransactionManager tri-state COMMITTED, NOT_COMMITTED, and UNKNOWN outcomes",
++          "[provider_tristate_commit]") {
++	// Validates DSK-WRITE-003, DSK-WRITE-004, DSK-WRITE-005, DSK-WRITE-008.
++	DBConfig config;
++	auto ext_info = make_shared_ptr<TristateStorageExtensionInfo>();
++	StorageExtension::Register(config, "test_tristate", make_shared_ptr<TristateStorageExtension>(ext_info));
++
++	DuckDB db(nullptr, &config);
++	Connection con(db);
++	auto observer = con.context->registered_state->GetOrCreate<OutcomeObserverState>("tristate_observer");
++
++	REQUIRE_NO_FAIL(con.Query("ATTACH ':memory:' AS prov (TYPE test_tristate)"));
++	auto controller = ext_info->GetOrCreateController("prov");
++	auto attached = DatabaseManager::Get(*db.instance).GetDatabase(Identifier("prov"));
++	REQUIRE(attached);
++
++	REQUIRE_NO_FAIL(con.Query("CREATE TABLE prov.t (i INT)"));
++
++	SECTION("COMMITTED succeeds without rollback or unknown callback") {
++		controller->mode = InjectedCommitMode::COMMITTED;
++		controller->write_request_id = "wr-committed-1";
++		controller->ResetCounts();
++		observer->Reset();
++
++		REQUIRE_NO_FAIL(con.Query("INSERT INTO prov.t VALUES (10)"));
++		REQUIRE(controller->commit_calls == 1);
++		REQUIRE(controller->rollback_calls == 0);
++		REQUIRE(observer->unknown_records.empty());
++		REQUIRE(observer->commit_notifications == 1);
++		REQUIRE_FALSE(con.context->HasActiveTransaction());
++		REQUIRE_FALSE(ValidChecker::IsInvalidated(*attached));
++
++		auto res = con.Query("SELECT i FROM prov.t");
++		REQUIRE_NO_FAIL(*res);
++		REQUIRE(CHECK_COLUMN(res, 0, {10}));
++	}
++
++	SECTION("NOT_COMMITTED returns error, does not call RollbackTransaction, and leaves transaction cleanly") {
++		controller->mode = InjectedCommitMode::NOT_COMMITTED;
++		controller->write_request_id = "wr-not-committed-1";
++		controller->error_message = "optimistic concurrency conflict";
++		controller->ResetCounts();
++		observer->Reset();
++
++		auto res = con.Query("INSERT INTO prov.t VALUES (20)");
++		REQUIRE(res->HasError());
++		REQUIRE(res->GetErrorType() == ExceptionType::TRANSACTION);
++		REQUIRE(res->GetError().find("optimistic concurrency conflict") != string::npos);
++		REQUIRE(controller->commit_calls == 1);
++		REQUIRE(controller->rollback_calls == 0);
++		REQUIRE(observer->unknown_records.empty());
++		REQUIRE_FALSE(con.context->HasActiveTransaction());
++		REQUIRE_FALSE(ValidChecker::IsInvalidated(*attached));
++
++		// Aggregate-constructed NOT_COMMITTED with empty error produces default transaction error.
++		controller->mode = InjectedCommitMode::NOT_COMMITTED_EMPTY_ERROR;
++		controller->ResetCounts();
++		observer->Reset();
++		auto empty_err_res = con.Query("INSERT INTO prov.t VALUES (21)");
++		REQUIRE(empty_err_res->HasError());
++		REQUIRE(empty_err_res->GetError().find("NOT_COMMITTED") != string::npos);
++		REQUIRE(controller->rollback_calls == 0);
++		REQUIRE(observer->unknown_records.empty());
++		REQUIRE_FALSE(con.context->HasActiveTransaction());
++
++		// Subsequent normal query succeeds.
++		controller->mode = InjectedCommitMode::DEFAULT_DELEGATE;
++		auto count_res = con.Query("SELECT count(*) FROM prov.t");
++		REQUIRE_NO_FAIL(*count_res);
++		REQUIRE(CHECK_COLUMN(count_res, 0, {0}));
++	}
++
++	SECTION("UNKNOWN leaves transaction without rollback or invalidation and notifies ClientContextState once") {
++		// Autocommit UNKNOWN (response lost after atomic publish).
++		controller->mode = InjectedCommitMode::UNKNOWN_AFTER_PERSIST;
++		controller->write_request_id = "wr-test-123";
++		controller->error_message = "commit response lost after dispatch";
++		controller->ResetCounts();
++		observer->Reset();
++
++		auto res = con.Query("INSERT INTO prov.t VALUES (30)");
++		REQUIRE(res->HasError());
++		REQUIRE(res->GetErrorType() == ExceptionType::TRANSACTION);
++		REQUIRE(res->GetError().find("commit response lost after dispatch") != string::npos);
++		REQUIRE_FALSE(con.context->HasActiveTransaction());
++		REQUIRE(con.context->transaction.IsAutoCommit());
++		REQUIRE(controller->commit_calls == 1);
++		REQUIRE(controller->rollback_calls == 0);
++		REQUIRE_FALSE(ValidChecker::IsInvalidated(*attached));
++		REQUIRE(observer->unknown_records.size() == 1);
++		REQUIRE(observer->unknown_records[0].db == attached.get());
++		REQUIRE(observer->unknown_records[0].db_name == "prov");
++		REQUIRE(observer->unknown_records[0].write_request_id == "wr-test-123");
++		REQUIRE(observer->unknown_records[0].error_message.find("commit response lost after dispatch") != string::npos);
++
++		// Subsequent query and transaction on the same connection succeed cleanly.
++		controller->mode = InjectedCommitMode::DEFAULT_DELEGATE;
++		auto check_res = con.Query("SELECT i FROM prov.t");
++		REQUIRE_NO_FAIL(*check_res);
++		REQUIRE(CHECK_COLUMN(check_res, 0, {30}));
++
++		REQUIRE_NO_FAIL(con.Query("BEGIN"));
++		REQUIRE_NO_FAIL(con.Query("INSERT INTO prov.t VALUES (31)"));
++		REQUIRE_NO_FAIL(con.Query("COMMIT"));
++		auto check_res2 = con.Query("SELECT count(*) FROM prov.t");
++		REQUIRE_NO_FAIL(*check_res2);
++		REQUIRE(CHECK_COLUMN(check_res2, 0, {2}));
++
++		// Explicit COMMIT returning UNKNOWN with aggregate-constructed empty ErrorData.
++		controller->mode = InjectedCommitMode::UNKNOWN_EMPTY_ERROR;
++		controller->write_request_id = "wr-explicit-789";
++		controller->ResetCounts();
++		observer->Reset();
++
++		REQUIRE_NO_FAIL(con.Query("BEGIN"));
++		REQUIRE_NO_FAIL(con.Query("INSERT INTO prov.t VALUES (32)"));
++		auto commit_res = con.Query("COMMIT");
++		REQUIRE(commit_res->HasError());
++		REQUIRE(commit_res->GetError().find("wr-explicit-789") != string::npos);
++		REQUIRE_FALSE(con.context->HasActiveTransaction());
++		REQUIRE(con.context->transaction.IsAutoCommit());
++		REQUIRE(controller->commit_calls == 1);
++		REQUIRE(controller->rollback_calls == 0);
++		REQUIRE_FALSE(ValidChecker::IsInvalidated(*attached));
++		REQUIRE(observer->unknown_records.size() == 1);
++		REQUIRE(observer->unknown_records[0].write_request_id == "wr-explicit-789");
++	}
++
++	SECTION("Direct MetaTransaction::Rollback after OUTCOME_UNKNOWN never calls RollbackTransaction") {
++		controller->mode = InjectedCommitMode::UNKNOWN_BEFORE_PERSIST;
++		controller->write_request_id = "wr-direct-meta-1";
++		controller->error_message = "commit outcome uncertain";
++		controller->ResetCounts();
++		observer->Reset();
++
++		// Register a second observer and make the first throw to verify all observers are notified and state stays
++		// UNKNOWN.
++		auto second_observer = con.context->registered_state->GetOrCreate<OutcomeObserverState>("tristate_observer_2");
++		second_observer->Reset();
++		observer->throw_on_unknown = true;
++
++		con.BeginTransaction();
++		auto &meta_tx = con.context->ActiveTransaction();
++		(void)meta_tx.GetTransaction(*attached);
++		auto commit_err = meta_tx.Commit();
++		REQUIRE(commit_err.HasError());
++		REQUIRE(controller->commit_calls == 1);
++		REQUIRE(controller->rollback_calls == 0);
++		REQUIRE(observer->unknown_records.size() == 1);
++		REQUIRE(second_observer->unknown_records.size() == 1);
++		REQUIRE(second_observer->unknown_records[0].write_request_id == "wr-direct-meta-1");
++		REQUIRE(second_observer->unknown_records[0].error_message.find("commit outcome uncertain") != string::npos);
++
++		// Calling Rollback() afterwards must skip the OUTCOME_UNKNOWN transaction.
++		meta_tx.Rollback();
++		REQUIRE(controller->rollback_calls == 0);
++		con.Rollback();
++		REQUIRE(controller->rollback_calls == 0);
++		REQUIRE_FALSE(con.context->HasActiveTransaction());
++		REQUIRE_FALSE(ValidChecker::IsInvalidated(*attached));
++
++		con.context->registered_state->Remove("tristate_observer_2");
++	}
++
++	SECTION("Direct exception from CommitTransactionWithOutcome and invalid enum value fail safely") {
++		controller->mode = InjectedCommitMode::THROW_ON_COMMIT;
++		controller->error_message = "unexpected commit exception";
++		controller->ResetCounts();
++		observer->Reset();
++
++		auto throw_res = con.Query("INSERT INTO prov.t VALUES (40)");
++		REQUIRE(throw_res->HasError());
++		REQUIRE(throw_res->GetError().find("unexpected commit exception") != string::npos);
++		REQUIRE(observer->unknown_records.empty());
++		REQUIRE_FALSE(con.context->HasActiveTransaction());
++
++		// Direct MetaTransaction test for invalid CommitOutcomeState value.
++		controller->mode = InjectedCommitMode::INVALID_OUTCOME_STATE;
++		controller->ResetCounts();
++		observer->Reset();
++
++		con.BeginTransaction();
++		auto &meta_tx = con.context->ActiveTransaction();
++		(void)meta_tx.GetTransaction(*attached);
++		auto invalid_err = meta_tx.Commit();
++		REQUIRE(invalid_err.HasError());
++		REQUIRE(invalid_err.Type() == ExceptionType::INTERNAL);
++		REQUIRE(observer->unknown_records.empty());
++		con.Rollback();
++		REQUIRE_FALSE(con.context->HasActiveTransaction());
++	}
++}
++
++TEST_CASE("Multi-database transaction rolls back uncommitted DB1 when DB2 returns UNKNOWN",
++          "[provider_tristate_commit]") {
++	// Validates DSK-WRITE-003, DSK-WRITE-004, DSK-WRITE-008.
++	DBConfig config;
++	auto ext_info = make_shared_ptr<TristateStorageExtensionInfo>();
++	StorageExtension::Register(config, "test_tristate", make_shared_ptr<TristateStorageExtension>(ext_info));
++
++	DuckDB db(nullptr, &config);
++	Connection con(db);
++	auto observer = con.context->registered_state->GetOrCreate<OutcomeObserverState>("tristate_observer");
++
++	REQUIRE_NO_FAIL(con.Query("ATTACH ':memory:' AS db1 (TYPE test_tristate)"));
++	REQUIRE_NO_FAIL(con.Query("ATTACH ':memory:' AS db2 (TYPE test_tristate)"));
++
++	auto ctrl1 = ext_info->GetOrCreateController("db1");
++	auto ctrl2 = ext_info->GetOrCreateController("db2");
++	auto attached_db1 = DatabaseManager::Get(*db.instance).GetDatabase(Identifier("db1"));
++	auto attached_db2 = DatabaseManager::Get(*db.instance).GetDatabase(Identifier("db2"));
++	REQUIRE(attached_db1);
++	REQUIRE(attached_db2);
++
++	REQUIRE_NO_FAIL(con.Query("CREATE TABLE db1.t1 (i INT)"));
++	REQUIRE_NO_FAIL(con.Query("CREATE TABLE db2.t2 (i INT)"));
++	REQUIRE_NO_FAIL(con.Query("INSERT INTO db2.t2 VALUES (1)"));
++
++	// Start a multi-database transaction touching db1 first, then db2.
++	// MetaTransaction::Commit commits in reverse order (db2 first, then db1).
++	ctrl1->mode = InjectedCommitMode::DEFAULT_DELEGATE;
++	ctrl2->mode = InjectedCommitMode::UNKNOWN_AFTER_PERSIST;
++	ctrl2->write_request_id = "wr-multi-456";
++	ctrl2->error_message = "db2 commit outcome unknown";
++	ctrl1->ResetCounts();
++	ctrl2->ResetCounts();
++	observer->Reset();
++
++	REQUIRE_NO_FAIL(con.Query("BEGIN"));
++	REQUIRE_NO_FAIL(con.Query("INSERT INTO db1.t1 VALUES (100)"));
++	auto read_db2 = con.Query("SELECT i FROM db2.t2");
++	REQUIRE_NO_FAIL(*read_db2);
++	REQUIRE(CHECK_COLUMN(read_db2, 0, {1}));
++
++	auto commit_res = con.Query("COMMIT");
++	REQUIRE(commit_res->HasError());
++	REQUIRE(commit_res->GetErrorType() == ExceptionType::TRANSACTION);
++	REQUIRE(commit_res->GetError().find("db2 commit outcome unknown") != string::npos);
++	REQUIRE_FALSE(con.context->HasActiveTransaction());
++
++	// DB2 was attempted first and returned UNKNOWN: never rolled back, not invalidated, callback fired once for DB2.
++	REQUIRE(ctrl2->commit_calls == 1);
++	REQUIRE(ctrl2->rollback_calls == 0);
++	REQUIRE_FALSE(ValidChecker::IsInvalidated(*attached_db2));
++
++	// DB1 was still UNCOMMITTED when DB2 returned UNKNOWN: DB1 must be rolled back and not committed.
++	REQUIRE(ctrl1->commit_calls == 0);
++	REQUIRE(ctrl1->rollback_calls == 1);
++	REQUIRE_FALSE(ValidChecker::IsInvalidated(*attached_db1));
++
++	// TransactionOutcomeUnknown fired strictly for DB2 with the exact write_request_id.
++	REQUIRE(observer->unknown_records.size() == 1);
++	REQUIRE(observer->unknown_records[0].db == attached_db2.get());
++	REQUIRE(observer->unknown_records[0].db_name == "db2");
++	REQUIRE(observer->unknown_records[0].write_request_id == "wr-multi-456");
++
++	// Verify DB1's uncommitted write was rolled back and both databases remain usable.
++	ctrl2->mode = InjectedCommitMode::DEFAULT_DELEGATE;
++	auto db1_count = con.Query("SELECT count(*) FROM db1.t1");
++	REQUIRE_NO_FAIL(*db1_count);
++	REQUIRE(CHECK_COLUMN(db1_count, 0, {0}));
++
++	REQUIRE_NO_FAIL(con.Query("INSERT INTO db1.t1 VALUES (200)"));
++	REQUIRE_NO_FAIL(con.Query("INSERT INTO db2.t2 VALUES (2)"));
++	auto db1_check = con.Query("SELECT i FROM db1.t1");
++	REQUIRE_NO_FAIL(*db1_check);
++	REQUIRE(CHECK_COLUMN(db1_check, 0, {200}));
++	auto db2_check = con.Query("SELECT count(*) FROM db2.t2");
++	REQUIRE_NO_FAIL(*db2_check);
++	REQUIRE(CHECK_COLUMN(db2_check, 0, {2}));
++}

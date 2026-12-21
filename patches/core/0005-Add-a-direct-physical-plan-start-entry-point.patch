@@ -1,0 +1,1555 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yuanyuanli615-ctrl <yuanyuanli615-ctrl@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 05:15:42 +0000
+Subject: [PATCH 05/13] Add a direct physical plan start entry point
+
+Provide ClientContext::SubmitPhysicalPlan and ClientContext::ExecutePhysicalPlan
+so callers can start an owned physical plan directly inside the normal active
+query, transaction, profiler, interrupt and Executor lifecycle without invoking
+the parser, binder, optimizer, physical plan generator, or automatic result
+collector heuristics.
+
+Seam: NATIVE_PHYSICAL_PLAN_START
+Seam-Tests: DSK-IR-001, DSK-IR-008, DSK-START-001, DSK-START-002, DSK-START-003, DSK-START-010, DSK-START-012
+Seam-Upstream: none
+Seam-Removal: upstream provides an equivalent start-selected-physical-plan entry point
+
+diff --git a/src/include/duckdb/main/client_context.hpp b/src/include/duckdb/main/client_context.hpp
+index 80a8bb14060..bf6c5f66c25 100644
+--- a/src/include/duckdb/main/client_context.hpp
++++ b/src/include/duckdb/main/client_context.hpp
+@@ -31,6 +31,7 @@
+ #include "duckdb/planner/expression/bound_parameter_data.hpp"
+ #include "duckdb/transaction/transaction_context.hpp"
+ #include "duckdb/common/query_context.hpp"
++#include "duckdb/main/physical_plan_start.hpp"
+ #include "duckdb/main/query_parameters.hpp"
+ 
+ namespace duckdb {
+@@ -214,6 +215,12 @@ public:
+ 	DUCKDB_API unique_ptr<QueryResult> SubmitInternalStatement(unique_ptr<SQLStatement> statement,
+ 	                                                           const QueryParameters &parameters);
+ 
++	//! Non-blocking. Starts a pre-selected physical plan directly in the normal active query, transaction, and
++	//! executor lifecycle without parsing, binding, optimizing, or physical plan generation.
++	DUCKDB_API unique_ptr<QueryResult> SubmitPhysicalPlan(PhysicalPlanStartRequest request);
++	//! Blocking. Starts a pre-selected physical plan directly and materializes its result.
++	DUCKDB_API unique_ptr<QueryResult> ExecutePhysicalPlan(PhysicalPlanStartRequest request);
++
+ 	//! Destroy the client context
+ 	DUCKDB_API void Destroy();
+ 
+@@ -391,6 +398,12 @@ private:
+ 	unique_ptr<QueryResult> SubmitPreparedStatementInternal(ClientContextLock &lock,
+ 	                                                        shared_ptr<PreparedStatementData> statement_data_p,
+ 	                                                        const QueryParameters &parameters);
++	unique_ptr<QueryResult> SubmitPhysicalPlanInternal(ClientContextLock &lock, PhysicalPlanStartRequest request,
++	                                                   Retention retention);
++	unique_ptr<QueryResult> StartPreparedPhysicalPlanInternal(ClientContextLock &lock,
++	                                                          shared_ptr<PreparedStatementData> statement_data_p,
++	                                                          const PhysicalPlanStartMetadata &metadata,
++	                                                          const QueryParameters &parameters);
+ 	void CheckIfPreparedStatementIsExecutable(PreparedStatementData &statement);
+ 
+ 	//! Internally prepare a SQL statement. Caller must hold the context_lock.
+@@ -417,6 +430,10 @@ private:
+ 	//! Begins the query of a user statement, whose first statement runs next
+ 	void BeginQueryInternal(ClientContextLock &lock, PreprocessedStatement statements,
+ 	                        const QueryParameters &parameters, Retention retention);
++	//! Begins a direct physical plan query without parsing or preprocessing SQL
++	void BeginPhysicalPlanQueryInternal(ClientContextLock &lock, const string &query_label,
++	                                    const QueryParameters &parameters, Retention retention);
++	void InitializeQueryDeadlineInternal();
+ 	//! Begins one statement of the active query: its query number, its text and its query log line
+ 	void BeginStatementInternal(ClientContextLock &lock, const string &query);
+ 	//! Refreshes the logger for the statement that begins
+diff --git a/src/include/duckdb/main/physical_plan_start.hpp b/src/include/duckdb/main/physical_plan_start.hpp
+new file mode 100644
+index 00000000000..ef5c0420783
+--- /dev/null
++++ b/src/include/duckdb/main/physical_plan_start.hpp
+@@ -0,0 +1,66 @@
++//===----------------------------------------------------------------------===//
++//                         DuckDB
++//
++// duckdb/main/physical_plan_start.hpp
++//
++//
++//===----------------------------------------------------------------------===//
++
++#pragma once
++
++#include "duckdb/common/common.hpp"
++#include "duckdb/common/enums/statement_type.hpp"
++#include "duckdb/common/types.hpp"
++#include "duckdb/common/vector.hpp"
++#include "duckdb/common/winapi.hpp"
++#include "duckdb/main/client_config.hpp"
++#include "duckdb/main/query_parameters.hpp"
++
++#include <functional>
++
++namespace duckdb {
++
++class ClientContext;
++class PhysicalPlan;
++
++//! Explicitly selects how results from a directly started physical plan are collected.
++enum class PhysicalPlanCollectorMode : uint8_t {
++	DEFAULT_UNORDERED = 0,
++	DEFAULT_BATCH_ORDERED = 1,
++	CUSTOM_COLLECTOR = 2
++};
++
++//! Bound statement metadata supplied when starting a pre-selected physical plan directly.
++struct PhysicalPlanStartMetadata {
++	//! Diagnostic/log label only; never parsed as SQL.
++	string query_label;
++	StatementType statement_type = StatementType::SELECT_STATEMENT;
++	StatementProperties properties;
++	vector<LogicalType> types;
++	vector<string> names;
++	PhysicalPlanCollectorMode collector_mode = PhysicalPlanCollectorMode::DEFAULT_UNORDERED;
++	//! Used only when collector_mode == CUSTOM_COLLECTOR, bypassing automatic collector selection.
++	get_result_collector_t custom_collector_factory = nullptr;
++};
++
++using physical_plan_factory_t = std::function<unique_ptr<PhysicalPlan>(ClientContext &context)>;
++
++//! Request describing a pre-selected physical plan to execute within the normal ClientContext lifecycle.
++struct PhysicalPlanStartRequest {
++	PhysicalPlanStartMetadata metadata;
++	physical_plan_factory_t plan_factory;
++	QueryParameters query_parameters;
++	//! Maps to Retention::RETAINED_AT_SUBMISSION when true, or Retention::UNDECIDED when false.
++	bool retain_result = false;
++	//! Optional setup callback invoked after the active query and transaction are established and before plan_factory.
++	std::function<void(ClientContext &context)> configure_context;
++};
++
++//! Validation helpers for starting a pre-selected physical plan directly.
++class PhysicalPlanStart {
++public:
++	//! Validates caller-supplied request invariants; throws InvalidInputException on violation.
++	DUCKDB_API static void ValidateRequest(const PhysicalPlanStartRequest &request);
++};
++
++} // namespace duckdb
+diff --git a/src/main/CMakeLists.txt b/src/main/CMakeLists.txt
+index 1cfa3984079..50708cd144f 100644
+--- a/src/main/CMakeLists.txt
++++ b/src/main/CMakeLists.txt
+@@ -44,6 +44,7 @@ add_library_unity(
+   extension_install_info.cpp
+   extension_manager.cpp
+   os_util.cpp
++  physical_plan_start.cpp
+   prepared_statement.cpp
+   prepared_statement_data.cpp
+   relation.cpp
+diff --git a/src/main/client_context_execution.cpp b/src/main/client_context_execution.cpp
+index f6c8f6cbef7..b0772615e78 100644
+--- a/src/main/client_context_execution.cpp
++++ b/src/main/client_context_execution.cpp
+@@ -2,11 +2,14 @@
+ #include "duckdb/common/operator/add.hpp"
+ 
+ #include "duckdb/common/chrono.hpp"
++#include "duckdb/common/enums/physical_operator_type.hpp"
+ #include "duckdb/common/error_data.hpp"
++#include "duckdb/common/exception.hpp"
+ #include "duckdb/common/progress_bar/progress_bar.hpp"
+ #include "duckdb/execution/executor.hpp"
+ #include "duckdb/execution/operator/helper/physical_result_collector.hpp"
+ #include "duckdb/execution/operator/helper/physical_result_sink.hpp"
++#include "duckdb/execution/physical_plan_generator.hpp"
+ #include "duckdb/logging/log_manager.hpp"
+ #include "duckdb/logging/log_type.hpp"
+ #include "duckdb/main/active_query_context.hpp"
+@@ -613,4 +616,285 @@ ResultLifetime ClientContext::DecideResultLifetimeInternal(ClientContextLock &lo
+ 	return active_query->retention;
+ }
+ 
++static unique_ptr<QueryResult> MakePhysicalPlanErrorResult(ClientContext &context, ErrorData error,
++                                                           const string &query_label, bool apply_invalidation) {
++	if (apply_invalidation) {
++		context.ApplyInvalidationPolicy(error);
++	}
++	context.ProcessError(error, query_label);
++	return make_uniq<QueryResult>(std::move(error));
++}
++
++void ClientContext::InitializeQueryDeadlineInternal() {
++	auto max_execution_time = Settings::Get<MaxExecutionTimeSetting>(*this);
++	if (max_execution_time > 0) {
++		auto now_ms = NumericCast<idx_t>(duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
++		idx_t deadline;
++		if (TryAddOperator::Operation<idx_t, idx_t, idx_t>(now_ms, NumericCast<idx_t>(max_execution_time), deadline)) {
++			query_deadline = deadline;
++		} else {
++			query_deadline.SetInvalid();
++		}
++	} else {
++		query_deadline.SetInvalid();
++	}
++}
++
++void ClientContext::BeginPhysicalPlanQueryInternal(ClientContextLock &lock, const string &query_label,
++                                                   const QueryParameters &parameters, Retention retention) {
++	D_ASSERT(!active_query);
++	QueryProfiler::Get(*this).ResetBytesScanned();
++	auto &db_inst = DatabaseInstance::GetDatabase(*this);
++	if (ValidChecker::IsInvalidated(db_inst)) {
++		throw ErrorManager::InvalidatedDatabase(*this, ValidChecker::InvalidatedMessage(db_inst));
++	}
++	if (transaction.IsAutoCommit() && !transaction.HasActiveTransaction()) {
++		transaction.BeginTransaction();
++	}
++	active_query = make_uniq<ActiveQueryContext>(PreprocessedStatement {});
++	active_query->format = parameters.format;
++	if (retention == Retention::RETAINED_AT_SUBMISSION) {
++		active_query->retention = ResultLifetime::RETAINED;
++	}
++	BeginStatementInternal(lock, query_label);
++
++	query_progress.Initialize();
++	InitializeQueryDeadlineInternal();
++	for (auto &state : registered_state->States()) {
++		state->QueryBegin(*this);
++	}
++	RefreshLoggerInternal();
++}
++
++unique_ptr<QueryResult> ClientContext::StartPreparedPhysicalPlanInternal(
++    ClientContextLock &lock, shared_ptr<PreparedStatementData> statement_data_p,
++    const PhysicalPlanStartMetadata &metadata, const QueryParameters &parameters) {
++	D_ASSERT(active_query);
++	auto &statement_data = *statement_data_p;
++	// The plan must outlive the executor, including when Initialize throws.
++	active_query->prepared = std::move(statement_data_p);
++
++	active_query->executor = make_uniq<Executor>(*this);
++	auto &executor = *active_query->executor;
++
++	if (config.enable_progress_bar) {
++		progress_bar_display_create_func_t display_create_func = nullptr;
++		if (config.print_progress_bar) {
++			display_create_func =
++			    config.display_create_func ? config.display_create_func : ProgressBar::DefaultProgressBarDisplay;
++		}
++		active_query->progress_bar =
++		    make_uniq<ProgressBar>(executor, NumericCast<idx_t>(config.wait_time), display_create_func);
++		active_query->progress_bar->Start();
++		query_progress.Restart();
++	}
++
++	// Build the collector strictly from collector_mode without invoking automatic collector selection heuristics.
++	unique_ptr<PhysicalOperator> collector;
++	if (metadata.collector_mode == PhysicalPlanCollectorMode::DEFAULT_UNORDERED) {
++		collector =
++		    make_uniq<PhysicalResultSink>(*statement_data.physical_plan, statement_data, ResultOrdering::UNORDERED);
++	} else if (metadata.collector_mode == PhysicalPlanCollectorMode::DEFAULT_BATCH_ORDERED) {
++		collector = make_uniq<PhysicalResultSink>(*statement_data.physical_plan, statement_data,
++		                                          ResultOrdering::BATCH_INDEX_ORDERED);
++	} else {
++		D_ASSERT(metadata.collector_mode == PhysicalPlanCollectorMode::CUSTOM_COLLECTOR);
++		D_ASSERT(metadata.custom_collector_factory);
++		collector = metadata.custom_collector_factory(*this, statement_data);
++	}
++	if (!collector) {
++		throw InvalidInputException("PhysicalPlanStartMetadata custom_collector_factory returned a null collector");
++	}
++	if (collector->type != PhysicalOperatorType::RESULT_COLLECTOR) {
++		throw InvalidInputException(
++		    "PhysicalPlanStartMetadata custom_collector_factory returned an operator of type %s instead of "
++		    "RESULT_COLLECTOR",
++		    PhysicalOperatorToString(collector->type));
++	}
++	if (collector->GetTypes() != statement_data.types) {
++		throw InvalidInputException("PhysicalPlanStartMetadata collector output types do not match metadata types");
++	}
++
++	const bool delegating = collector->Cast<PhysicalResultCollector>().BuildsOwnResult();
++	if (delegating && parameters.format) {
++		if (!parameters.format->Is<ChunkFormat>()) {
++			throw InvalidInputException("A result format cannot be combined with a custom result collector");
++		}
++		if (parameters.format->Cast<ChunkFormat>().MemoryType() == QueryResultMemoryType::BUFFER_MANAGED) {
++			throw InvalidInputException("A buffer-managed result cannot be combined with a custom result collector");
++		}
++	}
++
++	auto client_properties = GetClientProperties();
++	auto types = statement_data.types;
++
++	shared_ptr<BufferedData> buffer;
++	if (!delegating) {
++		auto &sink = collector->Cast<PhysicalResultSink>();
++		ResultFormatContext format_context {statement_data.types, statement_data.names, client_properties,
++		                                    sink.ordering};
++		if (sink.ordering == ResultOrdering::BATCH_INDEX_ORDERED) {
++			buffer = make_shared_ptr<BatchedBufferedData>(*this, ResultLifetime::UNDECIDED, std::move(format_context),
++			                                              parameters.format);
++		} else {
++			buffer = make_shared_ptr<SimpleBufferedData>(*this, ResultLifetime::UNDECIDED, std::move(format_context),
++			                                             parameters.format);
++		}
++		if (active_query->retention != ResultLifetime::UNDECIDED) {
++			buffer->Decide(active_query->retention);
++		}
++		sink.SetResultBuffer(buffer);
++	}
++	executor.SetResultBuffer(buffer);
++
++	executor.Initialize(std::move(collector));
++
++	D_ASSERT(executor.GetTypes() == statement_data.types);
++	D_ASSERT(!active_query->HasOpenResult());
++
++	auto result = make_uniq<QueryResult>(shared_from_this(), statement_data, std::move(types),
++	                                     std::move(client_properties), std::move(buffer));
++	active_query->SetOpenResult(*result);
++	if (delegating) {
++		// Release the temporary handle's context before completing so its destruction never re-acquires context_lock.
++		result->context.reset();
++		auto produced = CompleteDelegatedInternal(lock, *result);
++		if (produced) {
++			return produced;
++		}
++	}
++	return result;
++}
++
++unique_ptr<QueryResult> ClientContext::SubmitPhysicalPlanInternal(ClientContextLock &lock,
++                                                                  PhysicalPlanStartRequest request,
++                                                                  Retention retention) {
++	if (active_query) {
++		AbortInternal(lock);
++	}
++	// Clear SUPPRESSED left by a prior COMMIT without clobbering a pending INTERRUPTED flag.
++	ClientInterruptState expected = ClientInterruptState::INTERRUPTS_SUPPRESSED;
++	interrupt_state.compare_exchange_strong(expected, ClientInterruptState::NOT_INTERRUPTED);
++	client_data->profiler->ResetQueryStart();
++
++	const auto query_label = request.metadata.query_label;
++	if (IsInterrupted()) {
++		return MakePhysicalPlanErrorResult(*this, ErrorData(InterruptException()), query_label, true);
++	}
++	try {
++		PhysicalPlanStart::ValidateRequest(request);
++	} catch (std::exception &ex) {
++		return MakePhysicalPlanErrorResult(*this, ErrorData(ex), query_label, true);
++	}
++
++	try {
++		BeginPhysicalPlanQueryInternal(lock, query_label, request.query_parameters, retention);
++	} catch (std::exception &ex) {
++		ErrorData error(ex);
++		if (Exception::InvalidatesDatabase(error.Type())) {
++			auto &db_instance = DatabaseInstance::GetDatabase(*this);
++			ValidChecker::Invalidate(db_instance, error.RawMessage());
++		}
++		if (active_query) {
++			CleanupInternal(lock, nullptr, true);
++		}
++		return MakePhysicalPlanErrorResult(*this, std::move(error), query_label, true);
++	}
++
++	unique_ptr<QueryResult> result;
++	bool invalidate_query = true;
++	try {
++		NotifyStatementBeginInternal(lock);
++		BlockingInterruptCheck();
++		if (request.configure_context) {
++			const auto prev_max_execution_time = Settings::Get<MaxExecutionTimeSetting>(*this);
++			request.configure_context(*this);
++			if (Settings::Get<MaxExecutionTimeSetting>(*this) != prev_max_execution_time) {
++				InitializeQueryDeadlineInternal();
++			}
++		}
++		BlockingInterruptCheck();
++
++		QueryProfiler::Get(*this).StartQuery(query_label);
++		auto physical_plan = request.plan_factory(*this);
++		BlockingInterruptCheck();
++
++		if (!physical_plan) {
++			throw InvalidInputException("PhysicalPlanStartRequest plan_factory returned a null PhysicalPlan");
++		}
++		auto &root_types = physical_plan->Root().GetTypes();
++		if (root_types != request.metadata.types) {
++			throw InvalidInputException(
++			    "PhysicalPlanStartMetadata types do not match physical plan root types (metadata has %llu columns, "
++			    "plan root has %llu columns)",
++			    static_cast<uint64_t>(request.metadata.types.size()), static_cast<uint64_t>(root_types.size()));
++		}
++
++		auto statement_data = make_shared_ptr<PreparedStatementData>(request.metadata.statement_type);
++		statement_data->properties = request.metadata.properties;
++		statement_data->types = request.metadata.types;
++		statement_data->names = StringsToIdentifiers(request.metadata.names);
++		statement_data->physical_plan = std::move(physical_plan);
++
++		CheckIfPreparedStatementIsExecutable(*statement_data);
++		result = StartPreparedPhysicalPlanInternal(lock, std::move(statement_data), request.metadata,
++		                                           request.query_parameters);
++	} catch (std::exception &ex) {
++		ErrorData error(ex);
++		if (!ErrorInvalidatesQueryTransaction(error.Type())) {
++			invalidate_query = false;
++		} else if (Exception::InvalidatesDatabase(error.Type())) {
++			auto &db_instance = DatabaseInstance::GetDatabase(*this);
++			ValidChecker::Invalidate(db_instance, error.RawMessage());
++		}
++		result = MakePhysicalPlanErrorResult(*this, std::move(error), query_label, true);
++	} catch (...) { // LCOV_EXCL_START
++		result = MakePhysicalPlanErrorResult(*this, ErrorData("Unhandled exception in SubmitPhysicalPlan"), query_label,
++		                                     true);
++	} // LCOV_EXCL_STOP
++
++	if (result->HasError()) {
++		if (active_query) {
++			CleanupInternal(lock, result.get(), invalidate_query);
++		}
++		return result;
++	}
++	D_ASSERT(!active_query || active_query->IsOpenResult(*result));
++	return result;
++}
++
++unique_ptr<QueryResult> ClientContext::SubmitPhysicalPlan(PhysicalPlanStartRequest request) {
++	auto lock = LockContext();
++	if (OpenResultHoldsConnection(*lock)) {
++		return MakePhysicalPlanErrorResult(*this, ErrorData(ResourceInUseException(OPEN_RESULT_ERROR)), string(),
++		                                   false);
++	}
++	auto retention = request.retain_result ? Retention::RETAINED_AT_SUBMISSION : Retention::UNDECIDED;
++	return SubmitPhysicalPlanInternal(*lock, std::move(request), retention);
++}
++
++unique_ptr<QueryResult> ClientContext::ExecutePhysicalPlan(PhysicalPlanStartRequest request) {
++	auto lock = LockContext();
++	if (OpenResultHoldsConnection(*lock)) {
++		return MakePhysicalPlanErrorResult(*this, ErrorData(ResourceInUseException(OPEN_RESULT_ERROR)), string(),
++		                                   false);
++	}
++	const bool was_pre_interrupted = IsInterrupted();
++	auto result = SubmitPhysicalPlanInternal(*lock, std::move(request), Retention::RETAINED_AT_SUBMISSION);
++	if (!result->HasError()) {
++		result = CompleteInternal(*lock, std::move(result));
++	}
++	if (result->HasError()) {
++		if (transaction.HasActiveTransaction() && transaction.GetAutoRollback()) {
++			transaction.Rollback(result->GetErrorObject());
++		}
++		// Reset an interrupt flag raised during execution (e.g. by Executor::InterruptPipelines on a task error)
++		// without clearing an explicit pre-existing connection interrupt that prevented the query from starting.
++		if (!was_pre_interrupted) {
++			interrupt_state = ClientInterruptState::NOT_INTERRUPTED;
++		}
++	}
++	return result;
++}
++
+ } // namespace duckdb
+diff --git a/src/main/physical_plan_start.cpp b/src/main/physical_plan_start.cpp
+new file mode 100644
+index 00000000000..a52553ac36b
+--- /dev/null
++++ b/src/main/physical_plan_start.cpp
+@@ -0,0 +1,33 @@
++#include "duckdb/main/physical_plan_start.hpp"
++
++#include "duckdb/common/exception.hpp"
++
++namespace duckdb {
++
++void PhysicalPlanStart::ValidateRequest(const PhysicalPlanStartRequest &request) {
++	if (!request.plan_factory) {
++		throw InvalidInputException("PhysicalPlanStartRequest requires a non-null plan_factory");
++	}
++	if (request.metadata.names.size() != request.metadata.types.size()) {
++		throw InvalidInputException(
++		    "PhysicalPlanStartMetadata column name count (%llu) does not match type count (%llu)",
++		    static_cast<uint64_t>(request.metadata.names.size()), static_cast<uint64_t>(request.metadata.types.size()));
++	}
++	switch (request.metadata.collector_mode) {
++	case PhysicalPlanCollectorMode::DEFAULT_UNORDERED:
++	case PhysicalPlanCollectorMode::DEFAULT_BATCH_ORDERED:
++		break;
++	case PhysicalPlanCollectorMode::CUSTOM_COLLECTOR:
++		if (!request.metadata.custom_collector_factory) {
++			throw InvalidInputException(
++			    "PhysicalPlanStartMetadata requires a non-null custom_collector_factory when collector_mode is "
++			    "CUSTOM_COLLECTOR");
++		}
++		break;
++	default:
++		throw InvalidInputException("Invalid PhysicalPlanCollectorMode value: %u",
++		                            static_cast<uint32_t>(request.metadata.collector_mode));
++	}
++}
++
++} // namespace duckdb
+diff --git a/test/api/CMakeLists.txt b/test/api/CMakeLists.txt
+index c55ef670ae9..10dd939f4b9 100644
+--- a/test/api/CMakeLists.txt
++++ b/test/api/CMakeLists.txt
+@@ -50,6 +50,7 @@ set(TEST_API_OBJECTS
+     test_get_table_names.cpp
+     test_prepared_api.cpp
+     test_physical_plan_codec.cpp
++    test_physical_plan_start.cpp
+     test_table_info.cpp
+     test_appender_api.cpp
+     test_lifecycle_hooks.cpp
+diff --git a/test/api/test_physical_plan_start.cpp b/test/api/test_physical_plan_start.cpp
+new file mode 100644
+index 00000000000..6b53d649a81
+--- /dev/null
++++ b/test/api/test_physical_plan_start.cpp
+@@ -0,0 +1,1044 @@
++#include "catch.hpp"
++#include "test_helpers.hpp"
++
++#include "duckdb/common/exception/catalog_exception.hpp"
++#include "duckdb/common/progress_bar/progress_bar_display.hpp"
++#include "duckdb/common/serializer/memory_stream.hpp"
++#include "duckdb/execution/operator/helper/physical_multi_sink_root.hpp"
++#include "duckdb/execution/operator/helper/physical_result_collector.hpp"
++#include "duckdb/execution/operator/helper/physical_result_sink.hpp"
++#include "duckdb/execution/operator/scan/physical_dummy_scan.hpp"
++#include "duckdb/execution/physical_plan_codec.hpp"
++#include "duckdb/execution/physical_plan_generator.hpp"
++#include "duckdb/main/buffered_data/batched_buffered_data.hpp"
++#include "duckdb/main/buffered_data/simple_buffered_data.hpp"
++#include "duckdb/main/client_config.hpp"
++#include "duckdb/main/client_context.hpp"
++#include "duckdb/main/client_context_state.hpp"
++#include "duckdb/main/config.hpp"
++#include "duckdb/main/physical_plan_start.hpp"
++#include "duckdb/main/prepared_statement_data.hpp"
++#include "duckdb/main/query_result_stream.hpp"
++#include "duckdb/main/result_format.hpp"
++#include "duckdb/main/settings.hpp"
++#include "duckdb/main/valid_checker.hpp"
++#include "duckdb/optimizer/optimizer.hpp"
++#include "duckdb/optimizer/optimizer_extension.hpp"
++#include "duckdb/parallel/pipeline_graph_view.hpp"
++#include "duckdb/parser/parser.hpp"
++#include "duckdb/planner/operator/logical_multi_sink_root.hpp"
++#include "duckdb/planner/planner.hpp"
++
++#include <algorithm>
++
++using namespace duckdb;
++
++namespace {
++
++struct EncodedPhysicalPlan {
++	vector<data_t> bytes;
++	PhysicalPlanStartMetadata metadata;
++};
++
++unique_ptr<LogicalOperator> PlanLogical(ClientContext &context, const string &sql, vector<string> *out_names = nullptr,
++                                        StatementProperties *out_properties = nullptr) {
++	Parser parser(context);
++	parser.ParseQuery(sql);
++	REQUIRE(parser.statements.size() == 1);
++	Planner planner(context);
++	planner.CreatePlan(std::move(parser.statements[0]));
++	if (out_names) {
++		*out_names = IdentifiersToStrings(planner.names);
++	}
++	if (out_properties) {
++		*out_properties = planner.properties;
++	}
++	Optimizer optimizer(*planner.binder, context);
++	return optimizer.Optimize(std::move(planner.plan));
++}
++
++EncodedPhysicalPlan
++EncodeSQLPlan(Connection &con, const string &sql,
++              PhysicalPlanCollectorMode collector_mode = PhysicalPlanCollectorMode::DEFAULT_UNORDERED,
++              const string &query_label = "direct_physical_plan") {
++	EncodedPhysicalPlan encoded;
++	encoded.metadata.query_label = query_label;
++	encoded.metadata.statement_type = StatementType::SELECT_STATEMENT;
++	encoded.metadata.collector_mode = collector_mode;
++
++	con.context->RunFunctionInTransaction([&]() {
++		auto logical = PlanLogical(*con.context, sql, &encoded.metadata.names, &encoded.metadata.properties);
++		auto physical = PhysicalPlanGenerator(*con.context).Plan(std::move(logical));
++		encoded.metadata.types = physical->Root().GetTypes();
++		REQUIRE(encoded.metadata.names.size() == encoded.metadata.types.size());
++
++		MemoryStream stream;
++		PhysicalPlanCodec::Serialize(*con.context, physical->Root(), stream);
++		encoded.bytes.assign(stream.GetData(), stream.GetData() + stream.GetPosition());
++	});
++	return encoded;
++}
++
++EncodedPhysicalPlan EncodeMultiSinkPlan(Connection &con, const vector<string> &queries, bool has_result,
++                                        const string &query_label = "multi_sink_physical_plan") {
++	EncodedPhysicalPlan encoded;
++	encoded.metadata.query_label = query_label;
++	encoded.metadata.statement_type = StatementType::SELECT_STATEMENT;
++	encoded.metadata.collector_mode = PhysicalPlanCollectorMode::DEFAULT_UNORDERED;
++
++	con.context->RunFunctionInTransaction([&]() {
++		auto root = make_uniq<LogicalMultiSinkRoot>(has_result);
++		for (idx_t i = 0; i < queries.size(); i++) {
++			vector<string> child_names;
++			StatementProperties child_props;
++			root->children.push_back(PlanLogical(*con.context, queries[i], &child_names, &child_props));
++			if (has_result && i == 0) {
++				encoded.metadata.names = std::move(child_names);
++				encoded.metadata.properties = std::move(child_props);
++			}
++		}
++		auto physical = PhysicalPlanGenerator(*con.context).Plan(std::move(root));
++		encoded.metadata.types = physical->Root().GetTypes();
++		if (!has_result) {
++			encoded.metadata.names.clear();
++		}
++		REQUIRE(encoded.metadata.names.size() == encoded.metadata.types.size());
++
++		MemoryStream stream;
++		PhysicalPlanCodec::Serialize(*con.context, physical->Root(), stream);
++		encoded.bytes.assign(stream.GetData(), stream.GetData() + stream.GetPosition());
++	});
++	return encoded;
++}
++
++unique_ptr<PhysicalPlan> DecodePlan(ClientContext &context, vector<data_t> &bytes) {
++	MemoryStream stream(bytes.data(), bytes.size());
++	bound_parameter_map_t parameters;
++	return PhysicalPlanCodec::Deserialize(context, stream, parameters);
++}
++
++PhysicalPlanStartRequest MakeRequest(EncodedPhysicalPlan &encoded, bool retain_result = false) {
++	PhysicalPlanStartRequest request;
++	request.metadata = encoded.metadata;
++	request.retain_result = retain_result;
++	request.plan_factory = [&encoded](ClientContext &context) {
++		return DecodePlan(context, encoded.bytes);
++	};
++	return request;
++}
++
++vector<string> CollectRows(QueryResult &result, bool sort_rows) {
++	vector<string> rows;
++	while (true) {
++		auto chunk = result.FetchRaw();
++		if (!chunk || chunk->size() == 0) {
++			break;
++		}
++		for (idx_t row_idx = 0; row_idx < chunk->size(); row_idx++) {
++			string row;
++			for (idx_t col_idx = 0; col_idx < chunk->ColumnCount(); col_idx++) {
++				row += chunk->GetValue(col_idx, row_idx).ToString() + "|";
++			}
++			rows.push_back(std::move(row));
++		}
++	}
++	if (sort_rows) {
++		std::sort(rows.begin(), rows.end());
++	}
++	return rows;
++}
++
++void DriveSubmittedResult(QueryResult &handle) {
++	handle.Materialize();
++	QueryResultState state;
++	while (!IsTerminal(state = handle.ExecuteTask())) {
++		if (state == QueryResultState::BLOCKED || state == QueryResultState::NO_TASKS_AVAILABLE ||
++		    state == QueryResultState::READY) {
++			handle.WaitForTask();
++		}
++	}
++	REQUIRE(state == QueryResultState::FINISHED);
++}
++
++struct CountingOptimizerInfo : public OptimizerExtensionInfo {
++	atomic<idx_t> pre_optimize_calls {0};
++	atomic<idx_t> optimize_calls {0};
++};
++
++void CountPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &) {
++	auto *info = static_cast<CountingOptimizerInfo *>(input.info.get());
++	info->pre_optimize_calls++;
++}
++
++void CountOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &) {
++	auto *info = static_cast<CountingOptimizerInfo *>(input.info.get());
++	info->optimize_calls++;
++}
++
++struct LifecycleObserverState : public ClientContextState {
++	atomic<idx_t> query_begin {0};
++	atomic<idx_t> query_end {0};
++	atomic<idx_t> statement_begin {0};
++	atomic<idx_t> statement_end {0};
++	atomic<idx_t> pipelines_built {0};
++	atomic<idx_t> schedule_committed {0};
++	atomic<idx_t> task_starts {0};
++	atomic<idx_t> task_stops {0};
++	PipelineBuildCheckpointAction checkpoint_action = PipelineBuildCheckpointAction::CONTINUE;
++	idx_t last_pipeline_count = 0;
++	string last_pipeline_digest;
++	string last_query_label;
++	vector<ExceptionType> query_error_types;
++	vector<string> query_errors;
++
++	void QueryBegin(ClientContext &context) override {
++		query_begin++;
++		last_query_label = context.GetCurrentQuery();
++	}
++	void QueryEnd(ClientContext &context, optional_ptr<ErrorData> error) override {
++		query_end++;
++		if (error && error->HasError()) {
++			query_error_types.push_back(error->Type());
++			query_errors.push_back(error->Message());
++		}
++	}
++	void StatementBegin(ClientContext &context) override {
++		statement_begin++;
++	}
++	void StatementEnd(ClientContext &context, optional_ptr<ErrorData> error) override {
++		statement_end++;
++	}
++	PipelineBuildCheckpointAction OnPipelinesBuilt(ClientContext &context, const PipelineGraphView &view) override {
++		pipelines_built++;
++		last_pipeline_count = view.PipelineCount();
++		last_pipeline_digest = view.ComputeDigest();
++		return checkpoint_action;
++	}
++	void OnScheduleCommitted(ClientContext &context) override {
++		schedule_committed++;
++	}
++	void OnTaskStart(ClientContext &context) override {
++		task_starts++;
++	}
++	void OnTaskStop(ClientContext &context) override {
++		task_stops++;
++	}
++
++	void Reset() {
++		query_begin = 0;
++		query_end = 0;
++		statement_begin = 0;
++		statement_end = 0;
++		pipelines_built = 0;
++		schedule_committed = 0;
++		task_starts = 0;
++		task_stops = 0;
++		checkpoint_action = PipelineBuildCheckpointAction::CONTINUE;
++		last_pipeline_count = 0;
++		last_pipeline_digest.clear();
++		last_query_label.clear();
++		query_error_types.clear();
++		query_errors.clear();
++	}
++};
++
++class NoOpProgressBarDisplay : public ProgressBarDisplay {
++public:
++	void Update(double percentage) override {
++	}
++	void Finish() override {
++	}
++};
++
++class CustomCollectorState : public GlobalSinkState {
++public:
++	CustomCollectorState(ClientContext &context, const vector<LogicalType> &types)
++	    : collection(make_uniq<ColumnDataCollection>(Allocator::DefaultAllocator(), types)),
++	      client_properties(context.GetClientProperties()) {
++		collection->InitializeAppend(append_state);
++	}
++
++	unique_ptr<ColumnDataCollection> collection;
++	ColumnDataAppendState append_state;
++	ClientProperties client_properties;
++};
++
++//! Delegating custom PhysicalResultCollector that builds its own detached QueryResult.
++class CustomDelegatingCollector : public PhysicalResultCollector {
++public:
++	CustomDelegatingCollector(PhysicalPlan &physical_plan, PreparedStatementData &data, atomic<idx_t> &sink_calls_p,
++	                          bool throw_in_sink_p = false)
++	    : PhysicalResultCollector(physical_plan, data), sink_calls(sink_calls_p), throw_in_sink(throw_in_sink_p) {
++	}
++
++	unique_ptr<GlobalSinkState> GetGlobalSinkState(ClientContext &context) const override {
++		return make_uniq<CustomCollectorState>(context, types);
++	}
++
++	SinkResultType Sink(ExecutionContext &context, DataChunk &chunk, OperatorSinkInput &input) const override {
++		sink_calls++;
++		if (throw_in_sink) {
++			throw InvalidInputException("custom collector sink failed");
++		}
++		auto &gstate = input.global_state.Cast<CustomCollectorState>();
++		gstate.collection->Append(gstate.append_state, chunk);
++		return SinkResultType::NEED_MORE_INPUT;
++	}
++
++	unique_ptr<QueryResult> GetResult(GlobalSinkState &state) const override {
++		auto &gstate = state.Cast<CustomCollectorState>();
++		return make_uniq<QueryResult>(statement_type, properties, names, std::move(gstate.collection),
++		                              gstate.client_properties);
++	}
++
++private:
++	atomic<idx_t> &sink_calls;
++	bool throw_in_sink;
++};
++
++//! Result collector whose declared output types intentionally mismatch statement metadata.
++class MismatchedTypeCollector : public PhysicalResultCollector {
++public:
++	MismatchedTypeCollector(PhysicalPlan &physical_plan, PreparedStatementData &data)
++	    : PhysicalResultCollector(physical_plan, data) {
++		types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR};
++	}
++
++	unique_ptr<QueryResult> GetResult(GlobalSinkState &state) const override {
++		return nullptr;
++	}
++};
++
++//! Minimal non-chunk ResultFormat used to verify format rejection with delegating collectors.
++class StubNonChunkFormat : public ResultFormat {
++public:
++	const char *Name() const override {
++		return "stub_non_chunk";
++	}
++	unique_ptr<ResultFormatGlobalState> InitGlobal(const ResultFormatContext &) override {
++		return make_uniq<ResultFormatGlobalState>();
++	}
++	unique_ptr<ResultFormatLocalState> InitLocal(ResultFormatGlobalState &) override {
++		return make_uniq<ResultFormatLocalState>();
++	}
++	void AppendToUnit(ResultFormatGlobalState &, ResultFormatLocalState &, DataChunk &) override {
++	}
++	bool IsUnitFinished(ResultFormatLocalState &) override {
++		return false;
++	}
++	unique_ptr<ResultUnit> FinishUnit(ResultFormatGlobalState &, ResultFormatLocalState &) override {
++		return nullptr;
++	}
++	unique_ptr<RetainedResultCollection> CreateCollection(ClientContext &, ResultFormatGlobalState &,
++	                                                      const ResultFormatContext &) override {
++		return nullptr;
++	}
++};
++
++void PopulateTestTables(Connection &con) {
++	REQUIRE_NO_FAIL(con.Query("CREATE TABLE t AS SELECT i AS id, i % 7 AS g, (i * 13) % 100 AS v "
++	                          "FROM range(500) r(i)"));
++	REQUIRE_NO_FAIL(con.Query("CREATE TABLE u AS SELECT i AS id, 'row_' || i::VARCHAR AS label "
++	                          "FROM range(250) r(i)"));
++}
++
++} // namespace
++
++// DSK-IR-001, DSK-IR-008, DSK-START-001: Round-trip encode on Context A -> execute on Context B via
++// ExecutePhysicalPlan and non-blocking SubmitPhysicalPlan, comparing rows bit-for-bit with SQL.
++TEST_CASE("Direct physical plan start executes serialized plans identically to SQL", "[api][physical_plan_start]") {
++	DuckDB db(nullptr);
++	Connection plan_con(db);
++	Connection exec_con(db);
++	PopulateTestTables(plan_con);
++
++	SECTION("Scan, filter, and aggregate via ExecutePhysicalPlan and SubmitPhysicalPlan") {
++		const string sql = "SELECT g, count(*) AS cnt, sum(v) AS total FROM t WHERE v > 10 GROUP BY g";
++		auto expected = plan_con.Query(sql);
++		REQUIRE_NO_FAIL(*expected);
++		auto expected_rows = CollectRows(*expected, true);
++
++		auto encoded = EncodeSQLPlan(plan_con, sql, PhysicalPlanCollectorMode::DEFAULT_UNORDERED, "agg_plan");
++
++		auto exec_res = exec_con.context->ExecutePhysicalPlan(MakeRequest(encoded));
++		REQUIRE_NO_FAIL(*exec_res);
++		REQUIRE(IdentifiersToStrings(exec_res->GetNames()) == encoded.metadata.names);
++		REQUIRE(exec_res->GetTypes() == encoded.metadata.types);
++		REQUIRE(CollectRows(*exec_res, true) == expected_rows);
++
++		// Non-blocking SubmitPhysicalPlan driven manually with ExecuteTask.
++		auto submit_res = exec_con.context->SubmitPhysicalPlan(MakeRequest(encoded, false));
++		REQUIRE_NO_FAIL(*submit_res);
++		REQUIRE(submit_res->IsOpen());
++		REQUIRE(submit_res->GetBufferedData().Lifetime() == ResultLifetime::UNDECIDED);
++		DriveSubmittedResult(*submit_res);
++		REQUIRE(CollectRows(*submit_res, true) == expected_rows);
++
++		// Non-blocking SubmitPhysicalPlan with retain_result = true settles retention at submission.
++		auto retained_handle = exec_con.context->SubmitPhysicalPlan(MakeRequest(encoded, true));
++		REQUIRE_NO_FAIL(*retained_handle);
++		REQUIRE(retained_handle->GetBufferedData().Lifetime() == ResultLifetime::RETAINED);
++		retained_handle->Complete();
++		REQUIRE_NO_FAIL(*retained_handle);
++		REQUIRE(CollectRows(*retained_handle, true) == expected_rows);
++
++		// Streaming consumption via QueryResultStream.
++		auto stream_handle = exec_con.context->SubmitPhysicalPlan(MakeRequest(encoded, false));
++		REQUIRE_NO_FAIL(*stream_handle);
++		QueryResultStream<> stream(std::move(stream_handle));
++		vector<string> streamed_rows;
++		while (auto chunk = stream.Fetch()) {
++			for (idx_t row_idx = 0; row_idx < chunk->size(); row_idx++) {
++				string row;
++				for (idx_t col_idx = 0; col_idx < chunk->ColumnCount(); col_idx++) {
++					row += chunk->GetValue(col_idx, row_idx).ToString() + "|";
++				}
++				streamed_rows.push_back(std::move(row));
++			}
++		}
++		REQUIRE(!stream.HasError());
++		std::sort(streamed_rows.begin(), streamed_rows.end());
++		REQUIRE(streamed_rows == expected_rows);
++	}
++
++	SECTION("Join round-trip via ExecutePhysicalPlan and SubmitPhysicalPlan") {
++		const string sql = "SELECT t.id, u.label, t.v FROM t JOIN u ON t.id = u.id WHERE t.v % 2 = 0";
++		auto expected = plan_con.Query(sql);
++		REQUIRE_NO_FAIL(*expected);
++		auto expected_rows = CollectRows(*expected, true);
++
++		auto encoded = EncodeSQLPlan(plan_con, sql, PhysicalPlanCollectorMode::DEFAULT_UNORDERED, "join_plan");
++
++		auto exec_res = exec_con.context->ExecutePhysicalPlan(MakeRequest(encoded));
++		REQUIRE_NO_FAIL(*exec_res);
++		REQUIRE(CollectRows(*exec_res, true) == expected_rows);
++
++		auto submit_res = exec_con.context->SubmitPhysicalPlan(MakeRequest(encoded, false));
++		REQUIRE_NO_FAIL(*submit_res);
++		DriveSubmittedResult(*submit_res);
++		REQUIRE(CollectRows(*submit_res, true) == expected_rows);
++	}
++
++	SECTION("ORDER BY with DEFAULT_BATCH_ORDERED preserves exact row order") {
++		const string sql = "SELECT id, v FROM t ORDER BY v DESC, id ASC";
++		auto expected = plan_con.Query(sql);
++		REQUIRE_NO_FAIL(*expected);
++		auto expected_ordered = CollectRows(*expected, false);
++
++		auto encoded =
++		    EncodeSQLPlan(plan_con, sql, PhysicalPlanCollectorMode::DEFAULT_BATCH_ORDERED, "ordered_batch_plan");
++
++		auto exec_res = exec_con.context->ExecutePhysicalPlan(MakeRequest(encoded));
++		REQUIRE_NO_FAIL(*exec_res);
++		REQUIRE(CollectRows(*exec_res, false) == expected_ordered);
++
++		auto submit_res = exec_con.context->SubmitPhysicalPlan(MakeRequest(encoded, false));
++		REQUIRE_NO_FAIL(*submit_res);
++		REQUIRE(submit_res->GetBufferedData().FormatContext().ordering == ResultOrdering::BATCH_INDEX_ORDERED);
++		REQUIRE_NOTHROW(submit_res->GetBufferedData().Cast<BatchedBufferedData>());
++		DriveSubmittedResult(*submit_res);
++		REQUIRE(CollectRows(*submit_res, false) == expected_ordered);
++	}
++
++	SECTION("Multi-sink root with and without a result subtree") {
++		const string result_sql = "SELECT id, v FROM t WHERE g = 1";
++		auto expected = plan_con.Query(result_sql);
++		REQUIRE_NO_FAIL(*expected);
++		auto expected_rows = CollectRows(*expected, true);
++
++		auto with_result = EncodeMultiSinkPlan(
++		    plan_con, {result_sql, "SELECT sum(v) FROM t WHERE g = 2", "SELECT id FROM t ORDER BY id DESC LIMIT 10"},
++		    true, "multi_sink_with_result");
++
++		auto exec_res = exec_con.context->ExecutePhysicalPlan(MakeRequest(with_result));
++		REQUIRE_NO_FAIL(*exec_res);
++		REQUIRE(CollectRows(*exec_res, true) == expected_rows);
++
++		auto submit_res = exec_con.context->SubmitPhysicalPlan(MakeRequest(with_result, false));
++		REQUIRE_NO_FAIL(*submit_res);
++		DriveSubmittedResult(*submit_res);
++		REQUIRE(CollectRows(*submit_res, true) == expected_rows);
++
++		// Sink-only multi-sink root (0 output columns and 0 result rows).
++		auto sink_only = EncodeMultiSinkPlan(
++		    plan_con, {"SELECT sum(v) FROM t WHERE g = 3", "SELECT id FROM t ORDER BY id ASC LIMIT 5"}, false,
++		    "multi_sink_only");
++		auto sink_res = exec_con.context->ExecutePhysicalPlan(MakeRequest(sink_only));
++		REQUIRE_NO_FAIL(*sink_res);
++		REQUIRE(sink_res->ColumnCount() == 0);
++		REQUIRE(sink_res->RowCount() == 0);
++	}
++}
++
++// DSK-IR-008, DSK-START-001, DSK-START-010: Lifecycle observer, zero optimizer/binder invocations,
++// unparsed diagnostic query_label, configure_context inside active query/transaction, and progress bar support.
++TEST_CASE("Direct physical plan start preserves lifecycle callbacks with zero planning", "[api][physical_plan_start]") {
++	DuckDB plan_db(nullptr);
++	Connection plan_con(plan_db);
++	PopulateTestTables(plan_con);
++
++	// Separate DB instance for execution with a counting OptimizerExtension attached.
++	DuckDB exec_db(nullptr);
++	auto opt_info = make_shared_ptr<CountingOptimizerInfo>();
++	OptimizerExtension ext;
++	ext.pre_optimize_function = CountPreOptimize;
++	ext.optimize_function = CountOptimize;
++	ext.optimizer_info = opt_info;
++	OptimizerExtension::Register(DBConfig::GetConfig(*exec_db.instance), ext);
++
++	Connection exec_con(exec_db);
++	PopulateTestTables(exec_con);
++
++	// Sanity check: normal SQL on exec_con invokes the registered OptimizerExtension.
++	opt_info->pre_optimize_calls = 0;
++	opt_info->optimize_calls = 0;
++	REQUIRE_NO_FAIL(exec_con.Query("SELECT count(*) FROM t"));
++	REQUIRE(opt_info->pre_optimize_calls > 0);
++	REQUIRE(opt_info->optimize_calls > 0);
++
++	auto observer = make_shared_ptr<LifecycleObserverState>();
++	exec_con.context->registered_state->Insert("lifecycle_observer", observer);
++
++	const string sql = "SELECT g, count(*) AS cnt FROM t WHERE v >= 20 GROUP BY g";
++	auto expected = plan_con.Query(sql);
++	REQUIRE_NO_FAIL(*expected);
++	auto expected_rows = CollectRows(*expected, true);
++
++	// Intentionally unparseable SQL label proves query_label is never sent to the Parser.
++	const string raw_label = "not valid sql ;;; ((( [direct-plan-id-42]";
++	auto encoded = EncodeSQLPlan(plan_con, sql, PhysicalPlanCollectorMode::DEFAULT_UNORDERED, raw_label);
++
++	opt_info->pre_optimize_calls = 0;
++	opt_info->optimize_calls = 0;
++	observer->Reset();
++
++	bool configure_saw_tx = false;
++	bool factory_saw_tx = false;
++	string configure_query_label;
++	string factory_query_label;
++	bool configure_ran_before_factory = false;
++	bool configure_called = false;
++
++	auto request = MakeRequest(encoded);
++	request.configure_context = [&](ClientContext &ctx) {
++		configure_called = true;
++		configure_saw_tx = ctx.HasActiveTransaction();
++		configure_query_label = ctx.GetCurrentQuery();
++		// Exercise deadline recomputation when configure_context updates max_execution_time.
++		ctx.config.user_settings.SetUserSetting(MaxExecutionTimeSetting::SettingIndex, Value::BIGINT(60000));
++	};
++	request.plan_factory = [&](ClientContext &ctx) {
++		configure_ran_before_factory = configure_called;
++		factory_saw_tx = ctx.HasActiveTransaction();
++		factory_query_label = ctx.GetCurrentQuery();
++		return DecodePlan(ctx, encoded.bytes);
++	};
++
++	// Enable progress bar with a no-op display to verify progress bar integration on direct start.
++	exec_con.context->config.enable_progress_bar = true;
++	exec_con.context->config.print_progress_bar = true;
++	exec_con.context->config.display_create_func = []() {
++		return make_uniq<NoOpProgressBarDisplay>();
++	};
++
++	auto res = exec_con.context->ExecutePhysicalPlan(std::move(request));
++	exec_con.context->config.enable_progress_bar = false;
++	exec_con.context->config.display_create_func = nullptr;
++
++	REQUIRE_NO_FAIL(*res);
++	REQUIRE(CollectRows(*res, true) == expected_rows);
++	REQUIRE(configure_ran_before_factory);
++	REQUIRE(configure_saw_tx);
++	REQUIRE(factory_saw_tx);
++	REQUIRE(configure_query_label == raw_label);
++	REQUIRE(factory_query_label == raw_label);
++	REQUIRE(observer->last_query_label == raw_label);
++	REQUIRE(observer->query_begin == 1);
++	REQUIRE(observer->query_end == 1);
++	REQUIRE(observer->statement_begin == 1);
++	REQUIRE(observer->statement_end == 1);
++	REQUIRE(observer->pipelines_built == 1);
++	REQUIRE(observer->schedule_committed == 1);
++	REQUIRE(observer->query_error_types.empty());
++	REQUIRE(!exec_con.context->HasActiveTransaction());
++	// Zero optimizer/binder invocations during direct physical plan start.
++	REQUIRE(opt_info->pre_optimize_calls == 0);
++	REQUIRE(opt_info->optimize_calls == 0);
++
++	// Explicit transaction is preserved across ExecutePhysicalPlan and committed cleanly.
++	REQUIRE_NO_FAIL(exec_con.Query("BEGIN"));
++	observer->Reset();
++	opt_info->pre_optimize_calls = 0;
++	opt_info->optimize_calls = 0;
++	auto tx_res = exec_con.context->ExecutePhysicalPlan(MakeRequest(encoded));
++	REQUIRE_NO_FAIL(*tx_res);
++	REQUIRE(CollectRows(*tx_res, true) == expected_rows);
++	REQUIRE(exec_con.context->HasActiveTransaction());
++	REQUIRE(observer->query_begin == 1);
++	REQUIRE(observer->query_end == 1);
++	REQUIRE(observer->schedule_committed == 1);
++	REQUIRE(opt_info->pre_optimize_calls == 0);
++	REQUIRE(opt_info->optimize_calls == 0);
++	REQUIRE_NO_FAIL(exec_con.Query("COMMIT"));
++}
++
++// DSK-START-001, DSK-START-002, DSK-START-003: Validation-copy STOP pattern stops cleanly at OnPipelinesBuilt
++// with PipelineBuildStoppedException, zero scheduled tasks, balanced QueryBegin/QueryEnd, and reusable context.
++TEST_CASE("Direct physical plan start supports pre-schedule checkpoint STOP", "[api][physical_plan_start]") {
++	DuckDB db(nullptr);
++	Connection plan_con(db);
++	Connection exec_con(db);
++	PopulateTestTables(plan_con);
++
++	auto observer = make_shared_ptr<LifecycleObserverState>();
++	exec_con.context->registered_state->Insert("checkpoint_observer", observer);
++
++	const string sql = "SELECT t.g, count(*) AS cnt FROM t JOIN u ON t.id = u.id GROUP BY t.g";
++	auto expected = plan_con.Query(sql);
++	REQUIRE_NO_FAIL(*expected);
++	auto expected_rows = CollectRows(*expected, true);
++	auto encoded = EncodeSQLPlan(plan_con, sql, PhysicalPlanCollectorMode::DEFAULT_UNORDERED, "validation_copy");
++
++	observer->Reset();
++	observer->checkpoint_action = PipelineBuildCheckpointAction::STOP;
++
++	auto stop_res = exec_con.context->ExecutePhysicalPlan(MakeRequest(encoded));
++	REQUIRE(stop_res->HasError());
++	REQUIRE(stop_res->GetErrorType() == ExceptionType::EXECUTOR);
++	REQUIRE(StringUtil::Contains(stop_res->GetError(), PipelineBuildStoppedException::DEFAULT_MESSAGE));
++	REQUIRE(observer->query_begin == 1);
++	REQUIRE(observer->query_end == 1);
++	REQUIRE(observer->statement_begin == 1);
++	REQUIRE(observer->statement_end == 1);
++	REQUIRE(observer->pipelines_built == 1);
++	REQUIRE(observer->last_pipeline_count > 0);
++	REQUIRE(observer->last_pipeline_digest.size() == 64);
++	REQUIRE(observer->schedule_committed == 0);
++	REQUIRE(observer->task_starts == 0);
++	REQUIRE(observer->query_error_types == vector<ExceptionType> {ExceptionType::EXECUTOR});
++	REQUIRE(!exec_con.context->HasActiveTransaction());
++
++	// Context remains completely clean and usable for both direct physical plan execution and normal SQL.
++	observer->Reset();
++	auto follow_up = exec_con.context->ExecutePhysicalPlan(MakeRequest(encoded));
++	REQUIRE_NO_FAIL(*follow_up);
++	REQUIRE(CollectRows(*follow_up, true) == expected_rows);
++	REQUIRE(observer->query_begin == 1);
++	REQUIRE(observer->query_end == 1);
++	REQUIRE(observer->schedule_committed == 1);
++
++	auto sql_check = exec_con.Query("SELECT 42");
++	REQUIRE(CHECK_COLUMN(sql_check, 0, {42}));
++}
++
++// DSK-START-012: Cancellation and failure injection across all 5 start windows plus open-result & DB/tx guards.
++TEST_CASE("Direct physical plan start cleans up across all cancellation and error windows",
++          "[api][physical_plan_start]") {
++	DuckDB db(nullptr);
++	Connection plan_con(db);
++	Connection exec_con(db);
++	PopulateTestTables(plan_con);
++
++	auto observer = make_shared_ptr<LifecycleObserverState>();
++	exec_con.context->registered_state->Insert("failure_observer", observer);
++
++	const string sql = "SELECT id, v FROM t WHERE g = 0";
++	auto expected = plan_con.Query(sql);
++	REQUIRE_NO_FAIL(*expected);
++	auto expected_rows = CollectRows(*expected, true);
++	auto encoded = EncodeSQLPlan(plan_con, sql, PhysicalPlanCollectorMode::DEFAULT_UNORDERED, "failure_window_plan");
++
++	auto verify_reusable = [&]() {
++		REQUIRE(!exec_con.context->HasActiveTransaction());
++		auto next_sql = exec_con.Query("SELECT 99");
++		REQUIRE(CHECK_COLUMN(next_sql, 0, {99}));
++		auto next_plan = exec_con.context->ExecutePhysicalPlan(MakeRequest(encoded));
++		REQUIRE_NO_FAIL(*next_plan);
++		REQUIRE(CollectRows(*next_plan, true) == expected_rows);
++	};
++
++	SECTION("Window (a): pre-interrupted context before start") {
++		observer->Reset();
++		bool configure_called = false;
++		bool factory_called = false;
++		auto req = MakeRequest(encoded);
++		req.configure_context = [&](ClientContext &) {
++			configure_called = true;
++		};
++		req.plan_factory = [&](ClientContext &ctx) {
++			factory_called = true;
++			return DecodePlan(ctx, encoded.bytes);
++		};
++
++		exec_con.context->Interrupt();
++		auto res = exec_con.context->ExecutePhysicalPlan(std::move(req));
++		REQUIRE(res->HasError());
++		REQUIRE(res->GetErrorType() == ExceptionType::INTERRUPT);
++		REQUIRE(!configure_called);
++		REQUIRE(!factory_called);
++		REQUIRE(observer->query_begin == 0);
++		REQUIRE(observer->query_end == 0);
++
++		// Also verify non-blocking SubmitPhysicalPlan rejects pre-interrupted context.
++		auto submit_res = exec_con.context->SubmitPhysicalPlan(MakeRequest(encoded));
++		REQUIRE(submit_res->HasError());
++		REQUIRE(submit_res->GetErrorType() == ExceptionType::INTERRUPT);
++
++		exec_con.context->ClearInterrupt();
++		verify_reusable();
++	}
++
++	SECTION("Window (b): error and interrupt inside configure_context") {
++		observer->Reset();
++		bool factory_called = false;
++		auto err_req = MakeRequest(encoded);
++		err_req.configure_context = [](ClientContext &) {
++			throw InvalidInputException("configure_context failed");
++		};
++		err_req.plan_factory = [&](ClientContext &ctx) {
++			factory_called = true;
++			return DecodePlan(ctx, encoded.bytes);
++		};
++
++		auto err_res = exec_con.context->ExecutePhysicalPlan(std::move(err_req));
++		REQUIRE(err_res->HasError());
++		REQUIRE(err_res->GetErrorType() == ExceptionType::INVALID_INPUT);
++		REQUIRE(StringUtil::Contains(err_res->GetError(), "configure_context failed"));
++		REQUIRE(!factory_called);
++		REQUIRE(observer->query_begin == 1);
++		REQUIRE(observer->query_end == 1);
++		REQUIRE(observer->schedule_committed == 0);
++		verify_reusable();
++
++		// Interrupt triggered inside configure_context even after a prior COMMIT left INTERRUPTS_SUPPRESSED.
++		REQUIRE_NO_FAIL(exec_con.Query("BEGIN"));
++		REQUIRE_NO_FAIL(exec_con.Query("COMMIT"));
++		observer->Reset();
++		factory_called = false;
++		auto int_req = MakeRequest(encoded);
++		int_req.configure_context = [](ClientContext &ctx) {
++			ctx.Interrupt();
++		};
++		int_req.plan_factory = [&](ClientContext &ctx) {
++			factory_called = true;
++			return DecodePlan(ctx, encoded.bytes);
++		};
++
++		auto int_res = exec_con.context->ExecutePhysicalPlan(std::move(int_req));
++		REQUIRE(int_res->HasError());
++		REQUIRE(int_res->GetErrorType() == ExceptionType::INTERRUPT);
++		REQUIRE(!factory_called);
++		REQUIRE(observer->query_begin == 1);
++		REQUIRE(observer->query_end == 1);
++		exec_con.context->ClearInterrupt();
++		verify_reusable();
++	}
++
++	SECTION("Window (c): error, interrupt, and null plan from plan_factory") {
++		observer->Reset();
++		auto throw_req = MakeRequest(encoded);
++		throw_req.plan_factory = [](ClientContext &) -> unique_ptr<PhysicalPlan> {
++			throw IOException("plan_factory io failure");
++		};
++		auto throw_res = exec_con.context->ExecutePhysicalPlan(std::move(throw_req));
++		REQUIRE(throw_res->HasError());
++		REQUIRE(throw_res->GetErrorType() == ExceptionType::IO);
++		REQUIRE(observer->query_begin == 1);
++		REQUIRE(observer->query_end == 1);
++		REQUIRE(observer->schedule_committed == 0);
++		verify_reusable();
++
++		// Interrupt flagged inside plan_factory before returning.
++		observer->Reset();
++		auto int_req = MakeRequest(encoded);
++		int_req.plan_factory = [&](ClientContext &ctx) {
++			auto plan = DecodePlan(ctx, encoded.bytes);
++			ctx.Interrupt();
++			return plan;
++		};
++		auto int_res = exec_con.context->ExecutePhysicalPlan(std::move(int_req));
++		REQUIRE(int_res->HasError());
++		REQUIRE(int_res->GetErrorType() == ExceptionType::INTERRUPT);
++		REQUIRE(observer->query_begin == 1);
++		REQUIRE(observer->query_end == 1);
++		REQUIRE(observer->schedule_committed == 0);
++		exec_con.context->ClearInterrupt();
++		verify_reusable();
++
++		// Null PhysicalPlan returned from plan_factory.
++		observer->Reset();
++		auto null_req = MakeRequest(encoded);
++		null_req.plan_factory = [](ClientContext &) -> unique_ptr<PhysicalPlan> {
++			return nullptr;
++		};
++		auto null_res = exec_con.context->ExecutePhysicalPlan(std::move(null_req));
++		REQUIRE(null_res->HasError());
++		REQUIRE(null_res->GetErrorType() == ExceptionType::INVALID_INPUT);
++		REQUIRE(observer->query_begin == 1);
++		REQUIRE(observer->query_end == 1);
++		verify_reusable();
++	}
++
++	SECTION("Window (d): type mismatch between restored plan and metadata") {
++		observer->Reset();
++		auto wrong_type_req = MakeRequest(encoded);
++		wrong_type_req.metadata.types[0] = LogicalType::VARCHAR;
++		auto wrong_type_res = exec_con.context->ExecutePhysicalPlan(std::move(wrong_type_req));
++		REQUIRE(wrong_type_res->HasError());
++		REQUIRE(wrong_type_res->GetErrorType() == ExceptionType::INVALID_INPUT);
++		REQUIRE(observer->query_begin == 1);
++		REQUIRE(observer->query_end == 1);
++		REQUIRE(observer->schedule_committed == 0);
++		verify_reusable();
++
++		observer->Reset();
++		auto wrong_count_req = MakeRequest(encoded);
++		wrong_count_req.metadata.types.push_back(LogicalType::INTEGER);
++		wrong_count_req.metadata.names.push_back("extra");
++		auto wrong_count_res = exec_con.context->ExecutePhysicalPlan(std::move(wrong_count_req));
++		REQUIRE(wrong_count_res->HasError());
++		REQUIRE(wrong_count_res->GetErrorType() == ExceptionType::INVALID_INPUT);
++		REQUIRE(observer->query_begin == 1);
++		REQUIRE(observer->query_end == 1);
++		verify_reusable();
++	}
++
++	SECTION("Window (e): invalid requests rejected before starting query") {
++		// Direct PhysicalPlanStart::ValidateRequest checks.
++		PhysicalPlanStartRequest bad_null_factory;
++		REQUIRE_THROWS_AS(PhysicalPlanStart::ValidateRequest(bad_null_factory), InvalidInputException);
++
++		observer->Reset();
++		auto res_null_factory = exec_con.context->ExecutePhysicalPlan(std::move(bad_null_factory));
++		REQUIRE(res_null_factory->HasError());
++		REQUIRE(res_null_factory->GetErrorType() == ExceptionType::INVALID_INPUT);
++		REQUIRE(observer->query_begin == 0);
++		REQUIRE(observer->query_end == 0);
++
++		// Mismatched names/types length.
++		auto bad_names = MakeRequest(encoded);
++		bad_names.metadata.names.pop_back();
++		REQUIRE_THROWS_AS(PhysicalPlanStart::ValidateRequest(bad_names), InvalidInputException);
++		auto res_bad_names = exec_con.context->ExecutePhysicalPlan(std::move(bad_names));
++		REQUIRE(res_bad_names->HasError());
++		REQUIRE(res_bad_names->GetErrorType() == ExceptionType::INVALID_INPUT);
++
++		// CUSTOM_COLLECTOR with null custom_collector_factory.
++		auto bad_custom = MakeRequest(encoded);
++		bad_custom.metadata.collector_mode = PhysicalPlanCollectorMode::CUSTOM_COLLECTOR;
++		bad_custom.metadata.custom_collector_factory = nullptr;
++		REQUIRE_THROWS_AS(PhysicalPlanStart::ValidateRequest(bad_custom), InvalidInputException);
++		auto res_bad_custom = exec_con.context->ExecutePhysicalPlan(std::move(bad_custom));
++		REQUIRE(res_bad_custom->HasError());
++		REQUIRE(res_bad_custom->GetErrorType() == ExceptionType::INVALID_INPUT);
++
++		// Invalid enum value.
++		auto bad_enum = MakeRequest(encoded);
++		bad_enum.metadata.collector_mode = static_cast<PhysicalPlanCollectorMode>(99);
++		REQUIRE_THROWS_AS(PhysicalPlanStart::ValidateRequest(bad_enum), InvalidInputException);
++		auto res_bad_enum = exec_con.context->ExecutePhysicalPlan(std::move(bad_enum));
++		REQUIRE(res_bad_enum->HasError());
++		REQUIRE(res_bad_enum->GetErrorType() == ExceptionType::INVALID_INPUT);
++
++		REQUIRE(observer->query_begin == 0);
++		REQUIRE(observer->query_end == 0);
++		verify_reusable();
++	}
++
++	SECTION("Open result refusal preserves active open result") {
++		auto open_handle = exec_con.context->SubmitPhysicalPlan(MakeRequest(encoded, false));
++		REQUIRE_NO_FAIL(*open_handle);
++		REQUIRE(open_handle->IsOpen());
++
++		auto refused_submit = exec_con.context->SubmitPhysicalPlan(MakeRequest(encoded, false));
++		REQUIRE(refused_submit->HasError());
++		REQUIRE(refused_submit->GetErrorType() == ExceptionType::RESOURCE_IN_USE);
++
++		auto refused_exec = exec_con.context->ExecutePhysicalPlan(MakeRequest(encoded));
++		REQUIRE(refused_exec->HasError());
++		REQUIRE(refused_exec->GetErrorType() == ExceptionType::RESOURCE_IN_USE);
++
++		// Original open handle is completely unaffected and drains normally.
++		DriveSubmittedResult(*open_handle);
++		REQUIRE(CollectRows(*open_handle, true) == expected_rows);
++		verify_reusable();
++	}
++
++	SECTION("Non-invalidating error in explicit transaction leaves transaction usable") {
++		REQUIRE_NO_FAIL(
++		    exec_con.Query("SET default_transaction_invalidation_policy='SYNTACTIC_ERRORS_DO_NOT_INVALIDATE'"));
++		REQUIRE_NO_FAIL(exec_con.Query("BEGIN"));
++		observer->Reset();
++		auto cat_req = MakeRequest(encoded);
++		cat_req.plan_factory = [](ClientContext &) -> unique_ptr<PhysicalPlan> {
++			throw CatalogException("missing entry in direct plan restore");
++		};
++		auto cat_res = exec_con.context->ExecutePhysicalPlan(std::move(cat_req));
++		REQUIRE(cat_res->HasError());
++		REQUIRE(cat_res->GetErrorType() == ExceptionType::CATALOG);
++		REQUIRE(observer->query_begin == 1);
++		REQUIRE(observer->query_end == 1);
++		REQUIRE(exec_con.context->HasActiveTransaction());
++
++		auto ok_in_tx = exec_con.context->ExecutePhysicalPlan(MakeRequest(encoded));
++		REQUIRE_NO_FAIL(*ok_in_tx);
++		REQUIRE(CollectRows(*ok_in_tx, true) == expected_rows);
++		REQUIRE_NO_FAIL(exec_con.Query("COMMIT"));
++		REQUIRE_NO_FAIL(exec_con.Query("RESET default_transaction_invalidation_policy"));
++	}
++
++	SECTION("Invalidated database rejects direct physical plan start cleanly") {
++		DuckDB disposable_db(nullptr);
++		Connection disposable_plan_con(disposable_db);
++		Connection disposable_exec_con(disposable_db);
++		auto simple_encoded = EncodeSQLPlan(disposable_plan_con, "SELECT 1 AS a");
++		ValidChecker::Invalidate(*disposable_db.instance, "simulated fatal failure");
++
++		auto inv_res = disposable_exec_con.context->ExecutePhysicalPlan(MakeRequest(simple_encoded));
++		REQUIRE(inv_res->HasError());
++		REQUIRE(inv_res->GetErrorType() == ExceptionType::FATAL);
++	}
++}
++
++// DSK-IR-008: Explicit collector mode enforcement bypasses automatic PhysicalResultCollector::GetResultCollector
++// and ClientConfig::get_result_collector heuristics, and strictly validates CUSTOM_COLLECTOR outputs.
++TEST_CASE("Direct physical plan start enforces explicit collector mode", "[api][physical_plan_start]") {
++	DuckDB db(nullptr);
++	Connection plan_con(db);
++	Connection exec_con(db);
++	PopulateTestTables(plan_con);
++
++	const string sql = "SELECT id, v FROM t ORDER BY v ASC, id ASC";
++	auto expected = plan_con.Query(sql);
++	REQUIRE_NO_FAIL(*expected);
++	auto expected_ordered = CollectRows(*expected, false);
++	auto expected_sorted = expected_ordered;
++	std::sort(expected_sorted.begin(), expected_sorted.end());
++
++	// Install a sentinel ClientConfig::get_result_collector to prove direct physical plan start never invokes it.
++	atomic<idx_t> client_config_collector_calls {0};
++	ScopedConfigSetting guard(
++	    ClientConfig::GetConfig(*exec_con.context),
++	    [&](ClientConfig &cfg) {
++		    cfg.get_result_collector = [&](ClientContext &ctx, PreparedStatementData &data) {
++			    client_config_collector_calls++;
++			    return PhysicalResultCollector::GetResultCollector(ctx, data);
++		    };
++	    },
++	    [](ClientConfig &cfg) { cfg.get_result_collector = nullptr; });
++
++	SECTION("DEFAULT_UNORDERED uses SimpleBufferedData and bypasses ClientConfig hook") {
++		auto encoded = EncodeSQLPlan(plan_con, sql, PhysicalPlanCollectorMode::DEFAULT_UNORDERED, "unordered_mode");
++		auto handle = exec_con.context->SubmitPhysicalPlan(MakeRequest(encoded, false));
++		REQUIRE_NO_FAIL(*handle);
++		REQUIRE(handle->GetBufferedData().FormatContext().ordering == ResultOrdering::UNORDERED);
++		REQUIRE_NOTHROW(handle->GetBufferedData().Cast<SimpleBufferedData>());
++		DriveSubmittedResult(*handle);
++		REQUIRE(CollectRows(*handle, true) == expected_sorted);
++		REQUIRE(client_config_collector_calls == 0);
++	}
++
++	SECTION("DEFAULT_BATCH_ORDERED uses BatchedBufferedData and bypasses ClientConfig hook") {
++		auto encoded =
++		    EncodeSQLPlan(plan_con, sql, PhysicalPlanCollectorMode::DEFAULT_BATCH_ORDERED, "batch_ordered_mode");
++		auto handle = exec_con.context->SubmitPhysicalPlan(MakeRequest(encoded, false));
++		REQUIRE_NO_FAIL(*handle);
++		REQUIRE(handle->GetBufferedData().FormatContext().ordering == ResultOrdering::BATCH_INDEX_ORDERED);
++		REQUIRE_NOTHROW(handle->GetBufferedData().Cast<BatchedBufferedData>());
++		DriveSubmittedResult(*handle);
++		REQUIRE(CollectRows(*handle, false) == expected_ordered);
++		REQUIRE(client_config_collector_calls == 0);
++	}
++
++	SECTION("CUSTOM_COLLECTOR invokes caller-supplied collector for both sink and delegating collectors") {
++		auto encoded = EncodeSQLPlan(plan_con, sql, PhysicalPlanCollectorMode::CUSTOM_COLLECTOR, "custom_mode");
++
++		// 1. Custom non-delegating PhysicalResultSink with SOURCE_ORDERED.
++		atomic<idx_t> factory_calls {0};
++		auto sink_req = MakeRequest(encoded);
++		sink_req.metadata.custom_collector_factory = [&](ClientContext &, PreparedStatementData &data) {
++			factory_calls++;
++			return make_uniq<PhysicalResultSink>(*data.physical_plan, data, ResultOrdering::SOURCE_ORDERED);
++		};
++		auto sink_res = exec_con.context->ExecutePhysicalPlan(std::move(sink_req));
++		REQUIRE_NO_FAIL(*sink_res);
++		REQUIRE(factory_calls == 1);
++		REQUIRE(CollectRows(*sink_res, false) == expected_ordered);
++		REQUIRE(client_config_collector_calls == 0);
++
++		// 2. Custom delegating PhysicalResultCollector building its own QueryResult.
++		atomic<idx_t> delegating_sink_calls {0};
++		auto del_req = MakeRequest(encoded);
++		del_req.metadata.custom_collector_factory = [&](ClientContext &, PreparedStatementData &data) {
++			return make_uniq<CustomDelegatingCollector>(*data.physical_plan, data, delegating_sink_calls);
++		};
++		auto del_res = exec_con.context->ExecutePhysicalPlan(std::move(del_req));
++		REQUIRE_NO_FAIL(*del_res);
++		REQUIRE(delegating_sink_calls > 0);
++		REQUIRE(CollectRows(*del_res, false) == expected_ordered);
++		REQUIRE(client_config_collector_calls == 0);
++
++		// 3. Delegating collector error propagates cleanly and ends query.
++		atomic<idx_t> fail_sink_calls {0};
++		auto fail_del_req = MakeRequest(encoded);
++		fail_del_req.metadata.custom_collector_factory = [&](ClientContext &, PreparedStatementData &data) {
++			return make_uniq<CustomDelegatingCollector>(*data.physical_plan, data, fail_sink_calls, true);
++		};
++		auto fail_del_res = exec_con.context->ExecutePhysicalPlan(std::move(fail_del_req));
++		REQUIRE(fail_del_res->HasError());
++		REQUIRE(StringUtil::Contains(fail_del_res->GetError(), "custom collector sink failed"));
++		REQUIRE(!exec_con.context->HasActiveTransaction());
++
++		// 4. Delegating collector rejects non-ChunkFormat and buffer-managed ChunkFormat.
++		auto bad_fmt_req = MakeRequest(encoded);
++		bad_fmt_req.query_parameters = QueryParameters(make_shared_ptr<StubNonChunkFormat>());
++		bad_fmt_req.metadata.custom_collector_factory = [&](ClientContext &, PreparedStatementData &data) {
++			return make_uniq<CustomDelegatingCollector>(*data.physical_plan, data, delegating_sink_calls);
++		};
++		auto bad_fmt_res = exec_con.context->ExecutePhysicalPlan(std::move(bad_fmt_req));
++		REQUIRE(bad_fmt_res->HasError());
++		REQUIRE(bad_fmt_res->GetErrorType() == ExceptionType::INVALID_INPUT);
++
++		auto bad_bm_req = MakeRequest(encoded);
++		bad_bm_req.query_parameters = QueryParameters(ChunkFormat::BufferManaged());
++		bad_bm_req.metadata.custom_collector_factory = [&](ClientContext &, PreparedStatementData &data) {
++			return make_uniq<CustomDelegatingCollector>(*data.physical_plan, data, delegating_sink_calls);
++		};
++		auto bad_bm_res = exec_con.context->ExecutePhysicalPlan(std::move(bad_bm_req));
++		REQUIRE(bad_bm_res->HasError());
++		REQUIRE(bad_bm_res->GetErrorType() == ExceptionType::INVALID_INPUT);
++	}
++
++	SECTION("CUSTOM_COLLECTOR rejects null, non-collector, and mismatched-type operators") {
++		auto encoded = EncodeSQLPlan(plan_con, sql, PhysicalPlanCollectorMode::CUSTOM_COLLECTOR, "bad_custom_mode");
++
++		// Null collector returned.
++		auto null_req = MakeRequest(encoded);
++		null_req.metadata.custom_collector_factory = [](ClientContext &,
++		                                                PreparedStatementData &) -> unique_ptr<PhysicalOperator> {
++			return nullptr;
++		};
++		auto null_res = exec_con.context->ExecutePhysicalPlan(std::move(null_req));
++		REQUIRE(null_res->HasError());
++		REQUIRE(null_res->GetErrorType() == ExceptionType::INVALID_INPUT);
++
++		// Non-RESULT_COLLECTOR operator returned.
++		auto wrong_op_req = MakeRequest(encoded);
++		wrong_op_req.metadata.custom_collector_factory = [](ClientContext &, PreparedStatementData &data) {
++			return make_uniq<PhysicalDummyScan>(*data.physical_plan, data.types, 1);
++		};
++		auto wrong_op_res = exec_con.context->ExecutePhysicalPlan(std::move(wrong_op_req));
++		REQUIRE(wrong_op_res->HasError());
++		REQUIRE(wrong_op_res->GetErrorType() == ExceptionType::INVALID_INPUT);
++
++		// RESULT_COLLECTOR whose output types mismatch statement metadata.
++		auto wrong_types_req = MakeRequest(encoded);
++		wrong_types_req.metadata.custom_collector_factory = [](ClientContext &, PreparedStatementData &data) {
++			return make_uniq<MismatchedTypeCollector>(*data.physical_plan, data);
++		};
++		auto wrong_types_res = exec_con.context->ExecutePhysicalPlan(std::move(wrong_types_req));
++		REQUIRE(wrong_types_res->HasError());
++		REQUIRE(wrong_types_res->GetErrorType() == ExceptionType::INVALID_INPUT);
++		REQUIRE(!exec_con.context->HasActiveTransaction());
++	}
++}

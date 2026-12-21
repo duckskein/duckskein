@@ -1,0 +1,2431 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yuanyuanli615-ctrl <yuanyuanli615-ctrl@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 05:53:13 +0000
+Subject: [PATCH 10/13] Add physical selection constraints to
+ PhysicalPlanGenerator
+
+Allow callers to attach PhysicalSelectionConstraintSet to PhysicalPlanGenerator
+to request concrete join algorithms/build sides, aggregate implementations,
+and order/Top-N implementations with strict precondition validation and zero
+fallback while preserving native selection when unconstrained.
+
+Seam: NATIVE_SELECTED_PHYSICAL_PLANNING
+Seam-Tests: DSK-IR-004, DSK-IR-005, DSK-IR-011, DSK-OPT-012, DSK-OPT-016, DSK-OPT-017
+Seam-Upstream: none
+Seam-Removal: upstream supports an equivalent native physical selection entry point
+
+diff --git a/src/execution/physical_plan/CMakeLists.txt b/src/execution/physical_plan/CMakeLists.txt
+index 0e57d78966c..b4a9a4e0f1e 100644
+--- a/src/execution/physical_plan/CMakeLists.txt
++++ b/src/execution/physical_plan/CMakeLists.txt
+@@ -1,6 +1,7 @@
+ add_library_unity(
+   duckdb_physical_plan
+   OBJECT
++  physical_selection_constraint.cpp
+   plan_aggregate.cpp
+   plan_any_join.cpp
+   plan_asof_join.cpp
+diff --git a/src/execution/physical_plan/physical_selection_constraint.cpp b/src/execution/physical_plan/physical_selection_constraint.cpp
+new file mode 100644
+index 00000000000..6661bd59f75
+--- /dev/null
++++ b/src/execution/physical_plan/physical_selection_constraint.cpp
+@@ -0,0 +1,122 @@
++#include "duckdb/execution/physical_selection_constraint.hpp"
++
++#include "duckdb/planner/logical_operator.hpp"
++
++namespace duckdb {
++
++const char *SelectedJoinAlgorithmToString(SelectedJoinAlgorithm algorithm) {
++	switch (algorithm) {
++	case SelectedJoinAlgorithm::AUTO:
++		return "AUTO";
++	case SelectedJoinAlgorithm::HASH_JOIN:
++		return "HASH_JOIN";
++	case SelectedJoinAlgorithm::IE_JOIN:
++		return "IE_JOIN";
++	case SelectedJoinAlgorithm::PIECEWISE_MERGE_JOIN:
++		return "PIECEWISE_MERGE_JOIN";
++	case SelectedJoinAlgorithm::NESTED_LOOP_JOIN:
++		return "NESTED_LOOP_JOIN";
++	case SelectedJoinAlgorithm::BLOCKWISE_NL_JOIN:
++		return "BLOCKWISE_NL_JOIN";
++	case SelectedJoinAlgorithm::CROSS_PRODUCT:
++		return "CROSS_PRODUCT";
++	default:
++		return "UNKNOWN";
++	}
++}
++
++const char *SelectedBuildSideToString(SelectedBuildSide build_side) {
++	switch (build_side) {
++	case SelectedBuildSide::AUTO:
++		return "AUTO";
++	case SelectedBuildSide::RIGHT:
++		return "RIGHT";
++	case SelectedBuildSide::LEFT:
++		return "LEFT";
++	default:
++		return "UNKNOWN";
++	}
++}
++
++const char *SelectedAggregateAlgorithmToString(SelectedAggregateAlgorithm algorithm) {
++	switch (algorithm) {
++	case SelectedAggregateAlgorithm::AUTO:
++		return "AUTO";
++	case SelectedAggregateAlgorithm::HASH_AGGREGATE:
++		return "HASH_AGGREGATE";
++	case SelectedAggregateAlgorithm::PERFECT_HASH_AGGREGATE:
++		return "PERFECT_HASH_AGGREGATE";
++	case SelectedAggregateAlgorithm::PARTITIONED_AGGREGATE:
++		return "PARTITIONED_AGGREGATE";
++	case SelectedAggregateAlgorithm::UNGROUPED_AGGREGATE:
++		return "UNGROUPED_AGGREGATE";
++	default:
++		return "UNKNOWN";
++	}
++}
++
++const char *SelectedOrderAlgorithmToString(SelectedOrderAlgorithm algorithm) {
++	switch (algorithm) {
++	case SelectedOrderAlgorithm::AUTO:
++		return "AUTO";
++	case SelectedOrderAlgorithm::ORDER:
++		return "ORDER";
++	case SelectedOrderAlgorithm::TOP_N:
++		return "TOP_N";
++	default:
++		return "UNKNOWN";
++	}
++}
++
++void PhysicalSelectionConstraintSet::SetJoinConstraint(const LogicalOperator &op, JoinSelectionConstraint constraint) {
++	join_constraints[&op] = constraint;
++}
++
++void PhysicalSelectionConstraintSet::SetAggregateConstraint(const LogicalOperator &op,
++                                                            AggregateSelectionConstraint constraint) {
++	aggregate_constraints[&op] = constraint;
++}
++
++void PhysicalSelectionConstraintSet::SetOrderConstraint(const LogicalOperator &op,
++                                                        OrderSelectionConstraint constraint) {
++	order_constraints[&op] = constraint;
++}
++
++optional_ptr<const JoinSelectionConstraint>
++PhysicalSelectionConstraintSet::FindJoinConstraint(const LogicalOperator &op) const {
++	auto it = join_constraints.find(&op);
++	if (it == join_constraints.end()) {
++		return nullptr;
++	}
++	return &it->second;
++}
++
++optional_ptr<const AggregateSelectionConstraint>
++PhysicalSelectionConstraintSet::FindAggregateConstraint(const LogicalOperator &op) const {
++	auto it = aggregate_constraints.find(&op);
++	if (it == aggregate_constraints.end()) {
++		return nullptr;
++	}
++	return &it->second;
++}
++
++optional_ptr<const OrderSelectionConstraint>
++PhysicalSelectionConstraintSet::FindOrderConstraint(const LogicalOperator &op) const {
++	auto it = order_constraints.find(&op);
++	if (it == order_constraints.end()) {
++		return nullptr;
++	}
++	return &it->second;
++}
++
++bool PhysicalSelectionConstraintSet::Empty() const {
++	return join_constraints.empty() && aggregate_constraints.empty() && order_constraints.empty();
++}
++
++void PhysicalSelectionConstraintSet::Clear() {
++	join_constraints.clear();
++	aggregate_constraints.clear();
++	order_constraints.clear();
++}
++
++} // namespace duckdb
+diff --git a/src/execution/physical_plan/plan_aggregate.cpp b/src/execution/physical_plan/plan_aggregate.cpp
+index 2a127920d8d..91c138dfdbc 100644
+--- a/src/execution/physical_plan/plan_aggregate.cpp
++++ b/src/execution/physical_plan/plan_aggregate.cpp
+@@ -1,3 +1,4 @@
++#include "duckdb/common/string_util.hpp"
+ #include "duckdb/main/settings.hpp"
+ #include "duckdb/function/partition_stats.hpp"
+ 
+@@ -128,10 +129,18 @@ bool PhysicalPlanGenerator::HasSingleValuePartitions(ClientContext &context,
+ 	return true;
+ }
+ 
+-static bool CanUsePerfectHashAggregate(ClientContext &context, LogicalAggregate &op, vector<idx_t> &bits_per_group) {
++static bool CanUsePerfectHashAggregate(ClientContext &context, LogicalAggregate &op, vector<idx_t> &bits_per_group,
++                                       optional_idx max_perfect_ht_bits = optional_idx(),
++                                       optional_ptr<string> failure_reason = nullptr) {
++	bits_per_group.clear();
+ 	if (op.grouping_sets.size() > 1 || !op.grouping_functions.empty()) {
++		if (failure_reason) {
++			*failure_reason = "multiple grouping sets or GROUPING functions are not supported";
++		}
+ 		return false;
+ 	}
++	const idx_t max_bits = max_perfect_ht_bits.IsValid() ? max_perfect_ht_bits.GetIndex()
++	                                                     : Settings::Get<PerfectHtThresholdSetting>(context);
+ 	idx_t perfect_hash_bits = 0;
+ 	for (idx_t group_idx = 0; group_idx < op.groups.size(); group_idx++) {
+ 		auto &group = op.groups[group_idx];
+@@ -149,6 +158,10 @@ static bool CanUsePerfectHashAggregate(ClientContext &context, LogicalAggregate
+ 			break;
+ 		default:
+ 			// we only support simple integer types for perfect hashing
++			if (failure_reason) {
++				*failure_reason = StringUtil::Format("group column %llu has non-integer type %s", group_idx,
++				                                     group->GetReturnType().ToString());
++			}
+ 			return false;
+ 		}
+ 		// check if the group has stats available
+@@ -164,6 +177,10 @@ static bool CanUsePerfectHashAggregate(ClientContext &context, LogicalAggregate
+ 				break;
+ 			default:
+ 				// type is too large and there are no stats: skip perfect hashing
++				if (failure_reason) {
++					*failure_reason = StringUtil::Format("group column %llu of type %s lacks min/max statistics",
++					                                     group_idx, group_type.ToString());
++				}
+ 				return false;
+ 			}
+ 			// construct stats with the min and max value of the type
+@@ -174,11 +191,18 @@ static bool CanUsePerfectHashAggregate(ClientContext &context, LogicalAggregate
+ 		auto &nstats = *stats;
+ 
+ 		if (!NumericStats::HasMinMax(nstats)) {
++			if (failure_reason) {
++				*failure_reason =
++				    StringUtil::Format("group column %llu statistics do not have min/max bounds", group_idx);
++			}
+ 			return false;
+ 		}
+ 
+ 		if (NumericStats::Max(*stats) < NumericStats::Min(*stats)) {
+ 			// May result in underflow
++			if (failure_reason) {
++				*failure_reason = StringUtil::Format("group column %llu statistics have max < min", group_idx);
++			}
+ 			return false;
+ 		}
+ 
+@@ -217,11 +241,17 @@ static bool CanUsePerfectHashAggregate(ClientContext &context, LogicalAggregate
+ 
+ 		uint64_t range;
+ 		if (!Hugeint::TryCast(range_h, range)) {
++			if (failure_reason) {
++				*failure_reason = StringUtil::Format("group column %llu value range overflows uint64", group_idx);
++			}
+ 			return false;
+ 		}
+ 
+ 		// bail out on any range bigger than 2^32
+ 		if (range >= NumericLimits<int32_t>::Maximum()) {
++			if (failure_reason) {
++				*failure_reason = StringUtil::Format("group column %llu value range exceeds 2^31 - 1", group_idx);
++			}
+ 			return false;
+ 		}
+ 
+@@ -231,8 +261,12 @@ static bool CanUsePerfectHashAggregate(ClientContext &context, LogicalAggregate
+ 		bits_per_group.push_back(required_bits);
+ 		perfect_hash_bits += required_bits;
+ 		// check if we have exceeded the bits for the hash
+-		if (perfect_hash_bits > Settings::Get<PerfectHtThresholdSetting>(context)) {
++		if (perfect_hash_bits > max_bits) {
+ 			// too many bits for perfect hash
++			if (failure_reason) {
++				*failure_reason = StringUtil::Format("required perfect hash bits (%llu) exceed maximum (%llu)",
++				                                     perfect_hash_bits, max_bits);
++			}
+ 			return false;
+ 		}
+ 	}
+@@ -240,6 +274,10 @@ static bool CanUsePerfectHashAggregate(ClientContext &context, LogicalAggregate
+ 		auto &aggregate = expression->Cast<BoundAggregateExpression>();
+ 		if (aggregate.IsDistinct() || !aggregate.Function().HasStateCombineCallback()) {
+ 			// distinct aggregates are not supported in perfect hash aggregates
++			if (failure_reason) {
++				*failure_reason = aggregate.IsDistinct() ? "DISTINCT aggregates are not supported"
++				                                         : "aggregate function lacks state combine callback";
++			}
+ 			return false;
+ 		}
+ 	}
+@@ -263,7 +301,7 @@ PhysicalOperator &PhysicalPlanGenerator::CreatePlan(LogicalAggregate &op) {
+ 	}
+ 
+ 	// Check if all groups are valid
+-	if (op.group_stats.empty()) {
++	if (op.group_stats.size() < op.groups.size()) {
+ 		op.group_stats.resize(op.groups.size());
+ 	}
+ 	auto group_validity = TupleDataValidityType::CANNOT_HAVE_NULL_VALUES;
+@@ -275,6 +313,88 @@ PhysicalOperator &PhysicalPlanGenerator::CreatePlan(LogicalAggregate &op) {
+ 		break;
+ 	}
+ 
++	const auto constraint = selection_constraints ? selection_constraints->FindAggregateConstraint(op) : nullptr;
++	if (constraint && constraint->algorithm != SelectedAggregateAlgorithm::AUTO) {
++		switch (constraint->algorithm) {
++		case SelectedAggregateAlgorithm::UNGROUPED_AGGREGATE: {
++			if (!op.groups.empty() || op.grouping_sets.size() > 1 || !op.grouping_functions.empty()) {
++				throw InvalidInputException(
++				    "Selected physical aggregate algorithm UNGROUPED_AGGREGATE requires an ungrouped aggregate "
++				    "without multiple grouping sets or GROUPING functions");
++			}
++			auto &group_by = Make<PhysicalUngroupedAggregate>(op.types, std::move(op.expressions),
++			                                                  op.estimated_cardinality, op.distinct_validity);
++			group_by.children.push_back(plan);
++			return group_by;
++		}
++		case SelectedAggregateAlgorithm::PARTITIONED_AGGREGATE: {
++			if (op.groups.empty()) {
++				throw InvalidInputException(
++				    "Selected physical aggregate algorithm PARTITIONED_AGGREGATE requires at least one grouping "
++				    "column");
++			}
++			if (!can_use_simple_aggregation) {
++				throw InvalidInputException(
++				    "Selected physical aggregate algorithm PARTITIONED_AGGREGATE requires aggregates supporting "
++				    "simple state updates");
++			}
++			vector<column_t> partition_columns;
++			if (!CanUsePartitionedAggregate(context, op, plan, partition_columns)) {
++				throw InvalidInputException(
++				    "Selected physical aggregate algorithm PARTITIONED_AGGREGATE requires single-value partitioned "
++				    "input on the grouping columns without DISTINCT aggregates, multiple grouping sets, or GROUPING "
++				    "functions");
++			}
++			auto &group_by =
++			    Make<PhysicalPartitionedAggregate>(context, op.types, std::move(op.expressions), std::move(op.groups),
++			                                       std::move(partition_columns), op.estimated_cardinality);
++			group_by.children.push_back(plan);
++			return group_by;
++		}
++		case SelectedAggregateAlgorithm::PERFECT_HASH_AGGREGATE: {
++			if (op.groups.empty()) {
++				throw InvalidInputException(
++				    "Selected physical aggregate algorithm PERFECT_HASH_AGGREGATE requires at least one grouping "
++				    "column");
++			}
++			if (constraint->max_perfect_ht_bits.IsValid() && constraint->max_perfect_ht_bits.GetIndex() > 32) {
++				throw InvalidInputException(
++				    "Selected physical aggregate algorithm PERFECT_HASH_AGGREGATE max_perfect_ht_bits (%llu) exceeds "
++				    "maximum supported 32 bits",
++				    constraint->max_perfect_ht_bits.GetIndex());
++			}
++			vector<idx_t> required_bits;
++			string failure_reason;
++			if (!CanUsePerfectHashAggregate(context, op, required_bits, constraint->max_perfect_ht_bits,
++			                                &failure_reason)) {
++				throw InvalidInputException(
++				    "Selected physical aggregate algorithm PERFECT_HASH_AGGREGATE preconditions not met: %s",
++				    failure_reason);
++			}
++			auto &group_by = Make<PhysicalPerfectHashAggregate>(context, op.types, std::move(op.expressions),
++			                                                    std::move(op.groups), std::move(op.group_stats),
++			                                                    std::move(required_bits), op.estimated_cardinality);
++			group_by.children.push_back(plan);
++			return group_by;
++		}
++		case SelectedAggregateAlgorithm::HASH_AGGREGATE: {
++			if (op.groups.empty() && op.grouping_sets.size() <= 1) {
++				throw InvalidInputException(
++				    "Selected physical aggregate algorithm HASH_AGGREGATE requires at least one grouping column or "
++				    "multiple grouping sets");
++			}
++			auto &group_by = Make<PhysicalHashAggregate>(
++			    context, op.types, std::move(op.expressions), std::move(op.groups), std::move(op.grouping_sets),
++			    std::move(op.grouping_functions), op.estimated_cardinality, group_validity, op.distinct_validity);
++			group_by.children.push_back(plan);
++			return group_by;
++		}
++		default:
++			throw InvalidInputException("Unknown SelectedAggregateAlgorithm value %u",
++			                            static_cast<uint32_t>(constraint->algorithm));
++		}
++	}
++
+ 	if (op.groups.empty() && op.grouping_sets.size() <= 1) {
+ 		// no groups: use the dedicated ungrouped aggregate path
+ 		auto &group_by = Make<PhysicalUngroupedAggregate>(op.types, std::move(op.expressions), op.estimated_cardinality,
+diff --git a/src/execution/physical_plan/plan_comparison_join.cpp b/src/execution/physical_plan/plan_comparison_join.cpp
+index 3a32675687d..1dc4ceeba9f 100644
+--- a/src/execution/physical_plan/plan_comparison_join.cpp
++++ b/src/execution/physical_plan/plan_comparison_join.cpp
+@@ -7,6 +7,7 @@
+ #include "duckdb/execution/operator/join/physical_nested_loop_join.hpp"
+ #include "duckdb/execution/operator/join/physical_piecewise_merge_join.hpp"
+ #include "duckdb/execution/operator/join/physical_recursive_cte_key_join.hpp"
++#include "duckdb/execution/operator/projection/physical_projection.hpp"
+ #include "duckdb/execution/operator/set/physical_recursive_cte.hpp"
+ #include "duckdb/execution/physical_plan_generator.hpp"
+ #include "duckdb/main/client_context.hpp"
+@@ -16,6 +17,7 @@
+ #include "duckdb/planner/operator/logical_comparison_join.hpp"
+ #include "duckdb/main/settings.hpp"
+ #include "duckdb/common/atomic.hpp"
++#include "duckdb/common/enum_util.hpp"
+ #include "duckdb/planner/joinside.hpp"
+ 
+ namespace duckdb {
+@@ -24,6 +26,274 @@ static void RewriteJoinCondition(unique_ptr<Expression> &root_expr, idx_t offset
+ 	    root_expr, [&](BoundReferenceExpression &ref, unique_ptr<Expression> &expr) { ref.IndexMutable() += offset; });
+ }
+ 
++static bool ComparisonJoinOutputsBothSides(JoinType join_type) {
++	switch (join_type) {
++	case JoinType::INNER:
++	case JoinType::LEFT:
++	case JoinType::RIGHT:
++	case JoinType::OUTER:
++		return true;
++	default:
++		return false;
++	}
++}
++
++static bool ComparisonJoinSupportsRangeOrNL(JoinType join_type) {
++	switch (join_type) {
++	case JoinType::INNER:
++	case JoinType::LEFT:
++	case JoinType::RIGHT:
++	case JoinType::OUTER:
++	case JoinType::SEMI:
++	case JoinType::ANTI:
++	case JoinType::MARK:
++		return true;
++	default:
++		return false;
++	}
++}
++
++static bool ComparisonJoinSupportsBlockwiseNL(JoinType join_type) {
++	switch (join_type) {
++	case JoinType::INNER:
++	case JoinType::LEFT:
++	case JoinType::RIGHT:
++	case JoinType::OUTER:
++	case JoinType::SEMI:
++	case JoinType::ANTI:
++		return true;
++	default:
++		return false;
++	}
++}
++
++static void ValidateJoinSelectionConstraint(const JoinSelectionConstraint &constraint) {
++	switch (constraint.build_side) {
++	case SelectedBuildSide::AUTO:
++	case SelectedBuildSide::RIGHT:
++	case SelectedBuildSide::LEFT:
++		break;
++	default:
++		throw InvalidInputException("Unknown SelectedBuildSide value %u", static_cast<uint32_t>(constraint.build_side));
++	}
++	switch (constraint.algorithm) {
++	case SelectedJoinAlgorithm::AUTO:
++	case SelectedJoinAlgorithm::HASH_JOIN:
++	case SelectedJoinAlgorithm::IE_JOIN:
++	case SelectedJoinAlgorithm::PIECEWISE_MERGE_JOIN:
++	case SelectedJoinAlgorithm::NESTED_LOOP_JOIN:
++	case SelectedJoinAlgorithm::BLOCKWISE_NL_JOIN:
++	case SelectedJoinAlgorithm::CROSS_PRODUCT:
++		break;
++	default:
++		throw InvalidInputException("Unknown SelectedJoinAlgorithm value %u",
++		                            static_cast<uint32_t>(constraint.algorithm));
++	}
++}
++
++//! Remaps BoundReferenceExpression indices in an arbitrary join predicate when left and right children are swapped.
++static void RemapFlippedArbitraryJoinCondition(unique_ptr<Expression> &root_expr, idx_t orig_left_width,
++                                               idx_t orig_right_width) {
++	ExpressionIterator::VisitExpressionMutable<BoundReferenceExpression>(
++	    root_expr, [&](BoundReferenceExpression &ref, unique_ptr<Expression> &) {
++		    if (ref.Index() < orig_left_width) {
++			    ref.IndexMutable() += orig_right_width;
++		    } else {
++			    D_ASSERT(ref.Index() < orig_left_width + orig_right_width);
++			    ref.IndexMutable() -= orig_left_width;
++		    }
++	    });
++}
++
++//! Flips a LogicalComparisonJoin in place so its original LHS becomes the physical RHS (build side).
++//! Records original output types and side widths so callers can restore the parent-expected column order.
++static void FlipComparisonJoinForLeftBuild(LogicalComparisonJoin &op, vector<LogicalType> &orig_types,
++                                           idx_t &orig_left_output_count, idx_t &orig_right_output_count) {
++	if (op.join_type == JoinType::INVALID || !HasInverseJoinType(op.join_type)) {
++		throw InvalidInputException("Selected physical join build side LEFT is not supported for join type %s",
++		                            EnumUtil::ToString(op.join_type));
++	}
++	orig_types = op.types;
++	const auto orig_left_width = op.children[0]->types.size();
++	const auto orig_right_width = op.children[1]->types.size();
++	if (ComparisonJoinOutputsBothSides(op.join_type)) {
++		auto orig_left_proj_types = LogicalOperator::MapTypes(op.children[0]->types, op.left_projection_map);
++		auto orig_right_proj_types = LogicalOperator::MapTypes(op.children[1]->types, op.right_projection_map);
++		orig_left_output_count = orig_left_proj_types.size();
++		orig_right_output_count = orig_right_proj_types.size();
++		D_ASSERT(orig_left_output_count + orig_right_output_count == orig_types.size());
++		vector<LogicalType> flipped_types;
++		flipped_types.reserve(orig_types.size());
++		flipped_types.insert(flipped_types.end(), orig_right_proj_types.begin(), orig_right_proj_types.end());
++		flipped_types.insert(flipped_types.end(), orig_left_proj_types.begin(), orig_left_proj_types.end());
++		op.types = std::move(flipped_types);
++	} else {
++		orig_left_output_count = 0;
++		orig_right_output_count = 0;
++	}
++
++	std::swap(op.children[0], op.children[1]);
++	op.join_type = InverseJoinType(op.join_type);
++	std::swap(op.left_projection_map, op.right_projection_map);
++	for (auto &cond : op.conditions) {
++		if (cond.IsComparison()) {
++			cond.Swap();
++		} else {
++			RemapFlippedArbitraryJoinCondition(cond.JoinExpressionReference(), orig_left_width, orig_right_width);
++		}
++	}
++	// Precomputed join filter pushdown targets the original probe side and is invalid after flipping build/probe roles.
++	op.filter_pushdown.reset();
++}
++
++static PhysicalOperator &PlanSelectedComparisonJoin(PhysicalPlanGenerator &generator, LogicalComparisonJoin &op,
++                                                    PhysicalOperator &left, PhysicalOperator &right,
++                                                    const JoinSelectionConstraint &constraint) {
++	if (constraint.algorithm == SelectedJoinAlgorithm::CROSS_PRODUCT) {
++		if (!op.conditions.empty()) {
++			throw InvalidInputException(
++			    "Selected physical join algorithm CROSS_PRODUCT requires empty join conditions");
++		}
++		if (op.join_type != JoinType::INNER) {
++			throw InvalidInputException(
++			    "Selected physical join algorithm CROSS_PRODUCT requires INNER join type, got %s",
++			    EnumUtil::ToString(op.join_type));
++		}
++		if (!op.left_projection_map.empty() || !op.right_projection_map.empty()) {
++			throw InvalidInputException(
++			    "Selected physical join algorithm CROSS_PRODUCT does not support join projection maps");
++		}
++		return generator.Make<PhysicalCrossProduct>(op.types, left, right, op.estimated_cardinality);
++	}
++
++	if (op.conditions.empty()) {
++		throw InvalidInputException("Selected physical join algorithm %s requires at least one join condition",
++		                            SelectedJoinAlgorithmToString(constraint.algorithm));
++	}
++
++	idx_t has_range = 0;
++	const bool has_equality = op.HasEquality(has_range);
++
++	switch (constraint.algorithm) {
++	case SelectedJoinAlgorithm::HASH_JOIN: {
++		if (!has_equality) {
++			throw InvalidInputException(
++			    "Selected physical join algorithm HASH_JOIN requires at least one equality join condition");
++		}
++		if (op.join_type == JoinType::MARK && op.HasArbitraryConditions()) {
++			throw InvalidInputException(
++			    "Selected physical join algorithm HASH_JOIN does not support arbitrary predicates on MARK joins");
++		}
++		return generator.Make<PhysicalHashJoin>(
++		    op, left, right, std::move(op.conditions), op.join_type, op.left_projection_map, op.right_projection_map,
++		    std::move(op.mark_types), op.estimated_cardinality, std::move(op.filter_pushdown));
++	}
++	case SelectedJoinAlgorithm::IE_JOIN: {
++		if (has_range < 2) {
++			throw InvalidInputException(
++			    "Selected physical join algorithm IE_JOIN requires at least two range inequality conditions (found "
++			    "%llu)",
++			    has_range);
++		}
++		if (!generator.recursive_cte_tables.empty()) {
++			throw InvalidInputException(
++			    "Selected physical join algorithm IE_JOIN is not supported in queries containing recursive CTEs");
++		}
++		if (!ComparisonJoinSupportsRangeOrNL(op.join_type)) {
++			throw InvalidInputException("Selected physical join algorithm IE_JOIN does not support join type %s",
++			                            EnumUtil::ToString(op.join_type));
++		}
++		if (!ComparisonJoinOutputsBothSides(op.join_type) && !op.left_projection_map.empty()) {
++			throw InvalidInputException(
++			    "Selected physical join algorithm IE_JOIN does not support left projection maps for %s joins",
++			    EnumUtil::ToString(op.join_type));
++		}
++		return generator.Make<PhysicalIEJoin>(op, left, right, std::move(op.conditions), op.join_type,
++		                                      op.estimated_cardinality, std::move(op.filter_pushdown));
++	}
++	case SelectedJoinAlgorithm::PIECEWISE_MERGE_JOIN: {
++		if (has_range == 0) {
++			throw InvalidInputException(
++			    "Selected physical join algorithm PIECEWISE_MERGE_JOIN requires at least one range inequality "
++			    "condition");
++		}
++		if (has_equality) {
++			throw InvalidInputException(
++			    "Selected physical join algorithm PIECEWISE_MERGE_JOIN does not support equality join conditions");
++		}
++		if (!ComparisonJoinSupportsRangeOrNL(op.join_type)) {
++			throw InvalidInputException(
++			    "Selected physical join algorithm PIECEWISE_MERGE_JOIN does not support join type %s",
++			    EnumUtil::ToString(op.join_type));
++		}
++		if ((op.join_type == JoinType::SEMI || op.join_type == JoinType::ANTI || op.join_type == JoinType::MARK) &&
++		    op.conditions.size() != 1) {
++			throw InvalidInputException(
++			    "Selected physical join algorithm PIECEWISE_MERGE_JOIN requires exactly one condition for %s joins "
++			    "(found %llu)",
++			    EnumUtil::ToString(op.join_type), op.conditions.size());
++		}
++		if (!op.left_projection_map.empty() ||
++		    (ComparisonJoinOutputsBothSides(op.join_type) && !op.right_projection_map.empty())) {
++			throw InvalidInputException(
++			    "Selected physical join algorithm PIECEWISE_MERGE_JOIN does not support join projection maps");
++		}
++		return generator.Make<PhysicalPiecewiseMergeJoin>(op, left, right, std::move(op.conditions), op.join_type,
++		                                                  op.estimated_cardinality, std::move(op.filter_pushdown));
++	}
++	case SelectedJoinAlgorithm::NESTED_LOOP_JOIN: {
++		if (!ComparisonJoinSupportsRangeOrNL(op.join_type)) {
++			throw InvalidInputException(
++			    "Selected physical join algorithm NESTED_LOOP_JOIN does not support join type %s",
++			    EnumUtil::ToString(op.join_type));
++		}
++		if (!PhysicalNestedLoopJoin::IsSupported(op.conditions, op.join_type)) {
++			throw InvalidInputException(
++			    "Selected physical join algorithm NESTED_LOOP_JOIN is not supported for the given join conditions and "
++			    "join type %s",
++			    EnumUtil::ToString(op.join_type));
++		}
++		if (op.join_type == JoinType::MARK && (op.conditions.size() != 1 || !op.conditions[0].IsComparison())) {
++			throw InvalidInputException(
++			    "Selected physical join algorithm NESTED_LOOP_JOIN requires a single comparison condition for MARK "
++			    "joins");
++		}
++		if ((!op.left_projection_map.empty() && op.join_type != JoinType::MARK) ||
++		    (ComparisonJoinOutputsBothSides(op.join_type) && !op.right_projection_map.empty())) {
++			throw InvalidInputException(
++			    "Selected physical join algorithm NESTED_LOOP_JOIN does not support non-empty join projection maps for "
++			    "%s joins",
++			    EnumUtil::ToString(op.join_type));
++		}
++		return generator.Make<PhysicalNestedLoopJoin>(op, left, right, std::move(op.conditions), op.join_type,
++		                                              op.estimated_cardinality, std::move(op.filter_pushdown));
++	}
++	case SelectedJoinAlgorithm::BLOCKWISE_NL_JOIN: {
++		if (!ComparisonJoinSupportsBlockwiseNL(op.join_type)) {
++			throw InvalidInputException(
++			    "Selected physical join algorithm BLOCKWISE_NL_JOIN does not support join type %s",
++			    EnumUtil::ToString(op.join_type));
++		}
++		if (!op.left_projection_map.empty() ||
++		    (ComparisonJoinOutputsBothSides(op.join_type) && !op.right_projection_map.empty())) {
++			throw InvalidInputException(
++			    "Selected physical join algorithm BLOCKWISE_NL_JOIN does not support join projection maps");
++		}
++		for (auto &cond : op.conditions) {
++			if (cond.IsComparison()) {
++				RewriteJoinCondition(cond.RightReference(), left.types.size());
++			}
++		}
++		auto condition = JoinCondition::CreateExpression(std::move(op.conditions));
++		return generator.Make<PhysicalBlockwiseNLJoin>(op, left, right, std::move(condition), op.join_type,
++		                                               op.estimated_cardinality);
++	}
++	default:
++		throw InvalidInputException("Unknown SelectedJoinAlgorithm value %u",
++		                            static_cast<uint32_t>(constraint.algorithm));
++	}
++}
++
+ static optional_ptr<PhysicalRecursiveCTEStateScan>
+ FindDirectRecursiveStateScan(PhysicalOperator &op,
+                              const unordered_map<TableIndex, RecursiveCTEPlanningInfo> &recursive_cte_planning) {
+@@ -177,48 +447,98 @@ CreateRecursiveKeyProbeNormalizers(ClientContext &context, const PhysicalRecursi
+ PhysicalOperator &PhysicalPlanGenerator::PlanComparisonJoin(LogicalComparisonJoin &op) {
+ 	// now visit the children
+ 	D_ASSERT(op.children.size() == 2);
++	const auto constraint = selection_constraints ? selection_constraints->FindJoinConstraint(op) : nullptr;
++	bool flipped_for_left_build = false;
++	vector<LogicalType> orig_types;
++	idx_t orig_left_output_count = 0;
++	idx_t orig_right_output_count = 0;
++	if (constraint) {
++		ValidateJoinSelectionConstraint(*constraint);
++		if (constraint->build_side == SelectedBuildSide::LEFT) {
++			FlipComparisonJoinForLeftBuild(op, orig_types, orig_left_output_count, orig_right_output_count);
++			flipped_for_left_build = true;
++		}
++	}
++
+ 	idx_t lhs_cardinality = op.children[0]->EstimateCardinality(context);
+ 	idx_t rhs_cardinality = op.children[1]->EstimateCardinality(context);
+ 	auto &left = CreatePlan(*op.children[0]);
+ 	auto &right = CreatePlan(*op.children[1]);
+ 	left.estimated_cardinality = lhs_cardinality;
+ 	right.estimated_cardinality = rhs_cardinality;
+-	auto left_state = FindDirectRecursiveStateScan(left, recursive_cte_planning);
+-	auto right_state = FindDirectRecursiveStateScan(right, recursive_cte_planning);
+-	vector<idx_t> state_key_indices;
+-	vector<idx_t> probe_key_indices;
+-	vector<ExpressionType> key_comparisons;
+-	bool state_on_left;
+-	if (TryGetRecursiveKeyProbe(context, op, left, right, left_state, right_state, state_key_indices, probe_key_indices,
+-	                            key_comparisons, state_on_left)) {
+-		auto &state_scan = state_on_left ? *left_state : *right_state;
+-		auto &probe = state_on_left ? right : left;
+-		auto left_projection_map = PhysicalJoin::FillProjectionMap(left, op.left_projection_map);
+-		auto right_projection_map = PhysicalJoin::FillProjectionMap(right, op.right_projection_map);
+-		auto probe_key_normalizers = CreateRecursiveKeyProbeNormalizers(context, state_scan, state_key_indices);
+-		if (state_key_indices.size() < state_scan.distinct_idx.size()) {
+-			RecursiveCTEPartialKeySpec new_spec(state_key_indices, state_scan.distinct_idx.size());
+-			bool found = false;
+-			for (auto &spec : state_scan.partial_key_index_specs) {
+-				found = found || spec == new_spec;
+-			}
+-			if (!found) {
+-				state_scan.partial_key_index_specs.push_back(std::move(new_spec));
++
++	auto wrap_join_output = [&](PhysicalOperator &join_op) -> PhysicalOperator & {
++		if (!flipped_for_left_build || orig_left_output_count == 0 || orig_right_output_count == 0) {
++			return join_op;
++		}
++		vector<unique_ptr<Expression>> select_list;
++		select_list.reserve(orig_types.size());
++		for (idx_t i = 0; i < orig_left_output_count; i++) {
++			select_list.push_back(make_uniq<BoundReferenceExpression>(orig_types[i], orig_right_output_count + i));
++		}
++		for (idx_t i = 0; i < orig_right_output_count; i++) {
++			select_list.push_back(make_uniq<BoundReferenceExpression>(orig_types[orig_left_output_count + i], i));
++		}
++		auto &projection =
++		    Make<PhysicalProjection>(std::move(orig_types), std::move(select_list), join_op.estimated_cardinality);
++		projection.children.push_back(join_op);
++		return projection;
++	};
++
++	const bool has_explicit_constraint = constraint && (constraint->algorithm != SelectedJoinAlgorithm::AUTO ||
++	                                                    constraint->build_side != SelectedBuildSide::AUTO);
++	if (!has_explicit_constraint) {
++		auto left_state = FindDirectRecursiveStateScan(left, recursive_cte_planning);
++		auto right_state = FindDirectRecursiveStateScan(right, recursive_cte_planning);
++		vector<idx_t> state_key_indices;
++		vector<idx_t> probe_key_indices;
++		vector<ExpressionType> key_comparisons;
++		bool state_on_left;
++		if (TryGetRecursiveKeyProbe(context, op, left, right, left_state, right_state, state_key_indices,
++		                            probe_key_indices, key_comparisons, state_on_left)) {
++			auto &state_scan = state_on_left ? *left_state : *right_state;
++			auto &probe = state_on_left ? right : left;
++			auto left_projection_map = PhysicalJoin::FillProjectionMap(left, op.left_projection_map);
++			auto right_projection_map = PhysicalJoin::FillProjectionMap(right, op.right_projection_map);
++			auto probe_key_normalizers = CreateRecursiveKeyProbeNormalizers(context, state_scan, state_key_indices);
++			if (state_key_indices.size() < state_scan.distinct_idx.size()) {
++				RecursiveCTEPartialKeySpec new_spec(state_key_indices, state_scan.distinct_idx.size());
++				bool found = false;
++				for (auto &spec : state_scan.partial_key_index_specs) {
++					found = found || spec == new_spec;
++				}
++				if (!found) {
++					state_scan.partial_key_index_specs.push_back(std::move(new_spec));
++				}
+ 			}
++			return Make<PhysicalRecursiveCTEKeyJoin>(op, probe, state_scan, state_on_left, std::move(state_key_indices),
++			                                         std::move(probe_key_indices), std::move(key_comparisons),
++			                                         std::move(probe_key_normalizers), std::move(left_projection_map),
++			                                         std::move(right_projection_map), op.estimated_cardinality);
+ 		}
+-		return Make<PhysicalRecursiveCTEKeyJoin>(op, probe, state_scan, state_on_left, std::move(state_key_indices),
+-		                                         std::move(probe_key_indices), std::move(key_comparisons),
+-		                                         std::move(probe_key_normalizers), std::move(left_projection_map),
+-		                                         std::move(right_projection_map), op.estimated_cardinality);
++	}
++
++	if (constraint && constraint->algorithm != SelectedJoinAlgorithm::AUTO) {
++		return wrap_join_output(PlanSelectedComparisonJoin(*this, op, left, right, *constraint));
+ 	}
+ 
+ 	if (op.conditions.empty()) {
++		if (flipped_for_left_build && op.join_type != JoinType::INNER) {
++			throw InvalidInputException(
++			    "Selected physical join build side LEFT is not supported for %s join without join conditions",
++			    EnumUtil::ToString(op.join_type));
++		}
+ 		// no conditions: insert a cross product
+-		return Make<PhysicalCrossProduct>(op.types, left, right, op.estimated_cardinality);
++		return wrap_join_output(Make<PhysicalCrossProduct>(op.types, left, right, op.estimated_cardinality));
+ 	}
+ 
+ 	idx_t has_range = 0;
+ 	bool has_equality = op.HasEquality(has_range);
++	if (flipped_for_left_build && !has_equality &&
++	    (op.join_type == JoinType::RIGHT_SEMI || op.join_type == JoinType::RIGHT_ANTI)) {
++		throw InvalidInputException("Selected physical join build side LEFT is not supported for non-equality %s join",
++		                            EnumUtil::ToString(InverseJoinType(op.join_type)));
++	}
+ 	bool can_merge = has_range > 0;
+ 	bool can_iejoin = has_range >= 2 && recursive_cte_tables.empty();
+ 	switch (op.join_type) {
+@@ -244,7 +564,7 @@ PhysicalOperator &PhysicalPlanGenerator::PlanComparisonJoin(LogicalComparisonJoi
+ 		auto &join = Make<PhysicalHashJoin>(op, left, right, std::move(op.conditions), op.join_type,
+ 		                                    op.left_projection_map, op.right_projection_map, std::move(op.mark_types),
+ 		                                    op.estimated_cardinality, std::move(op.filter_pushdown));
+-		return join;
++		return wrap_join_output(join);
+ 	}
+ 
+ 	// range joins apply both projection maps, the nested loop join only applies the left one of a MARK join
+@@ -263,19 +583,20 @@ PhysicalOperator &PhysicalPlanGenerator::PlanComparisonJoin(LogicalComparisonJoi
+ 	}
+ 
+ 	if (can_iejoin) {
+-		return Make<PhysicalIEJoin>(op, left, right, std::move(op.conditions), op.join_type, op.estimated_cardinality,
+-		                            std::move(op.filter_pushdown));
++		return wrap_join_output(Make<PhysicalIEJoin>(op, left, right, std::move(op.conditions), op.join_type,
++		                                             op.estimated_cardinality, std::move(op.filter_pushdown)));
+ 	}
+ 	if (can_merge) {
+ 		// range join: use piecewise merge join
+-		return Make<PhysicalPiecewiseMergeJoin>(op, left, right, std::move(op.conditions), op.join_type,
+-		                                        op.estimated_cardinality, std::move(op.filter_pushdown));
++		return wrap_join_output(Make<PhysicalPiecewiseMergeJoin>(op, left, right, std::move(op.conditions),
++		                                                         op.join_type, op.estimated_cardinality,
++		                                                         std::move(op.filter_pushdown)));
+ 	}
+ 	if (PhysicalNestedLoopJoin::IsSupported(op.conditions, op.join_type)) {
+ 		// inequality join: use nested loop
+ 		D_ASSERT(op.left_projection_map.empty() || op.join_type == JoinType::MARK);
+-		return Make<PhysicalNestedLoopJoin>(op, left, right, std::move(op.conditions), op.join_type,
+-		                                    op.estimated_cardinality, std::move(op.filter_pushdown));
++		return wrap_join_output(Make<PhysicalNestedLoopJoin>(op, left, right, std::move(op.conditions), op.join_type,
++		                                                     op.estimated_cardinality, std::move(op.filter_pushdown)));
+ 	}
+ 
+ 	for (auto &cond : op.conditions) {
+@@ -285,7 +606,8 @@ PhysicalOperator &PhysicalPlanGenerator::PlanComparisonJoin(LogicalComparisonJoi
+ 	}
+ 	D_ASSERT(op.left_projection_map.empty());
+ 	auto condition = JoinCondition::CreateExpression(std::move(op.conditions));
+-	return Make<PhysicalBlockwiseNLJoin>(op, left, right, std::move(condition), op.join_type, op.estimated_cardinality);
++	return wrap_join_output(
++	    Make<PhysicalBlockwiseNLJoin>(op, left, right, std::move(condition), op.join_type, op.estimated_cardinality));
+ }
+ 
+ PhysicalOperator &PhysicalPlanGenerator::CreatePlan(LogicalComparisonJoin &op) {
+diff --git a/src/execution/physical_plan/plan_order.cpp b/src/execution/physical_plan/plan_order.cpp
+index b148609559e..735bc624c54 100644
+--- a/src/execution/physical_plan/plan_order.cpp
++++ b/src/execution/physical_plan/plan_order.cpp
+@@ -8,6 +8,24 @@ namespace duckdb {
+ PhysicalOperator &PhysicalPlanGenerator::CreatePlan(LogicalOrder &op) {
+ 	D_ASSERT(op.children.size() == 1);
+ 
++	const auto constraint = selection_constraints ? selection_constraints->FindOrderConstraint(op) : nullptr;
++	if (constraint && constraint->algorithm != SelectedOrderAlgorithm::AUTO) {
++		switch (constraint->algorithm) {
++		case SelectedOrderAlgorithm::ORDER:
++			if (op.orders.empty()) {
++				throw InvalidInputException(
++				    "Selected physical order algorithm ORDER requires at least one order-by expression");
++			}
++			break;
++		case SelectedOrderAlgorithm::TOP_N:
++			throw InvalidInputException(
++			    "Selected physical order algorithm TOP_N is not supported for LogicalOrder without a limit");
++		default:
++			throw InvalidInputException("Unknown SelectedOrderAlgorithm value %u",
++			                            static_cast<uint32_t>(constraint->algorithm));
++		}
++	}
++
+ 	auto &plan = CreatePlan(*op.children[0]);
+ 	if (op.orders.empty()) {
+ 		return plan;
+diff --git a/src/execution/physical_plan/plan_top_n.cpp b/src/execution/physical_plan/plan_top_n.cpp
+index a28d540a967..7874fee011c 100644
+--- a/src/execution/physical_plan/plan_top_n.cpp
++++ b/src/execution/physical_plan/plan_top_n.cpp
+@@ -1,3 +1,6 @@
++#include "duckdb/execution/operator/helper/physical_streaming_limit.hpp"
++#include "duckdb/execution/operator/join/physical_join.hpp"
++#include "duckdb/execution/operator/order/physical_order.hpp"
+ #include "duckdb/execution/operator/order/physical_top_n.hpp"
+ #include "duckdb/execution/physical_plan_generator.hpp"
+ #include "duckdb/planner/operator/logical_top_n.hpp"
+@@ -6,6 +9,40 @@ namespace duckdb {
+ 
+ PhysicalOperator &PhysicalPlanGenerator::CreatePlan(LogicalTopN &op) {
+ 	D_ASSERT(op.children.size() == 1);
++	const auto constraint = selection_constraints ? selection_constraints->FindOrderConstraint(op) : nullptr;
++	if (constraint && constraint->algorithm != SelectedOrderAlgorithm::AUTO) {
++		switch (constraint->algorithm) {
++		case SelectedOrderAlgorithm::TOP_N:
++			if (op.orders.empty()) {
++				throw InvalidInputException(
++				    "Selected physical order algorithm TOP_N requires at least one order-by expression");
++			}
++			break;
++		case SelectedOrderAlgorithm::ORDER: {
++			if (op.orders.empty()) {
++				throw InvalidInputException(
++				    "Selected physical order algorithm ORDER requires at least one order-by expression");
++			}
++			auto &plan = CreatePlan(*op.children[0]);
++			auto projection_map = PhysicalJoin::FillProjectionMap(plan, {});
++			auto &order = Make<PhysicalOrder>(op.types, std::move(op.orders), std::move(projection_map),
++			                                  plan.estimated_cardinality);
++			order.children.push_back(plan);
++			BoundLimitNode limit_val(LimitNodeType::CONSTANT_VALUE, op.limit, -1.0, nullptr);
++			BoundLimitNode offset_val = op.offset > 0
++			                                ? BoundLimitNode(LimitNodeType::CONSTANT_VALUE, op.offset, -1.0, nullptr)
++			                                : BoundLimitNode();
++			auto &limit = Make<PhysicalStreamingLimit>(op.types, std::move(limit_val), std::move(offset_val),
++			                                           op.estimated_cardinality, false);
++			limit.children.push_back(order);
++			return limit;
++		}
++		default:
++			throw InvalidInputException("Unknown SelectedOrderAlgorithm value %u",
++			                            static_cast<uint32_t>(constraint->algorithm));
++		}
++	}
++
+ 	auto &plan = CreatePlan(*op.children[0]);
+ 	auto &top_n =
+ 	    Make<PhysicalTopN>(op.types, std::move(op.orders), NumericCast<idx_t>(op.limit), NumericCast<idx_t>(op.offset),
+diff --git a/src/include/duckdb/execution/physical_plan_generator.hpp b/src/include/duckdb/execution/physical_plan_generator.hpp
+index a87a9e31677..16d1d51bcc3 100644
+--- a/src/include/duckdb/execution/physical_plan_generator.hpp
++++ b/src/include/duckdb/execution/physical_plan_generator.hpp
+@@ -10,6 +10,7 @@
+ 
+ #include "duckdb/common/common.hpp"
+ #include "duckdb/execution/physical_operator.hpp"
++#include "duckdb/execution/physical_selection_constraint.hpp"
+ #include "duckdb/parser/group_by_node.hpp"
+ #include "duckdb/planner/logical_operator.hpp"
+ #include "duckdb/planner/logical_tokens.hpp"
+@@ -49,7 +50,7 @@ public:
+ 
+ public:
+ 	template <class T, class... ARGS>
+-	PhysicalOperator &Make(ARGS &&... args) {
++	PhysicalOperator &Make(ARGS &&...args) {
+ 		static_assert(std::is_base_of<PhysicalOperator, T>::value, "T must be a physical operator");
+ 		auto ptr = arena.Make<T>(*this, std::forward<ARGS>(args)...);
+ 		ops.push_back(*ptr);
+@@ -118,7 +119,7 @@ public:
+ 	                                     PhysicalOperator &child, vector<column_t> &partition_columns);
+ 	//! Make a physical operator in the physical plan.
+ 	template <class T, class... ARGS>
+-	PhysicalOperator &Make(ARGS &&... args) {
++	PhysicalOperator &Make(ARGS &&...args) {
+ 		return physical_plan->Make<T>(std::forward<ARGS>(args)...);
+ 	}
+ 
+@@ -126,6 +127,15 @@ public:
+ 	//! Creates a new (empty) physical plan if none exists yet.
+ 	ArenaAllocator &ArenaRef();
+ 
++	//! Attaches optional optimizer-internal physical operator selection constraints for this planning pass.
++	void SetSelectionConstraints(optional_ptr<const PhysicalSelectionConstraintSet> constraints) {
++		selection_constraints = constraints;
++	}
++	//! Returns the currently attached physical operator selection constraints, if any.
++	optional_ptr<const PhysicalSelectionConstraintSet> GetSelectionConstraints() const {
++		return selection_constraints;
++	}
++
+ public:
+ 	PhysicalOperator &ResolveDefaultsProjection(LogicalInsert &op, PhysicalOperator &child);
+ 	//! Plans the copy without expanding op.file_path
+@@ -199,6 +209,7 @@ private:
+ 	ClientContext &context;
+ 	unique_ptr<PhysicalPlan> physical_plan;
+ 	reference_set_t<const PhysicalOperator> non_repeatable_operators;
++	optional_ptr<const PhysicalSelectionConstraintSet> selection_constraints;
+ 
+ private:
+ 	PhysicalOperator &CreatePlanInternal(LogicalOperator &op);
+diff --git a/src/include/duckdb/execution/physical_selection_constraint.hpp b/src/include/duckdb/execution/physical_selection_constraint.hpp
+new file mode 100644
+index 00000000000..027dc71caf2
+--- /dev/null
++++ b/src/include/duckdb/execution/physical_selection_constraint.hpp
+@@ -0,0 +1,92 @@
++//===----------------------------------------------------------------------===//
++//                         DuckDB
++//
++// duckdb/execution/physical_selection_constraint.hpp
++//
++//
++//===----------------------------------------------------------------------===//
++
++#pragma once
++
++#include "duckdb/common/common.hpp"
++#include "duckdb/common/optional_idx.hpp"
++#include "duckdb/common/optional_ptr.hpp"
++#include "duckdb/common/unordered_map.hpp"
++#include "duckdb/common/winapi.hpp"
++
++namespace duckdb {
++
++class LogicalOperator;
++
++//! Selects a concrete physical join implementation during native physical planning.
++enum class SelectedJoinAlgorithm : uint8_t {
++	AUTO = 0,
++	HASH_JOIN = 1,
++	IE_JOIN = 2,
++	PIECEWISE_MERGE_JOIN = 3,
++	NESTED_LOOP_JOIN = 4,
++	BLOCKWISE_NL_JOIN = 5,
++	CROSS_PRODUCT = 6
++};
++
++//! Selects which logical input side of a join acts as the physical build side.
++enum class SelectedBuildSide : uint8_t { AUTO = 0, RIGHT = 1, LEFT = 2 };
++
++//! Selects a concrete physical aggregate implementation during native physical planning.
++enum class SelectedAggregateAlgorithm : uint8_t {
++	AUTO = 0,
++	HASH_AGGREGATE = 1,
++	PERFECT_HASH_AGGREGATE = 2,
++	PARTITIONED_AGGREGATE = 3,
++	UNGROUPED_AGGREGATE = 4
++};
++
++//! Selects a concrete physical ordering implementation during native physical planning.
++enum class SelectedOrderAlgorithm : uint8_t { AUTO = 0, ORDER = 1, TOP_N = 2 };
++
++//! Optimizer-internal physical selection constraint for a LogicalComparisonJoin.
++struct JoinSelectionConstraint {
++	SelectedJoinAlgorithm algorithm = SelectedJoinAlgorithm::AUTO;
++	SelectedBuildSide build_side = SelectedBuildSide::AUTO;
++};
++
++//! Optimizer-internal physical selection constraint for a LogicalAggregate.
++struct AggregateSelectionConstraint {
++	SelectedAggregateAlgorithm algorithm = SelectedAggregateAlgorithm::AUTO;
++	//! Optional bit budget override when PERFECT_HASH_AGGREGATE is requested; falls back to perfect_ht_threshold.
++	optional_idx max_perfect_ht_bits;
++};
++
++//! Optimizer-internal physical selection constraint for a LogicalOrder or LogicalTopN.
++struct OrderSelectionConstraint {
++	SelectedOrderAlgorithm algorithm = SelectedOrderAlgorithm::AUTO;
++};
++
++DUCKDB_API const char *SelectedJoinAlgorithmToString(SelectedJoinAlgorithm algorithm);
++DUCKDB_API const char *SelectedBuildSideToString(SelectedBuildSide build_side);
++DUCKDB_API const char *SelectedAggregateAlgorithmToString(SelectedAggregateAlgorithm algorithm);
++DUCKDB_API const char *SelectedOrderAlgorithmToString(SelectedOrderAlgorithm algorithm);
++
++//! In-memory, non-wire collection of physical operator selection constraints keyed by logical operator identity.
++//! Borrowed logical operator pointers must remain valid for the duration of PhysicalPlanGenerator::Plan().
++class PhysicalSelectionConstraintSet {
++public:
++	DUCKDB_API void SetJoinConstraint(const LogicalOperator &op, JoinSelectionConstraint constraint);
++	DUCKDB_API void SetAggregateConstraint(const LogicalOperator &op, AggregateSelectionConstraint constraint);
++	DUCKDB_API void SetOrderConstraint(const LogicalOperator &op, OrderSelectionConstraint constraint);
++
++	DUCKDB_API optional_ptr<const JoinSelectionConstraint> FindJoinConstraint(const LogicalOperator &op) const;
++	DUCKDB_API optional_ptr<const AggregateSelectionConstraint>
++	FindAggregateConstraint(const LogicalOperator &op) const;
++	DUCKDB_API optional_ptr<const OrderSelectionConstraint> FindOrderConstraint(const LogicalOperator &op) const;
++
++	DUCKDB_API bool Empty() const;
++	DUCKDB_API void Clear();
++
++private:
++	unordered_map<const LogicalOperator *, JoinSelectionConstraint> join_constraints;
++	unordered_map<const LogicalOperator *, AggregateSelectionConstraint> aggregate_constraints;
++	unordered_map<const LogicalOperator *, OrderSelectionConstraint> order_constraints;
++};
++
++} // namespace duckdb
+diff --git a/test/api/CMakeLists.txt b/test/api/CMakeLists.txt
+index 0aaea251c90..45ca2d075c0 100644
+--- a/test/api/CMakeLists.txt
++++ b/test/api/CMakeLists.txt
+@@ -55,6 +55,7 @@ set(TEST_API_OBJECTS
+     test_external_input_pipeline.cpp
+     test_join_order_replacement_hook.cpp
+     test_optimizer_pass_disposition.cpp
++    test_selected_physical_planning.cpp
+     test_table_info.cpp
+     test_appender_api.cpp
+     test_lifecycle_hooks.cpp
+diff --git a/test/api/test_selected_physical_planning.cpp b/test/api/test_selected_physical_planning.cpp
+new file mode 100644
+index 00000000000..a0dd1b96bc2
+--- /dev/null
++++ b/test/api/test_selected_physical_planning.cpp
+@@ -0,0 +1,1347 @@
++#include "catch.hpp"
++#include "test_helpers.hpp"
++
++#include "duckdb/common/serializer/memory_stream.hpp"
++#include "duckdb/execution/operator/aggregate/physical_hash_aggregate.hpp"
++#include "duckdb/execution/operator/aggregate/physical_partitioned_aggregate.hpp"
++#include "duckdb/execution/operator/aggregate/physical_perfecthash_aggregate.hpp"
++#include "duckdb/execution/operator/aggregate/physical_ungrouped_aggregate.hpp"
++#include "duckdb/execution/operator/helper/physical_streaming_limit.hpp"
++#include "duckdb/execution/operator/join/physical_blockwise_nl_join.hpp"
++#include "duckdb/execution/operator/join/physical_cross_product.hpp"
++#include "duckdb/execution/operator/join/physical_hash_join.hpp"
++#include "duckdb/execution/operator/join/physical_iejoin.hpp"
++#include "duckdb/execution/operator/join/physical_nested_loop_join.hpp"
++#include "duckdb/execution/operator/join/physical_piecewise_merge_join.hpp"
++#include "duckdb/execution/operator/order/physical_order.hpp"
++#include "duckdb/execution/operator/order/physical_top_n.hpp"
++#include "duckdb/execution/operator/projection/physical_projection.hpp"
++#include "duckdb/execution/physical_plan_codec.hpp"
++#include "duckdb/execution/physical_plan_generator.hpp"
++#include "duckdb/execution/physical_selection_constraint.hpp"
++#include "duckdb/main/client_context.hpp"
++#include "duckdb/main/physical_plan_start.hpp"
++#include "duckdb/optimizer/optimizer.hpp"
++#include "duckdb/parser/parser.hpp"
++#include "duckdb/planner/operator/logical_aggregate.hpp"
++#include "duckdb/planner/operator/logical_comparison_join.hpp"
++#include "duckdb/planner/operator/logical_order.hpp"
++#include "duckdb/planner/operator/logical_top_n.hpp"
++#include "duckdb/planner/planner.hpp"
++
++#include <algorithm>
++#include <functional>
++
++using namespace duckdb;
++
++namespace {
++
++struct EncodedSelectedPlan {
++	vector<data_t> bytes;
++	string digest;
++	string plan_text;
++	PhysicalPlanStartMetadata metadata;
++};
++
++unique_ptr<LogicalOperator> BuildOptimizedLogicalPlan(ClientContext &context, const string &sql,
++                                                      vector<string> *out_names = nullptr,
++                                                      StatementProperties *out_properties = nullptr) {
++	Parser parser(context);
++	parser.ParseQuery(sql);
++	REQUIRE(parser.statements.size() == 1);
++	Planner planner(context);
++	planner.CreatePlan(std::move(parser.statements[0]));
++	if (out_names) {
++		*out_names = IdentifiersToStrings(planner.names);
++	}
++	if (out_properties) {
++		*out_properties = planner.properties;
++	}
++	Optimizer optimizer(*planner.binder, context);
++	return optimizer.Optimize(std::move(planner.plan));
++}
++
++template <class T>
++optional_ptr<T> FindLogicalOperator(LogicalOperator &root, LogicalOperatorType target_type) {
++	if (root.type == target_type) {
++		return &root.Cast<T>();
++	}
++	for (auto &child : root.children) {
++		auto found = FindLogicalOperator<T>(*child, target_type);
++		if (found) {
++			return found;
++		}
++	}
++	return nullptr;
++}
++
++void CollectPhysicalOperators(PhysicalOperator &op, vector<reference<PhysicalOperator>> &out) {
++	out.push_back(op);
++	for (auto &child : op.children) {
++		CollectPhysicalOperators(child.get(), out);
++	}
++}
++
++bool HasPhysicalOperatorType(PhysicalOperator &root, PhysicalOperatorType type) {
++	vector<reference<PhysicalOperator>> ops;
++	CollectPhysicalOperators(root, ops);
++	for (auto &op : ops) {
++		if (op.get().type == type) {
++			return true;
++		}
++	}
++	return false;
++}
++
++optional_ptr<PhysicalOperator> FindFirstPhysicalOperator(PhysicalOperator &root, PhysicalOperatorType type) {
++	vector<reference<PhysicalOperator>> ops;
++	CollectPhysicalOperators(root, ops);
++	for (auto &op : ops) {
++		if (op.get().type == type) {
++			return &op.get();
++		}
++	}
++	return nullptr;
++}
++
++vector<string> ExtractQueryRows(QueryResult &result, bool sort_rows) {
++	vector<string> rows;
++	while (true) {
++		auto chunk = result.FetchRaw();
++		if (!chunk || chunk->size() == 0) {
++			break;
++		}
++		for (idx_t row_idx = 0; row_idx < chunk->size(); row_idx++) {
++			string row;
++			for (idx_t col_idx = 0; col_idx < chunk->ColumnCount(); col_idx++) {
++				row += chunk->GetValue(col_idx, row_idx).ToString() + "|";
++			}
++			rows.push_back(std::move(row));
++		}
++	}
++	if (sort_rows) {
++		std::sort(rows.begin(), rows.end());
++	}
++	return rows;
++}
++
++vector<data_t> EncodePhysicalRoot(ClientContext &context, const PhysicalOperator &root) {
++	MemoryStream stream;
++	PhysicalPlanCodec::Serialize(context, root, stream);
++	return vector<data_t>(stream.GetData(), stream.GetData() + stream.GetPosition());
++}
++
++unique_ptr<PhysicalPlan> DecodePhysicalRoot(ClientContext &context, vector<data_t> &bytes) {
++	MemoryStream stream(bytes.data(), bytes.size());
++	bound_parameter_map_t parameters;
++	return PhysicalPlanCodec::Deserialize(context, stream, parameters);
++}
++
++//! Plans SQL with caller-supplied selection constraints, verifies the generated physical graph via `inspect`,
++//! round-trips through PhysicalPlanCodec onto `exec_con`, executes via ExecutePhysicalPlan, and compares rows
++//! against plain SQL execution on `plan_con`.
++void VerifySelectedPlanAndExecute(
++    Connection &plan_con, Connection &exec_con, const string &sql,
++    const std::function<void(LogicalOperator &, PhysicalSelectionConstraintSet &)> &configure_constraints,
++    const std::function<void(PhysicalOperator &)> &inspect_original,
++    const std::function<void(PhysicalOperator &)> &inspect_restored = nullptr, bool preserve_order = false) {
++	auto oracle = plan_con.Query(sql);
++	REQUIRE_NO_FAIL(*oracle);
++	auto expected_rows = ExtractQueryRows(*oracle, !preserve_order);
++
++	EncodedSelectedPlan encoded;
++	encoded.metadata.query_label = "selected_physical_plan";
++	encoded.metadata.statement_type = StatementType::SELECT_STATEMENT;
++	encoded.metadata.collector_mode = preserve_order ? PhysicalPlanCollectorMode::DEFAULT_BATCH_ORDERED
++	                                                 : PhysicalPlanCollectorMode::DEFAULT_UNORDERED;
++
++	unique_ptr<PhysicalPlan> original_plan;
++	plan_con.context->RunFunctionInTransaction([&]() {
++		auto logical =
++		    BuildOptimizedLogicalPlan(*plan_con.context, sql, &encoded.metadata.names, &encoded.metadata.properties);
++		PhysicalSelectionConstraintSet constraints;
++		configure_constraints(*logical, constraints);
++
++		PhysicalPlanGenerator generator(*plan_con.context);
++		generator.SetSelectionConstraints(constraints);
++		REQUIRE(generator.GetSelectionConstraints().get() == &constraints);
++		original_plan = generator.Plan(std::move(logical));
++		REQUIRE(original_plan);
++
++		inspect_original(original_plan->Root());
++
++		encoded.metadata.types = original_plan->Root().GetTypes();
++		encoded.bytes = EncodePhysicalRoot(*plan_con.context, original_plan->Root());
++		encoded.digest = PhysicalPlanCodec::Digest(*plan_con.context, original_plan->Root());
++		encoded.plan_text = original_plan->Root().ToString();
++	});
++
++	exec_con.context->RunFunctionInTransaction([&]() {
++		auto restored = DecodePhysicalRoot(*exec_con.context, encoded.bytes);
++		REQUIRE(EncodePhysicalRoot(*exec_con.context, restored->Root()) == encoded.bytes);
++		REQUIRE(PhysicalPlanCodec::CompareStaticFields(*exec_con.context, original_plan->Root(), restored->Root()) ==
++		        "");
++		REQUIRE(PhysicalPlanCodec::Digest(*exec_con.context, restored->Root()) == encoded.digest);
++		REQUIRE(restored->Root().ToString() == encoded.plan_text);
++		if (inspect_restored) {
++			inspect_restored(restored->Root());
++		}
++	});
++
++	PhysicalPlanStartRequest request;
++	request.metadata = encoded.metadata;
++	request.plan_factory = [&encoded](ClientContext &context) {
++		return DecodePhysicalRoot(context, encoded.bytes);
++	};
++	auto actual = exec_con.context->ExecutePhysicalPlan(request);
++	REQUIRE_NO_FAIL(*actual);
++	REQUIRE(ExtractQueryRows(*actual, !preserve_order) == expected_rows);
++}
++
++void ExpectSelectedPlanningInvalidInput(
++    Connection &con, const string &sql,
++    const std::function<void(LogicalOperator &, PhysicalSelectionConstraintSet &)> &configure_constraints) {
++	con.context->RunFunctionInTransaction([&]() {
++		auto logical = BuildOptimizedLogicalPlan(*con.context, sql);
++		PhysicalSelectionConstraintSet constraints;
++		configure_constraints(*logical, constraints);
++
++		PhysicalPlanGenerator generator(*con.context);
++		generator.SetSelectionConstraints(constraints);
++		REQUIRE_THROWS_AS(generator.Plan(std::move(logical)), InvalidInputException);
++	});
++}
++
++void CreateJoinAndAggTables(Connection &con) {
++	REQUIRE_NO_FAIL(con.Query(
++	    "CREATE TABLE t AS SELECT i::INTEGER AS a, (i % 7)::INTEGER AS b, 'row_' || i::VARCHAR AS c, i::BIGINT AS big "
++	    "FROM range(300) r(i)"));
++	REQUIRE_NO_FAIL(
++	    con.Query("CREATE TABLE u AS SELECT (i * 2)::INTEGER AS k, (i % 5)::INTEGER AS g, (i * 1.5)::DOUBLE AS w "
++	              "FROM range(60) r(i)"));
++	REQUIRE_NO_FAIL(
++	    con.Query("CREATE TABLE small_t AS SELECT i::INTEGER AS a, (i % 4)::INTEGER AS b, (20 - i)::INTEGER AS c "
++	              "FROM range(20) r(i)"));
++	REQUIRE_NO_FAIL(
++	    con.Query("CREATE TABLE small_u AS SELECT (i * 2)::INTEGER AS k, (i % 3)::INTEGER AS g, (i % 5)::INTEGER AS h "
++	              "FROM range(15) r(i)"));
++	REQUIRE_NO_FAIL(con.Query("CREATE TABLE lhs_typed (id INTEGER, tag VARCHAR, extra BIGINT)"));
++	REQUIRE_NO_FAIL(con.Query("INSERT INTO lhs_typed VALUES (1, 'a', 100), (2, 'b', 200), (3, 'c', 300), "
++	                          "(4, 'd', 400), (NULL, 'n', 500)"));
++	REQUIRE_NO_FAIL(con.Query("CREATE TABLE rhs_typed (k INTEGER, score DOUBLE, unused_txt VARCHAR)"));
++	REQUIRE_NO_FAIL(con.Query("INSERT INTO rhs_typed VALUES (2, 2.5, 'x'), (3, 3.5, 'y'), (5, 5.5, 'z'), "
++	                          "(NULL, 9.5, 'w')"));
++	REQUIRE_NO_FAIL(con.Query("CREATE TABLE list_l AS SELECT i::INTEGER AS id, [i, i + 1] AS arr FROM range(5) r(i)"));
++	REQUIRE_NO_FAIL(con.Query("CREATE TABLE list_r AS SELECT i::INTEGER AS id, [i, i + 1] AS arr FROM range(5) r(i)"));
++}
++
++} // namespace
++
++// DSK-OPT-012, DSK-OPT-016, DSK-OPT-017: Unconstrained and AUTO-constrained plans match native planning bit-for-bit,
++// and PhysicalSelectionConstraintSet manages per-operator constraints cleanly.
++TEST_CASE("Unconstrained and AUTO physical selection constraints preserve native plans exactly",
++          "[api][selected_physical_planning]") {
++	DuckDB db(nullptr);
++	Connection con(db);
++	CreateJoinAndAggTables(con);
++
++	SECTION("Constraint set storage and enum string formatting") {
++		REQUIRE(string(SelectedJoinAlgorithmToString(SelectedJoinAlgorithm::AUTO)) == "AUTO");
++		REQUIRE(string(SelectedJoinAlgorithmToString(SelectedJoinAlgorithm::HASH_JOIN)) == "HASH_JOIN");
++		REQUIRE(string(SelectedJoinAlgorithmToString(SelectedJoinAlgorithm::IE_JOIN)) == "IE_JOIN");
++		REQUIRE(string(SelectedJoinAlgorithmToString(SelectedJoinAlgorithm::PIECEWISE_MERGE_JOIN)) ==
++		        "PIECEWISE_MERGE_JOIN");
++		REQUIRE(string(SelectedJoinAlgorithmToString(SelectedJoinAlgorithm::NESTED_LOOP_JOIN)) == "NESTED_LOOP_JOIN");
++		REQUIRE(string(SelectedJoinAlgorithmToString(SelectedJoinAlgorithm::BLOCKWISE_NL_JOIN)) == "BLOCKWISE_NL_JOIN");
++		REQUIRE(string(SelectedJoinAlgorithmToString(SelectedJoinAlgorithm::CROSS_PRODUCT)) == "CROSS_PRODUCT");
++		REQUIRE(string(SelectedJoinAlgorithmToString(static_cast<SelectedJoinAlgorithm>(99))) == "UNKNOWN");
++
++		REQUIRE(string(SelectedBuildSideToString(SelectedBuildSide::AUTO)) == "AUTO");
++		REQUIRE(string(SelectedBuildSideToString(SelectedBuildSide::RIGHT)) == "RIGHT");
++		REQUIRE(string(SelectedBuildSideToString(SelectedBuildSide::LEFT)) == "LEFT");
++		REQUIRE(string(SelectedBuildSideToString(static_cast<SelectedBuildSide>(99))) == "UNKNOWN");
++
++		REQUIRE(string(SelectedAggregateAlgorithmToString(SelectedAggregateAlgorithm::AUTO)) == "AUTO");
++		REQUIRE(string(SelectedAggregateAlgorithmToString(SelectedAggregateAlgorithm::HASH_AGGREGATE)) ==
++		        "HASH_AGGREGATE");
++		REQUIRE(string(SelectedAggregateAlgorithmToString(SelectedAggregateAlgorithm::PERFECT_HASH_AGGREGATE)) ==
++		        "PERFECT_HASH_AGGREGATE");
++		REQUIRE(string(SelectedAggregateAlgorithmToString(SelectedAggregateAlgorithm::PARTITIONED_AGGREGATE)) ==
++		        "PARTITIONED_AGGREGATE");
++		REQUIRE(string(SelectedAggregateAlgorithmToString(SelectedAggregateAlgorithm::UNGROUPED_AGGREGATE)) ==
++		        "UNGROUPED_AGGREGATE");
++		REQUIRE(string(SelectedAggregateAlgorithmToString(static_cast<SelectedAggregateAlgorithm>(99))) == "UNKNOWN");
++
++		REQUIRE(string(SelectedOrderAlgorithmToString(SelectedOrderAlgorithm::AUTO)) == "AUTO");
++		REQUIRE(string(SelectedOrderAlgorithmToString(SelectedOrderAlgorithm::ORDER)) == "ORDER");
++		REQUIRE(string(SelectedOrderAlgorithmToString(SelectedOrderAlgorithm::TOP_N)) == "TOP_N");
++		REQUIRE(string(SelectedOrderAlgorithmToString(static_cast<SelectedOrderAlgorithm>(99))) == "UNKNOWN");
++
++		con.context->RunFunctionInTransaction([&]() {
++			auto logical = BuildOptimizedLogicalPlan(*con.context, "SELECT b, count(*) FROM t GROUP BY b ORDER BY b");
++			auto agg =
++			    FindLogicalOperator<LogicalAggregate>(*logical, LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY);
++			auto ord = FindLogicalOperator<LogicalOrder>(*logical, LogicalOperatorType::LOGICAL_ORDER_BY);
++			REQUIRE(agg);
++			REQUIRE(ord);
++
++			PhysicalSelectionConstraintSet set;
++			REQUIRE(set.Empty());
++			REQUIRE(!set.FindAggregateConstraint(*agg));
++			REQUIRE(!set.FindOrderConstraint(*ord));
++			REQUIRE(!set.FindJoinConstraint(*agg));
++
++			set.SetAggregateConstraint(*agg, {SelectedAggregateAlgorithm::HASH_AGGREGATE, optional_idx()});
++			set.SetOrderConstraint(*ord, {SelectedOrderAlgorithm::ORDER});
++			REQUIRE(!set.Empty());
++			REQUIRE(set.FindAggregateConstraint(*agg)->algorithm == SelectedAggregateAlgorithm::HASH_AGGREGATE);
++			REQUIRE(set.FindOrderConstraint(*ord)->algorithm == SelectedOrderAlgorithm::ORDER);
++
++			set.Clear();
++			REQUIRE(set.Empty());
++			REQUIRE(!set.FindAggregateConstraint(*agg));
++			REQUIRE(!set.FindOrderConstraint(*ord));
++		});
++	}
++
++	SECTION("No constraints, empty constraint set, and AUTO constraints produce identical plans") {
++		const vector<string> queries = {
++		    "SELECT t.a, u.g FROM t JOIN u ON t.a = u.k",
++		    "SELECT b, count(*), sum(a) FROM t GROUP BY b",
++		    "SELECT count(*), sum(a) FROM t",
++		    "SELECT a, c FROM t ORDER BY b DESC, a ASC",
++		    "SELECT a, c FROM t ORDER BY a DESC LIMIT 5 OFFSET 2",
++		};
++		for (const auto &sql : queries) {
++			con.context->RunFunctionInTransaction([&]() {
++				auto logical_native = BuildOptimizedLogicalPlan(*con.context, sql);
++				auto plan_native = PhysicalPlanGenerator(*con.context).Plan(std::move(logical_native));
++
++				auto logical_empty = BuildOptimizedLogicalPlan(*con.context, sql);
++				PhysicalSelectionConstraintSet empty_constraints;
++				PhysicalPlanGenerator gen_empty(*con.context);
++				gen_empty.SetSelectionConstraints(empty_constraints);
++				auto plan_empty = gen_empty.Plan(std::move(logical_empty));
++
++				auto logical_auto = BuildOptimizedLogicalPlan(*con.context, sql);
++				PhysicalSelectionConstraintSet auto_constraints;
++				if (auto join = FindLogicalOperator<LogicalComparisonJoin>(
++				        *logical_auto, LogicalOperatorType::LOGICAL_COMPARISON_JOIN)) {
++					auto_constraints.SetJoinConstraint(*join, {SelectedJoinAlgorithm::AUTO, SelectedBuildSide::AUTO});
++				}
++				if (auto agg = FindLogicalOperator<LogicalAggregate>(
++				        *logical_auto, LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY)) {
++					auto_constraints.SetAggregateConstraint(*agg, {SelectedAggregateAlgorithm::AUTO, optional_idx()});
++				}
++				if (auto ord =
++				        FindLogicalOperator<LogicalOrder>(*logical_auto, LogicalOperatorType::LOGICAL_ORDER_BY)) {
++					auto_constraints.SetOrderConstraint(*ord, {SelectedOrderAlgorithm::AUTO});
++				}
++				if (auto top_n = FindLogicalOperator<LogicalTopN>(*logical_auto, LogicalOperatorType::LOGICAL_TOP_N)) {
++					auto_constraints.SetOrderConstraint(*top_n, {SelectedOrderAlgorithm::AUTO});
++				}
++				PhysicalPlanGenerator gen_auto(*con.context);
++				gen_auto.SetSelectionConstraints(auto_constraints);
++				auto plan_auto = gen_auto.Plan(std::move(logical_auto));
++
++				const auto native_digest = PhysicalPlanCodec::Digest(*con.context, plan_native->Root());
++				const auto native_bytes = EncodePhysicalRoot(*con.context, plan_native->Root());
++
++				REQUIRE(plan_empty->Root().ToString() == plan_native->Root().ToString());
++				REQUIRE(PhysicalPlanCodec::CompareStaticFields(*con.context, plan_native->Root(), plan_empty->Root()) ==
++				        "");
++				REQUIRE(PhysicalPlanCodec::Digest(*con.context, plan_empty->Root()) == native_digest);
++				REQUIRE(EncodePhysicalRoot(*con.context, plan_empty->Root()) == native_bytes);
++
++				REQUIRE(plan_auto->Root().ToString() == plan_native->Root().ToString());
++				REQUIRE(PhysicalPlanCodec::CompareStaticFields(*con.context, plan_native->Root(), plan_auto->Root()) ==
++				        "");
++				REQUIRE(PhysicalPlanCodec::Digest(*con.context, plan_auto->Root()) == native_digest);
++				REQUIRE(EncodePhysicalRoot(*con.context, plan_auto->Root()) == native_bytes);
++			});
++		}
++	}
++}
++
++// DSK-OPT-012, DSK-OPT-016, DSK-OPT-017: Forcing every legal join algorithm overrides planning thresholds and
++// produces exact SQL oracle results through codec round-trip and direct execution.
++TEST_CASE("Selected join algorithms override native thresholds and match SQL oracle",
++          "[api][selected_physical_planning]") {
++	DuckDB db(nullptr);
++	Connection plan_con(db);
++	Connection exec_con(db);
++	CreateJoinAndAggTables(plan_con);
++
++	SECTION("Force HASH_JOIN even when prefer_range_joins = true would choose IE_JOIN") {
++		const string sql = "SELECT small_t.a, small_u.k FROM small_t JOIN small_u "
++		                   "ON small_t.a = small_u.k AND small_t.b < small_u.g + 2 AND small_t.c > small_u.h";
++		REQUIRE_NO_FAIL(plan_con.Query("SET prefer_range_joins = true"));
++		REQUIRE_NO_FAIL(plan_con.Query("SET nested_loop_join_threshold = 0"));
++		REQUIRE_NO_FAIL(plan_con.Query("SET merge_join_threshold = 0"));
++		REQUIRE_NO_FAIL(exec_con.Query("SET prefer_range_joins = true"));
++
++		// Verify native planning picks IE_JOIN under these settings.
++		plan_con.context->RunFunctionInTransaction([&]() {
++			auto logical = BuildOptimizedLogicalPlan(*plan_con.context, sql);
++			auto native_plan = PhysicalPlanGenerator(*plan_con.context).Plan(std::move(logical));
++			REQUIRE(HasPhysicalOperatorType(native_plan->Root(), PhysicalOperatorType::IE_JOIN));
++		});
++
++		VerifySelectedPlanAndExecute(
++		    plan_con, exec_con, sql,
++		    [](LogicalOperator &root, PhysicalSelectionConstraintSet &constraints) {
++			    auto join =
++			        FindLogicalOperator<LogicalComparisonJoin>(root, LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
++			    REQUIRE(join);
++			    constraints.SetJoinConstraint(*join, {SelectedJoinAlgorithm::HASH_JOIN, SelectedBuildSide::AUTO});
++		    },
++		    [](PhysicalOperator &root) {
++			    REQUIRE(HasPhysicalOperatorType(root, PhysicalOperatorType::HASH_JOIN));
++			    REQUIRE(!HasPhysicalOperatorType(root, PhysicalOperatorType::IE_JOIN));
++		    });
++	}
++
++	SECTION("Force IE_JOIN below merge_join_threshold and nested_loop_join_threshold") {
++		const string sql =
++		    "SELECT small_t.a, small_u.k FROM small_t JOIN small_u ON small_t.a < small_u.k AND small_t.b > small_u.g";
++		REQUIRE_NO_FAIL(plan_con.Query("SET nested_loop_join_threshold = 100000"));
++		REQUIRE_NO_FAIL(plan_con.Query("SET merge_join_threshold = 100000"));
++		REQUIRE_NO_FAIL(exec_con.Query("SET nested_loop_join_threshold = 100000"));
++		REQUIRE_NO_FAIL(exec_con.Query("SET merge_join_threshold = 100000"));
++
++		plan_con.context->RunFunctionInTransaction([&]() {
++			auto logical = BuildOptimizedLogicalPlan(*plan_con.context, sql);
++			auto native_plan = PhysicalPlanGenerator(*plan_con.context).Plan(std::move(logical));
++			REQUIRE(HasPhysicalOperatorType(native_plan->Root(), PhysicalOperatorType::NESTED_LOOP_JOIN));
++		});
++
++		VerifySelectedPlanAndExecute(
++		    plan_con, exec_con, sql,
++		    [](LogicalOperator &root, PhysicalSelectionConstraintSet &constraints) {
++			    auto join =
++			        FindLogicalOperator<LogicalComparisonJoin>(root, LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
++			    REQUIRE(join);
++			    constraints.SetJoinConstraint(*join, {SelectedJoinAlgorithm::IE_JOIN, SelectedBuildSide::AUTO});
++		    },
++		    [](PhysicalOperator &root) {
++			    REQUIRE(HasPhysicalOperatorType(root, PhysicalOperatorType::IE_JOIN));
++			    REQUIRE(!HasPhysicalOperatorType(root, PhysicalOperatorType::NESTED_LOOP_JOIN));
++		    });
++	}
++
++	SECTION("Force IE_JOIN on equality + two range predicates when prefer_range_joins = false") {
++		const string sql = "SELECT small_t.a, small_u.k FROM small_t JOIN small_u "
++		                   "ON small_t.a = small_u.k AND small_t.b < small_u.g + 2 AND small_t.c > small_u.h";
++		REQUIRE_NO_FAIL(plan_con.Query("SET prefer_range_joins = false"));
++		REQUIRE_NO_FAIL(exec_con.Query("SET prefer_range_joins = false"));
++
++		VerifySelectedPlanAndExecute(
++		    plan_con, exec_con, sql,
++		    [](LogicalOperator &root, PhysicalSelectionConstraintSet &constraints) {
++			    auto join =
++			        FindLogicalOperator<LogicalComparisonJoin>(root, LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
++			    REQUIRE(join);
++			    constraints.SetJoinConstraint(*join, {SelectedJoinAlgorithm::IE_JOIN, SelectedBuildSide::AUTO});
++		    },
++		    [](PhysicalOperator &root) {
++			    REQUIRE(HasPhysicalOperatorType(root, PhysicalOperatorType::IE_JOIN));
++			    REQUIRE(!HasPhysicalOperatorType(root, PhysicalOperatorType::HASH_JOIN));
++		    });
++	}
++
++	SECTION("Force PIECEWISE_MERGE_JOIN below nested_loop_join_threshold and over IE_JOIN") {
++		const string single_range_sql =
++		    "SELECT small_t.a, small_u.k FROM small_t JOIN small_u ON small_t.a < small_u.k";
++		REQUIRE_NO_FAIL(plan_con.Query("SET nested_loop_join_threshold = 100000"));
++		REQUIRE_NO_FAIL(exec_con.Query("SET nested_loop_join_threshold = 100000"));
++
++		plan_con.context->RunFunctionInTransaction([&]() {
++			auto logical = BuildOptimizedLogicalPlan(*plan_con.context, single_range_sql);
++			auto native_plan = PhysicalPlanGenerator(*plan_con.context).Plan(std::move(logical));
++			REQUIRE(HasPhysicalOperatorType(native_plan->Root(), PhysicalOperatorType::NESTED_LOOP_JOIN));
++		});
++
++		VerifySelectedPlanAndExecute(
++		    plan_con, exec_con, single_range_sql,
++		    [](LogicalOperator &root, PhysicalSelectionConstraintSet &constraints) {
++			    auto join =
++			        FindLogicalOperator<LogicalComparisonJoin>(root, LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
++			    REQUIRE(join);
++			    constraints.SetJoinConstraint(*join,
++			                                  {SelectedJoinAlgorithm::PIECEWISE_MERGE_JOIN, SelectedBuildSide::AUTO});
++		    },
++		    [](PhysicalOperator &root) {
++			    REQUIRE(HasPhysicalOperatorType(root, PhysicalOperatorType::PIECEWISE_MERGE_JOIN));
++		    });
++
++		const string double_range_sql =
++		    "SELECT small_t.a, small_u.k FROM small_t JOIN small_u ON small_t.a < small_u.k AND small_t.b > small_u.g";
++		REQUIRE_NO_FAIL(plan_con.Query("SET nested_loop_join_threshold = 0"));
++		REQUIRE_NO_FAIL(plan_con.Query("SET merge_join_threshold = 0"));
++
++		VerifySelectedPlanAndExecute(
++		    plan_con, exec_con, double_range_sql,
++		    [](LogicalOperator &root, PhysicalSelectionConstraintSet &constraints) {
++			    auto join =
++			        FindLogicalOperator<LogicalComparisonJoin>(root, LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
++			    REQUIRE(join);
++			    constraints.SetJoinConstraint(*join,
++			                                  {SelectedJoinAlgorithm::PIECEWISE_MERGE_JOIN, SelectedBuildSide::AUTO});
++		    },
++		    [](PhysicalOperator &root) {
++			    REQUIRE(HasPhysicalOperatorType(root, PhysicalOperatorType::PIECEWISE_MERGE_JOIN));
++			    REQUIRE(!HasPhysicalOperatorType(root, PhysicalOperatorType::IE_JOIN));
++		    });
++	}
++
++	SECTION("Force NESTED_LOOP_JOIN over PIECEWISE_MERGE_JOIN and HASH_JOIN") {
++		const string range_sql = "SELECT * FROM small_t JOIN small_u ON small_t.a < small_u.k";
++		REQUIRE_NO_FAIL(plan_con.Query("SET nested_loop_join_threshold = 0"));
++		REQUIRE_NO_FAIL(exec_con.Query("SET nested_loop_join_threshold = 0"));
++
++		plan_con.context->RunFunctionInTransaction([&]() {
++			auto logical = BuildOptimizedLogicalPlan(*plan_con.context, range_sql);
++			auto native_plan = PhysicalPlanGenerator(*plan_con.context).Plan(std::move(logical));
++			REQUIRE(HasPhysicalOperatorType(native_plan->Root(), PhysicalOperatorType::PIECEWISE_MERGE_JOIN));
++		});
++
++		VerifySelectedPlanAndExecute(
++		    plan_con, exec_con, range_sql,
++		    [](LogicalOperator &root, PhysicalSelectionConstraintSet &constraints) {
++			    auto join =
++			        FindLogicalOperator<LogicalComparisonJoin>(root, LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
++			    REQUIRE(join);
++			    constraints.SetJoinConstraint(*join,
++			                                  {SelectedJoinAlgorithm::NESTED_LOOP_JOIN, SelectedBuildSide::AUTO});
++		    },
++		    [](PhysicalOperator &root) {
++			    REQUIRE(HasPhysicalOperatorType(root, PhysicalOperatorType::NESTED_LOOP_JOIN));
++			    REQUIRE(!HasPhysicalOperatorType(root, PhysicalOperatorType::PIECEWISE_MERGE_JOIN));
++		    });
++
++		const string eq_sql = "SELECT * FROM small_t LEFT JOIN small_u ON small_t.a = small_u.k";
++		VerifySelectedPlanAndExecute(
++		    plan_con, exec_con, eq_sql,
++		    [](LogicalOperator &root, PhysicalSelectionConstraintSet &constraints) {
++			    auto join =
++			        FindLogicalOperator<LogicalComparisonJoin>(root, LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
++			    REQUIRE(join);
++			    constraints.SetJoinConstraint(*join,
++			                                  {SelectedJoinAlgorithm::NESTED_LOOP_JOIN, SelectedBuildSide::AUTO});
++		    },
++		    [](PhysicalOperator &root) {
++			    REQUIRE(HasPhysicalOperatorType(root, PhysicalOperatorType::NESTED_LOOP_JOIN));
++			    REQUIRE(!HasPhysicalOperatorType(root, PhysicalOperatorType::HASH_JOIN));
++		    });
++	}
++
++	SECTION("Force BLOCKWISE_NL_JOIN over PIECEWISE_MERGE_JOIN and HASH_JOIN") {
++		const string range_sql = "SELECT * FROM small_t JOIN small_u ON small_t.a < small_u.k";
++		REQUIRE_NO_FAIL(plan_con.Query("SET nested_loop_join_threshold = 0"));
++
++		VerifySelectedPlanAndExecute(
++		    plan_con, exec_con, range_sql,
++		    [](LogicalOperator &root, PhysicalSelectionConstraintSet &constraints) {
++			    auto join =
++			        FindLogicalOperator<LogicalComparisonJoin>(root, LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
++			    REQUIRE(join);
++			    constraints.SetJoinConstraint(*join,
++			                                  {SelectedJoinAlgorithm::BLOCKWISE_NL_JOIN, SelectedBuildSide::AUTO});
++		    },
++		    [](PhysicalOperator &root) {
++			    REQUIRE(HasPhysicalOperatorType(root, PhysicalOperatorType::BLOCKWISE_NL_JOIN));
++		    });
++
++		const string eq_sql = "SELECT * FROM small_t LEFT JOIN small_u ON small_t.a = small_u.k";
++		VerifySelectedPlanAndExecute(
++		    plan_con, exec_con, eq_sql,
++		    [](LogicalOperator &root, PhysicalSelectionConstraintSet &constraints) {
++			    auto join =
++			        FindLogicalOperator<LogicalComparisonJoin>(root, LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
++			    REQUIRE(join);
++			    constraints.SetJoinConstraint(*join,
++			                                  {SelectedJoinAlgorithm::BLOCKWISE_NL_JOIN, SelectedBuildSide::AUTO});
++		    },
++		    [](PhysicalOperator &root) {
++			    REQUIRE(HasPhysicalOperatorType(root, PhysicalOperatorType::BLOCKWISE_NL_JOIN));
++		    });
++	}
++
++	SECTION("Force CROSS_PRODUCT on conditionless LogicalComparisonJoin") {
++		auto oracle = plan_con.Query("SELECT small_t.a, small_u.k FROM small_t CROSS JOIN small_u");
++		REQUIRE_NO_FAIL(*oracle);
++		auto expected_rows = ExtractQueryRows(*oracle, true);
++
++		EncodedSelectedPlan encoded;
++		encoded.metadata.query_label = "selected_cross_product";
++		encoded.metadata.statement_type = StatementType::SELECT_STATEMENT;
++		encoded.metadata.names = {"a", "k"};
++		encoded.metadata.collector_mode = PhysicalPlanCollectorMode::DEFAULT_UNORDERED;
++
++		plan_con.context->RunFunctionInTransaction([&]() {
++			auto join = make_uniq<LogicalComparisonJoin>(JoinType::INNER);
++			join->children.push_back(BuildOptimizedLogicalPlan(*plan_con.context, "SELECT a FROM small_t"));
++			join->children.push_back(BuildOptimizedLogicalPlan(*plan_con.context, "SELECT k FROM small_u"));
++
++			PhysicalSelectionConstraintSet constraints;
++			constraints.SetJoinConstraint(*join, {SelectedJoinAlgorithm::CROSS_PRODUCT, SelectedBuildSide::AUTO});
++
++			PhysicalPlanGenerator generator(*plan_con.context);
++			generator.SetSelectionConstraints(constraints);
++			auto plan = generator.Plan(std::move(join));
++			REQUIRE(plan->Root().type == PhysicalOperatorType::CROSS_PRODUCT);
++
++			encoded.metadata.types = plan->Root().GetTypes();
++			encoded.bytes = EncodePhysicalRoot(*plan_con.context, plan->Root());
++		});
++
++		PhysicalPlanStartRequest request;
++		request.metadata = encoded.metadata;
++		request.plan_factory = [&encoded](ClientContext &context) {
++			return DecodePhysicalRoot(context, encoded.bytes);
++		};
++		auto actual = exec_con.context->ExecutePhysicalPlan(request);
++		REQUIRE_NO_FAIL(*actual);
++		REQUIRE(ExtractQueryRows(*actual, true) == expected_rows);
++	}
++}
++
++// DSK-OPT-012, DSK-OPT-017: SelectedBuildSide::LEFT flips physical build/probe children, inverts join types,
++// remaps comparison and arbitrary predicates, and preserves parent-expected output columns.
++TEST_CASE("Selected join build side flips physical build and probe children cleanly",
++          "[api][selected_physical_planning]") {
++	DuckDB db(nullptr);
++	Connection plan_con(db);
++	Connection exec_con(db);
++	CreateJoinAndAggTables(plan_con);
++
++	SECTION("INNER join with distinct left/right column types and projection maps") {
++		const string sql = "SELECT lhs_typed.id, lhs_typed.tag, rhs_typed.score "
++		                   "FROM lhs_typed JOIN rhs_typed ON lhs_typed.id = rhs_typed.k";
++		vector<LogicalType> orig_left_types;
++		vector<LogicalType> orig_right_types;
++
++		VerifySelectedPlanAndExecute(
++		    plan_con, exec_con, sql,
++		    [&](LogicalOperator &root, PhysicalSelectionConstraintSet &constraints) {
++			    root.ResolveOperatorTypes();
++			    auto join =
++			        FindLogicalOperator<LogicalComparisonJoin>(root, LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
++			    REQUIRE(join);
++			    orig_left_types = join->children[0]->types;
++			    orig_right_types = join->children[1]->types;
++			    REQUIRE(orig_left_types != orig_right_types);
++			    constraints.SetJoinConstraint(*join, {SelectedJoinAlgorithm::HASH_JOIN, SelectedBuildSide::RIGHT});
++		    },
++		    [&](PhysicalOperator &root) {
++			    auto hash_join = FindFirstPhysicalOperator(root, PhysicalOperatorType::HASH_JOIN);
++			    REQUIRE(hash_join);
++			    REQUIRE(hash_join->children[0].get().GetTypes() == orig_left_types);
++			    REQUIRE(hash_join->children[1].get().GetTypes() == orig_right_types);
++		    });
++
++		VerifySelectedPlanAndExecute(
++		    plan_con, exec_con, sql,
++		    [&](LogicalOperator &root, PhysicalSelectionConstraintSet &constraints) {
++			    root.ResolveOperatorTypes();
++			    auto join =
++			        FindLogicalOperator<LogicalComparisonJoin>(root, LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
++			    REQUIRE(join);
++			    orig_left_types = join->children[0]->types;
++			    orig_right_types = join->children[1]->types;
++			    constraints.SetJoinConstraint(*join, {SelectedJoinAlgorithm::HASH_JOIN, SelectedBuildSide::LEFT});
++		    },
++		    [&](PhysicalOperator &root) {
++			    auto hash_join = FindFirstPhysicalOperator(root, PhysicalOperatorType::HASH_JOIN);
++			    REQUIRE(hash_join);
++			    REQUIRE(hash_join->children[0].get().GetTypes() == orig_right_types);
++			    REQUIRE(hash_join->children[1].get().GetTypes() == orig_left_types);
++		    });
++	}
++
++	SECTION("LEFT outer join flips to RIGHT outer join with original LHS as build side") {
++		const string sql = "SELECT lhs_typed.id, lhs_typed.tag, rhs_typed.score "
++		                   "FROM lhs_typed LEFT JOIN rhs_typed ON lhs_typed.id = rhs_typed.k";
++		JoinType orig_join_type = JoinType::INVALID;
++		vector<LogicalType> orig_left_types;
++		vector<LogicalType> orig_right_types;
++
++		VerifySelectedPlanAndExecute(
++		    plan_con, exec_con, sql,
++		    [&](LogicalOperator &root, PhysicalSelectionConstraintSet &constraints) {
++			    root.ResolveOperatorTypes();
++			    auto join =
++			        FindLogicalOperator<LogicalComparisonJoin>(root, LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
++			    REQUIRE(join);
++			    orig_join_type = join->join_type;
++			    orig_left_types = join->children[0]->types;
++			    orig_right_types = join->children[1]->types;
++			    constraints.SetJoinConstraint(*join, {SelectedJoinAlgorithm::HASH_JOIN, SelectedBuildSide::LEFT});
++		    },
++		    [&](PhysicalOperator &root) {
++			    auto hash_join = FindFirstPhysicalOperator(root, PhysicalOperatorType::HASH_JOIN);
++			    REQUIRE(hash_join);
++			    REQUIRE(hash_join->Cast<PhysicalHashJoin>().join_type == InverseJoinType(orig_join_type));
++			    REQUIRE(hash_join->children[0].get().GetTypes() == orig_right_types);
++			    REQUIRE(hash_join->children[1].get().GetTypes() == orig_left_types);
++		    });
++	}
++
++	SECTION("FULL OUTER join with arbitrary residual predicate remaps bound references on LEFT build") {
++		const string sql = "SELECT lhs_typed.id, lhs_typed.tag, rhs_typed.k, rhs_typed.score "
++		                   "FROM lhs_typed FULL OUTER JOIN rhs_typed "
++		                   "ON lhs_typed.id = rhs_typed.k AND (lhs_typed.extra > 150 OR rhs_typed.score > 4.0)";
++		vector<LogicalType> orig_left_types;
++		vector<LogicalType> orig_right_types;
++
++		VerifySelectedPlanAndExecute(
++		    plan_con, exec_con, sql,
++		    [&](LogicalOperator &root, PhysicalSelectionConstraintSet &constraints) {
++			    root.ResolveOperatorTypes();
++			    auto join =
++			        FindLogicalOperator<LogicalComparisonJoin>(root, LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
++			    REQUIRE(join);
++			    orig_left_types = join->children[0]->types;
++			    orig_right_types = join->children[1]->types;
++			    constraints.SetJoinConstraint(*join, {SelectedJoinAlgorithm::HASH_JOIN, SelectedBuildSide::LEFT});
++		    },
++		    [&](PhysicalOperator &root) {
++			    auto hash_join = FindFirstPhysicalOperator(root, PhysicalOperatorType::HASH_JOIN);
++			    REQUIRE(hash_join);
++			    REQUIRE(hash_join->Cast<PhysicalHashJoin>().join_type == JoinType::OUTER);
++			    REQUIRE(hash_join->children[0].get().GetTypes() == orig_right_types);
++			    REQUIRE(hash_join->children[1].get().GetTypes() == orig_left_types);
++		    });
++	}
++
++	SECTION("SEMI and ANTI joins flip between SEMI/RIGHT_SEMI and ANTI/RIGHT_ANTI cleanly") {
++		const string semi_sql = "SELECT lhs_typed.id, lhs_typed.tag FROM lhs_typed WHERE EXISTS (SELECT 1 FROM "
++		                        "rhs_typed WHERE rhs_typed.k = lhs_typed.id)";
++		JoinType orig_semi_type = JoinType::INVALID;
++
++		VerifySelectedPlanAndExecute(
++		    plan_con, exec_con, semi_sql,
++		    [&](LogicalOperator &root, PhysicalSelectionConstraintSet &constraints) {
++			    auto join =
++			        FindLogicalOperator<LogicalComparisonJoin>(root, LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
++			    REQUIRE(join);
++			    orig_semi_type = join->join_type;
++			    REQUIRE((orig_semi_type == JoinType::SEMI || orig_semi_type == JoinType::RIGHT_SEMI));
++			    constraints.SetJoinConstraint(*join, {SelectedJoinAlgorithm::HASH_JOIN, SelectedBuildSide::LEFT});
++		    },
++		    [&](PhysicalOperator &root) {
++			    auto hash_join = FindFirstPhysicalOperator(root, PhysicalOperatorType::HASH_JOIN);
++			    REQUIRE(hash_join);
++			    REQUIRE(hash_join->Cast<PhysicalHashJoin>().join_type == InverseJoinType(orig_semi_type));
++		    });
++
++		const string anti_sql = "SELECT lhs_typed.id, lhs_typed.tag FROM lhs_typed WHERE NOT EXISTS (SELECT 1 FROM "
++		                        "rhs_typed WHERE rhs_typed.k = lhs_typed.id)";
++		JoinType orig_anti_type = JoinType::INVALID;
++
++		VerifySelectedPlanAndExecute(
++		    plan_con, exec_con, anti_sql,
++		    [&](LogicalOperator &root, PhysicalSelectionConstraintSet &constraints) {
++			    auto join =
++			        FindLogicalOperator<LogicalComparisonJoin>(root, LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
++			    REQUIRE(join);
++			    orig_anti_type = join->join_type;
++			    REQUIRE((orig_anti_type == JoinType::ANTI || orig_anti_type == JoinType::RIGHT_ANTI));
++			    constraints.SetJoinConstraint(*join, {SelectedJoinAlgorithm::HASH_JOIN, SelectedBuildSide::LEFT});
++		    },
++		    [&](PhysicalOperator &root) {
++			    auto hash_join = FindFirstPhysicalOperator(root, PhysicalOperatorType::HASH_JOIN);
++			    REQUIRE(hash_join);
++			    REQUIRE(hash_join->Cast<PhysicalHashJoin>().join_type == InverseJoinType(orig_anti_type));
++		    });
++	}
++
++	SECTION("Range LEFT join with SelectedBuildSide::LEFT and PIECEWISE_MERGE_JOIN") {
++		const string sql = "SELECT lhs_typed.id, lhs_typed.tag, rhs_typed.k, rhs_typed.score "
++		                   "FROM lhs_typed LEFT JOIN rhs_typed ON lhs_typed.id < rhs_typed.k";
++		JoinType orig_join_type = JoinType::INVALID;
++
++		VerifySelectedPlanAndExecute(
++		    plan_con, exec_con, sql,
++		    [&](LogicalOperator &root, PhysicalSelectionConstraintSet &constraints) {
++			    auto join =
++			        FindLogicalOperator<LogicalComparisonJoin>(root, LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
++			    REQUIRE(join);
++			    orig_join_type = join->join_type;
++			    constraints.SetJoinConstraint(*join,
++			                                  {SelectedJoinAlgorithm::PIECEWISE_MERGE_JOIN, SelectedBuildSide::LEFT});
++		    },
++		    [&](PhysicalOperator &root) {
++			    auto merge_join = FindFirstPhysicalOperator(root, PhysicalOperatorType::PIECEWISE_MERGE_JOIN);
++			    REQUIRE(merge_join);
++			    REQUIRE(merge_join->Cast<PhysicalPiecewiseMergeJoin>().join_type == InverseJoinType(orig_join_type));
++		    });
++	}
++}
++
++// DSK-IR-004, DSK-IR-005, DSK-IR-011, DSK-OPT-016, DSK-OPT-017: Aggregate selection constraints override native
++// choices and survive PhysicalPlanCodec restoration regardless of restoring context settings.
++TEST_CASE("Selected aggregate algorithms preserve statistics, layout, and codec fidelity",
++          "[api][selected_physical_planning]") {
++	DuckDB db(nullptr);
++	Connection plan_con(db);
++	Connection exec_con(db);
++	CreateJoinAndAggTables(plan_con);
++
++	SECTION("Force HASH_AGGREGATE where native chooses PERFECT_HASH_AGGREGATE") {
++		const string sql = "SELECT b, count(*), sum(a) FROM t GROUP BY b";
++
++		plan_con.context->RunFunctionInTransaction([&]() {
++			auto logical = BuildOptimizedLogicalPlan(*plan_con.context, sql);
++			auto native_plan = PhysicalPlanGenerator(*plan_con.context).Plan(std::move(logical));
++			REQUIRE(HasPhysicalOperatorType(native_plan->Root(), PhysicalOperatorType::PERFECT_HASH_GROUP_BY));
++		});
++
++		VerifySelectedPlanAndExecute(
++		    plan_con, exec_con, sql,
++		    [](LogicalOperator &root, PhysicalSelectionConstraintSet &constraints) {
++			    auto agg =
++			        FindLogicalOperator<LogicalAggregate>(root, LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY);
++			    REQUIRE(agg);
++			    constraints.SetAggregateConstraint(*agg, {SelectedAggregateAlgorithm::HASH_AGGREGATE, optional_idx()});
++		    },
++		    [](PhysicalOperator &root) {
++			    REQUIRE(HasPhysicalOperatorType(root, PhysicalOperatorType::HASH_GROUP_BY));
++			    REQUIRE(!HasPhysicalOperatorType(root, PhysicalOperatorType::PERFECT_HASH_GROUP_BY));
++		    });
++	}
++
++	SECTION("Force PERFECT_HASH_AGGREGATE via max_perfect_ht_bits and restore with perfect_ht_threshold = 0") {
++		const string sql = "SELECT b, count(*), min(a), max(a) FROM t GROUP BY b";
++		REQUIRE_NO_FAIL(plan_con.Query("SET perfect_ht_threshold = 0"));
++		REQUIRE_NO_FAIL(exec_con.Query("SET perfect_ht_threshold = 0"));
++
++		// Under perfect_ht_threshold = 0, unconstrained native planning falls back to HASH_GROUP_BY.
++		plan_con.context->RunFunctionInTransaction([&]() {
++			auto logical = BuildOptimizedLogicalPlan(*plan_con.context, sql);
++			auto native_plan = PhysicalPlanGenerator(*plan_con.context).Plan(std::move(logical));
++			REQUIRE(HasPhysicalOperatorType(native_plan->Root(), PhysicalOperatorType::HASH_GROUP_BY));
++			REQUIRE(!HasPhysicalOperatorType(native_plan->Root(), PhysicalOperatorType::PERFECT_HASH_GROUP_BY));
++		});
++
++		vector<Value> expected_minima;
++		vector<idx_t> expected_bits;
++
++		VerifySelectedPlanAndExecute(
++		    plan_con, exec_con, sql,
++		    [](LogicalOperator &root, PhysicalSelectionConstraintSet &constraints) {
++			    auto agg =
++			        FindLogicalOperator<LogicalAggregate>(root, LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY);
++			    REQUIRE(agg);
++			    constraints.SetAggregateConstraint(
++			        *agg, {SelectedAggregateAlgorithm::PERFECT_HASH_AGGREGATE, optional_idx(12)});
++		    },
++		    [&](PhysicalOperator &root) {
++			    auto perfect_agg = FindFirstPhysicalOperator(root, PhysicalOperatorType::PERFECT_HASH_GROUP_BY);
++			    REQUIRE(perfect_agg);
++			    auto &cast_agg = perfect_agg->Cast<PhysicalPerfectHashAggregate>();
++			    REQUIRE(!cast_agg.group_minima.empty());
++			    REQUIRE(!cast_agg.required_bits.empty());
++			    expected_minima = cast_agg.group_minima;
++			    expected_bits = cast_agg.required_bits;
++		    },
++		    [&](PhysicalOperator &restored_root) {
++			    // Restoring context has perfect_ht_threshold = 0; restored plan must remain PERFECT_HASH_GROUP_BY.
++			    auto perfect_agg =
++			        FindFirstPhysicalOperator(restored_root, PhysicalOperatorType::PERFECT_HASH_GROUP_BY);
++			    REQUIRE(perfect_agg);
++			    auto &cast_agg = perfect_agg->Cast<PhysicalPerfectHashAggregate>();
++			    REQUIRE(cast_agg.group_minima == expected_minima);
++			    REQUIRE(cast_agg.required_bits == expected_bits);
++		    });
++	}
++
++	SECTION("Force UNGROUPED_AGGREGATE on ungrouped query") {
++		const string sql = "SELECT count(*), sum(a), min(c) FROM t";
++		VerifySelectedPlanAndExecute(
++		    plan_con, exec_con, sql,
++		    [](LogicalOperator &root, PhysicalSelectionConstraintSet &constraints) {
++			    auto agg =
++			        FindLogicalOperator<LogicalAggregate>(root, LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY);
++			    REQUIRE(agg);
++			    constraints.SetAggregateConstraint(*agg,
++			                                       {SelectedAggregateAlgorithm::UNGROUPED_AGGREGATE, optional_idx()});
++		    },
++		    [](PhysicalOperator &root) {
++			    REQUIRE(HasPhysicalOperatorType(root, PhysicalOperatorType::UNGROUPED_AGGREGATE));
++		    });
++	}
++
++	SECTION("Force PARTITIONED_AGGREGATE and override it to HASH_AGGREGATE on hive-partitioned parquet") {
++		auto hive_dir = TestCreatePath("selected_physical_planning_hive");
++		REQUIRE_NO_FAIL(plan_con.Query("COPY t TO '" + hive_dir + "' (FORMAT parquet, PARTITION_BY (b))"));
++		const string sql =
++		    "SELECT b, sum(a) FROM read_parquet('" + hive_dir + "/**/*.parquet', hive_partitioning = true) GROUP BY b";
++
++		VerifySelectedPlanAndExecute(
++		    plan_con, exec_con, sql,
++		    [](LogicalOperator &root, PhysicalSelectionConstraintSet &constraints) {
++			    auto agg =
++			        FindLogicalOperator<LogicalAggregate>(root, LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY);
++			    REQUIRE(agg);
++			    constraints.SetAggregateConstraint(*agg,
++			                                       {SelectedAggregateAlgorithm::PARTITIONED_AGGREGATE, optional_idx()});
++		    },
++		    [](PhysicalOperator &root) {
++			    REQUIRE(HasPhysicalOperatorType(root, PhysicalOperatorType::PARTITIONED_AGGREGATE));
++		    });
++
++		VerifySelectedPlanAndExecute(
++		    plan_con, exec_con, sql,
++		    [](LogicalOperator &root, PhysicalSelectionConstraintSet &constraints) {
++			    auto agg =
++			        FindLogicalOperator<LogicalAggregate>(root, LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY);
++			    REQUIRE(agg);
++			    constraints.SetAggregateConstraint(*agg, {SelectedAggregateAlgorithm::HASH_AGGREGATE, optional_idx()});
++		    },
++		    [](PhysicalOperator &root) {
++			    REQUIRE(HasPhysicalOperatorType(root, PhysicalOperatorType::HASH_GROUP_BY));
++			    REQUIRE(!HasPhysicalOperatorType(root, PhysicalOperatorType::PARTITIONED_AGGREGATE));
++		    });
++	}
++}
++
++// DSK-OPT-016, DSK-OPT-017: Order and Top-N selection constraints build the exact requested physical operators.
++TEST_CASE("Selected order and Top-N algorithms build requested physical operators",
++          "[api][selected_physical_planning]") {
++	DuckDB db(nullptr);
++	Connection plan_con(db);
++	Connection exec_con(db);
++	CreateJoinAndAggTables(plan_con);
++
++	SECTION("Force ORDER on LogicalOrder") {
++		const string sql = "SELECT a, b FROM t WHERE a < 40 ORDER BY b DESC, a ASC";
++		VerifySelectedPlanAndExecute(
++		    plan_con, exec_con, sql,
++		    [](LogicalOperator &root, PhysicalSelectionConstraintSet &constraints) {
++			    auto order = FindLogicalOperator<LogicalOrder>(root, LogicalOperatorType::LOGICAL_ORDER_BY);
++			    REQUIRE(order);
++			    constraints.SetOrderConstraint(*order, {SelectedOrderAlgorithm::ORDER});
++		    },
++		    [](PhysicalOperator &root) { REQUIRE(HasPhysicalOperatorType(root, PhysicalOperatorType::ORDER_BY)); },
++		    nullptr, true);
++	}
++
++	SECTION("Force TOP_N on LogicalTopN") {
++		const string sql = "SELECT a, c FROM t ORDER BY a DESC LIMIT 5 OFFSET 2";
++		VerifySelectedPlanAndExecute(
++		    plan_con, exec_con, sql,
++		    [](LogicalOperator &root, PhysicalSelectionConstraintSet &constraints) {
++			    auto top_n = FindLogicalOperator<LogicalTopN>(root, LogicalOperatorType::LOGICAL_TOP_N);
++			    REQUIRE(top_n);
++			    constraints.SetOrderConstraint(*top_n, {SelectedOrderAlgorithm::TOP_N});
++		    },
++		    [](PhysicalOperator &root) { REQUIRE(HasPhysicalOperatorType(root, PhysicalOperatorType::TOP_N)); },
++		    nullptr, true);
++	}
++
++	SECTION("Force ORDER on LogicalTopN builds ORDER_BY + STREAMING_LIMIT") {
++		const string sql = "SELECT a, c FROM t ORDER BY a DESC LIMIT 5 OFFSET 2";
++		VerifySelectedPlanAndExecute(
++		    plan_con, exec_con, sql,
++		    [](LogicalOperator &root, PhysicalSelectionConstraintSet &constraints) {
++			    auto top_n = FindLogicalOperator<LogicalTopN>(root, LogicalOperatorType::LOGICAL_TOP_N);
++			    REQUIRE(top_n);
++			    constraints.SetOrderConstraint(*top_n, {SelectedOrderAlgorithm::ORDER});
++		    },
++		    [](PhysicalOperator &root) {
++			    REQUIRE(HasPhysicalOperatorType(root, PhysicalOperatorType::ORDER_BY));
++			    REQUIRE(HasPhysicalOperatorType(root, PhysicalOperatorType::STREAMING_LIMIT));
++			    REQUIRE(!HasPhysicalOperatorType(root, PhysicalOperatorType::TOP_N));
++		    },
++		    nullptr, true);
++	}
++}
++
++// DSK-IR-004, DSK-IR-005, DSK-IR-011, DSK-OPT-012, DSK-OPT-016, DSK-OPT-017: Every unmet semantic or statistical
++// precondition must throw InvalidInputException and never silently switch algorithms.
++TEST_CASE("Invalid physical selection preconditions throw InvalidInputException without fallback",
++          "[api][selected_physical_planning]") {
++	DuckDB db(nullptr);
++	Connection con(db);
++	CreateJoinAndAggTables(con);
++
++	SECTION("Join algorithm precondition rejections") {
++		// HASH_JOIN on pure inequality join
++		ExpectSelectedPlanningInvalidInput(
++		    con, "SELECT small_t.a, small_u.k FROM small_t JOIN small_u ON small_t.a < small_u.k",
++		    [](LogicalOperator &root, PhysicalSelectionConstraintSet &constraints) {
++			    auto join =
++			        FindLogicalOperator<LogicalComparisonJoin>(root, LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
++			    REQUIRE(join);
++			    constraints.SetJoinConstraint(*join, {SelectedJoinAlgorithm::HASH_JOIN, SelectedBuildSide::AUTO});
++		    });
++
++		// IE_JOIN on 1-range join
++		ExpectSelectedPlanningInvalidInput(
++		    con, "SELECT small_t.a, small_u.k FROM small_t JOIN small_u ON small_t.a < small_u.k",
++		    [](LogicalOperator &root, PhysicalSelectionConstraintSet &constraints) {
++			    auto join =
++			        FindLogicalOperator<LogicalComparisonJoin>(root, LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
++			    REQUIRE(join);
++			    constraints.SetJoinConstraint(*join, {SelectedJoinAlgorithm::IE_JOIN, SelectedBuildSide::AUTO});
++		    });
++
++		// IE_JOIN inside recursive CTE
++		ExpectSelectedPlanningInvalidInput(
++		    con,
++		    "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT r.n + 1 FROM r JOIN small_u ON r.n < small_u.k AND r.n "
++		    "> "
++		    "small_u.g WHERE r.n < 5) SELECT * FROM r",
++		    [](LogicalOperator &root, PhysicalSelectionConstraintSet &constraints) {
++			    auto join =
++			        FindLogicalOperator<LogicalComparisonJoin>(root, LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
++			    REQUIRE(join);
++			    constraints.SetJoinConstraint(*join, {SelectedJoinAlgorithm::IE_JOIN, SelectedBuildSide::AUTO});
++		    });
++
++		// PIECEWISE_MERGE_JOIN on equality-only join
++		ExpectSelectedPlanningInvalidInput(
++		    con, "SELECT * FROM small_t JOIN small_u ON small_t.a = small_u.k",
++		    [](LogicalOperator &root, PhysicalSelectionConstraintSet &constraints) {
++			    auto join =
++			        FindLogicalOperator<LogicalComparisonJoin>(root, LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
++			    REQUIRE(join);
++			    constraints.SetJoinConstraint(*join,
++			                                  {SelectedJoinAlgorithm::PIECEWISE_MERGE_JOIN, SelectedBuildSide::AUTO});
++		    });
++
++		// PIECEWISE_MERGE_JOIN on equality + range join (COMPARE_EQUAL unsupported by merge join)
++		ExpectSelectedPlanningInvalidInput(
++		    con, "SELECT * FROM small_t JOIN small_u ON small_t.a = small_u.k AND small_t.b < small_u.g",
++		    [](LogicalOperator &root, PhysicalSelectionConstraintSet &constraints) {
++			    auto join =
++			        FindLogicalOperator<LogicalComparisonJoin>(root, LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
++			    REQUIRE(join);
++			    constraints.SetJoinConstraint(*join,
++			                                  {SelectedJoinAlgorithm::PIECEWISE_MERGE_JOIN, SelectedBuildSide::AUTO});
++		    });
++
++		// PIECEWISE_MERGE_JOIN on multi-condition SEMI join
++		ExpectSelectedPlanningInvalidInput(
++		    con,
++		    "SELECT small_t.a FROM small_t WHERE EXISTS (SELECT 1 FROM small_u WHERE small_u.k > small_t.a AND "
++		    "small_u.g < small_t.b)",
++		    [](LogicalOperator &root, PhysicalSelectionConstraintSet &constraints) {
++			    auto join =
++			        FindLogicalOperator<LogicalComparisonJoin>(root, LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
++			    REQUIRE(join);
++			    constraints.SetJoinConstraint(*join,
++			                                  {SelectedJoinAlgorithm::PIECEWISE_MERGE_JOIN, SelectedBuildSide::AUTO});
++		    });
++
++		// NESTED_LOOP_JOIN on join with non-empty projection map
++		ExpectSelectedPlanningInvalidInput(
++		    con, "SELECT lhs_typed.tag, rhs_typed.score FROM lhs_typed JOIN rhs_typed ON lhs_typed.id = rhs_typed.k",
++		    [](LogicalOperator &root, PhysicalSelectionConstraintSet &constraints) {
++			    auto join =
++			        FindLogicalOperator<LogicalComparisonJoin>(root, LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
++			    REQUIRE(join);
++			    REQUIRE((!join->left_projection_map.empty() || !join->right_projection_map.empty()));
++			    constraints.SetJoinConstraint(*join,
++			                                  {SelectedJoinAlgorithm::NESTED_LOOP_JOIN, SelectedBuildSide::AUTO});
++		    });
++
++		// NESTED_LOOP_JOIN on unsupported LIST comparison
++		ExpectSelectedPlanningInvalidInput(
++		    con, "SELECT * FROM list_l JOIN list_r ON list_l.arr = list_r.arr",
++		    [](LogicalOperator &root, PhysicalSelectionConstraintSet &constraints) {
++			    auto join =
++			        FindLogicalOperator<LogicalComparisonJoin>(root, LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
++			    REQUIRE(join);
++			    constraints.SetJoinConstraint(*join,
++			                                  {SelectedJoinAlgorithm::NESTED_LOOP_JOIN, SelectedBuildSide::AUTO});
++		    });
++
++		// BLOCKWISE_NL_JOIN on join with non-empty projection map
++		ExpectSelectedPlanningInvalidInput(
++		    con, "SELECT lhs_typed.tag, rhs_typed.score FROM lhs_typed JOIN rhs_typed ON lhs_typed.id = rhs_typed.k",
++		    [](LogicalOperator &root, PhysicalSelectionConstraintSet &constraints) {
++			    auto join =
++			        FindLogicalOperator<LogicalComparisonJoin>(root, LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
++			    REQUIRE(join);
++			    constraints.SetJoinConstraint(*join,
++			                                  {SelectedJoinAlgorithm::BLOCKWISE_NL_JOIN, SelectedBuildSide::AUTO});
++		    });
++
++		// BLOCKWISE_NL_JOIN on MARK join
++		ExpectSelectedPlanningInvalidInput(
++		    con, "SELECT small_t.a, small_t.a IN (SELECT small_u.k FROM small_u) FROM small_t",
++		    [](LogicalOperator &root, PhysicalSelectionConstraintSet &constraints) {
++			    auto join =
++			        FindLogicalOperator<LogicalComparisonJoin>(root, LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
++			    REQUIRE(join);
++			    REQUIRE(join->join_type == JoinType::MARK);
++			    constraints.SetJoinConstraint(*join,
++			                                  {SelectedJoinAlgorithm::BLOCKWISE_NL_JOIN, SelectedBuildSide::AUTO});
++		    });
++
++		// CROSS_PRODUCT on join with conditions
++		ExpectSelectedPlanningInvalidInput(
++		    con, "SELECT * FROM small_t JOIN small_u ON small_t.a = small_u.k",
++		    [](LogicalOperator &root, PhysicalSelectionConstraintSet &constraints) {
++			    auto join =
++			        FindLogicalOperator<LogicalComparisonJoin>(root, LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
++			    REQUIRE(join);
++			    constraints.SetJoinConstraint(*join, {SelectedJoinAlgorithm::CROSS_PRODUCT, SelectedBuildSide::AUTO});
++		    });
++
++		// HASH_JOIN on conditionless LogicalComparisonJoin
++		con.context->RunFunctionInTransaction([&]() {
++			auto join = make_uniq<LogicalComparisonJoin>(JoinType::INNER);
++			join->children.push_back(BuildOptimizedLogicalPlan(*con.context, "SELECT a FROM small_t"));
++			join->children.push_back(BuildOptimizedLogicalPlan(*con.context, "SELECT k FROM small_u"));
++			PhysicalSelectionConstraintSet constraints;
++			constraints.SetJoinConstraint(*join, {SelectedJoinAlgorithm::HASH_JOIN, SelectedBuildSide::AUTO});
++			PhysicalPlanGenerator generator(*con.context);
++			generator.SetSelectionConstraints(constraints);
++			REQUIRE_THROWS_AS(generator.Plan(std::move(join)), InvalidInputException);
++		});
++
++		// SelectedBuildSide::LEFT on non-invertible MARK join
++		ExpectSelectedPlanningInvalidInput(
++		    con, "SELECT small_t.a, small_t.a IN (SELECT small_u.k FROM small_u) FROM small_t",
++		    [](LogicalOperator &root, PhysicalSelectionConstraintSet &constraints) {
++			    auto join =
++			        FindLogicalOperator<LogicalComparisonJoin>(root, LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
++			    REQUIRE(join);
++			    REQUIRE(join->join_type == JoinType::MARK);
++			    constraints.SetJoinConstraint(*join, {SelectedJoinAlgorithm::AUTO, SelectedBuildSide::LEFT});
++		    });
++
++		// SelectedBuildSide::LEFT on non-invertible SINGLE join
++		ExpectSelectedPlanningInvalidInput(
++		    con, "SELECT * FROM small_t JOIN small_u ON small_t.a = small_u.k",
++		    [](LogicalOperator &root, PhysicalSelectionConstraintSet &constraints) {
++			    auto join =
++			        FindLogicalOperator<LogicalComparisonJoin>(root, LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
++			    REQUIRE(join);
++			    join->join_type = JoinType::SINGLE;
++			    constraints.SetJoinConstraint(*join, {SelectedJoinAlgorithm::AUTO, SelectedBuildSide::LEFT});
++		    });
++
++		// SelectedBuildSide::LEFT on non-equality SEMI join (no physical inequality RIGHT_SEMI exists)
++		ExpectSelectedPlanningInvalidInput(
++		    con, "SELECT small_t.a FROM small_t JOIN small_u ON small_t.a < small_u.k",
++		    [](LogicalOperator &root, PhysicalSelectionConstraintSet &constraints) {
++			    auto join =
++			        FindLogicalOperator<LogicalComparisonJoin>(root, LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
++			    REQUIRE(join);
++			    join->join_type = JoinType::SEMI;
++			    constraints.SetJoinConstraint(*join, {SelectedJoinAlgorithm::AUTO, SelectedBuildSide::LEFT});
++		    });
++
++		// Unknown enum values for join algorithm and build side
++		ExpectSelectedPlanningInvalidInput(
++		    con, "SELECT * FROM small_t JOIN small_u ON small_t.a = small_u.k",
++		    [](LogicalOperator &root, PhysicalSelectionConstraintSet &constraints) {
++			    auto join =
++			        FindLogicalOperator<LogicalComparisonJoin>(root, LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
++			    REQUIRE(join);
++			    constraints.SetJoinConstraint(*join, {static_cast<SelectedJoinAlgorithm>(77), SelectedBuildSide::AUTO});
++		    });
++		ExpectSelectedPlanningInvalidInput(
++		    con, "SELECT * FROM small_t JOIN small_u ON small_t.a = small_u.k",
++		    [](LogicalOperator &root, PhysicalSelectionConstraintSet &constraints) {
++			    auto join =
++			        FindLogicalOperator<LogicalComparisonJoin>(root, LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
++			    REQUIRE(join);
++			    constraints.SetJoinConstraint(*join, {SelectedJoinAlgorithm::AUTO, static_cast<SelectedBuildSide>(77)});
++		    });
++	}
++
++	SECTION("Aggregate algorithm precondition rejections") {
++		// PERFECT_HASH_AGGREGATE without group_stats on BIGINT group
++		ExpectSelectedPlanningInvalidInput(
++		    con, "SELECT big, count(*) FROM t GROUP BY big",
++		    [](LogicalOperator &root, PhysicalSelectionConstraintSet &constraints) {
++			    auto agg =
++			        FindLogicalOperator<LogicalAggregate>(root, LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY);
++			    REQUIRE(agg);
++			    agg->group_stats.clear();
++			    constraints.SetAggregateConstraint(
++			        *agg, {SelectedAggregateAlgorithm::PERFECT_HASH_AGGREGATE, optional_idx(12)});
++		    });
++
++		// PERFECT_HASH_AGGREGATE on VARCHAR group
++		ExpectSelectedPlanningInvalidInput(
++		    con, "SELECT c, count(*) FROM t GROUP BY c",
++		    [](LogicalOperator &root, PhysicalSelectionConstraintSet &constraints) {
++			    auto agg =
++			        FindLogicalOperator<LogicalAggregate>(root, LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY);
++			    REQUIRE(agg);
++			    constraints.SetAggregateConstraint(
++			        *agg, {SelectedAggregateAlgorithm::PERFECT_HASH_AGGREGATE, optional_idx(12)});
++		    });
++
++		// PERFECT_HASH_AGGREGATE with DISTINCT aggregate (keep DISTINCT unrewritten so PhysicalPlanGenerator sees it)
++		REQUIRE_NO_FAIL(con.Query("SET disabled_optimizers = 'distinct_aggregate_rewrite'"));
++		ExpectSelectedPlanningInvalidInput(
++		    con, "SELECT b, count(DISTINCT a) FROM t GROUP BY b",
++		    [](LogicalOperator &root, PhysicalSelectionConstraintSet &constraints) {
++			    auto agg =
++			        FindLogicalOperator<LogicalAggregate>(root, LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY);
++			    REQUIRE(agg);
++			    constraints.SetAggregateConstraint(
++			        *agg, {SelectedAggregateAlgorithm::PERFECT_HASH_AGGREGATE, optional_idx(12)});
++		    });
++		REQUIRE_NO_FAIL(con.Query("RESET disabled_optimizers"));
++
++		// PERFECT_HASH_AGGREGATE with multiple grouping sets (keep grouping_sets unsplit for PhysicalPlanGenerator)
++		REQUIRE_NO_FAIL(con.Query("SET disabled_optimizers = 'grouping_sets'"));
++		ExpectSelectedPlanningInvalidInput(
++		    con, "SELECT b, count(*) FROM t GROUP BY GROUPING SETS ((b), ())",
++		    [](LogicalOperator &root, PhysicalSelectionConstraintSet &constraints) {
++			    auto agg =
++			        FindLogicalOperator<LogicalAggregate>(root, LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY);
++			    REQUIRE(agg);
++			    REQUIRE(agg->grouping_sets.size() > 1);
++			    constraints.SetAggregateConstraint(
++			        *agg, {SelectedAggregateAlgorithm::PERFECT_HASH_AGGREGATE, optional_idx(12)});
++		    });
++		REQUIRE_NO_FAIL(con.Query("RESET disabled_optimizers"));
++
++		// PERFECT_HASH_AGGREGATE when required bits exceed max_perfect_ht_bits
++		ExpectSelectedPlanningInvalidInput(
++		    con, "SELECT b, count(*) FROM t GROUP BY b",
++		    [](LogicalOperator &root, PhysicalSelectionConstraintSet &constraints) {
++			    auto agg =
++			        FindLogicalOperator<LogicalAggregate>(root, LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY);
++			    REQUIRE(agg);
++			    constraints.SetAggregateConstraint(
++			        *agg, {SelectedAggregateAlgorithm::PERFECT_HASH_AGGREGATE, optional_idx(1)});
++		    });
++
++		// PERFECT_HASH_AGGREGATE with max_perfect_ht_bits > 32
++		ExpectSelectedPlanningInvalidInput(
++		    con, "SELECT b, count(*) FROM t GROUP BY b",
++		    [](LogicalOperator &root, PhysicalSelectionConstraintSet &constraints) {
++			    auto agg =
++			        FindLogicalOperator<LogicalAggregate>(root, LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY);
++			    REQUIRE(agg);
++			    constraints.SetAggregateConstraint(
++			        *agg, {SelectedAggregateAlgorithm::PERFECT_HASH_AGGREGATE, optional_idx(33)});
++		    });
++
++		// PERFECT_HASH_AGGREGATE on ungrouped query (use sum(a) so statistics propagation keeps LogicalAggregate)
++		ExpectSelectedPlanningInvalidInput(
++		    con, "SELECT sum(a) FROM t", [](LogicalOperator &root, PhysicalSelectionConstraintSet &constraints) {
++			    auto agg =
++			        FindLogicalOperator<LogicalAggregate>(root, LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY);
++			    REQUIRE(agg);
++			    constraints.SetAggregateConstraint(
++			        *agg, {SelectedAggregateAlgorithm::PERFECT_HASH_AGGREGATE, optional_idx(12)});
++		    });
++
++		// UNGROUPED_AGGREGATE on grouped query
++		ExpectSelectedPlanningInvalidInput(
++		    con, "SELECT b, count(*) FROM t GROUP BY b",
++		    [](LogicalOperator &root, PhysicalSelectionConstraintSet &constraints) {
++			    auto agg =
++			        FindLogicalOperator<LogicalAggregate>(root, LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY);
++			    REQUIRE(agg);
++			    constraints.SetAggregateConstraint(*agg,
++			                                       {SelectedAggregateAlgorithm::UNGROUPED_AGGREGATE, optional_idx()});
++		    });
++
++		// PARTITIONED_AGGREGATE on unpartitioned table scan
++		ExpectSelectedPlanningInvalidInput(
++		    con, "SELECT b, sum(a) FROM t GROUP BY b",
++		    [](LogicalOperator &root, PhysicalSelectionConstraintSet &constraints) {
++			    auto agg =
++			        FindLogicalOperator<LogicalAggregate>(root, LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY);
++			    REQUIRE(agg);
++			    constraints.SetAggregateConstraint(*agg,
++			                                       {SelectedAggregateAlgorithm::PARTITIONED_AGGREGATE, optional_idx()});
++		    });
++
++		// PARTITIONED_AGGREGATE on ungrouped query
++		ExpectSelectedPlanningInvalidInput(
++		    con, "SELECT sum(a) FROM t", [](LogicalOperator &root, PhysicalSelectionConstraintSet &constraints) {
++			    auto agg =
++			        FindLogicalOperator<LogicalAggregate>(root, LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY);
++			    REQUIRE(agg);
++			    constraints.SetAggregateConstraint(*agg,
++			                                       {SelectedAggregateAlgorithm::PARTITIONED_AGGREGATE, optional_idx()});
++		    });
++
++		// HASH_AGGREGATE on ungrouped query
++		ExpectSelectedPlanningInvalidInput(
++		    con, "SELECT sum(a) FROM t", [](LogicalOperator &root, PhysicalSelectionConstraintSet &constraints) {
++			    auto agg =
++			        FindLogicalOperator<LogicalAggregate>(root, LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY);
++			    REQUIRE(agg);
++			    constraints.SetAggregateConstraint(*agg, {SelectedAggregateAlgorithm::HASH_AGGREGATE, optional_idx()});
++		    });
++
++		// Unknown enum value for aggregate algorithm
++		ExpectSelectedPlanningInvalidInput(
++		    con, "SELECT b, count(*) FROM t GROUP BY b",
++		    [](LogicalOperator &root, PhysicalSelectionConstraintSet &constraints) {
++			    auto agg =
++			        FindLogicalOperator<LogicalAggregate>(root, LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY);
++			    REQUIRE(agg);
++			    constraints.SetAggregateConstraint(*agg, {static_cast<SelectedAggregateAlgorithm>(77), optional_idx()});
++		    });
++	}
++
++	SECTION("Order and Top-N precondition rejections") {
++		// TOP_N on plain LogicalOrder without a limit
++		ExpectSelectedPlanningInvalidInput(con, "SELECT a, b FROM t ORDER BY a",
++		                                   [](LogicalOperator &root, PhysicalSelectionConstraintSet &constraints) {
++			                                   auto order = FindLogicalOperator<LogicalOrder>(
++			                                       root, LogicalOperatorType::LOGICAL_ORDER_BY);
++			                                   REQUIRE(order);
++			                                   constraints.SetOrderConstraint(*order, {SelectedOrderAlgorithm::TOP_N});
++		                                   });
++
++		// ORDER on LogicalOrder with empty orders
++		ExpectSelectedPlanningInvalidInput(con, "SELECT a, b FROM t ORDER BY a",
++		                                   [](LogicalOperator &root, PhysicalSelectionConstraintSet &constraints) {
++			                                   auto order = FindLogicalOperator<LogicalOrder>(
++			                                       root, LogicalOperatorType::LOGICAL_ORDER_BY);
++			                                   REQUIRE(order);
++			                                   order->orders.clear();
++			                                   constraints.SetOrderConstraint(*order, {SelectedOrderAlgorithm::ORDER});
++		                                   });
++
++		// TOP_N and ORDER on LogicalTopN with empty orders
++		ExpectSelectedPlanningInvalidInput(con, "SELECT a, b FROM t ORDER BY a LIMIT 5",
++		                                   [](LogicalOperator &root, PhysicalSelectionConstraintSet &constraints) {
++			                                   auto top_n = FindLogicalOperator<LogicalTopN>(
++			                                       root, LogicalOperatorType::LOGICAL_TOP_N);
++			                                   REQUIRE(top_n);
++			                                   top_n->orders.clear();
++			                                   constraints.SetOrderConstraint(*top_n, {SelectedOrderAlgorithm::TOP_N});
++		                                   });
++		ExpectSelectedPlanningInvalidInput(con, "SELECT a, b FROM t ORDER BY a LIMIT 5",
++		                                   [](LogicalOperator &root, PhysicalSelectionConstraintSet &constraints) {
++			                                   auto top_n = FindLogicalOperator<LogicalTopN>(
++			                                       root, LogicalOperatorType::LOGICAL_TOP_N);
++			                                   REQUIRE(top_n);
++			                                   top_n->orders.clear();
++			                                   constraints.SetOrderConstraint(*top_n, {SelectedOrderAlgorithm::ORDER});
++		                                   });
++
++		// Unknown enum value on LogicalOrder and LogicalTopN
++		ExpectSelectedPlanningInvalidInput(
++		    con, "SELECT a, b FROM t ORDER BY a",
++		    [](LogicalOperator &root, PhysicalSelectionConstraintSet &constraints) {
++			    auto order = FindLogicalOperator<LogicalOrder>(root, LogicalOperatorType::LOGICAL_ORDER_BY);
++			    REQUIRE(order);
++			    constraints.SetOrderConstraint(*order, {static_cast<SelectedOrderAlgorithm>(77)});
++		    });
++		ExpectSelectedPlanningInvalidInput(
++		    con, "SELECT a, b FROM t ORDER BY a LIMIT 5",
++		    [](LogicalOperator &root, PhysicalSelectionConstraintSet &constraints) {
++			    auto top_n = FindLogicalOperator<LogicalTopN>(root, LogicalOperatorType::LOGICAL_TOP_N);
++			    REQUIRE(top_n);
++			    constraints.SetOrderConstraint(*top_n, {static_cast<SelectedOrderAlgorithm>(77)});
++		    });
++	}
++}

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: yuanyuanli615-ctrl <yuanyuanli615-ctrl@users.noreply.github.com>
 Date: Mon, 12 Oct 2026 00:36:52 +0800
-Subject: [PATCH 1/2] Add a multi-sink root
+Subject: [PATCH 03/13] Add a multi-sink root
 
 A multi-sink root runs independent sink subtrees, and optionally a subtree
 whose rows are the result, in one execution: for example several COPY
@@ -27,10 +27,10 @@ Seam-Upstream: none
 Seam-Removal: upstream provides a multi-sink root operator
 
 diff --git a/src/common/enum_util.cpp b/src/common/enum_util.cpp
-index d1acd525cdf..5ac23e37dc9 100644
+index 51535b36fa5..d0e54f043d7 100644
 --- a/src/common/enum_util.cpp
 +++ b/src/common/enum_util.cpp
-@@ -3666,6 +3666,7 @@ const StringUtil::EnumStringLiteral *GetLogicalOperatorTypeValues() {
+@@ -3667,6 +3667,7 @@ const StringUtil::EnumStringLiteral *GetLogicalOperatorTypeValues() {
  		{ static_cast<uint32_t>(LogicalOperatorType::LOGICAL_PIVOT), "LOGICAL_PIVOT" },
  		{ static_cast<uint32_t>(LogicalOperatorType::LOGICAL_COPY_DATABASE), "LOGICAL_COPY_DATABASE" },
  		{ static_cast<uint32_t>(LogicalOperatorType::LOGICAL_SECURE_VIEW), "LOGICAL_SECURE_VIEW" },
@@ -38,7 +38,7 @@ index d1acd525cdf..5ac23e37dc9 100644
  		{ static_cast<uint32_t>(LogicalOperatorType::LOGICAL_GET), "LOGICAL_GET" },
  		{ static_cast<uint32_t>(LogicalOperatorType::LOGICAL_CHUNK_GET), "LOGICAL_CHUNK_GET" },
  		{ static_cast<uint32_t>(LogicalOperatorType::LOGICAL_DELIM_GET), "LOGICAL_DELIM_GET" },
-@@ -3725,12 +3726,12 @@ const StringUtil::EnumStringLiteral *GetLogicalOperatorTypeValues() {
+@@ -3726,12 +3727,12 @@ const StringUtil::EnumStringLiteral *GetLogicalOperatorTypeValues() {
  
  template<>
  const char* EnumUtil::ToChars<LogicalOperatorType>(LogicalOperatorType value) {
@@ -53,7 +53,7 @@ index d1acd525cdf..5ac23e37dc9 100644
  }
  
  const StringUtil::EnumStringLiteral *GetLogicalPlanVerificationIssueCodeValues() {
-@@ -4815,19 +4816,20 @@ const StringUtil::EnumStringLiteral *GetPhysicalOperatorTypeValues() {
+@@ -4816,19 +4817,20 @@ const StringUtil::EnumStringLiteral *GetPhysicalOperatorTypeValues() {
  		{ static_cast<uint32_t>(PhysicalOperatorType::CREATE_SECRET), "CREATE_SECRET" },
  		{ static_cast<uint32_t>(PhysicalOperatorType::RECURSIVE_KEY_JOIN), "RECURSIVE_KEY_JOIN" },
  		{ static_cast<uint32_t>(PhysicalOperatorType::SECURE_VIEW), "SECURE_VIEW" },
@@ -538,7 +538,7 @@ index 00000000000..7475e0c66f5
 +
 +} // namespace duckdb
 diff --git a/test/api/CMakeLists.txt b/test/api/CMakeLists.txt
-index 777a56fe732..a89e01dda43 100644
+index 75bc4698193..c3b5f3ee449 100644
 --- a/test/api/CMakeLists.txt
 +++ b/test/api/CMakeLists.txt
 @@ -40,6 +40,7 @@ set(TEST_API_OBJECTS

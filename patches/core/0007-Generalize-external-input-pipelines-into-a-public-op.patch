@@ -1,0 +1,2619 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yuanyuanli615-ctrl <yuanyuanli615-ctrl@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 05:53:13 +0000
+Subject: [PATCH 07/13] Generalize external input pipelines into a public
+ operator contract
+
+Expose ExternalInputGate, ExternalInputEvent, and Pipeline/PipelineBuildState
+registration APIs so any operator can gate consumer pipelines on external
+completion or producer push without creating source tasks or initializing
+downstream GlobalSourceState early, while rejecting INITIALIZE_ON_SCHEDULE
+sources directly and transitively.
+
+Seam: NATIVE_EXTERNAL_INPUT_PIPELINE
+Seam-Tests: DSK-EXCHANGE-007, DSK-EXCHANGE-008, DSK-EXCHANGE-009, DSK-FILTER-004, DSK-FILTER-011, DSK-FILTER-013, DSK-OPT-015
+Seam-Upstream: none
+Seam-Removal: upstream makes external input a public operator contract
+
+diff --git a/src/include/duckdb/parallel/external_input_event.hpp b/src/include/duckdb/parallel/external_input_event.hpp
+new file mode 100644
+index 00000000000..dd6541044e2
+--- /dev/null
++++ b/src/include/duckdb/parallel/external_input_event.hpp
+@@ -0,0 +1,126 @@
++//===----------------------------------------------------------------------===//
++//                         DuckDB
++//
++// duckdb/parallel/external_input_event.hpp
++//
++//
++//===----------------------------------------------------------------------===//
++
++#pragma once
++
++#include "duckdb/common/atomic.hpp"
++#include "duckdb/common/error_data.hpp"
++#include "duckdb/common/mutex.hpp"
++#include "duckdb/common/optional_ptr.hpp"
++#include "duckdb/common/shared_ptr.hpp"
++#include "duckdb/common/vector.hpp"
++#include "duckdb/common/winapi.hpp"
++#include "duckdb/parallel/base_pipeline_event.hpp"
++
++#include <condition_variable>
++
++namespace duckdb {
++
++class ExternalInputEvent;
++class ExternalInputGateTask;
++class Pipeline;
++class Task;
++
++//! Monotonic lifecycle state of an ExternalInputGate.
++enum class ExternalInputGateState : uint8_t { PENDING = 0, COMPLETED = 1, FAILED = 2, CANCELLED = 3 };
++
++//! Thread-safe, one-shot completion handle for an EXTERNAL_INPUT pipeline that completes outside
++//! the producer-pipeline push path (e.g., asynchronous preparation barriers or external feeders).
++//!
++//! Transitions are strictly one-shot from PENDING into one of {COMPLETED, FAILED, CANCELLED}.
++//! While PENDING, gated pipelines and any downstream pipelines waiting on them through REQUIRED
++//! dependencies create no source tasks and do not initialize their GlobalSourceState.
++class ExternalInputGate : public enable_shared_from_this<ExternalInputGate> {
++	friend class Pipeline;
++	friend class ExternalInputEvent;
++	friend class ExternalInputGateTask;
++
++public:
++	DUCKDB_API ExternalInputGate();
++	DUCKDB_API ~ExternalInputGate();
++
++	ExternalInputGate(const ExternalInputGate &) = delete;
++	ExternalInputGate &operator=(const ExternalInputGate &) = delete;
++
++	//! Returns whether `pipeline` may be gated by an ExternalInputGate.
++	//! Sources requiring TableFunctionInitialization::INITIALIZE_ON_SCHEDULE initialize eagerly
++	//! during scheduling and therefore cannot be placed behind a gate.
++	DUCKDB_API static bool CanGatePipeline(const Pipeline &pipeline);
++
++	//! Transitions PENDING -> COMPLETED and wakes all scheduled waiting pipelines.
++	//! Returns true iff this call won the terminal transition.
++	DUCKDB_API bool Complete();
++
++	//! Transitions PENDING -> FAILED with `error` and aborts waiting pipelines without initializing
++	//! downstream operators. Throws InvalidInputException if `error` does not contain an error.
++	//! Returns true iff this call won the terminal transition.
++	DUCKDB_API bool Fail(ErrorData error);
++
++	//! Transitions PENDING -> CANCELLED and wakes waiting pipelines so execution terminates cleanly
++	//! without initializing downstream operators.
++	//! Returns true iff this call won the terminal transition.
++	DUCKDB_API bool Cancel();
++
++	DUCKDB_API ExternalInputGateState GetState() const;
++	DUCKDB_API bool IsPending() const;
++	DUCKDB_API bool IsCompleted() const;
++	DUCKDB_API bool IsFailed() const;
++	DUCKDB_API bool IsCancelled() const;
++	DUCKDB_API ErrorData GetError() const;
++
++	//! Returns true once at least one pipeline event has been scheduled against this gate.
++	DUCKDB_API bool IsScheduled() const;
++	//! Blocks until at least one pipeline event has been scheduled against this gate or the gate
++	//! transitions out of PENDING.
++	DUCKDB_API void WaitUntilScheduled() const;
++
++private:
++	void ScheduleEvent(Pipeline &pipeline, shared_ptr<Event> event);
++	void HandleTerminalOnSchedule(Pipeline &pipeline, const shared_ptr<Event> &event,
++	                              ExternalInputGateState terminal_state, ErrorData terminal_error);
++
++	void OnPipelineAttached();
++	void OnPipelineDetached();
++	void OnWaiterDestroyed();
++	void MarkCancelledNoWake();
++	void ReadTerminalState(ExternalInputGateState &out_state, ErrorData &out_error) const;
++	bool TransitionAndWake(ExternalInputGateState target_state, optional_ptr<ErrorData> target_error);
++
++private:
++	//! Strict leaf lock: never held while calling into Executor, Event, or Pipeline.
++	mutable annotated_mutex lock;
++	mutable std::condition_variable state_cv;
++	ExternalInputGateState state DUCKDB_GUARDED_BY(lock) = ExternalInputGateState::PENDING;
++	ErrorData error DUCKDB_GUARDED_BY(lock);
++	vector<weak_ptr<Task>> waiters DUCKDB_GUARDED_BY(lock);
++	idx_t attached_pipelines DUCKDB_GUARDED_BY(lock) = 0;
++	idx_t active_waiters DUCKDB_GUARDED_BY(lock) = 0;
++	idx_t scheduled_count DUCKDB_GUARDED_BY(lock) = 0;
++};
++
++//! Pipeline event driven by an ExternalInputGate without creating any source tasks.
++class ExternalInputEvent : public BasePipelineEvent {
++public:
++	DUCKDB_API ExternalInputEvent(shared_ptr<Pipeline> pipeline, shared_ptr<ExternalInputGate> gate);
++
++public:
++	DUCKDB_API void Schedule() override;
++	DUCKDB_API bool AutoFinishWithoutTasks() const override {
++		return false;
++	}
++	DUCKDB_API void FinishEvent() override;
++
++	DUCKDB_API const shared_ptr<ExternalInputGate> &GetGate() const {
++		return gate;
++	}
++
++private:
++	shared_ptr<ExternalInputGate> gate;
++};
++
++} // namespace duckdb
+diff --git a/src/include/duckdb/parallel/pipeline.hpp b/src/include/duckdb/parallel/pipeline.hpp
+index 5a183707ca5..45ad6312561 100644
+--- a/src/include/duckdb/parallel/pipeline.hpp
++++ b/src/include/duckdb/parallel/pipeline.hpp
+@@ -23,6 +23,9 @@ namespace duckdb {
+ 
+ class Executor;
+ class Event;
++class ExternalInputEvent;
++class ExternalInputGate;
++class ExternalInputGateTask;
+ class MetaPipeline;
+ class PipelineExecutor;
+ class Pipeline;
+@@ -98,6 +101,10 @@ public:
+ 	                         shared_ptr<Pipeline> cte_dependency, PhysicalCTE &cte, idx_t consumer_idx);
+ 	void AddCTEPipelineSelection(PhysicalCTE &cte, Pipeline &pipeline, shared_ptr<Pipeline> cte_dependency,
+ 	                             bool dependency_added);
++	//! Registers `consumer` as an EXTERNAL_INPUT pipeline fed by `producers` via PipelineExecutor::PushExternal.
++	DUCKDB_API void RegisterExternalInputConsumer(Pipeline &consumer, const vector<reference<Pipeline>> &producers);
++	//! Registers `consumer` as an EXTERNAL_INPUT pipeline held open until `gate` resolves externally.
++	DUCKDB_API void RegisterExternalInputGate(Pipeline &consumer, shared_ptr<ExternalInputGate> gate);
+ 	//! model_runtime_filter_edges must mirror the executor's runtime-filter scheduling condition (initial
+ 	//! schedule without recursive CTEs), so the analysis sees the edges the executor will add.
+ 	//! Returns the validated schedule (with runtime-filter edges modeled when requested) so the executor can
+@@ -125,9 +132,13 @@ class Pipeline : public enable_shared_from_this<Pipeline> {
+ 	friend class PipelineFinishEvent;
+ 	friend class PipelineBuildState;
+ 	friend class MetaPipeline;
++	friend class ExternalInputGate;
++	friend class ExternalInputEvent;
++	friend class ExternalInputGateTask;
+ 
+ public:
+ 	explicit Pipeline(Executor &execution_context);
++	~Pipeline();
+ 
+ 	Executor &executor;
+ 
+@@ -196,7 +207,13 @@ public:
+ 	//! Returns whether any of the operators in the pipeline care about preserving order
+ 	bool IsOrderDependent() const;
+ 	//! Marks this pipeline as fed externally instead of by scheduled source tasks
+-	void SetExternalInput(const vector<reference<Pipeline>> &producer_pipelines);
++	DUCKDB_API void SetExternalInput(const vector<reference<Pipeline>> &producer_pipelines);
++	//! Marks this pipeline as externally gated until `gate` completes, fails, or is cancelled
++	DUCKDB_API void SetExternalInputGate(shared_ptr<ExternalInputGate> gate);
++	DUCKDB_API bool HasExternalInputGate() const;
++	DUCKDB_API shared_ptr<ExternalInputGate> GetExternalInputGate() const;
++	//! Returns whether this pipeline's source declares TableFunctionInitialization::INITIALIZE_ON_SCHEDULE
++	DUCKDB_API bool RequiresInitializeOnSchedule() const;
+ 	bool IsExternalInput() const {
+ 		return input_mode == PipelineInputMode::EXTERNAL_INPUT;
+ 	}
+@@ -205,7 +222,7 @@ public:
+ 	}
+ 	bool HasExternalInputProducer(const Pipeline &pipeline) const;
+ 	void SetExternalInputEvent(const shared_ptr<Event> &event);
+-	void CompleteExternalInput();
++	DUCKDB_API void CompleteExternalInput();
+ 	bool CanUseExternalInput(const OperatorPartitionInfo &source_partition_info) const;
+ 	PipelineExternalInputCost GetExternalInputCost() const;
+ 	bool CanStopSourceEarly() const;
+@@ -259,10 +276,12 @@ private:
+ 	PipelineInputMode input_mode = PipelineInputMode::SCHEDULED_SOURCE;
+ 	//! Event that represents execution of an externally fed pipeline
+ 	weak_ptr<Event> external_input_event DUCKDB_GUARDED_BY(external_input_lock);
++	//! Optional completion gate for an EXTERNAL_INPUT pipeline without producer pipelines
++	shared_ptr<ExternalInputGate> external_input_gate DUCKDB_GUARDED_BY(external_input_lock);
+ 	ExternalInputEventState external_input_event_state DUCKDB_GUARDED_BY(external_input_lock) =
+ 	    ExternalInputEventState::EXTERNAL_INPUT_UNSET;
+-	//! Lock for one-time external input initialization
+-	annotated_mutex external_input_lock;
++	//! Lock for one-time external input initialization and gate state
++	mutable annotated_mutex external_input_lock;
+ 	//! Lock for accessing the set of batch indexes
+ 	mutex batch_lock;
+ 	//! The set of batch indexes that are currently being processed
+@@ -295,6 +314,8 @@ private:
+ 	bool TryGetMaxThreads(idx_t &max_threads);
+ 	bool ScheduleParallel(shared_ptr<Event> &event);
+ 	void ScheduleExternalInputEvent(shared_ptr<Event> event);
++	void FinishExternalInputFromGate(const shared_ptr<Event> &event);
++	bool IsExecutionCancelled() const;
+ };
+ 
+ } // namespace duckdb
+diff --git a/src/parallel/CMakeLists.txt b/src/parallel/CMakeLists.txt
+index 2b660f9e54a..096cb5d2157 100644
+--- a/src/parallel/CMakeLists.txt
++++ b/src/parallel/CMakeLists.txt
+@@ -7,6 +7,7 @@ add_library_unity(
+   executor_task.cpp
+   executor.cpp
+   event.cpp
++  external_input_event.cpp
+   interrupt.cpp
+   pipeline.cpp
+   pipeline_broadcast_exchange.cpp
+diff --git a/src/parallel/external_input_event.cpp b/src/parallel/external_input_event.cpp
+new file mode 100644
+index 00000000000..508653b6da3
+--- /dev/null
++++ b/src/parallel/external_input_event.cpp
+@@ -0,0 +1,330 @@
++#include "duckdb/parallel/external_input_event.hpp"
++
++#include "duckdb/common/exception.hpp"
++#include "duckdb/execution/executor.hpp"
++#include "duckdb/main/client_context.hpp"
++#include "duckdb/parallel/executor_task.hpp"
++#include "duckdb/parallel/pipeline.hpp"
++
++namespace duckdb {
++
++//! Lightweight completion task parked in Executor::to_be_rescheduled_tasks while an ExternalInputGate
++//! is PENDING. It is never submitted to the TaskScheduler while waiting, so zero source or user operator
++//! tasks run before the gate resolves. Holding a strong reference to this task keeps executor_tasks > 0,
++//! guaranteeing Executor::CancelTasks() drains before destroying the Executor during concurrent wakes.
++class ExternalInputGateTask : public ExecutorTask {
++public:
++	ExternalInputGateTask(Pipeline &pipeline_p, shared_ptr<Event> event_p, shared_ptr<ExternalInputGate> gate_p)
++	    : ExecutorTask(pipeline_p.executor, std::move(event_p)), pipeline(pipeline_p), gate(std::move(gate_p)) {
++	}
++
++	~ExternalInputGateTask() override {
++		if (registered_in_gate.load(std::memory_order_acquire)) {
++			gate->OnWaiterDestroyed();
++		}
++	}
++
++	void MarkRegisteredInGate() {
++		registered_in_gate.store(true, std::memory_order_release);
++	}
++
++	TaskExecutionResult ExecuteTask(TaskExecutionMode) override {
++		if (executor.HasError()) {
++			gate->MarkCancelledNoWake();
++			return TaskExecutionResult::TASK_FINISHED;
++		}
++
++		ExternalInputGateState current_state = ExternalInputGateState::PENDING;
++		ErrorData gate_error;
++		gate->ReadTerminalState(current_state, gate_error);
++
++		if (current_state == ExternalInputGateState::FAILED) {
++			executor.PushError(std::move(gate_error));
++			return TaskExecutionResult::TASK_ERROR;
++		}
++		if (pipeline.IsExecutionCancelled()) {
++			gate->MarkCancelledNoWake();
++			if (executor.context.IsInterrupted() && !executor.HasError()) {
++				executor.PushError(ErrorData(InterruptException()));
++				return TaskExecutionResult::TASK_ERROR;
++			}
++			return TaskExecutionResult::TASK_FINISHED;
++		}
++
++		switch (current_state) {
++		case ExternalInputGateState::COMPLETED:
++			pipeline.FinishExternalInputFromGate(event);
++			return TaskExecutionResult::TASK_FINISHED;
++		case ExternalInputGateState::CANCELLED:
++			executor.PushError(ErrorData(InterruptException()));
++			return TaskExecutionResult::TASK_ERROR;
++		case ExternalInputGateState::FAILED:
++		case ExternalInputGateState::PENDING:
++			throw InternalException("Unexpected ExternalInputGateState in ExternalInputGateTask");
++		}
++		throw InternalException("Unsupported ExternalInputGateState");
++	}
++
++	string TaskType() const override {
++		return "ExternalInputGateTask";
++	}
++
++private:
++	Pipeline &pipeline;
++	shared_ptr<ExternalInputGate> gate;
++	atomic<bool> registered_in_gate {false};
++};
++
++ExternalInputGate::ExternalInputGate() = default;
++
++ExternalInputGate::~ExternalInputGate() = default;
++
++bool ExternalInputGate::CanGatePipeline(const Pipeline &pipeline) {
++	return !pipeline.RequiresInitializeOnSchedule();
++}
++
++bool ExternalInputGate::TransitionAndWake(ExternalInputGateState target_state, optional_ptr<ErrorData> target_error) {
++	D_ASSERT(target_state != ExternalInputGateState::PENDING);
++	vector<weak_ptr<Task>> tasks_to_wake;
++	{
++		annotated_lock_guard<annotated_mutex> guard(lock);
++		if (state != ExternalInputGateState::PENDING) {
++			return false;
++		}
++		state = target_state;
++		if (target_error) {
++			error = *target_error;
++		}
++		tasks_to_wake.swap(waiters);
++		state_cv.notify_all();
++	}
++	for (auto &weak_task : tasks_to_wake) {
++		auto task = weak_task.lock();
++		if (task) {
++			task->Reschedule();
++		}
++	}
++	return true;
++}
++
++bool ExternalInputGate::Complete() {
++	return TransitionAndWake(ExternalInputGateState::COMPLETED, nullptr);
++}
++
++bool ExternalInputGate::Fail(ErrorData error_p) {
++	if (!error_p.HasError()) {
++		throw InvalidInputException("ExternalInputGate::Fail requires a non-empty ErrorData");
++	}
++	return TransitionAndWake(ExternalInputGateState::FAILED, &error_p);
++}
++
++bool ExternalInputGate::Cancel() {
++	return TransitionAndWake(ExternalInputGateState::CANCELLED, nullptr);
++}
++
++ExternalInputGateState ExternalInputGate::GetState() const {
++	annotated_lock_guard<annotated_mutex> guard(lock);
++	return state;
++}
++
++bool ExternalInputGate::IsPending() const {
++	return GetState() == ExternalInputGateState::PENDING;
++}
++
++bool ExternalInputGate::IsCompleted() const {
++	return GetState() == ExternalInputGateState::COMPLETED;
++}
++
++bool ExternalInputGate::IsFailed() const {
++	return GetState() == ExternalInputGateState::FAILED;
++}
++
++bool ExternalInputGate::IsCancelled() const {
++	return GetState() == ExternalInputGateState::CANCELLED;
++}
++
++ErrorData ExternalInputGate::GetError() const {
++	annotated_lock_guard<annotated_mutex> guard(lock);
++	return error;
++}
++
++bool ExternalInputGate::IsScheduled() const {
++	annotated_lock_guard<annotated_mutex> guard(lock);
++	return scheduled_count > 0;
++}
++
++void ExternalInputGate::WaitUntilScheduled() const {
++	annotated_unique_lock<annotated_mutex> guard(lock);
++	while (scheduled_count == 0 && state == ExternalInputGateState::PENDING) {
++		state_cv.wait(guard);
++	}
++}
++
++void ExternalInputGate::OnPipelineAttached() {
++	annotated_lock_guard<annotated_mutex> guard(lock);
++	attached_pipelines++;
++}
++
++void ExternalInputGate::OnPipelineDetached() {
++	annotated_lock_guard<annotated_mutex> guard(lock);
++	if (attached_pipelines > 0) {
++		attached_pipelines--;
++	}
++	if (attached_pipelines == 0 && state == ExternalInputGateState::PENDING) {
++		state = ExternalInputGateState::CANCELLED;
++		waiters.clear();
++		state_cv.notify_all();
++	}
++}
++
++void ExternalInputGate::OnWaiterDestroyed() {
++	annotated_lock_guard<annotated_mutex> guard(lock);
++	if (active_waiters > 0) {
++		active_waiters--;
++	}
++	if (active_waiters == 0 && state == ExternalInputGateState::PENDING) {
++		state = ExternalInputGateState::CANCELLED;
++		waiters.clear();
++		state_cv.notify_all();
++	}
++}
++
++void ExternalInputGate::MarkCancelledNoWake() {
++	annotated_lock_guard<annotated_mutex> guard(lock);
++	if (state == ExternalInputGateState::PENDING) {
++		state = ExternalInputGateState::CANCELLED;
++		waiters.clear();
++		state_cv.notify_all();
++	}
++}
++
++void ExternalInputGate::ReadTerminalState(ExternalInputGateState &out_state, ErrorData &out_error) const {
++	annotated_lock_guard<annotated_mutex> guard(lock);
++	out_state = state;
++	if (state == ExternalInputGateState::FAILED) {
++		out_error = error;
++	}
++}
++
++void ExternalInputGate::HandleTerminalOnSchedule(Pipeline &pipeline, const shared_ptr<Event> &event,
++                                                 ExternalInputGateState terminal_state, ErrorData terminal_error) {
++	auto &executor = pipeline.executor;
++	if (executor.HasError()) {
++		return;
++	}
++	switch (terminal_state) {
++	case ExternalInputGateState::COMPLETED:
++		if (executor.context.IsInterrupted()) {
++			executor.PushError(ErrorData(InterruptException()));
++			return;
++		}
++		pipeline.FinishExternalInputFromGate(event);
++		return;
++	case ExternalInputGateState::FAILED:
++		executor.PushError(std::move(terminal_error));
++		return;
++	case ExternalInputGateState::CANCELLED:
++		executor.PushError(ErrorData(InterruptException()));
++		return;
++	case ExternalInputGateState::PENDING:
++		throw InternalException("HandleTerminalOnSchedule invoked with PENDING ExternalInputGate");
++	}
++}
++
++void ExternalInputGate::ScheduleEvent(Pipeline &pipeline, shared_ptr<Event> event) {
++	if (!event) {
++		throw InternalException("ExternalInputGate::ScheduleEvent called with a null event");
++	}
++	auto &executor = pipeline.executor;
++	if (executor.HasError()) {
++		MarkCancelledNoWake();
++		return;
++	}
++
++	ExternalInputGateState terminal_state = ExternalInputGateState::PENDING;
++	ErrorData terminal_error;
++	{
++		annotated_lock_guard<annotated_mutex> guard(lock);
++		if (state != ExternalInputGateState::PENDING) {
++			scheduled_count++;
++			terminal_state = state;
++			if (state == ExternalInputGateState::FAILED) {
++				terminal_error = error;
++			}
++			state_cv.notify_all();
++		}
++	}
++	if (terminal_state != ExternalInputGateState::PENDING) {
++		HandleTerminalOnSchedule(pipeline, event, terminal_state, std::move(terminal_error));
++		return;
++	}
++	if (executor.context.IsInterrupted()) {
++		MarkCancelledNoWake();
++		executor.PushError(ErrorData(InterruptException()));
++		return;
++	}
++
++	// Park the completion task in Executor::to_be_rescheduled_tasks BEFORE exposing weak_ptr<Task> to
++	// external threads. This guarantees RescheduleTask never spins on an unparked task and CancelTasks()
++	// drains executor_tasks to zero before destroying the Executor.
++	auto wait_task = make_shared_ptr<ExternalInputGateTask>(pipeline, std::move(event), shared_from_this());
++	shared_ptr<Task> task_to_park = wait_task;
++	executor.AddToBeRescheduled(task_to_park);
++	if (task_to_park) {
++		// Executor::AddToBeRescheduled leaves task_to_park intact only when the executor is already cancelled.
++		MarkCancelledNoWake();
++		return;
++	}
++
++	bool must_wake_immediately = false;
++	{
++		annotated_lock_guard<annotated_mutex> guard(lock);
++		scheduled_count++;
++		if (state == ExternalInputGateState::PENDING) {
++			wait_task->MarkRegisteredInGate();
++			active_waiters++;
++			waiters.emplace_back(wait_task);
++		} else {
++			must_wake_immediately = true;
++		}
++		state_cv.notify_all();
++	}
++	if (must_wake_immediately) {
++		wait_task->Reschedule();
++	}
++}
++
++static shared_ptr<Pipeline> ValidateExternalInputEventPipeline(shared_ptr<Pipeline> pipeline) {
++	if (!pipeline) {
++		throw InvalidInputException("ExternalInputEvent requires a non-null Pipeline");
++	}
++	return pipeline;
++}
++
++ExternalInputEvent::ExternalInputEvent(shared_ptr<Pipeline> pipeline_p, shared_ptr<ExternalInputGate> gate_p)
++    : BasePipelineEvent(ValidateExternalInputEventPipeline(std::move(pipeline_p))), gate(std::move(gate_p)) {
++	if (!gate) {
++		throw InvalidInputException("ExternalInputEvent requires a non-null ExternalInputGate");
++	}
++	if (!ExternalInputGate::CanGatePipeline(*pipeline)) {
++		throw InvalidInputException(
++		    "Cannot create an ExternalInputEvent for a pipeline whose source requires INITIALIZE_ON_SCHEDULE");
++	}
++}
++
++void ExternalInputEvent::Schedule() {
++	auto event = shared_from_this();
++	auto &exec = pipeline->executor;
++	try {
++		gate->ScheduleEvent(*pipeline, std::move(event));
++	} catch (std::exception &ex) {
++		exec.PushError(ErrorData(ex));
++	} catch (...) { // LCOV_EXCL_START
++		exec.PushError(ErrorData("Unknown exception while scheduling ExternalInputEvent"));
++	} // LCOV_EXCL_STOP
++}
++
++void ExternalInputEvent::FinishEvent() {
++}
++
++} // namespace duckdb
+diff --git a/src/parallel/meta_pipeline.cpp b/src/parallel/meta_pipeline.cpp
+index 18b8756d51c..a06e849fb69 100644
+--- a/src/parallel/meta_pipeline.cpp
++++ b/src/parallel/meta_pipeline.cpp
+@@ -3,6 +3,7 @@
+ #include "duckdb/common/enums/pipeline_dependency_mode.hpp"
+ #include "duckdb/execution/executor.hpp"
+ #include "duckdb/main/settings.hpp"
++#include "duckdb/parallel/external_input_event.hpp"
+ 
+ namespace duckdb {
+ 
+@@ -266,8 +267,13 @@ Pipeline &MetaPipeline::CreateUnionPipeline(Pipeline &current, bool order_matter
+ 	// 'union_pipeline' inherits ALL dependencies of 'current' (within this MetaPipeline, and across MetaPipelines)
+ 	union_pipeline.InheritDependencies(current);
+ 	union_pipeline.dataflow_dependencies = current.dataflow_dependencies;
+-	union_pipeline.input_mode = current.input_mode;
+-	union_pipeline.external_input_producers = current.external_input_producers;
++	auto external_gate = current.GetExternalInputGate();
++	if (external_gate) {
++		union_pipeline.SetExternalInputGate(std::move(external_gate));
++	} else {
++		union_pipeline.input_mode = current.input_mode;
++		union_pipeline.external_input_producers = current.external_input_producers;
++	}
+ 	if (order_matters) {
+ 		// if we need to preserve order, or if the sink is not parallel, we set a dependency
+ 		AddPipelineDependency(union_pipeline, current);
+diff --git a/src/parallel/pipeline.cpp b/src/parallel/pipeline.cpp
+index 7d9c84313ca..712342a9dab 100644
+--- a/src/parallel/pipeline.cpp
++++ b/src/parallel/pipeline.cpp
+@@ -13,6 +13,7 @@
+ #include "duckdb/logging/log_type.hpp"
+ #include "duckdb/logging/logger.hpp"
+ #include "duckdb/main/client_context.hpp"
++#include "duckdb/parallel/external_input_event.hpp"
+ #include "duckdb/parallel/meta_pipeline.hpp"
+ #include "duckdb/parallel/pipeline_event.hpp"
+ #include "duckdb/parallel/pipeline_executor.hpp"
+@@ -77,6 +78,17 @@ Pipeline::Pipeline(Executor &executor_p)
+     : executor(executor_p), ready(false), initialized(false), source(nullptr), sink(nullptr) {
+ }
+ 
++Pipeline::~Pipeline() {
++	shared_ptr<ExternalInputGate> gate;
++	{
++		annotated_lock_guard<annotated_mutex> guard(external_input_lock);
++		gate = std::move(external_input_gate);
++	}
++	if (gate) {
++		gate->OnPipelineDetached();
++	}
++}
++
+ ClientContext &Pipeline::GetClientContext() {
+ 	return executor.context;
+ }
+@@ -223,26 +235,98 @@ bool Pipeline::IsOrderDependent() const {
+ 	return false;
+ }
+ 
++bool Pipeline::RequiresInitializeOnSchedule() const {
++	if (!source || source->type != PhysicalOperatorType::TABLE_SCAN) {
++		return false;
++	}
++	auto &table_scan = source->Cast<PhysicalTableScan>();
++	return table_scan.function.global_initialization == TableFunctionInitialization::INITIALIZE_ON_SCHEDULE;
++}
++
+ void Pipeline::SetExternalInput(const vector<reference<Pipeline>> &producer_pipelines) {
+-	D_ASSERT(!producer_pipelines.empty());
++	if (producer_pipelines.empty()) {
++		throw InvalidInputException("SetExternalInput requires at least one producer pipeline");
++	}
++	if (RequiresInitializeOnSchedule()) {
++		throw InvalidInputException(
++		    "Cannot register a pipeline whose source requires INITIALIZE_ON_SCHEDULE as external input");
++	}
++	vector<weak_ptr<Pipeline>> validated_producers;
++	validated_producers.reserve(producer_pipelines.size());
++	for (auto &producer : producer_pipelines) {
++		if (RefersToSameObject(producer.get(), *this)) {
++			throw InvalidInputException("A pipeline cannot be its own external input producer");
++		}
++		validated_producers.emplace_back(producer.get().shared_from_this());
++	}
++	input_mode = PipelineInputMode::EXTERNAL_INPUT;
++	external_input_producers = std::move(validated_producers);
++	shared_ptr<ExternalInputGate> prev_gate;
++	{
++		annotated_lock_guard<annotated_mutex> guard(external_input_lock);
++		prev_gate = std::move(external_input_gate);
++		external_input_event.reset();
++		external_input_event_state = ExternalInputEventState::EXTERNAL_INPUT_UNSET;
++	}
++	if (prev_gate) {
++		prev_gate->OnPipelineDetached();
++	}
++}
++
++void Pipeline::SetExternalInputGate(shared_ptr<ExternalInputGate> gate) {
++	if (!gate) {
++		throw InvalidInputException("ExternalInputGate must not be null");
++	}
++	if (!ExternalInputGate::CanGatePipeline(*this)) {
++		throw InvalidInputException(
++		    "Cannot attach an ExternalInputGate to a pipeline whose source requires INITIALIZE_ON_SCHEDULE");
++	}
+ 	input_mode = PipelineInputMode::EXTERNAL_INPUT;
+ 	external_input_producers.clear();
+-	external_input_producers.reserve(producer_pipelines.size());
+-	for (auto &producer : producer_pipelines) {
+-		external_input_producers.emplace_back(producer.get().shared_from_this());
++	shared_ptr<ExternalInputGate> prev_gate;
++	bool gate_changed = false;
++	{
++		annotated_lock_guard<annotated_mutex> guard(external_input_lock);
++		if (external_input_gate.get() != gate.get()) {
++			prev_gate = std::move(external_input_gate);
++			external_input_gate = gate;
++			gate_changed = true;
++		}
++		external_input_event.reset();
++		external_input_event_state = ExternalInputEventState::EXTERNAL_INPUT_UNSET;
++	}
++	if (gate_changed) {
++		gate->OnPipelineAttached();
++		if (prev_gate) {
++			prev_gate->OnPipelineDetached();
++		}
+ 	}
++}
++
++bool Pipeline::HasExternalInputGate() const {
+ 	annotated_lock_guard<annotated_mutex> guard(external_input_lock);
+-	external_input_event.reset();
+-	external_input_event_state = ExternalInputEventState::EXTERNAL_INPUT_UNSET;
++	return external_input_gate != nullptr;
++}
++
++shared_ptr<ExternalInputGate> Pipeline::GetExternalInputGate() const {
++	annotated_lock_guard<annotated_mutex> guard(external_input_lock);
++	return external_input_gate;
+ }
+ 
+ void Pipeline::ClearExternalInput() {
+ 	D_ASSERT(IsExternalInput());
+ 	input_mode = PipelineInputMode::SCHEDULED_SOURCE;
+ 	external_input_producers.clear();
+-	annotated_lock_guard<annotated_mutex> guard(external_input_lock);
+-	external_input_event.reset();
+-	external_input_event_state = ExternalInputEventState::EXTERNAL_INPUT_UNSET;
++	shared_ptr<ExternalInputGate> prev_gate;
++	{
++		annotated_lock_guard<annotated_mutex> guard(external_input_lock);
++		prev_gate = std::move(external_input_gate);
++		external_input_event.reset();
++		external_input_event_state = ExternalInputEventState::EXTERNAL_INPUT_UNSET;
++	}
++	if (prev_gate) {
++		prev_gate->OnPipelineDetached();
++	}
+ }
+ 
+ bool Pipeline::HasExternalInputProducer(const Pipeline &pipeline) const {
+@@ -257,6 +341,9 @@ bool Pipeline::HasExternalInputProducer(const Pipeline &pipeline) const {
+ }
+ 
+ bool Pipeline::CanUseExternalInput(const OperatorPartitionInfo &source_partition_info) const {
++	if (RequiresInitializeOnSchedule()) {
++		return false;
++	}
+ 	if (!sink || !sink->ParallelSink() || sink->SinkOrderDependent()) {
+ 		return false;
+ 	}
+@@ -480,7 +567,14 @@ void Pipeline::SetSourceState(shared_ptr<GlobalSourceState> state) {
+ }
+ 
+ void Pipeline::FinishSourceAndPreventBlocking(ClientContext &context) {
+-	if (IsExternalInput() || !source) {
++	if (IsExternalInput()) {
++		auto gate = GetExternalInputGate();
++		if (gate) {
++			gate->MarkCancelledNoWake();
++		}
++		return;
++	}
++	if (!source) {
+ 		return;
+ 	}
+ 	auto source_state = GetSourceState();
+@@ -540,6 +634,7 @@ void Pipeline::SetExternalInputEvent(const shared_ptr<Event> &event) {
+ 
+ void Pipeline::ScheduleExternalInputEvent(shared_ptr<Event> event) {
+ 	shared_ptr<Event> event_to_finish;
++	shared_ptr<ExternalInputGate> gate;
+ 	{
+ 		annotated_lock_guard<annotated_mutex> guard(external_input_lock);
+ 		if (!IsExternalInput()) {
+@@ -553,47 +648,95 @@ void Pipeline::ScheduleExternalInputEvent(shared_ptr<Event> event) {
+ 			throw InternalException("External input pipeline event was registered more than once");
+ 		}
+ 		external_input_event = event;
+-		switch (external_input_event_state) {
+-		case ExternalInputEventState::EXTERNAL_INPUT_COMPLETED_BEFORE_SCHEDULE:
+-			external_input_event_state = ExternalInputEventState::EXTERNAL_INPUT_COMPLETED;
+-			event_to_finish = std::move(event);
+-			break;
+-		case ExternalInputEventState::EXTERNAL_INPUT_COMPLETED:
+-			event_to_finish = std::move(event);
+-			break;
+-		case ExternalInputEventState::EXTERNAL_INPUT_UNSET:
+-		case ExternalInputEventState::EXTERNAL_INPUT_REGISTERED:
+-		case ExternalInputEventState::EXTERNAL_INPUT_EVENT_SCHEDULED:
++		if (external_input_gate) {
++			if (external_input_event_state == ExternalInputEventState::EXTERNAL_INPUT_COMPLETED) {
++				return;
++			}
+ 			external_input_event_state = ExternalInputEventState::EXTERNAL_INPUT_EVENT_SCHEDULED;
+-			break;
++			gate = external_input_gate;
++		} else {
++			switch (external_input_event_state) {
++			case ExternalInputEventState::EXTERNAL_INPUT_COMPLETED_BEFORE_SCHEDULE:
++				external_input_event_state = ExternalInputEventState::EXTERNAL_INPUT_COMPLETED;
++				event_to_finish = std::move(event);
++				break;
++			case ExternalInputEventState::EXTERNAL_INPUT_COMPLETED:
++				event_to_finish = std::move(event);
++				break;
++			case ExternalInputEventState::EXTERNAL_INPUT_UNSET:
++			case ExternalInputEventState::EXTERNAL_INPUT_REGISTERED:
++			case ExternalInputEventState::EXTERNAL_INPUT_EVENT_SCHEDULED:
++				external_input_event_state = ExternalInputEventState::EXTERNAL_INPUT_EVENT_SCHEDULED;
++				break;
++			}
+ 		}
+ 	}
++	if (gate) {
++		gate->ScheduleEvent(*this, std::move(event));
++		return;
++	}
+ 	if (event_to_finish && !event_to_finish->IsFinished()) {
+ 		event_to_finish->Finish();
+ 	}
+ }
+ 
++void Pipeline::FinishExternalInputFromGate(const shared_ptr<Event> &event) {
++	if (!event) {
++		return;
++	}
++	{
++		annotated_lock_guard<annotated_mutex> guard(external_input_lock);
++		auto registered = external_input_event.lock();
++		if (registered && registered.get() == event.get()) {
++			if (external_input_event_state == ExternalInputEventState::EXTERNAL_INPUT_COMPLETED) {
++				return;
++			}
++			external_input_event_state = ExternalInputEventState::EXTERNAL_INPUT_COMPLETED;
++		}
++	}
++	if (!event->IsFinished()) {
++		event->Finish();
++	}
++}
++
++bool Pipeline::IsExecutionCancelled() const {
++	if (executor.context.IsInterrupted() || executor.HasError()) {
++		return true;
++	}
++	lock_guard<mutex> elock(executor.executor_lock);
++	return executor.cancelled;
++}
++
+ void Pipeline::CompleteExternalInput() {
+ 	shared_ptr<Event> event;
++	shared_ptr<ExternalInputGate> gate;
+ 	{
+ 		annotated_lock_guard<annotated_mutex> guard(external_input_lock);
+ 		if (!IsExternalInput()) {
+ 			throw InternalException("CompleteExternalInput called for a pipeline that is not externally fed");
+ 		}
+-		if (external_input_event_state == ExternalInputEventState::EXTERNAL_INPUT_COMPLETED ||
+-		    external_input_event_state == ExternalInputEventState::EXTERNAL_INPUT_COMPLETED_BEFORE_SCHEDULE) {
+-			return;
+-		}
+-		event = external_input_event.lock();
+-		if (!event) {
+-			throw InternalException("Completing external input pipeline before its event was scheduled");
+-		}
+-		if (external_input_event_state == ExternalInputEventState::EXTERNAL_INPUT_REGISTERED) {
+-			external_input_event_state = ExternalInputEventState::EXTERNAL_INPUT_COMPLETED_BEFORE_SCHEDULE;
+-			return;
++		if (external_input_gate) {
++			gate = external_input_gate;
++		} else {
++			if (external_input_event_state == ExternalInputEventState::EXTERNAL_INPUT_COMPLETED ||
++			    external_input_event_state == ExternalInputEventState::EXTERNAL_INPUT_COMPLETED_BEFORE_SCHEDULE) {
++				return;
++			}
++			event = external_input_event.lock();
++			if (!event) {
++				throw InternalException("Completing external input pipeline before its event was scheduled");
++			}
++			if (external_input_event_state == ExternalInputEventState::EXTERNAL_INPUT_REGISTERED) {
++				external_input_event_state = ExternalInputEventState::EXTERNAL_INPUT_COMPLETED_BEFORE_SCHEDULE;
++				return;
++			}
++			D_ASSERT(external_input_event_state == ExternalInputEventState::EXTERNAL_INPUT_EVENT_SCHEDULED);
++			external_input_event_state = ExternalInputEventState::EXTERNAL_INPUT_COMPLETED;
+ 		}
+-		D_ASSERT(external_input_event_state == ExternalInputEventState::EXTERNAL_INPUT_EVENT_SCHEDULED);
+-		external_input_event_state = ExternalInputEventState::EXTERNAL_INPUT_COMPLETED;
++	}
++	if (gate) {
++		gate->Complete();
++		return;
+ 	}
+ 	if (!event->IsFinished()) {
+ 		event->Finish();
+@@ -1016,6 +1159,11 @@ PipelineBuildState::~PipelineBuildState() = default;
+ 
+ void PipelineBuildState::SetPipelineSource(Pipeline &pipeline, PhysicalOperator &op) {
+ 	pipeline.source = &op;
++	if (pipeline.IsExternalInput() && pipeline.RequiresInitializeOnSchedule()) {
++		pipeline.source = nullptr;
++		throw InvalidInputException(
++		    "Cannot assign a source requiring INITIALIZE_ON_SCHEDULE to an external input pipeline");
++	}
+ }
+ 
+ void PipelineBuildState::SetPipelineSink(Pipeline &pipeline, optional_ptr<PhysicalOperator> op,
+@@ -1414,10 +1562,61 @@ void PipelineBuildState::AddCTEPipelineSelection(PhysicalCTE &cte, Pipeline &pip
+ 	data->cte_selections.emplace_back(cte, pipeline, std::move(cte_dependency), dependency_added);
+ }
+ 
++void PipelineBuildState::RegisterExternalInputConsumer(Pipeline &consumer,
++                                                       const vector<reference<Pipeline>> &producers) {
++	if (producers.empty()) {
++		throw InvalidInputException("RegisterExternalInputConsumer requires at least one producer pipeline");
++	}
++	if (!ExternalInputGate::CanGatePipeline(consumer)) {
++		throw InvalidInputException(
++		    "Cannot register a pipeline whose source requires INITIALIZE_ON_SCHEDULE as an external input consumer");
++	}
++	for (auto &producer : producers) {
++		if (RefersToSameObject(producer.get(), consumer)) {
++			throw InvalidInputException("A pipeline cannot be its own external input producer");
++		}
++	}
++	consumer.SetExternalInput(producers);
++}
++
++void PipelineBuildState::RegisterExternalInputGate(Pipeline &consumer, shared_ptr<ExternalInputGate> gate) {
++	if (!gate) {
++		throw InvalidInputException("RegisterExternalInputGate requires a non-null ExternalInputGate");
++	}
++	if (!ExternalInputGate::CanGatePipeline(consumer)) {
++		throw InvalidInputException(
++		    "Cannot register an ExternalInputGate on a pipeline whose source requires INITIALIZE_ON_SCHEDULE");
++	}
++	consumer.SetExternalInputGate(std::move(gate));
++}
++
++static void ValidateExternalInputGatesBeforeCheckpoint(const vector<shared_ptr<MetaPipeline>> &meta_pipelines) {
++	bool has_gate = false;
++	bool has_init_on_schedule = false;
++	vector<shared_ptr<Pipeline>> pipelines;
++	for (const auto &meta_pipeline : meta_pipelines) {
++		pipelines.clear();
++		meta_pipeline->GetPipelines(pipelines, false);
++		for (const auto &pipeline : pipelines) {
++			if (pipeline->HasExternalInputGate()) {
++				has_gate = true;
++			}
++			if (pipeline->RequiresInitializeOnSchedule()) {
++				has_init_on_schedule = true;
++			}
++		}
++	}
++	if (has_gate && has_init_on_schedule) {
++		// BuildPipelineSchedule validates that no INITIALIZE_ON_SCHEDULE pipeline is gated directly or transitively.
++		(void)BuildPipelineSchedule(meta_pipelines);
++	}
++}
++
+ unique_ptr<PipelineSchedule>
+ PipelineBuildState::ResolveExternalInputs(const vector<shared_ptr<MetaPipeline>> &meta_pipelines,
+                                           bool model_runtime_filter_edges) {
+ 	if (data->external_input_candidates.empty() && data->buffered_consumers.empty()) {
++		ValidateExternalInputGatesBeforeCheckpoint(meta_pipelines);
+ 		return nullptr;
+ 	}
+ 	if (!data->external_input_candidates.empty()) {
+diff --git a/src/parallel/pipeline_schedule.cpp b/src/parallel/pipeline_schedule.cpp
+index 170e8a0c9e7..934c1cd3648 100644
+--- a/src/parallel/pipeline_schedule.cpp
++++ b/src/parallel/pipeline_schedule.cpp
+@@ -1,6 +1,6 @@
+ #include "duckdb/parallel/pipeline_schedule.hpp"
+ 
+-#include "duckdb/execution/operator/scan/physical_table_scan.hpp"
++#include "duckdb/common/exception.hpp"
+ #include "duckdb/parallel/meta_pipeline.hpp"
+ 
+ namespace duckdb {
+@@ -166,15 +166,6 @@ static PipelineScheduleStageStack AddBasePipeline(PipelineSchedule &result, cons
+ 	return PipelineScheduleStageStack(initialize, execute, prepare_finish, finish, complete);
+ }
+ 
+-static bool RequiresInitializeOnSchedule(Pipeline &pipeline) {
+-	auto source = pipeline.GetSource();
+-	if (!source || source->type != PhysicalOperatorType::TABLE_SCAN) {
+-		return false;
+-	}
+-	auto &table_function = source->Cast<PhysicalTableScan>();
+-	return table_function.function.global_initialization == TableFunctionInitialization::INITIALIZE_ON_SCHEDULE;
+-}
+-
+ static void AddMetaPipeline(PipelineSchedule &result, MetaPipeline &meta_pipeline,
+                             pipeline_schedule_stage_map_t &stage_map) {
+ 	vector<shared_ptr<Pipeline>> pipelines;
+@@ -222,7 +213,7 @@ static void AddMetaPipeline(PipelineSchedule &result, MetaPipeline &meta_pipelin
+ 	}
+ 
+ 	for (auto &pipeline : pipelines) {
+-		if (RequiresInitializeOnSchedule(*pipeline)) {
++		if (pipeline->RequiresInitializeOnSchedule()) {
+ 			// Certain functions must be eagerly initialized during scheduling. Record them here so the schedule
+ 			// consumer initializes the function before it starts scheduling events.
+ 			result.initialize_on_schedule_pipelines.push_back(*pipeline);
+@@ -403,6 +394,39 @@ unique_ptr<PipelineSchedule> BuildPipelineSchedule(const vector<shared_ptr<MetaP
+ 		}
+ 	}
+ 
++	// Sources that require INITIALIZE_ON_SCHEDULE initialize eagerly during scheduling before any gate can
++	// resolve, so neither those pipelines nor pipelines depending on an ExternalInputGate may combine the two.
++	if (!result->initialize_on_schedule_pipelines.empty()) {
++		vector<idx_t> gated_execute_stages;
++		for (idx_t stage_idx = 0; stage_idx < result->stages.size(); stage_idx++) {
++			auto &stage = result->stages[stage_idx];
++			if (stage.type == PipelineScheduleStageType::EXECUTE && stage.pipeline->HasExternalInputGate()) {
++				gated_execute_stages.push_back(stage_idx);
++			}
++		}
++		if (!gated_execute_stages.empty()) {
++			for (auto &init_pipeline_ref : result->initialize_on_schedule_pipelines) {
++				auto &init_pipeline = init_pipeline_ref.get();
++				if (init_pipeline.HasExternalInputGate()) {
++					throw InvalidInputException(
++					    "A pipeline whose source requires INITIALIZE_ON_SCHEDULE cannot be gated by an "
++					    "ExternalInputGate");
++				}
++				auto entry = stage_map.find(init_pipeline);
++				if (entry == stage_map.end()) {
++					continue;
++				}
++				for (auto gated_stage : gated_execute_stages) {
++					if (result->DependsOn(entry->second.execute, gated_stage)) {
++						throw InvalidInputException(
++						    "A pipeline whose source requires INITIALIZE_ON_SCHEDULE cannot depend on an "
++						    "ExternalInputGate");
++					}
++				}
++			}
++		}
++	}
++
+ 	return result;
+ }
+ 
+diff --git a/test/api/CMakeLists.txt b/test/api/CMakeLists.txt
+index 194cc9bd8e0..9a38118ee67 100644
+--- a/test/api/CMakeLists.txt
++++ b/test/api/CMakeLists.txt
+@@ -52,6 +52,7 @@ set(TEST_API_OBJECTS
+     test_prepared_api.cpp
+     test_physical_plan_codec.cpp
+     test_physical_plan_start.cpp
++    test_external_input_pipeline.cpp
+     test_table_info.cpp
+     test_appender_api.cpp
+     test_lifecycle_hooks.cpp
+diff --git a/test/api/test_external_input_pipeline.cpp b/test/api/test_external_input_pipeline.cpp
+new file mode 100644
+index 00000000000..7d6d4719e4f
+--- /dev/null
++++ b/test/api/test_external_input_pipeline.cpp
+@@ -0,0 +1,1545 @@
++#include "catch.hpp"
++#include "test_helpers.hpp"
++
++#include "duckdb/common/serializer/memory_stream.hpp"
++#include "duckdb/common/vector/flat_vector.hpp"
++#include "duckdb/execution/executor.hpp"
++#include "duckdb/execution/operator/helper/physical_result_collector.hpp"
++#include "duckdb/execution/operator/helper/physical_result_sink.hpp"
++#include "duckdb/execution/operator/scan/physical_table_scan.hpp"
++#include "duckdb/execution/physical_plan_codec.hpp"
++#include "duckdb/execution/physical_plan_generator.hpp"
++#include "duckdb/function/table_function.hpp"
++#include "duckdb/main/client_context.hpp"
++#include "duckdb/main/client_context_state.hpp"
++#include "duckdb/main/connection.hpp"
++#include "duckdb/main/database.hpp"
++#include "duckdb/main/extension/extension_loader.hpp"
++#include "duckdb/main/extension_manager.hpp"
++#include "duckdb/main/physical_plan_start.hpp"
++#include "duckdb/optimizer/optimizer.hpp"
++#include "duckdb/parallel/external_input_event.hpp"
++#include "duckdb/parallel/meta_pipeline.hpp"
++#include "duckdb/parallel/pipeline.hpp"
++#include "duckdb/parallel/pipeline_executor.hpp"
++#include "duckdb/parallel/pipeline_graph_view.hpp"
++#include "duckdb/parser/parser.hpp"
++#include "duckdb/planner/planner.hpp"
++
++#include <algorithm>
++#include <condition_variable>
++#include <mutex>
++#ifndef DUCKDB_NO_THREADS
++#include <thread>
++#endif
++
++using namespace duckdb;
++
++namespace {
++
++//! Reusable deterministic thread barrier (no sleeps) for concurrency race tests.
++class TestBarrier {
++public:
++	explicit TestBarrier(idx_t count_p) : threshold(count_p), remaining(count_p) {
++	}
++
++	void ArriveAndWait() {
++		std::unique_lock<std::mutex> guard(lock);
++		const idx_t current_generation = generation;
++		if (--remaining == 0) {
++			generation++;
++			remaining = threshold;
++			cv.notify_all();
++		} else {
++			cv.wait(guard, [&]() { return generation != current_generation; });
++		}
++	}
++
++private:
++	std::mutex lock;
++	std::condition_variable cv;
++	idx_t threshold;
++	idx_t remaining;
++	idx_t generation = 0;
++};
++
++struct EncodedPhysicalPlan {
++	vector<data_t> bytes;
++	PhysicalPlanStartMetadata metadata;
++};
++
++unique_ptr<LogicalOperator> PlanLogical(ClientContext &context, const string &sql, vector<string> *out_names = nullptr,
++                                        StatementProperties *out_properties = nullptr) {
++	Parser parser(context);
++	parser.ParseQuery(sql);
++	REQUIRE(parser.statements.size() == 1);
++	Planner planner(context);
++	planner.CreatePlan(std::move(parser.statements[0]));
++	if (out_names) {
++		*out_names = IdentifiersToStrings(planner.names);
++	}
++	if (out_properties) {
++		*out_properties = planner.properties;
++	}
++	Optimizer optimizer(*planner.binder, context);
++	return optimizer.Optimize(std::move(planner.plan));
++}
++
++EncodedPhysicalPlan
++EncodeSQLPlan(Connection &con, const string &sql,
++              PhysicalPlanCollectorMode collector_mode = PhysicalPlanCollectorMode::DEFAULT_UNORDERED,
++              const string &query_label = "external_input_plan") {
++	EncodedPhysicalPlan encoded;
++	encoded.metadata.query_label = query_label;
++	encoded.metadata.statement_type = StatementType::SELECT_STATEMENT;
++	encoded.metadata.collector_mode = collector_mode;
++
++	con.context->RunFunctionInTransaction([&]() {
++		auto logical = PlanLogical(*con.context, sql, &encoded.metadata.names, &encoded.metadata.properties);
++		auto physical = PhysicalPlanGenerator(*con.context).Plan(std::move(logical));
++		encoded.metadata.types = physical->Root().GetTypes();
++		REQUIRE(encoded.metadata.names.size() == encoded.metadata.types.size());
++
++		MemoryStream stream;
++		PhysicalPlanCodec::Serialize(*con.context, physical->Root(), stream);
++		encoded.bytes.assign(stream.GetData(), stream.GetData() + stream.GetPosition());
++	});
++	return encoded;
++}
++
++unique_ptr<PhysicalPlan> DecodePlan(ClientContext &context, vector<data_t> &bytes) {
++	MemoryStream stream(bytes.data(), bytes.size());
++	bound_parameter_map_t parameters;
++	return PhysicalPlanCodec::Deserialize(context, stream, parameters);
++}
++
++vector<string> CollectRows(QueryResult &result, bool sort_rows) {
++	vector<string> rows;
++	while (true) {
++		auto chunk = result.FetchRaw();
++		if (!chunk || chunk->size() == 0) {
++			break;
++		}
++		for (idx_t row_idx = 0; row_idx < chunk->size(); row_idx++) {
++			string row;
++			for (idx_t col_idx = 0; col_idx < chunk->ColumnCount(); col_idx++) {
++				row += chunk->GetValue(col_idx, row_idx).ToString() + "|";
++			}
++			rows.push_back(std::move(row));
++		}
++	}
++	if (sort_rows) {
++		std::sort(rows.begin(), rows.end());
++	}
++	return rows;
++}
++
++//! Drives a submitted QueryResult until `gate` has been scheduled (works for both 1 and N threads).
++void DriveUntilGateScheduled(QueryResult &handle, const ExternalInputGate &gate) {
++	while (!gate.IsScheduled() && gate.IsPending()) {
++		auto state = handle.ExecuteTask();
++		REQUIRE(!IsTerminal(state));
++		if (state == QueryResultState::BLOCKED || state == QueryResultState::NO_TASKS_AVAILABLE ||
++		    state == QueryResultState::READY) {
++			handle.WaitForTask();
++		}
++	}
++}
++
++QueryResultState DriveToTerminal(QueryResult &handle) {
++	QueryResultState state;
++	while (!IsTerminal(state = handle.ExecuteTask())) {
++		if (state == QueryResultState::BLOCKED || state == QueryResultState::NO_TASKS_AVAILABLE ||
++		    state == QueryResultState::READY) {
++			handle.WaitForTask();
++		}
++	}
++	return state;
++}
++
++struct TrackingScanCounters {
++	atomic<idx_t> global_init_calls {0};
++	atomic<idx_t> local_init_calls {0};
++	atomic<idx_t> get_data_calls {0};
++	atomic<idx_t> global_init_seq {0};
++	atomic<idx_t> *event_clock = nullptr;
++
++	void Reset() {
++		global_init_calls = 0;
++		local_init_calls = 0;
++		get_data_calls = 0;
++		global_init_seq = 0;
++	}
++};
++
++class TrackingScanGlobalState : public GlobalSourceState {
++public:
++	explicit TrackingScanGlobalState(idx_t row_count_p) : row_count(row_count_p) {
++	}
++
++	idx_t row_count;
++	atomic<bool> emitted {false};
++};
++
++//! Generic source operator that emits integers [0, row_count) and records exact initialization order.
++class TrackingScanOperator : public PhysicalOperator {
++public:
++	TrackingScanOperator(PhysicalPlan &physical_plan, idx_t row_count_p, TrackingScanCounters &counters_p)
++	    : PhysicalOperator(physical_plan, PhysicalOperatorType::EXTENSION, {LogicalType::INTEGER}, row_count_p),
++	      row_count(row_count_p), counters(counters_p) {
++	}
++
++	bool IsSource() const override {
++		return true;
++	}
++
++	unique_ptr<GlobalSourceState> GetGlobalSourceState(ClientContext &) const override {
++		counters.global_init_calls++;
++		if (counters.event_clock) {
++			counters.global_init_seq = ++(*counters.event_clock);
++		}
++		return make_uniq<TrackingScanGlobalState>(row_count);
++	}
++
++	unique_ptr<LocalSourceState> GetLocalSourceState(ExecutionContext &, GlobalSourceState &) const override {
++		counters.local_init_calls++;
++		return make_uniq<LocalSourceState>();
++	}
++
++	SourceResultType GetDataInternal(ExecutionContext &, DataChunk &chunk, OperatorSourceInput &input) const override {
++		counters.get_data_calls++;
++		auto &gstate = input.global_state.Cast<TrackingScanGlobalState>();
++		if (gstate.emitted.exchange(true)) {
++			chunk.SetChildCardinality(0);
++			return SourceResultType::FINISHED;
++		}
++		if (gstate.row_count == 0) {
++			chunk.SetChildCardinality(0);
++			return SourceResultType::FINISHED;
++		}
++		D_ASSERT(gstate.row_count <= STANDARD_VECTOR_SIZE);
++		auto writer = FlatVector::Writer<int32_t>(chunk.data[0], gstate.row_count);
++		for (idx_t i = 0; i < gstate.row_count; i++) {
++			writer.WriteValue(NumericCast<int32_t>(i));
++		}
++		chunk.SetChildCardinality(gstate.row_count);
++		return SourceResultType::FINISHED;
++	}
++
++	string GetName() const override {
++		return "TRACKING_SCAN";
++	}
++
++private:
++	idx_t row_count;
++	TrackingScanCounters &counters;
++};
++
++struct PassThroughCounters {
++	atomic<idx_t> global_init_calls {0};
++	atomic<idx_t> local_init_calls {0};
++	atomic<idx_t> execute_calls {0};
++
++	void Reset() {
++		global_init_calls = 0;
++		local_init_calls = 0;
++		execute_calls = 0;
++	}
++};
++
++//! Generic intermediate operator that forwards chunks unchanged and counts lifecycle invocations.
++class TrackingPassThroughOperator : public PhysicalOperator {
++public:
++	TrackingPassThroughOperator(PhysicalPlan &physical_plan, PhysicalOperator &child, PassThroughCounters &counters_p)
++	    : PhysicalOperator(physical_plan, PhysicalOperatorType::EXTENSION, child.GetTypes(),
++	                       child.estimated_cardinality),
++	      counters(counters_p) {
++		children.push_back(child);
++	}
++
++	bool ParallelOperator() const override {
++		return true;
++	}
++
++	PipelineExternalInputSupport GetExternalInputSupport() const override {
++		return PipelineExternalInputSupport::SUPPORTED;
++	}
++
++	unique_ptr<GlobalOperatorState> GetGlobalOperatorState(ClientContext &) const override {
++		counters.global_init_calls++;
++		return make_uniq<GlobalOperatorState>();
++	}
++
++	unique_ptr<OperatorState> GetOperatorState(ExecutionContext &) const override {
++		counters.local_init_calls++;
++		return make_uniq<OperatorState>();
++	}
++
++	OperatorResultType Execute(ExecutionContext &, DataChunk &input, DataChunk &chunk, GlobalOperatorState &,
++	                           OperatorState &) const override {
++		counters.execute_calls++;
++		chunk.Reference(input);
++		return OperatorResultType::NEED_MORE_INPUT;
++	}
++
++	string GetName() const override {
++		return "TRACKING_PASS_THROUGH";
++	}
++
++private:
++	PassThroughCounters &counters;
++};
++
++struct GateBarrierCounters {
++	atomic<idx_t> gate_source_init_calls {0};
++	atomic<idx_t> gate_finalize_calls {0};
++
++	void Reset() {
++		gate_source_init_calls = 0;
++		gate_finalize_calls = 0;
++	}
++};
++
++//! Generic non-CTE operator that places an ExternalInputGate pipeline before its child pipeline via
++//! either a cross-MetaPipeline ADD_DEPENDENCY or an intra-MetaPipeline REQUIRED dependency.
++class GatedBarrierOperator : public PhysicalOperator {
++public:
++	GatedBarrierOperator(PhysicalPlan &physical_plan, PhysicalOperator &child, shared_ptr<ExternalInputGate> gate_p,
++	                     GateBarrierCounters &counters_p, bool use_intra_dependency_p = false)
++	    : PhysicalOperator(physical_plan, PhysicalOperatorType::EXTENSION, child.GetTypes(),
++	                       child.estimated_cardinality),
++	      gate(std::move(gate_p)), counters(counters_p), use_intra_dependency(use_intra_dependency_p) {
++		children.push_back(child);
++	}
++
++	bool IsSource() const override {
++		return true;
++	}
++
++	bool IsSink() const override {
++		return true;
++	}
++
++	bool ParallelSink() const override {
++		return true;
++	}
++
++	unique_ptr<GlobalSourceState> GetGlobalSourceState(ClientContext &) const override {
++		counters.gate_source_init_calls++;
++		return make_uniq<GlobalSourceState>();
++	}
++
++	unique_ptr<GlobalSinkState> GetGlobalSinkState(ClientContext &) const override {
++		return make_uniq<GlobalSinkState>();
++	}
++
++	SinkFinalizeType Finalize(Pipeline &, Event &, ClientContext &, OperatorSinkFinalizeInput &) const override {
++		counters.gate_finalize_calls++;
++		return SinkFinalizeType::READY;
++	}
++
++	vector<const_reference<PhysicalOperator>> GetSources() const override {
++		return children[0].get().GetSources();
++	}
++
++	void BuildPipelines(Pipeline &current, MetaPipeline &meta_pipeline) override {
++		op_state.reset();
++		sink_state.reset();
++		auto &state = meta_pipeline.GetState();
++		if (use_intra_dependency) {
++			auto &gate_pipeline = meta_pipeline.CreatePipeline();
++			state.SetPipelineSource(gate_pipeline, *this);
++			state.RegisterExternalInputGate(gate_pipeline, gate);
++			meta_pipeline.AddDependenciesFrom(current, gate_pipeline, true, PipelineDependencyType::REQUIRED);
++		} else {
++			auto &gate_meta = meta_pipeline.CreateChildMetaPipeline(current, *this, MetaPipelineType::REGULAR,
++			                                                        MetaPipelineDependencyMode::ADD_DEPENDENCY);
++			auto &gate_pipeline = *gate_meta.GetBasePipeline();
++			state.SetPipelineSource(gate_pipeline, *this);
++			state.RegisterExternalInputGate(gate_pipeline, gate);
++		}
++		children[0].get().BuildPipelines(current, meta_pipeline);
++	}
++
++	string GetName() const override {
++		return "GATED_BARRIER";
++	}
++
++private:
++	shared_ptr<ExternalInputGate> gate;
++	GateBarrierCounters &counters;
++	bool use_intra_dependency;
++};
++
++struct ExternalPushCounters {
++	atomic<idx_t> consumer_source_init_calls {0};
++	atomic<idx_t> pushed_chunks {0};
++	atomic<idx_t> pushed_rows {0};
++	atomic<idx_t> finalize_calls {0};
++
++	void Reset() {
++		consumer_source_init_calls = 0;
++		pushed_chunks = 0;
++		pushed_rows = 0;
++		finalize_calls = 0;
++	}
++};
++
++class GenericExternalPushLocalState : public LocalSinkState {
++public:
++	GenericExternalPushLocalState(ClientContext &context, Pipeline &consumer_pipeline) {
++		consumer_pipeline.PrepareExternalInput();
++		consumer_executor = make_uniq<PipelineExecutor>(context, consumer_pipeline);
++	}
++
++	unique_ptr<PipelineExecutor> consumer_executor;
++};
++
++//! Generic non-CTE operator demonstrating producer-pipeline push registration via
++//! PipelineBuildState::RegisterExternalInputConsumer + PipelineExecutor::PushExternal / FinishExternal
++//! + Pipeline::CompleteExternalInput.
++class GenericExternalPushOperator : public PhysicalOperator {
++public:
++	GenericExternalPushOperator(PhysicalPlan &physical_plan, PhysicalOperator &producer_child,
++	                            ExternalPushCounters &counters_p)
++	    : PhysicalOperator(physical_plan, PhysicalOperatorType::EXTENSION, producer_child.GetTypes(),
++	                       producer_child.estimated_cardinality),
++	      counters(counters_p) {
++		children.push_back(producer_child);
++	}
++
++	bool IsSource() const override {
++		return true;
++	}
++
++	bool IsSink() const override {
++		return true;
++	}
++
++	bool ParallelSink() const override {
++		return true;
++	}
++
++	OrderPreservationType SourceOrder() const override {
++		return OrderPreservationType::NO_ORDER;
++	}
++
++	unique_ptr<GlobalSourceState> GetGlobalSourceState(ClientContext &) const override {
++		counters.consumer_source_init_calls++;
++		return make_uniq<GlobalSourceState>();
++	}
++
++	unique_ptr<GlobalSinkState> GetGlobalSinkState(ClientContext &) const override {
++		return make_uniq<GlobalSinkState>();
++	}
++
++	unique_ptr<LocalSinkState> GetLocalSinkState(ExecutionContext &context) const override {
++		D_ASSERT(consumer_pipeline);
++		return make_uniq<GenericExternalPushLocalState>(context.client, *consumer_pipeline);
++	}
++
++	SinkResultType Sink(ExecutionContext &, DataChunk &chunk, OperatorSinkInput &input) const override {
++		auto &lstate = input.local_state.Cast<GenericExternalPushLocalState>();
++		lstate.consumer_executor->SetInterruptState(input.interrupt_state);
++		auto res = lstate.consumer_executor->PushExternal(chunk, OperatorPartitionData(0), optional_idx());
++		if (res == PipelineExecuteResult::INTERRUPTED) {
++			return SinkResultType::BLOCKED;
++		}
++		counters.pushed_chunks++;
++		counters.pushed_rows += chunk.size();
++		if (res == PipelineExecuteResult::FINISHED) {
++			return SinkResultType::FINISHED;
++		}
++		return SinkResultType::NEED_MORE_INPUT;
++	}
++
++	SinkCombineResultType Combine(ExecutionContext &, OperatorSinkCombineInput &input) const override {
++		auto &lstate = input.local_state.Cast<GenericExternalPushLocalState>();
++		lstate.consumer_executor->SetInterruptState(input.interrupt_state);
++		auto res = lstate.consumer_executor->FinishExternal(optional_idx());
++		if (res == PipelineExecuteResult::INTERRUPTED) {
++			return SinkCombineResultType::BLOCKED;
++		}
++		return SinkCombineResultType::FINISHED;
++	}
++
++	SinkFinalizeType Finalize(Pipeline &, Event &, ClientContext &, OperatorSinkFinalizeInput &) const override {
++		counters.finalize_calls++;
++		if (consumer_pipeline) {
++			consumer_pipeline->CompleteExternalInput();
++		}
++		return SinkFinalizeType::READY;
++	}
++
++	void BuildPipelines(Pipeline &current, MetaPipeline &meta_pipeline) override {
++		op_state.reset();
++		sink_state.reset();
++		consumer_pipeline = &current;
++
++		auto &state = meta_pipeline.GetState();
++		auto &producer_meta = meta_pipeline.CreateChildMetaPipeline(current, *this, MetaPipelineType::REGULAR,
++		                                                            MetaPipelineDependencyMode::NO_DEPENDENCY);
++		producer_meta.Build(children[0]);
++
++		vector<shared_ptr<Pipeline>> producer_pipelines;
++		producer_meta.GetPipelines(producer_pipelines, false);
++		vector<reference<Pipeline>> producer_refs;
++		producer_refs.reserve(producer_pipelines.size());
++		for (auto &pipeline : producer_pipelines) {
++			producer_refs.push_back(*pipeline);
++		}
++
++		state.SetPipelineSource(current, *this);
++		state.RegisterExternalInputConsumer(current, producer_refs);
++	}
++
++	string GetName() const override {
++		return "GENERIC_EXTERNAL_PUSH";
++	}
++
++private:
++	ExternalPushCounters &counters;
++	mutable optional_ptr<Pipeline> consumer_pipeline;
++};
++
++struct TableScanInitCounters {
++	atomic<idx_t> init_global_calls {0};
++	atomic<idx_t> scan_calls {0};
++
++	void Reset() {
++		init_global_calls = 0;
++		scan_calls = 0;
++	}
++};
++
++struct TableScanInitInfo : public TableFunctionInfo {
++	explicit TableScanInitInfo(TableScanInitCounters &counters_p) : counters(counters_p) {
++	}
++
++	TableScanInitCounters &counters;
++};
++
++struct TableScanInitBindData : public TableFunctionData {
++	explicit TableScanInitBindData(TableScanInitCounters &counters_p) : counters(counters_p) {
++	}
++
++	unique_ptr<FunctionData> Copy() const override {
++		return make_uniq<TableScanInitBindData>(counters);
++	}
++
++	bool Equals(const FunctionData &other) const override {
++		return &counters == &other.Cast<TableScanInitBindData>().counters;
++	}
++
++	TableScanInitCounters &counters;
++};
++
++struct TableScanInitGlobalState : public GlobalTableFunctionState {
++	atomic<bool> emitted {false};
++};
++
++unique_ptr<FunctionData> CustomInitScanBind(ClientContext &, TableFunctionBindInput &input,
++                                            vector<LogicalType> &return_types, vector<Identifier> &names) {
++	return_types.push_back(LogicalType::INTEGER);
++	names.emplace_back("v");
++	return make_uniq<TableScanInitBindData>(input.info->Cast<TableScanInitInfo>().counters);
++}
++
++unique_ptr<GlobalTableFunctionState> CustomInitScanInitGlobal(ClientContext &, TableFunctionInitInput &input) {
++	input.bind_data->Cast<TableScanInitBindData>().counters.init_global_calls++;
++	return make_uniq<TableScanInitGlobalState>();
++}
++
++void CustomInitScanExecute(ClientContext &, TableFunctionInput &input, DataChunk &output) {
++	auto &bind_data = input.bind_data->Cast<TableScanInitBindData>();
++	auto &gstate = input.global_state->Cast<TableScanInitGlobalState>();
++	bind_data.counters.scan_calls++;
++	if (gstate.emitted.exchange(true)) {
++		output.SetChildCardinality(0);
++		return;
++	}
++	auto writer = FlatVector::Writer<int32_t>(output.data[0], 3);
++	writer.WriteValue(10);
++	writer.WriteValue(20);
++	writer.WriteValue(30);
++	output.SetChildCardinality(3);
++}
++
++void RegisterCustomInitScan(DuckDB &db, const string &name, TableScanInitCounters &counters,
++                            TableFunctionInitialization init_mode) {
++	TableFunction tf(Identifier(name), {}, CustomInitScanExecute, CustomInitScanBind, CustomInitScanInitGlobal);
++	tf.function_info = make_shared_ptr<TableScanInitInfo>(counters);
++	tf.global_initialization = init_mode;
++
++	ExtensionInfo extension_info {};
++	ExtensionActiveLoad load_info {*db.instance, extension_info, "test_external_input_ext", ""};
++	ExtensionLoader loader {load_info};
++	loader.RegisterFunction(tf);
++}
++
++struct GraphObserverState : public ClientContextState {
++	PipelineBuildCheckpointAction action = PipelineBuildCheckpointAction::CONTINUE;
++	PipelineGraphView last_view;
++	atomic<idx_t> built_calls {0};
++
++	PipelineBuildCheckpointAction OnPipelinesBuilt(ClientContext &, const PipelineGraphView &view) override {
++		built_calls++;
++		last_view = view;
++		return action;
++	}
++};
++
++//! Recursively finds the first PhysicalTableScan operator in `node`'s subtree.
++optional_ptr<PhysicalOperator> FindFirstTableScan(PhysicalOperator &node) {
++	if (node.type == PhysicalOperatorType::TABLE_SCAN) {
++		return &node;
++	}
++	for (auto &child_ref : node.children) {
++		auto found = FindFirstTableScan(child_ref.get());
++		if (found) {
++			return found;
++		}
++	}
++	return nullptr;
++}
++
++//! Recursively finds a parent operator whose child is a PhysicalTableScan and splices
++//! GenericExternalPushOperator directly above that scan.
++bool SplicePushAboveTableScan(PhysicalPlan &plan, PhysicalOperator &node, ExternalPushCounters &counters) {
++	for (auto &child_ref : node.children) {
++		auto &child = child_ref.get();
++		if (child.type == PhysicalOperatorType::TABLE_SCAN) {
++			auto &push_op = plan.Make<GenericExternalPushOperator>(child, counters);
++			child_ref = push_op;
++			return true;
++		}
++		if (SplicePushAboveTableScan(plan, child, counters)) {
++			return true;
++		}
++	}
++	return false;
++}
++
++PhysicalPlanStartRequest MakeGatedTrackingRequest(shared_ptr<ExternalInputGate> gate, idx_t row_count,
++                                                  TrackingScanCounters &scan_counters,
++                                                  PassThroughCounters &pass_counters,
++                                                  GateBarrierCounters &gate_counters,
++                                                  bool use_intra_dependency = false) {
++	PhysicalPlanStartRequest request;
++	request.metadata.query_label = "gated_tracking_plan";
++	request.metadata.statement_type = StatementType::SELECT_STATEMENT;
++	request.metadata.types = {LogicalType::INTEGER};
++	request.metadata.names = {"v"};
++	request.metadata.collector_mode = PhysicalPlanCollectorMode::DEFAULT_UNORDERED;
++	request.retain_result = true;
++	request.plan_factory = [gate = std::move(gate), row_count, &scan_counters, &pass_counters, &gate_counters,
++	                        use_intra_dependency](ClientContext &context) {
++		auto plan = make_uniq<PhysicalPlan>(Allocator::Get(context));
++		auto &scan = plan->Make<TrackingScanOperator>(row_count, scan_counters);
++		auto &pass = plan->Make<TrackingPassThroughOperator>(scan, pass_counters);
++		auto &barrier = plan->Make<GatedBarrierOperator>(pass, gate, gate_counters, use_intra_dependency);
++		plan->SetRoot(barrier);
++		return plan;
++	};
++	return request;
++}
++
++vector<string> ExpectedRangeRows(idx_t row_count) {
++	vector<string> rows;
++	rows.reserve(row_count);
++	for (idx_t i = 0; i < row_count; i++) {
++		rows.push_back(to_string(i) + "|");
++	}
++	std::sort(rows.begin(), rows.end());
++	return rows;
++}
++
++//! Helper event used to verify standalone ExternalInputEvent dependency completion.
++class SignalEvent : public Event {
++public:
++	explicit SignalEvent(Executor &executor_p, atomic<idx_t> &scheduled_calls_p, std::mutex &mu_p,
++	                     std::condition_variable &cv_p, bool &done_p)
++	    : Event(executor_p), scheduled_calls(scheduled_calls_p), mu(mu_p), cv(cv_p), done(done_p) {
++	}
++
++	void Schedule() override {
++		scheduled_calls++;
++	}
++
++	void FinishEvent() override {
++		{
++			std::lock_guard<std::mutex> guard(mu);
++			done = true;
++		}
++		cv.notify_all();
++	}
++
++private:
++	atomic<idx_t> &scheduled_calls;
++	std::mutex &mu;
++	std::condition_variable &cv;
++	bool &done;
++};
++
++} // namespace
++
++// Validates DSK-EXCHANGE-007, DSK-FILTER-004, DSK-FILTER-011:
++// Downstream GlobalSourceState and intermediate operators must not initialize while ExternalInputGate is PENDING;
++// completing the gate from another thread releases execution and delivers exact expected rows.
++TEST_CASE("ExternalInputGate defers downstream GlobalSourceState initialization until completion",
++          "[api][external_input_pipeline]") {
++	for (const bool use_intra_dependency : {false, true}) {
++		DYNAMIC_SECTION(
++		    (use_intra_dependency ? "Intra-MetaPipeline REQUIRED dependency" : "Cross-MetaPipeline ADD_DEPENDENCY")) {
++			DuckDB db(nullptr);
++			Connection con(db);
++			auto observer = con.context->registered_state->GetOrCreate<GraphObserverState>("ext_input_observer");
++
++			atomic<idx_t> event_clock {0};
++			TrackingScanCounters scan_counters;
++			scan_counters.event_clock = &event_clock;
++			PassThroughCounters pass_counters;
++			GateBarrierCounters gate_counters;
++
++			auto gate = make_shared_ptr<ExternalInputGate>();
++			REQUIRE(gate->IsPending());
++			REQUIRE_FALSE(gate->IsCompleted());
++			REQUIRE_FALSE(gate->IsFailed());
++			REQUIRE_FALSE(gate->IsCancelled());
++			REQUIRE_FALSE(gate->IsScheduled());
++
++			constexpr idx_t ROW_COUNT = 16;
++			auto request = MakeGatedTrackingRequest(gate, ROW_COUNT, scan_counters, pass_counters, gate_counters,
++			                                        use_intra_dependency);
++			auto handle = con.context->SubmitPhysicalPlan(std::move(request));
++			REQUIRE_NO_FAIL(*handle);
++			REQUIRE(observer->built_calls == 1);
++
++			// Verify PipelineGraphView recorded the gated pipeline as EXTERNAL_INPUT with zero producer pipelines.
++			bool found_gated_pipeline = false;
++			for (const auto &node : observer->last_view.GetPipelines()) {
++				if (node.input_mode == PipelineInputMode::EXTERNAL_INPUT) {
++					REQUIRE(node.external_input_producers.empty());
++					found_gated_pipeline = true;
++				}
++			}
++			REQUIRE(found_gated_pipeline);
++
++			DriveUntilGateScheduled(*handle, *gate);
++			REQUIRE(gate->IsScheduled());
++			REQUIRE(gate->IsPending());
++
++			// Critical invariant: zero downstream source or user operator initialization while gate is uncompleted.
++			REQUIRE(gate_counters.gate_source_init_calls.load() == 0);
++			REQUIRE(scan_counters.global_init_calls.load() == 0);
++			REQUIRE(scan_counters.local_init_calls.load() == 0);
++			REQUIRE(scan_counters.get_data_calls.load() == 0);
++			REQUIRE(pass_counters.global_init_calls.load() == 0);
++			REQUIRE(pass_counters.execute_calls.load() == 0);
++
++			idx_t release_seq = 0;
++#ifndef DUCKDB_NO_THREADS
++			std::mutex sync_mu;
++			std::condition_variable sync_cv;
++			bool release_permitted = false;
++			bool first_complete_won = false;
++			bool second_complete_won = true;
++			bool fail_after_complete_won = true;
++			bool cancel_after_complete_won = true;
++
++			std::thread completer([&]() {
++				gate->WaitUntilScheduled();
++				{
++					std::unique_lock<std::mutex> lk(sync_mu);
++					sync_cv.wait(lk, [&]() { return release_permitted; });
++				}
++				release_seq = ++event_clock;
++				first_complete_won = gate->Complete();
++				second_complete_won = gate->Complete();
++				fail_after_complete_won = gate->Fail(ErrorData(InvalidInputException("late fail")));
++				cancel_after_complete_won = gate->Cancel();
++			});
++
++			{
++				std::lock_guard<std::mutex> lk(sync_mu);
++				release_permitted = true;
++			}
++			sync_cv.notify_one();
++
++			const auto terminal_state = DriveToTerminal(*handle);
++			completer.join();
++
++			REQUIRE(first_complete_won);
++			REQUIRE_FALSE(second_complete_won);
++			REQUIRE_FALSE(fail_after_complete_won);
++			REQUIRE_FALSE(cancel_after_complete_won);
++#else
++			release_seq = ++event_clock;
++			REQUIRE(gate->Complete());
++			REQUIRE_FALSE(gate->Complete());
++			const auto terminal_state = DriveToTerminal(*handle);
++#endif
++			REQUIRE(terminal_state == QueryResultState::FINISHED);
++			REQUIRE_NO_FAIL(*handle);
++			REQUIRE(gate->IsCompleted());
++			REQUIRE(gate_counters.gate_source_init_calls.load() == 0);
++			REQUIRE(scan_counters.global_init_calls.load() == 1);
++			REQUIRE(scan_counters.global_init_seq.load() > release_seq);
++			REQUIRE(pass_counters.global_init_calls.load() == 1);
++			REQUIRE(pass_counters.execute_calls.load() >= 1);
++			REQUIRE(CollectRows(*handle, true) == ExpectedRangeRows(ROW_COUNT));
++		}
++	}
++}
++
++// Validates DSK-EXCHANGE-007, DSK-FILTER-004, DSK-FILTER-011:
++// Pre-schedule completion, Fail(ErrorData), Cancel(), CompleteExternalInput() delegation, and fan-out sharing.
++TEST_CASE("ExternalInputGate pre-schedule completion, failure propagation, and fan-out sharing",
++          "[api][external_input_pipeline]") {
++	SECTION("Complete before scheduling resolves immediately with zero lost wakeups") {
++		DuckDB db(nullptr);
++		Connection con(db);
++		TrackingScanCounters scan_counters;
++		PassThroughCounters pass_counters;
++		GateBarrierCounters gate_counters;
++
++		auto gate = make_shared_ptr<ExternalInputGate>();
++		REQUIRE(gate->Complete());
++		REQUIRE(gate->IsCompleted());
++		REQUIRE_FALSE(gate->Complete());
++
++		constexpr idx_t ROW_COUNT = 25;
++		auto request = MakeGatedTrackingRequest(gate, ROW_COUNT, scan_counters, pass_counters, gate_counters);
++		auto result = con.context->ExecutePhysicalPlan(std::move(request));
++		REQUIRE_NO_FAIL(*result);
++		REQUIRE(gate->IsScheduled());
++		REQUIRE(gate_counters.gate_source_init_calls.load() == 0);
++		REQUIRE(scan_counters.global_init_calls.load() == 1);
++		REQUIRE(CollectRows(*result, true) == ExpectedRangeRows(ROW_COUNT));
++	}
++
++	SECTION("Fail before scheduling propagates exact ErrorData without initializing downstream operators") {
++		DuckDB db(nullptr);
++		Connection con(db);
++		TrackingScanCounters scan_counters;
++		PassThroughCounters pass_counters;
++		GateBarrierCounters gate_counters;
++
++		auto gate = make_shared_ptr<ExternalInputGate>();
++		REQUIRE(gate->Fail(ErrorData(InvalidInputException("pre-schedule gate error"))));
++		REQUIRE(gate->IsFailed());
++		REQUIRE(gate->GetError().Type() == ExceptionType::INVALID_INPUT);
++		REQUIRE_FALSE(gate->Complete());
++		REQUIRE_FALSE(gate->Cancel());
++
++		auto request = MakeGatedTrackingRequest(gate, 10, scan_counters, pass_counters, gate_counters);
++		auto result = con.context->ExecutePhysicalPlan(std::move(request));
++		REQUIRE(result->HasError());
++		REQUIRE(result->GetErrorType() == ExceptionType::INVALID_INPUT);
++		REQUIRE(result->GetError().find("pre-schedule gate error") != string::npos);
++		REQUIRE(scan_counters.global_init_calls.load() == 0);
++		REQUIRE(scan_counters.get_data_calls.load() == 0);
++		REQUIRE(pass_counters.global_init_calls.load() == 0);
++	}
++
++	SECTION("Cancel before scheduling aborts without initializing downstream operators") {
++		DuckDB db(nullptr);
++		Connection con(db);
++		TrackingScanCounters scan_counters;
++		PassThroughCounters pass_counters;
++		GateBarrierCounters gate_counters;
++
++		auto gate = make_shared_ptr<ExternalInputGate>();
++		REQUIRE(gate->Cancel());
++		REQUIRE(gate->IsCancelled());
++		REQUIRE_FALSE(gate->Complete());
++
++		auto request = MakeGatedTrackingRequest(gate, 10, scan_counters, pass_counters, gate_counters);
++		auto result = con.context->ExecutePhysicalPlan(std::move(request));
++		REQUIRE(result->HasError());
++		REQUIRE(result->GetErrorType() == ExceptionType::INTERRUPT);
++		REQUIRE(scan_counters.global_init_calls.load() == 0);
++		REQUIRE(pass_counters.global_init_calls.load() == 0);
++	}
++
++#ifndef DUCKDB_NO_THREADS
++	SECTION("Fail after scheduling from another thread propagates exact ErrorData with zero downstream init") {
++		DuckDB db(nullptr);
++		Connection con(db);
++		TrackingScanCounters scan_counters;
++		PassThroughCounters pass_counters;
++		GateBarrierCounters gate_counters;
++
++		auto gate = make_shared_ptr<ExternalInputGate>();
++		auto request = MakeGatedTrackingRequest(gate, 12, scan_counters, pass_counters, gate_counters);
++		auto handle = con.context->SubmitPhysicalPlan(std::move(request));
++		REQUIRE_NO_FAIL(*handle);
++
++		DriveUntilGateScheduled(*handle, *gate);
++		REQUIRE(scan_counters.global_init_calls.load() == 0);
++
++		std::thread failer([&]() { REQUIRE(gate->Fail(ErrorData(InvalidInputException("async gate failure")))); });
++		const auto terminal_state = DriveToTerminal(*handle);
++		failer.join();
++
++		REQUIRE(terminal_state == QueryResultState::EXECUTION_ERROR);
++		REQUIRE(handle->HasError());
++		REQUIRE(handle->GetErrorType() == ExceptionType::INVALID_INPUT);
++		REQUIRE(handle->GetError().find("async gate failure") != string::npos);
++		REQUIRE(scan_counters.global_init_calls.load() == 0);
++		REQUIRE(pass_counters.global_init_calls.load() == 0);
++	}
++
++	SECTION("Cancel after scheduling from another thread terminates cleanly with zero downstream init") {
++		DuckDB db(nullptr);
++		Connection con(db);
++		TrackingScanCounters scan_counters;
++		PassThroughCounters pass_counters;
++		GateBarrierCounters gate_counters;
++
++		auto gate = make_shared_ptr<ExternalInputGate>();
++		auto request = MakeGatedTrackingRequest(gate, 12, scan_counters, pass_counters, gate_counters);
++		auto handle = con.context->SubmitPhysicalPlan(std::move(request));
++		REQUIRE_NO_FAIL(*handle);
++
++		DriveUntilGateScheduled(*handle, *gate);
++		REQUIRE(scan_counters.global_init_calls.load() == 0);
++
++		std::thread canceller([&]() { REQUIRE(gate->Cancel()); });
++		const auto terminal_state = DriveToTerminal(*handle);
++		canceller.join();
++
++		REQUIRE(terminal_state == QueryResultState::EXECUTION_ERROR);
++		REQUIRE(handle->HasError());
++		REQUIRE(handle->GetErrorType() == ExceptionType::INTERRUPT);
++		REQUIRE(gate->IsCancelled());
++		REQUIRE(scan_counters.global_init_calls.load() == 0);
++		REQUIRE(pass_counters.global_init_calls.load() == 0);
++	}
++#endif
++
++	SECTION("Pipeline::CompleteExternalInput delegates to attached ExternalInputGate") {
++		DuckDB db(nullptr);
++		Connection con(db);
++		con.BeginTransaction();
++		{
++			Executor executor(*con.context);
++			PipelineBuildState build_state;
++			auto mp = make_shared_ptr<MetaPipeline>(executor, build_state, nullptr);
++			auto &pipeline = *mp->GetBasePipeline();
++			auto gate = make_shared_ptr<ExternalInputGate>();
++
++			build_state.RegisterExternalInputGate(pipeline, gate);
++			REQUIRE(pipeline.IsExternalInput());
++			REQUIRE(pipeline.HasExternalInputGate());
++			REQUIRE(pipeline.GetExternalInputGate().get() == gate.get());
++
++			pipeline.CompleteExternalInput();
++			REQUIRE(gate->IsCompleted());
++			REQUIRE_FALSE(gate->Complete());
++		}
++		con.Commit();
++	}
++
++	SECTION("Shared ExternalInputGate wakes union-cloned pipelines together") {
++		DuckDB db(nullptr);
++		Connection con(db);
++		con.BeginTransaction();
++		{
++			Executor executor(*con.context);
++			PipelineBuildState build_state;
++			auto mp = make_shared_ptr<MetaPipeline>(executor, build_state, nullptr);
++			auto &base = *mp->GetBasePipeline();
++			auto gate = make_shared_ptr<ExternalInputGate>();
++			build_state.RegisterExternalInputGate(base, gate);
++
++			auto &union_pipe = mp->CreateUnionPipeline(base, false);
++			REQUIRE(union_pipe.IsExternalInput());
++			REQUIRE(union_pipe.HasExternalInputGate());
++			REQUIRE(union_pipe.GetExternalInputGate().get() == gate.get());
++		}
++		con.Commit();
++	}
++}
++
++// Validates DSK-FILTER-004, DSK-FILTER-011:
++// Interrupting or stopping before the gate completes initializes zero user operators and drains cleanly.
++TEST_CASE("ExternalInputGate cancellation before completion initializes zero user operators",
++          "[api][external_input_pipeline]") {
++	SECTION("ClientContext::Interrupt before gate completion drains with zero user operator init") {
++		DuckDB db(nullptr);
++		Connection con(db);
++		TrackingScanCounters scan_counters;
++		PassThroughCounters pass_counters;
++		GateBarrierCounters gate_counters;
++
++		auto gate = make_shared_ptr<ExternalInputGate>();
++		auto request = MakeGatedTrackingRequest(gate, 32, scan_counters, pass_counters, gate_counters);
++		auto handle = con.context->SubmitPhysicalPlan(std::move(request));
++		REQUIRE_NO_FAIL(*handle);
++
++		DriveUntilGateScheduled(*handle, *gate);
++		REQUIRE(gate->IsScheduled());
++		REQUIRE(scan_counters.global_init_calls.load() == 0);
++		REQUIRE(pass_counters.global_init_calls.load() == 0);
++
++		con.Interrupt();
++		const auto terminal_state = DriveToTerminal(*handle);
++		REQUIRE(terminal_state == QueryResultState::EXECUTION_ERROR);
++		REQUIRE(handle->HasError());
++		REQUIRE(handle->GetErrorType() == ExceptionType::INTERRUPT);
++
++		// Gate waiter was destroyed by CancelTasks, transitioning gate to CANCELLED cleanly.
++		REQUIRE(gate->IsCancelled());
++		REQUIRE(gate_counters.gate_source_init_calls.load() == 0);
++		REQUIRE(scan_counters.global_init_calls.load() == 0);
++		REQUIRE(scan_counters.get_data_calls.load() == 0);
++		REQUIRE(pass_counters.global_init_calls.load() == 0);
++		REQUIRE(pass_counters.execute_calls.load() == 0);
++
++		// Late completion after cleanup must be a safe no-op.
++		REQUIRE_FALSE(gate->Complete());
++	}
++
++	SECTION("Pre-schedule checkpoint STOP detaches gate and unblocks WaitUntilScheduled") {
++		DuckDB db(nullptr);
++		Connection con(db);
++		auto observer = con.context->registered_state->GetOrCreate<GraphObserverState>("ext_input_stop_observer");
++		observer->action = PipelineBuildCheckpointAction::STOP;
++
++		TrackingScanCounters scan_counters;
++		PassThroughCounters pass_counters;
++		GateBarrierCounters gate_counters;
++
++		auto gate = make_shared_ptr<ExternalInputGate>();
++		auto request = MakeGatedTrackingRequest(gate, 8, scan_counters, pass_counters, gate_counters);
++		auto result = con.context->ExecutePhysicalPlan(std::move(request));
++		REQUIRE(result->HasError());
++		REQUIRE(result->GetErrorType() == ExceptionType::EXECUTOR);
++
++		// Pipeline destruction detached the gate and transitioned it to CANCELLED.
++		REQUIRE(gate->IsCancelled());
++		gate->WaitUntilScheduled();
++		REQUIRE(scan_counters.global_init_calls.load() == 0);
++		REQUIRE(pass_counters.global_init_calls.load() == 0);
++	}
++}
++
++#ifndef DUCKDB_NO_THREADS
++// Validates DSK-FILTER-004, DSK-FILTER-011:
++// Three-way race between gate completion and query cancellation across 50 barrier-synchronized iterations.
++TEST_CASE("ExternalInputGate race between Complete and cancellation across 50 iterations",
++          "[api][external_input_pipeline]") {
++	SECTION("50 iterations racing Complete() against ClientContext::Interrupt() and Cancel()") {
++		DuckDB db(nullptr);
++		Connection con(db);
++
++		constexpr idx_t ITERATIONS = 50;
++		constexpr idx_t ROW_COUNT = 8;
++		const auto expected_rows = ExpectedRangeRows(ROW_COUNT);
++
++		for (idx_t iter = 0; iter < ITERATIONS; iter++) {
++			con.context->ClearInterrupt();
++
++			TrackingScanCounters scan_counters;
++			PassThroughCounters pass_counters;
++			GateBarrierCounters gate_counters;
++			auto gate = make_shared_ptr<ExternalInputGate>();
++
++			auto request = MakeGatedTrackingRequest(gate, ROW_COUNT, scan_counters, pass_counters, gate_counters);
++			auto handle = con.context->SubmitPhysicalPlan(std::move(request));
++			REQUIRE_NO_FAIL(*handle);
++
++			DriveUntilGateScheduled(*handle, *gate);
++			REQUIRE(scan_counters.global_init_calls.load() == 0);
++
++			TestBarrier barrier(3);
++			QueryResultState terminal_state = QueryResultState::NOT_READY;
++			bool complete_won = false;
++			bool cancel_won = false;
++			const bool also_cancel_gate = (iter % 2 == 1);
++
++			std::thread driver([&]() {
++				barrier.ArriveAndWait();
++				terminal_state = DriveToTerminal(*handle);
++			});
++			std::thread completer([&]() {
++				barrier.ArriveAndWait();
++				complete_won = gate->Complete();
++			});
++			std::thread canceller([&]() {
++				barrier.ArriveAndWait();
++				con.Interrupt();
++				if (also_cancel_gate) {
++					cancel_won = gate->Cancel();
++				}
++			});
++
++			driver.join();
++			completer.join();
++			canceller.join();
++
++			REQUIRE(!(complete_won && cancel_won));
++			REQUIRE(gate_counters.gate_source_init_calls.load() == 0);
++			REQUIRE(
++			    (terminal_state == QueryResultState::FINISHED || terminal_state == QueryResultState::EXECUTION_ERROR));
++
++			if (terminal_state == QueryResultState::FINISHED) {
++				REQUIRE_NO_FAIL(*handle);
++				REQUIRE(gate->IsCompleted());
++				REQUIRE(scan_counters.global_init_calls.load() == 1);
++				REQUIRE(CollectRows(*handle, true) == expected_rows);
++			} else {
++				REQUIRE(handle->HasError());
++				REQUIRE(handle->GetErrorType() == ExceptionType::INTERRUPT);
++				if (gate->IsCancelled()) {
++					REQUIRE(scan_counters.global_init_calls.load() == 0);
++					REQUIRE(pass_counters.global_init_calls.load() == 0);
++				}
++			}
++			handle->Close();
++		}
++	}
++
++	SECTION("50 iterations racing Complete() directly against QueryResult::Close() / Executor::CancelTasks()") {
++		DuckDB db(nullptr);
++		Connection con(db);
++
++		constexpr idx_t ITERATIONS = 50;
++		for (idx_t iter = 0; iter < ITERATIONS; iter++) {
++			con.context->ClearInterrupt();
++
++			TrackingScanCounters scan_counters;
++			PassThroughCounters pass_counters;
++			GateBarrierCounters gate_counters;
++			auto gate = make_shared_ptr<ExternalInputGate>();
++
++			auto request = MakeGatedTrackingRequest(gate, 8, scan_counters, pass_counters, gate_counters);
++			auto handle = con.context->SubmitPhysicalPlan(std::move(request));
++			REQUIRE_NO_FAIL(*handle);
++
++			DriveUntilGateScheduled(*handle, *gate);
++			REQUIRE(scan_counters.global_init_calls.load() == 0);
++
++			TestBarrier barrier(2);
++			std::thread closer([&]() {
++				barrier.ArriveAndWait();
++				handle->Close();
++			});
++			std::thread completer([&]() {
++				barrier.ArriveAndWait();
++				gate->Complete();
++			});
++
++			closer.join();
++			completer.join();
++
++			REQUIRE((gate->IsCompleted() || gate->IsCancelled()));
++			REQUIRE(gate_counters.gate_source_init_calls.load() == 0);
++		}
++	}
++}
++#endif
++
++// Validates DSK-FILTER-013:
++// Sources declaring TableFunctionInitialization::INITIALIZE_ON_SCHEDULE must be rejected from gating
++// both directly on the pipeline and transitively behind a barrier gate pipeline.
++TEST_CASE("ExternalInputGate rejects INITIALIZE_ON_SCHEDULE sources and invalid inputs",
++          "[api][external_input_pipeline]") {
++	DuckDB db(nullptr);
++	TableScanInitCounters on_execute_counters;
++	TableScanInitCounters on_schedule_counters;
++	RegisterCustomInitScan(db, "test_ext_init_on_execute", on_execute_counters,
++	                       TableFunctionInitialization::INITIALIZE_ON_EXECUTE);
++	RegisterCustomInitScan(db, "test_ext_init_on_schedule", on_schedule_counters,
++	                       TableFunctionInitialization::INITIALIZE_ON_SCHEDULE);
++
++	Connection con(db);
++
++	SECTION("Direct registration rejects INITIALIZE_ON_SCHEDULE and accepts INITIALIZE_ON_EXECUTE") {
++		con.BeginTransaction();
++		{
++			auto on_schedule_logical = PlanLogical(*con.context, "SELECT * FROM test_ext_init_on_schedule()");
++			auto on_schedule_plan = PhysicalPlanGenerator(*con.context).Plan(std::move(on_schedule_logical));
++			auto on_schedule_scan = FindFirstTableScan(on_schedule_plan->Root());
++			REQUIRE(on_schedule_scan != nullptr);
++
++			auto on_execute_logical = PlanLogical(*con.context, "SELECT * FROM test_ext_init_on_execute()");
++			auto on_execute_plan = PhysicalPlanGenerator(*con.context).Plan(std::move(on_execute_logical));
++			auto on_execute_scan = FindFirstTableScan(on_execute_plan->Root());
++			REQUIRE(on_execute_scan != nullptr);
++
++			Executor executor(*con.context);
++			PipelineBuildState build_state;
++			auto mp = make_shared_ptr<MetaPipeline>(executor, build_state, nullptr);
++			auto &sched_pipe = *mp->GetBasePipeline();
++			auto &exec_pipe = mp->CreatePipeline();
++			auto &producer_pipe = mp->CreatePipeline();
++			auto &reverse_pipe = mp->CreatePipeline();
++
++			build_state.SetPipelineSource(sched_pipe, *on_schedule_scan);
++			build_state.SetPipelineSource(exec_pipe, *on_execute_scan);
++
++			auto gate = make_shared_ptr<ExternalInputGate>();
++
++			REQUIRE(sched_pipe.RequiresInitializeOnSchedule());
++			REQUIRE_FALSE(ExternalInputGate::CanGatePipeline(sched_pipe));
++			REQUIRE_FALSE(sched_pipe.CanUseExternalInput(OperatorPartitionInfo::NoPartitionInfo()));
++			REQUIRE_THROWS_AS(build_state.RegisterExternalInputGate(sched_pipe, gate), InvalidInputException);
++			REQUIRE_THROWS_AS(sched_pipe.SetExternalInputGate(gate), InvalidInputException);
++			REQUIRE_FALSE(sched_pipe.IsExternalInput());
++			REQUIRE_FALSE(sched_pipe.HasExternalInputGate());
++
++			vector<reference<Pipeline>> producers {producer_pipe};
++			REQUIRE_THROWS_AS(build_state.RegisterExternalInputConsumer(sched_pipe, producers), InvalidInputException);
++			REQUIRE_THROWS_AS(make_shared_ptr<ExternalInputEvent>(sched_pipe.shared_from_this(), gate),
++			                  InvalidInputException);
++
++			// Reverse registration order (register gate first, then attempt to set INITIALIZE_ON_SCHEDULE source).
++			auto reverse_gate = make_shared_ptr<ExternalInputGate>();
++			build_state.RegisterExternalInputGate(reverse_pipe, reverse_gate);
++			REQUIRE_THROWS_AS(build_state.SetPipelineSource(reverse_pipe, *on_schedule_scan), InvalidInputException);
++
++			// INITIALIZE_ON_EXECUTE source is accepted cleanly.
++			REQUIRE_FALSE(exec_pipe.RequiresInitializeOnSchedule());
++			REQUIRE(ExternalInputGate::CanGatePipeline(exec_pipe));
++			build_state.RegisterExternalInputGate(exec_pipe, gate);
++			REQUIRE(exec_pipe.IsExternalInput());
++			REQUIRE(exec_pipe.HasExternalInputGate());
++			REQUIRE(exec_pipe.GetExternalInputGate().get() == gate.get());
++		}
++		con.Commit();
++	}
++
++	SECTION("Transitive barrier gate behind INITIALIZE_ON_SCHEDULE scan fails before ResetSource") {
++		on_schedule_counters.Reset();
++		GateBarrierCounters gate_counters;
++		auto gate = make_shared_ptr<ExternalInputGate>();
++
++		PhysicalPlanStartRequest request;
++		request.metadata.query_label = "gated_init_on_schedule";
++		request.metadata.statement_type = StatementType::SELECT_STATEMENT;
++		request.metadata.types = {LogicalType::INTEGER};
++		request.metadata.names = {"v"};
++		request.metadata.collector_mode = PhysicalPlanCollectorMode::DEFAULT_UNORDERED;
++		request.retain_result = true;
++		request.plan_factory = [gate, &gate_counters](ClientContext &context) {
++			auto logical = PlanLogical(context, "SELECT * FROM test_ext_init_on_schedule()");
++			auto plan = PhysicalPlanGenerator(context).Plan(std::move(logical));
++			auto &barrier = plan->Make<GatedBarrierOperator>(plan->Root(), gate, gate_counters);
++			plan->SetRoot(barrier);
++			return plan;
++		};
++
++		auto result = con.context->ExecutePhysicalPlan(std::move(request));
++		REQUIRE(result->HasError());
++		REQUIRE(result->GetErrorType() == ExceptionType::INVALID_INPUT);
++		// Rejected before ScheduleEventsInternal invoked ResetSource(true).
++		REQUIRE(on_schedule_counters.init_global_calls.load() == 0);
++		REQUIRE(on_schedule_counters.scan_calls.load() == 0);
++	}
++
++	SECTION("Transitive barrier gate before INITIALIZE_ON_EXECUTE table scan defers global init cleanly") {
++		on_execute_counters.Reset();
++		GateBarrierCounters gate_counters;
++		auto gate = make_shared_ptr<ExternalInputGate>();
++
++		PhysicalPlanStartRequest request;
++		request.metadata.query_label = "gated_init_on_execute";
++		request.metadata.statement_type = StatementType::SELECT_STATEMENT;
++		request.metadata.types = {LogicalType::INTEGER};
++		request.metadata.names = {"v"};
++		request.metadata.collector_mode = PhysicalPlanCollectorMode::DEFAULT_UNORDERED;
++		request.retain_result = true;
++		request.plan_factory = [gate, &gate_counters](ClientContext &context) {
++			auto logical = PlanLogical(context, "SELECT * FROM test_ext_init_on_execute()");
++			auto plan = PhysicalPlanGenerator(context).Plan(std::move(logical));
++			auto &barrier = plan->Make<GatedBarrierOperator>(plan->Root(), gate, gate_counters);
++			plan->SetRoot(barrier);
++			return plan;
++		};
++
++		auto handle = con.context->SubmitPhysicalPlan(std::move(request));
++		REQUIRE_NO_FAIL(*handle);
++		DriveUntilGateScheduled(*handle, *gate);
++		REQUIRE(on_execute_counters.init_global_calls.load() == 0);
++		REQUIRE(on_execute_counters.scan_calls.load() == 0);
++
++		REQUIRE(gate->Complete());
++		REQUIRE(DriveToTerminal(*handle) == QueryResultState::FINISHED);
++		REQUIRE_NO_FAIL(*handle);
++		REQUIRE(on_execute_counters.init_global_calls.load() == 1);
++		REQUIRE(CollectRows(*handle, true) == vector<string> {"10|", "20|", "30|"});
++	}
++
++	SECTION("Invalid inputs and misuse throw typed exceptions") {
++		con.BeginTransaction();
++		{
++			Executor executor(*con.context);
++			PipelineBuildState build_state;
++			auto mp = make_shared_ptr<MetaPipeline>(executor, build_state, nullptr);
++			auto &p0 = *mp->GetBasePipeline();
++			auto &p1 = mp->CreatePipeline();
++			auto gate_a = make_shared_ptr<ExternalInputGate>();
++			auto gate_b = make_shared_ptr<ExternalInputGate>();
++
++			REQUIRE_THROWS_AS(build_state.RegisterExternalInputGate(p0, nullptr), InvalidInputException);
++			REQUIRE_THROWS_AS(p0.SetExternalInputGate(nullptr), InvalidInputException);
++			REQUIRE_THROWS_AS(build_state.RegisterExternalInputConsumer(p0, {}), InvalidInputException);
++			REQUIRE_THROWS_AS(p0.SetExternalInput({}), InvalidInputException);
++
++			vector<reference<Pipeline>> self_ref {p0};
++			REQUIRE_THROWS_AS(build_state.RegisterExternalInputConsumer(p0, self_ref), InvalidInputException);
++			REQUIRE_THROWS_AS(p0.SetExternalInput(self_ref), InvalidInputException);
++
++			REQUIRE_THROWS_AS(gate_a->Fail(ErrorData()), InvalidInputException);
++			REQUIRE_THROWS_AS(make_shared_ptr<ExternalInputEvent>(nullptr, gate_a), InvalidInputException);
++			REQUIRE_THROWS_AS(make_shared_ptr<ExternalInputEvent>(p0.shared_from_this(), nullptr),
++			                  InvalidInputException);
++			REQUIRE_THROWS_AS(p0.CompleteExternalInput(), InternalException);
++
++			// Re-attaching the same gate, replacing with another gate, and switching to producer mode.
++			p0.SetExternalInputGate(gate_a);
++			p0.SetExternalInputGate(gate_a);
++			REQUIRE(p0.GetExternalInputGate().get() == gate_a.get());
++
++			p0.SetExternalInputGate(gate_b);
++			REQUIRE(p0.GetExternalInputGate().get() == gate_b.get());
++			REQUIRE(gate_a->IsCancelled());
++
++			vector<reference<Pipeline>> valid_producers {p1};
++			p0.SetExternalInput(valid_producers);
++			REQUIRE_FALSE(p0.HasExternalInputGate());
++			REQUIRE(gate_b->IsCancelled());
++		}
++		con.Commit();
++	}
++}
++
++// Validates DSK-EXCHANGE-007, DSK-EXCHANGE-008, DSK-EXCHANGE-009, DSK-OPT-015:
++// Generic non-CTE producer-pipeline push registration via RegisterExternalInputConsumer + PushExternal /
++// FinishExternal / CompleteExternalInput on plans restored through PhysicalPlanCodec + PhysicalPlanStart.
++TEST_CASE("Generic non-CTE producer-pipeline push works through PhysicalPlanCodec and PhysicalPlanStart",
++          "[api][external_input_pipeline]") {
++	DuckDB db(nullptr);
++	Connection con(db);
++	REQUIRE_NO_FAIL(con.Query("CREATE TABLE src AS "
++	                          "SELECT i::BIGINT AS id, (i % 7)::BIGINT AS grp, "
++	                          "CASE WHEN i % 11 = 0 THEN NULL ELSE (i * 3 - 50)::BIGINT END AS val "
++	                          "FROM range(200) r(i)"));
++
++	SECTION("Direct projection push into PhysicalResultSink from restored PhysicalPlanCodec plan") {
++		const string sql = "SELECT id, val * 2 AS doubled FROM src WHERE id >= 25";
++		auto oracle_result = con.Query(sql);
++		REQUIRE_NO_FAIL(*oracle_result);
++		const auto expected_rows = CollectRows(*oracle_result, true);
++		REQUIRE(expected_rows.size() == 175);
++
++		auto encoded = EncodeSQLPlan(con, sql, PhysicalPlanCollectorMode::DEFAULT_UNORDERED, "push_projection");
++		auto observer = con.context->registered_state->GetOrCreate<GraphObserverState>("push_proj_observer");
++		ExternalPushCounters counters;
++
++		PhysicalPlanStartRequest request;
++		request.metadata = encoded.metadata;
++		request.retain_result = true;
++		request.plan_factory = [&encoded, &counters](ClientContext &context) {
++			auto plan = DecodePlan(context, encoded.bytes);
++			if (plan->Root().type == PhysicalOperatorType::TABLE_SCAN) {
++				auto &push_op = plan->Make<GenericExternalPushOperator>(plan->Root(), counters);
++				plan->SetRoot(push_op);
++			} else {
++				REQUIRE(SplicePushAboveTableScan(*plan, plan->Root(), counters));
++			}
++			return plan;
++		};
++
++		auto result = con.context->ExecutePhysicalPlan(std::move(request));
++		REQUIRE_NO_FAIL(*result);
++		REQUIRE(counters.consumer_source_init_calls.load() == 0);
++		REQUIRE(counters.pushed_rows.load() >= 175);
++		REQUIRE(counters.finalize_calls.load() == 1);
++		REQUIRE(CollectRows(*result, true) == expected_rows);
++
++		bool found_external_consumer = false;
++		for (const auto &node : observer->last_view.GetPipelines()) {
++			if (node.input_mode == PipelineInputMode::EXTERNAL_INPUT) {
++				REQUIRE_FALSE(node.external_input_producers.empty());
++				found_external_consumer = true;
++			}
++		}
++		REQUIRE(found_external_consumer);
++	}
++
++	SECTION("Multi-stage push into HashAggregate sink from restored PhysicalPlanCodec plan") {
++		const string sql = "SELECT grp, COUNT(*) AS cnt, SUM(val) AS total FROM src WHERE id < 150 GROUP BY grp";
++		auto oracle_result = con.Query(sql);
++		REQUIRE_NO_FAIL(*oracle_result);
++		const auto expected_rows = CollectRows(*oracle_result, true);
++		REQUIRE(expected_rows.size() == 7);
++
++		auto encoded = EncodeSQLPlan(con, sql, PhysicalPlanCollectorMode::DEFAULT_UNORDERED, "push_aggregate");
++		ExternalPushCounters counters;
++
++		PhysicalPlanStartRequest request;
++		request.metadata = encoded.metadata;
++		request.retain_result = true;
++		request.plan_factory = [&encoded, &counters](ClientContext &context) {
++			auto plan = DecodePlan(context, encoded.bytes);
++			REQUIRE(SplicePushAboveTableScan(*plan, plan->Root(), counters));
++			return plan;
++		};
++
++		auto result = con.context->ExecutePhysicalPlan(std::move(request));
++		REQUIRE_NO_FAIL(*result);
++		REQUIRE(counters.consumer_source_init_calls.load() == 0);
++		REQUIRE(counters.pushed_rows.load() >= 150);
++		REQUIRE(counters.finalize_calls.load() == 1);
++		REQUIRE(CollectRows(*result, true) == expected_rows);
++	}
++
++	SECTION("Empty input push through FinishExternal and CompleteExternalInput produces zero rows") {
++		// Case 1: Zero chunks produced by upstream source.
++		TrackingScanCounters scan_counters;
++		ExternalPushCounters empty_push_counters;
++		PhysicalPlanStartRequest empty_request;
++		empty_request.metadata.query_label = "push_zero_rows";
++		empty_request.metadata.statement_type = StatementType::SELECT_STATEMENT;
++		empty_request.metadata.types = {LogicalType::INTEGER};
++		empty_request.metadata.names = {"v"};
++		empty_request.metadata.collector_mode = PhysicalPlanCollectorMode::DEFAULT_UNORDERED;
++		empty_request.retain_result = true;
++		empty_request.plan_factory = [&scan_counters, &empty_push_counters](ClientContext &context) {
++			auto plan = make_uniq<PhysicalPlan>(Allocator::Get(context));
++			auto &scan = plan->Make<TrackingScanOperator>(0, scan_counters);
++			auto &push_op = plan->Make<GenericExternalPushOperator>(scan, empty_push_counters);
++			plan->SetRoot(push_op);
++			return plan;
++		};
++		auto empty_result = con.context->ExecutePhysicalPlan(std::move(empty_request));
++		REQUIRE_NO_FAIL(*empty_result);
++		REQUIRE(empty_push_counters.consumer_source_init_calls.load() == 0);
++		REQUIRE(empty_push_counters.pushed_rows.load() == 0);
++		REQUIRE(empty_push_counters.finalize_calls.load() == 1);
++		REQUIRE(CollectRows(*empty_result, true).empty());
++
++		// Case 2: Non-prunable runtime predicate filtering all pushed rows before HashAggregate.
++		const string sql = "SELECT grp, COUNT(*) AS cnt FROM src WHERE (id * 2 + 1) % 2 = 0 GROUP BY grp";
++		auto encoded = EncodeSQLPlan(con, sql, PhysicalPlanCollectorMode::DEFAULT_UNORDERED, "push_filtered_empty");
++		ExternalPushCounters counters;
++
++		PhysicalPlanStartRequest request;
++		request.metadata = encoded.metadata;
++		request.retain_result = true;
++		request.plan_factory = [&encoded, &counters](ClientContext &context) {
++			auto plan = DecodePlan(context, encoded.bytes);
++			REQUIRE(SplicePushAboveTableScan(*plan, plan->Root(), counters));
++			return plan;
++		};
++
++		auto result = con.context->ExecutePhysicalPlan(std::move(request));
++		REQUIRE_NO_FAIL(*result);
++		REQUIRE(counters.consumer_source_init_calls.load() == 0);
++		REQUIRE(counters.finalize_calls.load() == 1);
++		REQUIRE(CollectRows(*result, true).empty());
++	}
++
++	SECTION("Gated plan restored through PhysicalPlanCodec and SubmitPhysicalPlan") {
++		const string sql = "SELECT id, val FROM src WHERE id < 20";
++		auto oracle_result = con.Query(sql);
++		REQUIRE_NO_FAIL(*oracle_result);
++		const auto expected_rows = CollectRows(*oracle_result, true);
++		REQUIRE(expected_rows.size() == 20);
++
++		auto encoded = EncodeSQLPlan(con, sql, PhysicalPlanCollectorMode::DEFAULT_UNORDERED, "gated_codec_plan");
++		GateBarrierCounters gate_counters;
++		auto gate = make_shared_ptr<ExternalInputGate>();
++
++		PhysicalPlanStartRequest request;
++		request.metadata = encoded.metadata;
++		request.retain_result = true;
++		request.plan_factory = [&encoded, gate, &gate_counters](ClientContext &context) {
++			auto plan = DecodePlan(context, encoded.bytes);
++			auto &barrier = plan->Make<GatedBarrierOperator>(plan->Root(), gate, gate_counters);
++			plan->SetRoot(barrier);
++			return plan;
++		};
++
++		auto handle = con.context->SubmitPhysicalPlan(std::move(request));
++		REQUIRE_NO_FAIL(*handle);
++		DriveUntilGateScheduled(*handle, *gate);
++		REQUIRE(gate->IsPending());
++
++		REQUIRE(gate->Complete());
++		REQUIRE(DriveToTerminal(*handle) == QueryResultState::FINISHED);
++		REQUIRE_NO_FAIL(*handle);
++		REQUIRE(gate_counters.gate_source_init_calls.load() == 0);
++		REQUIRE(CollectRows(*handle, true) == expected_rows);
++	}
++}
++
++// Validates DSK-EXCHANGE-007, DSK-FILTER-004:
++// Standalone ExternalInputEvent holds back dependent events until its ExternalInputGate resolves.
++TEST_CASE("Standalone ExternalInputEvent drives dependent events cleanly", "[api][external_input_pipeline]") {
++	DuckDB db(nullptr);
++	Connection con(db);
++
++	SECTION("Pre-completed ExternalInputEvent immediately releases dependent event") {
++		con.BeginTransaction();
++		{
++			Executor executor(*con.context);
++			PipelineBuildState build_state;
++			auto mp = make_shared_ptr<MetaPipeline>(executor, build_state, nullptr);
++			auto pipeline = mp->GetBasePipeline();
++
++			auto gate = make_shared_ptr<ExternalInputGate>();
++			REQUIRE(gate->Complete());
++
++			auto ext_event = make_shared_ptr<ExternalInputEvent>(pipeline, gate);
++			REQUIRE_FALSE(ext_event->AutoFinishWithoutTasks());
++			REQUIRE(ext_event->GetGate().get() == gate.get());
++
++			atomic<idx_t> dep_scheduled {0};
++			std::mutex mu;
++			std::condition_variable cv;
++			bool dep_done = false;
++			auto dep_event = make_shared_ptr<SignalEvent>(executor, dep_scheduled, mu, cv, dep_done);
++			dep_event->AddDependency(*ext_event);
++
++			ext_event->Schedule();
++			REQUIRE(ext_event->IsFinished());
++			REQUIRE(dep_scheduled.load() == 1);
++			REQUIRE(dep_done);
++		}
++		con.Commit();
++	}
++
++	SECTION("Failed ExternalInputEvent records error and does not schedule dependent event") {
++		con.BeginTransaction();
++		{
++			Executor executor(*con.context);
++			PipelineBuildState build_state;
++			auto mp = make_shared_ptr<MetaPipeline>(executor, build_state, nullptr);
++			auto pipeline = mp->GetBasePipeline();
++
++			auto gate = make_shared_ptr<ExternalInputGate>();
++			REQUIRE(gate->Fail(ErrorData(InvalidInputException("standalone event failed"))));
++
++			auto ext_event = make_shared_ptr<ExternalInputEvent>(pipeline, gate);
++
++			atomic<idx_t> dep_scheduled {0};
++			std::mutex mu;
++			std::condition_variable cv;
++			bool dep_done = false;
++			auto dep_event = make_shared_ptr<SignalEvent>(executor, dep_scheduled, mu, cv, dep_done);
++			dep_event->AddDependency(*ext_event);
++
++			ext_event->Schedule();
++			REQUIRE_FALSE(ext_event->IsFinished());
++			REQUIRE(dep_scheduled.load() == 0);
++			REQUIRE_FALSE(dep_done);
++			REQUIRE(executor.HasError());
++			REQUIRE(executor.GetError().Type() == ExceptionType::INVALID_INPUT);
++		}
++		con.Commit();
++	}
++}

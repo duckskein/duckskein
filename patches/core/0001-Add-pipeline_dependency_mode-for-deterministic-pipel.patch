@@ -1,0 +1,829 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yuanyuanli615-ctrl <yuanyuanli615-ctrl@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 05:15:42 +0000
+Subject: [PATCH 01/13] Add pipeline_dependency_mode for deterministic pipeline
+ dependencies
+
+Add the pipeline_dependency_mode setting (RESPECT_PARALLELISM default,
+FORCE_SATURATION) so PhysicalOperator::CanSaturateThreads and
+PipelineExceedsThreadCount can produce thread-count- and build-type-independent
+pipeline dependency graphs without altering default behavior.
+
+Seam: NATIVE_DETERMINISTIC_PIPELINE_DEPENDENCIES
+Seam-Tests: DSK-START-004, DSK-START-005
+Seam-Upstream: none
+Seam-Removal: upstream provides an equivalent deterministic pipeline dependency setting
+
+diff --git a/src/common/enum_util.cpp b/src/common/enum_util.cpp
+index d1acd525cdf..51535b36fa5 100644
+--- a/src/common/enum_util.cpp
++++ b/src/common/enum_util.cpp
+@@ -62,6 +62,7 @@
+ #include "duckdb/common/enums/ordinality_request_type.hpp"
+ #include "duckdb/common/enums/output_type.hpp"
+ #include "duckdb/common/enums/physical_operator_type.hpp"
++#include "duckdb/common/enums/pipeline_dependency_mode.hpp"
+ #include "duckdb/common/enums/prepared_statement_mode.hpp"
+ #include "duckdb/common/enums/preserve_order.hpp"
+ #include "duckdb/common/enums/profiling_coverage.hpp"
+@@ -4944,6 +4945,24 @@ PipelineBroadcastExchangeScanMode EnumUtil::FromString<PipelineBroadcastExchange
+ 	return static_cast<PipelineBroadcastExchangeScanMode>(StringUtil::StringToEnum(GetPipelineBroadcastExchangeScanModeValues(), 2, "PipelineBroadcastExchangeScanMode", value));
+ }
+ 
++const StringUtil::EnumStringLiteral *GetPipelineDependencyModeValues() {
++	static constexpr StringUtil::EnumStringLiteral values[] {
++		{ static_cast<uint32_t>(PipelineDependencyMode::RESPECT_PARALLELISM), "RESPECT_PARALLELISM" },
++		{ static_cast<uint32_t>(PipelineDependencyMode::FORCE_SATURATION), "FORCE_SATURATION" }
++	};
++	return values;
++}
++
++template<>
++const char* EnumUtil::ToChars<PipelineDependencyMode>(PipelineDependencyMode value) {
++	return StringUtil::EnumToString(GetPipelineDependencyModeValues(), 2, "PipelineDependencyMode", static_cast<uint32_t>(value));
++}
++
++template<>
++PipelineDependencyMode EnumUtil::FromString<PipelineDependencyMode>(const char *value) {
++	return static_cast<PipelineDependencyMode>(StringUtil::StringToEnum(GetPipelineDependencyModeValues(), 2, "PipelineDependencyMode", value));
++}
++
+ const StringUtil::EnumStringLiteral *GetPipelineInputModeValues() {
+ 	static constexpr StringUtil::EnumStringLiteral values[] {
+ 		{ static_cast<uint32_t>(PipelineInputMode::SCHEDULED_SOURCE), "SCHEDULED_SOURCE" },
+diff --git a/src/common/settings.json b/src/common/settings.json
+index ee353c6245a..c9ba3085ede 100644
+--- a/src/common/settings.json
++++ b/src/common/settings.json
+@@ -1338,6 +1338,13 @@
+         "scope": "global",
+         "default_value": "auto"
+     },
++    {
++        "name": "pipeline_dependency_mode",
++        "description": "Controls whether optional pipeline dependencies depend on thread count (RESPECT_PARALLELISM) or always assume thread saturation (FORCE_SATURATION).",
++        "type": "ENUM<PipelineDependencyMode>",
++        "default_scope": "local",
++        "default_value": "RESPECT_PARALLELISM"
++    },
+     {
+         "name": "pivot_filter_threshold",
+         "description": "The threshold determining when a dedicated pivot operator switches from using filtered aggregates to LIST.",
+diff --git a/src/execution/physical_operator.cpp b/src/execution/physical_operator.cpp
+index 05126bcc728..7dca7cc375c 100644
+--- a/src/execution/physical_operator.cpp
++++ b/src/execution/physical_operator.cpp
+@@ -2,6 +2,7 @@
+ #include "duckdb/common/vector/dictionary_vector.hpp"
+ #include "duckdb/function/table_function.hpp"
+ 
++#include "duckdb/common/enums/pipeline_dependency_mode.hpp"
+ #include "duckdb/common/printer.hpp"
+ #include "duckdb/common/render_tree.hpp"
+ #include "duckdb/common/string_util.hpp"
+@@ -80,6 +81,9 @@ idx_t PhysicalOperator::EstimatedThreadCount() const {
+ }
+ 
+ bool PhysicalOperator::CanSaturateThreads(ClientContext &context) const {
++	if (Settings::Get<PipelineDependencyModeSetting>(context) == PipelineDependencyMode::FORCE_SATURATION) {
++		return true;
++	}
+ #ifdef DEBUG
+ 	// In debug mode we always return true here so that the code that depends on it is well-tested
+ 	return true;
+diff --git a/src/include/duckdb/common/enum_util.hpp b/src/include/duckdb/common/enum_util.hpp
+index 584e855cf1f..8390d6a37a8 100644
+--- a/src/include/duckdb/common/enum_util.hpp
++++ b/src/include/duckdb/common/enum_util.hpp
+@@ -446,6 +446,8 @@ enum class PipelineBroadcastExchangeOrderMode : uint8_t;
+ 
+ enum class PipelineBroadcastExchangeScanMode : uint8_t;
+ 
++enum class PipelineDependencyMode : uint8_t;
++
+ enum class PipelineInputMode : uint8_t;
+ 
+ enum class PipelineScheduleGraph : uint8_t;
+@@ -1294,6 +1296,9 @@ const char* EnumUtil::ToChars<PipelineBroadcastExchangeOrderMode>(PipelineBroadc
+ template<>
+ const char* EnumUtil::ToChars<PipelineBroadcastExchangeScanMode>(PipelineBroadcastExchangeScanMode value);
+ 
++template<>
++const char* EnumUtil::ToChars<PipelineDependencyMode>(PipelineDependencyMode value);
++
+ template<>
+ const char* EnumUtil::ToChars<PipelineInputMode>(PipelineInputMode value);
+ 
+@@ -2255,6 +2260,9 @@ PipelineBroadcastExchangeOrderMode EnumUtil::FromString<PipelineBroadcastExchang
+ template<>
+ PipelineBroadcastExchangeScanMode EnumUtil::FromString<PipelineBroadcastExchangeScanMode>(const char *value);
+ 
++template<>
++PipelineDependencyMode EnumUtil::FromString<PipelineDependencyMode>(const char *value);
++
+ template<>
+ PipelineInputMode EnumUtil::FromString<PipelineInputMode>(const char *value);
+ 
+diff --git a/src/include/duckdb/common/enums/pipeline_dependency_mode.hpp b/src/include/duckdb/common/enums/pipeline_dependency_mode.hpp
+new file mode 100644
+index 00000000000..f2e99953271
+--- /dev/null
++++ b/src/include/duckdb/common/enums/pipeline_dependency_mode.hpp
+@@ -0,0 +1,23 @@
++//===----------------------------------------------------------------------===//
++//                         DuckDB
++//
++// duckdb/common/enums/pipeline_dependency_mode.hpp
++//
++//
++//===----------------------------------------------------------------------===//
++
++#pragma once
++
++#include "duckdb/common/constants.hpp"
++
++namespace duckdb {
++
++//! Controls whether optional pipeline dependencies depend on thread count or always assume thread saturation
++enum class PipelineDependencyMode : uint8_t {
++	//! Only add optional dependencies when estimated parallelism can saturate available threads (default)
++	RESPECT_PARALLELISM = 0,
++	//! Always assume thread saturation so the pipeline dependency graph is independent of thread count and build type
++	FORCE_SATURATION = 1
++};
++
++} // namespace duckdb
+diff --git a/src/include/duckdb/main/settings.hpp b/src/include/duckdb/main/settings.hpp
+index 4c640cf3b7e..d103c0d673e 100644
+--- a/src/include/duckdb/main/settings.hpp
++++ b/src/include/duckdb/main/settings.hpp
+@@ -2202,6 +2202,21 @@ struct PinThreadsSetting {
+ 	static void OnSet(SettingCallbackInfo &info, Value &input);
+ };
+ 
++struct PipelineDependencyModeSetting {
++	using RETURN_TYPE = PipelineDependencyMode;
++	static constexpr const char *Name = "pipeline_dependency_mode";
++	static constexpr const char *Description =
++	    "Controls whether optional pipeline dependencies depend on thread count (RESPECT_PARALLELISM) or always assume "
++	    "thread saturation (FORCE_SATURATION).";
++	static constexpr const char *InputType = "VARCHAR";
++	static constexpr bool IsDebug = false;
++	static constexpr bool IsDeprecated = false;
++	static constexpr const char *DefaultValue = "RESPECT_PARALLELISM";
++	static constexpr SettingScopeTarget Scope = SettingScopeTarget::LOCAL_DEFAULT;
++	static constexpr idx_t SettingIndex = NEXT_SETTING_INDEX();
++	static void OnSet(SettingCallbackInfo &info, Value &input);
++};
++
+ struct PivotFilterThresholdSetting {
+ 	using RETURN_TYPE = idx_t;
+ 	static constexpr const char *Name = "pivot_filter_threshold";
+diff --git a/src/main/config.cpp b/src/main/config.cpp
+index ab302f786a9..374efc32204 100644
+--- a/src/main/config.cpp
++++ b/src/main/config.cpp
+@@ -232,6 +232,7 @@ static const ConfigurationOption internal_options[] = {
+     DUCKDB_SETTING(PasswordSetting),
+     DUCKDB_SETTING_CALLBACK(PerfectHtThresholdSetting),
+     DUCKDB_SETTING_CALLBACK(PinThreadsSetting),
++    DUCKDB_SETTING_CALLBACK(PipelineDependencyModeSetting),
+     DUCKDB_SETTING(PivotFilterThresholdSetting),
+     DUCKDB_SETTING(PivotLimitSetting),
+     DUCKDB_SETTING(PreferRangeJoinsSetting),
+diff --git a/src/main/settings/autogenerated_settings.cpp b/src/main/settings/autogenerated_settings.cpp
+index e44dca611e3..d2e55b1ce98 100644
+--- a/src/main/settings/autogenerated_settings.cpp
++++ b/src/main/settings/autogenerated_settings.cpp
+@@ -283,6 +283,16 @@ void PinThreadsSetting::OnSet(SettingCallbackInfo &info, Value &parameter) {
+ 	EnumUtil::FromString<ThreadPinMode>(StringValue::Get(parameter));
+ }
+ 
++//===----------------------------------------------------------------------===//
++// Pipeline Dependency Mode
++//===----------------------------------------------------------------------===//
++void PipelineDependencyModeSetting::OnSet(SettingCallbackInfo &info, Value &parameter) {
++	if (parameter.IsNull()) {
++		throw InvalidInputException("pipeline_dependency_mode setting cannot be NULL");
++	}
++	EnumUtil::FromString<PipelineDependencyMode>(StringValue::Get(parameter));
++}
++
+ //===----------------------------------------------------------------------===//
+ // Show Behavior
+ //===----------------------------------------------------------------------===//
+diff --git a/src/parallel/meta_pipeline.cpp b/src/parallel/meta_pipeline.cpp
+index 37aba0c9052..18b8756d51c 100644
+--- a/src/parallel/meta_pipeline.cpp
++++ b/src/parallel/meta_pipeline.cpp
+@@ -1,6 +1,8 @@
+ #include "duckdb/parallel/meta_pipeline.hpp"
+ 
++#include "duckdb/common/enums/pipeline_dependency_mode.hpp"
+ #include "duckdb/execution/executor.hpp"
++#include "duckdb/main/settings.hpp"
+ 
+ namespace duckdb {
+ 
+@@ -156,7 +158,10 @@ vector<shared_ptr<Pipeline>> MetaPipeline::AddDependenciesFrom(Pipeline &dependa
+ 	return created_pipelines;
+ }
+ 
+-static bool PipelineExceedsThreadCount(Pipeline &pipeline, const idx_t thread_count) {
++static bool PipelineExceedsThreadCount(Pipeline &pipeline, const idx_t thread_count, const bool force_saturation) {
++	if (force_saturation) {
++		return true;
++	}
+ #ifdef DEBUG
+ 	// we always add the dependency in debug mode so that this is well-tested
+ 	return true;
+@@ -189,10 +194,12 @@ void MetaPipeline::AddRecursiveDependencies(const vector<shared_ptr<Pipeline>> &
+ 	// when dependencies are forced (e.g. for DML CTEs), we always add them regardless,
+ 	// because the ordering is required for correctness, not just performance.
+ 	const auto thread_count = TaskScheduler::GetScheduler(executor.context).NumberOfThreads();
++	const bool force_saturation =
++	    Settings::Get<PipelineDependencyModeSetting>(executor.context) == PipelineDependencyMode::FORCE_SATURATION;
+ 	for (; it != child_meta_pipelines.end(); it++) {
+ 		for (auto &pipeline : it->get()->pipelines) {
+ 			if (dependency_mode == RecursiveDependencyMode::RESPECT_PARALLELISM &&
+-			    !PipelineExceedsThreadCount(*pipeline, thread_count)) {
++			    !PipelineExceedsThreadCount(*pipeline, thread_count, force_saturation)) {
+ 				continue;
+ 			}
+ 			auto dependency_type = dependency_mode == RecursiveDependencyMode::FORCE
+@@ -214,7 +221,7 @@ void MetaPipeline::AddRecursiveDependencies(const vector<shared_ptr<Pipeline>> &
+ 					}
+ 				}
+ 				if (dependency_mode == RecursiveDependencyMode::RESPECT_PARALLELISM &&
+-				    !PipelineExceedsThreadCount(*new_dependency, thread_count)) {
++				    !PipelineExceedsThreadCount(*new_dependency, thread_count, force_saturation)) {
+ 					continue;
+ 				}
+ 				AddPipelineDependency(*pipeline, *new_dependency, dependency_type);
+diff --git a/test/api/CMakeLists.txt b/test/api/CMakeLists.txt
+index 777a56fe732..571ba6546bf 100644
+--- a/test/api/CMakeLists.txt
++++ b/test/api/CMakeLists.txt
+@@ -71,6 +71,7 @@ set(TEST_API_OBJECTS
+     test_read_ahead_failure.cpp
+     test_row_id_deduplicator.cpp
+     test_dbdir.cpp
++    test_deterministic_pipeline_dependencies.cpp
+     test_pending_with_parameters.cpp
+     test_parse_statement_iterator.cpp
+     test_dialect_extension.cpp
+diff --git a/test/api/test_deterministic_pipeline_dependencies.cpp b/test/api/test_deterministic_pipeline_dependencies.cpp
+new file mode 100644
+index 00000000000..628d1ee79cf
+--- /dev/null
++++ b/test/api/test_deterministic_pipeline_dependencies.cpp
+@@ -0,0 +1,537 @@
++#include "catch.hpp"
++#include "test_helpers.hpp"
++
++#include "duckdb/common/enums/pipeline_dependency_mode.hpp"
++#include "duckdb/execution/executor.hpp"
++#include "duckdb/execution/operator/helper/physical_result_collector.hpp"
++#include "duckdb/execution/operator/scan/physical_dummy_scan.hpp"
++#include "duckdb/execution/physical_plan_generator.hpp"
++#include "duckdb/main/client_context.hpp"
++#include "duckdb/main/prepared_statement_data.hpp"
++#include "duckdb/main/settings.hpp"
++#include "duckdb/optimizer/optimizer.hpp"
++#include "duckdb/parallel/meta_pipeline.hpp"
++#include "duckdb/parallel/pipeline_schedule.hpp"
++#include "duckdb/parser/parser.hpp"
++#include "duckdb/planner/planner.hpp"
++#include "duckdb/storage/storage_info.hpp"
++
++#include <algorithm>
++#include <sstream>
++
++using namespace duckdb;
++
++namespace {
++
++struct PipelineGraphSnapshot {
++	string canonical;
++	idx_t pipeline_count = 0;
++	idx_t optional_dependency_count = 0;
++	idx_t required_intra_dependency_count = 0;
++	idx_t cross_meta_dependency_count = 0;
++};
++
++vector<string> CollectRows(QueryResult &result, bool sort_rows) {
++	vector<string> rows;
++	while (true) {
++		auto chunk = result.FetchRaw();
++		if (!chunk || chunk->size() == 0) {
++			break;
++		}
++		for (idx_t row_idx = 0; row_idx < chunk->size(); row_idx++) {
++			string row;
++			for (idx_t col_idx = 0; col_idx < chunk->ColumnCount(); col_idx++) {
++				row += chunk->GetValue(col_idx, row_idx).ToString() + "|";
++			}
++			rows.push_back(std::move(row));
++		}
++	}
++	if (sort_rows) {
++		std::sort(rows.begin(), rows.end());
++	}
++	return rows;
++}
++
++//! Builds the pipeline graph and schedule for a SQL query without scheduling tasks, and serializes a deterministic
++//! canonical representation of every pipeline, its operators, its dependencies (including REQUIRED vs
++//! OPTIONAL_DEPENDENCY), and its PipelineSchedule stages.
++PipelineGraphSnapshot BuildPipelineGraphSnapshot(Connection &con, const string &query) {
++	auto &context = *con.context;
++	REQUIRE_NO_FAIL(con.Query("BEGIN"));
++
++	Parser parser(context);
++	parser.ParseQuery(query);
++	REQUIRE(parser.statements.size() == 1);
++
++	Planner planner(context);
++	planner.CreatePlan(std::move(parser.statements[0]));
++	Optimizer optimizer(*planner.binder, context);
++	auto logical_plan = optimizer.Optimize(std::move(planner.plan));
++
++	PreparedStatementData data(StatementType::SELECT_STATEMENT);
++	data.types = logical_plan->types;
++	data.names = vector<Identifier>(data.types.size(), Identifier("c"));
++	data.physical_plan = PhysicalPlanGenerator(context).Plan(std::move(logical_plan));
++
++	auto collector = PhysicalResultCollector::GetResultCollector(context, data);
++	Executor executor(context);
++	PipelineBuildState state;
++	auto build_root = make_shared_ptr<MetaPipeline>(executor, state, nullptr);
++	build_root->Build(*collector);
++
++	vector<shared_ptr<MetaPipeline>> meta_pipelines;
++	build_root->GetMetaPipelines(meta_pipelines, true, true);
++	auto schedule = state.ResolveExternalInputs(meta_pipelines, true);
++	if (!schedule) {
++		schedule = BuildPipelineSchedule(meta_pipelines);
++	}
++	REQUIRE(schedule);
++	REQUIRE(!schedule->HasCycle());
++
++	vector<shared_ptr<Pipeline>> all_pipelines;
++	reference_map_t<const Pipeline, idx_t> pipeline_ids;
++	for (auto &meta_pipeline : meta_pipelines) {
++		vector<shared_ptr<Pipeline>> mp_pipelines;
++		meta_pipeline->GetPipelines(mp_pipelines, false);
++		for (auto &pipeline : mp_pipelines) {
++			pipeline_ids.emplace(*pipeline, all_pipelines.size());
++			all_pipelines.push_back(pipeline);
++		}
++	}
++
++	PipelineGraphSnapshot snapshot;
++	snapshot.pipeline_count = all_pipelines.size();
++	std::ostringstream out;
++	out << "pipelines=" << all_pipelines.size() << "\n";
++
++	for (idx_t idx = 0; idx < all_pipelines.size(); idx++) {
++		auto &pipeline = *all_pipelines[idx];
++		out << "P" << idx << ":src=";
++		out << (pipeline.GetSource() ? PhysicalOperatorToString(pipeline.GetSource()->type) : "NONE");
++		out << ";ops=[";
++		const auto &ops = pipeline.GetIntermediateOperators();
++		for (idx_t op_idx = 0; op_idx < ops.size(); op_idx++) {
++			if (op_idx > 0) {
++				out << ",";
++			}
++			out << PhysicalOperatorToString(ops[op_idx].get().type);
++		}
++		out << "];sink=";
++		out << (pipeline.GetSink() ? PhysicalOperatorToString(pipeline.GetSink()->type) : "NONE");
++		out << ";ext=" << (pipeline.IsExternalInput() ? "1" : "0");
++
++		vector<idx_t> cross_deps;
++		for (auto &dep_weak : pipeline.GetDependencies()) {
++			auto dep = dep_weak.lock();
++			REQUIRE(dep);
++			REQUIRE(pipeline_ids.count(*dep) == 1);
++			cross_deps.push_back(pipeline_ids.at(*dep));
++		}
++		std::sort(cross_deps.begin(), cross_deps.end());
++		snapshot.cross_meta_dependency_count += cross_deps.size();
++		out << ";deps=[";
++		for (idx_t i = 0; i < cross_deps.size(); i++) {
++			if (i > 0) {
++				out << ",";
++			}
++			out << cross_deps[i];
++		}
++
++		vector<std::pair<idx_t, uint8_t>> intra_deps;
++		for (auto &intra_dep : pipeline.GetIntraDependencies()) {
++			auto dep = intra_dep.pipeline.lock();
++			REQUIRE(dep);
++			REQUIRE(pipeline_ids.count(*dep) == 1);
++			intra_deps.emplace_back(pipeline_ids.at(*dep), static_cast<uint8_t>(intra_dep.type));
++			if (intra_dep.type == PipelineDependencyType::OPTIONAL_DEPENDENCY) {
++				snapshot.optional_dependency_count++;
++			} else {
++				snapshot.required_intra_dependency_count++;
++			}
++		}
++		std::sort(intra_deps.begin(), intra_deps.end());
++		out << "];intra=[";
++		for (idx_t i = 0; i < intra_deps.size(); i++) {
++			if (i > 0) {
++				out << ",";
++			}
++			auto type_label = intra_deps[i].second == static_cast<uint8_t>(PipelineDependencyType::OPTIONAL_DEPENDENCY)
++			                      ? "OPT"
++			                      : "REQ";
++			out << intra_deps[i].first << ":" << type_label;
++		}
++
++		vector<idx_t> dataflow_deps;
++		for (auto &df_weak : pipeline.GetDataflowDependencies()) {
++			auto dep = df_weak.lock();
++			REQUIRE(dep);
++			REQUIRE(pipeline_ids.count(*dep) == 1);
++			dataflow_deps.push_back(pipeline_ids.at(*dep));
++		}
++		std::sort(dataflow_deps.begin(), dataflow_deps.end());
++		out << "];df=[";
++		for (idx_t i = 0; i < dataflow_deps.size(); i++) {
++			if (i > 0) {
++				out << ",";
++			}
++			out << dataflow_deps[i];
++		}
++
++		vector<idx_t> ext_producers;
++		for (auto &prod_weak : pipeline.GetExternalInputProducers()) {
++			auto prod = prod_weak.lock();
++			REQUIRE(prod);
++			REQUIRE(pipeline_ids.count(*prod) == 1);
++			ext_producers.push_back(pipeline_ids.at(*prod));
++		}
++		std::sort(ext_producers.begin(), ext_producers.end());
++		out << "];ext_prod=[";
++		for (idx_t i = 0; i < ext_producers.size(); i++) {
++			if (i > 0) {
++				out << ",";
++			}
++			out << ext_producers[i];
++		}
++		out << "]\n";
++	}
++
++	out << "stages=" << schedule->stages.size() << "\n";
++	for (idx_t stage_idx = 0; stage_idx < schedule->stages.size(); stage_idx++) {
++		auto &stage = schedule->stages[stage_idx];
++		REQUIRE(stage.pipeline);
++		REQUIRE(pipeline_ids.count(*stage.pipeline) == 1);
++		vector<idx_t> stage_deps = stage.dependencies;
++		std::sort(stage_deps.begin(), stage_deps.end());
++		out << "S" << stage_idx << ":t=" << static_cast<uint32_t>(stage.type)
++		    << ";p=" << pipeline_ids.at(*stage.pipeline) << ";d=[";
++		for (idx_t i = 0; i < stage_deps.size(); i++) {
++			if (i > 0) {
++				out << ",";
++			}
++			out << stage_deps[i];
++		}
++		out << "]\n";
++	}
++
++	REQUIRE_NO_FAIL(con.Query("COMMIT"));
++	snapshot.canonical = out.str();
++	return snapshot;
++}
++
++//! Runs MetaPipeline::AddRecursiveDependencies on a minimal two-child MetaPipeline tree with explicit source
++//! cardinalities and returns the resulting intra-dependencies on the target pipeline.
++vector<PipelineDependency> RunSyntheticRecursiveDependencies(ClientContext &context, idx_t dep_cardinality,
++                                                             idx_t target_cardinality,
++                                                             RecursiveDependencyMode dependency_mode) {
++	Executor executor(context);
++	PipelineBuildState state;
++	PhysicalPlan plan(Allocator::DefaultAllocator());
++
++	auto &sink_root = plan.Make<PhysicalDummyScan>(vector<LogicalType> {LogicalType::INTEGER}, idx_t(1));
++	auto &sink_dep = plan.Make<PhysicalDummyScan>(vector<LogicalType> {LogicalType::INTEGER}, idx_t(1));
++	auto &sink_target = plan.Make<PhysicalDummyScan>(vector<LogicalType> {LogicalType::INTEGER}, idx_t(1));
++	auto &source_dep = plan.Make<PhysicalDummyScan>(vector<LogicalType> {LogicalType::INTEGER}, dep_cardinality);
++	auto &source_target = plan.Make<PhysicalDummyScan>(vector<LogicalType> {LogicalType::INTEGER}, target_cardinality);
++
++	auto root_mp = make_shared_ptr<MetaPipeline>(executor, state, &sink_root);
++	auto &root_pipeline = *root_mp->GetBasePipeline();
++
++	auto &dep_mp = root_mp->CreateChildMetaPipeline(root_pipeline, sink_dep);
++	state.SetPipelineSource(*dep_mp.GetBasePipeline(), source_dep);
++	vector<shared_ptr<Pipeline>> dep_pipelines;
++	dep_mp.GetPipelines(dep_pipelines, false);
++	auto &last_child = root_mp->GetLastChild();
++
++	auto &target_mp = root_mp->CreateChildMetaPipeline(root_pipeline, sink_target);
++	state.SetPipelineSource(*target_mp.GetBasePipeline(), source_target);
++
++	root_mp->AddRecursiveDependencies(dep_pipelines, last_child, dependency_mode);
++	auto deps = target_mp.GetBasePipeline()->GetIntraDependencies();
++	for (auto &dep : deps) {
++		auto locked = dep.pipeline.lock();
++		REQUIRE(locked);
++		REQUIRE(RefersToSameObject(*locked, *dep_mp.GetBasePipeline()));
++	}
++	return deps;
++}
++
++} // namespace
++
++TEST_CASE("pipeline_dependency_mode setting validation, scoping, and enum conversion",
++          "[deterministic_pipeline_dependencies]") {
++	DuckDB db(nullptr);
++	Connection con(db);
++	Connection other_con(db);
++
++	SECTION("default value and case-insensitive values") {
++		REQUIRE(Settings::Get<PipelineDependencyModeSetting>(*con.context) ==
++		        PipelineDependencyMode::RESPECT_PARALLELISM);
++		auto res = con.Query("SELECT current_setting('pipeline_dependency_mode')");
++		REQUIRE_NO_FAIL(*res);
++		REQUIRE(CHECK_COLUMN(res, 0, {"RESPECT_PARALLELISM"}));
++
++		REQUIRE_NO_FAIL(con.Query("SET pipeline_dependency_mode = 'force_saturation'"));
++		REQUIRE(Settings::Get<PipelineDependencyModeSetting>(*con.context) == PipelineDependencyMode::FORCE_SATURATION);
++		// Default scope is local, so sibling connections remain unchanged.
++		REQUIRE(Settings::Get<PipelineDependencyModeSetting>(*other_con.context) ==
++		        PipelineDependencyMode::RESPECT_PARALLELISM);
++
++		REQUIRE_NO_FAIL(con.Query("SET pipeline_dependency_mode = 'Force_Saturation'"));
++		REQUIRE(Settings::Get<PipelineDependencyModeSetting>(*con.context) == PipelineDependencyMode::FORCE_SATURATION);
++
++		REQUIRE_NO_FAIL(con.Query("SET pipeline_dependency_mode = 'respect_parallelism'"));
++		REQUIRE(Settings::Get<PipelineDependencyModeSetting>(*con.context) ==
++		        PipelineDependencyMode::RESPECT_PARALLELISM);
++
++		REQUIRE_NO_FAIL(con.Query("SET pipeline_dependency_mode = 'FORCE_SATURATION'"));
++		REQUIRE(Settings::Get<PipelineDependencyModeSetting>(*con.context) == PipelineDependencyMode::FORCE_SATURATION);
++
++		REQUIRE_NO_FAIL(con.Query("RESET pipeline_dependency_mode"));
++		REQUIRE(Settings::Get<PipelineDependencyModeSetting>(*con.context) ==
++		        PipelineDependencyMode::RESPECT_PARALLELISM);
++	}
++
++	SECTION("global scope propagation and reset") {
++		REQUIRE_NO_FAIL(con.Query("SET GLOBAL pipeline_dependency_mode = 'force_saturation'"));
++		REQUIRE(Settings::Get<PipelineDependencyModeSetting>(*con.context) == PipelineDependencyMode::FORCE_SATURATION);
++		REQUIRE(Settings::Get<PipelineDependencyModeSetting>(*other_con.context) ==
++		        PipelineDependencyMode::FORCE_SATURATION);
++
++		// Local override takes precedence over global setting.
++		REQUIRE_NO_FAIL(other_con.Query("SET SESSION pipeline_dependency_mode = 'respect_parallelism'"));
++		REQUIRE(Settings::Get<PipelineDependencyModeSetting>(*other_con.context) ==
++		        PipelineDependencyMode::RESPECT_PARALLELISM);
++		REQUIRE(Settings::Get<PipelineDependencyModeSetting>(*con.context) == PipelineDependencyMode::FORCE_SATURATION);
++
++		REQUIRE_NO_FAIL(con.Query("RESET GLOBAL pipeline_dependency_mode"));
++		REQUIRE(Settings::Get<PipelineDependencyModeSetting>(*con.context) ==
++		        PipelineDependencyMode::RESPECT_PARALLELISM);
++	}
++
++	SECTION("rejects NULL and invalid values without mutating current state") {
++		REQUIRE_NO_FAIL(con.Query("SET pipeline_dependency_mode = 'force_saturation'"));
++
++		auto null_res = con.Query("SET pipeline_dependency_mode = NULL");
++		REQUIRE(null_res->HasError());
++		REQUIRE(null_res->GetErrorType() == ExceptionType::INVALID_INPUT);
++		REQUIRE(StringUtil::Contains(null_res->GetError(), "cannot be NULL"));
++		REQUIRE(Settings::Get<PipelineDependencyModeSetting>(*con.context) == PipelineDependencyMode::FORCE_SATURATION);
++
++		for (const auto &bad_value : vector<string> {"invalid_mode", "", "force", "parallel"}) {
++			auto bad_res = con.Query(StringUtil::Format("SET pipeline_dependency_mode = '%s'", bad_value));
++			REQUIRE(bad_res->HasError());
++			REQUIRE(bad_res->GetErrorType() == ExceptionType::NOT_IMPLEMENTED);
++			REQUIRE(StringUtil::Contains(bad_res->GetError(), "unrecognized value"));
++			REQUIRE(StringUtil::Contains(bad_res->GetError(), "PipelineDependencyMode"));
++			REQUIRE(Settings::Get<PipelineDependencyModeSetting>(*con.context) ==
++			        PipelineDependencyMode::FORCE_SATURATION);
++		}
++	}
++
++	SECTION("EnumUtil round-trip") {
++		REQUIRE(EnumUtil::ToString(PipelineDependencyMode::RESPECT_PARALLELISM) == "RESPECT_PARALLELISM");
++		REQUIRE(EnumUtil::ToString(PipelineDependencyMode::FORCE_SATURATION) == "FORCE_SATURATION");
++		REQUIRE(EnumUtil::FromString<PipelineDependencyMode>("RESPECT_PARALLELISM") ==
++		        PipelineDependencyMode::RESPECT_PARALLELISM);
++		REQUIRE(EnumUtil::FromString<PipelineDependencyMode>("force_saturation") ==
++		        PipelineDependencyMode::FORCE_SATURATION);
++		REQUIRE_THROWS_AS(EnumUtil::FromString<PipelineDependencyMode>("unknown_mode"), NotImplementedException);
++	}
++}
++
++TEST_CASE("CanSaturateThreads and AddRecursiveDependencies respect pipeline_dependency_mode",
++          "[deterministic_pipeline_dependencies]") {
++	// Validates deterministic saturation behavior across thread counts (DSK-START-004, DSK-START-005).
++	DuckDB db(nullptr);
++	Connection con(db);
++	auto &context = *con.context;
++
++	const idx_t row_group_pair = DEFAULT_ROW_GROUP_SIZE * 2;
++	PhysicalPlan plan(Allocator::DefaultAllocator());
++	auto &small_scan = plan.Make<PhysicalDummyScan>(vector<LogicalType> {LogicalType::INTEGER}, idx_t(10));
++	auto &medium_scan = plan.Make<PhysicalDummyScan>(vector<LogicalType> {LogicalType::INTEGER}, row_group_pair * 4);
++	auto &large_scan = plan.Make<PhysicalDummyScan>(vector<LogicalType> {LogicalType::INTEGER}, row_group_pair * 32);
++
++	REQUIRE(small_scan.EstimatedThreadCount() == 1);
++	REQUIRE(medium_scan.EstimatedThreadCount() == 4);
++	REQUIRE(large_scan.EstimatedThreadCount() == 32);
++
++	SECTION("CanSaturateThreads across threads in {1, 4, 16}") {
++		for (const idx_t threads : vector<idx_t> {1, 4, 16}) {
++			REQUIRE_NO_FAIL(con.Query(StringUtil::Format("SET threads = %llu", threads)));
++			REQUIRE(TaskScheduler::GetScheduler(context).NumberOfThreads() == threads);
++
++			REQUIRE_NO_FAIL(con.Query("SET pipeline_dependency_mode = 'force_saturation'"));
++			REQUIRE(small_scan.CanSaturateThreads(context));
++			REQUIRE(medium_scan.CanSaturateThreads(context));
++			REQUIRE(large_scan.CanSaturateThreads(context));
++
++			REQUIRE_NO_FAIL(con.Query("SET pipeline_dependency_mode = 'respect_parallelism'"));
++#ifdef DEBUG
++			REQUIRE(small_scan.CanSaturateThreads(context));
++			REQUIRE(medium_scan.CanSaturateThreads(context));
++			REQUIRE(large_scan.CanSaturateThreads(context));
++#else
++			REQUIRE(small_scan.CanSaturateThreads(context) == (threads <= 1));
++			REQUIRE(medium_scan.CanSaturateThreads(context) == (threads <= 4));
++			REQUIRE(large_scan.CanSaturateThreads(context));
++#endif
++		}
++	}
++
++	SECTION("AddRecursiveDependencies PipelineExceedsThreadCount across threads in {1, 4, 16}") {
++		for (const idx_t threads : vector<idx_t> {1, 4, 16}) {
++			REQUIRE_NO_FAIL(con.Query(StringUtil::Format("SET threads = %llu", threads)));
++			REQUIRE(TaskScheduler::GetScheduler(context).NumberOfThreads() == threads);
++
++			// Under FORCE_SATURATION, even small pipelines get OPTIONAL_DEPENDENCY (never upgraded to REQUIRED).
++			REQUIRE_NO_FAIL(con.Query("SET pipeline_dependency_mode = 'force_saturation'"));
++			auto forced_small =
++			    RunSyntheticRecursiveDependencies(context, 10, 10, RecursiveDependencyMode::RESPECT_PARALLELISM);
++			REQUIRE(forced_small.size() == 1);
++			REQUIRE(forced_small[0].type == PipelineDependencyType::OPTIONAL_DEPENDENCY);
++
++			// Asymmetric cardinalities (target exceeds threads, dependency does not) also add OPTIONAL_DEPENDENCY.
++			auto forced_asym = RunSyntheticRecursiveDependencies(context, 10, row_group_pair * 32,
++			                                                     RecursiveDependencyMode::RESPECT_PARALLELISM);
++			REQUIRE(forced_asym.size() == 1);
++			REQUIRE(forced_asym[0].type == PipelineDependencyType::OPTIONAL_DEPENDENCY);
++
++			// RecursiveDependencyMode::FORCE always produces REQUIRED regardless of pipeline_dependency_mode.
++			auto required_deps = RunSyntheticRecursiveDependencies(context, 10, 10, RecursiveDependencyMode::FORCE);
++			REQUIRE(required_deps.size() == 1);
++			REQUIRE(required_deps[0].type == PipelineDependencyType::REQUIRED);
++
++			// Under RESPECT_PARALLELISM, release builds compare EstimatedThreadCount() > thread_count.
++			REQUIRE_NO_FAIL(con.Query("SET pipeline_dependency_mode = 'respect_parallelism'"));
++			auto respect_small =
++			    RunSyntheticRecursiveDependencies(context, 10, 10, RecursiveDependencyMode::RESPECT_PARALLELISM);
++			auto respect_medium = RunSyntheticRecursiveDependencies(context, row_group_pair * 2, row_group_pair * 2,
++			                                                        RecursiveDependencyMode::RESPECT_PARALLELISM);
++			auto respect_asym = RunSyntheticRecursiveDependencies(context, 10, row_group_pair * 32,
++			                                                      RecursiveDependencyMode::RESPECT_PARALLELISM);
++#ifdef DEBUG
++			REQUIRE(respect_small.size() == 1);
++			REQUIRE(respect_medium.size() == 1);
++			REQUIRE(respect_asym.size() == 1);
++#else
++			// EstimatedThreadCount() == 1 is never strictly greater than thread_count >= 1.
++			REQUIRE(respect_small.empty());
++			// EstimatedThreadCount() == 2 exceeds thread_count only when threads == 1.
++			if (threads == 1) {
++				REQUIRE(respect_medium.size() == 1);
++				REQUIRE(respect_medium[0].type == PipelineDependencyType::OPTIONAL_DEPENDENCY);
++			} else {
++				REQUIRE(respect_medium.empty());
++			}
++			// Target exceeds threads (32 > threads), but dependency (1) does not -> skipped at second check.
++			REQUIRE(respect_asym.empty());
++#endif
++		}
++	}
++}
++
++TEST_CASE("End-to-end SQL queries have deterministic pipeline dependencies under FORCE_SATURATION",
++          "[deterministic_pipeline_dependencies]") {
++	// Validates identical pipeline dependency structure and query results across threads in {1, 4, 16}
++	// for multi-way joins, UNION ALL, and materialized CTEs (DSK-START-004, DSK-START-005).
++	DuckDB db(nullptr);
++	Connection con(db);
++
++	REQUIRE_NO_FAIL(con.Query(
++	    "CREATE TABLE fact AS SELECT i AS id, i % 50 AS k1, (i * 7) % 40 AS k2, i * 3 AS v FROM range(400) r(i)"));
++	REQUIRE_NO_FAIL(con.Query("CREATE TABLE dim1 AS SELECT i AS id, i * 11 AS v FROM range(50) r(i)"));
++	REQUIRE_NO_FAIL(con.Query("CREATE TABLE dim2 AS SELECT i AS id, i * 13 AS v FROM range(40) r(i)"));
++
++	struct QueryCase {
++		string name;
++		string sql;
++		bool ordered;
++		bool expect_optional_deps;
++		bool preserve_insertion_order;
++	};
++
++	const vector<QueryCase> queries = {
++	    {"star_multi_way_join",
++	     "SELECT f.id, f.v + d1.v + d2.v AS total "
++	     "FROM fact f JOIN dim1 d1 ON f.k1 = d1.id JOIN dim2 d2 ON f.k2 = d2.id "
++	     "ORDER BY f.id",
++	     true, true, true},
++	    {"unordered_union_all_with_sinks",
++	     "SELECT k, sum(s) AS total FROM ("
++	     "  (SELECT k1 AS k, sum(v) AS s FROM fact GROUP BY k1)"
++	     "  UNION ALL"
++	     "  (SELECT id AS k, sum(v) AS s FROM dim1 GROUP BY id)"
++	     "  UNION ALL"
++	     "  (SELECT id AS k, sum(v) AS s FROM dim2 GROUP BY id)"
++	     ") u GROUP BY k ORDER BY k",
++	     true, true, false},
++	    {"materialized_cte_multi_consumer_join",
++	     "WITH shared AS MATERIALIZED ("
++	     "  SELECT id, k1, k2, v FROM fact"
++	     ") "
++	     "SELECT s1.id, s1.v + d1.v + d2.v + s2.v AS total "
++	     "FROM shared s1 "
++	     "JOIN dim1 d1 ON s1.k1 = d1.id "
++	     "JOIN dim2 d2 ON s1.k2 = d2.id "
++	     "JOIN (SELECT k1, sum(v) AS v FROM shared GROUP BY k1) s2 ON s1.k1 = s2.k1 "
++	     "ORDER BY s1.id",
++	     true, true, true},
++	};
++
++	for (const auto &qc : queries) {
++		INFO("Query: " << qc.name);
++		REQUIRE_NO_FAIL(con.Query(
++		    StringUtil::Format("SET preserve_insertion_order = %s", qc.preserve_insertion_order ? "true" : "false")));
++
++		// Independent single-node reference result under default RESPECT_PARALLELISM with threads = 1.
++		REQUIRE_NO_FAIL(con.Query("SET threads = 1"));
++		REQUIRE_NO_FAIL(con.Query("SET pipeline_dependency_mode = 'respect_parallelism'"));
++		auto ref_result = con.Query(qc.sql);
++		REQUIRE_NO_FAIL(*ref_result);
++		const auto expected_rows = CollectRows(*ref_result, !qc.ordered);
++		REQUIRE(!expected_rows.empty());
++
++		// Under FORCE_SATURATION, all thread counts in {1, 4, 16} produce identical pipeline graphs and results.
++		REQUIRE_NO_FAIL(con.Query("SET pipeline_dependency_mode = 'force_saturation'"));
++		string baseline_graph;
++		idx_t baseline_optional_deps = 0;
++
++		for (const idx_t threads : vector<idx_t> {1, 4, 16}) {
++			INFO("threads=" << threads);
++			REQUIRE_NO_FAIL(con.Query(StringUtil::Format("SET threads = %llu", threads)));
++			REQUIRE(TaskScheduler::GetScheduler(*con.context).NumberOfThreads() == threads);
++
++			auto snapshot = BuildPipelineGraphSnapshot(con, qc.sql);
++			if (qc.expect_optional_deps) {
++				REQUIRE(snapshot.optional_dependency_count > 0);
++			}
++			if (baseline_graph.empty()) {
++				baseline_graph = snapshot.canonical;
++				baseline_optional_deps = snapshot.optional_dependency_count;
++			} else {
++				REQUIRE(snapshot.canonical == baseline_graph);
++				REQUIRE(snapshot.optional_dependency_count == baseline_optional_deps);
++			}
++
++			auto actual_result = con.Query(qc.sql);
++			REQUIRE_NO_FAIL(*actual_result);
++			const auto actual_rows = CollectRows(*actual_result, !qc.ordered);
++			REQUIRE(actual_rows == expected_rows);
++		}
++
++		// Perturbing pipeline_dependency_mode back to RESPECT_PARALLELISM at high thread count (DSK-START-004):
++		// in non-DEBUG builds, small-cardinality plans drop optional dependencies and diverge from FORCE_SATURATION.
++		REQUIRE_NO_FAIL(con.Query("SET threads = 16"));
++		REQUIRE_NO_FAIL(con.Query("SET pipeline_dependency_mode = 'respect_parallelism'"));
++		auto respect_high_threads = BuildPipelineGraphSnapshot(con, qc.sql);
++#ifndef DEBUG
++		if (qc.expect_optional_deps) {
++			REQUIRE(respect_high_threads.optional_dependency_count == 0);
++			REQUIRE(respect_high_threads.canonical != baseline_graph);
++		}
++#else
++		REQUIRE(respect_high_threads.canonical == baseline_graph);
++#endif
++	}
++}
+diff --git a/test/api/test_reset.cpp b/test/api/test_reset.cpp
+index 0973a8eea18..ff4667ae3d8 100644
+--- a/test/api/test_reset.cpp
++++ b/test/api/test_reset.cpp
+@@ -104,6 +104,7 @@ OptionValueSet GetValueForOption(const string &name, const LogicalType &type) {
+ 	    {"pivot_filter_threshold", {999}},
+ 	    {"pivot_limit", {999}},
+ 	    {"partitioned_write_flush_threshold", {123}},
++	    {"pipeline_dependency_mode", {"FORCE_SATURATION"}},
+ 	    {"preserve_identifier_case", {"lowercase"}},
+ 	    {"preserve_insertion_order", {false}},
+ 	    {"profile_output", {"output.txt"}},

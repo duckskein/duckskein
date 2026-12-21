@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: yuanyuanli615-ctrl <yuanyuanli615-ctrl@users.noreply.github.com>
 Date: Mon, 12 Oct 2026 00:36:52 +0800
-Subject: [PATCH 2/2] Add a native physical plan codec
+Subject: [PATCH 04/13] Add a native physical plan codec
 
 The codec encodes the static graph of a physical plan and restores it into a
 new PhysicalPlan in another ClientContext, without binding, optimizing or
@@ -2806,7 +2806,7 @@ index c1298e6cbb8..c617603696e 100644
                                                                               GetPartitionStatsInput &input) {
  	vector<PartitionStatistics> result;
 diff --git a/src/common/settings.json b/src/common/settings.json
-index ee353c6245a..3178eac914b 100644
+index c9ba3085ede..105e5736198 100644
 --- a/src/common/settings.json
 +++ b/src/common/settings.json
 @@ -546,6 +546,14 @@
@@ -10038,7 +10038,7 @@ index ef48263c1f6..d2a19e34b13 100644
  	auto SetDeserializeCallback(window_deserialize_t callback) -> void { callbacks.deserialize = callback; }
  	auto GetSerializeCallback() const -> window_serialize_t { return callbacks.serialize; }
 diff --git a/src/include/duckdb/main/settings.hpp b/src/include/duckdb/main/settings.hpp
-index 4c640cf3b7e..eced955154a 100644
+index d103c0d673e..b196a082746 100644
 --- a/src/include/duckdb/main/settings.hpp
 +++ b/src/include/duckdb/main/settings.hpp
 @@ -936,6 +936,18 @@ struct DebugVerifyColumnBindingsSetting {
@@ -10404,7 +10404,7 @@ index b9705b01d20..ebee18ef494 100644
  }
  
 diff --git a/src/main/config.cpp b/src/main/config.cpp
-index ab302f786a9..df6d05ee35d 100644
+index 374efc32204..c293cc10335 100644
 --- a/src/main/config.cpp
 +++ b/src/main/config.cpp
 @@ -136,6 +136,7 @@ static const ConfigurationOption internal_options[] = {
@@ -10843,7 +10843,7 @@ index 83c94fd3dbe..25b66e5837a 100644
  	serializer.WritePropertyWithDefault<unique_ptr<ParsedExpression>>(100, "when_expr", when_expr);
  	serializer.WritePropertyWithDefault<unique_ptr<ParsedExpression>>(101, "then_expr", then_expr);
 diff --git a/test/api/CMakeLists.txt b/test/api/CMakeLists.txt
-index a89e01dda43..bce5b8c0e80 100644
+index c3b5f3ee449..c55ef670ae9 100644
 --- a/test/api/CMakeLists.txt
 +++ b/test/api/CMakeLists.txt
 @@ -49,6 +49,7 @@ set(TEST_API_OBJECTS
