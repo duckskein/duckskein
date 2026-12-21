@@ -2,8 +2,11 @@
 
 #include "duckdb.hpp"
 #include "duckdb/common/allocator.hpp"
+#include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/common/file_system.hpp"
+#include "duckdb/common/identifier.hpp"
 #include "duckdb/common/limits.hpp"
+#include "duckdb/common/local_file_system.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
 #include "duckdb/common/types/date.hpp"
@@ -18,6 +21,7 @@
 #include "duckdb/planner/planner.hpp"
 #include "duckdb/transaction/transaction_manager.hpp"
 #include "duckskein/execution/distributed_executor.hpp"
+#include "duckskein/execution/exchange_hub.hpp"
 #include "duckskein/interface/sql_interface.hpp"
 #include "duckskein/network/worker_rpc.hpp"
 #include "duckskein/provider/parallel_writer.hpp"
@@ -45,6 +49,7 @@
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -652,6 +657,62 @@ void WriteDummyFile(const std::filesystem::path &path, const string &content) {
 	out.write(content.data(), static_cast<std::streamsize>(content.size()));
 	out.close();
 }
+
+string ReadFileBytes(const std::filesystem::path &path) {
+	std::ifstream in(path, std::ios::binary);
+	REQUIRE(in.good());
+	std::ostringstream ss;
+	ss << in.rdbuf();
+	return ss.str();
+}
+
+// LocalFileSystem wrapper that deterministically injects MoveFile failures for promote + rollback testing (zero sleep).
+class FaultInjectingLocalFileSystem : public LocalFileSystem {
+public:
+	std::function<void(const string &source, const string &target)> on_move_file;
+
+	void MoveFile(const string &source, const string &target, optional_ptr<FileOpener> opener = nullptr) override {
+		if (on_move_file) {
+			on_move_file(source, target);
+		}
+		LocalFileSystem::MoveFile(source, target, opener);
+	}
+};
+
+// Commit adapter wrapper returning UNKNOWN from Commit and recording whether AbortBestEffort was erroneously called.
+class UnknownCommitSpyAdapter : public ParallelWriteCommitAdapter {
+public:
+	explicit UnknownCommitSpyAdapter(shared_ptr<DirectoryParquetCommitAdapter> inner_p) : inner(std::move(inner_p)) {
+	}
+
+	string BeginWrite(FileSystem &fs, const string &write_request_id, const string &target) override {
+		last_staging_dir = inner->BeginWrite(fs, write_request_id, target);
+		return last_staging_dir;
+	}
+
+	ParallelWriteCommitResult Commit(FileSystem &, const string &write_request_id, const string &target,
+	                                 const ValidatedWriteSet &) override {
+		ParallelWriteCommitResult res;
+		res.outcome = WriteOutcomeState::UNKNOWN;
+		res.write_request_id = write_request_id;
+		res.target = target;
+		res.safe_error_message = "[COMMIT_ROLLBACK_INCOMPLETE] Simulated ambiguous commit outcome";
+		return res;
+	}
+
+	WriteOutcomeRecord LookupOutcome(FileSystem &fs, const string &write_request_id, const string &target) override {
+		return inner->LookupOutcome(fs, write_request_id, target);
+	}
+
+	void AbortBestEffort(FileSystem &fs, const string &write_request_id, const string &staging_dir) override {
+		abort_called.store(true, std::memory_order_release);
+		inner->AbortBestEffort(fs, write_request_id, staging_dir);
+	}
+
+	shared_ptr<DirectoryParquetCommitAdapter> inner;
+	string last_staging_dir;
+	std::atomic<bool> abort_called {false};
+};
 
 TaskWriteManifest MakeSignedTaskManifest(const string &req_id, uint32_t worker_pos, const string &staging_ns,
                                          vector<WrittenFileEntry> entries) {
@@ -1540,7 +1601,13 @@ TEST_CASE("LakehouseManifestCommitAdapter atomic snapshots, OCC, idempotency, an
 
 	QueryExpectError(con, "SELECT * FROM duckskein_resolve_write('')", "INVALID_ARGUMENT");
 	QueryExpectError(con, "SELECT * FROM duckskein_resolve_write('../unsafe')", "WRITE_RESOLVER_NOT_FOUND");
-	QueryExpectError(con, "SELECT * FROM duckskein_resolve_write('dsk-wr-nonexistent-id')", "WRITE_RESOLVER_NOT_FOUND");
+	// With target-scoped Lakehouse resolver registered, probing an uncommitted request ID resolves cleanly to
+	// NOT_COMMITTED (C-3-5) rather than WRITE_RESOLVER_NOT_FOUND.
+	auto resolved_missing =
+	    QueryOk(con, "SELECT outcome, terminal FROM duckskein_resolve_write('dsk-wr-nonexistent-id')");
+	REQUIRE(resolved_missing->RowCount() == 1);
+	REQUIRE(Cell(*resolved_missing, 0, 0).ToString() == "NOT_COMMITTED");
+	REQUIRE(Cell(*resolved_missing, 1, 0).GetValue<bool>());
 	auto resolved_committed_direct =
 	    QueryOk(con, "SELECT outcome, terminal FROM duckskein_resolve_write('dsk-wr-lh-1')");
 	REQUIRE(Cell(*resolved_committed_direct, 0, 0).ToString() == "COMMITTED");
@@ -2174,5 +2241,1011 @@ TEST_CASE("Real 3-worker multi-process parallel Parquet writes, SHARED_SPOOL, fa
 		auto dead_out = QueryOk(con, "SELECT outcome, terminal FROM duckskein_last_write_outcome()");
 		REQUIRE(Cell(*dead_out, 0, 0).ToString() == "NOT_COMMITTED");
 		REQUIRE(Cell(*dead_out, 1, 0).GetValue<bool>());
+	}
+}
+
+//===--------------------------------------------------------------------===//
+// Level-3 Review Regression Tests: C-3-1, C-3-2, C-3-3, C-3-4a/b/c, C-3-5
+//===--------------------------------------------------------------------===//
+
+TEST_CASE("Parallel writer Level-3 review regressions: options, lifetime, rollback, paths, JSON, cold restart, and "
+          "resolver parity",
+          "[duckskein][provider][parallel_writer]") {
+	ScopedTempDir tmp("duckskein_pw_l3_unit");
+
+	SECTION("C-3-1: IsSupportedParallelParquetCopyOptions whitelist and DirectoryParquetCommitAdapter COPY_APPEND "
+	        "collision safety") {
+		case_insensitive_map_t<vector<Value>> empty_opts;
+		REQUIRE(IsSupportedParallelParquetCopyOptions(CopyOverwriteMode::COPY_ERROR_ON_CONFLICT, empty_opts));
+		REQUIRE(IsSupportedParallelParquetCopyOptions(CopyOverwriteMode::COPY_OVERWRITE, empty_opts));
+		REQUIRE(IsSupportedParallelParquetCopyOptions(CopyOverwriteMode::COPY_OVERWRITE_OR_IGNORE, empty_opts));
+		REQUIRE(!IsSupportedParallelParquetCopyOptions(CopyOverwriteMode::COPY_APPEND, empty_opts));
+
+		case_insensitive_map_t<vector<Value>> supported_opts;
+		supported_opts["FORMAT"] = {Value("parquet")};
+		supported_opts["COMPRESSION"] = {Value("zstd")};
+		supported_opts["CODEC"] = {Value("snappy")};
+		supported_opts["ROW_GROUP_SIZE"] = {Value::UBIGINT(10000)};
+		supported_opts["PER_THREAD_OUTPUT"] = {Value::BOOLEAN(true)};
+		supported_opts["OVERWRITE"] = {Value::BOOLEAN(true)};
+		supported_opts["OVERWRITE_OR_IGNORE"] = {Value::BOOLEAN(false)};
+		REQUIRE(IsSupportedParallelParquetCopyOptions(CopyOverwriteMode::COPY_OVERWRITE, supported_opts));
+
+		const vector<string> unsupported_keys = {"encryption_config", "filename_pattern", "field_ids",
+		                                         "kv_metadata",       "file_extension",   "parquet_version",
+		                                         "compression_level", "shredding",        "write_bloom_filter",
+		                                         "write_page_index",  "use_tmp_file",     "dictionary_size_limit"};
+		for (const auto &bad_key : unsupported_keys) {
+			INFO("Unsupported COPY option: " << bad_key);
+			case_insensitive_map_t<vector<Value>> opts = supported_opts;
+			opts[bad_key] = {Value("x")};
+			REQUIRE(!IsSupportedParallelParquetCopyOptions(CopyOverwriteMode::COPY_ERROR_ON_CONFLICT, opts));
+
+			identifier_map_t<vector<Value>> id_opts;
+			id_opts[Identifier(bad_key)] = {Value("x")};
+			REQUIRE(!IsSupportedParallelParquetCopyOptions(CopyOverwriteMode::COPY_ERROR_ON_CONFLICT, id_opts));
+		}
+
+		// Direct DirectoryParquetCommitAdapter::Commit under COPY_APPEND must refuse to delete a colliding file.
+		DuckDB db(nullptr);
+		Connection con(db);
+		auto &fs = FileSystem::GetFileSystem(*con.context);
+		const string target = (tmp.dir / "c31_append_direct").string();
+		std::filesystem::create_directories(target);
+		const auto existing_path = std::filesystem::path(target) / "part_0_0.parquet";
+		WriteDummyFile(existing_path, "precious_existing_append_data");
+
+		DirectoryParquetCommitAdapter append_adapter(CopyOverwriteMode::COPY_APPEND);
+		const string req_id = "dsk-wr-c31-append-collision";
+		const string staging = append_adapter.BeginWrite(fs, req_id, target);
+		const string staged_file = fs.JoinPath(staging, "part_0_0.parquet");
+		WriteDummyFile(staged_file, "new_colliding_data");
+		WrittenFileEntry e0 {0, 0, staged_file, "part_0_0.parquet", 5, 18, ComputeFileSha256Hex(fs, staged_file)};
+		const auto ws =
+		    ValidateAndSealWriteSet(req_id, target, staging, 1, {MakeSignedTaskManifest(req_id, 0, staging, {e0})});
+
+		const auto res = append_adapter.Commit(fs, req_id, target, ws);
+		REQUIRE(res.outcome == WriteOutcomeState::NOT_COMMITTED);
+		REQUIRE(res.safe_error_message.find("COPY_APPEND_CONFLICT") != string::npos);
+		REQUIRE(ReadFileBytes(existing_path) == "precious_existing_append_data");
+		append_adapter.AbortBestEffort(fs, req_id, staging);
+	}
+
+	SECTION(
+	    "C-3-2: LakehouseManifestCommitAdapter resolver survives connection/adapter destruction without clobbering") {
+		DuckDB db(nullptr);
+		LoadDuckSkeinFull(db);
+		const string wh1 = (tmp.dir / "c32_wh1").string();
+		const string wh2 = (tmp.dir / "c32_wh2").string();
+
+		{
+			Connection con1(db);
+			auto &fs1 = FileSystem::GetFileSystem(*con1.context);
+			LakehouseManifestCommitAdapter adapter1("lakehouse.table_one", wh1, 0);
+			adapter1.RegisterWithWriteCoordinator(*db.instance, fs1);
+
+			const string dir1 = adapter1.BeginWrite(fs1, "dsk-wr-c32-tbl1", "lakehouse.table_one");
+			const string f1 = fs1.JoinPath(dir1, "part_0_0.parquet");
+			WriteDummyFile(f1, "table_one_payload");
+			WrittenFileEntry e1 {0, 0, f1, "part_0_0.parquet", 7, 17, ComputeFileSha256Hex(fs1, f1)};
+			const auto ws1 = ValidateAndSealWriteSet("dsk-wr-c32-tbl1", "lakehouse.table_one", dir1, 1,
+			                                         {MakeSignedTaskManifest("dsk-wr-c32-tbl1", 0, dir1, {e1})});
+			REQUIRE(adapter1.Commit(fs1, "dsk-wr-c32-tbl1", "lakehouse.table_one", ws1).outcome ==
+			        WriteOutcomeState::COMMITTED);
+			// Both con1 (and its context FileSystem) and adapter1 are destroyed on scope exit.
+		}
+
+		{
+			Connection con_tmp(db);
+			auto &fs_tmp = FileSystem::GetFileSystem(*con_tmp.context);
+			LakehouseManifestCommitAdapter adapter2("lakehouse.table_two", wh2, 0);
+			adapter2.RegisterWithWriteCoordinator(*db.instance, fs_tmp);
+
+			const string dir2 = adapter2.BeginWrite(fs_tmp, "dsk-wr-c32-tbl2", "lakehouse.table_two");
+			const string f2 = fs_tmp.JoinPath(dir2, "part_0_0.parquet");
+			WriteDummyFile(f2, "table_two_payload");
+			WrittenFileEntry e2 {0, 0, f2, "part_0_0.parquet", 9, 17, ComputeFileSha256Hex(fs_tmp, f2)};
+			const auto ws2 = ValidateAndSealWriteSet("dsk-wr-c32-tbl2", "lakehouse.table_two", dir2, 1,
+			                                         {MakeSignedTaskManifest("dsk-wr-c32-tbl2", 0, dir2, {e2})});
+			REQUIRE(adapter2.Commit(fs_tmp, "dsk-wr-c32-tbl2", "lakehouse.table_two", ws2).outcome ==
+			        WriteOutcomeState::COMMITTED);
+		}
+
+		// Both tables must resolve cleanly on a new connection with zero UAF and zero resolver clobbering.
+		Connection con2(db);
+		auto r1 =
+		    QueryOk(con2, "SELECT write_request_id, outcome, terminal FROM duckskein_resolve_write('dsk-wr-c32-tbl1')");
+		REQUIRE(r1->RowCount() == 1);
+		REQUIRE(Cell(*r1, 0, 0).ToString() == "dsk-wr-c32-tbl1");
+		REQUIRE(Cell(*r1, 1, 0).ToString() == "COMMITTED");
+		REQUIRE(Cell(*r1, 2, 0).GetValue<bool>());
+
+		auto r2 =
+		    QueryOk(con2, "SELECT write_request_id, outcome, terminal FROM duckskein_resolve_write('dsk-wr-c32-tbl2')");
+		REQUIRE(r2->RowCount() == 1);
+		REQUIRE(Cell(*r2, 0, 0).ToString() == "dsk-wr-c32-tbl2");
+		REQUIRE(Cell(*r2, 1, 0).ToString() == "COMMITTED");
+		REQUIRE(Cell(*r2, 2, 0).GetValue<bool>());
+	}
+
+	SECTION("C-3-3: DirectoryParquetCommitAdapter backup/rollback preserves pre-existing data and reports UNKNOWN on "
+	        "failed rollback") {
+		DuckDB db(nullptr);
+		Connection con(db);
+		auto &fs = FileSystem::GetFileSystem(*con.context);
+
+		// 3a. COPY_OVERWRITE fails at receipt write (.duckskein_receipts is a regular file blocker):
+		//     both precious.parquet and part_0_0.parquet MUST be restored intact.
+		{
+			const string target = (tmp.dir / "c33_overwrite_restore").string();
+			std::filesystem::create_directories(target);
+			WriteDummyFile(std::filesystem::path(target) / "precious.parquet", "precious_v0");
+			WriteDummyFile(std::filesystem::path(target) / "part_0_0.parquet", "old_part0_v0");
+			WriteDummyFile(std::filesystem::path(target) / ".duckskein_receipts", "blocker_file");
+
+			DirectoryParquetCommitAdapter adapter(CopyOverwriteMode::COPY_OVERWRITE);
+			const string req_id = "dsk-wr-c33-ovw-fail";
+			const string staging = adapter.BeginWrite(fs, req_id, target);
+			const string s0 = fs.JoinPath(staging, "part_0_0.parquet");
+			const string s1 = fs.JoinPath(staging, "part_1_0.parquet");
+			WriteDummyFile(s0, "new_part0_v1");
+			WriteDummyFile(s1, "new_part1_v1");
+			WrittenFileEntry e0 {0, 0, s0, "part_0_0.parquet", 10, 12, ComputeFileSha256Hex(fs, s0)};
+			WrittenFileEntry e1 {0, 1, s1, "part_1_0.parquet", 10, 12, ComputeFileSha256Hex(fs, s1)};
+			const auto ws = ValidateAndSealWriteSet(
+			    req_id, target, staging, 2,
+			    {MakeSignedTaskManifest(req_id, 0, staging, {e0}), MakeSignedTaskManifest(req_id, 1, staging, {e1})});
+
+			const auto res = adapter.Commit(fs, req_id, target, ws);
+			REQUIRE(res.outcome == WriteOutcomeState::NOT_COMMITTED);
+			REQUIRE(ReadFileBytes(std::filesystem::path(target) / "precious.parquet") == "precious_v0");
+			REQUIRE(ReadFileBytes(std::filesystem::path(target) / "part_0_0.parquet") == "old_part0_v0");
+			REQUIRE(!fs.FileExists(target + "/part_1_0.parquet"));
+			REQUIRE(!fs.DirectoryExists(target + "/.duckskein_backup_" + req_id));
+			adapter.AbortBestEffort(fs, req_id, staging);
+		}
+
+		// 3b. COPY_OVERWRITE_OR_IGNORE fails mid-promotion (directory blocker at part_1_0.parquet):
+		//     pre-existing precious.parquet and colliding part_0_0.parquet MUST be restored intact.
+		{
+			const string target = (tmp.dir / "c33_ignore_restore").string();
+			std::filesystem::create_directories(target);
+			WriteDummyFile(std::filesystem::path(target) / "precious.parquet", "precious_ign");
+			WriteDummyFile(std::filesystem::path(target) / "part_0_0.parquet", "old_part0_ign");
+			WriteDummyFile(std::filesystem::path(target) / "part_1_0.parquet" / "blocker", "dir_blocker");
+
+			DirectoryParquetCommitAdapter adapter(CopyOverwriteMode::COPY_OVERWRITE_OR_IGNORE);
+			const string req_id = "dsk-wr-c33-ign-fail";
+			const string staging = adapter.BeginWrite(fs, req_id, target);
+			const string s0 = fs.JoinPath(staging, "part_0_0.parquet");
+			const string s1 = fs.JoinPath(staging, "part_1_0.parquet");
+			WriteDummyFile(s0, "new_part0_ign");
+			WriteDummyFile(s1, "new_part1_ign");
+			WrittenFileEntry e0 {0, 0, s0, "part_0_0.parquet", 10, 13, ComputeFileSha256Hex(fs, s0)};
+			WrittenFileEntry e1 {0, 1, s1, "part_1_0.parquet", 10, 13, ComputeFileSha256Hex(fs, s1)};
+			const auto ws = ValidateAndSealWriteSet(
+			    req_id, target, staging, 2,
+			    {MakeSignedTaskManifest(req_id, 0, staging, {e0}), MakeSignedTaskManifest(req_id, 1, staging, {e1})});
+
+			const auto res = adapter.Commit(fs, req_id, target, ws);
+			REQUIRE(res.outcome == WriteOutcomeState::NOT_COMMITTED);
+			REQUIRE(ReadFileBytes(std::filesystem::path(target) / "precious.parquet") == "precious_ign");
+			REQUIRE(ReadFileBytes(std::filesystem::path(target) / "part_0_0.parquet") == "old_part0_ign");
+			REQUIRE(!fs.DirectoryExists(target + "/.duckskein_backup_" + req_id));
+			adapter.AbortBestEffort(fs, req_id, staging);
+		}
+
+		// 3c. Forced rollback failure must return UNKNOWN (NOT NOT_COMMITTED) with staging & backup preserved.
+		{
+			const string target = (tmp.dir / "c33_rollback_unknown").string();
+			std::filesystem::create_directories(target);
+			WriteDummyFile(std::filesystem::path(target) / "precious.parquet", "precious_rb");
+
+			DirectoryParquetCommitAdapter adapter(CopyOverwriteMode::COPY_OVERWRITE);
+			const string req_id = "dsk-wr-c33-rb-fail";
+			const string staging = adapter.BeginWrite(fs, req_id, target);
+			const string s0 = fs.JoinPath(staging, "part_0_0.parquet");
+			const string s1 = fs.JoinPath(staging, "part_1_0.parquet");
+			WriteDummyFile(s0, "new_part0_rb");
+			WriteDummyFile(s1, "new_part1_rb");
+			WrittenFileEntry e0 {0, 0, s0, "part_0_0.parquet", 10, 12, ComputeFileSha256Hex(fs, s0)};
+			WrittenFileEntry e1 {0, 1, s1, "part_1_0.parquet", 10, 12, ComputeFileSha256Hex(fs, s1)};
+			const auto ws = ValidateAndSealWriteSet(
+			    req_id, target, staging, 2,
+			    {MakeSignedTaskManifest(req_id, 0, staging, {e0}), MakeSignedTaskManifest(req_id, 1, staging, {e1})});
+
+			FaultInjectingLocalFileSystem fault_fs;
+			fault_fs.on_move_file = [&](const string &src, const string &dst) {
+				// Fail promotion of the second shard, then fail rollback move back to staging.
+				if (src == s1) {
+					throw IOException("Injected mid-promote I/O failure on shard 1");
+				}
+				if (dst == s0) {
+					throw IOException("Injected rollback I/O failure on shard 0");
+				}
+			};
+
+			const auto res = adapter.Commit(fault_fs, req_id, target, ws);
+			REQUIRE(res.outcome == WriteOutcomeState::UNKNOWN);
+			REQUIRE(res.safe_error_message.find("COMMIT_ROLLBACK_INCOMPLETE") != string::npos);
+			REQUIRE(LakehouseManifestCommitAdapter::ToCoreSeam13Outcome(res).state == CommitOutcomeState::UNKNOWN);
+		}
+	}
+
+	SECTION("C-3-4a: Path dot-segment canonicalization blocks namespace alias and duplicate staged path bypass") {
+		REQUIRE(!IsPathStrictlyInsideNamespace("/tmp/ns/.", "/tmp/ns"));
+		REQUIRE(!IsPathStrictlyInsideNamespace("/tmp/ns/./", "/tmp/ns"));
+		REQUIRE(!IsPathStrictlyInsideNamespace("/tmp/ns/./.", "/tmp/ns"));
+		REQUIRE(IsPathStrictlyInsideNamespace("/tmp/ns/./part_0.parquet", "/tmp/ns"));
+
+		const string ns = "/tmp/ns";
+		const string sha = ComputeSha256Hex("c34a", "dot");
+		WrittenFileEntry e0 {0, 0, ns + "/part_0.parquet", "part_0_0.parquet", 5, 50, sha};
+		WrittenFileEntry e1 {0, 1, ns + "/./part_0.parquet", "part_1_0.parquet", 5, 50, sha};
+		const auto m0 = MakeSignedTaskManifest("dsk-wr-c34a", 0, ns, {e0});
+		const auto m1 = MakeSignedTaskManifest("dsk-wr-c34a", 1, ns, {e1});
+		ExpectThrowsContaining([&]() { (void)ValidateAndSealWriteSet("dsk-wr-c34a", "/tmp/out", ns, 2, {m0, m1}); },
+		                       "DUPLICATE_STAGED_FILE_PATH");
+	}
+
+	SECTION("C-3-4b: Receipt JSON unescaping, pretty-printed whitespace, and numeric trailing-garbage rejection") {
+		DuckDB db(nullptr);
+		Connection con(db);
+		auto &fs = FileSystem::GetFileSystem(*con.context);
+		const string target = (tmp.dir / "c34b_json").string();
+		DirectoryParquetCommitAdapter adapter(CopyOverwriteMode::COPY_OVERWRITE_OR_IGNORE);
+
+		// 1. Escaped control characters in content_id round-trip cleanly through FormatDirectoryReceiptJson + replay.
+		{
+			const string req_id = "dsk-wr-c34b-esc";
+			const string staging = adapter.BeginWrite(fs, req_id, target);
+			const string p0 = fs.JoinPath(staging, "part_0_0.parquet");
+			WriteDummyFile(p0, "esc_body");
+			WrittenFileEntry e0 {0, 0, p0, "part_0_0.parquet", 11, 8, ComputeFileSha256Hex(fs, p0)};
+			ValidatedWriteSet ws =
+			    ValidateAndSealWriteSet(req_id, target, staging, 1, {MakeSignedTaskManifest(req_id, 0, staging, {e0})});
+			ws.content_id = string("a\nb\rc\td\be\ff\x01z", 13);
+
+			const auto first = adapter.Commit(fs, req_id, target, ws);
+			REQUIRE(first.outcome == WriteOutcomeState::COMMITTED);
+			const auto replay = adapter.Commit(fs, req_id, target, ws);
+			REQUIRE(replay.outcome == WriteOutcomeState::COMMITTED);
+			REQUIRE(replay.affected_rows == 11);
+		}
+
+		// 2. Pretty-printed receipt JSON with whitespace/newlines around ':' parses all fields accurately.
+		{
+			const string req_id = "dsk-wr-c34b-pretty";
+			ValidatedWriteSet ws;
+			ws.write_request_id = req_id;
+			ws.target = target;
+			ws.total_rows = 10;
+			ws.total_bytes = 20;
+			ws.content_id = "pretty_content_id_123";
+
+			const string pretty_json = "{\n"
+			                           "  \"write_request_id\" : \"" +
+			                           req_id +
+			                           "\",\n"
+			                           "  \"outcome\" : \"COMMITTED\",\n"
+			                           "  \"content_id\" : \n    \"pretty_content_id_123\",\n"
+			                           "  \"affected_rows\" : 77,\n"
+			                           "  \"committed_files\" : 3,\n"
+			                           "  \"committed_bytes\" : 999\n"
+			                           "}\n";
+			WriteDummyFile(DirectoryParquetCommitAdapter::BuildReceiptPath(target, req_id), pretty_json);
+
+			const auto replay = adapter.Commit(fs, req_id, target, ws);
+			REQUIRE(replay.outcome == WriteOutcomeState::COMMITTED);
+			REQUIRE(replay.affected_rows == 77);
+			REQUIRE(replay.committed_files == 3);
+			REQUIRE(replay.committed_bytes == 999);
+		}
+
+		// 3. Trailing garbage on numeric fields (42corrupt) MUST be rejected by u64 parser rather than parsed as 42.
+		{
+			const string req_id = "dsk-wr-c34b-garbage";
+			ValidatedWriteSet ws;
+			ws.write_request_id = req_id;
+			ws.target = target;
+			ws.total_rows = 30;
+			ws.total_bytes = 400;
+			ws.files.resize(2);
+			ws.content_id = "garbage_u64_cid";
+
+			const string garbage_json =
+			    "{\"content_id\":\"garbage_u64_cid\",\"affected_rows\":42corrupt,\"committed_files\":9bad,"
+			    "\"committed_bytes\":123xyz}";
+			WriteDummyFile(DirectoryParquetCommitAdapter::BuildReceiptPath(target, req_id), garbage_json);
+
+			const auto replay = adapter.Commit(fs, req_id, target, ws);
+			REQUIRE(replay.outcome == WriteOutcomeState::COMMITTED);
+			REQUIRE(replay.affected_rows == 30);
+			REQUIRE(replay.committed_files == 2);
+			REQUIRE(replay.committed_bytes == 400);
+		}
+
+		// 4. Escaped quotes/slashes, multi-byte \uXXXX UTF-8 (lowercase/uppercase hex), escaped key token skipping,
+		//    and rejection of malformed JSON string escapes (lone surrogate, truncated \u, bad hex, raw control char).
+		{
+			const string req_id = "dsk-wr-c34b-unicode";
+			ValidatedWriteSet ws;
+			ws.write_request_id = req_id;
+			ws.target = target;
+			ws.total_rows = 5;
+			ws.total_bytes = 50;
+			// Expected unescaped string: q"b\s/ + U+00A9 (0xC2 0xA9) + U+20AC (0xE2 0x82 0xAC)
+			ws.content_id = "q\"b\\s/\xC2\xA9\xE2\x82\xAC";
+			const string unicode_json = "{\"note\":\"ignored \\\"content_id\\\": \\\"fake\\\"\","
+			                            "\"content_id\":\"q\\\"b\\\\s\\/\\u00a9\\u20AC\","
+			                            "\"affected_rows\":5,\"committed_files\":1,\"committed_bytes\":50}";
+			WriteDummyFile(DirectoryParquetCommitAdapter::BuildReceiptPath(target, req_id), unicode_json);
+			const auto replay = adapter.Commit(fs, req_id, target, ws);
+			REQUIRE(replay.outcome == WriteOutcomeState::COMMITTED);
+			REQUIRE(replay.affected_rows == 5);
+
+			// Malformed JSON escapes must fail string parsing cleanly (returning IDEMPOTENCY_REQUEST_CONFLICT).
+			const vector<string> bad_jsons = {
+			    "{\"content_id\":\"\\uD800\"}",       // lone UTF-16 surrogate
+			    "{\"content_id\":\"\\u12\"}",         // truncated \uXXXX
+			    "{\"content_id\":\"\\u123G\"}",       // invalid hex digit
+			    "{\"content_id\":\"\\q\"}",           // unknown escape letter
+			    string("{\"content_id\":\"a\x01\"}"), // unescaped control byte
+			    "{\"content_id\":\"abc\\",            // truncated trailing backslash
+			};
+			for (idx_t i = 0; i < bad_jsons.size(); i++) {
+				const string bad_id = "dsk-wr-c34b-bad-" + std::to_string(i);
+				ValidatedWriteSet bad_ws;
+				bad_ws.write_request_id = bad_id;
+				bad_ws.target = target;
+				bad_ws.content_id = "valid_cid";
+				WriteDummyFile(DirectoryParquetCommitAdapter::BuildReceiptPath(target, bad_id), bad_jsons[i]);
+				const auto bad_res = adapter.Commit(fs, bad_id, target, bad_ws);
+				REQUIRE(bad_res.outcome == WriteOutcomeState::NOT_COMMITTED);
+				REQUIRE(bad_res.safe_error_message.find("IDEMPOTENCY_REQUEST_CONFLICT") != string::npos);
+			}
+		}
+	}
+
+	SECTION("C-3-4c: LakehouseManifestCommitAdapter cold restart idempotency, OCC, and receipt-less v1.json recovery") {
+		DuckDB db(nullptr);
+		Connection con(db);
+		auto &fs = FileSystem::GetFileSystem(*con.context);
+		const string warehouse = (tmp.dir / "c34c_cold_wh").string();
+		const string table_id = "lakehouse.cold_orders";
+
+		auto make_set = [&](LakehouseManifestCommitAdapter &ad, const string &req_id,
+		                    const string &body) -> ValidatedWriteSet {
+			const string dir = ad.BeginWrite(fs, req_id, table_id);
+			const string f0 = fs.JoinPath(dir, "part_0_0.parquet");
+			WriteDummyFile(f0, body);
+			WrittenFileEntry e0 {0, 0, f0, "part_0_0.parquet", 25, body.size(), ComputeFileSha256Hex(fs, f0)};
+			return ValidateAndSealWriteSet(req_id, table_id, dir, 1, {MakeSignedTaskManifest(req_id, 0, dir, {e0})});
+		};
+
+		ValidatedWriteSet ws1;
+		{
+			LakehouseManifestCommitAdapter adapter1(table_id, warehouse, 0);
+			ws1 = make_set(adapter1, "dsk-wr-cold-1", "cold_snap_v1");
+			const auto r1 = adapter1.Commit(fs, "dsk-wr-cold-1", table_id, ws1);
+			REQUIRE(r1.outcome == WriteOutcomeState::COMMITTED);
+			REQUIRE(r1.committed_version == 1);
+			REQUIRE(fs.FileExists(warehouse + "/metadata/v1.json"));
+			REQUIRE(fs.FileExists(warehouse + "/metadata/receipt_dsk-wr-cold-1.json"));
+		}
+
+		// Cold adapter 2 over same warehouse: replay idempotency, conflict detection, and OCC against durable v1.json.
+		{
+			LakehouseManifestCommitAdapter adapter2(table_id, warehouse, 0);
+
+			const auto replay_ok = adapter2.Commit(fs, "dsk-wr-cold-1", table_id, ws1);
+			REQUIRE(replay_ok.outcome == WriteOutcomeState::COMMITTED);
+			REQUIRE(replay_ok.committed_version == 1);
+			REQUIRE(!fs.FileExists(warehouse + "/metadata/v2.json"));
+
+			ValidatedWriteSet ws1_diff = ws1;
+			ws1_diff.content_id = string(64, 'c');
+			const auto replay_conflict = adapter2.Commit(fs, "dsk-wr-cold-1", table_id, ws1_diff);
+			REQUIRE(replay_conflict.outcome == WriteOutcomeState::NOT_COMMITTED);
+			REQUIRE(replay_conflict.safe_error_message.find("IDEMPOTENCY_REQUEST_CONFLICT") != string::npos);
+			REQUIRE(!fs.FileExists(warehouse + "/metadata/v2.json"));
+
+			// Stale expected_base_version = 0 must fail OCC against durable v1.
+			adapter2.SetExpectedBaseVersion(0);
+			const auto ws2 = make_set(adapter2, "dsk-wr-cold-2", "cold_snap_v2");
+			const auto occ_fail = adapter2.Commit(fs, "dsk-wr-cold-2", table_id, ws2);
+			REQUIRE(occ_fail.outcome == WriteOutcomeState::NOT_COMMITTED);
+			REQUIRE(occ_fail.safe_error_message.find("OCC_VERSION_CONFLICT") != string::npos);
+			REQUIRE(!fs.FileExists(warehouse + "/metadata/v2.json"));
+
+			// Matching expected_base_version = 1 advances cleanly to v2.json.
+			adapter2.SetExpectedBaseVersion(1);
+			const auto r2 = adapter2.Commit(fs, "dsk-wr-cold-2", table_id, ws2);
+			REQUIRE(r2.outcome == WriteOutcomeState::COMMITTED);
+			REQUIRE(r2.committed_version == 2);
+			REQUIRE(fs.FileExists(warehouse + "/metadata/v2.json"));
+		}
+
+		// Delete metadata/receipt_dsk-wr-cold-1.json while metadata/v1.json remains on disk:
+		// cold LookupOutcome AND cold replay Commit MUST still resolve to COMMITTED@v1 with no v3.json!
+		fs.TryRemoveFile(warehouse + "/metadata/receipt_dsk-wr-cold-1.json");
+		REQUIRE(!fs.FileExists(warehouse + "/metadata/receipt_dsk-wr-cold-1.json"));
+		REQUIRE(fs.FileExists(warehouse + "/metadata/v1.json"));
+		{
+			LakehouseManifestCommitAdapter adapter3(table_id, warehouse, 0);
+			const auto lookup = adapter3.LookupOutcome(fs, "dsk-wr-cold-1", table_id);
+			REQUIRE(lookup.outcome == WriteOutcomeState::COMMITTED);
+			REQUIRE(lookup.terminal);
+
+			const auto replay_no_rcpt = adapter3.Commit(fs, "dsk-wr-cold-1", table_id, ws1);
+			REQUIRE(replay_no_rcpt.outcome == WriteOutcomeState::COMMITTED);
+			REQUIRE(replay_no_rcpt.committed_version == 1);
+			REQUIRE(!fs.FileExists(warehouse + "/metadata/v3.json"));
+		}
+	}
+
+	SECTION("C-3-5: Fresh-instance target-scoped resolution, SetWriteResolver parity, and non-canonical outcome "
+	        "timeline") {
+		const string dir_target = (tmp.dir / "c35_dir_target").string();
+		const string lh_wh = (tmp.dir / "c35_lh_wh").string();
+
+		// Commit durable receipts on a first DatabaseInstance, then destroy it completely.
+		{
+			DuckDB writer_db(nullptr);
+			Connection wcon(writer_db);
+			auto &wfs = FileSystem::GetFileSystem(*wcon.context);
+
+			DirectoryParquetCommitAdapter dir_ad(CopyOverwriteMode::COPY_OVERWRITE_OR_IGNORE);
+			const string stg = dir_ad.BeginWrite(wfs, "dsk-wr-c35-dir", dir_target);
+			const string fp = wfs.JoinPath(stg, "part_0_0.parquet");
+			WriteDummyFile(fp, "dir_payload");
+			WrittenFileEntry e0 {0, 0, fp, "part_0_0.parquet", 4, 11, ComputeFileSha256Hex(wfs, fp)};
+			const auto dws = ValidateAndSealWriteSet("dsk-wr-c35-dir", dir_target, stg, 1,
+			                                         {MakeSignedTaskManifest("dsk-wr-c35-dir", 0, stg, {e0})});
+			REQUIRE(dir_ad.Commit(wfs, "dsk-wr-c35-dir", dir_target, dws).outcome == WriteOutcomeState::COMMITTED);
+
+			LakehouseManifestCommitAdapter lh_ad("lakehouse.c35_tbl", lh_wh, 0);
+			const string ldir = lh_ad.BeginWrite(wfs, "dsk-wr-c35-lh", "lakehouse.c35_tbl");
+			const string lfp = wfs.JoinPath(ldir, "part_0_0.parquet");
+			WriteDummyFile(lfp, "lh_payload");
+			WrittenFileEntry le0 {0, 0, lfp, "part_0_0.parquet", 6, 10, ComputeFileSha256Hex(wfs, lfp)};
+			const auto lws = ValidateAndSealWriteSet("dsk-wr-c35-lh", "lakehouse.c35_tbl", ldir, 1,
+			                                         {MakeSignedTaskManifest("dsk-wr-c35-lh", 0, ldir, {le0})});
+			REQUIRE(lh_ad.Commit(wfs, "dsk-wr-c35-lh", "lakehouse.c35_tbl", lws).outcome ==
+			        WriteOutcomeState::COMMITTED);
+		}
+
+		// Fresh DatabaseInstance with NO resolvers throws WRITE_RESOLVER_NOT_FOUND.
+		{
+			DuckDB empty_db(nullptr);
+			LoadDuckSkeinFull(empty_db);
+			Connection empty_con(empty_db);
+			QueryExpectError(empty_con, "SELECT * FROM duckskein_resolve_write('dsk-wr-c35-dir')",
+			                 "WRITE_RESOLVER_NOT_FOUND");
+		}
+
+		// Fresh DatabaseInstance with ONLY target-scoped resolvers resolves both IDs cleanly without
+		// WRITE_RESOLVER_NOT_FOUND.
+		{
+			DuckDB fresh_db(nullptr);
+			LoadDuckSkeinFull(fresh_db);
+			Connection fresh_con(fresh_db);
+			auto &fresh_fs = FileSystem::GetFileSystem(*fresh_con.context);
+			auto fresh_wc = WriteCoordinator::Get(*fresh_db.instance);
+			auto fresh_state = GetDatabaseState(*fresh_db.instance);
+
+			auto dir_adapter =
+			    make_shared_ptr<DirectoryParquetCommitAdapter>(CopyOverwriteMode::COPY_OVERWRITE_OR_IGNORE);
+			DatabaseInstance *fresh_db_ptr = fresh_db.instance.get();
+			fresh_wc->RegisterResolver(dir_target, [dir_adapter, dir_target, fresh_db_ptr](const string &req_id) {
+				auto &resolve_fs = FileSystem::GetFileSystem(*fresh_db_ptr);
+				return dir_adapter->LookupOutcome(resolve_fs, req_id, dir_target);
+			});
+
+			LakehouseManifestCommitAdapter lh_cold("lakehouse.c35_tbl", lh_wh, 0);
+			lh_cold.RegisterWithWriteCoordinator(*fresh_db.instance, fresh_fs);
+
+			auto sql_dir =
+			    QueryOk(fresh_con, "SELECT outcome, terminal FROM duckskein_resolve_write('dsk-wr-c35-dir')");
+			REQUIRE(Cell(*sql_dir, 0, 0).ToString() == "COMMITTED");
+			REQUIRE(Cell(*sql_dir, 1, 0).GetValue<bool>());
+			REQUIRE(fresh_state->ResolveWrite("dsk-wr-c35-dir").outcome == "COMMITTED");
+
+			auto sql_lh = QueryOk(fresh_con, "SELECT outcome, terminal FROM duckskein_resolve_write('dsk-wr-c35-lh')");
+			REQUIRE(Cell(*sql_lh, 0, 0).ToString() == "COMMITTED");
+			REQUIRE(Cell(*sql_lh, 1, 0).GetValue<bool>());
+			REQUIRE(fresh_state->ResolveWrite("dsk-wr-c35-lh").outcome == "COMMITTED");
+
+			// SetWriteResolver parity between C++ db_state->ResolveWrite and SQL duckskein_resolve_write.
+			fresh_state->SetWriteResolver([](const string &req_id, WriteOutcomeRow &out) {
+				if (req_id == "dsk-wr-custom-parity") {
+					out.write_request_id = req_id;
+					out.target = "custom.catalog.tbl";
+					out.outcome = "COMMITTED";
+					out.terminal = true;
+					out.safe_error_message = "resolved via custom hook";
+					return true;
+				}
+				return false;
+			});
+			const auto cpp_res = fresh_state->ResolveWrite("dsk-wr-custom-parity");
+			auto sql_res = QueryOk(fresh_con, "SELECT write_request_id, target, outcome, terminal, safe_error_message "
+			                                  "FROM duckskein_resolve_write('dsk-wr-custom-parity')");
+			REQUIRE(sql_res->RowCount() == 1);
+			REQUIRE(Cell(*sql_res, 0, 0).ToString() == cpp_res.write_request_id);
+			REQUIRE(Cell(*sql_res, 1, 0).ToString() == cpp_res.target);
+			REQUIRE(Cell(*sql_res, 2, 0).ToString() == cpp_res.outcome);
+			REQUIRE(Cell(*sql_res, 3, 0).GetValue<bool>() == cpp_res.terminal);
+			REQUIRE(Cell(*sql_res, 4, 0).ToString() == cpp_res.safe_error_message);
+
+			// Newer non-canonical RecordWriteOutcome must NOT be shadowed by an older canonical outcome.
+			WriteOutcomeRow older_canon;
+			older_canon.write_request_id = "dsk-wr-older-canon";
+			older_canon.target = "tbl_old";
+			older_canon.outcome = "COMMITTED";
+			older_canon.terminal = true;
+			fresh_state->RecordWriteOutcome(*fresh_con.context, older_canon);
+
+			WriteOutcomeRow newer_noncanon;
+			newer_noncanon.write_request_id = "dsk-wr-newer-noncanon";
+			newer_noncanon.target = "tbl_new";
+			newer_noncanon.outcome = "CUSTOM_IN_FLIGHT";
+			newer_noncanon.terminal = false;
+			newer_noncanon.safe_error_message = "still pending";
+			fresh_state->RecordWriteOutcome(*fresh_con.context, newer_noncanon);
+
+			WriteOutcomeRow last_cpp;
+			REQUIRE(fresh_state->GetLastWriteOutcome(*fresh_con.context, last_cpp));
+			REQUIRE(last_cpp.write_request_id == "dsk-wr-newer-noncanon");
+			REQUIRE(last_cpp.outcome == "CUSTOM_IN_FLIGHT");
+			REQUIRE(!last_cpp.terminal);
+
+			auto last_sql =
+			    QueryOk(fresh_con, "SELECT write_request_id, outcome, terminal FROM duckskein_last_write_outcome()");
+			REQUIRE(last_sql->RowCount() == 1);
+			REQUIRE(Cell(*last_sql, 0, 0).ToString() == "dsk-wr-newer-noncanon");
+			REQUIRE(Cell(*last_sql, 1, 0).ToString() == "CUSTOM_IN_FLIGHT");
+			REQUIRE(!Cell(*last_sql, 2, 0).GetValue<bool>());
+		}
+	}
+}
+
+//===--------------------------------------------------------------------===//
+// Level-3 Review Cluster Regressions: C-3-1 SQL Decline, C-3-3 UNKNOWN Staging,
+// C-1-7 Remote Hub Cleanup, and C-3-6 Live Cancellation (ZERO sleep!)
+//===--------------------------------------------------------------------===//
+
+TEST_CASE("Cluster Level-3 regressions: COPY option decline, remote hub cleanup, UNKNOWN staging, and live "
+          "cancellation",
+          "[duckskein][cluster][parallel_writer]") {
+	ScopedTempDir tmp("duckskein_pw_l3_cluster");
+	const auto input_dir = tmp.dir / "input";
+	const auto heavy_dir = tmp.dir / "heavy";
+	const auto spool_dir = tmp.dir / "spool";
+	std::filesystem::create_directories(input_dir);
+	std::filesystem::create_directories(heavy_dir);
+	std::filesystem::create_directories(spool_dir);
+
+	// Build deterministic input Parquet shards using a plain single-node reference DuckDB instance.
+	DuckDB ref_db(nullptr);
+	Connection ref_con(ref_db);
+	if (!ref_db.ExtensionIsLoaded("parquet")) {
+		(void)ref_con.Query("LOAD parquet");
+	}
+	for (int f = 0; f < 4; f++) {
+		const int start_id = f * 50 + 1;
+		const int end_id = (f + 1) * 50;
+		const string fpath = (input_dir / ("items_" + std::to_string(f) + ".parquet")).string();
+		QueryOk(ref_con, "COPY (SELECT i::BIGINT AS l_orderkey, "
+		                 "CASE (i % 4) WHEN 0 THEN 'A' WHEN 1 THEN 'B' WHEN 2 THEN 'C' ELSE 'D' END AS l_returnflag, "
+		                 "(i * 2)::BIGINT AS l_amount FROM range(" +
+		                     std::to_string(start_id) + ", " + std::to_string(end_id + 1) + ") t(i)) TO '" +
+		                     EscapeSqlLiteral(fpath) + "' (FORMAT PARQUET)");
+	}
+	// Heavy self-join inputs for live cancellation tests: 20,000 rows per file with shared join key k=1
+	// (40,000 x 40,000 = 1.6B join pairs filtered to 0 rows -> long-running unless cancelled, interrupts in ms).
+	for (int f = 0; f < 2; f++) {
+		const int start_id = f * 20000 + 1;
+		const int end_id = (f + 1) * 20000;
+		const string fpath = (heavy_dir / ("heavy_" + std::to_string(f) + ".parquet")).string();
+		QueryOk(ref_con, "COPY (SELECT i::BIGINT AS id, 1::INTEGER AS k FROM range(" + std::to_string(start_id) + ", " +
+		                     std::to_string(end_id + 1) + ") t(i)) TO '" + EscapeSqlLiteral(fpath) +
+		                     "' (FORMAT PARQUET)");
+	}
+
+	// Start 2 real in-process nodes over loopback TCP so we can directly inspect remote QueryExchangeHub state and
+	// synchronize live cancellation without any sleep calls.
+	const auto ports = PickFreeLoopbackPorts(2);
+	const string coord_ep = "127.0.0.1:" + std::to_string(ports[0]);
+	const string worker_ep = "127.0.0.1:" + std::to_string(ports[1]);
+
+	DuckDB worker_db(nullptr);
+	LoadDuckSkeinFull(worker_db);
+	Connection worker_con(worker_db);
+	QueryOk(worker_con, "CALL duckskein_start_worker('" + EscapeSqlLiteral(worker_ep) + "')");
+	auto worker_hub = QueryExchangeHub::Get(*worker_db.instance);
+
+	DuckDB coord_db(nullptr);
+	LoadDuckSkeinFull(coord_db);
+	Connection con(coord_db);
+	auto &fs = FileSystem::GetFileSystem(*con.context);
+	auto coord_hub = QueryExchangeHub::Get(*coord_db.instance);
+	auto db_state = GetDatabaseState(*coord_db.instance);
+
+	QueryOk(con, "CALL duckskein_start_worker('" + EscapeSqlLiteral(coord_ep) + "')");
+	QueryOk(con, "CALL duckskein_create_cluster('pw2')");
+	QueryOk(con, "CALL duckskein_add_worker('pw2', '" + EscapeSqlLiteral(worker_ep) + "')");
+	QueryOk(con, "SET duckskein_cluster = 'pw2'");
+	QueryOk(con, "SET duckskein_execution = 'force'");
+
+	const string input_glob = (input_dir / "*.parquet").string();
+	const string heavy_glob = (heavy_dir / "*.parquet").string();
+
+	auto assert_hubs_clean = [&]() {
+		REQUIRE(worker_hub->ActiveChannelCount() == 0);
+		REQUIRE(worker_hub->ActiveRuntimeFilterCount() == 0);
+		REQUIRE(worker_hub->CancelledQueryCount() == 0);
+		REQUIRE(worker_hub->ActiveCancelCallbackCount() == 0);
+		REQUIRE(coord_hub->ActiveChannelCount() == 0);
+		REQUIRE(coord_hub->ActiveRuntimeFilterCount() == 0);
+		REQUIRE(coord_hub->CancelledQueryCount() == 0);
+		REQUIRE(coord_hub->ActiveCancelCallbackCount() == 0);
+	};
+
+	// 1. C-3-1: APPEND TRUE and every unsupported Parquet COPY option decline cleanly back to native DuckDB.
+	{
+		// 1a. APPEND TRUE executed twice preserves ALL rows from BOTH runs (zero silent overwrite).
+		const string out_append = (tmp.dir / "c31_sql_append").string();
+		const string run1_sql = "SELECT l_orderkey, l_returnflag FROM read_parquet('" + EscapeSqlLiteral(input_glob) +
+		                        "') WHERE l_orderkey <= 100";
+		const string run2_sql = "SELECT l_orderkey, l_returnflag FROM read_parquet('" + EscapeSqlLiteral(input_glob) +
+		                        "') WHERE l_orderkey > 100";
+		QueryOk(con, "COPY (" + run1_sql + ") TO '" + EscapeSqlLiteral(out_append) +
+		                 "' (FORMAT PARQUET, PER_THREAD_OUTPUT true, APPEND true)");
+		QueryOk(con, "COPY (" + run2_sql + ") TO '" + EscapeSqlLiteral(out_append) +
+		                 "' (FORMAT PARQUET, PER_THREAD_OUTPUT true, APPEND true)");
+		REQUIRE(!fs.DirectoryExists(out_append + "/.duckskein_receipts"));
+		REQUIRE(!fs.DirectoryExists(out_append + "/.duckskein_staging"));
+		auto expected_all = QueryOk(ref_con, "SELECT l_orderkey, l_returnflag FROM read_parquet('" +
+		                                         EscapeSqlLiteral(input_glob) + "') ORDER BY l_orderkey");
+		auto actual_append =
+		    QueryOk(ref_con, "SELECT l_orderkey, l_returnflag FROM read_parquet('" +
+		                         EscapeSqlLiteral(out_append + "/*.parquet") + "') ORDER BY l_orderkey");
+		AssertResultsBitExact(*expected_all, *actual_append, "C-3-1 APPEND TRUE preserves both runs");
+
+		// 1b. ENCRYPTION_CONFIG declines to native DuckDB and writes real encrypted PARE files (NOT plaintext PAR1).
+		const string out_enc = (tmp.dir / "c31_sql_encrypted").string();
+		QueryOk(con, "SET force_mbedtls_unsafe = 'true'");
+		QueryOk(con, "PRAGMA add_parquet_key('c31_k128', '0123456789112345')");
+		QueryOk(ref_con, "PRAGMA add_parquet_key('c31_k128', '0123456789112345')");
+		QueryOk(con, "COPY (" + run1_sql + ") TO '" + EscapeSqlLiteral(out_enc) +
+		                 "' (FORMAT PARQUET, PER_THREAD_OUTPUT true, ENCRYPTION_CONFIG {footer_key: 'c31_k128'})");
+		QueryOk(con, "SET force_mbedtls_unsafe = 'false'");
+		REQUIRE(!fs.DirectoryExists(out_enc + "/.duckskein_receipts"));
+		idx_t enc_files = 0;
+		for (const auto &entry : std::filesystem::directory_iterator(out_enc)) {
+			if (entry.is_regular_file() &&
+			    StringUtil::EndsWith(StringUtil::Lower(entry.path().filename().string()), ".parquet")) {
+				const string bytes = ReadFileBytes(entry.path());
+				REQUIRE(bytes.size() >= 4);
+				// Encrypted Parquet footer magic must be "PARE", strictly never plaintext "PAR1".
+				REQUIRE(bytes.substr(0, 4) == "PARE");
+				enc_files++;
+			}
+		}
+		REQUIRE(enc_files >= 1);
+		auto expected_run1 = QueryOk(ref_con, run1_sql + " ORDER BY l_orderkey");
+		auto actual_enc = QueryOk(ref_con, "SELECT l_orderkey, l_returnflag FROM read_parquet('" +
+		                                       EscapeSqlLiteral(out_enc + "/*.parquet") +
+		                                       "', encryption_config={footer_key: 'c31_k128'}) ORDER BY l_orderkey");
+		AssertResultsBitExact(*expected_run1, *actual_enc, "C-3-1 ENCRYPTION_CONFIG encrypted round-trip");
+
+		// 1c. FILENAME_PATTERN declines cleanly and honors custom filename prefix.
+		const string out_pat = (tmp.dir / "c31_sql_pattern").string();
+		QueryOk(con, "COPY (" + run1_sql + ") TO '" + EscapeSqlLiteral(out_pat) +
+		                 "' (FORMAT PARQUET, PER_THREAD_OUTPUT true, FILENAME_PATTERN 'custom_pat_{i}')");
+		REQUIRE(!fs.DirectoryExists(out_pat + "/.duckskein_receipts"));
+		idx_t pat_files = 0;
+		for (const auto &entry : std::filesystem::directory_iterator(out_pat)) {
+			if (entry.is_regular_file()) {
+				const string fname = entry.path().filename().string();
+				REQUIRE(StringUtil::StartsWith(fname, "custom_pat_"));
+				pat_files++;
+			}
+		}
+		REQUIRE(pat_files >= 1);
+
+		// 1d. FIELD_IDS declines cleanly and preserves custom Parquet field IDs.
+		const string out_fids = (tmp.dir / "c31_sql_field_ids").string();
+		QueryOk(con, "COPY (" + run1_sql + ") TO '" + EscapeSqlLiteral(out_fids) +
+		                 "' (FORMAT PARQUET, PER_THREAD_OUTPUT true, FIELD_IDS {l_orderkey: 101, l_returnflag: 102})");
+		REQUIRE(!fs.DirectoryExists(out_fids + "/.duckskein_receipts"));
+		auto fids_res = QueryOk(ref_con, "SELECT DISTINCT name, field_id FROM parquet_schema('" +
+		                                     EscapeSqlLiteral(out_fids + "/*.parquet") +
+		                                     "') WHERE field_id IS NOT NULL ORDER BY field_id");
+		REQUIRE(fids_res->RowCount() == 2);
+		REQUIRE(Cell(*fids_res, 0, 0).ToString() == "l_orderkey");
+		REQUIRE(Cell(*fids_res, 1, 0).GetValue<int64_t>() == 101);
+		REQUIRE(Cell(*fids_res, 0, 1).ToString() == "l_returnflag");
+		REQUIRE(Cell(*fids_res, 1, 1).GetValue<int64_t>() == 102);
+
+		// 1e. KV_METADATA declines cleanly and preserves custom Parquet key-value metadata.
+		const string out_kv = (tmp.dir / "c31_sql_kv").string();
+		QueryOk(con, "COPY (" + run1_sql + ") TO '" + EscapeSqlLiteral(out_kv) +
+		                 "' (FORMAT PARQUET, PER_THREAD_OUTPUT true, KV_METADATA {dsk_owner: 'kv_preserved'})");
+		REQUIRE(!fs.DirectoryExists(out_kv + "/.duckskein_receipts"));
+		auto kv_res =
+		    QueryOk(ref_con, "SELECT DISTINCT key::VARCHAR, value::VARCHAR FROM parquet_kv_metadata('" +
+		                         EscapeSqlLiteral(out_kv + "/*.parquet") + "') WHERE key::VARCHAR = 'dsk_owner'");
+		REQUIRE(kv_res->RowCount() == 1);
+		REQUIRE(Cell(*kv_res, 1, 0).ToString() == "kv_preserved");
+
+		// 1f. FILE_EXTENSION declines cleanly and writes custom extension.
+		const string out_ext = (tmp.dir / "c31_sql_ext").string();
+		QueryOk(con, "COPY (" + run1_sql + ") TO '" + EscapeSqlLiteral(out_ext) +
+		                 "' (FORMAT PARQUET, PER_THREAD_OUTPUT true, FILE_EXTENSION 'pq')");
+		REQUIRE(!fs.DirectoryExists(out_ext + "/.duckskein_receipts"));
+		REQUIRE(CountParquetFilesTopLevel(out_ext) == 0);
+		auto ext_actual = QueryOk(ref_con, "SELECT l_orderkey, l_returnflag FROM read_parquet('" +
+		                                       EscapeSqlLiteral(out_ext + "/*.pq") + "') ORDER BY l_orderkey");
+		AssertResultsBitExact(*expected_run1, *ext_actual, "C-3-1 FILE_EXTENSION custom .pq");
+
+		// 1g. PARQUET_VERSION 'V2' and COMPRESSION_LEVEL decline cleanly back to native DuckDB.
+		const string out_v2 = (tmp.dir / "c31_sql_v2").string();
+		QueryOk(con, "COPY (" + run1_sql + ") TO '" + EscapeSqlLiteral(out_v2) +
+		                 "' (FORMAT PARQUET, PER_THREAD_OUTPUT true, PARQUET_VERSION 'V2')");
+		REQUIRE(!fs.DirectoryExists(out_v2 + "/.duckskein_receipts"));
+		auto v2_actual = QueryOk(ref_con, "SELECT l_orderkey, l_returnflag FROM read_parquet('" +
+		                                      EscapeSqlLiteral(out_v2 + "/*.parquet") + "') ORDER BY l_orderkey");
+		AssertResultsBitExact(*expected_run1, *v2_actual, "C-3-1 PARQUET_VERSION V2");
+
+		const string out_clvl = (tmp.dir / "c31_sql_comp_level").string();
+		QueryOk(con, "COPY (" + run1_sql + ") TO '" + EscapeSqlLiteral(out_clvl) +
+		                 "' (FORMAT PARQUET, PER_THREAD_OUTPUT true, COMPRESSION 'zstd', COMPRESSION_LEVEL 3)");
+		REQUIRE(!fs.DirectoryExists(out_clvl + "/.duckskein_receipts"));
+		auto clvl_actual = QueryOk(ref_con, "SELECT l_orderkey, l_returnflag FROM read_parquet('" +
+		                                        EscapeSqlLiteral(out_clvl + "/*.parquet") + "') ORDER BY l_orderkey");
+		AssertResultsBitExact(*expected_run1, *clvl_actual, "C-3-1 COMPRESSION_LEVEL 3");
+	}
+
+	// 2. C-1-7: Multi-stage distributed parallel Parquet COPY cleans up remote worker QueryExchangeHub completely.
+	{
+		const string out_clean = (tmp.dir / "c17_parallel_write_clean").string();
+		const string agg_sql = "SELECT l_returnflag, count(*) AS cnt, sum(l_amount) AS total FROM read_parquet('" +
+		                       EscapeSqlLiteral(input_glob) + "') GROUP BY ALL";
+		auto copy_res = QueryOk(con, "COPY (" + agg_sql + ") TO '" + EscapeSqlLiteral(out_clean) +
+		                                 "/' (FORMAT PARQUET, COMPRESSION 'zstd', OVERWRITE_OR_IGNORE true)");
+		REQUIRE(Cell(*copy_res, 0, 0).GetValue<int64_t>() == 4);
+		REQUIRE(fs.DirectoryExists(out_clean + "/.duckskein_receipts"));
+
+		DistributedQueryExecutionSummary summary;
+		REQUIRE(DistributedQueryCoordinator::GetLastExecutionSummary(*coord_db.instance, summary));
+		REQUIRE(summary.per_worker.size() == 2);
+		REQUIRE(summary.total_worker_optimizer_invocations == 0);
+
+		auto expected_agg = QueryOk(ref_con, agg_sql + " ORDER BY l_returnflag");
+		auto actual_agg = QueryOk(ref_con, "SELECT l_returnflag, cnt, total FROM read_parquet('" +
+		                                       EscapeSqlLiteral(out_clean + "/*.parquet") + "') ORDER BY l_returnflag");
+		AssertResultsBitExact(*expected_agg, *actual_agg, "C-1-7 parallel Parquet COPY");
+
+		// Remote worker hub AND coordinator hub must have 0 leaked channels, filters, cancelled entries, or callbacks.
+		assert_hubs_clean();
+	}
+
+	// 3. C-3-3: ExecuteParallelWritePlan preserves staging when Commit returns UNKNOWN (never calls AbortBestEffort).
+	{
+		const string out_unk = (tmp.dir / "c33_exec_unknown").string();
+		const auto frozen = ReadFrozenQuerySettings(*con.context);
+		const auto wsettings = ReadGlobalWorkerSettings(*con.context);
+		const auto sel = db_state->GetClusterManager().SelectCluster(frozen.execution, frozen.cluster, wsettings,
+		                                                             /*refresh_probes=*/false);
+		REQUIRE(sel.available_workers.size() == 2);
+
+		auto unk_plan = BuildParallelWritePlanFromSql(
+		    con, "SELECT l_orderkey, l_returnflag FROM read_parquet('" + EscapeSqlLiteral(input_glob) + "')",
+		    {"l_orderkey", "l_returnflag"}, out_unk, "snappy", 122880ULL, true, CopyOverwriteMode::COPY_OVERWRITE,
+		    "q_c33_unknown_staging", sel.cluster_name, sel.available_workers, frozen, wsettings);
+		REQUIRE(unk_plan != nullptr);
+
+		auto spy_adapter = make_shared_ptr<UnknownCommitSpyAdapter>(
+		    make_shared_ptr<DirectoryParquetCommitAdapter>(CopyOverwriteMode::COPY_OVERWRITE));
+		ExpectThrowsContaining(
+		    [&]() {
+			    (void)DistributedQueryCoordinator::ExecuteParallelWritePlan(*con.context, *unk_plan, spy_adapter);
+		    },
+		    "COMMIT_STATE_UNKNOWN");
+		REQUIRE(!spy_adapter->abort_called.load(std::memory_order_acquire));
+		REQUIRE(!spy_adapter->last_staging_dir.empty());
+		REQUIRE(CountRegularFilesRecursive(fs, spy_adapter->last_staging_dir) == 2);
+
+		auto last_unk = QueryOk(con, "SELECT outcome, terminal FROM duckskein_last_write_outcome()");
+		REQUIRE(Cell(*last_unk, 0, 0).ToString() == "UNKNOWN");
+		REQUIRE(!Cell(*last_unk, 1, 0).GetValue<bool>());
+		assert_hubs_clean();
+	}
+
+	// 4. C-3-6: Live cancellation of ExecuteParallelWritePlan (Interrupt + duckskein_cancel_query) and SHARED_SPOOL
+	//    distributed queries (zero sleep calls, completes << 5s, zero leaked files or remote hub entries).
+	const string heavy_join_sql = "SELECT a.id AS a_id, b.id AS b_id FROM read_parquet('" +
+	                              EscapeSqlLiteral(heavy_glob) + "') a JOIN read_parquet('" +
+	                              EscapeSqlLiteral(heavy_glob) + "') b ON a.k = b.k WHERE (a.id * 31 + b.id * 17) = -1";
+
+	auto wait_for_remote_worker_active = [&](bool also_wait_query_registry, string *out_query_id) {
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+		while (std::chrono::steady_clock::now() < deadline) {
+			const bool remote_active = (worker_hub->ActiveCancelCallbackCount() > 0);
+			if (remote_active) {
+				if (!also_wait_query_registry) {
+					return true;
+				}
+				const auto queries = db_state->ListQueries();
+				if (!queries.empty()) {
+					if (out_query_id) {
+						*out_query_id = queries[0].query_id;
+					}
+					return true;
+				}
+			}
+			std::this_thread::yield();
+		}
+		return false;
+	};
+
+	// 4a. Live Connection::Interrupt() during ExecuteParallelWritePlan.
+	{
+		const string out_cancel_int = (tmp.dir / "c36_pw_interrupt").string();
+		std::filesystem::create_directories(out_cancel_int);
+		unique_ptr<QueryResult> res;
+		std::thread runner_t([&]() {
+			res = con.Query("COPY (" + heavy_join_sql + ") TO '" + EscapeSqlLiteral(out_cancel_int) +
+			                "/' (FORMAT PARQUET)");
+		});
+		REQUIRE(wait_for_remote_worker_active(/*also_wait_query_registry=*/false, nullptr));
+		const auto cancel_start = std::chrono::steady_clock::now();
+		con.Interrupt();
+		runner_t.join();
+		const auto elapsed_ms =
+		    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - cancel_start)
+		        .count();
+
+		INFO("Parallel write Connection::Interrupt() cancel latency (ms): " << elapsed_ms);
+		REQUIRE(elapsed_ms < 5000);
+		REQUIRE(res != nullptr);
+		REQUIRE(res->HasError());
+		REQUIRE(CountParquetFilesTopLevel(out_cancel_int) == 0);
+		REQUIRE(CountRegularFilesRecursive(fs, out_cancel_int + "/.duckskein_staging") == 0);
+		auto last_int = QueryOk(con, "SELECT outcome, terminal FROM duckskein_last_write_outcome()");
+		REQUIRE(Cell(*last_int, 0, 0).ToString() == "NOT_COMMITTED");
+		REQUIRE(Cell(*last_int, 1, 0).GetValue<bool>());
+		assert_hubs_clean();
+	}
+
+	// 4b. Live CALL duckskein_cancel_query(query_id) during ExecuteParallelWritePlan.
+	{
+		const string out_cancel_sql = (tmp.dir / "c36_pw_cancel_sql").string();
+		std::filesystem::create_directories(out_cancel_sql);
+		Connection con_ctrl(coord_db);
+		unique_ptr<QueryResult> res;
+		std::thread runner_t([&]() {
+			res = con.Query("COPY (" + heavy_join_sql + ") TO '" + EscapeSqlLiteral(out_cancel_sql) +
+			                "/' (FORMAT PARQUET)");
+		});
+		string live_qid;
+		REQUIRE(wait_for_remote_worker_active(/*also_wait_query_registry=*/true, &live_qid));
+		REQUIRE(!live_qid.empty());
+		const auto cancel_start = std::chrono::steady_clock::now();
+		QueryOk(con_ctrl, "CALL duckskein_cancel_query('" + EscapeSqlLiteral(live_qid) + "')");
+		runner_t.join();
+		const auto elapsed_ms =
+		    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - cancel_start)
+		        .count();
+
+		INFO("Parallel write duckskein_cancel_query latency (ms): " << elapsed_ms);
+		REQUIRE(elapsed_ms < 5000);
+		REQUIRE(res != nullptr);
+		REQUIRE(res->HasError());
+		REQUIRE(CountParquetFilesTopLevel(out_cancel_sql) == 0);
+		REQUIRE(CountRegularFilesRecursive(fs, out_cancel_sql + "/.duckskein_staging") == 0);
+		auto last_sql = QueryOk(con, "SELECT outcome, terminal FROM duckskein_last_write_outcome()");
+		REQUIRE(Cell(*last_sql, 0, 0).ToString() == "NOT_COMMITTED");
+		REQUIRE(Cell(*last_sql, 1, 0).GetValue<bool>());
+		assert_hubs_clean();
+	}
+
+	// 4c. Live SHARED_SPOOL (object_store exchange mode) cancellation via Connection::Interrupt() AND
+	//     duckskein_cancel_query().
+	{
+		QueryOk(con, "SET duckskein_exchange_spool_uri = '" + EscapeSqlLiteral(spool_dir.string()) + "'");
+		QueryOk(con, "SET duckskein_exchange_mode = 'object_store'");
+
+		// Interrupt during SHARED_SPOOL wave.
+		{
+			unique_ptr<QueryResult> res;
+			std::thread runner_t([&]() { res = con.Query(heavy_join_sql); });
+			REQUIRE(wait_for_remote_worker_active(/*also_wait_query_registry=*/false, nullptr));
+			const auto cancel_start = std::chrono::steady_clock::now();
+			con.Interrupt();
+			runner_t.join();
+			const auto elapsed_ms =
+			    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - cancel_start)
+			        .count();
+
+			INFO("SHARED_SPOOL Connection::Interrupt() cancel latency (ms): " << elapsed_ms);
+			REQUIRE(elapsed_ms < 5000);
+			REQUIRE(res != nullptr);
+			REQUIRE(res->HasError());
+			REQUIRE(CountRegularFilesRecursive(fs, spool_dir.string()) == 0);
+			assert_hubs_clean();
+		}
+
+		// duckskein_cancel_query during SHARED_SPOOL wave.
+		{
+			Connection con_ctrl(coord_db);
+			unique_ptr<QueryResult> res;
+			std::thread runner_t([&]() { res = con.Query(heavy_join_sql); });
+			string live_qid;
+			REQUIRE(wait_for_remote_worker_active(/*also_wait_query_registry=*/true, &live_qid));
+			REQUIRE(!live_qid.empty());
+			const auto cancel_start = std::chrono::steady_clock::now();
+			QueryOk(con_ctrl, "CALL duckskein_cancel_query('" + EscapeSqlLiteral(live_qid) + "')");
+			runner_t.join();
+			const auto elapsed_ms =
+			    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - cancel_start)
+			        .count();
+
+			INFO("SHARED_SPOOL duckskein_cancel_query latency (ms): " << elapsed_ms);
+			REQUIRE(elapsed_ms < 5000);
+			REQUIRE(res != nullptr);
+			REQUIRE(res->HasError());
+			REQUIRE(CountRegularFilesRecursive(fs, spool_dir.string()) == 0);
+			assert_hubs_clean();
+		}
+
+		QueryOk(con, "SET duckskein_exchange_mode = 'direct'");
+	}
+
+	// 4d. Pre-launch cancellation before worker dispatch (both DIRECT_STREAM and SHARED_SPOOL) aborts cleanly without
+	//     launching remote work or leaking staging/hub state.
+	{
+		const auto wsettings = ReadGlobalWorkerSettings(*con.context);
+		const auto direct_frozen = ReadFrozenQuerySettings(*con.context);
+		const auto sel = db_state->GetClusterManager().SelectCluster(direct_frozen.execution, direct_frozen.cluster,
+		                                                             wsettings, /*refresh_probes=*/false);
+		REQUIRE(sel.available_workers.size() == 2);
+
+		const string out_pre_direct = (tmp.dir / "c36_pre_cancel_direct").string();
+		auto direct_plan = BuildParallelWritePlanFromSql(
+		    con, "SELECT l_orderkey, l_returnflag FROM read_parquet('" + EscapeSqlLiteral(input_glob) + "')",
+		    {"l_orderkey", "l_returnflag"}, out_pre_direct, "snappy", 122880ULL, true,
+		    CopyOverwriteMode::COPY_OVERWRITE, "q_c36_pre_cancel_direct", sel.cluster_name, sel.available_workers,
+		    direct_frozen, wsettings);
+		REQUIRE(direct_plan != nullptr);
+		coord_hub->CancelQuery(direct_plan->query_id, "cancelled before direct launch");
+		ExpectThrowsContaining(
+		    [&]() { (void)DistributedQueryCoordinator::ExecuteParallelWritePlan(*con.context, *direct_plan); },
+		    "QUERY_CANCELLED");
+		REQUIRE(CountParquetFilesTopLevel(out_pre_direct) == 0);
+		REQUIRE(CountRegularFilesRecursive(fs, out_pre_direct + "/.duckskein_staging") == 0);
+		assert_hubs_clean();
+
+		QueryOk(con, "SET duckskein_exchange_spool_uri = '" + EscapeSqlLiteral(spool_dir.string()) + "'");
+		QueryOk(con, "SET duckskein_exchange_mode = 'object_store'");
+		const auto spool_frozen = ReadFrozenQuerySettings(*con.context);
+		const string out_pre_spool = (tmp.dir / "c36_pre_cancel_spool").string();
+		auto spool_plan = BuildParallelWritePlanFromSql(
+		    con, "SELECT l_orderkey, l_returnflag FROM read_parquet('" + EscapeSqlLiteral(input_glob) + "')",
+		    {"l_orderkey", "l_returnflag"}, out_pre_spool, "snappy", 122880ULL, true, CopyOverwriteMode::COPY_OVERWRITE,
+		    "q_c36_pre_cancel_spool", sel.cluster_name, sel.available_workers, spool_frozen, wsettings);
+		REQUIRE(spool_plan != nullptr);
+		REQUIRE(spool_plan->use_shared_spool);
+		coord_hub->CancelQuery(spool_plan->query_id, "cancelled before SHARED_SPOOL wave");
+		ExpectThrowsContaining(
+		    [&]() { (void)DistributedQueryCoordinator::ExecuteParallelWritePlan(*con.context, *spool_plan); },
+		    "QUERY_CANCELLED");
+		REQUIRE(CountParquetFilesTopLevel(out_pre_spool) == 0);
+		REQUIRE(CountRegularFilesRecursive(fs, out_pre_spool + "/.duckskein_staging") == 0);
+		REQUIRE(CountRegularFilesRecursive(fs, spool_dir.string()) == 0);
+		QueryOk(con, "SET duckskein_exchange_mode = 'direct'");
+		assert_hubs_clean();
 	}
 }

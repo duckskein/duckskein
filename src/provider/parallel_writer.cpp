@@ -15,7 +15,6 @@
 #include "duckdb/parallel/thread_context.hpp"
 #include "duckdb/parser/parsed_data/copy_info.hpp"
 #include "duckskein/error.hpp"
-#include "duckskein/interface/sql_interface.hpp"
 #include "mbedtls_wrapper.hpp"
 
 #include <algorithm>
@@ -62,7 +61,8 @@ bool ContainsNullByte(const string &value) {
 	return value.find('\0') != string::npos;
 }
 
-// Normalizes separators to '/' while preserving any leading URI scheme ("scheme://"), and detects ".." traversal.
+// Normalizes separators to '/', strips empty and "." segments while preserving URI schemes and leading/trailing '/',
+// and rejects any ".." traversal segment.
 bool NormalizePathAndCheckTraversal(const string &raw_path, string &out_normalized) {
 	if (raw_path.empty() || ContainsNullByte(raw_path)) {
 		return false;
@@ -83,40 +83,49 @@ bool NormalizePathAndCheckTraversal(const string &raw_path, string &out_normaliz
 		start = scheme_pos + 3;
 	}
 
-	string collapsed;
-	collapsed.reserve(converted.size());
-	collapsed.append(prefix);
-	bool prev_slash = false;
-	for (idx_t i = start; i < converted.size(); i++) {
-		const char ch = converted[i];
-		if (ch == '/') {
-			if (!prev_slash) {
-				collapsed.push_back('/');
-				prev_slash = true;
-			}
-		} else {
-			collapsed.push_back(ch);
-			prev_slash = false;
-		}
-	}
+	const bool has_leading_slash = (start < converted.size() && converted[start] == '/');
+	const bool had_trailing_slash = (start < converted.size() && converted.back() == '/');
 
-	// Reject any ".." traversal segment in the path portion after any URI scheme.
-	idx_t seg_start = prefix.size();
-	while (seg_start <= collapsed.size()) {
-		idx_t seg_end = collapsed.find('/', seg_start);
+	vector<string> segments;
+	idx_t seg_start = start;
+	while (seg_start <= converted.size()) {
+		idx_t seg_end = converted.find('/', seg_start);
 		if (seg_end == string::npos) {
-			seg_end = collapsed.size();
+			seg_end = converted.size();
 		}
-		if (seg_end - seg_start == 2 && collapsed[seg_start] == '.' && collapsed[seg_start + 1] == '.') {
+		const idx_t seg_len = seg_end - seg_start;
+		if (seg_len == 2 && converted[seg_start] == '.' && converted[seg_start + 1] == '.') {
 			return false;
 		}
-		if (seg_end == collapsed.size()) {
+		if (seg_len > 0 && !(seg_len == 1 && converted[seg_start] == '.')) {
+			segments.push_back(converted.substr(seg_start, seg_len));
+		}
+		if (seg_end == converted.size()) {
 			break;
 		}
 		seg_start = seg_end + 1;
 	}
 
-	out_normalized = std::move(collapsed);
+	string canonical;
+	canonical.reserve(converted.size());
+	canonical.append(prefix);
+	if (has_leading_slash) {
+		canonical.push_back('/');
+	}
+	for (idx_t i = 0; i < segments.size(); i++) {
+		if (i > 0) {
+			canonical.push_back('/');
+		}
+		canonical.append(segments[i]);
+	}
+	if (segments.empty() && !has_leading_slash && prefix.empty()) {
+		canonical.push_back('.');
+	}
+	if (had_trailing_slash && !canonical.empty() && canonical.back() != '/') {
+		canonical.push_back('/');
+	}
+
+	out_normalized = std::move(canonical);
 	return true;
 }
 
@@ -244,18 +253,26 @@ string FormatDirectoryReceiptJson(const string &write_request_id, const string &
 	return out;
 }
 
-string FormatLakehouseSnapshotJson(const string &table_identifier, const LakehouseSnapshot &snap) {
+string FormatLakehouseManifestJson(const string &table_identifier, const LakehouseSnapshot &snap) {
 	string out;
 	out.reserve(512);
 	out.append("{\"table_identifier\":\"");
 	out.append(JsonEscape(table_identifier));
 	out.append("\",\"version\":");
 	out.append(std::to_string(snap.version));
+	out.append(",\"snapshot_version\":");
+	out.append(std::to_string(snap.version));
 	out.append(",\"write_request_id\":\"");
 	out.append(JsonEscape(snap.write_request_id));
 	out.append("\",\"outcome\":\"COMMITTED\",\"content_id\":\"");
 	out.append(JsonEscape(snap.content_id));
-	out.append("\",\"total_rows\":");
+	out.append("\",\"affected_rows\":");
+	out.append(std::to_string(snap.total_rows));
+	out.append(",\"committed_files\":");
+	out.append(std::to_string(snap.added_files.size()));
+	out.append(",\"committed_bytes\":");
+	out.append(std::to_string(snap.total_bytes));
+	out.append(",\"total_rows\":");
 	out.append(std::to_string(snap.total_rows));
 	out.append(",\"total_bytes\":");
 	out.append(std::to_string(snap.total_bytes));
@@ -316,37 +333,147 @@ string ReadSmallTextFile(FileSystem &fs, const string &file_path) {
 	return out;
 }
 
+bool IsJsonWhitespace(char ch) {
+	return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
+}
+
+bool FindJsonFieldValueStart(const string &json, const string &field_name, idx_t &out_idx) {
+	const string key_token = "\"" + field_name + "\"";
+	idx_t search_pos = 0;
+	while (search_pos < json.size()) {
+		const auto pos = json.find(key_token, search_pos);
+		if (pos == string::npos) {
+			return false;
+		}
+		// Skip occurrences whose opening quote is escaped inside a string value.
+		idx_t backslashes = 0;
+		idx_t back = pos;
+		while (back > 0 && json[back - 1] == '\\') {
+			backslashes++;
+			back--;
+		}
+		if ((backslashes % 2) == 0) {
+			idx_t idx = pos + key_token.size();
+			while (idx < json.size() && IsJsonWhitespace(json[idx])) {
+				idx++;
+			}
+			if (idx < json.size() && json[idx] == ':') {
+				idx++;
+				while (idx < json.size() && IsJsonWhitespace(json[idx])) {
+					idx++;
+				}
+				out_idx = idx;
+				return true;
+			}
+		}
+		search_pos = pos + 1;
+	}
+	return false;
+}
+
+bool ParseHexDigit(char ch, uint32_t &out_nibble) {
+	if (ch >= '0' && ch <= '9') {
+		out_nibble = static_cast<uint32_t>(ch - '0');
+		return true;
+	}
+	if (ch >= 'a' && ch <= 'f') {
+		out_nibble = static_cast<uint32_t>(ch - 'a' + 10);
+		return true;
+	}
+	if (ch >= 'A' && ch <= 'F') {
+		out_nibble = static_cast<uint32_t>(ch - 'A' + 10);
+		return true;
+	}
+	return false;
+}
+
 bool ExtractJsonStringField(const string &json, const string &field_name, string &out_value) {
-	const string needle = "\"" + field_name + "\":\"";
-	const auto pos = json.find(needle);
-	if (pos == string::npos) {
+	idx_t idx = 0;
+	if (!FindJsonFieldValueStart(json, field_name, idx) || idx >= json.size() || json[idx] != '"') {
 		return false;
 	}
-	idx_t idx = pos + needle.size();
+	idx++;
 	string value;
 	while (idx < json.size()) {
-		const char ch = json[idx++];
-		if (ch == '\\' && idx < json.size()) {
-			value.push_back(json[idx++]);
-			continue;
-		}
-		if (ch == '"') {
+		const unsigned char raw = static_cast<unsigned char>(json[idx++]);
+		if (raw == '"') {
 			out_value = std::move(value);
 			return true;
 		}
-		value.push_back(ch);
+		if (raw < 0x20U) {
+			return false;
+		}
+		if (raw == '\\') {
+			if (idx >= json.size()) {
+				return false;
+			}
+			const char esc = json[idx++];
+			switch (esc) {
+			case '"':
+				value.push_back('"');
+				break;
+			case '\\':
+				value.push_back('\\');
+				break;
+			case '/':
+				value.push_back('/');
+				break;
+			case 'b':
+				value.push_back('\b');
+				break;
+			case 'f':
+				value.push_back('\f');
+				break;
+			case 'n':
+				value.push_back('\n');
+				break;
+			case 'r':
+				value.push_back('\r');
+				break;
+			case 't':
+				value.push_back('\t');
+				break;
+			case 'u': {
+				if (idx + 4 > json.size()) {
+					return false;
+				}
+				uint32_t cp = 0;
+				for (idx_t k = 0; k < 4; k++) {
+					uint32_t nibble = 0;
+					if (!ParseHexDigit(json[idx++], nibble)) {
+						return false;
+					}
+					cp = (cp << 4U) | nibble;
+				}
+				if (cp >= 0xD800U && cp <= 0xDFFFU) {
+					return false;
+				}
+				if (cp <= 0x7FU) {
+					value.push_back(static_cast<char>(cp));
+				} else if (cp <= 0x7FFU) {
+					value.push_back(static_cast<char>(0xC0U | (cp >> 6U)));
+					value.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+				} else {
+					value.push_back(static_cast<char>(0xE0U | (cp >> 12U)));
+					value.push_back(static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU)));
+					value.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+				}
+				break;
+			}
+			default:
+				return false;
+			}
+			continue;
+		}
+		value.push_back(static_cast<char>(raw));
 	}
 	return false;
 }
 
 bool ExtractJsonU64Field(const string &json, const string &field_name, uint64_t &out_value) {
-	const string needle = "\"" + field_name + "\":";
-	const auto pos = json.find(needle);
-	if (pos == string::npos) {
-		return false;
-	}
-	idx_t idx = pos + needle.size();
-	if (idx >= json.size() || !std::isdigit(static_cast<unsigned char>(json[idx]))) {
+	idx_t idx = 0;
+	if (!FindJsonFieldValueStart(json, field_name, idx) || idx >= json.size() ||
+	    !std::isdigit(static_cast<unsigned char>(json[idx]))) {
 		return false;
 	}
 	uint64_t parsed = 0;
@@ -358,8 +485,144 @@ bool ExtractJsonU64Field(const string &json, const string &field_name, uint64_t 
 		parsed = parsed * 10ULL + digit;
 		idx++;
 	}
+	if (idx < json.size()) {
+		const char next = json[idx];
+		if (next != ',' && next != '}' && next != ']' && !IsJsonWhitespace(next)) {
+			return false;
+		}
+	}
 	out_value = parsed;
 	return true;
+}
+
+bool TryParseManifestFileNameVersion(const string &file_name, uint64_t &out_version) {
+	if (file_name.size() <= 6 || file_name.front() != 'v' || !StringUtil::EndsWith(file_name, ".json")) {
+		return false;
+	}
+	const idx_t digits_end = file_name.size() - 5;
+	uint64_t parsed = 0;
+	for (idx_t i = 1; i < digits_end; i++) {
+		const unsigned char ch = static_cast<unsigned char>(file_name[i]);
+		if (!std::isdigit(ch)) {
+			return false;
+		}
+		const uint64_t digit = static_cast<uint64_t>(ch - '0');
+		if (parsed > (NumericLimits<uint64_t>::Maximum() - digit) / 10ULL) {
+			return false;
+		}
+		parsed = parsed * 10ULL + digit;
+	}
+	out_version = parsed;
+	return true;
+}
+
+struct LakehouseStoredCommitInfo {
+	bool found = false;
+	bool from_receipt = false;
+	uint64_t snapshot_version = 0;
+	uint64_t affected_rows = 0;
+	uint64_t committed_files = 0;
+	uint64_t committed_bytes = 0;
+	string content_id;
+};
+
+void ParseLakehouseCommitCounts(const string &json, uint64_t fallback_version, LakehouseStoredCommitInfo &info) {
+	info.snapshot_version = fallback_version;
+	if (!ExtractJsonU64Field(json, "snapshot_version", info.snapshot_version)) {
+		(void)ExtractJsonU64Field(json, "version", info.snapshot_version);
+	}
+	if (!ExtractJsonU64Field(json, "affected_rows", info.affected_rows)) {
+		(void)ExtractJsonU64Field(json, "total_rows", info.affected_rows);
+	}
+	(void)ExtractJsonU64Field(json, "committed_files", info.committed_files);
+	if (!ExtractJsonU64Field(json, "committed_bytes", info.committed_bytes)) {
+		(void)ExtractJsonU64Field(json, "total_bytes", info.committed_bytes);
+	}
+	(void)ExtractJsonStringField(json, "content_id", info.content_id);
+}
+
+uint64_t DiscoverHighestManifestVersion(FileSystem &fs, const string &metadata_dir) {
+	if (metadata_dir.empty() || !fs.DirectoryExists(metadata_dir)) {
+		return 0;
+	}
+	uint64_t highest = 0;
+	fs.ListFiles(metadata_dir, [&](const string &name, bool is_dir) {
+		if (is_dir) {
+			return;
+		}
+		uint64_t ver = 0;
+		if (TryParseManifestFileNameVersion(fs.ExtractName(name), ver)) {
+			highest = std::max(highest, ver);
+		}
+	});
+	return highest;
+}
+
+string JoinDirectoryPath(const string &base, const string &child);
+
+WriteOutcomeRecord LookupOutcomeFromStorage(FileSystem &fs, const LakehouseManifestConfig &config,
+                                            const string &write_request_id,
+                                            LakehouseStoredCommitInfo *out_info = nullptr) {
+	ValidateWriteRequestIdForPath(write_request_id);
+	const string metadata_dir = JoinDirectoryPath(config.warehouse_root, "metadata");
+	const string receipt_path = JoinDirectoryPath(metadata_dir, "receipt_" + write_request_id + ".json");
+
+	WriteOutcomeRecord rec;
+	rec.write_request_id = write_request_id;
+	rec.target = config.table_identifier;
+
+	if (fs.FileExists(receipt_path)) {
+		const string receipt_json = ReadSmallTextFile(fs, receipt_path);
+		string stored_req_id;
+		const bool has_req_id = ExtractJsonStringField(receipt_json, "write_request_id", stored_req_id);
+		if (!has_req_id || stored_req_id == write_request_id) {
+			if (out_info) {
+				out_info->found = true;
+				out_info->from_receipt = true;
+				ParseLakehouseCommitCounts(receipt_json, 0, *out_info);
+			}
+			rec.outcome = WriteOutcomeState::COMMITTED;
+			rec.terminal = true;
+			return rec;
+		}
+	}
+
+	// Receipt absent: scan durable atomic v*.json manifests in version order to recover after a crash between
+	// publishing v{N}.json and writing receipt_<id>.json.
+	if (fs.DirectoryExists(metadata_dir)) {
+		vector<std::pair<uint64_t, string>> manifests;
+		fs.ListFiles(metadata_dir, [&](const string &name, bool is_dir) {
+			if (is_dir) {
+				return;
+			}
+			uint64_t ver = 0;
+			if (TryParseManifestFileNameVersion(fs.ExtractName(name), ver)) {
+				const string full_path = fs.IsPathAbsolute(name) ? name : fs.JoinPath(metadata_dir, name);
+				manifests.emplace_back(ver, full_path);
+			}
+		});
+		std::sort(manifests.begin(), manifests.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+		for (const auto &entry : manifests) {
+			const string manifest_json = ReadSmallTextFile(fs, entry.second);
+			string manifest_req_id;
+			if (ExtractJsonStringField(manifest_json, "write_request_id", manifest_req_id) &&
+			    manifest_req_id == write_request_id) {
+				if (out_info) {
+					out_info->found = true;
+					out_info->from_receipt = false;
+					ParseLakehouseCommitCounts(manifest_json, entry.first, *out_info);
+				}
+				rec.outcome = WriteOutcomeState::COMMITTED;
+				rec.terminal = true;
+				return rec;
+			}
+		}
+	}
+
+	rec.outcome = WriteOutcomeState::NOT_COMMITTED;
+	rec.terminal = true;
+	rec.safe_error_message = "No commit receipt found for write_request_id";
+	return rec;
 }
 
 void TryRemoveEmptyParentStagingDir(FileSystem &fs, const string &staging_dir) {
@@ -942,6 +1205,14 @@ ParallelWriteCommitResult DirectoryParquetCommitAdapter::Commit(FileSystem &fs, 
 
 	fs.CreateDirectoriesRecursive(norm_target);
 
+	vector<std::pair<string, string>> files_to_backup;
+	unordered_set<string> backup_paths_seen;
+	auto add_backup_candidate = [&](const string &orig_path) {
+		if (backup_paths_seen.insert(orig_path).second) {
+			files_to_backup.emplace_back(orig_path, fs.ExtractName(orig_path));
+		}
+	};
+
 	if (overwrite_mode == CopyOverwriteMode::COPY_ERROR_ON_CONFLICT) {
 		bool conflict = false;
 		fs.ListFiles(norm_target, [&](const string &name, bool is_dir) {
@@ -951,7 +1222,8 @@ ParallelWriteCommitResult DirectoryParquetCommitAdapter::Commit(FileSystem &fs, 
 		});
 		if (!conflict) {
 			for (const auto &entry : write_set.files) {
-				if (fs.FileExists(fs.JoinPath(norm_target, entry.final_file_name))) {
+				const string dest_path = fs.JoinPath(norm_target, entry.final_file_name);
+				if (fs.FileExists(dest_path) || fs.DirectoryExists(dest_path)) {
 					conflict = true;
 					break;
 				}
@@ -965,46 +1237,108 @@ ParallelWriteCommitResult DirectoryParquetCommitAdapter::Commit(FileSystem &fs, 
 			res.safe_error_message = "Target directory already contains conflicting Parquet files";
 			return res;
 		}
+	} else if (overwrite_mode == CopyOverwriteMode::COPY_APPEND) {
+		for (const auto &entry : write_set.files) {
+			const string dest_path = fs.JoinPath(norm_target, entry.final_file_name);
+			if (fs.FileExists(dest_path) || fs.DirectoryExists(dest_path)) {
+				ParallelWriteCommitResult res;
+				res.outcome = WriteOutcomeState::NOT_COMMITTED;
+				res.write_request_id = write_request_id;
+				res.target = norm_target;
+				res.safe_error_message = "[COPY_APPEND_CONFLICT] Destination file '" + entry.final_file_name +
+				                         "' already exists in target directory";
+				return res;
+			}
+		}
 	} else if (overwrite_mode == CopyOverwriteMode::COPY_OVERWRITE) {
-		vector<string> existing_parquet_files;
 		fs.ListFiles(norm_target, [&](const string &name, bool is_dir) {
 			if (!is_dir && StringUtil::EndsWith(StringUtil::Lower(name), ".parquet")) {
-				existing_parquet_files.push_back(fs.IsPathAbsolute(name) ? name : fs.JoinPath(norm_target, name));
+				const string full_path = fs.IsPathAbsolute(name) ? name : fs.JoinPath(norm_target, name);
+				add_backup_candidate(full_path);
 			}
 		});
-		for (const auto &old_file : existing_parquet_files) {
-			fs.TryRemoveFile(old_file);
-		}
-	}
-
-	vector<std::pair<string, string>> moved_files;
-	moved_files.reserve(write_set.files.size());
-	try {
 		for (const auto &entry : write_set.files) {
 			const string dest_path = fs.JoinPath(norm_target, entry.final_file_name);
 			if (fs.FileExists(dest_path)) {
-				fs.TryRemoveFile(dest_path);
+				add_backup_candidate(dest_path);
 			}
+		}
+	} else if (overwrite_mode == CopyOverwriteMode::COPY_OVERWRITE_OR_IGNORE) {
+		for (const auto &entry : write_set.files) {
+			const string dest_path = fs.JoinPath(norm_target, entry.final_file_name);
+			if (fs.FileExists(dest_path)) {
+				add_backup_candidate(dest_path);
+			}
+		}
+	}
+
+	const string backup_dir = JoinDirectoryPath(norm_target, ".duckskein_backup_" + write_request_id);
+	vector<std::pair<string, string>> backed_up_files;
+	vector<std::pair<string, string>> promoted_files;
+	promoted_files.reserve(write_set.files.size());
+	try {
+		if (!files_to_backup.empty()) {
+			fs.CreateDirectoriesRecursive(backup_dir);
+			backed_up_files.reserve(files_to_backup.size());
+			for (const auto &item : files_to_backup) {
+				const string backup_path = fs.JoinPath(backup_dir, item.second);
+				fs.MoveFile(item.first, backup_path);
+				backed_up_files.emplace_back(backup_path, item.first);
+			}
+		}
+
+		for (const auto &entry : write_set.files) {
+			const string dest_path = fs.JoinPath(norm_target, entry.final_file_name);
 			fs.MoveFile(entry.file_path, dest_path);
-			moved_files.emplace_back(entry.file_path, dest_path);
+			promoted_files.emplace_back(entry.file_path, dest_path);
 		}
 
 		const string receipts_dir = JoinDirectoryPath(norm_target, ".duckskein_receipts");
 		fs.CreateDirectoriesRecursive(receipts_dir);
 		WriteFileAtomically(fs, receipt_path, FormatDirectoryReceiptJson(write_request_id, norm_target, write_set));
 	} catch (const std::exception &ex) {
-		for (auto it = moved_files.rbegin(); it != moved_files.rend(); ++it) {
+		bool rollback_ok = true;
+		for (auto it = promoted_files.rbegin(); it != promoted_files.rend(); ++it) {
 			try {
 				fs.MoveFile(it->second, it->first);
 			} catch (...) {
+				rollback_ok = false;
+			}
+		}
+		for (auto it = backed_up_files.rbegin(); it != backed_up_files.rend(); ++it) {
+			try {
+				fs.MoveFile(it->first, it->second);
+			} catch (...) {
+				rollback_ok = false;
 			}
 		}
 		ParallelWriteCommitResult res;
-		res.outcome = WriteOutcomeState::NOT_COMMITTED;
 		res.write_request_id = write_request_id;
 		res.target = norm_target;
-		res.safe_error_message = WriteCoordinator::SanitizeErrorMessage(ex.what());
+		const string sanitized_err = WriteCoordinator::SanitizeErrorMessage(ex.what());
+		if (rollback_ok) {
+			if (!files_to_backup.empty()) {
+				RemoveDirectoryTreeBestEffort(fs, backup_dir);
+			}
+			res.outcome = WriteOutcomeState::NOT_COMMITTED;
+			res.safe_error_message = sanitized_err;
+		} else {
+			res.outcome = WriteOutcomeState::UNKNOWN;
+			res.safe_error_message = "[COMMIT_ROLLBACK_INCOMPLETE] Directory commit failed (" + sanitized_err +
+			                         ") and rollback could not restore target cleanly; staging preserved at '" +
+			                         write_set.staging_namespace + "', backup at '" + backup_dir + "'";
+		}
 		return res;
+	}
+
+	if (!backed_up_files.empty()) {
+		for (const auto &item : backed_up_files) {
+			try {
+				fs.TryRemoveFile(item.first);
+			} catch (...) {
+			}
+		}
+		RemoveDirectoryTreeBestEffort(fs, backup_dir);
 	}
 
 	const string staging_dir = BuildStagingDirectory(norm_target, write_request_id);
@@ -1056,18 +1390,20 @@ void DirectoryParquetCommitAdapter::AbortBestEffort(FileSystem &fs, const string
 
 LakehouseManifestCommitAdapter::LakehouseManifestCommitAdapter(string table_identifier_p, string warehouse_root_p,
                                                                uint64_t initial_version_p)
-    : table_identifier(std::move(table_identifier_p)),
-      warehouse_root(DirectoryParquetCommitAdapter::NormalizeDirectoryTarget(warehouse_root_p)),
-      current_version(initial_version_p) {
-	if (table_identifier.empty() || ContainsNullByte(table_identifier)) {
+    : state(make_shared_ptr<AdapterState>()) {
+	if (table_identifier_p.empty() || ContainsNullByte(table_identifier_p)) {
 		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "INVALID_TABLE_IDENTIFIER",
 		                    "LakehouseManifestCommitAdapter requires a non-empty table_identifier");
 	}
+	state->config.table_identifier = std::move(table_identifier_p);
+	state->config.warehouse_root = DirectoryParquetCommitAdapter::NormalizeDirectoryTarget(warehouse_root_p);
+	state->current_version = initial_version_p;
 }
 
 string LakehouseManifestCommitAdapter::BeginWrite(FileSystem &fs, const string &write_request_id, const string &) {
 	ValidateWriteRequestIdForPath(write_request_id);
-	const string data_dir = JoinDirectoryPath(JoinDirectoryPath(warehouse_root, "data"), write_request_id);
+	const string data_dir =
+	    JoinDirectoryPath(JoinDirectoryPath(state->config.warehouse_root, "data"), write_request_id);
 	fs.CreateDirectoriesRecursive(data_dir);
 	return data_dir;
 }
@@ -1080,19 +1416,24 @@ ParallelWriteCommitResult LakehouseManifestCommitAdapter::Commit(FileSystem &fs,
 		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "WRITE_REQUEST_ID_MISMATCH",
 		                    "ValidatedWriteSet write_request_id does not match Commit write_request_id");
 	}
-	const string effective_target = target.empty() ? table_identifier : target;
+	const string effective_target = target.empty() ? state->config.table_identifier : target;
 
-	lock_guard<mutex> guard(lock);
-	const LakehouseCommitFaultMode fault_mode = next_fault_mode;
-	next_fault_mode = LakehouseCommitFaultMode::NONE;
+	lock_guard<mutex> guard(state->lock);
+	const LakehouseCommitFaultMode fault_mode = state->next_fault_mode;
+	state->next_fault_mode = LakehouseCommitFaultMode::NONE;
 
-	// 1. Check idempotency receipt before OCC or fault injection so duplicate replays never double-commit.
-	const auto receipt_it = receipts_by_request_id.find(write_request_id);
-	if (receipt_it != receipts_by_request_id.end()) {
+	const string metadata_dir = JoinDirectoryPath(state->config.warehouse_root, "metadata");
+	const string receipt_path = JoinDirectoryPath(metadata_dir, "receipt_" + write_request_id + ".json");
+
+	// 1. Check in-memory and durable on-disk idempotency records before OCC or fault injection so duplicate replays
+	//    (including cold restarts after a crash between v{N}.json and receipt_<id>.json) never double-commit.
+	const auto receipt_it = state->receipts_by_request_id.find(write_request_id);
+	if (receipt_it != state->receipts_by_request_id.end()) {
 		const auto &existing_snap = receipt_it->second;
-		const auto content_it = committed_content_by_request_id.find(write_request_id);
-		const string &existing_content =
-		    (content_it != committed_content_by_request_id.end()) ? content_it->second : existing_snap.content_id;
+		const auto content_it = state->committed_content_by_request_id.find(write_request_id);
+		const string &existing_content = (content_it != state->committed_content_by_request_id.end())
+		                                     ? content_it->second
+		                                     : existing_snap.content_id;
 		ParallelWriteCommitResult res;
 		res.write_request_id = write_request_id;
 		res.target = effective_target;
@@ -1110,19 +1451,66 @@ ParallelWriteCommitResult LakehouseManifestCommitAdapter::Commit(FileSystem &fs,
 		return res;
 	}
 
-	// 2. Optimistic concurrency control check against expected_base_version when enabled.
-	if (expected_base_version != NumericLimits<uint64_t>::Maximum() && expected_base_version != current_version) {
+	LakehouseStoredCommitInfo stored_info;
+	const auto stored_rec = LookupOutcomeFromStorage(fs, state->config, write_request_id, &stored_info);
+	if (stored_rec.outcome == WriteOutcomeState::COMMITTED && stored_info.found) {
+		ParallelWriteCommitResult res;
+		res.write_request_id = write_request_id;
+		res.target = effective_target;
+		if (!stored_info.content_id.empty() && stored_info.content_id == write_set.content_id) {
+			LakehouseSnapshot cached_snap;
+			cached_snap.version = stored_info.snapshot_version;
+			cached_snap.write_request_id = write_request_id;
+			cached_snap.content_id = stored_info.content_id;
+			cached_snap.added_files = write_set.files;
+			cached_snap.total_rows = stored_info.affected_rows;
+			cached_snap.total_bytes = stored_info.committed_bytes;
+
+			state->current_version = std::max(state->current_version, stored_info.snapshot_version);
+			state->receipts_by_request_id[write_request_id] = cached_snap;
+			state->committed_content_by_request_id[write_request_id] = stored_info.content_id;
+
+			if (!stored_info.from_receipt) {
+				try {
+					fs.CreateDirectoriesRecursive(metadata_dir);
+					WriteFileAtomically(fs, receipt_path,
+					                    FormatLakehouseManifestJson(state->config.table_identifier, cached_snap));
+				} catch (...) {
+				}
+			}
+
+			res.outcome = WriteOutcomeState::COMMITTED;
+			res.committed_version = stored_info.snapshot_version;
+			res.affected_rows = stored_info.affected_rows;
+			res.committed_files = stored_info.committed_files > 0 ? stored_info.committed_files
+			                                                      : static_cast<uint64_t>(write_set.files.size());
+			res.committed_bytes = stored_info.committed_bytes;
+			return res;
+		}
+		res.outcome = WriteOutcomeState::NOT_COMMITTED;
+		res.safe_error_message = "[IDEMPOTENCY_REQUEST_CONFLICT] write_request_id '" + write_request_id +
+		                         "' was already committed with a different write-set content_id";
+		return res;
+	}
+
+	// 2. Sync current_version from durable metadata before OCC check so cold-restarted adapters never overwrite
+	// v1.json.
+	state->current_version = std::max(state->current_version, DiscoverHighestManifestVersion(fs, metadata_dir));
+
+	// 3. Optimistic concurrency control check against expected_base_version when enabled.
+	if (state->expected_base_version != NumericLimits<uint64_t>::Maximum() &&
+	    state->expected_base_version != state->current_version) {
 		ParallelWriteCommitResult res;
 		res.outcome = WriteOutcomeState::NOT_COMMITTED;
 		res.write_request_id = write_request_id;
 		res.target = effective_target;
 		res.safe_error_message = "[OCC_VERSION_CONFLICT] Expected base version " +
-		                         std::to_string(expected_base_version) + " does not match current version " +
-		                         std::to_string(current_version);
+		                         std::to_string(state->expected_base_version) + " does not match current version " +
+		                         std::to_string(state->current_version);
 		return res;
 	}
 
-	// 3. Pre-commit fault injection (before atomic catalog publish).
+	// 4. Pre-commit fault injection (before atomic catalog publish).
 	if (fault_mode == LakehouseCommitFaultMode::PRE_COMMIT_REJECT) {
 		ParallelWriteCommitResult res;
 		res.outcome = WriteOutcomeState::NOT_COMMITTED;
@@ -1142,8 +1530,8 @@ ParallelWriteCommitResult LakehouseManifestCommitAdapter::Commit(FileSystem &fs,
 		return res;
 	}
 
-	// 4. Atomic metadata snapshot + receipt publication (immutable data files stay in place with zero rename).
-	const uint64_t next_version = current_version + 1;
+	// 5. Single atomic commit point: publish metadata/v{N+1}.json first, then best-effort cache receipt_<id>.json.
+	const uint64_t next_version = state->current_version + 1;
 	LakehouseSnapshot snap;
 	snap.version = next_version;
 	snap.write_request_id = write_request_id;
@@ -1152,20 +1540,23 @@ ParallelWriteCommitResult LakehouseManifestCommitAdapter::Commit(FileSystem &fs,
 	snap.total_rows = write_set.total_rows;
 	snap.total_bytes = write_set.total_bytes;
 
-	const string metadata_dir = JoinDirectoryPath(warehouse_root, "metadata");
 	fs.CreateDirectoriesRecursive(metadata_dir);
-	const string snapshot_json = FormatLakehouseSnapshotJson(table_identifier, snap);
+	const string manifest_json = FormatLakehouseManifestJson(state->config.table_identifier, snap);
 	const string snapshot_path = JoinDirectoryPath(metadata_dir, "v" + std::to_string(next_version) + ".json");
-	const string receipt_path = JoinDirectoryPath(metadata_dir, "receipt_" + write_request_id + ".json");
-	WriteFileAtomically(fs, snapshot_path, snapshot_json);
-	WriteFileAtomically(fs, receipt_path, snapshot_json);
+	WriteFileAtomically(fs, snapshot_path, manifest_json);
 
-	current_version = next_version;
-	snapshots.push_back(snap);
-	receipts_by_request_id[write_request_id] = snap;
-	committed_content_by_request_id[write_request_id] = write_set.content_id;
+	state->current_version = next_version;
+	state->snapshots.push_back(snap);
+	state->receipts_by_request_id[write_request_id] = snap;
+	state->committed_content_by_request_id[write_request_id] = write_set.content_id;
 
-	// 5. Post-commit response-loss fault: catalog commit succeeded durably, caller receives UNKNOWN.
+	try {
+		WriteFileAtomically(fs, receipt_path, manifest_json);
+	} catch (...) {
+		// v{N+1}.json is already durably committed; LookupOutcomeFromStorage recovers via metadata/v*.json.
+	}
+
+	// 6. Post-commit response-loss fault: catalog commit succeeded durably, caller receives UNKNOWN.
 	if (fault_mode == LakehouseCommitFaultMode::POST_COMMIT_TIMEOUT_UNKNOWN) {
 		ParallelWriteCommitResult res;
 		res.outcome = WriteOutcomeState::UNKNOWN;
@@ -1180,7 +1571,7 @@ ParallelWriteCommitResult LakehouseManifestCommitAdapter::Commit(FileSystem &fs,
 	committed.outcome = WriteOutcomeState::COMMITTED;
 	committed.write_request_id = write_request_id;
 	committed.target = effective_target;
-	committed.committed_version = current_version;
+	committed.committed_version = state->current_version;
 	committed.affected_rows = snap.total_rows;
 	committed.committed_files = static_cast<uint64_t>(snap.added_files.size());
 	committed.committed_bytes = snap.total_bytes;
@@ -1190,31 +1581,22 @@ ParallelWriteCommitResult LakehouseManifestCommitAdapter::Commit(FileSystem &fs,
 WriteOutcomeRecord LakehouseManifestCommitAdapter::LookupOutcome(FileSystem &fs, const string &write_request_id,
                                                                  const string &target) {
 	ValidateWriteRequestIdForPath(write_request_id);
-	const string effective_target = target.empty() ? table_identifier : target;
+	const string effective_target = target.empty() ? state->config.table_identifier : target;
 
-	WriteOutcomeRecord rec;
-	rec.write_request_id = write_request_id;
-	rec.target = effective_target;
 	{
-		lock_guard<mutex> guard(lock);
-		if (receipts_by_request_id.find(write_request_id) != receipts_by_request_id.end()) {
+		lock_guard<mutex> guard(state->lock);
+		if (state->receipts_by_request_id.find(write_request_id) != state->receipts_by_request_id.end()) {
+			WriteOutcomeRecord rec;
+			rec.write_request_id = write_request_id;
+			rec.target = effective_target;
 			rec.outcome = WriteOutcomeState::COMMITTED;
 			rec.terminal = true;
 			return rec;
 		}
 	}
 
-	const string receipt_path =
-	    JoinDirectoryPath(JoinDirectoryPath(warehouse_root, "metadata"), "receipt_" + write_request_id + ".json");
-	if (fs.FileExists(receipt_path)) {
-		rec.outcome = WriteOutcomeState::COMMITTED;
-		rec.terminal = true;
-		return rec;
-	}
-
-	rec.outcome = WriteOutcomeState::NOT_COMMITTED;
-	rec.terminal = true;
-	rec.safe_error_message = "No commit receipt found for write_request_id";
+	auto rec = LookupOutcomeFromStorage(fs, state->config, write_request_id);
+	rec.target = effective_target;
 	return rec;
 }
 
@@ -1223,13 +1605,13 @@ void LakehouseManifestCommitAdapter::AbortBestEffort(FileSystem &fs, const strin
 }
 
 void LakehouseManifestCommitAdapter::SetExpectedBaseVersion(uint64_t expected_base_version_p) {
-	lock_guard<mutex> guard(lock);
-	expected_base_version = expected_base_version_p;
+	lock_guard<mutex> guard(state->lock);
+	state->expected_base_version = expected_base_version_p;
 }
 
 void LakehouseManifestCommitAdapter::SetNextCommitFaultMode(LakehouseCommitFaultMode mode) {
-	lock_guard<mutex> guard(lock);
-	next_fault_mode = mode;
+	lock_guard<mutex> guard(state->lock);
+	state->next_fault_mode = mode;
 }
 
 CommitOutcome LakehouseManifestCommitAdapter::ToCoreSeam13Outcome(const ParallelWriteCommitResult &result) {
@@ -1256,51 +1638,49 @@ CommitOutcome LakehouseManifestCommitAdapter::ToCoreSeam13Outcome(const Parallel
 	                              result.write_request_id);
 }
 
-void LakehouseManifestCommitAdapter::RegisterWithWriteCoordinator(DatabaseInstance &db, FileSystem &fs) {
+void LakehouseManifestCommitAdapter::RegisterWithWriteCoordinator(DatabaseInstance &db, FileSystem &) {
 	auto coordinator = WriteCoordinator::Get(db);
-	FileSystem *fs_ptr = &fs;
-	const string target_id = table_identifier;
-	auto lookup_cb = [this, fs_ptr, target_id](const string &req_id) {
-		return this->LookupOutcome(*fs_ptr, req_id, target_id);
+	// DatabaseInstance owns WriteCoordinator and therefore always outlives registered callbacks; obtain the
+	// database-scoped FileSystem on demand and hold AdapterState weakly so adapter destruction never dangles.
+	DatabaseInstance *db_ptr = &db;
+	const LakehouseManifestConfig config_copy = state->config;
+	weak_ptr<AdapterState> weak_state = state;
+	auto lookup_cb = [db_ptr, config_copy, weak_state](const string &req_id) {
+		ValidateWriteRequestIdForPath(req_id);
+		if (auto st = weak_state.lock()) {
+			lock_guard<mutex> guard(st->lock);
+			if (st->receipts_by_request_id.find(req_id) != st->receipts_by_request_id.end()) {
+				WriteOutcomeRecord rec;
+				rec.write_request_id = req_id;
+				rec.target = config_copy.table_identifier;
+				rec.outcome = WriteOutcomeState::COMMITTED;
+				rec.terminal = true;
+				return rec;
+			}
+		}
+		auto &resolve_fs = FileSystem::GetFileSystem(*db_ptr);
+		return LookupOutcomeFromStorage(resolve_fs, config_copy, req_id);
 	};
-	coordinator->RegisterResolver(table_identifier, lookup_cb);
-	if (warehouse_root != table_identifier) {
-		coordinator->RegisterResolver(warehouse_root, lookup_cb);
+	coordinator->RegisterResolver(config_copy.table_identifier, lookup_cb);
+	if (config_copy.warehouse_root != config_copy.table_identifier) {
+		coordinator->RegisterResolver(config_copy.warehouse_root, lookup_cb);
 	}
-
-	// Bridge durable committed receipts into DuckSkeinDatabaseState for cross-instance lookup.
-	auto db_state = GetDatabaseState(db);
-	db_state->SetWriteResolver([this, fs_ptr, target_id](const string &req_id, WriteOutcomeRow &out) {
-		if (!IsSafeSingleFileName(req_id)) {
-			return false;
-		}
-		auto rec = this->LookupOutcome(*fs_ptr, req_id, target_id);
-		if (rec.outcome != WriteOutcomeState::COMMITTED) {
-			return false;
-		}
-		out.write_request_id = rec.write_request_id;
-		out.target = rec.target;
-		out.outcome = WriteOutcomeStateToString(rec.outcome);
-		out.terminal = rec.terminal;
-		out.safe_error_message = rec.safe_error_message;
-		return true;
-	});
 }
 
 uint64_t LakehouseManifestCommitAdapter::CurrentVersion() const {
-	lock_guard<mutex> guard(lock);
-	return current_version;
+	lock_guard<mutex> guard(state->lock);
+	return state->current_version;
 }
 
 vector<LakehouseSnapshot> LakehouseManifestCommitAdapter::GetSnapshots() const {
-	lock_guard<mutex> guard(lock);
-	return snapshots;
+	lock_guard<mutex> guard(state->lock);
+	return state->snapshots;
 }
 
 vector<WrittenFileEntry> LakehouseManifestCommitAdapter::GetCurrentCommittedFiles() const {
-	lock_guard<mutex> guard(lock);
+	lock_guard<mutex> guard(state->lock);
 	vector<WrittenFileEntry> result;
-	for (const auto &snap : snapshots) {
+	for (const auto &snap : state->snapshots) {
 		result.insert(result.end(), snap.added_files.begin(), snap.added_files.end());
 	}
 	return result;
@@ -1363,6 +1743,31 @@ bool ShouldUseParallelParquetDirectoryWrite(const string &format_name, const str
 		return true;
 	}
 	return fs.DirectoryExists(file_path);
+}
+
+bool IsSupportedParallelParquetCopyOptions(CopyOverwriteMode overwrite_mode,
+                                           const case_insensitive_map_t<vector<Value>> &options) {
+	switch (overwrite_mode) {
+	case CopyOverwriteMode::COPY_ERROR_ON_CONFLICT:
+	case CopyOverwriteMode::COPY_OVERWRITE:
+	case CopyOverwriteMode::COPY_OVERWRITE_OR_IGNORE:
+		break;
+	default:
+		return false;
+	}
+
+	for (const auto &entry : options) {
+		const string &key = entry.first;
+		const bool supported = StringUtil::CIEquals(key, "compression") || StringUtil::CIEquals(key, "codec") ||
+		                       StringUtil::CIEquals(key, "row_group_size") || StringUtil::CIEquals(key, "format") ||
+		                       StringUtil::CIEquals(key, "per_thread_output") ||
+		                       StringUtil::CIEquals(key, "overwrite") ||
+		                       StringUtil::CIEquals(key, "overwrite_or_ignore");
+		if (!supported) {
+			return false;
+		}
+	}
+	return true;
 }
 
 } // namespace duckskein

@@ -3,14 +3,17 @@
 #include "duckskein/error.hpp"
 #include "duckskein/provider/write_coordinator.hpp"
 
+#include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/common/enums/copy_overwrite_mode.hpp"
 #include "duckdb/common/file_system.hpp"
+#include "duckdb/common/identifier.hpp"
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/shared_ptr.hpp"
 #include "duckdb/common/string.hpp"
 #include "duckdb/common/typedefs.hpp"
 #include "duckdb/common/types.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
+#include "duckdb/common/types/value.hpp"
 #include "duckdb/common/unique_ptr.hpp"
 #include "duckdb/common/unordered_map.hpp"
 #include "duckdb/common/vector.hpp"
@@ -18,6 +21,7 @@
 #include "duckdb/transaction/transaction_manager.hpp"
 
 #include <functional>
+#include <type_traits>
 
 namespace duckdb {
 class DatabaseInstance;
@@ -162,6 +166,12 @@ private:
 	CopyOverwriteMode overwrite_mode;
 };
 
+// Immutable storage coordinates for a LakehouseManifestCommitAdapter table.
+struct LakehouseManifestConfig {
+	string table_identifier;
+	string warehouse_root;
+};
+
 // Snapshot metadata published atomically by LakehouseManifestCommitAdapter (DuckLake / Iceberg / Delta model).
 struct LakehouseSnapshot {
 	uint64_t version = 0;
@@ -216,16 +226,18 @@ public:
 	vector<WrittenFileEntry> GetCurrentCommittedFiles() const;
 
 private:
-	string table_identifier;
-	string warehouse_root;
+	struct AdapterState {
+		LakehouseManifestConfig config;
+		mutable mutex lock;
+		uint64_t current_version = 0;
+		uint64_t expected_base_version = NumericLimits<uint64_t>::Maximum();
+		LakehouseCommitFaultMode next_fault_mode = LakehouseCommitFaultMode::NONE;
+		vector<LakehouseSnapshot> snapshots;
+		unordered_map<string, LakehouseSnapshot> receipts_by_request_id;
+		unordered_map<string, string> committed_content_by_request_id;
+	};
 
-	mutable mutex lock;
-	uint64_t current_version = 0;
-	uint64_t expected_base_version = NumericLimits<uint64_t>::Maximum();
-	LakehouseCommitFaultMode next_fault_mode = LakehouseCommitFaultMode::NONE;
-	vector<LakehouseSnapshot> snapshots;
-	unordered_map<string, LakehouseSnapshot> receipts_by_request_id;
-	unordered_map<string, string> committed_content_by_request_id;
+	shared_ptr<AdapterState> state;
 };
 
 // Path hygiene, manifest integrity, and validation helpers.
@@ -243,6 +255,24 @@ idx_t CountRegularFilesRecursive(FileSystem &fs, const string &dir_path);
 // Evaluates whether a COPY TO target path & options qualify for parallel multi-Worker directory Parquet output.
 bool ShouldUseParallelParquetDirectoryWrite(const string &format_name, const string &file_path, bool per_thread_output,
                                             bool partition_output, FileSystem &fs);
+
+// Returns true iff overwrite_mode and all COPY options are explicitly supported by DuckSkein parallel Parquet writer.
+// Rejects COPY_APPEND and any unsupported Parquet/COPY option (ENCRYPTION_CONFIG, FILENAME_PATTERN, FIELD_IDS,
+// KV_METADATA, FILE_EXTENSION, PARQUET_VERSION, COMPRESSION_LEVEL, SHREDDING, WRITE_BLOOM_FILTER, etc.).
+bool IsSupportedParallelParquetCopyOptions(CopyOverwriteMode overwrite_mode,
+                                           const case_insensitive_map_t<vector<Value>> &options);
+
+// Overload accepting DuckDB CopyInfo::options (identifier_map_t<vector<Value>>) without making {} calls ambiguous.
+template <typename MapT,
+          typename std::enable_if<std::is_same<MapT, identifier_map_t<vector<Value>>>::value, int>::type = 0>
+inline bool IsSupportedParallelParquetCopyOptions(CopyOverwriteMode overwrite_mode, const MapT &options) {
+	case_insensitive_map_t<vector<Value>> converted;
+	converted.reserve(options.size());
+	for (const auto &entry : options) {
+		converted.emplace(entry.first.GetIdentifierName(), entry.second);
+	}
+	return IsSupportedParallelParquetCopyOptions(overwrite_mode, converted);
+}
 
 } // namespace duckskein
 } // namespace duckdb

@@ -65,11 +65,18 @@ public:
 	// Registers a Provider outcome resolver matched by longest target prefix (or "*" wildcard).
 	void RegisterResolver(const string &target_prefix, write_outcome_resolver_t resolver);
 
+	// Allocates a strictly monotonic sequence number for connection-scoped write outcome ordering.
+	uint64_t AllocateOutcomeSequence();
+
 	// Records the most recent write outcome for a connection (redacting any sensitive tokens from safe_error_message).
-	void RecordWriteOutcome(connection_t connection_id, const WriteOutcomeRecord &record);
+	void RecordWriteOutcome(connection_t connection_id, const WriteOutcomeRecord &record, uint64_t *out_seq = nullptr);
 
 	// Retrieves the most recent write outcome recorded on the given connection.
 	bool GetLastWriteOutcome(connection_t connection_id, WriteOutcomeRecord &out_record) const;
+
+	// Retrieves the most recent write outcome and its monotonic sequence number for the given connection.
+	bool GetLastWriteOutcomeWithSeq(connection_t connection_id, WriteOutcomeRecord &out_record,
+	                                uint64_t &out_seq) const;
 
 	// Resolves a write_request_id from a local terminal receipt or by invoking the matching registered resolver.
 	// Throws DuckSkein INVALID_ARGUMENT if write_request_id is empty or no matching resolver exists.
@@ -79,13 +86,19 @@ public:
 	static string SanitizeErrorMessage(const string &raw_message);
 
 private:
+	struct SequencedWriteOutcome {
+		uint64_t seq = 0;
+		WriteOutcomeRecord record;
+	};
+
 	write_outcome_resolver_t FindMatchingResolverLocked(const string &key) const;
 
 	atomic<uint64_t> next_request_seq {1};
+	atomic<uint64_t> next_outcome_seq {1};
 	mutable mutex lock;
 	unordered_map<string, write_outcome_resolver_t> resolvers;
-	unordered_map<connection_t, WriteOutcomeRecord> last_outcome_by_connection;
-	unordered_map<string, WriteOutcomeRecord> records_by_request_id;
+	unordered_map<connection_t, SequencedWriteOutcome> last_outcome_by_connection;
+	mutable unordered_map<string, WriteOutcomeRecord> records_by_request_id;
 };
 
 // ClientContextState hooking Core Seam #13 (PROVIDER_TRISTATE_COMMIT) to record UNKNOWN outcomes cleanly

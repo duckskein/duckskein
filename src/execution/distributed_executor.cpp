@@ -4,6 +4,7 @@
 #include "duckdb/catalog/catalog_entry/aggregate_function_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
 #include "duckdb/common/atomic.hpp"
+#include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/common/constants.hpp"
 #include "duckdb/common/enum_util.hpp"
 #include "duckdb/common/enums/join_type.hpp"
@@ -86,6 +87,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -3630,6 +3633,32 @@ unique_ptr<LogicalGet> MakeParallelWriteLogicalGet(shared_ptr<DistributedQueryPl
 	return new_get;
 }
 
+bool IsDefaultFilenamePattern(const FilenamePattern &pattern) {
+	// DuckDB's default FilenamePattern is legacy literal "data_" followed by an offset at index 5 with no UUIDs.
+	return !pattern.HasUUID() && pattern.SerializeSegments().empty() && pattern.SerializeBase() == "data_" &&
+	       pattern.SerializePos() == 5;
+}
+
+void CleanupQueryOnRemoteWorkers(const DistributedQueryPlan &plan, const string &local_endpoint) {
+	std::unordered_set<string> remote_endpoints;
+	remote_endpoints.reserve(plan.workers.size());
+	for (const auto &w : plan.workers) {
+		if (!w.endpoint.empty() && w.endpoint != local_endpoint) {
+			remote_endpoints.insert(w.endpoint);
+		}
+	}
+	CleanupQueryRequest cleanup_req;
+	cleanup_req.query_id = plan.query_id;
+	for (const auto &ep_str : remote_endpoints) {
+		try {
+			const auto ep = ParseAndNormalizeEndpoint(ep_str);
+			(void)WorkerRpcClient::CleanupQuery(ep, plan.worker_settings, cleanup_req, 2000);
+		} catch (...) {
+			// Best-effort remote hub cleanup must never mask query results or errors.
+		}
+	}
+}
+
 void DuckSkeinOptimizeFunction(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	auto &context = input.context;
 
@@ -3724,7 +3753,23 @@ void DuckSkeinOptimizeFunction(OptimizerExtensionInput &input, unique_ptr<Logica
 	if (plan->type == LogicalOperatorType::LOGICAL_COPY_TO_FILE) {
 		auto &copy = plan->Cast<LogicalCopyToFile>();
 		if (!context.transaction.IsAutoCommit() || copy.return_type != CopyFunctionReturnType::CHANGED_ROWS ||
-		    copy.rotate || copy.children.size() != 1 || !copy.children[0]) {
+		    copy.rotate || copy.batches_per_file.IsValid() || copy.file_size_bytes.IsValid() ||
+		    copy.batch_size_bytes.IsValid() || copy.use_tmp_file || copy.write_partition_columns ||
+		    !copy.partition_columns.empty() || !copy.order_columns.empty() ||
+		    copy.partition_path_expression != nullptr || !copy.hive_file_pattern ||
+		    copy.preserve_order == PreserveOrderType::PRESERVE_ORDER ||
+		    !IsDefaultFilenamePattern(copy.filename_pattern) ||
+		    (!copy.file_extension.empty() && !StringUtil::CIEquals(copy.file_extension, "parquet")) ||
+		    copy.children.size() != 1 || !copy.children[0]) {
+			return;
+		}
+		case_insensitive_map_t<vector<Value>> copy_options;
+		if (copy.copy_info) {
+			for (const auto &entry : copy.copy_info->options) {
+				copy_options.emplace(entry.first.GetIdentifierName(), entry.second);
+			}
+		}
+		if (!IsSupportedParallelParquetCopyOptions(copy.overwrite_mode, copy_options)) {
 			return;
 		}
 		auto &fs = FileSystem::GetFileSystem(context);
@@ -3926,18 +3971,31 @@ NormalizedEndpoint MakeEphemeralLoopbackEndpoint() {
 // cancellation propagation, and execution telemetry for both SELECT and parallel-write distributed plans.
 class DistributedStageRunner {
 public:
-	DistributedStageRunner(ClientContext &context, QueryExchangeHub &hub_p, const DistributedQueryPlan &plan_p,
-	                       string actual_coord_endpoint_p, string write_staging_dir_p = string(),
-	                       string write_request_id_p = string())
-	    : hub(hub_p), plan(plan_p), actual_coord_endpoint(std::move(actual_coord_endpoint_p)),
+	DistributedStageRunner(ClientContext &context_p, shared_ptr<QueryExchangeHub> hub_p,
+	                       const DistributedQueryPlan &plan_p, string actual_coord_endpoint_p,
+	                       string write_staging_dir_p = string(), string write_request_id_p = string())
+	    : context(context_p), hub(std::move(hub_p)), plan(plan_p), query_id(plan_p.query_id),
+	      worker_settings(plan_p.worker_settings), actual_coord_endpoint(std::move(actual_coord_endpoint_p)),
 	      write_staging_dir(std::move(write_staging_dir_p)), write_request_id(std::move(write_request_id_p)),
 	      local_profile(ExecutionProfile::CurrentLocal()),
-	      session_semantics(SessionSemanticsManifest::CaptureFromContext(context)), worker_stats(plan_p.workers.size()),
-	      stage_rows(plan_p.stages.size(), 0), stage_bytes(plan_p.stages.size(), 0),
-	      exchange_bytes(plan_p.exchanges.size(), 0), exchange_max_part_bytes(plan_p.exchanges.size(), 0) {
+	      session_semantics(SessionSemanticsManifest::CaptureFromContext(context_p)),
+	      worker_stats(plan_p.workers.size()), stage_rows(plan_p.stages.size(), 0),
+	      stage_bytes(plan_p.stages.size(), 0), exchange_bytes(plan_p.exchanges.size(), 0),
+	      exchange_max_part_bytes(plan_p.exchanges.size(), 0) {
+		worker_endpoints.reserve(plan.workers.size());
+		std::unordered_set<string> seen_endpoints;
+		seen_endpoints.reserve(plan.workers.size());
 		for (uint32_t p = 0; p < static_cast<uint32_t>(plan.workers.size()); p++) {
 			worker_stats[p].worker_position = p;
 			worker_stats[p].endpoint = plan.workers[p].endpoint;
+			worker_endpoints.push_back(plan.workers[p].endpoint);
+			if (!plan.workers[p].endpoint.empty() && seen_endpoints.insert(plan.workers[p].endpoint).second) {
+				unique_worker_endpoints.push_back(plan.workers[p].endpoint);
+			}
+		}
+		stage_worker_counts.reserve(plan.stages.size());
+		for (const auto &stage : plan.stages) {
+			stage_worker_counts.push_back(stage.worker_count);
 		}
 		for (idx_t i = 0; i < plan.exchanges.size(); i++) {
 			exchange_id_to_idx[plan.exchanges[i].exchange_id] = i;
@@ -3980,8 +4038,8 @@ public:
 				if (out_coordinator_gather_exchanges) {
 					out_coordinator_gather_exchanges->push_back(ex.exchange_id);
 				}
-				hub.PrepareChannel(plan.query_id, ex.exchange_id, 0, ex.producer_count,
-				                   plan.frozen_settings.exchange_credit_bytes, &BufferManager::GetBufferManager(db));
+				hub->PrepareChannel(plan.query_id, ex.exchange_id, 0, ex.producer_count,
+				                    plan.frozen_settings.exchange_credit_bytes, &BufferManager::GetBufferManager(db));
 			} else {
 				for (uint32_t p = 0; p < ex.consumer_count; p++) {
 					PrepareExchangeRequest prep;
@@ -3995,6 +4053,33 @@ public:
 				}
 			}
 		}
+	}
+
+	// Waits until all threads finish while polling ClientContext::IsInterrupted and QueryExchangeHub cancellation,
+	// propagating remote CANCEL_QUERY_REQ promptly without stalling on long-running Worker RPCs.
+	void JoinThreadsWithInterruptWatch(vector<std::thread> &threads, const std::atomic<idx_t> &remaining,
+	                                   std::mutex &done_mu, std::condition_variable &done_cv,
+	                                   const string &cancel_reason) {
+		while (remaining.load(std::memory_order_acquire) > 0) {
+			if (context.IsInterrupted() || hub->IsQueryCancelled(query_id)) {
+				MarkExternallyCancelledIfNoFailure();
+				CancelAllWorkers(cancel_reason);
+			}
+			std::unique_lock<std::mutex> lk(done_mu);
+			done_cv.wait_for(lk, std::chrono::milliseconds(20),
+			                 [&]() { return remaining.load(std::memory_order_acquire) == 0; });
+		}
+		for (auto &t : threads) {
+			if (t.joinable()) {
+				t.join();
+			}
+		}
+		threads.clear();
+	}
+
+	void JoinLaunchedWorkersWithInterruptWatch(vector<std::thread> &worker_threads, const string &cancel_reason) {
+		JoinThreadsWithInterruptWatch(worker_threads, active_worker_threads, active_done_mu, active_done_cv,
+		                              cancel_reason);
 	}
 
 	void LaunchWorkerStages(vector<std::thread> &worker_threads) {
@@ -4065,9 +4150,18 @@ public:
 			}
 
 			for (uint32_t stage_idx : topo_order) {
+				if (context.IsInterrupted() || hub->IsQueryCancelled(query_id)) {
+					MarkExternallyCancelledIfNoFailure();
+					CancelAllWorkers("Query cancelled before SHARED_SPOOL wave");
+					ThrowDuckSkeinError(DuckSkeinErrorClass::QUERY_CANCELLED, "QUERY_CANCELLED",
+					                    "Distributed query '" + query_id + "' was cancelled before SHARED_SPOOL wave");
+				}
 				const DistributedStageDescriptor *stage_ptr = &plan.stages[stage_idx];
 				{
 					vector<std::thread> wave_threads;
+					std::atomic<idx_t> wave_remaining {stage_ptr->worker_count};
+					std::mutex wave_done_mu;
+					std::condition_variable wave_done_cv;
 					ScopeExit join_wave_guard([&]() {
 						for (auto &t : wave_threads) {
 							if (t.joinable()) {
@@ -4078,8 +4172,23 @@ public:
 					wave_threads.reserve(stage_ptr->worker_count);
 					for (uint32_t p = 0; p < stage_ptr->worker_count; p++) {
 						wave_threads.emplace_back(
-						    [this, stage_ptr, p]() { RunWorkerTask(*stage_ptr, p, /*cancel_on_fail=*/false); });
+						    [this, stage_ptr, p, &wave_remaining, &wave_done_mu, &wave_done_cv]() {
+							    ScopeExit notify_done([&]() {
+								    {
+									    std::lock_guard<std::mutex> lk(wave_done_mu);
+									    wave_remaining.fetch_sub(1, std::memory_order_acq_rel);
+								    }
+								    wave_done_cv.notify_all();
+							    });
+							    RunWorkerTask(*stage_ptr, p, /*cancel_on_fail=*/true);
+						    });
 					}
+					JoinThreadsWithInterruptWatch(wave_threads, wave_remaining, wave_done_mu, wave_done_cv,
+					                              "Query cancelled during SHARED_SPOOL wave");
+				}
+				if (context.IsInterrupted() || WasExternallyCancelled()) {
+					ThrowDuckSkeinError(DuckSkeinErrorClass::QUERY_CANCELLED, "QUERY_CANCELLED",
+					                    "Distributed query '" + query_id + "' was cancelled during SHARED_SPOOL wave");
 				}
 				if (any_worker_failed.load(std::memory_order_acquire)) {
 					ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "WORKER_STAGE_FAILED",
@@ -4087,33 +4196,77 @@ public:
 				}
 			}
 		} else {
+			if (context.IsInterrupted() || hub->IsQueryCancelled(query_id)) {
+				MarkExternallyCancelledIfNoFailure();
+				CancelAllWorkers("Query cancelled before worker stage launch");
+				ThrowDuckSkeinError(DuckSkeinErrorClass::QUERY_CANCELLED, "QUERY_CANCELLED",
+				                    "Distributed query '" + query_id + "' was cancelled before launch");
+			}
+			idx_t total_tasks = 0;
+			for (const auto &stage : plan.stages) {
+				if (!stage.is_coordinator_root) {
+					total_tasks += stage.worker_count;
+				}
+			}
+			active_worker_threads.store(total_tasks, std::memory_order_release);
+			worker_threads.reserve(total_tasks);
 			for (const auto &stage : plan.stages) {
 				if (stage.is_coordinator_root) {
 					continue;
 				}
 				const DistributedStageDescriptor *stage_ptr = &stage;
 				for (uint32_t p = 0; p < stage.worker_count; p++) {
-					worker_threads.emplace_back(
-					    [this, stage_ptr, p]() { RunWorkerTask(*stage_ptr, p, /*cancel_on_fail=*/true); });
+					worker_threads.emplace_back([this, stage_ptr, p]() {
+						ScopeExit notify_done([&]() {
+							{
+								std::lock_guard<std::mutex> lk(active_done_mu);
+								active_worker_threads.fetch_sub(1, std::memory_order_acq_rel);
+							}
+							active_done_cv.notify_all();
+						});
+						RunWorkerTask(*stage_ptr, p, /*cancel_on_fail=*/true);
+					});
 				}
 			}
 		}
 	}
 
+	// Idempotent cancellation dispatch: only accesses owned value members so concurrent callbacks cannot UAF `plan`.
 	void CancelAllWorkers(const string &reason) {
+		if (cancel_dispatched.exchange(true, std::memory_order_acq_rel)) {
+			return;
+		}
+		std::lock_guard<std::mutex> exec_guard(cancel_exec_mutex);
 		DisableUnpublishedFilters(NumericLimits<uint32_t>::Maximum());
 		CancelQueryRequest cancel_req;
-		cancel_req.query_id = plan.query_id;
+		cancel_req.query_id = query_id;
 		cancel_req.reason = reason;
-		for (const auto &w : plan.workers) {
+		for (const auto &ep_str : unique_worker_endpoints) {
 			try {
-				const auto ep = ParseAndNormalizeEndpoint(w.endpoint);
-				WorkerRpcClient::CancelQuery(ep, plan.worker_settings, cancel_req, 2000);
+				const auto ep = ParseAndNormalizeEndpoint(ep_str);
+				WorkerRpcClient::CancelQuery(ep, worker_settings, cancel_req, 2000);
 			} catch (...) {
 				// Best-effort remote cancellation.
 			}
 		}
-		hub.CancelQuery(plan.query_id, reason);
+		hub->CancelQuery(query_id, reason);
+	}
+
+	void MarkExternallyCancelledIfNoFailure() {
+		if (!any_worker_failed.load(std::memory_order_acquire)) {
+			externally_cancelled.store(true, std::memory_order_release);
+		}
+	}
+
+	bool WasExternallyCancelled() const {
+		return externally_cancelled.load(std::memory_order_acquire);
+	}
+
+	// Prevents late cancellation callbacks from firing after teardown and waits for any in-flight CancelAllWorkers call
+	// to complete before CLEANUP_QUERY_REQ releases hub state.
+	void FinalizeCancellation() {
+		cancel_dispatched.store(true, std::memory_order_release);
+		std::lock_guard<std::mutex> exec_guard(cancel_exec_mutex);
 	}
 
 	DistributedQueryExecutionSummary BuildExecutionSummary() const {
@@ -4255,12 +4408,12 @@ private:
 
 	void BroadcastRuntimeFilter(const DistributedRuntimeFilterDescriptor &desc,
 	                            const PublishRuntimeFilterRequest &pub_req) {
-		const uint32_t target_workers = MinValue<uint32_t>(plan.stages[desc.consumer_stage_id].worker_count,
-		                                                   static_cast<uint32_t>(plan.workers.size()));
+		const uint32_t target_workers = MinValue<uint32_t>(stage_worker_counts[desc.consumer_stage_id],
+		                                                   static_cast<uint32_t>(worker_endpoints.size()));
 		for (uint32_t p = 0; p < target_workers; p++) {
 			try {
-				const auto ep = ParseAndNormalizeEndpoint(plan.workers[p].endpoint);
-				WorkerRpcClient::PublishRuntimeFilter(ep, plan.worker_settings, pub_req);
+				const auto ep = ParseAndNormalizeEndpoint(worker_endpoints[p]);
+				WorkerRpcClient::PublishRuntimeFilter(ep, worker_settings, pub_req);
 			} catch (...) {
 				// Best-effort publication so unreachable workers never stall remaining peers.
 			}
@@ -4283,7 +4436,7 @@ private:
 				lf.published_to_consumers = true;
 
 				PublishRuntimeFilterRequest pub_req;
-				pub_req.query_id = plan.query_id;
+				pub_req.query_id = query_id;
 				pub_req.filter_id = lf.desc.filter_id;
 				pub_req.filter_kind = lf.desc.filter_kind;
 				pub_req.effective_mode = static_cast<uint8_t>(AdaptiveFilterMode::DISABLED);
@@ -4426,13 +4579,27 @@ private:
 		}
 	}
 
-	QueryExchangeHub &hub;
+	ClientContext &context;
+	shared_ptr<QueryExchangeHub> hub;
 	const DistributedQueryPlan &plan;
+	// Owned cancellation metadata so concurrent CancelAllWorkers callbacks never dereference `plan`.
+	string query_id;
+	GlobalWorkerSettings worker_settings;
+	vector<string> worker_endpoints;
+	vector<string> unique_worker_endpoints;
+	vector<uint32_t> stage_worker_counts;
 	string actual_coord_endpoint;
 	string write_staging_dir;
 	string write_request_id;
 	ExecutionProfile local_profile;
 	SessionSemanticsManifest session_semantics;
+
+	std::atomic<bool> cancel_dispatched {false};
+	std::atomic<bool> externally_cancelled {false};
+	std::mutex cancel_exec_mutex;
+	std::atomic<idx_t> active_worker_threads {0};
+	std::mutex active_done_mu;
+	std::condition_variable active_done_cv;
 
 	std::mutex filter_mutex;
 	vector<LiveRuntimeFilter> live_filters;
@@ -4637,27 +4804,9 @@ vector<unique_ptr<DataChunk>> DistributedQueryCoordinator::ExecuteDistributedPla
 	runtime_state->TryGetBoundEndpoint(local_endpoint);
 
 	// Always clean up remote Worker hubs, Coordinator exchange channels, and temporary spool segments on scope exit
-	// (runs after join_workers_guard so every Worker stage task has finished).
+	// (runs after join_workers_guard and cleanup_runner_cancel so every Worker stage task and cancel RPC has finished).
 	ScopeExit cleanup_guard([&]() {
-		std::unordered_set<string> remote_endpoints;
-		remote_endpoints.reserve(plan.workers.size());
-		for (const auto &w : plan.workers) {
-			if (!w.endpoint.empty() && w.endpoint != local_endpoint) {
-				remote_endpoints.insert(w.endpoint);
-			}
-		}
-		if (!remote_endpoints.empty()) {
-			CleanupQueryRequest cleanup_req;
-			cleanup_req.query_id = plan.query_id;
-			for (const auto &ep_str : remote_endpoints) {
-				try {
-					const auto ep = ParseAndNormalizeEndpoint(ep_str);
-					(void)WorkerRpcClient::CleanupQuery(ep, plan.worker_settings, cleanup_req, 2000);
-				} catch (...) {
-					// Best-effort remote hub cleanup must never mask query results or errors.
-				}
-			}
-		}
+		CleanupQueryOnRemoteWorkers(plan, local_endpoint);
 		hub->CleanupQuery(plan.query_id);
 		if (plan.use_shared_spool && !plan.spool_uri.empty()) {
 			try {
@@ -4698,8 +4847,20 @@ vector<unique_ptr<DataChunk>> DistributedQueryCoordinator::ExecuteDistributedPla
 
 	// Collect Coordinator-bound gather exchange IDs for PrepareExchange and early-stop detection.
 	vector<uint32_t> coordinator_gather_exchanges;
-	DistributedStageRunner runner(context, *hub, plan, actual_coord_endpoint);
-	runner.PrepareExchanges(db, &coordinator_gather_exchanges);
+	auto runner = make_shared_ptr<DistributedStageRunner>(context, hub, plan, actual_coord_endpoint);
+	weak_ptr<DistributedStageRunner> weak_runner = runner;
+	const uint64_t runner_cancel_handle = hub->RegisterCancelCallback(plan.query_id, [weak_runner]() {
+		if (auto r = weak_runner.lock()) {
+			r->MarkExternallyCancelledIfNoFailure();
+			r->CancelAllWorkers("Query cancelled via QueryExchangeHub");
+		}
+	});
+	ScopeExit cleanup_runner_cancel([&]() {
+		hub->UnregisterCancelCallback(plan.query_id, runner_cancel_handle);
+		runner->FinalizeCancellation();
+	});
+
+	runner->PrepareExchanges(db, &coordinator_gather_exchanges);
 
 	vector<std::thread> worker_threads;
 	ScopeExit join_workers_guard([&]() {
@@ -4709,7 +4870,7 @@ vector<unique_ptr<DataChunk>> DistributedQueryCoordinator::ExecuteDistributedPla
 			}
 		}
 	});
-	runner.LaunchWorkerStages(worker_threads);
+	runner->LaunchWorkerStages(worker_threads);
 
 	// Step 3: Execute Coordinator root fragment (or drain final gather exchange).
 	vector<unique_ptr<DataChunk>> result_chunks;
@@ -4718,7 +4879,7 @@ vector<unique_ptr<DataChunk>> DistributedQueryCoordinator::ExecuteDistributedPla
 		if (plan.has_coordinator_root_plan) {
 			auto coord_con = Connection::CreateInternal(context);
 			auto &coord_ctx = *coord_con.context;
-			runner.SessionSemantics().ApplyAndVerifyOnWorker(coord_ctx);
+			runner->SessionSemantics().ApplyAndVerifyOnWorker(coord_ctx);
 			weak_ptr<ClientContext> weak_coord_ctx = coord_con.context;
 			const uint64_t cancel_handle = hub->RegisterCancelCallback(plan.query_id, [weak_coord_ctx]() {
 				if (auto ctx = weak_coord_ctx.lock()) {
@@ -4755,7 +4916,7 @@ vector<unique_ptr<DataChunk>> DistributedQueryCoordinator::ExecuteDistributedPla
 			}
 
 			// Detect early-stop roots (e.g. LIMIT) where Coordinator finished before all upstream gather EOS arrived.
-			if (!plan.use_shared_spool && !runner.HasWorkerFailure()) {
+			if (!plan.use_shared_spool && !runner->HasWorkerFailure()) {
 				for (uint32_t ex_id : coordinator_gather_exchanges) {
 					auto ch = hub->GetChannel(plan.query_id, ex_id, 0);
 					if (!ch) {
@@ -4771,7 +4932,7 @@ vector<unique_ptr<DataChunk>> DistributedQueryCoordinator::ExecuteDistributedPla
 					}
 				}
 				if (early_stop_cancelled) {
-					runner.CancelAllWorkers("Coordinator root completed early (LIMIT/early-stop)");
+					runner->CancelAllWorkers("Coordinator root completed early (LIMIT/early-stop)");
 					hub->CancelQuery(plan.query_id, "early_stop");
 				}
 			}
@@ -4813,29 +4974,23 @@ vector<unique_ptr<DataChunk>> DistributedQueryCoordinator::ExecuteDistributedPla
 			}
 		}
 	} catch (...) {
-		if (!plan.use_shared_spool) {
-			runner.CancelAllWorkers("Coordinator root execution failed");
+		if (context.IsInterrupted()) {
+			runner->MarkExternallyCancelledIfNoFailure();
 		}
-		for (auto &t : worker_threads) {
-			if (t.joinable()) {
-				t.join();
-			}
-		}
-		const string first_err = runner.FirstWorkerError();
-		if (runner.HasWorkerFailure() && !first_err.empty()) {
+		runner->CancelAllWorkers("Coordinator root execution failed");
+		runner->JoinLaunchedWorkersWithInterruptWatch(worker_threads, "Coordinator root execution failed");
+		const string first_err = runner->FirstWorkerError();
+		if (runner->HasWorkerFailure() && !first_err.empty() && !context.IsInterrupted() &&
+		    !runner->WasExternallyCancelled()) {
 			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "WORKER_STAGE_FAILED", first_err);
 		}
 		throw;
 	}
 
-	for (auto &t : worker_threads) {
-		if (t.joinable()) {
-			t.join();
-		}
-	}
+	runner->JoinLaunchedWorkersWithInterruptWatch(worker_threads, "Distributed query cancelled");
 
-	if (runner.HasWorkerFailure() && !early_stop_cancelled) {
-		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "WORKER_STAGE_FAILED", runner.FirstWorkerError());
+	if (runner->HasWorkerFailure() && !early_stop_cancelled) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "WORKER_STAGE_FAILED", runner->FirstWorkerError());
 	}
 
 	uint64_t coord_output_rows = 0;
@@ -4845,7 +5000,7 @@ vector<unique_ptr<DataChunk>> DistributedQueryCoordinator::ExecuteDistributedPla
 		}
 	}
 
-	const auto summary = runner.BuildExecutionSummary();
+	const auto summary = runner->BuildExecutionSummary();
 	runtime_state->RecordExecutionSummary(summary);
 
 	// Attach a sealed runtime profile overlay when running under EXPLAIN ANALYZE (FORMAT duckskein | duckskein_json).
@@ -4865,8 +5020,8 @@ vector<unique_ptr<DataChunk>> DistributedQueryCoordinator::ExecuteDistributedPla
 				overlay.worker_targets.push_back(std::move(wta));
 			}
 
-			const auto &stage_rows = runner.StageRows();
-			const auto &stage_bytes = runner.StageBytes();
+			const auto &stage_rows = runner->StageRows();
+			const auto &stage_bytes = runner->StageBytes();
 			for (const auto &stage : plan.stages) {
 				FragmentActual fa;
 				fa.fragment_id = StringUtil::Format("F%u", stage.stage_id);
@@ -4892,7 +5047,7 @@ vector<unique_ptr<DataChunk>> DistributedQueryCoordinator::ExecuteDistributedPla
 				ea.exchange_id = StringUtil::Format("E%u", ex.exchange_id);
 				uint64_t ex_bytes = 0;
 				uint64_t ex_max_bytes = 0;
-				if (runner.TryGetExchangeTelemetry(ex.exchange_id, ex_bytes, ex_max_bytes)) {
+				if (runner->TryGetExchangeTelemetry(ex.exchange_id, ex_bytes, ex_max_bytes)) {
 					ea.bytes = ex_bytes;
 					ea.max_partition_bytes = ex_max_bytes;
 				}
@@ -4905,7 +5060,7 @@ vector<unique_ptr<DataChunk>> DistributedQueryCoordinator::ExecuteDistributedPla
 				FilterActual fa;
 				fa.filter_id = StringUtil::Format("RF%u", rfs.filter_id);
 				fa.state = rfs.state;
-				fa.consumer_states.push_back(runner.FilterAnyApplied(i) ? "APPLIED" : "PASS_ALL");
+				fa.consumer_states.push_back(runner->FilterAnyApplied(i) ? "APPLIED" : "PASS_ALL");
 				fa.rows_before = rfs.rows_before;
 				fa.rows_after = rfs.rows_after;
 				overlay.filters_actual.push_back(std::move(fa));
@@ -4923,10 +5078,10 @@ vector<unique_ptr<DataChunk>> DistributedQueryCoordinator::ExecuteDistributedPla
 	}
 
 	if (out_total_bytes_exchanged) {
-		*out_total_bytes_exchanged = runner.TotalBytesSent();
+		*out_total_bytes_exchanged = runner->TotalBytesSent();
 	}
 	if (out_worker_optimizer_invocations) {
-		*out_worker_optimizer_invocations = runner.TotalWorkerOptInvocations();
+		*out_worker_optimizer_invocations = runner->TotalWorkerOptInvocations();
 	}
 	return result_chunks;
 }
@@ -4985,9 +5140,14 @@ ParallelWriteCommitResult DistributedQueryCoordinator::ExecuteParallelWritePlan(
 		throw;
 	}
 
-	// Clean up intermediate exchange channels/spool segments only; write staging cleanup is governed strictly by
-	// tri-state commit semantics (forbidden when commit state is UNKNOWN).
+	string local_endpoint;
+	runtime_state->TryGetBoundEndpoint(local_endpoint);
+
+	// Clean up remote Worker hubs and intermediate exchange channels/spool segments only (runs after worker threads
+	// join and cancel callbacks unregister); write staging cleanup is governed strictly by tri-state commit semantics
+	// (forbidden when commit state is UNKNOWN).
 	ScopeExit cleanup_exchange_guard([&]() {
+		CleanupQueryOnRemoteWorkers(plan, local_endpoint);
 		hub->CleanupQuery(plan.query_id);
 		if (plan.use_shared_spool && !plan.spool_uri.empty()) {
 			try {
@@ -4998,38 +5158,49 @@ ParallelWriteCommitResult DistributedQueryCoordinator::ExecuteParallelWritePlan(
 		}
 	});
 
-	DistributedStageRunner runner(context, *hub, plan, /*actual_coord_endpoint=*/string(), staging_dir,
-	                              write_request_id);
+	auto runner = make_shared_ptr<DistributedStageRunner>(context, hub, plan, /*actual_coord_endpoint=*/string(),
+	                                                      staging_dir, write_request_id);
+	weak_ptr<DistributedStageRunner> weak_runner = runner;
+	const uint64_t runner_cancel_handle = hub->RegisterCancelCallback(plan.query_id, [weak_runner]() {
+		if (auto r = weak_runner.lock()) {
+			r->MarkExternallyCancelledIfNoFailure();
+			r->CancelAllWorkers("Parallel write query cancelled");
+		}
+	});
+	ScopeExit cleanup_runner_cancel([&]() {
+		hub->UnregisterCancelCallback(plan.query_id, runner_cancel_handle);
+		runner->FinalizeCancellation();
+	});
 
 	vector<std::thread> worker_threads;
-	auto join_worker_threads = [&]() {
+	ScopeExit join_workers_guard([&]() {
 		for (auto &t : worker_threads) {
 			if (t.joinable()) {
 				t.join();
 			}
 		}
-		worker_threads.clear();
-	};
+	});
 
 	try {
 		if (plan.use_shared_spool && !plan.exchanges.empty()) {
 			const string query_dir = SharedSpoolExchange::BuildQueryDirectoryPath(plan.spool_uri, plan.query_id);
 			fs.CreateDirectoriesRecursive(query_dir);
 		}
-		runner.PrepareExchanges(db, /*out_coordinator_gather_exchanges=*/nullptr);
-		runner.LaunchWorkerStages(worker_threads);
-		join_worker_threads();
+		runner->PrepareExchanges(db, /*out_coordinator_gather_exchanges=*/nullptr);
+		runner->LaunchWorkerStages(worker_threads);
+		runner->JoinLaunchedWorkersWithInterruptWatch(worker_threads, "Parallel write query cancelled");
 
-		if (runner.HasWorkerFailure()) {
-			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "WORKER_STAGE_FAILED", runner.FirstWorkerError());
-		}
-		if (context.IsInterrupted()) {
+		if (context.IsInterrupted() || runner->WasExternallyCancelled()) {
 			ThrowDuckSkeinError(DuckSkeinErrorClass::QUERY_CANCELLED, "PARALLEL_WRITE_CANCELLED",
 			                    "Parallel write query was cancelled before commit dispatch");
 		}
+		if (runner->HasWorkerFailure()) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "WORKER_STAGE_FAILED",
+			                    runner->FirstWorkerError());
+		}
 	} catch (const std::exception &ex) {
-		runner.CancelAllWorkers(ex.what());
-		join_worker_threads();
+		runner->CancelAllWorkers(ex.what());
+		runner->JoinLaunchedWorkersWithInterruptWatch(worker_threads, "Parallel write query aborted");
 		adapter->AbortBestEffort(fs, write_request_id, staging_dir);
 		record_write_outcome(WriteOutcomeState::NOT_COMMITTED, /*terminal=*/true, ex.what());
 		throw;
@@ -5037,8 +5208,8 @@ ParallelWriteCommitResult DistributedQueryCoordinator::ExecuteParallelWritePlan(
 
 	// Assemble and validate all W Worker task write manifests before entering the atomic commit boundary.
 	const uint32_t writer_count = write_stage.worker_count;
-	const auto &collected_files = runner.CollectedWrittenFiles();
-	const auto &completed_flags = runner.WorkerWriteCompleted();
+	const auto &collected_files = runner->CollectedWrittenFiles();
+	const auto &completed_flags = runner->WorkerWriteCompleted();
 	vector<TaskWriteManifest> worker_manifests;
 	worker_manifests.reserve(writer_count);
 	for (uint32_t p = 0; p < writer_count; p++) {
@@ -5087,13 +5258,13 @@ ParallelWriteCommitResult DistributedQueryCoordinator::ExecuteParallelWritePlan(
 	});
 
 	// Record execution telemetry for all parallel writer workers & upstream stages.
-	const auto summary = runner.BuildExecutionSummary();
+	const auto summary = runner->BuildExecutionSummary();
 	runtime_state->RecordExecutionSummary(summary);
 	if (out_total_bytes_exchanged) {
-		*out_total_bytes_exchanged = runner.TotalBytesSent();
+		*out_total_bytes_exchanged = runner->TotalBytesSent();
 	}
 	if (out_worker_optimizer_invocations) {
-		*out_worker_optimizer_invocations = runner.TotalWorkerOptInvocations();
+		*out_worker_optimizer_invocations = runner->TotalWorkerOptInvocations();
 	}
 
 	ParallelWriteCommitResult commit_res;

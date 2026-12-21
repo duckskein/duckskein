@@ -742,20 +742,6 @@ unique_ptr<GlobalTableFunctionState> ResolveWriteInit(ClientContext &context, Ta
 	auto gstate = make_uniq<WriteOutcomeGlobalState>();
 	const auto &bind_data = input.bind_data->Cast<SingleIdBindData>();
 	auto db_state = GetDatabaseState(DatabaseInstance::GetDatabase(context));
-
-	if (!bind_data.id.empty()) {
-		try {
-			auto wc_resolved = WriteCoordinator::Get(context)->ResolveWrite(bind_data.id);
-			gstate->rows.push_back(ProjectWriteOutcomeRecord(wc_resolved));
-			return std::move(gstate);
-		} catch (const InvalidInputException &ex) {
-			// Fall back to DuckSkeinDatabaseState only when WriteCoordinator has no terminal receipt or resolver.
-			if (string(ex.what()).find("[WRITE_RESOLVER_NOT_FOUND]") == string::npos) {
-				throw;
-			}
-		}
-	}
-
 	gstate->rows.push_back(db_state->ResolveWrite(bind_data.id));
 	return std::move(gstate);
 }
@@ -839,6 +825,10 @@ void RegisterAllFunctions(ExtensionLoader &loader) {
 
 } // namespace
 
+DuckSkeinDatabaseState::DuckSkeinDatabaseState(shared_ptr<WriteCoordinator> write_coordinator_p)
+    : write_coordinator(std::move(write_coordinator_p)) {
+}
+
 void DuckSkeinDatabaseState::RegisterQuery(QueryRegistryEntry entry) {
 	if (entry.query_id.empty()) {
 		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "INVALID_QUERY_ID",
@@ -907,10 +897,10 @@ void DuckSkeinDatabaseState::RecordWriteOutcome(ClientContext &context, WriteOut
 		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "INVALID_WRITE_REQUEST_ID",
 		                    "write_request_id must not be empty");
 	}
-	auto conn_state =
-	    context.registered_state->GetOrCreate<DuckSkeinConnectionState>(DuckSkeinConnectionState::STATE_KEY);
-	conn_state->has_last_write_outcome = true;
-	conn_state->last_write_outcome = record;
+	record.safe_error_message = WriteCoordinator::SanitizeErrorMessage(record.safe_error_message);
+
+	auto wc = WriteCoordinator::Get(context);
+	uint64_t seq = 0;
 
 	// Mirror canonical outcomes into WriteCoordinator so Core Seam #13 and SQL table functions share one timeline.
 	WriteOutcomeState parsed_state = WriteOutcomeState::UNKNOWN;
@@ -921,8 +911,16 @@ void DuckSkeinDatabaseState::RecordWriteOutcome(ClientContext &context, WriteOut
 		wc_rec.outcome = parsed_state;
 		wc_rec.terminal = record.terminal;
 		wc_rec.safe_error_message = record.safe_error_message;
-		WriteCoordinator::Get(context)->RecordWriteOutcome(context.GetConnectionId(), wc_rec);
+		wc->RecordWriteOutcome(context.GetConnectionId(), wc_rec, &seq);
+	} else {
+		seq = wc->AllocateOutcomeSequence();
 	}
+
+	auto conn_state =
+	    context.registered_state->GetOrCreate<DuckSkeinConnectionState>(DuckSkeinConnectionState::STATE_KEY);
+	conn_state->has_last_write_outcome = true;
+	conn_state->last_write_seq = seq;
+	conn_state->last_write_outcome = record;
 
 	lock_guard<mutex> guard(writes_lock);
 	write_outcomes[record.write_request_id] = std::move(record);
@@ -930,16 +928,22 @@ void DuckSkeinDatabaseState::RecordWriteOutcome(ClientContext &context, WriteOut
 
 bool DuckSkeinDatabaseState::GetLastWriteOutcome(ClientContext &context, WriteOutcomeRow &out) const {
 	WriteOutcomeRecord wc_rec;
-	if (WriteCoordinator::Get(context)->GetLastWriteOutcome(context.GetConnectionId(), wc_rec)) {
+	uint64_t wc_seq = 0;
+	const bool has_wc =
+	    WriteCoordinator::Get(context)->GetLastWriteOutcomeWithSeq(context.GetConnectionId(), wc_rec, wc_seq);
+
+	auto conn_state = context.registered_state->Get<DuckSkeinConnectionState>(DuckSkeinConnectionState::STATE_KEY);
+	const bool has_conn = (conn_state && conn_state->has_last_write_outcome);
+
+	if (has_wc && (!has_conn || wc_seq >= conn_state->last_write_seq)) {
 		out = ProjectWriteOutcomeRecord(wc_rec);
 		return true;
 	}
-	auto conn_state = context.registered_state->Get<DuckSkeinConnectionState>(DuckSkeinConnectionState::STATE_KEY);
-	if (!conn_state || !conn_state->has_last_write_outcome) {
-		return false;
+	if (has_conn) {
+		out = conn_state->last_write_outcome;
+		return true;
 	}
-	out = conn_state->last_write_outcome;
-	return true;
+	return false;
 }
 
 void DuckSkeinDatabaseState::SetWriteResolver(write_resolver_fn_t resolver) {
@@ -953,14 +957,37 @@ WriteOutcomeRow DuckSkeinDatabaseState::ResolveWrite(const string &write_request
 		                    "duckskein_resolve_write requires a non-empty write_request_id");
 	}
 	write_resolver_fn_t resolver_copy;
+	shared_ptr<WriteCoordinator> wc_copy;
 	{
 		lock_guard<mutex> guard(writes_lock);
 		resolver_copy = write_resolver;
+		wc_copy = write_coordinator;
 	}
 	if (resolver_copy) {
 		WriteOutcomeRow resolved;
 		if (resolver_copy(write_request_id, resolved)) {
+			if (resolved.write_request_id.empty()) {
+				resolved.write_request_id = write_request_id;
+			}
+			resolved.safe_error_message = WriteCoordinator::SanitizeErrorMessage(resolved.safe_error_message);
 			return resolved;
+		}
+	}
+	{
+		lock_guard<mutex> guard(writes_lock);
+		auto it = write_outcomes.find(write_request_id);
+		if (it != write_outcomes.end() && it->second.terminal) {
+			return it->second;
+		}
+	}
+	if (wc_copy) {
+		try {
+			auto wc_resolved = wc_copy->ResolveWrite(write_request_id);
+			return ProjectWriteOutcomeRecord(wc_resolved);
+		} catch (const InvalidInputException &ex) {
+			if (string(ex.what()).find("[WRITE_RESOLVER_NOT_FOUND]") == string::npos) {
+				throw;
+			}
 		}
 	}
 	{
@@ -992,7 +1019,8 @@ void DuckSkeinDatabaseState::InvokeExplainSnapshotHook(ClientContext &context, c
 }
 
 shared_ptr<DuckSkeinDatabaseState> GetDatabaseState(DatabaseInstance &db) {
-	return db.GetObjectCache().GetOrCreate<DuckSkeinDatabaseState>(DuckSkeinDatabaseState::CACHE_KEY);
+	return db.GetObjectCache().GetOrCreate<DuckSkeinDatabaseState>(DuckSkeinDatabaseState::CACHE_KEY,
+	                                                               WriteCoordinator::Get(db));
 }
 
 FrozenQuerySettings ReadFrozenQuerySettings(const ClientContext &context) {

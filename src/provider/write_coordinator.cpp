@@ -5,8 +5,10 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <utility>
 
 namespace duckdb {
 namespace duckskein {
@@ -75,28 +77,46 @@ void WriteCoordinator::RegisterResolver(const string &target_prefix, write_outco
 	resolvers[target_prefix] = std::move(resolver);
 }
 
-void WriteCoordinator::RecordWriteOutcome(connection_t connection_id, const WriteOutcomeRecord &record) {
+uint64_t WriteCoordinator::AllocateOutcomeSequence() {
+	return next_outcome_seq.fetch_add(1ULL);
+}
+
+void WriteCoordinator::RecordWriteOutcome(connection_t connection_id, const WriteOutcomeRecord &record,
+                                          uint64_t *out_seq) {
 	if (record.outcome != WriteOutcomeState::NATIVE_LOCAL_COMMIT && record.write_request_id.empty()) {
 		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "EMPTY_WRITE_REQUEST_ID",
 		                    "write_request_id must be non-empty for distributed write outcomes");
 	}
 	WriteOutcomeRecord sanitized = record;
 	sanitized.safe_error_message = SanitizeErrorMessage(record.safe_error_message);
+	const uint64_t seq = AllocateOutcomeSequence();
 
-	lock_guard<mutex> guard(lock);
-	last_outcome_by_connection[connection_id] = sanitized;
-	if (!sanitized.write_request_id.empty()) {
-		records_by_request_id[sanitized.write_request_id] = std::move(sanitized);
+	{
+		lock_guard<mutex> guard(lock);
+		last_outcome_by_connection[connection_id] = SequencedWriteOutcome {seq, sanitized};
+		if (!sanitized.write_request_id.empty()) {
+			records_by_request_id[sanitized.write_request_id] = std::move(sanitized);
+		}
+	}
+	if (out_seq) {
+		*out_seq = seq;
 	}
 }
 
 bool WriteCoordinator::GetLastWriteOutcome(connection_t connection_id, WriteOutcomeRecord &out_record) const {
+	uint64_t unused_seq = 0;
+	return GetLastWriteOutcomeWithSeq(connection_id, out_record, unused_seq);
+}
+
+bool WriteCoordinator::GetLastWriteOutcomeWithSeq(connection_t connection_id, WriteOutcomeRecord &out_record,
+                                                  uint64_t &out_seq) const {
 	lock_guard<mutex> guard(lock);
 	const auto it = last_outcome_by_connection.find(connection_id);
 	if (it == last_outcome_by_connection.end()) {
 		return false;
 	}
-	out_record = it->second;
+	out_seq = it->second.seq;
+	out_record = it->second.record;
 	return true;
 }
 
@@ -128,6 +148,7 @@ WriteOutcomeRecord WriteCoordinator::ResolveWrite(const string &write_request_id
 	}
 
 	write_outcome_resolver_t resolver;
+	vector<std::pair<string, write_outcome_resolver_t>> probed_resolvers;
 	string fallback_target;
 	{
 		lock_guard<mutex> guard(lock);
@@ -140,24 +161,64 @@ WriteOutcomeRecord WriteCoordinator::ResolveWrite(const string &write_request_id
 			resolver = FindMatchingResolverLocked(fallback_target);
 		} else {
 			resolver = FindMatchingResolverLocked(write_request_id);
+			if (!resolver && !resolvers.empty()) {
+				probed_resolvers.reserve(resolvers.size());
+				for (const auto &entry : resolvers) {
+					probed_resolvers.emplace_back(entry.first, entry.second);
+				}
+				std::sort(probed_resolvers.begin(), probed_resolvers.end(),
+				          [](const auto &a, const auto &b) { return a.first < b.first; });
+			}
 		}
 	}
 
-	if (!resolver) {
-		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "WRITE_RESOLVER_NOT_FOUND",
-		                    "no write outcome resolver registered for write_request_id '" + write_request_id + "'");
+	if (resolver) {
+		// Invoke resolver outside lock to prevent lock inversion if the provider callback re-enters.
+		WriteOutcomeRecord resolved = resolver(write_request_id);
+		if (resolved.write_request_id.empty()) {
+			resolved.write_request_id = write_request_id;
+		}
+		if (resolved.target.empty()) {
+			resolved.target = fallback_target;
+		}
+		resolved.safe_error_message = SanitizeErrorMessage(resolved.safe_error_message);
+		return resolved;
 	}
 
-	// Invoke resolver outside lock to prevent lock inversion if the provider callback re-enters.
-	WriteOutcomeRecord resolved = resolver(write_request_id);
-	if (resolved.write_request_id.empty()) {
-		resolved.write_request_id = write_request_id;
+	if (!probed_resolvers.empty()) {
+		bool any_succeeded = false;
+		WriteOutcomeRecord not_committed_fallback;
+		for (const auto &entry : probed_resolvers) {
+			WriteOutcomeRecord candidate;
+			try {
+				candidate = entry.second(write_request_id);
+			} catch (...) {
+				continue;
+			}
+			if (candidate.write_request_id.empty()) {
+				candidate.write_request_id = write_request_id;
+			}
+			if (candidate.target.empty()) {
+				candidate.target = entry.first;
+			}
+			candidate.safe_error_message = SanitizeErrorMessage(candidate.safe_error_message);
+			if (candidate.outcome == WriteOutcomeState::COMMITTED || candidate.outcome == WriteOutcomeState::UNKNOWN) {
+				lock_guard<mutex> guard(lock);
+				records_by_request_id[write_request_id] = candidate;
+				return candidate;
+			}
+			if (!any_succeeded) {
+				not_committed_fallback = std::move(candidate);
+				any_succeeded = true;
+			}
+		}
+		if (any_succeeded) {
+			return not_committed_fallback;
+		}
 	}
-	if (resolved.target.empty()) {
-		resolved.target = fallback_target;
-	}
-	resolved.safe_error_message = SanitizeErrorMessage(resolved.safe_error_message);
-	return resolved;
+
+	ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "WRITE_RESOLVER_NOT_FOUND",
+	                    "no write outcome resolver registered for write_request_id '" + write_request_id + "'");
 }
 
 string WriteCoordinator::SanitizeErrorMessage(const string &raw_message) {
