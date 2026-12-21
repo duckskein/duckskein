@@ -38,6 +38,8 @@ enum class RpcMessageType : uint16_t {
 	HEARTBEAT_RESP = 16,
 	PUBLISH_RUNTIME_FILTER_REQ = 17,
 	PUBLISH_RUNTIME_FILTER_RESP = 18,
+	CLEANUP_QUERY_REQ = 19,
+	CLEANUP_QUERY_RESP = 20,
 	ERROR_RESP = 0xFFFF
 };
 
@@ -197,6 +199,14 @@ struct HeartbeatResponse {
 	uint64_t worker_active_queries = 0;
 };
 
+struct CleanupQueryRequest {
+	string query_id;
+};
+
+struct CleanupQueryResponse {
+	bool ok = true;
+};
+
 // Binary wire codecs for all RPC payloads (little-endian, strictly bounds-checked).
 vector<data_t> EncodeHelloRequest(const HelloRequest &req);
 HelloRequest DecodeHelloRequest(const vector<data_t> &bytes);
@@ -229,6 +239,11 @@ HeartbeatResponse DecodeHeartbeatResponse(const vector<data_t> &bytes);
 vector<data_t> EncodePublishRuntimeFilterRequest(const PublishRuntimeFilterRequest &req);
 PublishRuntimeFilterRequest DecodePublishRuntimeFilterRequest(const vector<data_t> &bytes);
 
+vector<data_t> EncodeCleanupQueryRequest(const CleanupQueryRequest &req);
+CleanupQueryRequest DecodeCleanupQueryRequest(const vector<data_t> &bytes);
+vector<data_t> EncodeCleanupQueryResponse(const CleanupQueryResponse &resp);
+CleanupQueryResponse DecodeCleanupQueryResponse(const vector<data_t> &bytes);
+
 vector<data_t> EncodeErrorPayload(const string &error_message);
 string DecodeErrorPayload(const vector<data_t> &bytes);
 
@@ -243,6 +258,7 @@ struct WorkerRpcHandlers {
 	std::function<void(const CancelQueryRequest &)> on_cancel_query;
 	std::function<HeartbeatResponse(const HeartbeatRequest &)> on_heartbeat;
 	std::function<void(const PublishRuntimeFilterRequest &)> on_publish_runtime_filter;
+	std::function<CleanupQueryResponse(const CleanupQueryRequest &)> on_cleanup_query;
 };
 
 // Multi-threaded TCP/mTLS RPC server serving persistent control and native DataChunk exchange connections.
@@ -261,6 +277,8 @@ public:
 	TlsMode ActiveTlsMode() const;
 	uint64_t HandledRequests() const;
 	idx_t TrackedConnectionThreadCount() const;
+	// Returns true iff the calling thread is one of this server's active connection worker threads.
+	bool IsCurrentThreadConnectionWorker() const;
 
 private:
 	struct ConnectionThreadSlot {
@@ -342,6 +360,9 @@ public:
 
 	static void PublishRuntimeFilter(const NormalizedEndpoint &endpoint, const GlobalWorkerSettings &settings,
 	                                 const PublishRuntimeFilterRequest &req, uint32_t timeout_ms = 10000);
+
+	static CleanupQueryResponse CleanupQuery(const NormalizedEndpoint &endpoint, const GlobalWorkerSettings &settings,
+	                                         const CleanupQueryRequest &req, uint32_t timeout_ms = 5000);
 
 	static WorkerConnectionPoolStats GetConnectionPoolStats();
 	static void ClearConnectionPool();

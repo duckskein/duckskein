@@ -532,6 +532,15 @@ void AdaptiveRuntimeFilterMerger::SubmitWorkerContribution(const AdaptiveFilterC
 			return;
 		}
 
+		// Handle explicit producer saturation before `!contrib.empty` so `{empty=true, saturated=true}` fails open
+		// to DISABLED instead of falsely publishing COMPLETE_EMPTY.
+		if (contrib.saturated) {
+			MarkSaturatedLocked();
+			if (contrib.empty || !contrib.has_bounds) {
+				bounds_incomplete = true;
+			}
+		}
+
 		if (!contrib.empty) {
 			any_non_empty = true;
 			is_string_key = is_string_key || contrib.is_string_key || !contrib.exact_string_keys.empty();
@@ -562,9 +571,7 @@ void AdaptiveRuntimeFilterMerger::SubmitWorkerContribution(const AdaptiveFilterC
 			reported_distinct_sum = SaturatingAddU64(reported_distinct_sum, contrib_distinct);
 
 			if (!is_saturated) {
-				if (contrib.saturated) {
-					MarkSaturatedLocked();
-				} else if (has_incoming_bloom) {
+				if (has_incoming_bloom) {
 					PromoteToBloomLocked();
 					const bool merged_ok = merged_bloom.MergeFrom(incoming_bloom);
 					if (!merged_ok) {
@@ -604,6 +611,10 @@ void AdaptiveRuntimeFilterMerger::SubmitWorkerContribution(const AdaptiveFilterC
 							}
 						}
 					}
+				} else {
+					// A non-empty contribution carrying neither exact keys nor a Bloom filter (e.g. bounds-only)
+					// cannot safely merge with key/Bloom peers; degrade to MIN_MAX or DISABLED.
+					MarkSaturatedLocked();
 				}
 
 				if (!is_saturated) {
@@ -617,20 +628,17 @@ void AdaptiveRuntimeFilterMerger::SubmitWorkerContribution(const AdaptiveFilterC
 					}
 				}
 			}
+		}
 
-			// If saturated and MIN_MAX degradation is impossible, disable immediately so consumers stop waiting.
-			if (is_saturated && (!supports_min_max || bounds_incomplete)) {
-				state = FilterPublishState::DISABLED;
-				effective_mode = AdaptiveFilterMode::DISABLED;
-				gate_to_complete = pre_init_gate;
-			}
+		// If saturated and MIN_MAX degradation is impossible, disable immediately so consumers stop waiting.
+		if (is_saturated && (!supports_min_max || bounds_incomplete)) {
+			state = FilterPublishState::DISABLED;
+			effective_mode = AdaptiveFilterMode::DISABLED;
+			gate_to_complete = pre_init_gate;
 		}
 
 		if (state == FilterPublishState::NOT_READY && received_count == expected_producers) {
-			if (!any_non_empty) {
-				state = FilterPublishState::PUBLISHED;
-				effective_mode = AdaptiveFilterMode::COMPLETE_EMPTY;
-			} else if (is_saturated) {
+			if (is_saturated) {
 				if (supports_min_max && has_non_empty_bounds && !bounds_incomplete) {
 					state = FilterPublishState::PUBLISHED;
 					effective_mode = AdaptiveFilterMode::MIN_MAX;
@@ -638,6 +646,9 @@ void AdaptiveRuntimeFilterMerger::SubmitWorkerContribution(const AdaptiveFilterC
 					state = FilterPublishState::DISABLED;
 					effective_mode = AdaptiveFilterMode::DISABLED;
 				}
+			} else if (!any_non_empty) {
+				state = FilterPublishState::PUBLISHED;
+				effective_mode = AdaptiveFilterMode::COMPLETE_EMPTY;
 			} else if (using_bloom) {
 				state = FilterPublishState::PUBLISHED;
 				effective_mode = AdaptiveFilterMode::SPLIT_BLOCK_BLOOM;

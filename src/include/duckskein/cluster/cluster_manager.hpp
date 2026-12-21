@@ -231,6 +231,7 @@ private:
 	string worker_session_id;
 	uint64_t session_counter = 0;
 	uint64_t active_query_count = 0;
+	uint64_t active_drain_waiters = 0;
 
 	uint64_t probe_cache_ttl_ms = DEFAULT_PROBE_CACHE_TTL_MS;
 	worker_probe_fn_t custom_probe_fn;

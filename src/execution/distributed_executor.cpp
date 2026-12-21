@@ -4,6 +4,7 @@
 #include "duckdb/catalog/catalog_entry/aggregate_function_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
 #include "duckdb/common/atomic.hpp"
+#include "duckdb/common/constants.hpp"
 #include "duckdb/common/enum_util.hpp"
 #include "duckdb/common/enums/join_type.hpp"
 #include "duckdb/common/enums/logical_operator_type.hpp"
@@ -24,6 +25,7 @@
 #include "duckdb/execution/operator/aggregate/physical_ungrouped_aggregate.hpp"
 #include "duckdb/execution/operator/aggregate/physical_window.hpp"
 #include "duckdb/execution/operator/join/join_filter_pushdown.hpp"
+#include "duckdb/execution/operator/join/physical_asof_join.hpp"
 #include "duckdb/execution/operator/join/physical_comparison_join.hpp"
 #include "duckdb/execution/operator/join/physical_delim_join.hpp"
 #include "duckdb/execution/operator/join/physical_hash_join.hpp"
@@ -60,6 +62,7 @@
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression/bound_window_expression.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/operator/logical_explain.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
@@ -81,6 +84,7 @@
 #include <atomic>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <queue>
 #include <set>
@@ -206,9 +210,24 @@ public:
 
 	~WorkerRpcRuntimeState() override {
 		StopServer();
+		JoinRetiredStoppers();
+	}
+
+	void JoinRetiredStoppers() {
+		vector<std::thread> stoppers_to_join;
+		{
+			std::lock_guard<std::mutex> guard(server_mutex);
+			stoppers_to_join.swap(retired_stoppers);
+		}
+		for (auto &t : stoppers_to_join) {
+			if (t.joinable()) {
+				t.join();
+			}
+		}
 	}
 
 	void StartServer(unique_ptr<WorkerRpcServer> new_server) {
+		JoinRetiredStoppers();
 		unique_ptr<WorkerRpcServer> old_server;
 		{
 			std::lock_guard<std::mutex> guard(server_mutex);
@@ -227,14 +246,22 @@ public:
 	}
 
 	void StopServer() {
-		unique_ptr<WorkerRpcServer> old_server;
+		unique_ptr<WorkerRpcServer> local_server;
 		{
 			std::lock_guard<std::mutex> guard(server_mutex);
-			old_server = std::move(server);
+			local_server = std::move(server);
 			bound_endpoint.clear();
+			if (local_server && local_server->IsCurrentThreadConnectionWorker()) {
+				// Offload Stop() when triggered from a HandleConnection worker thread (e.g. deferred drain release)
+				// so the server joins this connection thread cleanly instead of self-joining (std::terminate).
+				auto srv = std::shared_ptr<WorkerRpcServer>(local_server.release());
+				retired_stoppers.emplace_back([srv]() { srv->Stop(); });
+				return;
+			}
 		}
-		if (old_server) {
-			old_server->Stop();
+		JoinRetiredStoppers();
+		if (local_server) {
+			local_server->Stop();
 		}
 	}
 
@@ -270,6 +297,7 @@ private:
 	std::atomic<bool> execution_registered {false};
 	mutable std::mutex server_mutex;
 	unique_ptr<WorkerRpcServer> server;
+	vector<std::thread> retired_stoppers;
 	string bound_endpoint;
 	mutable std::mutex summary_mutex;
 	bool has_last_summary = false;
@@ -500,6 +528,68 @@ PhysicalTableScan *FindSingleLeafTableScan(PhysicalOperator &root, bool allow_fi
 		return nullptr;
 	}
 	return nullptr;
+}
+
+// Rewrites `expr` (evaluated on `root`'s output) into a canonical expression referencing `expected_scan`'s
+// ColumnIndex primary indices, inlining projections and SEMI-join LHS mappings down to `expected_scan`.
+unique_ptr<Expression> InlineExpressionToScan(const Expression &expr, const PhysicalOperator &root,
+                                              const PhysicalTableScan *expected_scan, idx_t depth = 0) {
+	if (depth > 32) {
+		return nullptr;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_REF) {
+		const idx_t col_idx = expr.Cast<BoundReferenceExpression>().Index();
+		if (col_idx >= root.types.size()) {
+			return nullptr;
+		}
+		if (root.type == PhysicalOperatorType::TABLE_SCAN) {
+			const auto &scan = root.Cast<PhysicalTableScan>();
+			const idx_t col_id_pos =
+			    scan.projection_ids.empty()
+			        ? col_idx
+			        : (col_idx < scan.projection_ids.size() ? scan.projection_ids[col_idx] : DConstants::INVALID_INDEX);
+			if (&scan != expected_scan || col_id_pos >= scan.column_ids.size() ||
+			    !scan.column_ids[col_id_pos].HasPrimaryIndex() || scan.column_ids[col_id_pos].HasChildren()) {
+				return nullptr;
+			}
+			return make_uniq<BoundReferenceExpression>(
+			    expr.GetReturnType(), static_cast<storage_t>(scan.column_ids[col_id_pos].GetPrimaryIndex()));
+		}
+		if ((root.type == PhysicalOperatorType::FILTER || root.type == PhysicalOperatorType::VERIFY_VECTOR) &&
+		    root.children.size() == 1) {
+			return InlineExpressionToScan(expr, root.children[0].get(), expected_scan, depth + 1);
+		}
+		if (root.type == PhysicalOperatorType::PROJECTION) {
+			const auto &proj = root.Cast<PhysicalProjection>();
+			if (proj.children.size() == 1 && col_idx < proj.select_list.size() && proj.select_list[col_idx]) {
+				return InlineExpressionToScan(*proj.select_list[col_idx], proj.children[0].get(), expected_scan,
+				                              depth + 1);
+			}
+		} else if (root.type == PhysicalOperatorType::HASH_JOIN) {
+			const auto &join = root.Cast<PhysicalHashJoin>();
+			if (join.join_type == JoinType::SEMI && join.children.size() == 2 &&
+			    col_idx < join.lhs_output_columns.col_idxs.size()) {
+				BoundReferenceExpression lhs_ref(expr.GetReturnType(),
+				                                 static_cast<storage_t>(join.lhs_output_columns.col_idxs[col_idx]));
+				return InlineExpressionToScan(lhs_ref, join.children[0].get(), expected_scan, depth + 1);
+			}
+		}
+		return nullptr;
+	}
+
+	auto copy = expr.Copy();
+	bool all_ok = (copy != nullptr);
+	if (all_ok) {
+		ExpressionIterator::EnumerateChildren(*copy, [&](unique_ptr<Expression> &child) {
+			auto inlined = (all_ok && child) ? InlineExpressionToScan(*child, root, expected_scan, depth + 1) : nullptr;
+			if (!inlined) {
+				all_ok = false;
+				return;
+			}
+			child = std::move(inlined);
+		});
+	}
+	return all_ok ? std::move(copy) : nullptr;
 }
 
 bool IsNumericTypeForAvg(const LogicalType &type) {
@@ -1112,6 +1202,10 @@ public:
 			return HandleUnion(op);
 		case PhysicalOperatorType::WINDOW:
 			return HandleWindow(op.Cast<PhysicalWindow>());
+		case PhysicalOperatorType::PARTITIONED_AGGREGATE:
+			// PhysicalPartitionedAggregate requires source-provided hive partition_data on every batch;
+			// never cut its child to __duckskein_exchange_source (leave subtree Coordinator-local intact).
+			return {SubtreeDist::LOCAL_ONLY, {}, {}};
 		case PhysicalOperatorType::LEFT_DELIM_JOIN:
 			return HandleLeftDelimJoin(op.Cast<PhysicalLeftDelimJoin>());
 		case PhysicalOperatorType::RIGHT_DELIM_JOIN:
@@ -1672,6 +1766,11 @@ private:
 		auto &ex_scan = CreateExchangeSourceScan(physical_plan, child_op.types, child_op.estimated_cardinality,
 		                                         query_id, ex_id, 0, producer_cnt, use_shared_spool, spool_uri);
 		parent.children[child_idx] = ex_scan;
+		if (parent.type == PhysicalOperatorType::WINDOW) {
+			parent.Cast<PhysicalWindow>().partition_info.partition_columns.clear();
+		} else if (parent.type == PhysicalOperatorType::ASOF_JOIN) {
+			parent.Cast<PhysicalAsOfJoin>().partition_infos.clear();
+		}
 		return ex_id;
 	}
 
@@ -2811,9 +2910,66 @@ private:
 		auto *key_mbd = dynamic_cast<MultiFileBindData *>(key_scan->bind_data.get());
 		if (!payload_mbd || !key_mbd || !payload_mbd->file_list || !key_mbd->file_list ||
 		    !payload_scan->function.HasSerializationCallbacks() || !key_scan->function.HasSerializationCallbacks() ||
+		    !payload_scan->function.late_materialization || !payload_scan->function.get_row_id_columns ||
 		    payload_scan->types.empty() || key_scan->types.empty() || !ScanUsesFileIndexVirtualColumn(*payload_scan) ||
 		    !ScanUsesFileIndexVirtualColumn(*key_scan)) {
 			return HandleCoordinatorBoundary(order);
+		}
+
+		// Verify join.conditions match DuckDB LateMaterialization's exact multi-column row-id keys
+		// (e.g. file_index + file_row_number/rowid), rejecting arbitrary user SEMI JOINs on file_index alone.
+		const auto expected_row_id_cols =
+		    payload_scan->function.get_row_id_columns(context, payload_scan->bind_data.get());
+		std::unordered_set<column_t> expected_row_id_set(expected_row_id_cols.begin(), expected_row_id_cols.end());
+		const bool valid_row_id_schema =
+		    expected_row_id_cols.size() >= 2 && join.conditions.size() == expected_row_id_cols.size() &&
+		    expected_row_id_set.size() == expected_row_id_cols.size() &&
+		    expected_row_id_set.count(MultiFileReader::COLUMN_IDENTIFIER_FILE_INDEX) == 1 &&
+		    (expected_row_id_set.count(MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER) == 1 ||
+		     expected_row_id_set.count(COLUMN_IDENTIFIER_ROW_ID) == 1);
+		if (!valid_row_id_schema) {
+			return HandleCoordinatorBoundary(order);
+		}
+		std::unordered_set<column_t> matched_join_row_ids;
+		matched_join_row_ids.reserve(join.conditions.size());
+		bool join_keys_match = true;
+		for (const auto &cond : join.conditions) {
+			if (!cond.IsComparison() || cond.GetComparisonType() != ExpressionType::COMPARE_EQUAL ||
+			    cond.GetLHS().GetExpressionClass() != ExpressionClass::BOUND_REF ||
+			    cond.GetRHS().GetExpressionClass() != ExpressionClass::BOUND_REF) {
+				join_keys_match = false;
+				break;
+			}
+			auto lhs_inlined = InlineExpressionToScan(cond.GetLHS(), join.children[0].get(), payload_scan);
+			auto rhs_inlined = InlineExpressionToScan(cond.GetRHS(), inner_top_n.children[0].get(), key_scan);
+			if (!lhs_inlined || !rhs_inlined || lhs_inlined->GetExpressionClass() != ExpressionClass::BOUND_REF ||
+			    rhs_inlined->GetExpressionClass() != ExpressionClass::BOUND_REF) {
+				join_keys_match = false;
+				break;
+			}
+			const auto lhs_id = static_cast<column_t>(lhs_inlined->Cast<BoundReferenceExpression>().Index());
+			const auto rhs_id = static_cast<column_t>(rhs_inlined->Cast<BoundReferenceExpression>().Index());
+			if (lhs_id != rhs_id || !matched_join_row_ids.insert(lhs_id).second) {
+				join_keys_match = false;
+				break;
+			}
+		}
+		if (!join_keys_match || matched_join_row_ids != expected_row_id_set) {
+			return HandleCoordinatorBoundary(order);
+		}
+
+		// Verify outer ORDER BY keys compare the exact same underlying scan expressions as inner TopN.
+		for (idx_t i = 0; i < order.orders.size(); i++) {
+			auto outer_inlined = order.orders[i].expression ? InlineExpressionToScan(*order.orders[i].expression,
+			                                                                         worker_stage_root, payload_scan)
+			                                                : nullptr;
+			auto inner_inlined =
+			    inner_top_n.orders[i].expression
+			        ? InlineExpressionToScan(*inner_top_n.orders[i].expression, inner_top_n.children[0].get(), key_scan)
+			        : nullptr;
+			if (!outer_inlined || !inner_inlined || !outer_inlined->Equals(*inner_inlined)) {
+				return HandleCoordinatorBoundary(order);
+			}
 		}
 
 		const auto files_a = payload_mbd->file_list->GetAllFiles();
@@ -3012,6 +3168,9 @@ private:
 			return {SubtreeDist::LOCAL_ONLY, {}, {}};
 		}
 		auto child_res = WalkChild(window, 0);
+		if (!child_res.pending_input_exchanges.empty()) {
+			window.partition_info.partition_columns.clear();
+		}
 		if (child_res.dist == SubtreeDist::LOCAL_ONLY) {
 			return child_res;
 		}
@@ -3133,6 +3292,9 @@ private:
 				AppendExchanges(pending, child_res.pending_input_exchanges);
 			}
 		}
+		if (op.type == PhysicalOperatorType::ASOF_JOIN && !pending.empty()) {
+			op.Cast<PhysicalAsOfJoin>().partition_infos.clear();
+		}
 		return {SubtreeDist::LOCAL_ONLY, std::move(pending), {}};
 	}
 
@@ -3224,9 +3386,15 @@ unique_ptr<GlobalTableFunctionState> DistributedPlanInitGlobal(ClientContext &co
 	reg.deadline = Timestamp::FromEpochMs(reg.started_at.value / 1000 +
 	                                      static_cast<int64_t>(plan.frozen_settings.max_query_duration_ms));
 	reg.tasks_live = plan.workers.size();
-	reg.cancel_callback = [&context, query_id = plan.query_id, db_ptr = context.db.get()]() {
-		context.Interrupt();
-		QueryExchangeHub::Get(*db_ptr)->CancelQuery(query_id, "Cancelled by user via duckskein_cancel_query");
+	weak_ptr<ClientContext> weak_ctx = context.shared_from_this();
+	weak_ptr<QueryExchangeHub> weak_hub = QueryExchangeHub::Get(*context.db);
+	reg.cancel_callback = [weak_ctx = std::move(weak_ctx), query_id = plan.query_id, weak_hub = std::move(weak_hub)]() {
+		if (auto ctx = weak_ctx.lock()) {
+			ctx->Interrupt();
+		}
+		if (auto hub = weak_hub.lock()) {
+			hub->CancelQuery(query_id, "Cancelled by user via duckskein_cancel_query");
+		}
 	};
 	db_state->RegisterQuery(std::move(reg));
 	ScopeExit unregister_guard([&]() { db_state->UnregisterQuery(plan.query_id); });
@@ -3568,6 +3736,10 @@ WorkerRpcHandlers BuildWorkerRpcHandlers(DatabaseInstance &db, const GlobalWorke
 	handlers.on_publish_runtime_filter = [hub](const PublishRuntimeFilterRequest &req) {
 		hub->PublishRuntimeFilter(req);
 	};
+	handlers.on_cleanup_query = [hub](const CleanupQueryRequest &req) -> CleanupQueryResponse {
+		hub->CleanupQuery(req.query_id);
+		return CleanupQueryResponse {true};
+	};
 	return handlers;
 }
 
@@ -3698,8 +3870,31 @@ vector<unique_ptr<DataChunk>> DistributedQueryCoordinator::ExecuteDistributedPla
 	auto runtime_state = WorkerRpcRuntimeState::Get(db);
 	auto &fs = FileSystem::GetFileSystem(context);
 
-	// Always clean up Coordinator exchange channels and temporary spool segments on scope exit.
+	string local_endpoint;
+	runtime_state->TryGetBoundEndpoint(local_endpoint);
+
+	// Always clean up remote Worker hubs, Coordinator exchange channels, and temporary spool segments on scope exit
+	// (runs after join_workers_guard so every Worker stage task has finished).
 	ScopeExit cleanup_guard([&]() {
+		std::unordered_set<string> remote_endpoints;
+		remote_endpoints.reserve(plan.workers.size());
+		for (const auto &w : plan.workers) {
+			if (!w.endpoint.empty() && w.endpoint != local_endpoint) {
+				remote_endpoints.insert(w.endpoint);
+			}
+		}
+		if (!remote_endpoints.empty()) {
+			CleanupQueryRequest cleanup_req;
+			cleanup_req.query_id = plan.query_id;
+			for (const auto &ep_str : remote_endpoints) {
+				try {
+					const auto ep = ParseAndNormalizeEndpoint(ep_str);
+					(void)WorkerRpcClient::CleanupQuery(ep, plan.worker_settings, cleanup_req, 2000);
+				} catch (...) {
+					// Best-effort remote hub cleanup must never mask query results or errors.
+				}
+			}
+		}
 		hub->CleanupQuery(plan.query_id);
 		if (plan.use_shared_spool && !plan.spool_uri.empty()) {
 			try {
@@ -3719,11 +3914,8 @@ vector<unique_ptr<DataChunk>> DistributedQueryCoordinator::ExecuteDistributedPla
 	unique_ptr<WorkerRpcServer> ephemeral_coord_server;
 	string actual_coord_endpoint = coordinator_endpoint;
 	if (!plan.use_shared_spool) {
-		if (actual_coord_endpoint.empty()) {
-			string existing_ep;
-			if (runtime_state->TryGetBoundEndpoint(existing_ep)) {
-				actual_coord_endpoint = existing_ep;
-			}
+		if (actual_coord_endpoint.empty() && !local_endpoint.empty()) {
+			actual_coord_endpoint = local_endpoint;
 		}
 		if (actual_coord_endpoint.empty()) {
 			TlsMode actual_tls = TlsMode::PLAINTEXT_LOOPBACK;
@@ -4043,6 +4235,13 @@ vector<unique_ptr<DataChunk>> DistributedQueryCoordinator::ExecuteDistributedPla
 	// runtime filter dependencies so build stages publish filters before probe waves start.
 	// In DIRECT_STREAM mode, launch all Worker stages concurrently.
 	vector<std::thread> worker_threads;
+	ScopeExit join_workers_guard([&]() {
+		for (auto &t : worker_threads) {
+			if (t.joinable()) {
+				t.join();
+			}
+		}
+	});
 	if (plan.use_shared_spool) {
 		const idx_t num_stages = plan.stages.size();
 		vector<bool> is_worker_stage(num_stages, false);
@@ -4110,15 +4309,19 @@ vector<unique_ptr<DataChunk>> DistributedQueryCoordinator::ExecuteDistributedPla
 
 		for (uint32_t stage_idx : topo_order) {
 			const DistributedStageDescriptor *stage_ptr = &plan.stages[stage_idx];
-			vector<std::thread> wave_threads;
-			wave_threads.reserve(stage_ptr->worker_count);
-			for (uint32_t p = 0; p < stage_ptr->worker_count; p++) {
-				wave_threads.emplace_back(
-				    [&, stage_ptr, p]() { run_worker_task(*stage_ptr, p, /*cancel_on_fail=*/false); });
-			}
-			for (auto &t : wave_threads) {
-				if (t.joinable()) {
-					t.join();
+			{
+				vector<std::thread> wave_threads;
+				ScopeExit join_wave_guard([&]() {
+					for (auto &t : wave_threads) {
+						if (t.joinable()) {
+							t.join();
+						}
+					}
+				});
+				wave_threads.reserve(stage_ptr->worker_count);
+				for (uint32_t p = 0; p < stage_ptr->worker_count; p++) {
+					wave_threads.emplace_back(
+					    [&, stage_ptr, p]() { run_worker_task(*stage_ptr, p, /*cancel_on_fail=*/false); });
 				}
 			}
 			if (any_worker_failed.load(std::memory_order_acquire)) {
@@ -4138,14 +4341,6 @@ vector<unique_ptr<DataChunk>> DistributedQueryCoordinator::ExecuteDistributedPla
 		}
 	}
 
-	ScopeExit join_workers_guard([&]() {
-		for (auto &t : worker_threads) {
-			if (t.joinable()) {
-				t.join();
-			}
-		}
-	});
-
 	// Step 3: Execute Coordinator root fragment (or drain final gather exchange).
 	vector<unique_ptr<DataChunk>> result_chunks;
 	bool early_stop_cancelled = false;
@@ -4154,9 +4349,16 @@ vector<unique_ptr<DataChunk>> DistributedQueryCoordinator::ExecuteDistributedPla
 			auto coord_con = Connection::CreateInternal(context);
 			auto &coord_ctx = *coord_con.context;
 			session_semantics.ApplyAndVerifyOnWorker(coord_ctx);
-			const uint64_t cancel_handle =
-			    hub->RegisterCancelCallback(plan.query_id, [&coord_ctx]() { coord_ctx.Interrupt(); });
+			weak_ptr<ClientContext> weak_coord_ctx = coord_con.context;
+			const uint64_t cancel_handle = hub->RegisterCancelCallback(plan.query_id, [weak_coord_ctx]() {
+				if (auto ctx = weak_coord_ctx.lock()) {
+					ctx->Interrupt();
+				}
+			});
 			ScopeExit unreg_cancel([&]() { hub->UnregisterCancelCallback(plan.query_id, cancel_handle); });
+			if (hub->IsQueryCancelled(plan.query_id) || context.IsInterrupted()) {
+				coord_ctx.Interrupt();
+			}
 
 			PhysicalPlanStartRequest start_req;
 			start_req.metadata = plan.coordinator_root_metadata;
@@ -4200,7 +4402,7 @@ vector<unique_ptr<DataChunk>> DistributedQueryCoordinator::ExecuteDistributedPla
 				}
 				if (early_stop_cancelled) {
 					cancel_all_workers("Coordinator root completed early (LIMIT/early-stop)");
-					hub->CleanupQuery(plan.query_id);
+					hub->CancelQuery(plan.query_id, "early_stop");
 				}
 			}
 		} else if (plan.use_shared_spool) {
@@ -4440,13 +4642,21 @@ StartStageResponse DistributedQueryCoordinator::ExecuteStageTaskOnWorker(Databas
 		auto checkpoint = make_shared_ptr<StageWorkerCheckpointState>(envelope.expected_pipeline_graph_digest);
 		worker_ctx.registered_state->Insert(STAGE_CHECKPOINT_KEY, checkpoint);
 
-		const uint64_t cancel_handle =
-		    hub->RegisterCancelCallback(request.query_id, [&worker_ctx]() { worker_ctx.Interrupt(); });
+		weak_ptr<ClientContext> weak_worker_ctx = worker_con.context;
+		const uint64_t cancel_handle = hub->RegisterCancelCallback(request.query_id, [weak_worker_ctx]() {
+			if (auto ctx = weak_worker_ctx.lock()) {
+				ctx->Interrupt();
+			}
+		});
 		ScopeExit cleanup_ctx([&]() {
 			hub->UnregisterCancelCallback(request.query_id, cancel_handle);
 			worker_ctx.registered_state->Remove(STAGE_CHECKPOINT_KEY);
 			worker_ctx.registered_state->Remove(WORKER_OPT_COUNTER_KEY);
 		});
+		if (hub->IsQueryCancelled(request.query_id) || worker_ctx.IsInterrupted()) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::QUERY_CANCELLED, "QUERY_CANCELLED",
+			                    "Query '" + request.query_id + "' was cancelled before stage execution started");
+		}
 
 		envelope.session_semantics.ApplyAndVerifyOnWorker(worker_ctx);
 
@@ -4469,6 +4679,10 @@ StartStageResponse DistributedQueryCoordinator::ExecuteStageTaskOnWorker(Databas
 				apf.stats.applied = true;
 			}
 			active_probe_filters.push_back(std::move(apf));
+		}
+		if (hub->IsQueryCancelled(request.query_id) || worker_ctx.IsInterrupted()) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::QUERY_CANCELLED, "QUERY_CANCELLED",
+			                    "Query '" + request.query_id + "' was cancelled before physical plan start");
 		}
 
 		PhysicalPlanStartRequest start_req;
@@ -4872,6 +5086,7 @@ void RegisterDistributedExecution(ExtensionLoader &loader) {
 		    if (!runtime) {
 			    return;
 		    }
+		    runtime->JoinRetiredStoppers();
 		    TlsMode bound_tls = TlsMode::PLAINTEXT_LOOPBACK;
 		    auto listener = TcpListener::Bind(endpoint, settings, bound_tls);
 		    auto handlers = BuildWorkerRpcHandlers(*db_ptr, settings, endpoint.canonical, session_id);
