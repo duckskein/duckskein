@@ -6,6 +6,7 @@
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "duckskein/provider/write_coordinator.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -658,6 +659,36 @@ struct WriteOutcomeGlobalState : public GlobalTableFunctionState {
 	idx_t offset = 0;
 };
 
+WriteOutcomeRow ProjectWriteOutcomeRecord(const WriteOutcomeRecord &rec) {
+	WriteOutcomeRow row;
+	row.write_request_id = rec.write_request_id;
+	row.target = rec.target;
+	row.outcome = WriteOutcomeStateToString(rec.outcome);
+	row.terminal = rec.terminal;
+	row.safe_error_message = rec.safe_error_message;
+	return row;
+}
+
+bool TryParseWriteOutcomeState(const string &outcome_text, WriteOutcomeState &out_state) {
+	if (outcome_text == "COMMITTED") {
+		out_state = WriteOutcomeState::COMMITTED;
+		return true;
+	}
+	if (outcome_text == "NOT_COMMITTED") {
+		out_state = WriteOutcomeState::NOT_COMMITTED;
+		return true;
+	}
+	if (outcome_text == "UNKNOWN") {
+		out_state = WriteOutcomeState::UNKNOWN;
+		return true;
+	}
+	if (outcome_text == "NATIVE_LOCAL_COMMIT") {
+		out_state = WriteOutcomeState::NATIVE_LOCAL_COMMIT;
+		return true;
+	}
+	return false;
+}
+
 void EmitWriteOutcomeSchema(vector<LogicalType> &return_types, vector<Identifier> &names) {
 	names = {"write_request_id", "target", "outcome", "terminal", "safe_error_message"};
 	return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BOOLEAN,
@@ -711,6 +742,20 @@ unique_ptr<GlobalTableFunctionState> ResolveWriteInit(ClientContext &context, Ta
 	auto gstate = make_uniq<WriteOutcomeGlobalState>();
 	const auto &bind_data = input.bind_data->Cast<SingleIdBindData>();
 	auto db_state = GetDatabaseState(DatabaseInstance::GetDatabase(context));
+
+	if (!bind_data.id.empty()) {
+		try {
+			auto wc_resolved = WriteCoordinator::Get(context)->ResolveWrite(bind_data.id);
+			gstate->rows.push_back(ProjectWriteOutcomeRecord(wc_resolved));
+			return std::move(gstate);
+		} catch (const InvalidInputException &ex) {
+			// Fall back to DuckSkeinDatabaseState only when WriteCoordinator has no terminal receipt or resolver.
+			if (string(ex.what()).find("[WRITE_RESOLVER_NOT_FOUND]") == string::npos) {
+				throw;
+			}
+		}
+	}
+
 	gstate->rows.push_back(db_state->ResolveWrite(bind_data.id));
 	return std::move(gstate);
 }
@@ -867,11 +912,28 @@ void DuckSkeinDatabaseState::RecordWriteOutcome(ClientContext &context, WriteOut
 	conn_state->has_last_write_outcome = true;
 	conn_state->last_write_outcome = record;
 
+	// Mirror canonical outcomes into WriteCoordinator so Core Seam #13 and SQL table functions share one timeline.
+	WriteOutcomeState parsed_state = WriteOutcomeState::UNKNOWN;
+	if (TryParseWriteOutcomeState(record.outcome, parsed_state)) {
+		WriteOutcomeRecord wc_rec;
+		wc_rec.write_request_id = record.write_request_id;
+		wc_rec.target = record.target;
+		wc_rec.outcome = parsed_state;
+		wc_rec.terminal = record.terminal;
+		wc_rec.safe_error_message = record.safe_error_message;
+		WriteCoordinator::Get(context)->RecordWriteOutcome(context.GetConnectionId(), wc_rec);
+	}
+
 	lock_guard<mutex> guard(writes_lock);
 	write_outcomes[record.write_request_id] = std::move(record);
 }
 
 bool DuckSkeinDatabaseState::GetLastWriteOutcome(ClientContext &context, WriteOutcomeRow &out) const {
+	WriteOutcomeRecord wc_rec;
+	if (WriteCoordinator::Get(context)->GetLastWriteOutcome(context.GetConnectionId(), wc_rec)) {
+		out = ProjectWriteOutcomeRecord(wc_rec);
+		return true;
+	}
 	auto conn_state = context.registered_state->Get<DuckSkeinConnectionState>(DuckSkeinConnectionState::STATE_KEY);
 	if (!conn_state || !conn_state->has_last_write_outcome) {
 		return false;
