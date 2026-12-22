@@ -2749,8 +2749,7 @@ TEST_CASE("Distributed execution operator, aggregation, adaptive RF bypass, and 
 		RequireRunsLocally(con, "SELECT SUM(cardinality(MAP {e_key: e_val})) FROM fact_events",
 		                   "Function \"cardinality\" cannot be restored without binding it again",
 		                   "function_without_codec");
-		const string relative_path =
-		    EscapeSqlPath(std::filesystem::relative(data_dir.dir / "fact_events_part_0.parquet"));
+		const auto relative_path = std::filesystem::relative(data_dir.dir / "fact_events_part_0.parquet").string();
 		RequireRunsLocally(con, "SELECT DISTINCT filename FROM '" + relative_path + "'",
 		                   "Workers cannot open the files of a scan under the names that the statement uses",
 		                   "relative_filename");

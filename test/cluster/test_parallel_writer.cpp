@@ -2245,6 +2245,9 @@ TEST_CASE("Real 3-worker multi-process parallel Parquet writes, SHARED_SPOOL, fa
 
 	// 6. Killed OS Worker process triggers clean error propagation, zero staged/target files, and NOT_COMMITTED.
 	{
+		// The coordinator must still believe that the worker lives. Otherwise it plans without it, and COPY succeeds.
+		auto &cluster_manager = GetDatabaseState(*coord_db.instance)->GetClusterManager();
+		cluster_manager.SetProbeCacheTtlMs(NumericLimits<int64_t>::Maximum());
 		workers.back()->Stop();
 		const string out_dead = (tmp.dir / "out_dead_worker").string();
 		std::filesystem::create_directories(out_dead);
