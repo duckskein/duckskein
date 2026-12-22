@@ -27,6 +27,7 @@
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/planner/planner.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
+#include "duckskein/common/crc32c.hpp"
 #include "duckskein/cluster/cluster_manager.hpp"
 #include "duckskein/config.hpp"
 #include "duckskein/error.hpp"
@@ -1124,7 +1125,7 @@ TEST_CASE("POSIX TCP IPv4/IPv6 transport, RPC framing, error detection, and Stop
 		WriteLeU32(too_large.data() + 8, 2048);
 		test_raw_header(too_large, 64, "RPC_PAYLOAD_TOO_LARGE");
 
-		// Bad CRC32.
+		// Bad CRC32C.
 		vector<data_t> bad_crc(RPC_FRAME_HEADER_BYTES + 4, 0);
 		WriteLeU32(bad_crc.data(), RPC_FRAME_MAGIC);
 		bad_crc[4] = static_cast<data_t>(RPC_FRAME_VERSION);
@@ -1134,7 +1135,7 @@ TEST_CASE("POSIX TCP IPv4/IPv6 transport, RPC framing, error detection, and Stop
 		bad_crc[17] = 2;
 		bad_crc[18] = 3;
 		bad_crc[19] = 4;
-		WriteLeU32(bad_crc.data() + 12, DataChunkWireCodec::ComputeCrc32(bad_crc.data() + 16, 4) ^ 0xFFFFFFFFU);
+		WriteLeU32(bad_crc.data() + 12, Crc32c(bad_crc.data() + 16, 4) ^ 0xFFFFFFFFU);
 		test_raw_header(bad_crc, 1024, "CORRUPT_RPC_FRAME");
 
 		// Truncated header (5 bytes then EOF).

@@ -1,5 +1,6 @@
 #include "catch.hpp"
 
+#include "duckskein/common/crc32c.hpp"
 #include "duckskein/common/wire_utils.hpp"
 #include "duckskein/error.hpp"
 #include "duckskein/exchange/native_chunk_exchange.hpp"
@@ -434,7 +435,7 @@ TEST_CASE("DataChunkWireCodec round-trips primitives, NULLs, strings, nested typ
 		REQUIRE_THROWS_WITH(DataChunkWireCodec::DecodeFrame(truncated_payload, alloc.Get(), out_chunk, header),
 		                    Catch::Contains("FRAME_LENGTH_MISMATCH"));
 
-		// Bit-flipped payload caught by CRC32.
+		// Bit-flipped payload caught by CRC32C.
 		auto bad_crc = valid_frame;
 		bad_crc.back() ^= 0x55U;
 		REQUIRE_THROWS_WITH(DataChunkWireCodec::DecodeFrame(bad_crc, alloc.Get(), out_chunk, header),
@@ -446,7 +447,7 @@ TEST_CASE("DataChunkWireCodec round-trips primitives, NULLs, strings, nested typ
 		REQUIRE_THROWS_WITH(DataChunkWireCodec::DecodeFrame(bad_eos, alloc.Get(), out_chunk, header),
 		                    Catch::Contains("INVALID_EOS_FRAME"));
 
-		// Data frame with zero payload bytes (valid CRC32 of empty).
+		// Data frame with zero payload bytes (valid CRC32C of empty).
 		auto empty_data = DataChunkWireCodec::EncodeEos(1, 0, 1);
 		WriteLeU16Test(empty_data.data() + 6, 0);
 		REQUIRE_THROWS_WITH(DataChunkWireCodec::DecodeFrame(empty_data, alloc.Get(), out_chunk, header),
@@ -470,25 +471,24 @@ TEST_CASE("DataChunkWireCodec round-trips primitives, NULLs, strings, nested typ
 			    Catch::Contains("CHUNK_DESERIALIZE_FAILED") && Catch::Contains("nesting depth"));
 		}
 
-		// Truncated serialized DataChunk with recomputed length and CRC32 triggers CHUNK_DESERIALIZE_FAILED.
+		// Truncated serialized DataChunk with recomputed length and CRC32C triggers CHUNK_DESERIALIZE_FAILED.
 		auto forged_truncated = valid_frame;
 		forged_truncated.resize(DATA_CHUNK_FRAME_HEADER_BYTES + 6);
 		WriteLeU32Test(forged_truncated.data() + 32, 6);
-		const uint32_t forged_crc =
-		    DataChunkWireCodec::ComputeCrc32(forged_truncated.data() + DATA_CHUNK_FRAME_HEADER_BYTES, 6);
+		const uint32_t forged_crc = Crc32c(forged_truncated.data() + DATA_CHUNK_FRAME_HEADER_BYTES, 6);
 		WriteLeU32Test(forged_truncated.data() + 36, forged_crc);
 		REQUIRE_THROWS_WITH(DataChunkWireCodec::DecodeFrame(forged_truncated, alloc.Get(), out_chunk, header),
 		                    Catch::Contains("CHUNK_DESERIALIZE_FAILED"));
 
-		// Trailing bytes after valid payload with recomputed length and CRC32 triggers TRAILING_PAYLOAD_BYTES.
+		// Trailing bytes after valid payload with recomputed length and CRC32C triggers TRAILING_PAYLOAD_BYTES.
 		auto forged_trailing = valid_frame;
 		forged_trailing.push_back(0xAA);
 		forged_trailing.push_back(0xBB);
 		const uint32_t trailing_payload_len =
 		    static_cast<uint32_t>(forged_trailing.size() - DATA_CHUNK_FRAME_HEADER_BYTES);
 		WriteLeU32Test(forged_trailing.data() + 32, trailing_payload_len);
-		const uint32_t trailing_crc = DataChunkWireCodec::ComputeCrc32(
-		    forged_trailing.data() + DATA_CHUNK_FRAME_HEADER_BYTES, trailing_payload_len);
+		const uint32_t trailing_crc =
+		    Crc32c(forged_trailing.data() + DATA_CHUNK_FRAME_HEADER_BYTES, trailing_payload_len);
 		WriteLeU32Test(forged_trailing.data() + 36, trailing_crc);
 		REQUIRE_THROWS_WITH(DataChunkWireCodec::DecodeFrame(forged_trailing, alloc.Get(), out_chunk, header),
 		                    Catch::Contains("TRAILING_PAYLOAD_BYTES"));
@@ -1018,7 +1018,7 @@ TEST_CASE("SharedSpoolExchange writes, verifies, reads, and cleans up native Dat
 			                    Catch::Contains("SPOOL_FRAME_COUNT_MISMATCH"));
 		}
 
-		// Frame replaced with another valid-CRC32 same-identity chunk caught by trailer SHA-256 digest!
+		// Frame replaced with another valid-CRC32C same-identity chunk caught by trailer SHA-256 digest!
 		{
 			auto replacement = DataChunkWireCodec::EncodeChunk(*c1, 5, 2, 0, optional_idx(), false);
 			vector<data_t> bad;
@@ -1092,9 +1092,8 @@ TEST_CASE("M2-1: DataChunkWireCodec::DecodeFrame supports DataChunk reuse and st
 		trailing_frame.push_back(data_t(0xAD));
 		const uint32_t new_payload = static_cast<uint32_t>(trailing_frame.size() - DATA_CHUNK_FRAME_HEADER_BYTES);
 		WriteLeU32Test(trailing_frame.data() + 32, new_payload);
-		WriteLeU32Test(
-		    trailing_frame.data() + 36,
-		    DataChunkWireCodec::ComputeCrc32(trailing_frame.data() + DATA_CHUNK_FRAME_HEADER_BYTES, new_payload));
+		WriteLeU32Test(trailing_frame.data() + 36,
+		               Crc32c(trailing_frame.data() + DATA_CHUNK_FRAME_HEADER_BYTES, new_payload));
 		REQUIRE_THROWS_WITH(DataChunkWireCodec::DecodeFrame(trailing_frame, alloc.Get(), reused, hdr),
 		                    Catch::Contains("TRAILING_PAYLOAD_BYTES"));
 		REQUIRE(hdr.sequence_no == 2);

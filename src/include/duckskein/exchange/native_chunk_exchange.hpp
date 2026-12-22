@@ -20,7 +20,7 @@ namespace duckskein {
 
 // Fixed wire-header constants for zero-Arrow native DataChunk exchange frames.
 static constexpr uint32_t DATA_CHUNK_FRAME_MAGIC = 0x44534B46U; // "DSKF"
-static constexpr uint16_t DATA_CHUNK_FRAME_VERSION = 1U;
+static constexpr uint16_t DATA_CHUNK_FRAME_VERSION = 2U;
 static constexpr uint16_t FRAME_FLAG_HAS_BATCH_INDEX = 1U << 0;
 static constexpr uint16_t FRAME_FLAG_COMPRESSED = 1U << 1;
 static constexpr uint16_t FRAME_FLAG_END_OF_STREAM = 1U << 2;
@@ -39,7 +39,7 @@ struct DataChunkFrameHeader {
 	// Valid only when FRAME_FLAG_HAS_BATCH_INDEX is set (ORDERED_GATHER edges).
 	uint64_t batch_index = 0;
 	uint32_t payload_bytes = 0;
-	uint32_t payload_crc32 = 0;
+	uint32_t payload_crc32c = 0;
 
 	bool HasBatchIndex() const {
 		return (flags & FRAME_FLAG_HAS_BATCH_INDEX) != 0;
@@ -57,9 +57,7 @@ class DataChunkWireCodec {
 public:
 	static constexpr uint64_t DEFAULT_MAX_FRAME_BYTES = 64ULL * 1024ULL * 1024ULL;
 
-	static uint32_t ComputeCrc32(const data_t *data, idx_t len);
-
-	// Encodes `chunk` via DataChunk::Serialize with framing header and CRC32 checksum.
+	// Encodes `chunk` via DataChunk::Serialize with framing header and CRC32C checksum.
 	// Throws EXCHANGE_FAILED (ENCODE_LIMIT_EXCEEDED) if total frame exceeds `max_frame_bytes`.
 	static vector<data_t> EncodeChunk(const DataChunk &chunk, uint32_t exchange_id, uint32_t partition_id,
 	                                  uint64_t seq_no, optional_idx batch_index, bool compressed,

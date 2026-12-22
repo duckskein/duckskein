@@ -38,6 +38,7 @@ set(EXTENSION_SOURCES
     src/provider/scan_files.cpp
     src/provider/write_coordinator.cpp
     src/provider/parallel_writer.cpp
+    src/common/crc32c.cpp
     src/exchange/native_chunk_exchange.cpp
     src/cluster/cluster_manager.cpp
     src/interface/explain_snapshot.cpp
@@ -89,6 +90,7 @@ if(DUCKSKEIN_BUILD_CPP_TESTS)
         test/duckskein/test_scan_files.cpp
         test/duckskein/test_session_semantics.cpp
         test/duckskein/test_hypergraph_join_order.cpp
+        test/duckskein/test_crc32c.cpp
         test/duckskein/test_exchange.cpp
         test/duckskein/test_cluster_and_interface.cpp
         test/cluster/test_network_and_rpc.cpp

@@ -1,5 +1,6 @@
 #include "duckskein/exchange/native_chunk_exchange.hpp"
 
+#include "duckskein/common/crc32c.hpp"
 #include "duckskein/common/wire_utils.hpp"
 #include "duckskein/error.hpp"
 #include "duckdb/common/atomic.hpp"
@@ -67,7 +68,7 @@ void EncodeFrameHeader(const DataChunkFrameHeader &header, data_t *dst) {
 	WriteLeU64(dst + 16, header.sequence_no);
 	WriteLeU64(dst + 24, header.batch_index);
 	WriteLeU32(dst + 32, header.payload_bytes);
-	WriteLeU32(dst + 36, header.payload_crc32);
+	WriteLeU32(dst + 36, header.payload_crc32c);
 }
 
 DataChunkFrameHeader DecodeFrameHeader(const data_t *src) {
@@ -80,7 +81,7 @@ DataChunkFrameHeader DecodeFrameHeader(const data_t *src) {
 	header.sequence_no = ReadLeU64(src + 16);
 	header.batch_index = ReadLeU64(src + 24);
 	header.payload_bytes = ReadLeU32(src + 32);
-	header.payload_crc32 = ReadLeU32(src + 36);
+	header.payload_crc32c = ReadLeU32(src + 36);
 	return header;
 }
 
@@ -142,25 +143,6 @@ string MakeUniqueStagingPath(const string &segment_path) {
 // DataChunkWireCodec
 //===--------------------------------------------------------------------===//
 
-uint32_t DataChunkWireCodec::ComputeCrc32(const data_t *data, idx_t len) {
-	static const auto table = []() {
-		std::array<uint32_t, 256> t {};
-		for (uint32_t i = 0; i < 256; i++) {
-			uint32_t c = i;
-			for (int bit = 0; bit < 8; bit++) {
-				c = (c & 1U) ? (0xEDB88320U ^ (c >> 1U)) : (c >> 1U);
-			}
-			t[i] = c;
-		}
-		return t;
-	}();
-	uint32_t crc = 0xFFFFFFFFU;
-	for (idx_t i = 0; i < len; i++) {
-		crc = table[(crc ^ data[i]) & 0xFFU] ^ (crc >> 8U);
-	}
-	return crc ^ 0xFFFFFFFFU;
-}
-
 vector<data_t> DataChunkWireCodec::EncodeChunk(const DataChunk &chunk, uint32_t exchange_id, uint32_t partition_id,
                                                uint64_t seq_no, optional_idx batch_index, bool compressed,
                                                uint64_t max_frame_bytes) {
@@ -199,7 +181,7 @@ vector<data_t> DataChunkWireCodec::EncodeChunk(const DataChunk &chunk, uint32_t 
 	header.partition_id = partition_id;
 	header.sequence_no = seq_no;
 	header.payload_bytes = static_cast<uint32_t>(payload_size);
-	header.payload_crc32 = ComputeCrc32(stream.GetData(), payload_size);
+	header.payload_crc32c = Crc32c(stream.GetData(), payload_size);
 
 	vector<data_t> frame(static_cast<idx_t>(total_frame_bytes));
 	EncodeFrameHeader(header, frame.data());
@@ -219,7 +201,7 @@ vector<data_t> DataChunkWireCodec::EncodeEos(uint32_t exchange_id, uint32_t part
 	header.sequence_no = seq_no;
 	header.batch_index = 0;
 	header.payload_bytes = 0;
-	header.payload_crc32 = ComputeCrc32(nullptr, 0);
+	header.payload_crc32c = Crc32c(nullptr, 0);
 
 	vector<data_t> frame(DATA_CHUNK_FRAME_HEADER_BYTES);
 	EncodeFrameHeader(header, frame.data());
@@ -256,11 +238,11 @@ bool DataChunkWireCodec::DecodeFrame(const data_t *frame_data, idx_t frame_len, 
 	}
 
 	const data_t *payload_ptr = header.payload_bytes > 0 ? (frame_data + DATA_CHUNK_FRAME_HEADER_BYTES) : nullptr;
-	const uint32_t actual_crc = ComputeCrc32(payload_ptr, header.payload_bytes);
-	if (actual_crc != header.payload_crc32) {
+	const uint32_t actual_crc = Crc32c(payload_ptr, header.payload_bytes);
+	if (actual_crc != header.payload_crc32c) {
 		ThrowDuckSkeinError(
 		    DuckSkeinErrorClass::EXCHANGE_FAILED, "FRAME_CHECKSUM_MISMATCH",
-		    StringUtil::Format("Expected CRC32 0x%08x but computed 0x%08x", header.payload_crc32, actual_crc));
+		    StringUtil::Format("Expected CRC32C 0x%08x but computed 0x%08x", header.payload_crc32c, actual_crc));
 	}
 
 	if (header.IsEndOfStream()) {

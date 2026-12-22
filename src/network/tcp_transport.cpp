@@ -1,6 +1,7 @@
 #include "duckskein/network/tcp_transport.hpp"
 
 #include "duckdb/common/helper.hpp"
+#include "duckskein/common/crc32c.hpp"
 #include "duckskein/error.hpp"
 #include "duckskein/exchange/native_chunk_exchange.hpp"
 
@@ -651,7 +652,7 @@ void TcpStream::WriteExact(const void *buf, idx_t len, uint32_t timeout_ms) {
 //   [5]      flags         (uint8_t, zero-extended into RpcFrame::flags)
 //   [6..7]   msg_type      (uint16_t)
 //   [8..11]  payload_bytes (uint32_t)
-//   [12..15] payload_crc32 (uint32_t, IEEE CRC32 over payload bytes)
+//   [12..15] payload_crc32c (uint32_t, CRC32C over payload bytes)
 void TcpStream::SendRpcFrame(uint16_t msg_type, uint16_t flags, const vector<data_t> &payload, uint32_t timeout_ms) {
 	if (flags > 0xFFU) {
 		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "INVALID_RPC_FLAGS",
@@ -669,8 +670,8 @@ void TcpStream::SendRpcFrame(uint16_t msg_type, uint16_t flags, const vector<dat
 	header[5] = static_cast<data_t>(flags);
 	WriteLeU16(header + 6, msg_type);
 	WriteLeU32(header + 8, static_cast<uint32_t>(payload.size()));
-	const uint32_t crc32 = DataChunkWireCodec::ComputeCrc32(payload.data(), payload.size());
-	WriteLeU32(header + 12, crc32);
+	const uint32_t crc32c = Crc32c(payload.data(), payload.size());
+	WriteLeU32(header + 12, crc32c);
 
 	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
 	WriteExact(header, RPC_FRAME_HEADER_BYTES, timeout_ms);
@@ -714,7 +715,7 @@ bool TcpStream::RecvRpcFrame(RpcFrame &out_frame, uint64_t max_payload_bytes, ui
 	const uint16_t flags = header[5];
 	const uint16_t msg_type = ReadLeU16(header + 6);
 	const uint32_t payload_bytes = ReadLeU32(header + 8);
-	const uint32_t expected_crc32 = ReadLeU32(header + 12);
+	const uint32_t expected_crc32c = ReadLeU32(header + 12);
 
 	if (static_cast<uint64_t>(payload_bytes) > max_payload_bytes) {
 		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "RPC_PAYLOAD_TOO_LARGE",
@@ -748,10 +749,10 @@ bool TcpStream::RecvRpcFrame(RpcFrame &out_frame, uint64_t max_payload_bytes, ui
 			}
 		}
 	}
-	const uint32_t actual_crc32 = DataChunkWireCodec::ComputeCrc32(payload.data(), payload.size());
-	if (actual_crc32 != expected_crc32) {
+	const uint32_t actual_crc32c = Crc32c(payload.data(), payload.size());
+	if (actual_crc32c != expected_crc32c) {
 		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "CORRUPT_RPC_FRAME",
-		                    "RPC frame CRC32 checksum mismatch");
+		                    "RPC frame CRC32C checksum mismatch");
 	}
 
 	out_frame.msg_type = msg_type;

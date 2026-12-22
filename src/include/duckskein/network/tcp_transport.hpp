@@ -15,7 +15,7 @@ namespace duckskein {
 
 // Fixed 16-byte RPC frame envelope magic ("DSKR") and version.
 static constexpr uint32_t RPC_FRAME_MAGIC = 0x44534B52U;
-static constexpr uint16_t RPC_FRAME_VERSION = 1U;
+static constexpr uint16_t RPC_FRAME_VERSION = 2U;
 static constexpr idx_t RPC_FRAME_HEADER_BYTES = 16;
 // 64 MiB DataChunkWireCodec::DEFAULT_MAX_FRAME_BYTES plus 1 MiB headroom for RPC envelope metadata
 // (EXCHANGE_DATA_REQ, START_STAGE_REQ).
@@ -26,7 +26,7 @@ static constexpr uint32_t DEFAULT_CONNECT_TIMEOUT_MS = 5000U;
 // that own SSL/SSL_CTX handles, guaranteeing LIFO teardown destroys those handles before OPENSSL_cleanup().
 void EnsureOpenSslInitialized();
 
-// Decoded wire RPC frame carrying a message type, flags, and CRC32-verified payload bytes.
+// Decoded wire RPC frame carrying a message type, flags, and CRC32C-verified payload bytes.
 struct RpcFrame {
 	uint16_t msg_type = 0;
 	uint16_t flags = 0;
@@ -49,7 +49,7 @@ public:
 	void ReadExact(void *buf, idx_t len, uint32_t timeout_ms = 30000);
 	void WriteExact(const void *buf, idx_t len, uint32_t timeout_ms = 30000);
 
-	// Writes a 16-byte CRC32-protected RPC frame header followed by `payload`.
+	// Writes a 16-byte CRC32C-protected RPC frame header followed by `payload`.
 	void SendRpcFrame(uint16_t msg_type, uint16_t flags, const vector<data_t> &payload, uint32_t timeout_ms = 30000);
 
 	// Reads and verifies the next RPC frame. Returns false on clean EOF before header; throws on corruption/timeout.
