@@ -1,0 +1,37 @@
+{
+  "description": "DSK-DIFF-001: the DuckDB suite with the extension loaded and distributed execution off",
+  "on_init": "LOAD '{DUCKSKEIN_ARTIFACT_EXTENSION}'; SET duckskein_execution = 'off';",
+  "skip_compiled": "true",
+  "statically_loaded_extensions": [
+    "core_functions",
+    "icu",
+    "json",
+    "parquet"
+  ],
+  "env_passthrough": [
+    "DUCKSKEIN_ARTIFACT_EXTENSION"
+  ],
+  "skip_tests": [
+    {
+      "reason": "Checks what DuckDB does without ICU, JSON or Parquet, which are loaded here",
+      "paths": [
+        "test/extension/autoloading_parquet_variant_type.test",
+        "test/extension/wrong_function_type.test",
+        "test/optimizer/catalog_function_binding.test",
+        "test/sql/catalog/test_extension_suggestion.test",
+        "test/sql/copy/csv/rejects/csv_rejects_read.test",
+        "test/sql/copy/csv/test_timestamptz_12926.test",
+        "test/sql/copy/csv/zstd_crash.test",
+        "test/sql/error/extension_function_error.test",
+        "test/sql/timezone/disable_timestamptz_casts.test",
+        "test/sql/types/timestamp/test_timestamp_tz.test"
+      ]
+    },
+    {
+      "reason": "Opens the database again after access to external files, such as the extension, is disabled",
+      "paths": [
+        "test/sql/storage/temp_directory/test_runner_temp_directory.test"
+      ]
+    }
+  ]
+}

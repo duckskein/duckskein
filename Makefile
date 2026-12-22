@@ -14,3 +14,9 @@ include third_party/extension-ci-tools/makefiles/duckdb_extension.Makefile
 .PHONY: test_artifact
 test_artifact:
 	python3 ${PROJ_DIR}test/artifact/test_artifact.py
+
+# Runs the SQL tests of DuckDB with the loadable binary: first with distributed execution off, then on a cluster.
+.PHONY: test_native
+test_native:
+	python3 ${PROJ_DIR}test/native/run.py off
+	python3 ${PROJ_DIR}test/native/run.py auto

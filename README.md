@@ -63,6 +63,9 @@ cd duckskein
 make release
 make test
 
+# Run the SQL tests of DuckDB with the extension: distributed execution off, then on a local cluster
+make test_native
+
 # Verify Core seam patches apply cleanly onto upstream v2.0.1
 bash scripts/export_core_patches.sh
 ```

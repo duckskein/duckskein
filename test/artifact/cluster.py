@@ -42,7 +42,7 @@ class SessionTimeout(Exception):
 class Session:
     """One CLI process that executes statements in order and returns their rows as text."""
 
-    def __init__(self, cwd=None, load_extension=True, threads=2):
+    def __init__(self, cwd=None, load_extension=True, threads=2, env=None):
         self._errors = tempfile.TemporaryFile()
         self._error_offset = 0
         self._statements = 0
@@ -52,12 +52,14 @@ class Session:
             stdout=subprocess.PIPE,
             stderr=self._errors,
             cwd=cwd,
+            env=env,
             text=True,
         )
         self._lines = queue.Queue()
         self._reader = threading.Thread(target=self._read_output, daemon=True)
         self._reader.start()
-        self.execute(f".mode csv\n.headers off\n.nullvalue {NULL}\nSET threads = {threads};")
+        # colour codes of a warning would end up on the line of the marker that ends a statement
+        self.execute(f".highlight_errors off\n.mode csv\n.headers off\n.nullvalue {NULL}\nSET threads = {threads};")
         if load_extension:
             self.execute(f"LOAD '{EXTENSION}';")
 
@@ -129,6 +131,19 @@ class Session:
         return self._process.returncode
 
 
+def start_worker(session):
+    """Starts the worker service of a session on a free port and returns its endpoint."""
+    for attempt in range(PORT_ATTEMPTS):
+        endpoint = f"127.0.0.1:{free_port()}"
+        try:
+            session.execute(f"CALL duckskein_start_worker('{endpoint}');")
+            return endpoint
+        except SqlError:
+            # another process can take the port between the probe and the start
+            if attempt + 1 == PORT_ATTEMPTS:
+                raise
+
+
 class Cluster:
     """A coordinator, which is also a worker, and `workers - 1` further worker processes on loopback."""
 
@@ -148,15 +163,7 @@ class Cluster:
     def _start(self, threads, cwd):
         session = Session(cwd=cwd, threads=threads)
         self.sessions.append(session)
-        for attempt in range(PORT_ATTEMPTS):
-            session.endpoint = f"127.0.0.1:{free_port()}"
-            try:
-                session.execute(f"CALL duckskein_start_worker('{session.endpoint}');")
-                break
-            except SqlError:
-                # another process can take the port between the probe and the start
-                if attempt + 1 == PORT_ATTEMPTS:
-                    raise
+        session.endpoint = start_worker(session)
         return session
 
     def execute(self, sql, mode, timeout=DEFAULT_TIMEOUT_S):
@@ -170,3 +177,7 @@ class Cluster:
     def close(self):
         """Closes the coordinator first, then the workers, and returns all exit codes."""
         return [session.close() for session in self.sessions]
+
+
+if __name__ == "__main__":
+    print(free_port())

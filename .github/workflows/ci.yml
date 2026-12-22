@@ -265,6 +265,7 @@ jobs:
           make release
           make test
           make test_artifact
+          make test_native
 
   macos-build-and-test:
     name: macOS ARM64 (AppleClang, Tests, Release)
