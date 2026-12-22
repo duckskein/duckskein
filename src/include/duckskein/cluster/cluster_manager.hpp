@@ -64,6 +64,9 @@ struct WorkerProbeResult {
 };
 
 using worker_probe_fn_t = std::function<WorkerProbeResult(const NormalizedEndpoint &, const GlobalWorkerSettings &)>;
+using worker_service_start_fn_t =
+    std::function<void(const NormalizedEndpoint &, const GlobalWorkerSettings &, TlsMode, const string &)>;
+using worker_service_stop_fn_t = std::function<void()>;
 
 struct WorkerServiceStatus {
 	WorkerServiceState worker_state = WorkerServiceState::STOPPED;
@@ -142,6 +145,7 @@ public:
 	static constexpr uint64_t DEFAULT_PROBE_CACHE_TTL_MS = 2000ULL;
 
 	LocalClusterManager();
+	~LocalClusterManager();
 
 	const string &GetCoreBuildId() const {
 		return local_core_build_id;
@@ -152,6 +156,8 @@ public:
 
 	// Installs a custom probe callback (used for simulated remote/mTLS/faulty Workers in unit tests).
 	void SetProbeFunction(worker_probe_fn_t probe_fn);
+	// Installs optional network listener start/stop hooks invoked when the local Worker activates or stops.
+	void SetServiceLifecycleHooks(worker_service_start_fn_t on_start, worker_service_stop_fn_t on_stop);
 	void SetProbeCacheTtlMs(uint64_t ttl_ms);
 	// Resets in-memory availability observations to UNKNOWN (mirrors reopening a persistent database).
 	void ClearHealthCache();
@@ -225,9 +231,12 @@ private:
 	string worker_session_id;
 	uint64_t session_counter = 0;
 	uint64_t active_query_count = 0;
+	uint64_t active_drain_waiters = 0;
 
 	uint64_t probe_cache_ttl_ms = DEFAULT_PROBE_CACHE_TTL_MS;
 	worker_probe_fn_t custom_probe_fn;
+	worker_service_start_fn_t service_start_hook;
+	worker_service_stop_fn_t service_stop_hook;
 
 	unordered_map<string, ClusterRecord> clusters;
 	unordered_map<string, CachedWorkerHealth> health_cache;

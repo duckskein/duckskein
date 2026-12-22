@@ -33,6 +33,7 @@
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <limits>
 #include <mutex>
 #include <set>
 #include <thread>
@@ -1450,5 +1451,700 @@ TEST_CASE("WriteCoordinator outcome registry, resolver lookup, and zero raw toke
 		REQUIRE(StringUtil::StartsWith(fallback_rec.write_request_id, "dsk-wr-"));
 		REQUIRE(fallback_rec.outcome == WriteOutcomeState::UNKNOWN);
 		REQUIRE(fallback_rec.safe_error_message == "commit outcome unknown");
+	}
+}
+
+//===--------------------------------------------------------------------===//
+// SplitBlockBloomFilter & AdaptiveRuntimeFilterMerger Tests (DSK-RF-004..009)
+//===--------------------------------------------------------------------===//
+
+TEST_CASE("SplitBlockBloomFilter hashing, accuracy, merge algebra, and wire codec", "[duckskein][filter]") {
+	SECTION("AdaptiveFilterModeToString and canonical cross-process hash helpers") {
+		REQUIRE(string(AdaptiveFilterModeToString(AdaptiveFilterMode::MIN_MAX)) == "MIN_MAX");
+		REQUIRE(string(AdaptiveFilterModeToString(AdaptiveFilterMode::EXACT_IN_SET)) == "EXACT_IN_SET");
+		REQUIRE(string(AdaptiveFilterModeToString(AdaptiveFilterMode::SPLIT_BLOCK_BLOOM)) == "SPLIT_BLOCK_BLOOM");
+		REQUIRE(string(AdaptiveFilterModeToString(AdaptiveFilterMode::COMPLETE_EMPTY)) == "COMPLETE_EMPTY");
+		REQUIRE(string(AdaptiveFilterModeToString(AdaptiveFilterMode::DISABLED)) == "DISABLED");
+		REQUIRE(string(AdaptiveFilterModeToString(static_cast<AdaptiveFilterMode>(99))) == "DISABLED");
+
+		// Deterministic hashes with no collisions across nearby edge values.
+		REQUIRE(RuntimeFilterHashInt64(0) == RuntimeFilterHashInt64(0));
+		REQUIRE(RuntimeFilterHashInt64(0) != RuntimeFilterHashInt64(1));
+		REQUIRE(RuntimeFilterHashInt64(-1) != RuntimeFilterHashInt64(1));
+		REQUIRE(RuntimeFilterHashUInt64(0ULL) == RuntimeFilterHashInt64(0));
+		REQUIRE(RuntimeFilterHashUInt64(std::numeric_limits<uint64_t>::max()) != RuntimeFilterHashUInt64(0ULL));
+		REQUIRE(RuntimeFilterHashHugeint(0, 1) != RuntimeFilterHashHugeint(1, 0));
+		REQUIRE(RuntimeFilterHashHugeint(-1, std::numeric_limits<uint64_t>::max()) != RuntimeFilterHashHugeint(0, 0));
+		REQUIRE(RuntimeFilterHashBytes(nullptr, 0) == RuntimeFilterHashBytes("", 0));
+		REQUIRE(RuntimeFilterHashBytes("alpha", 5) == RuntimeFilterHashBytes("alpha", 5));
+		REQUIRE(RuntimeFilterHashBytes("alpha", 5) != RuntimeFilterHashBytes("alphb", 5));
+	}
+
+	SECTION("ChooseBlockCount ladder and Initialize validation") {
+		const vector<uint64_t> ndvs = {0ULL,     1ULL,     2048ULL,  2049ULL,   8192ULL,   16384ULL,
+		                               24576ULL, 49152ULL, 65536ULL, 100000ULL, 1000000ULL};
+		uint32_t prev = 0;
+		for (uint64_t ndv : ndvs) {
+			const uint32_t blocks = SplitBlockBloomFilter::ChooseBlockCount(ndv);
+			REQUIRE(blocks >= 256U);
+			REQUIRE(blocks <= SplitBlockBloomFilter::MAX_BLOCKS);
+			REQUIRE((blocks & (blocks - 1U)) == 0U);
+			REQUIRE(blocks >= prev);
+			prev = blocks;
+		}
+		REQUIRE(SplitBlockBloomFilter::ChooseBlockCount(0ULL) == 256U);
+		REQUIRE(SplitBlockBloomFilter::ChooseBlockCount(100000ULL) == 4096U);
+
+		// Uninitialized filter contract.
+		SplitBlockBloomFilter uninit;
+		REQUIRE_FALSE(uninit.IsInitialized());
+		REQUIRE(uninit.BlockCount() == 0U);
+		REQUIRE(uninit.TestHash64(RuntimeFilterHashInt64(42)));
+		REQUIRE(uninit.EstimatedFillRatio() == Approx(0.0));
+		REQUIRE(uninit.SerializeBytes().empty());
+		REQUIRE_THROWS_AS(uninit.InsertHash64(123ULL), InvalidInputException);
+
+		// Invalid block counts rejected.
+		SplitBlockBloomFilter bf;
+		REQUIRE_THROWS_AS(bf.Initialize(0U), InvalidInputException);
+		REQUIRE_THROWS_AS(bf.Initialize(32U), InvalidInputException);
+		REQUIRE_THROWS_AS(bf.Initialize(300U), InvalidInputException);
+		REQUIRE_THROWS_AS(bf.Initialize(8192U), InvalidInputException);
+	}
+
+	SECTION("100,000 keys have zero false negatives and <2% false positive rate") {
+		constexpr int64_t KEY_COUNT = 100000;
+		SplitBlockBloomFilter bf;
+		bf.Initialize(SplitBlockBloomFilter::ChooseBlockCount(static_cast<uint64_t>(KEY_COUNT)));
+		REQUIRE(bf.IsInitialized());
+		REQUIRE(bf.BlockCount() == 4096U);
+
+		for (int64_t k = 0; k < KEY_COUNT; k++) {
+			bf.InsertHash64(RuntimeFilterHashInt64(k));
+		}
+
+		// Zero false negatives across all inserted keys.
+		for (int64_t k = 0; k < KEY_COUNT; k++) {
+			REQUIRE(bf.TestHash64(RuntimeFilterHashInt64(k)));
+		}
+
+		// Measure empirical FPR over 100,000 disjoint absent keys.
+		idx_t false_positives = 0;
+		for (int64_t k = 1000000; k < 1000000 + KEY_COUNT; k++) {
+			if (bf.TestHash64(RuntimeFilterHashInt64(k))) {
+				false_positives++;
+			}
+		}
+		const double fpr = static_cast<double>(false_positives) / static_cast<double>(KEY_COUNT);
+		INFO("Empirical FPR over 100k disjoint probes: " << fpr);
+		REQUIRE(fpr < 0.02);
+
+		const double fill = bf.EstimatedFillRatio();
+		REQUIRE(fill > 0.30);
+		REQUIRE(fill < 0.70);
+
+		// Round-trip serialization preserves exact membership and bit layout.
+		const auto wire = bf.SerializeBytes();
+		REQUIRE(wire.size() == static_cast<idx_t>(bf.BlockCount()) * SplitBlockBloomFilter::BYTES_PER_BLOCK);
+		SplitBlockBloomFilter decoded;
+		REQUIRE(SplitBlockBloomFilter::DeserializeBytes(wire, decoded));
+		REQUIRE(decoded.IsInitialized());
+		REQUIRE(decoded.BlockCount() == bf.BlockCount());
+		REQUIRE(decoded.SerializeBytes() == wire);
+		for (int64_t k = 0; k < 1000; k++) {
+			REQUIRE(decoded.TestHash64(RuntimeFilterHashInt64(k)));
+		}
+
+		bf.Reset();
+		REQUIRE_FALSE(bf.IsInitialized());
+		REQUIRE(bf.BlockCount() == 0U);
+	}
+
+	SECTION("Bitwise-OR merge associativity, commutativity, and malformed wire rejection") {
+		SplitBlockBloomFilter a;
+		SplitBlockBloomFilter b;
+		SplitBlockBloomFilter c;
+		a.Initialize(256U);
+		b.Initialize(256U);
+		c.Initialize(256U);
+		for (int64_t k = 0; k < 500; k++) {
+			a.InsertHash64(RuntimeFilterHashInt64(k));
+			b.InsertHash64(RuntimeFilterHashInt64(k + 500));
+			c.InsertHash64(RuntimeFilterHashInt64(k + 1000));
+		}
+
+		// ((A | B) | C) == (A | (B | C)) == ((C | A) | B).
+		SplitBlockBloomFilter ab_c = a;
+		REQUIRE(ab_c.MergeFrom(b));
+		REQUIRE(ab_c.MergeFrom(c));
+
+		SplitBlockBloomFilter bc = b;
+		REQUIRE(bc.MergeFrom(c));
+		SplitBlockBloomFilter a_bc = a;
+		REQUIRE(a_bc.MergeFrom(bc));
+
+		SplitBlockBloomFilter ca_b = c;
+		REQUIRE(ca_b.MergeFrom(a));
+		REQUIRE(ca_b.MergeFrom(b));
+
+		REQUIRE(ab_c.SerializeBytes() == a_bc.SerializeBytes());
+		REQUIRE(ab_c.SerializeBytes() == ca_b.SerializeBytes());
+		for (int64_t k = 0; k < 1500; k++) {
+			REQUIRE(ab_c.TestHash64(RuntimeFilterHashInt64(k)));
+		}
+
+		// Incompatible block counts or uninitialized filter fail MergeFrom cleanly.
+		SplitBlockBloomFilter larger;
+		larger.Initialize(512U);
+		REQUIRE_FALSE(a.MergeFrom(larger));
+		SplitBlockBloomFilter empty;
+		REQUIRE_FALSE(a.MergeFrom(empty));
+		REQUIRE_FALSE(empty.MergeFrom(a));
+
+		// Malformed DeserializeBytes payloads leave `out` untouched.
+		SplitBlockBloomFilter target = a;
+		const auto expected_unchanged = target.SerializeBytes();
+		REQUIRE_FALSE(SplitBlockBloomFilter::DeserializeBytes({}, target));
+		REQUIRE_FALSE(SplitBlockBloomFilter::DeserializeBytes(vector<uint8_t>(63 * 32, 0), target));
+		REQUIRE_FALSE(SplitBlockBloomFilter::DeserializeBytes(vector<uint8_t>(4097 * 32, 0), target));
+		REQUIRE_FALSE(SplitBlockBloomFilter::DeserializeBytes(vector<uint8_t>(64 * 32 + 1, 0), target));
+		REQUIRE_FALSE(SplitBlockBloomFilter::DeserializeBytes(vector<uint8_t>(96 * 32, 0), target));
+		REQUIRE(target.SerializeBytes() == expected_unchanged);
+	}
+}
+
+TEST_CASE("AdaptiveRuntimeFilterMerger 3-tier promotion, heterogeneous merge, and graceful degradation",
+          "[duckskein][filter]") {
+	SECTION("Constructor and contribution validation errors") {
+		REQUIRE_THROWS_AS(AdaptiveRuntimeFilterMerger(0, 256), InvalidInputException);
+		REQUIRE_THROWS_AS(AdaptiveRuntimeFilterMerger(2, 0), InvalidInputException);
+		REQUIRE_THROWS_AS(AdaptiveRuntimeFilterMerger(2, 300), InvalidInputException);
+		REQUIRE_THROWS_AS(AdaptiveRuntimeFilterMerger(2, 8192), InvalidInputException);
+
+		AdaptiveRuntimeFilterMerger merger(2, 256);
+		AdaptiveFilterContribution bad_part;
+		bad_part.producer_partition = 2;
+		REQUIRE_THROWS_AS(merger.SubmitWorkerContribution(bad_part), InvalidInputException);
+
+		AdaptiveFilterContribution bad_bounds;
+		bad_bounds.producer_partition = 0;
+		bad_bounds.empty = false;
+		bad_bounds.has_bounds = true;
+		bad_bounds.min_val = 100;
+		bad_bounds.max_val = 10;
+		REQUIRE_THROWS_AS(merger.SubmitWorkerContribution(bad_bounds), InvalidInputException);
+
+		AdaptiveFilterContribution mixed_keys;
+		mixed_keys.producer_partition = 0;
+		mixed_keys.empty = false;
+		mixed_keys.exact_int_keys = {1};
+		mixed_keys.exact_string_keys = {"a"};
+		REQUIRE_THROWS_AS(merger.SubmitWorkerContribution(mixed_keys), InvalidInputException);
+
+		AdaptiveFilterContribution bad_bloom;
+		bad_bloom.producer_partition = 0;
+		bad_bloom.empty = false;
+		bad_bloom.bloom_bytes = {1, 2, 3, 4};
+		REQUIRE_THROWS_AS(merger.SubmitWorkerContribution(bad_bloom), InvalidInputException);
+
+		SplitBlockBloomFilter wrong_blocks;
+		wrong_blocks.Initialize(512);
+		AdaptiveFilterContribution mismatch_bloom;
+		mismatch_bloom.producer_partition = 0;
+		mismatch_bloom.empty = false;
+		mismatch_bloom.bloom_bytes = wrong_blocks.SerializeBytes();
+		REQUIRE_THROWS_AS(merger.SubmitWorkerContribution(mismatch_bloom), InvalidInputException);
+	}
+
+	SECTION("Complete empty build publishes COMPLETE_EMPTY and releases gate") {
+		auto gate = make_shared_ptr<ExternalInputGate>();
+		AdaptiveRuntimeFilterMerger merger(3, 256, 1024, 500000, true, gate);
+		REQUIRE(merger.GetExpectedProducers() == 3U);
+		REQUIRE(merger.GetBloomBlockCount() == 256U);
+		REQUIRE(merger.SupportsMinMax());
+
+		for (uint32_t p = 0; p < 3; p++) {
+			AdaptiveFilterContribution c;
+			c.producer_partition = p;
+			c.empty = true;
+			merger.SubmitWorkerContribution(c);
+		}
+		REQUIRE(merger.GetState() == FilterPublishState::PUBLISHED);
+		REQUIRE(merger.GetEffectiveMode() == AdaptiveFilterMode::COMPLETE_EMPTY);
+		REQUIRE(merger.GetTotalDistinctCount() == 0ULL);
+		REQUIRE(gate->IsCompleted());
+		int64_t bmin = 0;
+		int64_t bmax = 0;
+		REQUIRE_FALSE(merger.GetMinMaxBounds(bmin, bmax));
+		REQUIRE(merger.GetExactIntKeys().empty());
+		REQUIRE(merger.GetExactStringKeys().empty());
+		REQUIRE(merger.GetBloomBytes().empty());
+	}
+
+	SECTION("EXACT_IN_SET stays exact below in_set_limit for both int and string keys") {
+		// Integer keys across 2 producers with duplicates.
+		AdaptiveRuntimeFilterMerger int_merger(2, 256, 16, 10000, true);
+		AdaptiveFilterContribution c0;
+		c0.producer_partition = 0;
+		c0.empty = false;
+		c0.has_bounds = true;
+		c0.min_val = 10;
+		c0.max_val = 30;
+		c0.exact_int_keys = {30, 10, 20};
+		int_merger.SubmitWorkerContribution(c0);
+		REQUIRE_THROWS_AS(int_merger.SubmitWorkerContribution(c0), InvalidInputException);
+
+		AdaptiveFilterContribution c1;
+		c1.producer_partition = 1;
+		c1.empty = false;
+		c1.has_bounds = true;
+		c1.min_val = 20;
+		c1.max_val = 50;
+		c1.exact_int_keys = {20, 50};
+		int_merger.SubmitWorkerContribution(c1);
+
+		REQUIRE(int_merger.GetState() == FilterPublishState::PUBLISHED);
+		REQUIRE(int_merger.GetEffectiveMode() == AdaptiveFilterMode::EXACT_IN_SET);
+		REQUIRE_FALSE(int_merger.IsStringKey());
+		REQUIRE(int_merger.GetExactIntKeys() == vector<int64_t> {10, 20, 30, 50});
+		REQUIRE(int_merger.GetTotalDistinctCount() == 4ULL);
+		int64_t bmin = 0;
+		int64_t bmax = 0;
+		REQUIRE(int_merger.GetMinMaxBounds(bmin, bmax));
+		REQUIRE(bmin == 10);
+		REQUIRE(bmax == 50);
+
+		// String keys with supports_min_max = false.
+		AdaptiveRuntimeFilterMerger str_merger(2, 256, 8, 10000, false);
+		AdaptiveFilterContribution s0;
+		s0.producer_partition = 0;
+		s0.empty = false;
+		s0.is_string_key = true;
+		s0.exact_string_keys = {"charlie", "alpha"};
+		str_merger.SubmitWorkerContribution(s0);
+
+		AdaptiveFilterContribution s1;
+		s1.producer_partition = 1;
+		s1.empty = false;
+		s1.is_string_key = true;
+		s1.exact_string_keys = {"alpha", "bravo"};
+		str_merger.SubmitWorkerContribution(s1);
+
+		REQUIRE(str_merger.GetState() == FilterPublishState::PUBLISHED);
+		REQUIRE(str_merger.GetEffectiveMode() == AdaptiveFilterMode::EXACT_IN_SET);
+		REQUIRE(str_merger.IsStringKey());
+		REQUIRE(str_merger.GetExactStringKeys() == vector<string> {"alpha", "bravo", "charlie"});
+		REQUIRE_FALSE(str_merger.GetMinMaxBounds(bmin, bmax));
+	}
+
+	SECTION("Automatic EXACT_IN_SET -> SPLIT_BLOCK_BLOOM promotion and heterogeneous Worker merge") {
+		// 1. Two EXACT_IN_SET producers whose combined distinct keys exceed in_set_limit = 6.
+		AdaptiveRuntimeFilterMerger promo_merger(2, 256, 6, 10000, true);
+		AdaptiveFilterContribution p0;
+		p0.producer_partition = 0;
+		p0.empty = false;
+		p0.has_bounds = true;
+		p0.min_val = 1;
+		p0.max_val = 5;
+		p0.exact_int_keys = {1, 2, 3, 4, 5};
+		promo_merger.SubmitWorkerContribution(p0);
+
+		AdaptiveFilterContribution p1;
+		p1.producer_partition = 1;
+		p1.empty = false;
+		p1.has_bounds = true;
+		p1.min_val = 6;
+		p1.max_val = 10;
+		p1.exact_int_keys = {6, 7, 8, 9, 10};
+		promo_merger.SubmitWorkerContribution(p1);
+
+		REQUIRE(promo_merger.GetState() == FilterPublishState::PUBLISHED);
+		REQUIRE(promo_merger.GetEffectiveMode() == AdaptiveFilterMode::SPLIT_BLOCK_BLOOM);
+		REQUIRE(promo_merger.GetExactIntKeys().empty());
+		SplitBlockBloomFilter decoded_promo;
+		REQUIRE(SplitBlockBloomFilter::DeserializeBytes(promo_merger.GetBloomBytes(), decoded_promo));
+		for (int64_t k = 1; k <= 10; k++) {
+			REQUIRE(decoded_promo.TestHash64(RuntimeFilterHashInt64(k)));
+		}
+		int64_t bmin = 0;
+		int64_t bmax = 0;
+		REQUIRE(promo_merger.GetMinMaxBounds(bmin, bmax));
+		REQUIRE(bmin == 1);
+		REQUIRE(bmax == 10);
+
+		// 2. Heterogeneous merge: Worker 0 sends EXACT_IN_SET, Worker 1 sends SplitBlockBloomFilter, Worker 2 is empty.
+		SplitBlockBloomFilter w1_bloom;
+		w1_bloom.Initialize(256);
+		for (int64_t k = 1000; k < 1200; k++) {
+			w1_bloom.InsertHash64(RuntimeFilterHashInt64(k));
+		}
+
+		AdaptiveRuntimeFilterMerger hetero(3, 256, 1024, 500000, true);
+		AdaptiveFilterContribution h0;
+		h0.producer_partition = 0;
+		h0.empty = false;
+		h0.has_bounds = true;
+		h0.min_val = 5;
+		h0.max_val = 15;
+		h0.exact_int_keys = {5, 10, 15};
+		hetero.SubmitWorkerContribution(h0);
+
+		AdaptiveFilterContribution h1;
+		h1.producer_partition = 1;
+		h1.empty = false;
+		h1.has_bounds = true;
+		h1.min_val = 1000;
+		h1.max_val = 1199;
+		h1.distinct_count = 200;
+		h1.bloom_bytes = w1_bloom.SerializeBytes();
+		hetero.SubmitWorkerContribution(h1);
+
+		AdaptiveFilterContribution h2;
+		h2.producer_partition = 2;
+		h2.empty = true;
+		hetero.SubmitWorkerContribution(h2);
+
+		REQUIRE(hetero.GetState() == FilterPublishState::PUBLISHED);
+		REQUIRE(hetero.GetEffectiveMode() == AdaptiveFilterMode::SPLIT_BLOCK_BLOOM);
+		SplitBlockBloomFilter merged_hetero;
+		REQUIRE(SplitBlockBloomFilter::DeserializeBytes(hetero.GetBloomBytes(), merged_hetero));
+		REQUIRE(merged_hetero.TestHash64(RuntimeFilterHashInt64(5)));
+		REQUIRE(merged_hetero.TestHash64(RuntimeFilterHashInt64(10)));
+		REQUIRE(merged_hetero.TestHash64(RuntimeFilterHashInt64(15)));
+		for (int64_t k = 1000; k < 1200; k++) {
+			REQUIRE(merged_hetero.TestHash64(RuntimeFilterHashInt64(k)));
+		}
+		REQUIRE(hetero.GetMinMaxBounds(bmin, bmax));
+		REQUIRE(bmin == 5);
+		REQUIRE(bmax == 1199);
+
+		// 3. String automatic promotion from EXACT_IN_SET -> SPLIT_BLOCK_BLOOM.
+		AdaptiveRuntimeFilterMerger str_promo(2, 256, 3, 10000, false);
+		AdaptiveFilterContribution sp0;
+		sp0.producer_partition = 0;
+		sp0.empty = false;
+		sp0.is_string_key = true;
+		sp0.exact_string_keys = {"k0", "k1"};
+		str_promo.SubmitWorkerContribution(sp0);
+
+		AdaptiveFilterContribution sp1;
+		sp1.producer_partition = 1;
+		sp1.empty = false;
+		sp1.is_string_key = true;
+		sp1.exact_string_keys = {"k2", "k3"};
+		str_promo.SubmitWorkerContribution(sp1);
+
+		REQUIRE(str_promo.GetState() == FilterPublishState::PUBLISHED);
+		REQUIRE(str_promo.GetEffectiveMode() == AdaptiveFilterMode::SPLIT_BLOCK_BLOOM);
+		SplitBlockBloomFilter decoded_str_bloom;
+		REQUIRE(SplitBlockBloomFilter::DeserializeBytes(str_promo.GetBloomBytes(), decoded_str_bloom));
+		for (const string &s : vector<string> {"k0", "k1", "k2", "k3"}) {
+			REQUIRE(decoded_str_bloom.TestHash64(RuntimeFilterHashBytes(s.data(), s.size())));
+		}
+	}
+
+	SECTION("Saturation gracefully degrades to PUBLISHED MIN_MAX when bounds are complete, or DISABLED for VARCHAR") {
+		// 1. Explicit saturation waits for remaining producers so global [min, max] is complete.
+		auto gate = make_shared_ptr<ExternalInputGate>();
+		AdaptiveRuntimeFilterMerger sat_merger(2, 256, 16, 1000, true, gate);
+
+		AdaptiveFilterContribution w0;
+		w0.producer_partition = 0;
+		w0.empty = false;
+		w0.has_bounds = true;
+		w0.min_val = 100;
+		w0.max_val = 500;
+		w0.distinct_count = 2000;
+		w0.saturated = true;
+		sat_merger.SubmitWorkerContribution(w0);
+		REQUIRE(sat_merger.GetState() == FilterPublishState::NOT_READY);
+		REQUIRE(gate->IsPending());
+
+		AdaptiveFilterContribution w1;
+		w1.producer_partition = 1;
+		w1.empty = false;
+		w1.has_bounds = true;
+		w1.min_val = 50;
+		w1.max_val = 900;
+		w1.exact_int_keys = {50, 900};
+		sat_merger.SubmitWorkerContribution(w1);
+
+		REQUIRE(sat_merger.GetState() == FilterPublishState::PUBLISHED);
+		REQUIRE(sat_merger.GetEffectiveMode() == AdaptiveFilterMode::MIN_MAX);
+		REQUIRE(gate->IsCompleted());
+		int64_t bmin = 0;
+		int64_t bmax = 0;
+		REQUIRE(sat_merger.GetMinMaxBounds(bmin, bmax));
+		REQUIRE(bmin == 50);
+		REQUIRE(bmax == 900);
+		REQUIRE(sat_merger.GetBloomBytes().empty());
+
+		// 2. High Bloom fill ratio (> 0.85) degrades to PUBLISHED MIN_MAX.
+		SplitBlockBloomFilter stuffed;
+		stuffed.Initialize(64);
+		for (int64_t k = 0; k < 20000; k++) {
+			stuffed.InsertHash64(RuntimeFilterHashInt64(k));
+		}
+		REQUIRE(stuffed.EstimatedFillRatio() > AdaptiveRuntimeFilterMerger::MAX_BLOOM_FILL_RATIO);
+
+		AdaptiveRuntimeFilterMerger fill_merger(1, 64, 16, 500000, true);
+		AdaptiveFilterContribution fc;
+		fc.producer_partition = 0;
+		fc.empty = false;
+		fc.has_bounds = true;
+		fc.min_val = 0;
+		fc.max_val = 19999;
+		fc.distinct_count = 20000;
+		fc.bloom_bytes = stuffed.SerializeBytes();
+		fill_merger.SubmitWorkerContribution(fc);
+		REQUIRE(fill_merger.GetState() == FilterPublishState::PUBLISHED);
+		REQUIRE(fill_merger.GetEffectiveMode() == AdaptiveFilterMode::MIN_MAX);
+		REQUIRE(fill_merger.GetMinMaxBounds(bmin, bmax));
+		REQUIRE(bmin == 0);
+		REQUIRE(bmax == 19999);
+
+		// 3. Saturated VARCHAR (supports_min_max = false) transitions IMMEDIATELY to DISABLED.
+		auto str_gate = make_shared_ptr<ExternalInputGate>();
+		AdaptiveRuntimeFilterMerger str_sat(2, 256, 16, 1000, false, str_gate);
+		AdaptiveFilterContribution sw0;
+		sw0.producer_partition = 0;
+		sw0.empty = false;
+		sw0.is_string_key = true;
+		sw0.saturated = true;
+		str_sat.SubmitWorkerContribution(sw0);
+		REQUIRE(str_sat.GetState() == FilterPublishState::DISABLED);
+		REQUIRE(str_sat.GetEffectiveMode() == AdaptiveFilterMode::DISABLED);
+		REQUIRE(str_gate->IsCompleted());
+
+		// Late producer submission stays DISABLED cleanly.
+		AdaptiveFilterContribution sw1;
+		sw1.producer_partition = 1;
+		sw1.empty = false;
+		sw1.is_string_key = true;
+		sw1.exact_string_keys = {"late"};
+		REQUIRE_NOTHROW(str_sat.SubmitWorkerContribution(sw1));
+		REQUIRE(str_sat.GetState() == FilterPublishState::DISABLED);
+	}
+
+	SECTION("Disable, Cancel, and concurrent multi-producer submissions") {
+		auto dis_gate = make_shared_ptr<ExternalInputGate>();
+		AdaptiveRuntimeFilterMerger dis_merger(2, 256, 16, 1000, true, dis_gate);
+		dis_merger.Disable();
+		REQUIRE(dis_merger.GetState() == FilterPublishState::DISABLED);
+		REQUIRE(dis_merger.GetEffectiveMode() == AdaptiveFilterMode::DISABLED);
+		REQUIRE(dis_gate->IsCompleted());
+		dis_merger.Disable(); // Idempotent.
+
+		auto can_gate = make_shared_ptr<ExternalInputGate>();
+		AdaptiveRuntimeFilterMerger can_merger(2, 256, 16, 1000, true, can_gate);
+		can_merger.Cancel();
+		REQUIRE(can_merger.GetState() == FilterPublishState::DISABLED);
+		REQUIRE(can_gate->IsCancelled());
+
+		constexpr uint32_t PRODUCERS = 4;
+		auto conc_gate = make_shared_ptr<ExternalInputGate>();
+		AdaptiveRuntimeFilterMerger conc_merger(PRODUCERS, 256, 8, 50000, true, conc_gate);
+		TestBarrier barrier(PRODUCERS);
+		vector<std::thread> threads;
+		threads.reserve(PRODUCERS);
+		for (uint32_t p = 0; p < PRODUCERS; p++) {
+			threads.emplace_back([&, p]() {
+				barrier.ArriveAndWait();
+				AdaptiveFilterContribution c;
+				c.producer_partition = p;
+				c.empty = false;
+				c.has_bounds = true;
+				c.min_val = static_cast<int64_t>(p * 100);
+				c.max_val = static_cast<int64_t>(p * 100 + 9);
+				for (int64_t i = 0; i < 10; i++) {
+					c.exact_int_keys.push_back(static_cast<int64_t>(p * 100 + i));
+				}
+				conc_merger.SubmitWorkerContribution(c);
+			});
+		}
+		for (auto &t : threads) {
+			t.join();
+		}
+		REQUIRE(conc_merger.GetState() == FilterPublishState::PUBLISHED);
+		REQUIRE(conc_merger.GetEffectiveMode() == AdaptiveFilterMode::SPLIT_BLOCK_BLOOM);
+		REQUIRE(conc_merger.GetReceivedProducers() == PRODUCERS);
+		REQUIRE(conc_gate->IsCompleted());
+		int64_t bmin = 0;
+		int64_t bmax = 0;
+		REQUIRE(conc_merger.GetMinMaxBounds(bmin, bmax));
+		REQUIRE(bmin == 0);
+		REQUIRE(bmax == 309);
+		SplitBlockBloomFilter conc_bloom;
+		REQUIRE(SplitBlockBloomFilter::DeserializeBytes(conc_merger.GetBloomBytes(), conc_bloom));
+		for (uint32_t p = 0; p < PRODUCERS; p++) {
+			for (int64_t i = 0; i < 10; i++) {
+				REQUIRE(conc_bloom.TestHash64(RuntimeFilterHashInt64(static_cast<int64_t>(p * 100 + i))));
+			}
+		}
+	}
+
+	SECTION(
+	    "C-1-3 fail-open: {empty=true, saturated=true} -> DISABLED and mixed bounds-only + exact/Bloom -> MIN_MAX") {
+		// 1. {empty=true, saturated=true} MUST publish DISABLED (never COMPLETE_EMPTY!), regardless of
+		// supports_min_max.
+		for (bool supports_mm : {true, false}) {
+			auto gate = make_shared_ptr<ExternalInputGate>();
+			AdaptiveRuntimeFilterMerger merger(1, 256, 16, 1000, supports_mm, gate);
+			AdaptiveFilterContribution c;
+			c.producer_partition = 0;
+			c.empty = true;
+			c.saturated = true;
+			merger.SubmitWorkerContribution(c);
+			REQUIRE(merger.GetState() == FilterPublishState::DISABLED);
+			REQUIRE(merger.GetEffectiveMode() == AdaptiveFilterMode::DISABLED);
+			REQUIRE(gate->IsCompleted());
+		}
+
+		// 2. Multi-producer: producer 0 sends {empty=true, saturated=true}, producer 1 sends valid keys -> DISABLED.
+		{
+			auto gate = make_shared_ptr<ExternalInputGate>();
+			AdaptiveRuntimeFilterMerger merger(2, 256, 16, 1000, true, gate);
+			AdaptiveFilterContribution c0;
+			c0.producer_partition = 0;
+			c0.empty = true;
+			c0.saturated = true;
+			merger.SubmitWorkerContribution(c0);
+			REQUIRE(merger.GetState() == FilterPublishState::DISABLED);
+			REQUIRE(merger.GetEffectiveMode() == AdaptiveFilterMode::DISABLED);
+			REQUIRE(gate->IsCompleted());
+
+			AdaptiveFilterContribution c1;
+			c1.producer_partition = 1;
+			c1.empty = false;
+			c1.has_bounds = true;
+			c1.min_val = 1;
+			c1.max_val = 10;
+			c1.exact_int_keys = {1, 5, 10};
+			REQUIRE_NOTHROW(merger.SubmitWorkerContribution(c1));
+			REQUIRE(merger.GetState() == FilterPublishState::DISABLED);
+			REQUIRE(merger.GetEffectiveMode() == AdaptiveFilterMode::DISABLED);
+		}
+
+		// 3. Mixed bounds-only producer + EXACT_IN_SET producer (both submission orders) MUST degrade safely to
+		//    MIN_MAX covering the union of bounds instead of dropping the bounds-only producer's keys.
+		for (bool bounds_first : {true, false}) {
+			AdaptiveRuntimeFilterMerger merger(2, 256, 16, 1000, true);
+			AdaptiveFilterContribution bounds_only;
+			bounds_only.producer_partition = bounds_first ? 0U : 1U;
+			bounds_only.empty = false;
+			bounds_only.has_bounds = true;
+			bounds_only.min_val = 1;
+			bounds_only.max_val = 50;
+
+			AdaptiveFilterContribution exact_peer;
+			exact_peer.producer_partition = bounds_first ? 1U : 0U;
+			exact_peer.empty = false;
+			exact_peer.has_bounds = true;
+			exact_peer.min_val = 100;
+			exact_peer.max_val = 200;
+			exact_peer.exact_int_keys = {100, 150, 200};
+
+			if (bounds_first) {
+				merger.SubmitWorkerContribution(bounds_only);
+				merger.SubmitWorkerContribution(exact_peer);
+			} else {
+				merger.SubmitWorkerContribution(exact_peer);
+				merger.SubmitWorkerContribution(bounds_only);
+			}
+
+			REQUIRE(merger.GetState() == FilterPublishState::PUBLISHED);
+			REQUIRE(merger.GetEffectiveMode() == AdaptiveFilterMode::MIN_MAX);
+			REQUIRE(merger.GetExactIntKeys().empty());
+			int64_t bmin = 0;
+			int64_t bmax = 0;
+			REQUIRE(merger.GetMinMaxBounds(bmin, bmax));
+			REQUIRE(bmin == 1);
+			REQUIRE(bmax == 200);
+		}
+
+		// 4. Mixed SplitBlockBloomFilter producer + bounds-only producer degrades safely to MIN_MAX.
+		{
+			SplitBlockBloomFilter bf;
+			bf.Initialize(256);
+			bf.InsertHash64(RuntimeFilterHashInt64(100));
+			AdaptiveRuntimeFilterMerger merger(2, 256, 16, 1000, true);
+
+			AdaptiveFilterContribution bloom_peer;
+			bloom_peer.producer_partition = 0;
+			bloom_peer.empty = false;
+			bloom_peer.has_bounds = true;
+			bloom_peer.min_val = 100;
+			bloom_peer.max_val = 120;
+			bloom_peer.distinct_count = 1;
+			bloom_peer.bloom_bytes = bf.SerializeBytes();
+
+			AdaptiveFilterContribution bounds_only;
+			bounds_only.producer_partition = 1;
+			bounds_only.empty = false;
+			bounds_only.has_bounds = true;
+			bounds_only.min_val = 10;
+			bounds_only.max_val = 30;
+
+			merger.SubmitWorkerContribution(bloom_peer);
+			merger.SubmitWorkerContribution(bounds_only);
+			REQUIRE(merger.GetState() == FilterPublishState::PUBLISHED);
+			REQUIRE(merger.GetEffectiveMode() == AdaptiveFilterMode::MIN_MAX);
+			REQUIRE(merger.GetBloomBytes().empty());
+			int64_t bmin = 0;
+			int64_t bmax = 0;
+			REQUIRE(merger.GetMinMaxBounds(bmin, bmax));
+			REQUIRE(bmin == 10);
+			REQUIRE(bmax == 120);
+		}
+
+		// 5. Bounds-only with supports_min_max=false and non-empty without bounds/keys/Bloom -> DISABLED.
+		{
+			AdaptiveRuntimeFilterMerger no_mm_merger(1, 256, 16, 1000, false);
+			AdaptiveFilterContribution bounds_only;
+			bounds_only.producer_partition = 0;
+			bounds_only.empty = false;
+			bounds_only.has_bounds = true;
+			bounds_only.min_val = 1;
+			bounds_only.max_val = 10;
+			no_mm_merger.SubmitWorkerContribution(bounds_only);
+			REQUIRE(no_mm_merger.GetState() == FilterPublishState::DISABLED);
+			REQUIRE(no_mm_merger.GetEffectiveMode() == AdaptiveFilterMode::DISABLED);
+
+			AdaptiveRuntimeFilterMerger empty_payload_merger(2, 256, 16, 1000, true);
+			AdaptiveFilterContribution missing_all;
+			missing_all.producer_partition = 0;
+			missing_all.empty = false;
+			missing_all.has_bounds = false;
+			empty_payload_merger.SubmitWorkerContribution(missing_all);
+			REQUIRE(empty_payload_merger.GetState() == FilterPublishState::DISABLED);
+			REQUIRE(empty_payload_merger.GetEffectiveMode() == AdaptiveFilterMode::DISABLED);
+		}
+
+		// 6. Saturated with valid bounds + genuinely empty peer ({empty=true, saturated=false}) -> MIN_MAX.
+		{
+			AdaptiveRuntimeFilterMerger merger(2, 256, 16, 1000, true);
+			AdaptiveFilterContribution sat;
+			sat.producer_partition = 0;
+			sat.empty = false;
+			sat.has_bounds = true;
+			sat.min_val = 100;
+			sat.max_val = 500;
+			sat.saturated = true;
+			merger.SubmitWorkerContribution(sat);
+			REQUIRE(merger.GetState() == FilterPublishState::NOT_READY);
+
+			AdaptiveFilterContribution empty_peer;
+			empty_peer.producer_partition = 1;
+			empty_peer.empty = true;
+			empty_peer.saturated = false;
+			merger.SubmitWorkerContribution(empty_peer);
+			REQUIRE(merger.GetState() == FilterPublishState::PUBLISHED);
+			REQUIRE(merger.GetEffectiveMode() == AdaptiveFilterMode::MIN_MAX);
+			int64_t bmin = 0;
+			int64_t bmax = 0;
+			REQUIRE(merger.GetMinMaxBounds(bmin, bmax));
+			REQUIRE(bmin == 100);
+			REQUIRE(bmax == 500);
+		}
 	}
 }

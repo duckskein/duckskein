@@ -57,8 +57,14 @@ def find_llvm_tool(name):
 
 
 def git_changed_lines(repo_root, base, paths):
-    """Return {abs_path: set(1-based added/modified line numbers)} relative to `base`."""
-    cmd = ["git", "-C", str(repo_root), "diff", "--unified=0", "--no-color", base]
+    """Return {abs_path: set(1-based added/modified line numbers)} relative to merge-base(`base`, HEAD)."""
+    mb = subprocess.run(
+        ["git", "-C", str(repo_root), "merge-base", base, "HEAD"],
+        capture_output=True,
+        text=True,
+    )
+    diff_base = mb.stdout.strip() if (mb.returncode == 0 and mb.stdout.strip()) else base
+    cmd = ["git", "-C", str(repo_root), "diff", "--unified=0", "--no-color", diff_base]
     if paths:
         cmd += ["--", *paths]
     res = subprocess.run(cmd, capture_output=True, text=True)
@@ -225,6 +231,12 @@ def main():
         if mres.returncode != 0:
             sys.stderr.write(f"ERROR: llvm-profdata merge failed: {mres.stderr}\n")
             sys.exit(2)
+        # Remove consumed .profraw files so subsequent --append runs never re-merge old profiles.
+        for raw_path in profraws:
+            try:
+                Path(raw_path).unlink()
+            except OSError:
+                pass
         meta_path.write_text(json.dumps({"binaries": binaries}, indent=2), encoding="utf-8")
 
     if not profdata_path.exists():

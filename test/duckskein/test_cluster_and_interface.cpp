@@ -936,6 +936,11 @@ TEST_CASE("DuckSkein SQL CALL procedures, table functions, and DatabaseInstance 
 	QueryExpectError(con2, "SELECT * FROM duckskein_resolve_write('')", "DuckSkein INVALID_ARGUMENT:");
 	QueryExpectError(con2, "SELECT * FROM duckskein_resolve_write(NULL)", "DuckSkein INVALID_ARGUMENT:");
 
+	// Clear dummy placeholder TLS paths from the earlier mock-probe check before starting a real loopback listener.
+	QueryOk(env.con, "SET duckskein_tls_cert_path = ''");
+	QueryOk(env.con, "SET duckskein_tls_key_path = ''");
+	QueryOk(env.con, "SET duckskein_tls_ca_path = ''");
+
 	// Two DuckDB instances must remain completely isolated.
 	DuckSkeinTestDb env2;
 	(void)QueryOk(env.con, "CALL duckskein_create_cluster('only_in_db1')");
