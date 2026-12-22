@@ -13,6 +13,7 @@
 #include "duckskein/error.hpp"
 #include "duckskein/interface/explain_snapshot.hpp"
 
+#include <deque>
 #include <functional>
 
 namespace duckdb {
@@ -67,6 +68,7 @@ public:
 class DuckSkeinDatabaseState : public ObjectCacheEntry {
 public:
 	static constexpr const char *CACHE_KEY = "duckskein_database_state";
+	static constexpr idx_t MAX_WRITE_OUTCOMES = 16384ULL;
 
 	explicit DuckSkeinDatabaseState(shared_ptr<WriteCoordinator> write_coordinator_p = nullptr);
 
@@ -106,8 +108,9 @@ public:
 	// Write outcome tracking and pluggable Provider resolution hook.
 	void RecordWriteOutcome(ClientContext &context, WriteOutcomeRow record);
 	bool GetLastWriteOutcome(ClientContext &context, WriteOutcomeRow &out) const;
+	void RefreshConnectionLastWriteOutcome(ClientContext &context, const WriteOutcomeRow &resolved);
 	void SetWriteResolver(write_resolver_fn_t resolver);
-	WriteOutcomeRow ResolveWrite(const string &write_request_id) const;
+	WriteOutcomeRow ResolveWrite(const string &write_request_id);
 
 	// Pluggable EXPLAIN snapshot enrichment hook wired by coordinator/optimizer subsystems.
 	void SetExplainSnapshotHook(explain_snapshot_enrich_fn_t hook);
@@ -115,6 +118,8 @@ public:
 	                               DuckSkeinExplainSnapshot &snap) const;
 
 private:
+	void StoreWriteOutcomeLocked(const WriteOutcomeRow &record);
+
 	LocalClusterManager cluster_manager;
 	atomic<bool> interface_registered {false};
 
@@ -124,6 +129,7 @@ private:
 	mutable mutex writes_lock;
 	shared_ptr<WriteCoordinator> write_coordinator;
 	unordered_map<string, WriteOutcomeRow> write_outcomes;
+	std::deque<string> write_outcome_order;
 	write_resolver_fn_t write_resolver;
 
 	mutable mutex explain_hook_lock;

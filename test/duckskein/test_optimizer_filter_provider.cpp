@@ -2,13 +2,18 @@
 
 #include "duckskein/filter/runtime_filter.hpp"
 #include "duckskein/optimizer/distributed_optimizer.hpp"
+#include "duckskein/provider/parallel_writer.hpp"
 #include "duckskein/provider/split_planner.hpp"
 #include "duckskein/provider/write_coordinator.hpp"
 
 #include "duckdb/catalog/duck_catalog.hpp"
+#include "duckdb/common/allocator.hpp"
 #include "duckdb/common/case_insensitive_map.hpp"
+#include "duckdb/common/constants.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/exception/transaction_exception.hpp"
+#include "duckdb/common/local_file_system.hpp"
+#include "duckdb/common/process_util.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/main/attached_database.hpp"
@@ -33,6 +38,9 @@
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <filesystem>
+#include <fstream>
+#include <future>
 #include <limits>
 #include <mutex>
 #include <set>
@@ -2146,5 +2154,887 @@ TEST_CASE("AdaptiveRuntimeFilterMerger 3-tier promotion, heterogeneous merge, an
 			REQUIRE(bmin == 100);
 			REQUIRE(bmax == 500);
 		}
+	}
+}
+
+//===--------------------------------------------------------------------===//
+// Deep Review Hardening Regressions (M3-1, M3-2, M3-8..M3-22)
+//===--------------------------------------------------------------------===//
+
+namespace {
+
+struct ScopedProviderTempDir {
+	std::filesystem::path dir;
+
+	explicit ScopedProviderTempDir(const string &prefix) {
+		static std::atomic<uint64_t> seq {0};
+		const uint64_t id = seq.fetch_add(1) + 1;
+		dir = std::filesystem::temp_directory_path() /
+		      (prefix + "_" + std::to_string(ProcessUtil::CurrentProcessId()) + "_" + std::to_string(id));
+		std::error_code ec;
+		std::filesystem::remove_all(dir, ec);
+		std::filesystem::create_directories(dir);
+	}
+
+	~ScopedProviderTempDir() {
+		std::error_code ec;
+		std::filesystem::remove_all(dir, ec);
+	}
+
+	ScopedProviderTempDir(const ScopedProviderTempDir &) = delete;
+	ScopedProviderTempDir &operator=(const ScopedProviderTempDir &) = delete;
+};
+
+void WriteRawFile(const std::filesystem::path &path, const string &content) {
+	std::filesystem::create_directories(path.parent_path());
+	std::ofstream out(path, std::ios::binary | std::ios::trunc);
+	REQUIRE(out.good());
+	out.write(content.data(), static_cast<std::streamsize>(content.size()));
+	out.close();
+}
+
+TaskWriteManifest MakeSignedManifestForTest(const string &req_id, uint32_t worker_pos, const string &staging_ns,
+                                            vector<WrittenFileEntry> entries) {
+	TaskWriteManifest manifest;
+	manifest.write_request_id = req_id;
+	manifest.worker_position = worker_pos;
+	manifest.staging_namespace = staging_ns;
+	for (const auto &e : entries) {
+		manifest.total_rows += e.row_count;
+		manifest.total_bytes += e.byte_size;
+	}
+	manifest.entries = std::move(entries);
+	manifest.content_id = ComputeTaskManifestContentId(manifest);
+	return manifest;
+}
+
+class ReadFailLocalFileSystem : public LocalFileSystem {
+public:
+	explicit ReadFailLocalFileSystem(string prefix_p) : prefix(std::move(prefix_p)) {
+	}
+
+	bool CanHandleFile(const string &fpath) override {
+		return StringUtil::StartsWith(fpath, prefix);
+	}
+
+	string GetName() const override {
+		return "ReadFailLocalFileSystem";
+	}
+
+	unique_ptr<FileHandle> OpenFile(const string &path, FileOpenFlags flags,
+	                                optional_ptr<FileOpener> opener = nullptr) override {
+		if (fail_reads.load() && flags.OpenForReading() && !flags.OpenForWriting()) {
+			throw IOException("Injected post-finalize read failure on '%s'", path);
+		}
+		return LocalFileSystem::OpenFile(path, flags, opener);
+	}
+
+	string prefix;
+	std::atomic<bool> fail_reads {true};
+};
+
+class MoveFailLocalFileSystem : public LocalFileSystem {
+public:
+	std::function<void(const string &source, const string &target)> on_move;
+
+	void MoveFile(const string &source, const string &target, optional_ptr<FileOpener> opener = nullptr) override {
+		if (on_move) {
+			on_move(source, target);
+		}
+		LocalFileSystem::MoveFile(source, target, opener);
+	}
+};
+
+} // namespace
+
+TEST_CASE("Deep review hardening: optimizer overflow/clamp, filter key types, split planner, and write coordinator",
+          "[duckskein][optimizer][filter][provider][hardening]") {
+	SECTION("M3-1: ChooseAggregateStrategy has zero std::clamp UB when input_rows < worker_count") {
+		// Previously std::clamp(..., 1.0, min(g, n_per_worker)) had hi < lo whenever n_per_worker < 1.0 and g > 1.
+		REQUIRE(DistributedOptimizer::ChooseAggregateStrategy(true, true, 2, 2, 32, 8) ==
+		        AggregateStrategy::SINGLE_STAGE);
+		REQUIRE(DistributedOptimizer::ChooseAggregateStrategy(false, true, 3, 3, 64, 16) ==
+		        AggregateStrategy::SINGLE_STAGE);
+		REQUIRE(DistributedOptimizer::ChooseAggregateStrategy(true, true, 1, 1, 32, 4) ==
+		        AggregateStrategy::SINGLE_STAGE);
+		REQUIRE(DistributedOptimizer::ChooseAggregateStrategy(true, true, 4, 4, 32, 4) ==
+		        AggregateStrategy::SINGLE_STAGE);
+		REQUIRE(DistributedOptimizer::ChooseAggregateStrategy(true, true, 5, 5, 32, 4) ==
+		        AggregateStrategy::SINGLE_STAGE);
+	}
+
+	SECTION("M3-2: SelectCohortWidth and Plan avoid uint64 overflow and zero wraparound") {
+		const uint64_t umax = std::numeric_limits<uint64_t>::max();
+		const uint64_t expected_q = umax / 4ULL + (umax % 4ULL != 0ULL ? 1ULL : 0ULL);
+		const uint64_t expected_h = umax / 2ULL + (umax % 2ULL != 0ULL ? 1ULL : 0ULL);
+		REQUIRE(DistributedOptimizer::SelectCohortWidth(umax, 1ULL) == 1ULL);
+		REQUIRE(DistributedOptimizer::SelectCohortWidth(umax, 250001ULL) == expected_q);
+		REQUIRE(DistributedOptimizer::SelectCohortWidth(umax - 3ULL, 250001ULL) == (umax - 3ULL) / 4ULL);
+		REQUIRE(DistributedOptimizer::SelectCohortWidth(umax - 1ULL, 250001ULL) == (umax - 1ULL) / 4ULL + 1ULL);
+		// Verify w_half branch without overflow on large worker count.
+		const uint64_t large_w = (1ULL << 62) + 3ULL;
+		const uint64_t large_q = large_w / 4ULL + 1ULL;
+		const uint64_t large_h = large_w / 2ULL + 1ULL;
+		REQUIRE(DistributedOptimizer::SelectCohortWidth(large_w, 250001ULL) == large_q);
+		REQUIRE(expected_h > expected_q);
+		REQUIRE(large_h > large_q);
+
+		// Saturating multiplication for estimated_input_rows * 32 and cohort_width * effective_ppw.
+		DistributedPlanRequest req;
+		req.settings.execution = ExecutionMode::FORCE;
+		req.available_workers = (1ULL << 62);
+		req.settings.partitions_per_worker = 16ULL;
+		req.estimated_input_rows = umax / 8ULL; // rows * 32 would overflow without saturation.
+		req.estimated_input_bytes = 0ULL;
+		const auto dec = DistributedOptimizer::Plan(req);
+		REQUIRE(dec.decision == PlacementDecision::REMOTE);
+		REQUIRE(dec.cohort_width > 0ULL);
+		REQUIRE(dec.partition_count == umax);
+	}
+
+	SECTION("M3-8: AdaptiveRuntimeFilterMerger strictly rejects mixed int and string key types") {
+		AdaptiveRuntimeFilterMerger single_err_merger(2, 256, 16, 10000, false);
+
+		// Single contribution: is_string_key = true with exact_int_keys.
+		AdaptiveFilterContribution bad_str_flag;
+		bad_str_flag.producer_partition = 0;
+		bad_str_flag.empty = false;
+		bad_str_flag.is_string_key = true;
+		bad_str_flag.exact_int_keys = {1, 2};
+		REQUIRE_THROWS_WITH(single_err_merger.SubmitWorkerContribution(bad_str_flag),
+		                    Catch::Matchers::Contains("MIXED_RUNTIME_FILTER_KEY_TYPE"));
+
+		// Single contribution: is_string_key = false with exact_string_keys.
+		AdaptiveFilterContribution bad_int_flag;
+		bad_int_flag.producer_partition = 0;
+		bad_int_flag.empty = false;
+		bad_int_flag.is_string_key = false;
+		bad_int_flag.exact_string_keys = {"alpha"};
+		REQUIRE_THROWS_WITH(single_err_merger.SubmitWorkerContribution(bad_int_flag),
+		                    Catch::Matchers::Contains("MIXED_RUNTIME_FILTER_KEY_TYPE"));
+
+		// Cross-producer: int first, then string -> rejected without poisoning producer slot.
+		{
+			AdaptiveRuntimeFilterMerger m(2, 256, 16, 10000, true);
+			AdaptiveFilterContribution p0;
+			p0.producer_partition = 0;
+			p0.empty = false;
+			p0.is_string_key = false;
+			p0.exact_int_keys = {10, 20};
+			m.SubmitWorkerContribution(p0);
+
+			AdaptiveFilterContribution p1_bad;
+			p1_bad.producer_partition = 1;
+			p1_bad.empty = false;
+			p1_bad.is_string_key = true;
+			p1_bad.exact_string_keys = {"oops"};
+			REQUIRE_THROWS_WITH(m.SubmitWorkerContribution(p1_bad),
+			                    Catch::Matchers::Contains("MIXED_RUNTIME_FILTER_KEY_TYPE"));
+			REQUIRE(m.GetReceivedProducers() == 1U);
+
+			AdaptiveFilterContribution p1_ok;
+			p1_ok.producer_partition = 1;
+			p1_ok.empty = false;
+			p1_ok.is_string_key = false;
+			p1_ok.exact_int_keys = {30};
+			m.SubmitWorkerContribution(p1_ok);
+			REQUIRE(m.GetState() == FilterPublishState::PUBLISHED);
+			REQUIRE(m.GetEffectiveMode() == AdaptiveFilterMode::EXACT_IN_SET);
+			REQUIRE_FALSE(m.IsStringKey());
+			REQUIRE(m.GetExactIntKeys() == vector<int64_t> {10, 20, 30});
+		}
+
+		// Cross-producer: string first, then int -> rejected; default empty peer is still accepted cleanly.
+		{
+			AdaptiveRuntimeFilterMerger m(2, 256, 16, 10000, false);
+			AdaptiveFilterContribution s0;
+			s0.producer_partition = 0;
+			s0.empty = false;
+			s0.is_string_key = true;
+			s0.exact_string_keys = {"a", "b"};
+			m.SubmitWorkerContribution(s0);
+
+			AdaptiveFilterContribution int_peer;
+			int_peer.producer_partition = 1;
+			int_peer.empty = false;
+			int_peer.is_string_key = false;
+			int_peer.exact_int_keys = {42};
+			REQUIRE_THROWS_WITH(m.SubmitWorkerContribution(int_peer),
+			                    Catch::Matchers::Contains("MIXED_RUNTIME_FILTER_KEY_TYPE"));
+
+			AdaptiveFilterContribution empty_peer;
+			empty_peer.producer_partition = 1;
+			empty_peer.empty = true;
+			m.SubmitWorkerContribution(empty_peer);
+			REQUIRE(m.GetState() == FilterPublishState::PUBLISHED);
+			REQUIRE(m.GetEffectiveMode() == AdaptiveFilterMode::EXACT_IN_SET);
+			REQUIRE(m.IsStringKey());
+			REQUIRE(m.GetExactStringKeys() == vector<string> {"a", "b"});
+		}
+	}
+
+	SECTION("M3-9 & M3-10: SplitPlanner 128-bit prefix cuts, saturating byte sums, and row_group_count limits") {
+		const uint64_t half_u64 = (1ULL << 63);
+		const uint64_t umax = std::numeric_limits<uint64_t>::max();
+
+		// M3-9: Two 2^63-byte files across 2 workers must split 1/1 (not wrap prefix sum to 0 and dump all on w=1).
+		{
+			vector<FileSplitSpec> huge_files = {
+			    {"s3://b/h0.parquet", half_u64, 1, false, 0, 0},
+			    {"s3://b/h1.parquet", half_u64, 1, false, 0, 0},
+			};
+			auto assigns = SplitPlanner::AssignOrderPreserving(huge_files, 2);
+			REQUIRE(assigns[0].entries.size() == 1);
+			REQUIRE(assigns[1].entries.size() == 1);
+			REQUIRE(assigns[0].estimated_bytes == half_u64);
+			REQUIRE(assigns[1].estimated_bytes == half_u64);
+
+			// Three huge files across 2 workers saturate estimated_bytes to UINT64_MAX instead of wrapping.
+			vector<FileSplitSpec> three_huge = {
+			    {"s3://b/a.parquet", umax / 2ULL + 100ULL, 1, false, 0, 0},
+			    {"s3://b/b.parquet", umax / 2ULL + 100ULL, 1, false, 0, 0},
+			    {"s3://b/c.parquet", umax / 2ULL + 100ULL, 1, false, 0, 0},
+			};
+			auto assigns3 = SplitPlanner::AssignOrderPreserving(three_huge, 2);
+			REQUIRE(assigns3[0].entries.size() >= 1);
+			REQUIRE(assigns3[1].entries.size() >= 1);
+			REQUIRE((assigns3[0].estimated_bytes == umax || assigns3[1].estimated_bytes == umax));
+		}
+
+		// M3-9: >1024 compact filename range path with overflowing sum saturates cleanly and balances across workers.
+		{
+			vector<FileSplitSpec> many_huge;
+			many_huge.reserve(FILENAME_RANGE_THRESHOLD + 4);
+			for (idx_t i = 0; i < FILENAME_RANGE_THRESHOLD + 4; i++) {
+				many_huge.push_back({StringUtil::Format("s3://b/f-%04llu.parquet", i), umax / 20ULL, 1, false, 0, 0});
+			}
+			auto assigns = SplitPlanner::AssignOrderPreserving(many_huge, 4);
+			for (uint32_t w = 0; w < 4; w++) {
+				REQUIRE(assigns[w].entries.size() > 200);
+				REQUIRE(assigns[w].estimated_bytes == umax);
+				REQUIRE(assigns[w].compact_ranges.size() == 1);
+				REQUIRE(assigns[w].compact_ranges[0].total_bytes == umax);
+			}
+		}
+
+		// M3-9: Clustered co-split saturates group weight and estimated_bytes without wraparound.
+		{
+			vector<FileSplitSpec> left_huge = {
+			    {"s3://l/0.parquet", half_u64, 1, true, 0, 49},
+			    {"s3://l/1.parquet", half_u64, 1, true, 50, 99},
+			    {"s3://l/2.parquet", half_u64, 1, true, 100, 199},
+			};
+			vector<FileSplitSpec> right_huge = {
+			    {"s3://r/0.parquet", half_u64, 1, true, 0, 99},
+			    {"s3://r/1.parquet", half_u64, 1, true, 100, 199},
+			};
+			auto co = SplitPlanner::AssignClusteredCoSplits(left_huge, right_huge, 2);
+			REQUIRE(co.first[0].entries.size() + co.first[1].entries.size() == 3);
+			REQUIRE((co.first[0].estimated_bytes == umax || co.first[1].estimated_bytes == umax));
+		}
+
+		// M3-10: Invalid row_group_count (INVALID_INDEX and > MAX_SPLIT_ROW_GROUPS_PER_FILE) rejected everywhere.
+		{
+			vector<FileSplitSpec> invalid_idx_spec = {
+			    {"s3://b/bad1.parquet", 1000, DConstants::INVALID_INDEX, true, 0, 10}};
+			vector<FileSplitSpec> over_cap_spec = {
+			    {"s3://b/bad2.parquet", 1000, MAX_SPLIT_ROW_GROUPS_PER_FILE + 1ULL, true, 0, 10}};
+			vector<FileSplitSpec> ok_spec = {{"s3://b/ok.parquet", 1000, 2, true, 0, 10}};
+
+			REQUIRE_THROWS_WITH(SplitPlanner::AssignOrderPreserving(invalid_idx_spec, 2),
+			                    Catch::Matchers::Contains("INVALID_ROW_GROUP_COUNT"));
+			REQUIRE_THROWS_WITH(SplitPlanner::AssignOrderPreserving(over_cap_spec, 2),
+			                    Catch::Matchers::Contains("INVALID_ROW_GROUP_COUNT"));
+			REQUIRE_FALSE(SplitPlanner::CanCoSplitClustered(invalid_idx_spec, ok_spec));
+			REQUIRE_FALSE(SplitPlanner::CanCoSplitClustered(ok_spec, over_cap_spec));
+			REQUIRE_THROWS_WITH(SplitPlanner::AssignClusteredCoSplits(invalid_idx_spec, ok_spec, 2),
+			                    Catch::Matchers::Contains("INVALID_ROW_GROUP_COUNT"));
+			REQUIRE_THROWS_WITH(SplitPlanner::AssignClusteredCoSplits(ok_spec, over_cap_spec, 2),
+			                    Catch::Matchers::Contains("INVALID_ROW_GROUP_COUNT"));
+		}
+	}
+
+	SECTION("M3-11: WriteCoordinator::SanitizeErrorMessage closes JSON-quoted, escaped-quote, and URL userinfo leaks") {
+		// (a) JSON-quoted and single-quoted keys (including multiline pretty JSON and unquoted JSON values).
+		const string json_raw = "{\"aws_secret_access_key\": \"AKIA_LEAK_999\", \"token\" : \"tok_json_1\", "
+		                        "\"password\":\n  \"multiline_pw_2\", 'api_key': 'sq_api_3', \"session_token\":987654, "
+		                        "\"token_expired\": \"safe_flag\"}";
+		const string json_san = WriteCoordinator::SanitizeErrorMessage(json_raw);
+		REQUIRE(json_san.find("AKIA_LEAK_999") == string::npos);
+		REQUIRE(json_san.find("tok_json_1") == string::npos);
+		REQUIRE(json_san.find("multiline_pw_2") == string::npos);
+		REQUIRE(json_san.find("sq_api_3") == string::npos);
+		REQUIRE(json_san.find("987654") == string::npos);
+		REQUIRE(json_san.find("\"token_expired\": \"safe_flag\"") != string::npos);
+
+		// (b) Escaped quotes and escaped backslashes inside quoted values.
+		const string esc_raw =
+		    "secret=\"abc\\\"def_leaked\" tail1; {\"password\": \"p\\\"w\\\\\\\"still_secret\\\\\"} tail2; "
+		    "token='it\\'s_still_secret' tail3; secret=\"unterminated\\";
+		const string esc_san = WriteCoordinator::SanitizeErrorMessage(esc_raw);
+		REQUIRE(esc_san.find("def_leaked") == string::npos);
+		REQUIRE(esc_san.find("still_secret") == string::npos);
+		REQUIRE(esc_san.find("unterminated") == string::npos);
+		REQUIRE(esc_san.find("tail1") != string::npos);
+		REQUIRE(esc_san.find("tail2") != string::npos);
+		REQUIRE(esc_san.find("tail3") != string::npos);
+
+		// (c) URL userinfo credentials with and without query strings, '@' inside password, and safe '@' in path.
+		const string url_raw = "failed on https://admin:s3cr3t@s3.example.com/bucket/key and "
+		                       "s3://AKIA:p@ssword@bucket/obj?X-Amz-Signature=deadbeef and "
+		                       "abfss://user:pw@acct.dfs.core.windows.net/fs and "
+		                       "https://safe.example.com/users/alice@example.com/profile";
+		const string url_san = WriteCoordinator::SanitizeErrorMessage(url_raw);
+		REQUIRE(url_san.find("admin:s3cr3t") == string::npos);
+		REQUIRE(url_san.find("AKIA") == string::npos);
+		REQUIRE(url_san.find("ssword") == string::npos);
+		REQUIRE(url_san.find("deadbeef") == string::npos);
+		REQUIRE(url_san.find("user:pw") == string::npos);
+		REQUIRE(url_san.find("https://[REDACTED]@s3.example.com/bucket/key") != string::npos);
+		REQUIRE(url_san.find("s3://[REDACTED]@bucket/obj?[REDACTED]") != string::npos);
+		REQUIRE(url_san.find("abfss://[REDACTED]@acct.dfs.core.windows.net/fs") != string::npos);
+		REQUIRE(url_san.find("https://safe.example.com/users/alice@example.com/profile") != string::npos);
+	}
+
+	SECTION("M3-12, M3-13, M3-14, M3-15: WriteCoordinator monotonicity, prefix probing, UNKNOWN non-pinning, and "
+	        "terminal protection") {
+		// M3-14: Concurrent RecordWriteOutcome on the same connection keeps sequence strictly monotonic.
+		{
+			WriteCoordinator coord;
+			constexpr idx_t THREADS = 4;
+			constexpr idx_t ITERS = 50;
+			TestBarrier barrier(THREADS);
+			std::atomic<uint64_t> max_seq {0};
+			vector<std::thread> workers;
+			workers.reserve(THREADS);
+			for (idx_t t = 0; t < THREADS; t++) {
+				workers.emplace_back([&, t]() {
+					barrier.ArriveAndWait();
+					for (idx_t k = 0; k < ITERS; k++) {
+						WriteOutcomeRecord rec;
+						rec.write_request_id = "dsk-wr-seq-" + std::to_string(t) + "-" + std::to_string(k);
+						rec.target = "tbl";
+						rec.outcome = WriteOutcomeState::COMMITTED;
+						rec.terminal = true;
+						uint64_t seq = 0;
+						coord.RecordWriteOutcome(42, rec, &seq);
+						uint64_t cur = max_seq.load();
+						while (seq > cur && !max_seq.compare_exchange_weak(cur, seq)) {
+						}
+					}
+				});
+			}
+			for (auto &w : workers) {
+				w.join();
+			}
+			WriteOutcomeRecord last_rec;
+			uint64_t last_seq = 0;
+			REQUIRE(coord.GetLastWriteOutcomeWithSeq(42, last_rec, last_seq));
+			REQUIRE(last_seq == max_seq.load());
+		}
+
+		// M3-15: Non-terminal UNKNOWN with db-name target ("lakehouse") probes child resolvers ("lakehouse.orders")
+		// first instead of throwing WRITE_RESOLVER_NOT_FOUND.
+		{
+			WriteCoordinator coord;
+			WriteOutcomeRecord unk;
+			unk.write_request_id = "dsk-wr-seam13-1";
+			unk.target = "lakehouse";
+			unk.outcome = WriteOutcomeState::UNKNOWN;
+			unk.terminal = false;
+			coord.RecordWriteOutcome(1, unk);
+
+			vector<string> probe_order;
+			coord.RegisterResolver("aaa_other.tbl", [&](const string &id) {
+				probe_order.push_back("aaa_other.tbl");
+				WriteOutcomeRecord r;
+				r.write_request_id = id;
+				r.outcome = WriteOutcomeState::NOT_COMMITTED;
+				r.terminal = true;
+				return r;
+			});
+			coord.RegisterResolver("lakehouse.orders", [&](const string &id) {
+				probe_order.push_back("lakehouse.orders");
+				WriteOutcomeRecord r;
+				r.write_request_id = id;
+				r.target = "lakehouse.orders";
+				r.outcome = WriteOutcomeState::COMMITTED;
+				r.terminal = true;
+				return r;
+			});
+
+			auto resolved = coord.ResolveWrite("dsk-wr-seam13-1");
+			REQUIRE(resolved.outcome == WriteOutcomeState::COMMITTED);
+			REQUIRE(resolved.terminal);
+			REQUIRE(resolved.target == "lakehouse.orders");
+			REQUIRE(probe_order == vector<string> {"lakehouse.orders"});
+		}
+
+		// M3-12: Probing continues past UNKNOWN to find COMMITTED, and never pins target on non-terminal UNKNOWN.
+		{
+			WriteCoordinator coord;
+			std::atomic<bool> second_committed {false};
+			coord.RegisterResolver("a.first", [](const string &id) {
+				WriteOutcomeRecord r;
+				r.write_request_id = id;
+				r.outcome = WriteOutcomeState::UNKNOWN;
+				r.terminal = false;
+				return r;
+			});
+			coord.RegisterResolver("b.second", [&](const string &id) {
+				WriteOutcomeRecord r;
+				r.write_request_id = id;
+				if (second_committed.load()) {
+					r.outcome = WriteOutcomeState::COMMITTED;
+					r.terminal = true;
+				} else {
+					r.outcome = WriteOutcomeState::NOT_COMMITTED;
+					r.terminal = true;
+				}
+				return r;
+			});
+
+			// First probe: a.first returns UNKNOWN, b.second returns NOT_COMMITTED -> returns UNKNOWN without pinning!
+			auto first_res = coord.ResolveWrite("dsk-wr-m312-1");
+			REQUIRE(first_res.outcome == WriteOutcomeState::UNKNOWN);
+			REQUIRE_FALSE(first_res.terminal);
+
+			// Now b.second becomes COMMITTED: next ResolveWrite MUST still probe b.second and return COMMITTED!
+			second_committed.store(true);
+			auto second_res = coord.ResolveWrite("dsk-wr-m312-1");
+			REQUIRE(second_res.outcome == WriteOutcomeState::COMMITTED);
+			REQUIRE(second_res.terminal);
+			REQUIRE(second_res.target == "b.second");
+		}
+
+		// M3-13: Terminal record in records_by_request_id is NEVER overwritten by a concurrent UNKNOWN resolution.
+		{
+			WriteCoordinator coord;
+			std::promise<void> in_resolver;
+			std::promise<void> allow_finish;
+			auto in_resolver_fut = in_resolver.get_future();
+			auto allow_finish_fut = allow_finish.get_future();
+
+			coord.RegisterResolver("slow.tbl", [&](const string &id) {
+				in_resolver.set_value();
+				allow_finish_fut.wait();
+				WriteOutcomeRecord r;
+				r.write_request_id = id;
+				r.outcome = WriteOutcomeState::UNKNOWN;
+				r.terminal = false;
+				return r;
+			});
+
+			WriteOutcomeRecord slow_res;
+			std::thread resolver_t([&]() { slow_res = coord.ResolveWrite("dsk-wr-m313-race"); });
+			in_resolver_fut.wait();
+
+			WriteOutcomeRecord terminal_rec;
+			terminal_rec.write_request_id = "dsk-wr-m313-race";
+			terminal_rec.target = "slow.tbl";
+			terminal_rec.outcome = WriteOutcomeState::COMMITTED;
+			terminal_rec.terminal = true;
+			coord.RecordWriteOutcome(7, terminal_rec);
+
+			allow_finish.set_value();
+			resolver_t.join();
+			REQUIRE(slow_res.outcome == WriteOutcomeState::UNKNOWN);
+
+			// Subsequent ResolveWrite MUST return the terminal COMMITTED record without invoking slow.tbl again.
+			auto after_res = coord.ResolveWrite("dsk-wr-m313-race");
+			REQUIRE(after_res.outcome == WriteOutcomeState::COMMITTED);
+			REQUIRE(after_res.terminal);
+		}
+	}
+}
+
+TEST_CASE("Parallel writer deep review hardening regressions (M3-16 through M3-22)",
+          "[duckskein][provider][parallel_writer][hardening]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+	if (!db.ExtensionIsLoaded("parquet")) {
+		(void)con.Query("LOAD parquet");
+	}
+	auto &ctx = *con.context;
+	auto &fs = FileSystem::GetFileSystem(ctx);
+	ScopedProviderTempDir tmp("duckskein_m3_pw_hardening");
+
+	SECTION("M3-16 & M3-19: Strict receipt validation and incomplete-rollback UNKNOWN detection") {
+		// 1. Lakehouse: empty, corrupt, wrong-id, or non-COMMITTED receipt is NEVER trusted as COMMITTED;
+		//    falls through to authoritative metadata/v*.json when valid manifest exists.
+		const string lh_wh = (tmp.dir / "lh_m316").string();
+		LakehouseManifestCommitAdapter lh("lakehouse.strict_tbl", lh_wh, 0);
+
+		const vector<std::pair<string, string>> bad_receipts = {
+		    {"dsk-wr-empty", ""},
+		    {"dsk-wr-braces", "{}"},
+		    {"dsk-wr-wrongid", "{\"write_request_id\":\"other\",\"outcome\":\"COMMITTED\"}"},
+		    {"dsk-wr-badout", "{\"write_request_id\":\"dsk-wr-badout\",\"outcome\":\"NOT_COMMITTED\"}"},
+		    {"dsk-wr-missingout", "{\"write_request_id\":\"dsk-wr-missingout\"}"},
+		};
+		for (const auto &item : bad_receipts) {
+			WriteRawFile(std::filesystem::path(lh_wh) / "metadata" / ("receipt_" + item.first + ".json"), item.second);
+			auto rec = lh.LookupOutcome(fs, item.first, "lakehouse.strict_tbl");
+			REQUIRE(rec.outcome == WriteOutcomeState::NOT_COMMITTED);
+			REQUIRE(rec.terminal);
+		}
+
+		// Commit valid v1, then corrupt its cached receipt -> cold lookup falls through to v1.json -> COMMITTED!
+		const string lh_stage = lh.BeginWrite(fs, "dsk-wr-lh-fallthrough", "lakehouse.strict_tbl");
+		const string lh_f0 = fs.JoinPath(lh_stage, "part_0_0.parquet");
+		WriteRawFile(lh_f0, "lh_body");
+		WrittenFileEntry lh_e0 {0, 0, lh_f0, "part_0_0.parquet", 5, 7, ComputeFileSha256Hex(fs, lh_f0)};
+		const auto lh_ws =
+		    ValidateAndSealWriteSet("dsk-wr-lh-fallthrough", "lakehouse.strict_tbl", lh_stage, 1,
+		                            {MakeSignedManifestForTest("dsk-wr-lh-fallthrough", 0, lh_stage, {lh_e0})});
+		REQUIRE(lh.Commit(fs, "dsk-wr-lh-fallthrough", "lakehouse.strict_tbl", lh_ws).outcome ==
+		        WriteOutcomeState::COMMITTED);
+		WriteRawFile(std::filesystem::path(lh_wh) / "metadata" / "receipt_dsk-wr-lh-fallthrough.json", "{corrupt");
+		LakehouseManifestCommitAdapter cold_lh("lakehouse.strict_tbl", lh_wh, 0);
+		auto recovered = cold_lh.LookupOutcome(fs, "dsk-wr-lh-fallthrough", "lakehouse.strict_tbl");
+		REQUIRE(recovered.outcome == WriteOutcomeState::COMMITTED);
+		REQUIRE(recovered.terminal);
+
+		// 2. Directory adapter: corrupt/mismatched receipts rejected; backup dir without valid receipt -> UNKNOWN!
+		const string dir_target = (tmp.dir / "dir_m316_m319").string();
+		DirectoryParquetCommitAdapter dir_ad(CopyOverwriteMode::COPY_OVERWRITE);
+		for (const auto &item : bad_receipts) {
+			WriteRawFile(DirectoryParquetCommitAdapter::BuildReceiptPath(dir_target, item.first), item.second);
+			auto rec = dir_ad.LookupOutcome(fs, item.first, dir_target);
+			REQUIRE(rec.outcome == WriteOutcomeState::NOT_COMMITTED);
+			REQUIRE(rec.terminal);
+		}
+
+		// Simulate incomplete rollback leaving .duckskein_backup_<id> without a valid COMMITTED receipt.
+		const string rb_id = "dsk-wr-m319-rb";
+		std::filesystem::create_directories(std::filesystem::path(dir_target) / (".duckskein_backup_" + rb_id));
+		auto rb_lookup = dir_ad.LookupOutcome(fs, rb_id, dir_target);
+		REQUIRE(rb_lookup.outcome == WriteOutcomeState::UNKNOWN);
+		REQUIRE_FALSE(rb_lookup.terminal);
+		REQUIRE(rb_lookup.safe_error_message.find("COMMIT_ROLLBACK_INCOMPLETE") != string::npos);
+
+		// Forced rollback failure on a fresh target with 0 pre-existing files also leaves backup marker for
+		// LookupOutcome.
+		{
+			const string fresh_target = (tmp.dir / "dir_m319_fresh").string();
+			const string req_id = "dsk-wr-m319-fresh";
+			const string stg = dir_ad.BeginWrite(fs, req_id, fresh_target);
+			const string s0 = fs.JoinPath(stg, "part_0_0.parquet");
+			const string s1 = fs.JoinPath(stg, "part_1_0.parquet");
+			WriteRawFile(s0, "shard0");
+			WriteRawFile(s1, "shard1");
+			WrittenFileEntry e0 {0, 0, s0, "part_0_0.parquet", 2, 6, ComputeFileSha256Hex(fs, s0)};
+			WrittenFileEntry e1 {0, 1, s1, "part_1_0.parquet", 2, 6, ComputeFileSha256Hex(fs, s1)};
+			const auto ws = ValidateAndSealWriteSet(
+			    req_id, fresh_target, stg, 2,
+			    {MakeSignedManifestForTest(req_id, 0, stg, {e0}), MakeSignedManifestForTest(req_id, 1, stg, {e1})});
+
+			MoveFailLocalFileSystem mfs;
+			mfs.on_move = [&](const string &src, const string &dst) {
+				if (src == s1) {
+					throw IOException("Injected promote failure");
+				}
+				if (dst == s0) {
+					throw IOException("Injected rollback failure");
+				}
+			};
+			auto res = dir_ad.Commit(mfs, req_id, fresh_target, ws);
+			REQUIRE(res.outcome == WriteOutcomeState::UNKNOWN);
+			auto lk = dir_ad.LookupOutcome(fs, req_id, fresh_target);
+			REQUIRE(lk.outcome == WriteOutcomeState::UNKNOWN);
+			REQUIRE_FALSE(lk.terminal);
+			REQUIRE(lk.safe_error_message.find("COMMIT_ROLLBACK_INCOMPLETE") != string::npos);
+		}
+	}
+
+	SECTION("M3-17 & M3-18: Cross-instance Lakehouse lockfile serialization, OCC, timeout, and version overflow") {
+		const uint64_t umax = NumericLimits<uint64_t>::Maximum();
+		const string wh_ovf = (tmp.dir / "lh_m318_ovf").string();
+
+		// M3-18: Reject UINT64_MAX initial version in ctor.
+		REQUIRE_THROWS_WITH(LakehouseManifestCommitAdapter("lh.ovf", wh_ovf, umax),
+		                    Catch::Matchers::Contains("INVALID_INITIAL_VERSION"));
+
+		// M3-18: Advance UINT64_MAX - 2 -> UINT64_MAX - 1 cleanly, then reject next commit with
+		// MANIFEST_VERSION_OVERFLOW.
+		{
+			LakehouseManifestCommitAdapter ad("lh.ovf", wh_ovf, umax - 2ULL);
+			const string stg1 = ad.BeginWrite(fs, "dsk-wr-ovf-1", "lh.ovf");
+			const string f1 = fs.JoinPath(stg1, "part_0_0.parquet");
+			WriteRawFile(f1, "v_max_minus_1");
+			WrittenFileEntry e1 {0, 0, f1, "part_0_0.parquet", 1, 13, ComputeFileSha256Hex(fs, f1)};
+			const auto ws1 = ValidateAndSealWriteSet("dsk-wr-ovf-1", "lh.ovf", stg1, 1,
+			                                         {MakeSignedManifestForTest("dsk-wr-ovf-1", 0, stg1, {e1})});
+			auto r1 = ad.Commit(fs, "dsk-wr-ovf-1", "lh.ovf", ws1);
+			REQUIRE(r1.outcome == WriteOutcomeState::COMMITTED);
+			REQUIRE(r1.committed_version == umax - 1ULL);
+
+			const string stg2 = ad.BeginWrite(fs, "dsk-wr-ovf-2", "lh.ovf");
+			const string f2 = fs.JoinPath(stg2, "part_0_0.parquet");
+			WriteRawFile(f2, "v_overflow");
+			WrittenFileEntry e2 {0, 0, f2, "part_0_0.parquet", 1, 10, ComputeFileSha256Hex(fs, f2)};
+			const auto ws2 = ValidateAndSealWriteSet("dsk-wr-ovf-2", "lh.ovf", stg2, 1,
+			                                         {MakeSignedManifestForTest("dsk-wr-ovf-2", 0, stg2, {e2})});
+			REQUIRE_THROWS_WITH(ad.Commit(fs, "dsk-wr-ovf-2", "lh.ovf", ws2),
+			                    Catch::Matchers::Contains("MANIFEST_VERSION_OVERFLOW"));
+		}
+
+		// M3-18: Rogue v<UINT64_MAX>.json on disk is ignored by TryParseManifestFileNameVersion.
+		{
+			const string wh_rogue = (tmp.dir / "lh_m318_rogue").string();
+			WriteRawFile(std::filesystem::path(wh_rogue) / "metadata" / ("v" + std::to_string(umax) + ".json"), "{}");
+			LakehouseManifestCommitAdapter ad("lh.rogue", wh_rogue, 0);
+			const string stg = ad.BeginWrite(fs, "dsk-wr-rogue-1", "lh.rogue");
+			const string f0 = fs.JoinPath(stg, "part_0_0.parquet");
+			WriteRawFile(f0, "ok");
+			WrittenFileEntry e0 {0, 0, f0, "part_0_0.parquet", 1, 2, ComputeFileSha256Hex(fs, f0)};
+			const auto ws = ValidateAndSealWriteSet("dsk-wr-rogue-1", "lh.rogue", stg, 1,
+			                                        {MakeSignedManifestForTest("dsk-wr-rogue-1", 0, stg, {e0})});
+			auto r = ad.Commit(fs, "dsk-wr-rogue-1", "lh.rogue", ws);
+			REQUIRE(r.outcome == WriteOutcomeState::COMMITTED);
+			REQUIRE(r.committed_version == 1ULL);
+		}
+
+		// M3-17: Concurrent commits from 2 independent LakehouseManifestCommitAdapter instances on the same warehouse
+		//        (1) without OCC -> serialize cleanly to v1 and v2; (2) with OCC base=0 -> 1 COMMITTED + 1
+		//        OCC_VERSION_CONFLICT.
+		auto make_lh_ws = [&](LakehouseManifestCommitAdapter &ad, const string &req_id, const string &body) {
+			const string stg = ad.BeginWrite(fs, req_id, "lakehouse.conc");
+			const string fp = fs.JoinPath(stg, "part_0_0.parquet");
+			WriteRawFile(fp, body);
+			WrittenFileEntry e0 {0, 0, fp, "part_0_0.parquet", 10, body.size(), ComputeFileSha256Hex(fs, fp)};
+			return ValidateAndSealWriteSet(req_id, "lakehouse.conc", stg, 1,
+			                               {MakeSignedManifestForTest(req_id, 0, stg, {e0})});
+		};
+
+		{
+			const string wh_conc = (tmp.dir / "lh_m317_conc").string();
+			LakehouseManifestCommitAdapter ad_a("lakehouse.conc", wh_conc, 0);
+			LakehouseManifestCommitAdapter ad_b("lakehouse.conc", wh_conc, 0);
+			const auto ws_a = make_lh_ws(ad_a, "dsk-wr-conc-a", "payload_a");
+			const auto ws_b = make_lh_ws(ad_b, "dsk-wr-conc-b", "payload_b");
+
+			TestBarrier barrier(2);
+			ParallelWriteCommitResult res_a;
+			ParallelWriteCommitResult res_b;
+			std::thread t_a([&]() {
+				barrier.ArriveAndWait();
+				res_a = ad_a.Commit(fs, "dsk-wr-conc-a", "lakehouse.conc", ws_a);
+			});
+			std::thread t_b([&]() {
+				barrier.ArriveAndWait();
+				res_b = ad_b.Commit(fs, "dsk-wr-conc-b", "lakehouse.conc", ws_b);
+			});
+			t_a.join();
+			t_b.join();
+
+			REQUIRE(res_a.outcome == WriteOutcomeState::COMMITTED);
+			REQUIRE(res_b.outcome == WriteOutcomeState::COMMITTED);
+			std::set<uint64_t> versions = {res_a.committed_version, res_b.committed_version};
+			REQUIRE(versions == std::set<uint64_t> {1ULL, 2ULL});
+			REQUIRE(fs.FileExists(wh_conc + "/metadata/v1.json"));
+			REQUIRE(fs.FileExists(wh_conc + "/metadata/v2.json"));
+			REQUIRE_FALSE(fs.FileExists(wh_conc + "/metadata/.commit.lock"));
+		}
+
+		{
+			const string wh_occ = (tmp.dir / "lh_m317_occ").string();
+			LakehouseManifestCommitAdapter ad_a("lakehouse.conc", wh_occ, 0);
+			LakehouseManifestCommitAdapter ad_b("lakehouse.conc", wh_occ, 0);
+			ad_a.SetExpectedBaseVersion(0);
+			ad_b.SetExpectedBaseVersion(0);
+			const auto ws_a = make_lh_ws(ad_a, "dsk-wr-occ-a", "occ_a");
+			const auto ws_b = make_lh_ws(ad_b, "dsk-wr-occ-b", "occ_b");
+
+			TestBarrier barrier(2);
+			ParallelWriteCommitResult res_a;
+			ParallelWriteCommitResult res_b;
+			std::thread t_a([&]() {
+				barrier.ArriveAndWait();
+				res_a = ad_a.Commit(fs, "dsk-wr-occ-a", "lakehouse.conc", ws_a);
+			});
+			std::thread t_b([&]() {
+				barrier.ArriveAndWait();
+				res_b = ad_b.Commit(fs, "dsk-wr-occ-b", "lakehouse.conc", ws_b);
+			});
+			t_a.join();
+			t_b.join();
+
+			const int committed_cnt = (res_a.outcome == WriteOutcomeState::COMMITTED ? 1 : 0) +
+			                          (res_b.outcome == WriteOutcomeState::COMMITTED ? 1 : 0);
+			REQUIRE(committed_cnt == 1);
+			const auto &loser = (res_a.outcome == WriteOutcomeState::COMMITTED) ? res_b : res_a;
+			REQUIRE(loser.outcome == WriteOutcomeState::NOT_COMMITTED);
+			REQUIRE(loser.safe_error_message.find("OCC_VERSION_CONFLICT") != string::npos);
+			REQUIRE(fs.FileExists(wh_occ + "/metadata/v1.json"));
+			REQUIRE_FALSE(fs.FileExists(wh_occ + "/metadata/v2.json"));
+			REQUIRE_FALSE(fs.FileExists(wh_occ + "/metadata/.commit.lock"));
+
+			// Lock timeout returns NOT_COMMITTED [COMMIT_LOCK_TIMEOUT] cleanly.
+			WriteRawFile(std::filesystem::path(wh_occ) / "metadata" / ".commit.lock", "99999\n");
+			ad_a.SetExpectedBaseVersion(NumericLimits<uint64_t>::Maximum());
+			ad_a.SetCommitLockTimeoutMs(5);
+			const auto ws_to = make_lh_ws(ad_a, "dsk-wr-lock-to", "to");
+			auto r_to = ad_a.Commit(fs, "dsk-wr-lock-to", "lakehouse.conc", ws_to);
+			REQUIRE(r_to.outcome == WriteOutcomeState::NOT_COMMITTED);
+			REQUIRE(r_to.safe_error_message.find("COMMIT_LOCK_TIMEOUT") != string::npos);
+			fs.TryRemoveFile(wh_occ + "/metadata/.commit.lock");
+		}
+	}
+
+	SECTION("M3-20: Concurrent DirectoryParquetCommitAdapter commits serialize via cross-process lockfile") {
+		auto make_dir_ws = [&](DirectoryParquetCommitAdapter &ad, const string &target_dir, const string &req_id,
+		                       const string &fname, const string &body) {
+			const string stg = ad.BeginWrite(fs, req_id, target_dir);
+			const string fp = fs.JoinPath(stg, fname);
+			WriteRawFile(fp, body);
+			WrittenFileEntry e0 {0, 0, fp, fname, 5, body.size(), ComputeFileSha256Hex(fs, fp)};
+			return ValidateAndSealWriteSet(req_id, DirectoryParquetCommitAdapter::NormalizeDirectoryTarget(target_dir),
+			                               stg, 1, {MakeSignedManifestForTest(req_id, 0, stg, {e0})});
+		};
+
+		// 1. COPY_ERROR_ON_CONFLICT: exactly one succeeds, one fails NOT_COMMITTED, zero mixed shards.
+		{
+			const string target = (tmp.dir / "dir_m320_err").string();
+			DirectoryParquetCommitAdapter ad_a(CopyOverwriteMode::COPY_ERROR_ON_CONFLICT);
+			DirectoryParquetCommitAdapter ad_b(CopyOverwriteMode::COPY_ERROR_ON_CONFLICT);
+			const auto ws_a = make_dir_ws(ad_a, target, "dsk-wr-d20-a", "part_a.parquet", "aaa");
+			const auto ws_b = make_dir_ws(ad_b, target, "dsk-wr-d20-b", "part_b.parquet", "bbb");
+
+			TestBarrier barrier(2);
+			ParallelWriteCommitResult res_a;
+			ParallelWriteCommitResult res_b;
+			std::thread t_a([&]() {
+				barrier.ArriveAndWait();
+				res_a = ad_a.Commit(fs, "dsk-wr-d20-a", target, ws_a);
+			});
+			std::thread t_b([&]() {
+				barrier.ArriveAndWait();
+				res_b = ad_b.Commit(fs, "dsk-wr-d20-b", target, ws_b);
+			});
+			t_a.join();
+			t_b.join();
+
+			const int committed_cnt = (res_a.outcome == WriteOutcomeState::COMMITTED ? 1 : 0) +
+			                          (res_b.outcome == WriteOutcomeState::COMMITTED ? 1 : 0);
+			REQUIRE(committed_cnt == 1);
+			REQUIRE((fs.FileExists(target + "/part_a.parquet") != fs.FileExists(target + "/part_b.parquet")));
+			REQUIRE_FALSE(fs.FileExists(target + "/.duckskein_commit.lock"));
+		}
+
+		// 2. COPY_APPEND with colliding shard filename: exactly one succeeds, one fails COPY_APPEND_CONFLICT.
+		{
+			const string target = (tmp.dir / "dir_m320_append").string();
+			DirectoryParquetCommitAdapter ad_a(CopyOverwriteMode::COPY_APPEND);
+			DirectoryParquetCommitAdapter ad_b(CopyOverwriteMode::COPY_APPEND);
+			const auto ws_a = make_dir_ws(ad_a, target, "dsk-wr-app-a", "part_0_0.parquet", "winner_a");
+			const auto ws_b = make_dir_ws(ad_b, target, "dsk-wr-app-b", "part_0_0.parquet", "winner_b");
+
+			TestBarrier barrier(2);
+			ParallelWriteCommitResult res_a;
+			ParallelWriteCommitResult res_b;
+			std::thread t_a([&]() {
+				barrier.ArriveAndWait();
+				res_a = ad_a.Commit(fs, "dsk-wr-app-a", target, ws_a);
+			});
+			std::thread t_b([&]() {
+				barrier.ArriveAndWait();
+				res_b = ad_b.Commit(fs, "dsk-wr-app-b", target, ws_b);
+			});
+			t_a.join();
+			t_b.join();
+
+			const int committed_cnt = (res_a.outcome == WriteOutcomeState::COMMITTED ? 1 : 0) +
+			                          (res_b.outcome == WriteOutcomeState::COMMITTED ? 1 : 0);
+			REQUIRE(committed_cnt == 1);
+			const auto &loser = (res_a.outcome == WriteOutcomeState::COMMITTED) ? res_b : res_a;
+			REQUIRE(loser.safe_error_message.find("COPY_APPEND_CONFLICT") != string::npos);
+			REQUIRE_FALSE(fs.FileExists(target + "/.duckskein_commit.lock"));
+		}
+
+		// 3. COPY_OVERWRITE: both serialize cleanly and final directory contains exclusively ONE complete batch.
+		{
+			const string target = (tmp.dir / "dir_m320_ovw").string();
+			DirectoryParquetCommitAdapter ad_a(CopyOverwriteMode::COPY_OVERWRITE);
+			DirectoryParquetCommitAdapter ad_b(CopyOverwriteMode::COPY_OVERWRITE);
+			const auto ws_a = make_dir_ws(ad_a, target, "dsk-wr-ovw-a", "batch_a.parquet", "aaa");
+			const auto ws_b = make_dir_ws(ad_b, target, "dsk-wr-ovw-b", "batch_b.parquet", "bbb");
+
+			TestBarrier barrier(2);
+			ParallelWriteCommitResult res_a;
+			ParallelWriteCommitResult res_b;
+			std::thread t_a([&]() {
+				barrier.ArriveAndWait();
+				res_a = ad_a.Commit(fs, "dsk-wr-ovw-a", target, ws_a);
+			});
+			std::thread t_b([&]() {
+				barrier.ArriveAndWait();
+				res_b = ad_b.Commit(fs, "dsk-wr-ovw-b", target, ws_b);
+			});
+			t_a.join();
+			t_b.join();
+
+			REQUIRE(res_a.outcome == WriteOutcomeState::COMMITTED);
+			REQUIRE(res_b.outcome == WriteOutcomeState::COMMITTED);
+			REQUIRE((fs.FileExists(target + "/batch_a.parquet") != fs.FileExists(target + "/batch_b.parquet")));
+			REQUIRE_FALSE(fs.FileExists(target + "/.duckskein_commit.lock"));
+
+			// Pre-held lockfile triggers COMMIT_LOCK_TIMEOUT cleanly.
+			WriteRawFile(std::filesystem::path(target) / ".duckskein_commit.lock", "99999\n");
+			ad_a.SetCommitLockTimeoutMs(5);
+			const auto ws_to = make_dir_ws(ad_a, target, "dsk-wr-dir-to", "batch_c.parquet", "ccc");
+			auto r_to = ad_a.Commit(fs, "dsk-wr-dir-to", target, ws_to);
+			REQUIRE(r_to.outcome == WriteOutcomeState::NOT_COMMITTED);
+			REQUIRE(r_to.safe_error_message.find("COMMIT_LOCK_TIMEOUT") != string::npos);
+			fs.TryRemoveFile(target + "/.duckskein_commit.lock");
+		}
+	}
+
+	SECTION("M3-21: IsPathStrictlyInsideNamespace handles '.' relative namespace cleanly") {
+		REQUIRE(IsPathStrictlyInsideNamespace("part_0_0.parquet", "."));
+		REQUIRE(IsPathStrictlyInsideNamespace("./sub/part_0_0.parquet", "./"));
+		REQUIRE(IsPathStrictlyInsideNamespace("nested/part_0_0.parquet", "./."));
+		REQUIRE_FALSE(IsPathStrictlyInsideNamespace(".", "."));
+		REQUIRE_FALSE(IsPathStrictlyInsideNamespace("./", "."));
+		REQUIRE_FALSE(IsPathStrictlyInsideNamespace("/abs/part_0_0.parquet", "."));
+		REQUIRE_FALSE(IsPathStrictlyInsideNamespace("s3://bucket/part_0_0.parquet", "."));
+		REQUIRE_FALSE(IsPathStrictlyInsideNamespace("../escape.parquet", "."));
+	}
+
+	SECTION("M3-22: WorkerParquetShardWriter cleans up orphan shard when stat/SHA-256 fails after impl.reset()") {
+		DuckDB fail_db(nullptr);
+		Connection fail_con(fail_db);
+		if (!fail_db.ExtensionIsLoaded("parquet")) {
+			(void)fail_con.Query("LOAD parquet");
+		}
+		const string stage_dir = (tmp.dir / "m322_stage").string();
+		auto read_fail_fs = make_uniq<ReadFailLocalFileSystem>(stage_dir);
+		FileSystem::GetFileSystem(*fail_db.instance).RegisterSubSystem(std::move(read_fail_fs));
+
+		ParquetShardWriteOptions opts;
+		opts.staging_dir = stage_dir;
+		opts.write_request_id = "dsk-wr-m322";
+		opts.worker_position = 0;
+		opts.column_names = {"k"};
+		opts.column_types = {LogicalType::INTEGER};
+
+		const std::filesystem::path expected_shard = std::filesystem::path(stage_dir) / "part_0_0.parquet";
+		{
+			WorkerParquetShardWriter writer(*fail_con.context, opts);
+			DataChunk chunk;
+			chunk.Initialize(Allocator::DefaultAllocator(), {LogicalType::INTEGER});
+			chunk.data[0].Append(Value::INTEGER(42));
+			chunk.CheckCardinality(1);
+			writer.AppendChunk(chunk);
+
+			// FinalizeAndSeal closes impl, then OpenFile(READ) throws via ReadFailLocalFileSystem.
+			REQUIRE_THROWS_AS(writer.FinalizeAndSeal(), IOException);
+			// Calling FinalizeAndSeal again after impl.reset() throws cleanly instead of dereferencing null impl.
+			REQUIRE_THROWS_WITH(writer.FinalizeAndSeal(), Catch::Matchers::Contains("WRITER_ALREADY_ABORTED"));
+			// Shard still exists until destructor unwinds (proving destructor itself performs the cleanup).
+			REQUIRE(std::filesystem::exists(expected_shard));
+		}
+		// Destructor ran with !finalized && !aborted (even though impl == nullptr) and removed the orphan shard!
+		REQUIRE_FALSE(std::filesystem::exists(expected_shard));
 	}
 }

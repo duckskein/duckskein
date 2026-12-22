@@ -407,6 +407,11 @@ string MakePoolKey(const NormalizedEndpoint &endpoint, const GlobalWorkerSetting
 
 bool IsTransientPoolSocketError(const std::exception &ex) {
 	const string msg = ex.what();
+	// Remote application errors returned in ERROR_RESP frames must never trigger a socket-level retry, even if the
+	// remote error text happens to mention IO_ERROR, UNEXPECTED_EOF, or STREAM_CLOSED.
+	if (msg.find("REMOTE_RPC_ERROR") != string::npos) {
+		return false;
+	}
 	return msg.find("UNEXPECTED_EOF") != string::npos || msg.find("IO_ERROR") != string::npos ||
 	       msg.find("STREAM_CLOSED") != string::npos;
 }
@@ -422,6 +427,9 @@ public:
 	};
 
 	static WorkerConnectionPool &Get() {
+		// Initialize OpenSSL before constructing the pool singleton so C++ LIFO atexit order runs
+		// ~WorkerConnectionPool() (freeing pooled SSL handles) strictly before OPENSSL_cleanup().
+		EnsureOpenSslInitialized();
 		static WorkerConnectionPool instance;
 		return instance;
 	}
@@ -473,12 +481,13 @@ public:
 		if (reused) {
 			return {std::move(reused), /*from_pool=*/true};
 		}
-		return {TcpClient::Connect(endpoint, settings, timeout_ms), /*from_pool=*/false};
+		const uint32_t connect_timeout_ms = WorkerRpcClient::EffectiveConnectTimeoutMs(timeout_ms);
+		return {TcpClient::Connect(endpoint, settings, connect_timeout_ms), /*from_pool=*/false};
 	}
 
 	void Release(const NormalizedEndpoint &endpoint, const GlobalWorkerSettings &settings,
 	             unique_ptr<TcpStream> stream) {
-		if (!stream || !stream->IsOpen()) {
+		if (!stream || !stream->IsOpen() || stream->IsWriteBroken()) {
 			return;
 		}
 		const string key = MakePoolKey(endpoint, settings);
@@ -665,7 +674,8 @@ RpcFrame ExecutePooledRpc(const NormalizedEndpoint &endpoint, const GlobalWorker
 		}
 	}
 
-	auto fresh = TcpClient::Connect(endpoint, settings, timeout_ms);
+	const uint32_t connect_timeout_ms = WorkerRpcClient::EffectiveConnectTimeoutMs(timeout_ms);
+	auto fresh = TcpClient::Connect(endpoint, settings, connect_timeout_ms);
 	try {
 		auto resp_frame = SendRpcAndExpect(*fresh, req_type, expected_resp_type, payload, timeout_ms);
 		WorkerConnectionPool::Get().Release(endpoint, settings, std::move(fresh));
@@ -675,6 +685,14 @@ RpcFrame ExecutePooledRpc(const NormalizedEndpoint &endpoint, const GlobalWorker
 			fresh->Close();
 		}
 		throw;
+	}
+}
+
+void JoinWorkers(vector<std::thread> &workers) {
+	for (auto &worker : workers) {
+		if (worker.joinable()) {
+			worker.join();
+		}
 	}
 }
 
@@ -1191,11 +1209,17 @@ string DecodeErrorPayload(const vector<data_t> &bytes) {
 // WorkerRpcServer
 //===--------------------------------------------------------------------===//
 
-WorkerRpcServer::WorkerRpcServer(unique_ptr<TcpListener> listener_p, WorkerRpcHandlers handlers_p)
-    : listener(std::move(listener_p)), handlers(std::move(handlers_p)) {
+WorkerRpcServer::WorkerRpcServer(unique_ptr<TcpListener> listener_p, WorkerRpcHandlers handlers_p,
+                                 idx_t max_concurrent_connections_p)
+    : listener(std::move(listener_p)), handlers(std::move(handlers_p)),
+      max_concurrent_connections(max_concurrent_connections_p) {
 	if (!listener) {
 		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "NULL_LISTENER",
 		                    "WorkerRpcServer requires a non-null TcpListener");
+	}
+	if (max_concurrent_connections == 0) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "INVALID_MAX_CONNECTIONS",
+		                    "WorkerRpcServer max_concurrent_connections must be at least 1");
 	}
 }
 
@@ -1208,11 +1232,18 @@ void WorkerRpcServer::Start() {
 		return;
 	}
 	stopping.store(false);
+	reaper_thread = std::thread(&WorkerRpcServer::ReapLoop, this);
 	accept_thread = std::thread(&WorkerRpcServer::AcceptLoop, this);
 }
 
 void WorkerRpcServer::Stop() {
-	stopping.store(true);
+	{
+		std::lock_guard<std::mutex> lk(conn_mutex);
+		stopping.store(true);
+	}
+	stop_cv.notify_all();
+	reap_cv.notify_all();
+
 	string bound_canonical;
 	if (listener) {
 		bound_canonical = listener->BoundEndpoint().canonical;
@@ -1224,6 +1255,9 @@ void WorkerRpcServer::Stop() {
 	}
 	if (accept_thread.joinable()) {
 		accept_thread.join();
+	}
+	if (reaper_thread.joinable()) {
+		reaper_thread.join();
 	}
 
 	vector<ConnectionThreadSlot> to_join;
@@ -1250,6 +1284,14 @@ uint64_t WorkerRpcServer::HandledRequests() const {
 	return handled_requests.load();
 }
 
+uint64_t WorkerRpcServer::RejectedConnections() const {
+	return rejected_connections.load(std::memory_order_relaxed);
+}
+
+idx_t WorkerRpcServer::MaxConcurrentConnections() const {
+	return max_concurrent_connections;
+}
+
 idx_t WorkerRpcServer::TrackedConnectionThreadCount() const {
 	std::lock_guard<std::mutex> lk(conn_mutex);
 	return connection_threads.size();
@@ -1266,69 +1308,125 @@ bool WorkerRpcServer::IsCurrentThreadConnectionWorker() const {
 	return false;
 }
 
-void WorkerRpcServer::ReapFinishedConnections() {
-	vector<std::thread> finished_workers;
+void WorkerRpcServer::ExtractFinishedWorkersLocked(vector<std::thread> &out_workers) {
+	idx_t write_idx = 0;
+	for (idx_t i = 0; i < connection_threads.size(); i++) {
+		auto &slot = connection_threads[i];
+		if (slot.finished && slot.finished->load(std::memory_order_acquire)) {
+			out_workers.push_back(std::move(slot.worker));
+		} else {
+			if (write_idx != i) {
+				connection_threads[write_idx] = std::move(slot);
+			}
+			write_idx++;
+		}
+	}
+	connection_threads.resize(write_idx);
+}
+
+void WorkerRpcServer::NotifyConnectionFinished() {
 	{
 		std::lock_guard<std::mutex> lk(conn_mutex);
-		idx_t write_idx = 0;
-		for (idx_t i = 0; i < connection_threads.size(); i++) {
-			auto &slot = connection_threads[i];
-			if (slot.finished && slot.finished->load(std::memory_order_acquire)) {
-				finished_workers.push_back(std::move(slot.worker));
-			} else {
-				if (write_idx != i) {
-					connection_threads[write_idx] = std::move(slot);
-				}
-				write_idx++;
-			}
-		}
-		connection_threads.resize(write_idx);
+		has_finished_connections = true;
 	}
-	for (auto &worker : finished_workers) {
-		if (worker.joinable()) {
-			worker.join();
+	reap_cv.notify_one();
+}
+
+void WorkerRpcServer::ReapLoop() {
+	for (;;) {
+		vector<std::thread> finished_workers;
+		{
+			std::unique_lock<std::mutex> lk(conn_mutex);
+			reap_cv.wait(lk, [this]() { return stopping.load() || has_finished_connections; });
+			if (stopping.load()) {
+				return;
+			}
+			has_finished_connections = false;
+			ExtractFinishedWorkersLocked(finished_workers);
 		}
+		JoinWorkers(finished_workers);
 	}
 }
 
 void WorkerRpcServer::AcceptLoop() {
 	while (!stopping.load()) {
 		try {
-			auto stream = listener->Accept();
+			// Offload server-side mTLS handshake onto per-connection worker threads so slow/stalled peers never block
+			// accept_thread.
+			auto stream = listener->Accept(/*defer_tls_handshake=*/true);
 			if (!stream) {
-				break;
+				if (stopping.load() || !listener || listener->IsStopped()) {
+					break;
+				}
+				continue;
 			}
-			ReapFinishedConnections();
-			std::lock_guard<std::mutex> lk(conn_mutex);
-			if (stopping.load()) {
+
+			vector<std::thread> to_join;
+			bool reject = false;
+			{
+				std::lock_guard<std::mutex> lk(conn_mutex);
+				ExtractFinishedWorkersLocked(to_join);
+				if (stopping.load()) {
+					reject = true;
+				} else if (connection_threads.size() >= max_concurrent_connections) {
+					rejected_connections.fetch_add(1, std::memory_order_relaxed);
+					reject = true;
+				} else {
+					// Reserve before spawning so push_back cannot throw and terminate a joinable thread.
+					connection_threads.reserve(connection_threads.size() + 1);
+					auto finished = make_shared_ptr<std::atomic<bool>>(false);
+					ConnectionThreadSlot slot;
+					slot.finished = finished;
+					slot.worker =
+					    std::thread(&WorkerRpcServer::HandleConnection, this, std::move(stream), std::move(finished));
+					connection_threads.push_back(std::move(slot));
+				}
+			}
+			JoinWorkers(to_join);
+			if (reject) {
 				stream->Close();
-				break;
+				if (stopping.load()) {
+					break;
+				}
+				continue;
 			}
-			// Reserve before spawning so push_back cannot throw and terminate a joinable thread.
-			connection_threads.reserve(connection_threads.size() + 1);
-			auto finished = make_shared_ptr<std::atomic<bool>>(false);
-			ConnectionThreadSlot slot;
-			slot.finished = finished;
-			slot.worker = std::thread(&WorkerRpcServer::HandleConnection, this, std::move(stream), std::move(finished));
-			connection_threads.push_back(std::move(slot));
 		} catch (...) {
-			if (stopping.load()) {
+			if (stopping.load() || !listener || listener->IsStopped()) {
 				break;
 			}
+			// Wakeable backoff so transient EMFILE/ENFILE does not busy-spin accept_thread.
+			std::unique_lock<std::mutex> lk(conn_mutex);
+			stop_cv.wait_for(lk, std::chrono::milliseconds(20), [this]() { return stopping.load(); });
 		}
 	}
 }
 
 void WorkerRpcServer::HandleConnection(unique_ptr<TcpStream> stream, shared_ptr<std::atomic<bool>> finished) {
-	// Declared before StreamRegGuard so finished=true is published only after ActiveStreamRegistry unregistration.
+	// Destruction order (reverse of declaration):
+	//   1. reg_guard unregisters raw_stream from ActiveStreamRegistry while `stream` is still alive.
+	//   2. close_guard closes the socket/SSL session so peers observe EOF before reaping.
+	//   3. finished_guard publishes finished=true and wakes reaper_thread.
 	struct FinishedGuard {
+		WorkerRpcServer *server;
 		shared_ptr<std::atomic<bool>> flag;
 		~FinishedGuard() {
 			if (flag) {
 				flag->store(true, std::memory_order_release);
 			}
+			if (server) {
+				server->NotifyConnectionFinished();
+			}
 		}
-	} finished_guard {std::move(finished)};
+	} finished_guard {this, std::move(finished)};
+
+	struct StreamCloseGuard {
+		TcpStream *stream;
+		~StreamCloseGuard() {
+			if (stream) {
+				stream->Close();
+			}
+		}
+	} close_guard {stream.get()};
 
 	TcpStream *raw_stream = stream.get();
 	ActiveStreamRegistry::Get().Register(this, raw_stream);
@@ -1342,6 +1440,9 @@ void WorkerRpcServer::HandleConnection(unique_ptr<TcpStream> stream, shared_ptr<
 
 	if (stopping.load()) {
 		stream->Close();
+		return;
+	}
+	if (!stream->CompleteServerTlsHandshake(DEFAULT_CONNECT_TIMEOUT_MS)) {
 		return;
 	}
 
@@ -1358,6 +1459,10 @@ void WorkerRpcServer::HandleConnection(unique_ptr<TcpStream> stream, shared_ptr<
 		try {
 			DispatchFrame(*stream, frame);
 		} catch (const std::exception &ex) {
+			if (!stream->IsOpen() || stream->IsWriteBroken()) {
+				stream->Close();
+				break;
+			}
 			try {
 				stream->SendRpcFrame(static_cast<uint16_t>(RpcMessageType::ERROR_RESP), 0,
 				                     EncodeErrorPayload(ex.what()));
@@ -1506,7 +1611,8 @@ void PersistentExchangeSender::SendPooledExchangeRpc(const string &endpoint, Rpc
 		}
 	}
 
-	auto fresh = TcpClient::Connect(normalized, settings, timeout_ms);
+	const uint32_t connect_timeout_ms = WorkerRpcClient::EffectiveConnectTimeoutMs(timeout_ms);
+	auto fresh = TcpClient::Connect(normalized, settings, connect_timeout_ms);
 	try {
 		SendRpcAndExpect(*fresh, req_type, expected_resp_type, payload, timeout_ms);
 	} catch (...) {
@@ -1539,7 +1645,7 @@ void PersistentExchangeSender::SendError(const string &endpoint, const ExchangeE
 
 void PersistentExchangeSender::CloseAll() {
 	for (auto &entry : streams) {
-		if (entry.second.stream && entry.second.stream->IsOpen()) {
+		if (entry.second.stream && entry.second.stream->IsOpen() && !entry.second.stream->IsWriteBroken()) {
 			WorkerConnectionPool::Get().Release(entry.second.endpoint, settings, std::move(entry.second.stream));
 		}
 	}
@@ -1616,5 +1722,25 @@ void WorkerRpcClient::ClearConnectionPool() {
 	WorkerConnectionPool::Get().Clear();
 }
 
+uint32_t WorkerRpcClient::EffectiveConnectTimeoutMs(uint32_t rpc_timeout_ms) {
+	return std::min<uint32_t>(rpc_timeout_ms, DEFAULT_CONNECT_TIMEOUT_MS);
+}
+
+void JoinWorkers(vector<std::thread> &workers) {
+	for (auto &worker : workers) {
+		if (worker.joinable()) {
+			worker.join();
+		}
+	}
+}
+
 } // namespace duckskein
+void JoinWorkers(vector<std::thread> &workers) {
+	for (auto &worker : workers) {
+		if (worker.joinable()) {
+			worker.join();
+		}
+	}
+}
+
 } // namespace duckdb

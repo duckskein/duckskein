@@ -2551,11 +2551,14 @@ TEST_CASE("Parallel writer Level-3 review regressions: options, lifetime, rollba
 			ws.total_rows = 30;
 			ws.total_bytes = 400;
 			ws.files.resize(2);
+			ws.files[0].final_file_name = "part_0_0.parquet";
+			ws.files[1].final_file_name = "part_1_0.parquet";
 			ws.content_id = "garbage_u64_cid";
 
 			const string garbage_json =
-			    "{\"content_id\":\"garbage_u64_cid\",\"affected_rows\":42corrupt,\"committed_files\":9bad,"
-			    "\"committed_bytes\":123xyz}";
+			    "{\"write_request_id\":\"" + req_id +
+			    "\",\"outcome\":\"COMMITTED\",\"content_id\":\"garbage_u64_cid\",\"affected_rows\":42corrupt,"
+			    "\"committed_files\":9bad,\"committed_bytes\":123xyz}";
 			WriteDummyFile(DirectoryParquetCommitAdapter::BuildReceiptPath(target, req_id), garbage_json);
 
 			const auto replay = adapter.Commit(fs, req_id, target, ws);
@@ -2576,7 +2579,9 @@ TEST_CASE("Parallel writer Level-3 review regressions: options, lifetime, rollba
 			ws.total_bytes = 50;
 			// Expected unescaped string: q"b\s/ + U+00A9 (0xC2 0xA9) + U+20AC (0xE2 0x82 0xAC)
 			ws.content_id = "q\"b\\s/\xC2\xA9\xE2\x82\xAC";
-			const string unicode_json = "{\"note\":\"ignored \\\"content_id\\\": \\\"fake\\\"\","
+			const string unicode_json = "{\"write_request_id\":\"" + req_id +
+			                            "\",\"outcome\":\"COMMITTED\","
+			                            "\"note\":\"ignored \\\"content_id\\\": \\\"fake\\\"\","
 			                            "\"content_id\":\"q\\\"b\\\\s\\/\\u00a9\\u20AC\","
 			                            "\"affected_rows\":5,\"committed_files\":1,\"committed_bytes\":50}";
 			WriteDummyFile(DirectoryParquetCommitAdapter::BuildReceiptPath(target, req_id), unicode_json);

@@ -1,33 +1,59 @@
 #include "duckskein/provider/split_planner.hpp"
 
+#include "duckdb/common/constants.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/unordered_set.hpp"
 
 #include <algorithm>
+#include <limits>
 
 namespace duckdb {
 namespace duckskein {
 
 namespace {
 
-// Overflow-free prefix-sum cut computation: cut_k = smallest i >= cut_{k-1} with prefix[i] >= floor(k * total / W).
+uint64_t AddSaturatingU64(uint64_t a, uint64_t b) {
+	if (b > std::numeric_limits<uint64_t>::max() - a) {
+		return std::numeric_limits<uint64_t>::max();
+	}
+	return a + b;
+}
+
+bool IsValidRowGroupCount(uint64_t row_group_count) {
+	return row_group_count != DConstants::INVALID_INDEX && row_group_count <= MAX_SPLIT_ROW_GROUPS_PER_FILE;
+}
+
+void ValidateRowGroupCountsOrThrow(const vector<FileSplitSpec> &files) {
+	for (const auto &spec : files) {
+		if (!IsValidRowGroupCount(spec.row_group_count)) {
+			ThrowDuckSkeinError(
+			    DuckSkeinErrorClass::INVALID_ARGUMENT, "INVALID_ROW_GROUP_COUNT",
+			    StringUtil::Format("file '%s' has invalid row_group_count (%llu); maximum allowed is %llu", spec.path,
+			                       spec.row_group_count, MAX_SPLIT_ROW_GROUPS_PER_FILE));
+		}
+	}
+}
+
+// Overflow-free 128-bit prefix-sum cut computation: cut_k = smallest i >= cut_{k-1} with prefix[i] >= floor(k * total /
+// W).
 vector<idx_t> ComputeBalancedCuts(const vector<uint64_t> &weights, uint32_t worker_count) {
 	const idx_t n = weights.size();
-	vector<uint64_t> prefix(n + 1, 0ULL);
+	vector<__uint128_t> prefix(n + 1, 0);
 	for (idx_t i = 0; i < n; i++) {
-		prefix[i + 1] = prefix[i] + weights[i];
+		prefix[i + 1] = prefix[i] + static_cast<__uint128_t>(weights[i]);
 	}
-	const uint64_t total_weight = prefix[n];
-	const uint64_t quotient = total_weight / worker_count;
-	const uint64_t remainder = total_weight % worker_count;
+	const __uint128_t total_weight = prefix[n];
+	const __uint128_t w_count = static_cast<__uint128_t>(worker_count);
+	const __uint128_t quotient = total_weight / w_count;
+	const __uint128_t remainder = total_weight % w_count;
 
 	vector<idx_t> cuts(worker_count + 1, 0ULL);
 	cuts[0] = 0;
 	cuts[worker_count] = n;
 	idx_t cursor = 0;
 	for (uint32_t w = 1; w < worker_count; w++) {
-		const uint64_t target =
-		    static_cast<uint64_t>(w) * quotient + (static_cast<uint64_t>(w) * remainder) / worker_count;
+		const __uint128_t w128 = static_cast<__uint128_t>(w);
+		const __uint128_t target = w128 * quotient + (w128 * remainder) / w_count;
 		while (cursor < n && prefix[cursor] < target) {
 			cursor++;
 		}
@@ -53,6 +79,12 @@ void ValidateFileSpecs(const vector<FileSplitSpec> &files) {
 			                    StringUtil::Format("file '%s' has min_key (%lld) > max_key (%lld)", spec.path,
 			                                       spec.min_key, spec.max_key));
 		}
+		if (!IsValidRowGroupCount(spec.row_group_count)) {
+			ThrowDuckSkeinError(
+			    DuckSkeinErrorClass::INVALID_ARGUMENT, "INVALID_ROW_GROUP_COUNT",
+			    StringUtil::Format("file '%s' has invalid row_group_count (%llu); maximum allowed is %llu", spec.path,
+			                       spec.row_group_count, MAX_SPLIT_ROW_GROUPS_PER_FILE));
+		}
 	}
 }
 
@@ -66,7 +98,8 @@ bool ValidateInternallyDisjointClustered(const vector<FileSplitSpec> &files) {
 	sorted.reserve(files.size());
 
 	for (const auto &spec : files) {
-		if (spec.path.empty() || !spec.has_key_range || spec.min_key > spec.max_key) {
+		if (spec.path.empty() || !spec.has_key_range || spec.min_key > spec.max_key ||
+		    !IsValidRowGroupCount(spec.row_group_count)) {
 			return false;
 		}
 		if (!seen_paths.insert(spec.path).second) {
@@ -169,7 +202,7 @@ vector<WorkerSplitAssignment> SplitPlanner::AssignOrderPreserving(const vector<F
 			for (idx_t i = start; i < end; i++) {
 				const auto &spec = *sorted_files[i];
 				assignment.entries.push_back(MakeWholeOrRangeEntry(spec));
-				total_bytes += spec.file_size_bytes;
+				total_bytes = AddSaturatingU64(total_bytes, spec.file_size_bytes);
 			}
 			assignment.estimated_bytes = total_bytes;
 			FilenameRangeSlice slice;
@@ -229,7 +262,7 @@ vector<WorkerSplitAssignment> SplitPlanner::AssignOrderPreserving(const vector<F
 			const auto &spec = files[unit.file_index];
 			if (!unit.has_row_group) {
 				assignment.entries.emplace_back(spec.path);
-				assignment.estimated_bytes += unit.actual_bytes;
+				assignment.estimated_bytes = AddSaturatingU64(assignment.estimated_bytes, unit.actual_bytes);
 				i++;
 				continue;
 			}
@@ -242,11 +275,11 @@ vector<WorkerSplitAssignment> SplitPlanner::AssignOrderPreserving(const vector<F
 			while (i < end && units[i].has_row_group && units[i].file_index == unit.file_index &&
 			       units[i].row_group_index == rg_end) {
 				rg_end++;
-				slice_bytes += units[i].actual_bytes;
+				slice_bytes = AddSaturatingU64(slice_bytes, units[i].actual_bytes);
 				i++;
 			}
 			assignment.entries.emplace_back(spec.path, rg_start, rg_end);
-			assignment.estimated_bytes += slice_bytes;
+			assignment.estimated_bytes = AddSaturatingU64(assignment.estimated_bytes, slice_bytes);
 		}
 	}
 
@@ -264,6 +297,8 @@ SplitPlanner::AssignClusteredCoSplits(const vector<FileSplitSpec> &left, const v
 		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "INVALID_WORKER_COUNT",
 		                    "worker_count must be strictly positive (> 0)");
 	}
+	ValidateRowGroupCountsOrThrow(left);
+	ValidateRowGroupCountsOrThrow(right);
 	if (!CanCoSplitClustered(left, right)) {
 		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "CANNOT_COSPLIT_CLUSTERED",
 		                    "clustered co-splitting requires non-empty, internally disjoint key-range file lists");
@@ -310,7 +345,7 @@ SplitPlanner::AssignClusteredCoSplits(const vector<FileSplitSpec> &left, const v
 		} else {
 			auto &group = groups.back();
 			group.max_key = std::max(group.max_key, item.spec->max_key);
-			group.total_weight += weight;
+			group.total_weight = AddSaturatingU64(group.total_weight, weight);
 			if (item.is_left) {
 				group.left_files.push_back(item.spec);
 			} else {
@@ -337,11 +372,13 @@ SplitPlanner::AssignClusteredCoSplits(const vector<FileSplitSpec> &left, const v
 		for (idx_t g = cuts[w]; g < cuts[w + 1]; g++) {
 			for (const auto *spec : groups[g].left_files) {
 				left_assignments[w].entries.push_back(MakeWholeOrRangeEntry(*spec));
-				left_assignments[w].estimated_bytes += spec->file_size_bytes;
+				left_assignments[w].estimated_bytes =
+				    AddSaturatingU64(left_assignments[w].estimated_bytes, spec->file_size_bytes);
 			}
 			for (const auto *spec : groups[g].right_files) {
 				right_assignments[w].entries.push_back(MakeWholeOrRangeEntry(*spec));
-				right_assignments[w].estimated_bytes += spec->file_size_bytes;
+				right_assignments[w].estimated_bytes =
+				    AddSaturatingU64(right_assignments[w].estimated_bytes, spec->file_size_bytes);
 			}
 		}
 	}

@@ -17,48 +17,12 @@ Seam-Upstream: none
 Seam-Removal: upstream provides an allocator-aware DataChunk::Deserialize overload
 
 diff --git a/src/common/types/data_chunk.cpp b/src/common/types/data_chunk.cpp
-index 2bb0d97baa8..f6f219e573f 100644
+index 2bb0d97baa8..7a19fac2740 100644
 --- a/src/common/types/data_chunk.cpp
 +++ b/src/common/types/data_chunk.cpp
-@@ -344,26 +344,90 @@ void DataChunk::Serialize(Serializer &serializer, bool compressed_serialization)
- 	});
+@@ -345,25 +345,54 @@ void DataChunk::Serialize(Serializer &serializer, bool compressed_serialization)
  }
  
-+static void ValidateDeserializedTypeCapacity(const LogicalType &type, idx_t capacity) {
-+	switch (type.InternalType()) {
-+	case PhysicalType::ARRAY: {
-+		auto array_size = ArrayType::GetSize(type);
-+		if (array_size > 0 && capacity > DConstants::MAX_VECTOR_SIZE / array_size) {
-+			throw SerializationException(
-+			    "Failed to deserialize data chunk: array element count exceeds maximum allowed size");
-+		}
-+		ValidateDeserializedTypeCapacity(ArrayType::GetChildType(type), capacity * array_size);
-+		break;
-+	}
-+	case PhysicalType::STRUCT: {
-+		for (auto &child : StructType::GetChildTypes(type)) {
-+			ValidateDeserializedTypeCapacity(child.second, capacity);
-+		}
-+		break;
-+	}
-+	case PhysicalType::LIST: {
-+		ValidateDeserializedTypeCapacity(ListType::GetChildType(type), capacity);
-+		break;
-+	}
-+	default: {
-+		auto type_size = GetTypeIdSize(type.InternalType());
-+		if (type_size == 0) {
-+			throw SerializationException("Failed to deserialize data chunk: unsupported zero-width type %s",
-+			                             type.ToString());
-+		}
-+		if (capacity > DConstants::MAX_VECTOR_SIZE / type_size) {
-+			throw SerializationException("Failed to deserialize data chunk: column size exceeds maximum allowed size");
-+		}
-+		break;
-+	}
-+	}
-+}
-+
  void DataChunk::Deserialize(Deserializer &deserializer) {
 -	// read and set the row count
 -	auto row_count = deserializer.ReadProperty<sel_t>(100, "rows");
@@ -99,7 +63,7 @@ index 2bb0d97baa8..f6f219e573f 100644
 -	SetChildCardinality(row_count);
 +		auto capacity = MaxValue<idx_t>(row_count, STANDARD_VECTOR_SIZE);
 +		for (auto &type : types) {
-+			ValidateDeserializedTypeCapacity(type, capacity);
++			Vector::ValidateDeserializedCapacity(type, capacity);
 +		}
 +
 +		// initialize the data chunk
@@ -128,7 +92,7 @@ index 2bb0d97baa8..f6f219e573f 100644
  
  void DataChunk::Slice(const SelectionVector &sel_vector, idx_t count_p) {
 diff --git a/src/common/types/vector.cpp b/src/common/types/vector.cpp
-index 95e0a4a559a..d8cead14af9 100644
+index 95e0a4a559a..08b48c495e9 100644
 --- a/src/common/types/vector.cpp
 +++ b/src/common/types/vector.cpp
 @@ -35,6 +35,11 @@ Vector::Vector(LogicalType type_p, idx_t capacity, VectorDataInitialization init
@@ -200,9 +164,45 @@ index 95e0a4a559a..d8cead14af9 100644
  };
  
  static void CheckDeserializedListIndex(idx_t i, idx_t count) {
-@@ -711,18 +727,31 @@ static void CheckDeserializedListCount(idx_t list_count, idx_t count) {
+@@ -710,19 +726,67 @@ static void CheckDeserializedListCount(idx_t list_count, idx_t count) {
+ 	}
  }
  
++void Vector::ValidateDeserializedCapacity(const LogicalType &type, idx_t capacity) {
++	switch (type.InternalType()) {
++	case PhysicalType::ARRAY: {
++		auto array_size = ArrayType::GetSize(type);
++		if (array_size > 0 && capacity > DConstants::MAX_VECTOR_SIZE / array_size) {
++			throw SerializationException(
++			    "Failed to deserialize vector: array element count exceeds maximum allowed size");
++		}
++		ValidateDeserializedCapacity(ArrayType::GetChildType(type), capacity * array_size);
++		break;
++	}
++	case PhysicalType::STRUCT: {
++		for (auto &child : StructType::GetChildTypes(type)) {
++			ValidateDeserializedCapacity(child.second, capacity);
++		}
++		break;
++	}
++	case PhysicalType::LIST: {
++		ValidateDeserializedCapacity(ListType::GetChildType(type), capacity);
++		break;
++	}
++	default: {
++		auto type_size = GetTypeIdSize(type.InternalType());
++		if (type_size == 0) {
++			throw SerializationException("Failed to deserialize vector: unsupported zero-width type %s",
++			                             type.ToString());
++		}
++		if (capacity > DConstants::MAX_VECTOR_SIZE / type_size) {
++			throw SerializationException("Failed to deserialize vector: column size exceeds maximum allowed size");
++		}
++		break;
++	}
++	}
++}
++
  void Vector::Deserialize(Deserializer &deserializer, idx_t count) {
 +	Deserialize(deserializer, count, Allocator::DefaultAllocator());
 +}
@@ -234,7 +234,7 @@ index 95e0a4a559a..d8cead14af9 100644
  		return;
  	}
  
-@@ -740,16 +769,29 @@ void Vector::Deserialize(Deserializer &deserializer, idx_t count) {
+@@ -740,16 +804,29 @@ void Vector::Deserialize(Deserializer &deserializer, idx_t count) {
  	const auto has_validity_mask = deserializer.ReadProperty<bool>(100, "has_validity_mask");
  	if (has_validity_mask) {
  		validity.Initialize(validity_count);
@@ -269,7 +269,7 @@ index 95e0a4a559a..d8cead14af9 100644
  	} else if (logical_type.id() == LogicalTypeId::GEOMETRY) {
  		auto blobs = FlatVector::GetDataMutable<string_t>(*this);
  
-@@ -777,7 +819,7 @@ void Vector::Deserialize(Deserializer &deserializer, idx_t count) {
+@@ -777,7 +854,7 @@ void Vector::Deserialize(Deserializer &deserializer, idx_t count) {
  			});
  			CheckDeserializedListCount(entry_count, count);
  		} else {
@@ -278,7 +278,7 @@ index 95e0a4a559a..d8cead14af9 100644
  		}
  
  	} else {
-@@ -787,18 +829,35 @@ void Vector::Deserialize(Deserializer &deserializer, idx_t count) {
+@@ -787,18 +864,35 @@ void Vector::Deserialize(Deserializer &deserializer, idx_t count) {
  			auto byte_data_length =
  			    deserializer.ReadPropertyWithExplicitDefault<optional_idx>(107, "byte_data_length", optional_idx());
  			if (byte_data_length.IsValid()) { // new serialization
@@ -322,7 +322,7 @@ index 95e0a4a559a..d8cead14af9 100644
  				for (idx_t i = 0; i < count; ++i) {
  					if (!validity.RowIsValid(i)) {
  						continue;
-@@ -811,6 +870,9 @@ void Vector::Deserialize(Deserializer &deserializer, idx_t count) {
+@@ -811,6 +905,9 @@ void Vector::Deserialize(Deserializer &deserializer, idx_t count) {
  					strings[i] = string_t(byte_read_ptr, lengths_read_ptr[i]);
  					byte_read_ptr += lengths_read_ptr[i];
  				}
@@ -332,16 +332,18 @@ index 95e0a4a559a..d8cead14af9 100644
  			} else { // this is ye olde way of string serialization
  				idx_t entry_count = 0;
  				deserializer.ReadList(102, "data", [&](Deserializer::List &list, idx_t i) {
-@@ -832,7 +894,7 @@ void Vector::Deserialize(Deserializer &deserializer, idx_t count) {
+@@ -832,7 +929,9 @@ void Vector::Deserialize(Deserializer &deserializer, idx_t count) {
  			deserializer.ReadList(103, "children", [&](Deserializer::List &list, idx_t i) {
  				CheckDeserializedListIndex(i, entries.size());
  				child_count++;
 -				list.ReadObject([&](Deserializer &obj) { entries[i].Deserialize(obj, count); });
-+				list.ReadObject([&](Deserializer &obj) { entries[i].Deserialize(obj, count, allocator); });
++				list.ReadObject([&](Deserializer &obj) {
++					entries[i].DeserializeInternal(obj, count, allocator, allow_compressed);
++				});
  			});
  			CheckDeserializedListCount(child_count, entries.size());
  			break;
-@@ -840,10 +902,12 @@ void Vector::Deserialize(Deserializer &deserializer, idx_t count) {
+@@ -840,10 +939,14 @@ void Vector::Deserialize(Deserializer &deserializer, idx_t count) {
  		case PhysicalType::LIST: {
  			// Read the list size
  			auto list_size = deserializer.ReadProperty<uint64_t>(104, "list_size");
@@ -351,13 +353,15 @@ index 95e0a4a559a..d8cead14af9 100644
 +				throw SerializationException(
 +				    "Failed to deserialize vector: list size %llu exceeds maximum allowed size", list_size);
 +			}
++			const auto reserve_capacity = list_size > 0 ? NextPowerOfTwo(list_size) : 0;
++			ValidateDeserializedCapacity(ListType::GetChildType(logical_type), reserve_capacity);
  
 -			// Read the entries
 +			// Read and validate the entries before reserving child storage so malformed payloads fail early
  			auto list_entries = FlatVector::GetDataMutable<list_entry_t>(*this);
  			idx_t entry_count = 0;
  			deserializer.ReadList(105, "entries", [&](Deserializer::List &list, idx_t i) {
-@@ -864,10 +928,13 @@ void Vector::Deserialize(Deserializer &deserializer, idx_t count) {
+@@ -864,10 +967,13 @@ void Vector::Deserialize(Deserializer &deserializer, idx_t count) {
  			});
  			CheckDeserializedListCount(entry_count, count);
  
@@ -372,7 +376,7 @@ index 95e0a4a559a..d8cead14af9 100644
  			});
  			break;
  		}
-@@ -877,9 +944,13 @@ void Vector::Deserialize(Deserializer &deserializer, idx_t count) {
+@@ -877,9 +983,13 @@ void Vector::Deserialize(Deserializer &deserializer, idx_t count) {
  				throw SerializationException("Failed to deserialize vector: array size %llu does not match type %s",
  				                             array_size, logical_type.ToString());
  			}
@@ -449,14 +453,47 @@ index 75102735042..f136cca179e 100644
  	default:
  		throw SerializationException("Unsupported vector type %s for deserialization", EnumUtil::ToString(vector_type));
  	}
+diff --git a/src/common/types/vector_cache.cpp b/src/common/types/vector_cache.cpp
+index c2ecd1b1569..29f32ee6e79 100644
+--- a/src/common/types/vector_cache.cpp
++++ b/src/common/types/vector_cache.cpp
+@@ -27,16 +27,19 @@ public:
+ 			auto &child_type = ArrayType::GetChildType(type);
+ 			auto array_size = ArrayType::GetSize(type);
+ 			child_caches.push_back(make_uniq<VectorCacheEntry>(allocator, child_type, array_size * capacity));
+-			auto child_vector = make_uniq<Vector>(child_type, array_size * capacity);
+-			buffer = make_shared_ptr<VectorArrayBuffer>(std::move(child_vector), array_size, capacity);
++			auto child_vector = make_uniq<Vector>(child_type, nullptr);
++			buffer = make_buffer<VectorArrayBuffer>(allocator, std::move(child_vector), array_size, capacity);
+ 			break;
+ 		}
+ 		case PhysicalType::STRUCT: {
+ 			auto &child_types = StructType::GetChildTypes(type);
++			vector<Vector> children;
++			children.reserve(child_types.size());
+ 			for (auto &child_type : child_types) {
+ 				child_caches.push_back(make_uniq<VectorCacheEntry>(allocator, child_type.second, capacity));
++				children.emplace_back(child_type.second, nullptr);
+ 			}
+-			buffer = make_buffer<VectorStructBuffer>(type);
++			buffer = make_buffer<VectorStructBuffer>(allocator, std::move(children), capacity);
+ 			break;
+ 		}
+ 		case PhysicalType::VARCHAR:
 diff --git a/src/common/vector/array_vector.cpp b/src/common/vector/array_vector.cpp
-index e88136782e4..171c467e219 100644
+index e88136782e4..1693ac5992c 100644
 --- a/src/common/vector/array_vector.cpp
 +++ b/src/common/vector/array_vector.cpp
-@@ -13,9 +13,25 @@ VectorArrayBuffer::VectorArrayBuffer(unique_ptr<Vector> child_vector, idx_t arra
+@@ -13,9 +13,31 @@ VectorArrayBuffer::VectorArrayBuffer(unique_ptr<Vector> child_vector, idx_t arra
  	validity.Resize(initial_capacity);
  }
  
++VectorArrayBuffer::VectorArrayBuffer(Allocator &allocator_p, unique_ptr<Vector> child_vector, idx_t array_size,
++                                     capacity_t initial_capacity)
++    : VectorArrayBuffer(std::move(child_vector), array_size, initial_capacity) {
++	allocator = &allocator_p;
++}
++
 +VectorArrayBuffer::VectorArrayBuffer(Allocator &allocator_p, const LogicalType &array, capacity_t initial)
 +    : VectorArrayBuffer(
 +          make_uniq<Vector>(allocator_p, ArrayType::GetChildType(array), initial * ArrayType::GetSize(array)),
@@ -481,62 +518,40 @@ index e88136782e4..171c467e219 100644
  }
  
  VectorArrayBuffer::~VectorArrayBuffer() {
-@@ -154,6 +170,15 @@ void VectorArrayBuffer::ReserveInternal(idx_t new_size) {
+@@ -151,10 +173,26 @@ buffer_ptr<VectorBuffer> VectorArrayBuffer::ConstantSliceInternal(const LogicalT
+ }
+ 
+ void VectorArrayBuffer::ReserveInternal(idx_t new_size) {
++	if (array_size > 0 && new_size > DConstants::MAX_VECTOR_SIZE / array_size) {
++		throw OutOfRangeException("Cannot resize array vector to %llu rows with array size %llu: maximum allowed "
++		                          "vector size is %s",
++		                          new_size, array_size,
++		                          StringUtil::BytesToHumanReadableString(DConstants::MAX_VECTOR_SIZE));
++	}
++	auto child_size = new_size * array_size;
  	// resize the validity
  	validity.Resize(new_size);
  	// resize the child
+-	child->Reserve(new_size * array_size);
 +	if (!child->GetBufferRef()) {
 +		auto stored_allocator = GetAllocator();
 +		if (stored_allocator) {
 +			child->Initialize(*stored_allocator, VectorDataInitialization::UNINITIALIZED,
-+			                  VectorBuffer::GetReserveSize(new_size * array_size));
++			                  VectorBuffer::GetReserveSize(child_size));
 +			capacity = new_size;
 +			return;
 +		}
 +	}
- 	child->Reserve(new_size * array_size);
++	child->Reserve(child_size);
  	capacity = new_size;
  }
+ 
 diff --git a/src/common/vector/dictionary_vector.cpp b/src/common/vector/dictionary_vector.cpp
-index b50cd446159..f663e2a9c17 100644
+index b50cd446159..7b2c2b27c1f 100644
 --- a/src/common/vector/dictionary_vector.cpp
 +++ b/src/common/vector/dictionary_vector.cpp
-@@ -234,11 +234,68 @@ bool DictionaryBuffer::TrySerialize(Serializer &serializer, const LogicalType &t
- 	return true;
- }
+@@ -236,9 +236,34 @@ bool DictionaryBuffer::TrySerialize(Serializer &serializer, const LogicalType &t
  
-+static void ValidateDictionaryCapacity(const LogicalType &type, idx_t capacity) {
-+	switch (type.InternalType()) {
-+	case PhysicalType::ARRAY: {
-+		auto array_size = ArrayType::GetSize(type);
-+		if (array_size > 0 && capacity > DConstants::MAX_VECTOR_SIZE / array_size) {
-+			throw SerializationException(
-+			    "Failed to deserialize dictionary vector: array element count exceeds maximum allowed size");
-+		}
-+		ValidateDictionaryCapacity(ArrayType::GetChildType(type), capacity * array_size);
-+		break;
-+	}
-+	case PhysicalType::STRUCT: {
-+		for (auto &child : StructType::GetChildTypes(type)) {
-+			ValidateDictionaryCapacity(child.second, capacity);
-+		}
-+		break;
-+	}
-+	case PhysicalType::LIST: {
-+		ValidateDictionaryCapacity(ListType::GetChildType(type), capacity);
-+		break;
-+	}
-+	default: {
-+		auto type_size = GetTypeIdSize(type.InternalType());
-+		if (type_size == 0 || capacity > DConstants::MAX_VECTOR_SIZE / type_size) {
-+			throw SerializationException(
-+			    "Failed to deserialize dictionary vector: dictionary size exceeds maximum allowed size");
-+		}
-+		break;
-+	}
-+	}
-+}
-+
  buffer_ptr<VectorBuffer> DictionaryBuffer::Deserialize(Deserializer &deserializer, const LogicalType &type,
                                                         idx_t count) {
 -	SelectionVector sel(count);
@@ -571,16 +586,16 @@ index b50cd446159..f663e2a9c17 100644
  	for (idx_t i = 0; i < count; i++) {
  		if (sel.get_index(i) >= dict_count) {
  			throw SerializationException("Failed to deserialize dictionary vector: selection index %llu is out of "
-@@ -246,8 +303,13 @@ buffer_ptr<VectorBuffer> DictionaryBuffer::Deserialize(Deserializer &deserialize
+@@ -246,8 +271,13 @@ buffer_ptr<VectorBuffer> DictionaryBuffer::Deserialize(Deserializer &deserialize
  			                             sel.get_index(i), dict_count);
  		}
  	}
 -	Vector dict(type, MaxValue<idx_t>(dict_count, STANDARD_VECTOR_SIZE));
 -	dict.Deserialize(deserializer, dict_count);
 +	auto dict_capacity = MaxValue<idx_t>(dict_count, STANDARD_VECTOR_SIZE);
-+	ValidateDictionaryCapacity(type, dict_capacity);
++	Vector::ValidateDeserializedCapacity(type, dict_capacity);
 +	Vector dict(allocator, type, dict_capacity);
-+	dict.Deserialize(deserializer, dict_count, allocator);
++	dict.DeserializeInternal(deserializer, dict_count, allocator, false);
 +	if (dict.GetVectorType() != VectorType::FLAT_VECTOR) {
 +		throw SerializationException("Failed to deserialize dictionary vector: dictionary child must be a flat vector");
 +	}
@@ -709,6 +724,44 @@ index 592c635ba39..568dfd3f636 100644
  	result->GetValidityMask().Set(0, validity.RowIsValid(0));
  	result->SetVectorType(VectorType::CONSTANT_VECTOR);
  	result->SetVectorSize(count);
+diff --git a/src/common/vector/sequence_vector.cpp b/src/common/vector/sequence_vector.cpp
+index f2894c1cd6f..1678de902b7 100644
+--- a/src/common/vector/sequence_vector.cpp
++++ b/src/common/vector/sequence_vector.cpp
+@@ -63,8 +63,33 @@ bool SequenceBuffer::TrySerialize(Serializer &serializer, const LogicalType &typ
+ }
+ 
+ buffer_ptr<VectorBuffer> SequenceBuffer::Deserialize(Deserializer &deserializer, const LogicalType &type, idx_t count) {
++	if (!type.IsNumeric()) {
++		throw SerializationException("Failed to deserialize sequence vector: unsupported non-numeric type %s",
++		                             type.ToString());
++	}
++	int64_t type_max = 0;
++	switch (type.InternalType()) {
++	case PhysicalType::INT8:
++		type_max = NumericLimits<int8_t>::Maximum();
++		break;
++	case PhysicalType::INT16:
++		type_max = NumericLimits<int16_t>::Maximum();
++		break;
++	case PhysicalType::INT32:
++		type_max = NumericLimits<int32_t>::Maximum();
++		break;
++	case PhysicalType::INT64:
++		type_max = NumericLimits<int64_t>::Maximum();
++		break;
++	default:
++		throw SerializationException("Failed to deserialize sequence vector: unsupported type %s", type.ToString());
++	}
+ 	const auto seq_start = deserializer.ReadProperty<int64_t>(91, "seq_start");
+ 	const auto seq_increment = deserializer.ReadProperty<int64_t>(92, "seq_increment");
++	if (seq_start > type_max || seq_increment > type_max) {
++		throw SerializationException("Failed to deserialize sequence vector: start or increment out of range for %s",
++		                             type.ToString());
++	}
+ 	return make_buffer<SequenceBuffer>(seq_start, seq_increment, count_t(count));
+ }
+ 
 diff --git a/src/common/vector/shredded_vector.cpp b/src/common/vector/shredded_vector.cpp
 index 9c4f2681c64..2399e00eae8 100644
 --- a/src/common/vector/shredded_vector.cpp
@@ -819,10 +872,10 @@ index c4395dc6374..559ccc18c71 100644
  	result->SetVectorType(VectorType::CONSTANT_VECTOR);
  	result->SetVectorSize(count);
 diff --git a/src/common/vector/struct_vector.cpp b/src/common/vector/struct_vector.cpp
-index e11f3a262e0..4462b806af5 100644
+index e11f3a262e0..102a9cceb17 100644
 --- a/src/common/vector/struct_vector.cpp
 +++ b/src/common/vector/struct_vector.cpp
-@@ -9,15 +9,20 @@
+@@ -9,21 +9,32 @@
  
  namespace duckdb {
  
@@ -846,7 +899,19 @@ index e11f3a262e0..4462b806af5 100644
  VectorStructBuffer::VectorStructBuffer(vector<Vector> children_p, capacity_t capacity_p)
      : VectorBuffer(VectorType::FLAT_VECTOR, VectorBufferType::STRUCT_BUFFER, count_t(0)),
        children(std::move(children_p)), capacity(capacity_p) {
-@@ -249,7 +254,12 @@ void VectorStructBuffer::ReserveInternal(idx_t new_size) {
+ 	validity.Resize(capacity);
+ }
+ 
++VectorStructBuffer::VectorStructBuffer(Allocator &allocator_p, vector<Vector> children_p, capacity_t capacity_p)
++    : VectorBuffer(VectorType::FLAT_VECTOR, VectorBufferType::STRUCT_BUFFER, count_t(0)),
++      children(std::move(children_p)), capacity(capacity_p), allocator(&allocator_p) {
++	validity.Resize(capacity);
++}
++
+ VectorStructBuffer::VectorStructBuffer(VectorStructBuffer &other, const SelectionVector &sel, count_t count)
+     : VectorBuffer(VectorType::FLAT_VECTOR, VectorBufferType::STRUCT_BUFFER, count),
+       capacity(MaxValue<idx_t>(count, STANDARD_VECTOR_SIZE)) {
+@@ -249,7 +260,12 @@ void VectorStructBuffer::ReserveInternal(idx_t new_size) {
  	validity.Resize(new_size);
  	// resize the struct children
  	for (auto &child : children) {
@@ -873,7 +938,7 @@ index 9a2ef3c9514..99dfe88557f 100644
  	//! Hashes the DataChunk to the target vector
  	DUCKDB_API void Hash(Vector &result);
 diff --git a/src/include/duckdb/common/types/vector.hpp b/src/include/duckdb/common/types/vector.hpp
-index e478a861060..42fab5b9a56 100644
+index e478a861060..b3270a31fbf 100644
 --- a/src/include/duckdb/common/types/vector.hpp
 +++ b/src/include/duckdb/common/types/vector.hpp
 @@ -43,6 +43,9 @@ public:
@@ -904,7 +969,20 @@ index e478a861060..42fab5b9a56 100644
  
  	//! Returns the uncompressed size of the data stored within this vector
  	idx_t GetDataSize() const;
-@@ -233,6 +240,8 @@ private:
+@@ -224,7 +231,12 @@ public:
+ 	// an arbitrary other vector could change the logical data contained in the vector (and not be const)
+ 	void ConstReference(const Vector &other) const;
+ 
++	//! Validates that allocating a vector of `type` with `capacity` elements will not exceed MAX_VECTOR_SIZE.
++	static void ValidateDeserializedCapacity(const LogicalType &type, idx_t capacity);
++
+ private:
++	friend class DictionaryBuffer;
++
+ 	//! Returns the [index] element of the Vector as a Value.
+ 	static Value GetValue(const Vector &v, idx_t index);
+ 	//! Returns the [index] element of the Vector as a Value.
+@@ -233,6 +245,8 @@ private:
  	//! Create a vector that references the other vector
  	Vector(const Vector &other, VectorConstructorAction action);
  
@@ -940,19 +1018,22 @@ index b10b9f66785..b86efe7e484 100644
  protected:
  	//! Slice a constant vector with a specific count
 diff --git a/src/include/duckdb/common/vector/array_vector.hpp b/src/include/duckdb/common/vector/array_vector.hpp
-index ad361f8e49d..a7060da1a9c 100644
+index ad361f8e49d..0741fb6c8d4 100644
 --- a/src/include/duckdb/common/vector/array_vector.hpp
 +++ b/src/include/duckdb/common/vector/array_vector.hpp
-@@ -16,6 +16,8 @@ class VectorArrayBuffer : public VectorBuffer {
+@@ -15,7 +15,11 @@ namespace duckdb {
+ class VectorArrayBuffer : public VectorBuffer {
  public:
  	explicit VectorArrayBuffer(unique_ptr<Vector> child_vector, idx_t array_size, capacity_t initial_capacity);
++	VectorArrayBuffer(Allocator &allocator, unique_ptr<Vector> child_vector, idx_t array_size,
++	                  capacity_t initial_capacity);
  	explicit VectorArrayBuffer(const LogicalType &array, capacity_t initial = capacity_t(STANDARD_VECTOR_SIZE));
 +	VectorArrayBuffer(Allocator &allocator, const LogicalType &array,
 +	                  capacity_t initial = capacity_t(STANDARD_VECTOR_SIZE));
  	~VectorArrayBuffer() override;
  
  public:
-@@ -35,6 +37,8 @@ public:
+@@ -35,6 +39,8 @@ public:
  	idx_t GetChildSize() const;
  	void SetVectorType(VectorType vector_type) override;
  
@@ -961,7 +1042,7 @@ index ad361f8e49d..a7060da1a9c 100644
  public:
  	idx_t GetDataSize(const LogicalType &type, idx_t count) const override;
  	idx_t GetAllocationSize() const override;
-@@ -61,6 +65,7 @@ private:
+@@ -61,6 +67,7 @@ private:
  	// How many arrays are currently stored in this buffer
  	// The child vector has size (array_size * size)
  	idx_t capacity = 0;
@@ -1034,19 +1115,21 @@ index 703a9d93568..183bcd18f69 100644
  			heap = AllocateHeap();
  		}
 diff --git a/src/include/duckdb/common/vector/struct_vector.hpp b/src/include/duckdb/common/vector/struct_vector.hpp
-index 8d9f2e389a9..1984da2ce67 100644
+index 8d9f2e389a9..b3bf9b7646f 100644
 --- a/src/include/duckdb/common/vector/struct_vector.hpp
 +++ b/src/include/duckdb/common/vector/struct_vector.hpp
-@@ -16,6 +16,8 @@ namespace duckdb {
+@@ -16,7 +16,10 @@ namespace duckdb {
  class VectorStructBuffer : public VectorBuffer {
  public:
  	explicit VectorStructBuffer(const LogicalType &struct_type, capacity_t capacity = capacity_t(STANDARD_VECTOR_SIZE));
 +	VectorStructBuffer(Allocator &allocator, const LogicalType &struct_type,
 +	                   capacity_t capacity = capacity_t(STANDARD_VECTOR_SIZE));
  	VectorStructBuffer(vector<Vector> children, capacity_t capacity);
++	VectorStructBuffer(Allocator &allocator, vector<Vector> children, capacity_t capacity);
  	VectorStructBuffer(VectorStructBuffer &other, const SelectionVector &sel, count_t count);
  	~VectorStructBuffer() override;
-@@ -44,6 +46,10 @@ public:
+ 
+@@ -44,6 +47,10 @@ public:
  	void SetVectorType(VectorType vector_type) override;
  	void PrepareChildrenForSetConstant();
  
@@ -1057,7 +1140,7 @@ index 8d9f2e389a9..1984da2ce67 100644
  public:
  	idx_t GetDataSize(const LogicalType &type, idx_t count) const override;
  	idx_t GetAllocationSize() const override;
-@@ -69,6 +75,7 @@ private:
+@@ -69,6 +76,7 @@ private:
  	vector<Vector> children;
  	//! The capacity of the struct
  	idx_t capacity;
@@ -1079,10 +1162,10 @@ index 10dd939f4b9..194cc9bd8e0 100644
      test_extension_repositories.cpp
 diff --git a/test/api/test_data_chunk_wire_codec.cpp b/test/api/test_data_chunk_wire_codec.cpp
 new file mode 100644
-index 00000000000..70d6b9e9908
+index 00000000000..3c75d22f5a7
 --- /dev/null
 +++ b/test/api/test_data_chunk_wire_codec.cpp
-@@ -0,0 +1,1218 @@
+@@ -0,0 +1,1403 @@
 +#include "catch.hpp"
 +#include "test_helpers.hpp"
 +
@@ -1642,7 +1725,8 @@ index 00000000000..70d6b9e9908
 +		    "SELECT "
 +		    "  CASE WHEN i % 9 = 0 THEN NULL ELSE {'id': i, 'label': repeat('v', 128) || i::VARCHAR} END AS s_col, "
 +		    "  CASE WHEN i % 7 = 0 THEN NULL ELSE "
-+		    "    list_transform(range(80), lambda x: {'tag': repeat('k', 64) || x::VARCHAR, 'nums': [x, x + 1, NULL, i]}) "
++		    "    list_transform(range(80), lambda x: {'tag': repeat('k', 64) || x::VARCHAR, 'nums': [x, x + 1, NULL, "
++		    "i]}) "
 +		    "  END AS nested_list_col, "
 +		    "  CASE WHEN i % 5 = 0 THEN NULL ELSE map([repeat('m', 32) || i::VARCHAR, 'k2'], [i, i * 2]) END AS "
 +		    "map_col, "
@@ -2299,5 +2383,189 @@ index 00000000000..70d6b9e9908
 +			vector<data_t> bytes(stream.GetData(), stream.GetData() + stream.GetPosition());
 +			expect_serialization_error(bytes);
 +		}
++	}
++
++	SECTION("M6-10: VectorCache forwards allocator and capacity to ARRAY and STRUCT buffers") {
++		constexpr idx_t BIG_CAPACITY = STANDARD_VECTOR_SIZE + 128;
++		auto arr_type = LogicalType::ARRAY(LogicalType::BIGINT, 4);
++		auto struct_type = LogicalType::STRUCT({{"id", LogicalType::BIGINT}, {"label", LogicalType::VARCHAR}});
++		AccountingAllocator alloc;
++		{
++			DataChunk chunk;
++			chunk.Initialize(alloc.Get(), {arr_type, struct_type}, BIG_CAPACITY);
++			REQUIRE(chunk.data[0].Buffer().GetAllocator().get() == &alloc.Get());
++			REQUIRE(chunk.data[1].Buffer().GetAllocator().get() == &alloc.Get());
++			REQUIRE(chunk.data[0].Buffer().Capacity() == BIG_CAPACITY);
++			REQUIRE(chunk.data[1].Buffer().Capacity() == BIG_CAPACITY);
++			// Verify child allocations came from alloc (4 * BIG_CAPACITY * 8 for ARRAY + BIG_CAPACITY * (8 + 16) for
++			// STRUCT).
++			REQUIRE(alloc.LiveBytes() >= BIG_CAPACITY * (4 * sizeof(int64_t) + sizeof(int64_t) + sizeof(string_t)));
++		}
++		REQUIRE(alloc.LiveBytes() == 0);
++		REQUIRE(alloc.LiveAllocations() == 0);
++
++		// Also verify per-allocation OOM cleanup on ARRAY + STRUCT chunk deserialization.
++		DataChunk src;
++		src.Initialize(Allocator::DefaultAllocator(), {arr_type, struct_type}, 16);
++		for (idx_t r = 0; r < 16; r++) {
++			src.data[0].SetValue(r, Value::ARRAY(LogicalType::BIGINT, {Value::BIGINT(r), Value::BIGINT(r + 1),
++			                                                           Value::BIGINT(r + 2), Value::BIGINT(r + 3)}));
++			src.data[1].SetValue(r, Value::STRUCT(struct_type, {Value::BIGINT(r), Value("item_" + to_string(r))}));
++		}
++		src.SetChildCardinality(16);
++		auto wire_bytes = SerializeChunk(src, false);
++		VerifyEveryAllocationOOM(wire_bytes);
++	}
++
++	SECTION("M6-11: nested DICTIONARY_VECTOR inside DICTIONARY_VECTOR fails immediately with SerializationException") {
++		MemoryStream stream;
++		BinarySerializer serializer(stream);
++		serializer.Begin();
++		serializer.WriteProperty<sel_t>(100, "rows", 2);
++		serializer.WriteList(101, "types", 1,
++		                     [](Serializer::List &list, idx_t) { list.WriteElement(LogicalType::INTEGER); });
++		serializer.WriteList(102, "columns", 1, [&](Serializer::List &, idx_t) {
++			// Outer column object has vector_type = DICTIONARY_VECTOR, sel_vector, dict_count = 2,
++			// followed immediately by another vector_type = DICTIONARY_VECTOR (recursive dictionary).
++			field_id_t f90 = 90;
++			uint8_t dict_vtype = static_cast<uint8_t>(VectorType::DICTIONARY_VECTOR);
++			stream.WriteData(const_data_ptr_cast(&f90), sizeof(f90));
++			stream.WriteData(&dict_vtype, sizeof(dict_vtype));
++			sel_t sel_vals[2] = {0, 1};
++			serializer.WriteProperty(91, "sel_vector", reinterpret_cast<const_data_ptr_t>(sel_vals), sizeof(sel_vals));
++			serializer.WriteProperty<idx_t>(92, "dict_count", 2);
++			// Nested compressed vector_type right inside dict child stream.
++			stream.WriteData(const_data_ptr_cast(&f90), sizeof(f90));
++			stream.WriteData(&dict_vtype, sizeof(dict_vtype));
++			field_id_t terminator = MESSAGE_TERMINATOR_FIELD_ID;
++			stream.WriteData(const_data_ptr_cast(&terminator), sizeof(terminator));
++		});
++		serializer.End();
++		vector<data_t> bytes(stream.GetData(), stream.GetData() + stream.GetPosition());
++		expect_serialization_error(bytes);
++	}
++
++	SECTION("M6-12: oversized LIST child capacity throws SerializationException before Reserve and ArrayBuffer checks "
++	        "overflow") {
++		// LIST(BIGINT) with list_size exceeding MAX_VECTOR_SIZE / sizeof(int64_t).
++		{
++			MemoryStream stream;
++			BinarySerializer serializer(stream);
++			serializer.Begin();
++			serializer.WriteProperty<sel_t>(100, "rows", 1);
++			serializer.WriteList(101, "types", 1, [](Serializer::List &list, idx_t) {
++				list.WriteElement(LogicalType::LIST(LogicalType::BIGINT));
++			});
++			serializer.WriteList(102, "columns", 1, [](Serializer::List &list, idx_t) {
++				list.WriteObject([](Serializer &obj) {
++					obj.WriteProperty(100, "has_validity_mask", false);
++					obj.WriteProperty<uint64_t>(104, "list_size", (DConstants::MAX_VECTOR_SIZE / sizeof(int64_t)) + 1);
++				});
++			});
++			serializer.End();
++			vector<data_t> bytes(stream.GetData(), stream.GetData() + stream.GetPosition());
++			expect_serialization_error(bytes);
++		}
++
++		// LIST(ARRAY(BIGINT, 1024)) with list_size that would overflow array_size * new_size.
++		{
++			MemoryStream stream;
++			BinarySerializer serializer(stream);
++			serializer.Begin();
++			serializer.WriteProperty<sel_t>(100, "rows", 1);
++			serializer.WriteList(101, "types", 1, [](Serializer::List &list, idx_t) {
++				list.WriteElement(LogicalType::LIST(LogicalType::ARRAY(LogicalType::BIGINT, 1024)));
++			});
++			serializer.WriteList(102, "columns", 1, [](Serializer::List &list, idx_t) {
++				list.WriteObject([](Serializer &obj) {
++					obj.WriteProperty(100, "has_validity_mask", false);
++					obj.WriteProperty<uint64_t>(104, "list_size",
++					                            (DConstants::MAX_VECTOR_SIZE / (1024 * sizeof(int64_t))) + 1);
++				});
++			});
++			serializer.End();
++			vector<data_t> bytes(stream.GetData(), stream.GetData() + stream.GetPosition());
++			expect_serialization_error(bytes);
++		}
++
++		// Direct VectorArrayBuffer::Reserve overflow guard.
++		{
++			Vector arr_vec(LogicalType::ARRAY(LogicalType::BIGINT, 1024), 4);
++			REQUIRE_THROWS_AS(arr_vec.Reserve((DConstants::MAX_VECTOR_SIZE / 1024) + 1), OutOfRangeException);
++		}
++	}
++
++	SECTION("M6-13: SEQUENCE_VECTOR rejects non-integral and out-of-range types with SerializationException") {
++		const vector<LogicalType> bad_seq_types = {
++		    LogicalType::VARCHAR,
++		    LogicalType::DOUBLE,
++		    LogicalType::DATE,
++		    LogicalType::UBIGINT,
++		    LogicalType::STRUCT({{"a", LogicalType::INTEGER}}),
++		};
++		for (const auto &bad_type : bad_seq_types) {
++			MemoryStream stream;
++			BinarySerializer serializer(stream);
++			serializer.Begin();
++			serializer.WriteProperty<sel_t>(100, "rows", 4);
++			serializer.WriteList(101, "types", 1, [&](Serializer::List &list, idx_t) { list.WriteElement(bad_type); });
++			serializer.WriteList(102, "columns", 1, [](Serializer::List &list, idx_t) {
++				list.WriteObject([](Serializer &obj) {
++					obj.WriteProperty(90, "vector_type", VectorType::SEQUENCE_VECTOR);
++					obj.WriteProperty<int64_t>(91, "seq_start", 0);
++					obj.WriteProperty<int64_t>(92, "seq_increment", 1);
++				});
++			});
++			serializer.End();
++			vector<data_t> bytes(stream.GetData(), stream.GetData() + stream.GetPosition());
++			expect_serialization_error(bytes);
++		}
++
++		// Out-of-range start for TINYINT (> 127).
++		{
++			MemoryStream stream;
++			BinarySerializer serializer(stream);
++			serializer.Begin();
++			serializer.WriteProperty<sel_t>(100, "rows", 4);
++			serializer.WriteList(101, "types", 1,
++			                     [](Serializer::List &list, idx_t) { list.WriteElement(LogicalType::TINYINT); });
++			serializer.WriteList(102, "columns", 1, [](Serializer::List &list, idx_t) {
++				list.WriteObject([](Serializer &obj) {
++					obj.WriteProperty(90, "vector_type", VectorType::SEQUENCE_VECTOR);
++					obj.WriteProperty<int64_t>(91, "seq_start", 1000);
++					obj.WriteProperty<int64_t>(92, "seq_increment", 1);
++				});
++			});
++			serializer.End();
++			vector<data_t> bytes(stream.GetData(), stream.GetData() + stream.GetPosition());
++			expect_serialization_error(bytes);
++		}
++	}
++
++	SECTION("M6-14: CONSTANT_VECTOR STRUCT propagates allow_compressed=false to struct children") {
++		auto struct_with_variant = LogicalType::STRUCT({{"v", LogicalType::VARIANT()}});
++		MemoryStream stream;
++		BinarySerializer serializer(stream);
++		serializer.Begin();
++		serializer.WriteProperty<sel_t>(100, "rows", 2);
++		serializer.WriteList(101, "types", 1,
++		                     [&](Serializer::List &list, idx_t) { list.WriteElement(struct_with_variant); });
++		serializer.WriteList(102, "columns", 1, [&](Serializer::List &, idx_t) {
++			// Outer column is CONSTANT_VECTOR -> flat struct of size 1 -> child 0 claims SHREDDED_VECTOR.
++			field_id_t f90 = 90;
++			uint8_t const_vtype = static_cast<uint8_t>(VectorType::CONSTANT_VECTOR);
++			stream.WriteData(const_data_ptr_cast(&f90), sizeof(f90));
++			stream.WriteData(&const_vtype, sizeof(const_vtype));
++			serializer.WriteProperty(100, "has_validity_mask", false);
++			serializer.WriteList(103, "children", 1, [](Serializer::List &clist, idx_t) {
++				clist.WriteObject(
++				    [](Serializer &cobj) { cobj.WriteProperty(90, "vector_type", VectorType::SHREDDED_VECTOR); });
++			});
++			field_id_t terminator = MESSAGE_TERMINATOR_FIELD_ID;
++			stream.WriteData(const_data_ptr_cast(&terminator), sizeof(terminator));
++		});
++		serializer.End();
++		vector<data_t> bytes(stream.GetData(), stream.GetData() + stream.GetPosition());
++		expect_serialization_error(bytes);
 +	}
 +}

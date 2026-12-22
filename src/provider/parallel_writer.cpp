@@ -4,9 +4,11 @@
 #include "duckdb/catalog/catalog_entry/copy_function_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_transaction.hpp"
+#include "duckdb/common/atomic.hpp"
 #include "duckdb/common/exception/transaction_exception.hpp"
 #include "duckdb/common/file_open_flags.hpp"
 #include "duckdb/common/limits.hpp"
+#include "duckdb/common/process_util.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/unordered_set.hpp"
 #include "duckdb/execution/execution_context.hpp"
@@ -19,6 +21,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
+#include <thread>
 #include <utility>
 
 namespace duckdb {
@@ -282,12 +286,77 @@ string FormatLakehouseManifestJson(const string &table_identifier, const Lakehou
 	return out;
 }
 
-// Writes content via a sibling ".tmp" file + fsync + atomic MoveFile so readers never observe partial receipts.
+// Cross-process / cross-instance advisory commit lockfile acquired atomically via O_CREAT | O_EXCL and
+// released unconditionally via RAII unlink.
+class ScopedCommitLockFile {
+public:
+	ScopedCommitLockFile() = default;
+	~ScopedCommitLockFile() {
+		Release();
+	}
+
+	ScopedCommitLockFile(const ScopedCommitLockFile &) = delete;
+	ScopedCommitLockFile &operator=(const ScopedCommitLockFile &) = delete;
+
+	bool TryAcquire(FileSystem &fs_p, string lock_path_p, uint64_t timeout_ms) {
+		const FileOpenFlags lock_flags = FileFlags::FILE_FLAGS_WRITE | FileFlags::FILE_FLAGS_FILE_CREATE |
+		                                 FileFlags::FILE_FLAGS_EXCLUSIVE_CREATE | FileFlags::FILE_FLAGS_NULL_IF_EXISTS;
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+		uint64_t attempts = 0;
+		uint64_t backoff_us = 100ULL;
+		while (true) {
+			auto handle = fs_p.OpenFile(lock_path_p, lock_flags);
+			if (handle) {
+				try {
+					string owner = std::to_string(ProcessUtil::CurrentProcessId()) + "\n";
+					(void)handle->Write(owner.data(), static_cast<idx_t>(owner.size()));
+				} catch (...) {
+				}
+				handle->Close();
+				fs = &fs_p;
+				lock_path = std::move(lock_path_p);
+				return true;
+			}
+			if (std::chrono::steady_clock::now() >= deadline) {
+				return false;
+			}
+			attempts++;
+			if (attempts <= 64ULL) {
+				std::this_thread::yield();
+			} else {
+				std::this_thread::sleep_for(std::chrono::microseconds(backoff_us));
+				backoff_us = std::min<uint64_t>(backoff_us * 2ULL, 2000ULL);
+			}
+		}
+	}
+
+	void Release() {
+		if (fs && !lock_path.empty()) {
+			try {
+				fs->TryRemoveFile(lock_path);
+			} catch (...) {
+			}
+			fs = nullptr;
+			lock_path.clear();
+		}
+	}
+
+private:
+	optional_ptr<FileSystem> fs;
+	string lock_path;
+};
+
+// Writes content via a unique exclusive-create sibling ".tmp.<pid>.<seq>" file + fsync + atomic MoveFile
+// so concurrent writers never collide on a shared temp inode and readers never observe partial receipts.
 void WriteFileAtomically(FileSystem &fs, const string &target_path, string content) {
-	const string tmp_path = target_path + ".tmp";
+	static atomic<uint64_t> tmp_seq {0};
+	const uint64_t seq = tmp_seq.fetch_add(1ULL) + 1ULL;
+	const int64_t pid = ProcessUtil::CurrentProcessId();
+	const string tmp_path = target_path + ".tmp." + std::to_string(pid) + "." + std::to_string(seq);
 	try {
 		{
-			auto handle = fs.OpenFile(tmp_path, FileFlags::FILE_FLAGS_WRITE | FileFlags::FILE_FLAGS_FILE_CREATE_NEW);
+			auto handle = fs.OpenFile(tmp_path, FileFlags::FILE_FLAGS_WRITE | FileFlags::FILE_FLAGS_FILE_CREATE |
+			                                        FileFlags::FILE_FLAGS_EXCLUSIVE_CREATE);
 			idx_t offset = 0;
 			while (offset < content.size()) {
 				const int64_t written =
@@ -512,6 +581,9 @@ bool TryParseManifestFileNameVersion(const string &file_name, uint64_t &out_vers
 		}
 		parsed = parsed * 10ULL + digit;
 	}
+	if (parsed == NumericLimits<uint64_t>::Maximum()) {
+		return false;
+	}
 	out_version = parsed;
 	return true;
 }
@@ -572,23 +644,29 @@ WriteOutcomeRecord LookupOutcomeFromStorage(FileSystem &fs, const LakehouseManif
 	rec.target = config.table_identifier;
 
 	if (fs.FileExists(receipt_path)) {
-		const string receipt_json = ReadSmallTextFile(fs, receipt_path);
-		string stored_req_id;
-		const bool has_req_id = ExtractJsonStringField(receipt_json, "write_request_id", stored_req_id);
-		if (!has_req_id || stored_req_id == write_request_id) {
-			if (out_info) {
-				out_info->found = true;
-				out_info->from_receipt = true;
-				ParseLakehouseCommitCounts(receipt_json, 0, *out_info);
+		try {
+			const string receipt_json = ReadSmallTextFile(fs, receipt_path);
+			string stored_req_id;
+			string stored_outcome;
+			const bool has_req_id = ExtractJsonStringField(receipt_json, "write_request_id", stored_req_id);
+			const bool has_outcome = ExtractJsonStringField(receipt_json, "outcome", stored_outcome);
+			if (has_req_id && stored_req_id == write_request_id && has_outcome && stored_outcome == "COMMITTED") {
+				if (out_info) {
+					out_info->found = true;
+					out_info->from_receipt = true;
+					ParseLakehouseCommitCounts(receipt_json, 0, *out_info);
+				}
+				rec.outcome = WriteOutcomeState::COMMITTED;
+				rec.terminal = true;
+				return rec;
 			}
-			rec.outcome = WriteOutcomeState::COMMITTED;
-			rec.terminal = true;
-			return rec;
+		} catch (...) {
+			// Corrupt or unreadable receipt cache: fall through to authoritative metadata/v*.json manifests.
 		}
 	}
 
-	// Receipt absent: scan durable atomic v*.json manifests in version order to recover after a crash between
-	// publishing v{N}.json and writing receipt_<id>.json.
+	// Receipt absent or invalid: scan durable atomic v*.json manifests in version order to recover after a crash
+	// between publishing v{N}.json and writing receipt_<id>.json.
 	if (fs.DirectoryExists(metadata_dir)) {
 		vector<std::pair<uint64_t, string>> manifests;
 		fs.ListFiles(metadata_dir, [&](const string &name, bool is_dir) {
@@ -605,8 +683,10 @@ WriteOutcomeRecord LookupOutcomeFromStorage(FileSystem &fs, const LakehouseManif
 		for (const auto &entry : manifests) {
 			const string manifest_json = ReadSmallTextFile(fs, entry.second);
 			string manifest_req_id;
+			string manifest_outcome;
 			if (ExtractJsonStringField(manifest_json, "write_request_id", manifest_req_id) &&
-			    manifest_req_id == write_request_id) {
+			    manifest_req_id == write_request_id &&
+			    ExtractJsonStringField(manifest_json, "outcome", manifest_outcome) && manifest_outcome == "COMMITTED") {
 				if (out_info) {
 					out_info->found = true;
 					out_info->from_receipt = false;
@@ -711,7 +791,7 @@ WorkerParquetShardWriter::WorkerParquetShardWriter(ClientContext &context_p, Par
 }
 
 WorkerParquetShardWriter::~WorkerParquetShardWriter() {
-	if (!finalized && !aborted && impl) {
+	if (!finalized && !aborted) {
 		AbortAndCleanup();
 	}
 }
@@ -843,6 +923,10 @@ TaskWriteManifest WorkerParquetShardWriter::FinalizeAndSeal() {
 	}
 
 	EnsureWriterInitialized();
+	if (!impl) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "WRITER_ALREADY_ABORTED",
+		                    "WorkerParquetShardWriter internal state was already released after a prior error");
+	}
 	if (impl->copy_function.copy_to_combine) {
 		impl->copy_function.copy_to_combine(*impl->exec_context, *impl->bind_data, *impl->global_state,
 		                                    *impl->local_state);
@@ -850,8 +934,8 @@ TaskWriteManifest WorkerParquetShardWriter::FinalizeAndSeal() {
 	impl->copy_function.copy_to_finalize(context, *impl->bind_data, *impl->global_state);
 
 	// Destroy Impl before hashing so the Parquet writer closes and flushes the file handle completely.
+	// Keep finalized = false until stat and SHA-256 succeed so any failure triggers destructor cleanup.
 	impl.reset();
-	finalized = true;
 
 	auto &fs = FileSystem::GetFileSystem(context);
 	uint64_t byte_size = 0;
@@ -865,6 +949,7 @@ TaskWriteManifest WorkerParquetShardWriter::FinalizeAndSeal() {
 		byte_size = static_cast<uint64_t>(raw_size);
 	}
 	const string sha256_hex = ComputeFileSha256Hex(fs, shard_file_path);
+	finalized = true;
 
 	WrittenFileEntry entry;
 	entry.file_ordinal = 0;
@@ -949,6 +1034,9 @@ bool IsPathStrictlyInsideNamespace(const string &file_path, const string &namesp
 	}
 
 	norm_ns = TrimTrailingSlashes(std::move(norm_ns));
+	if (norm_ns == ".") {
+		return norm_file != "." && norm_file.front() != '/' && norm_file.find("://") == string::npos;
+	}
 	const string required_prefix = (norm_ns == "/") ? string("/") : (norm_ns + "/");
 	if (norm_file.size() <= required_prefix.size()) {
 		return false;
@@ -1119,6 +1207,10 @@ DirectoryParquetCommitAdapter::DirectoryParquetCommitAdapter(CopyOverwriteMode o
     : overwrite_mode(overwrite_mode_p) {
 }
 
+void DirectoryParquetCommitAdapter::SetCommitLockTimeoutMs(uint64_t timeout_ms) {
+	commit_lock_timeout_ms = timeout_ms;
+}
+
 string DirectoryParquetCommitAdapter::NormalizeDirectoryTarget(const string &raw_target) {
 	string normalized;
 	if (!NormalizePathAndCheckTraversal(raw_target, normalized)) {
@@ -1159,6 +1251,32 @@ ParallelWriteCommitResult DirectoryParquetCommitAdapter::Commit(FileSystem &fs, 
 		                    "ValidatedWriteSet write_request_id does not match Commit write_request_id");
 	}
 
+	for (const auto &entry : write_set.files) {
+		if (!IsSafeSingleFileName(entry.final_file_name)) {
+			ParallelWriteCommitResult res;
+			res.outcome = WriteOutcomeState::NOT_COMMITTED;
+			res.write_request_id = write_request_id;
+			res.target = norm_target;
+			res.safe_error_message = "Invalid final shard file name: " + entry.final_file_name;
+			return res;
+		}
+	}
+
+	fs.CreateDirectoriesRecursive(norm_target);
+
+	// Serialize concurrent writers targeting the same directory across threads, instances, and OS processes.
+	ScopedCommitLockFile commit_lock;
+	const string lock_path = JoinDirectoryPath(norm_target, ".duckskein_commit.lock");
+	if (!commit_lock.TryAcquire(fs, lock_path, commit_lock_timeout_ms)) {
+		ParallelWriteCommitResult res;
+		res.outcome = WriteOutcomeState::NOT_COMMITTED;
+		res.write_request_id = write_request_id;
+		res.target = norm_target;
+		res.safe_error_message =
+		    "[COMMIT_LOCK_TIMEOUT] Timed out waiting for directory commit lock on '" + norm_target + "'";
+		return res;
+	}
+
 	const string receipt_path = BuildReceiptPath(norm_target, write_request_id);
 	if (fs.FileExists(receipt_path)) {
 		const string receipt_json = ReadSmallTextFile(fs, receipt_path);
@@ -1185,14 +1303,6 @@ ParallelWriteCommitResult DirectoryParquetCommitAdapter::Commit(FileSystem &fs, 
 
 	// Verify all staged files exist before mutating the target directory.
 	for (const auto &entry : write_set.files) {
-		if (!IsSafeSingleFileName(entry.final_file_name)) {
-			ParallelWriteCommitResult res;
-			res.outcome = WriteOutcomeState::NOT_COMMITTED;
-			res.write_request_id = write_request_id;
-			res.target = norm_target;
-			res.safe_error_message = "Invalid final shard file name: " + entry.final_file_name;
-			return res;
-		}
 		if (!fs.FileExists(entry.file_path)) {
 			ParallelWriteCommitResult res;
 			res.outcome = WriteOutcomeState::NOT_COMMITTED;
@@ -1202,8 +1312,6 @@ ParallelWriteCommitResult DirectoryParquetCommitAdapter::Commit(FileSystem &fs, 
 			return res;
 		}
 	}
-
-	fs.CreateDirectoriesRecursive(norm_target);
 
 	vector<std::pair<string, string>> files_to_backup;
 	unordered_set<string> backup_paths_seen;
@@ -1323,6 +1431,10 @@ ParallelWriteCommitResult DirectoryParquetCommitAdapter::Commit(FileSystem &fs, 
 			res.outcome = WriteOutcomeState::NOT_COMMITTED;
 			res.safe_error_message = sanitized_err;
 		} else {
+			try {
+				fs.CreateDirectoriesRecursive(backup_dir);
+			} catch (...) {
+			}
 			res.outcome = WriteOutcomeState::UNKNOWN;
 			res.safe_error_message = "[COMMIT_ROLLBACK_INCOMPLETE] Directory commit failed (" + sanitized_err +
 			                         ") and rollback could not restore target cleanly; staging preserved at '" +
@@ -1340,6 +1452,7 @@ ParallelWriteCommitResult DirectoryParquetCommitAdapter::Commit(FileSystem &fs, 
 		}
 		RemoveDirectoryTreeBestEffort(fs, backup_dir);
 	}
+	commit_lock.Release();
 
 	const string staging_dir = BuildStagingDirectory(norm_target, write_request_id);
 	RemoveDirectoryTreeBestEffort(fs, staging_dir);
@@ -1366,10 +1479,31 @@ WriteOutcomeRecord DirectoryParquetCommitAdapter::LookupOutcome(FileSystem &fs, 
 	rec.write_request_id = write_request_id;
 	rec.target = norm_target;
 	if (fs.FileExists(receipt_path)) {
-		rec.outcome = WriteOutcomeState::COMMITTED;
-		rec.terminal = true;
+		try {
+			const string receipt_json = ReadSmallTextFile(fs, receipt_path);
+			string stored_req_id;
+			string stored_outcome;
+			if (ExtractJsonStringField(receipt_json, "write_request_id", stored_req_id) &&
+			    stored_req_id == write_request_id && ExtractJsonStringField(receipt_json, "outcome", stored_outcome) &&
+			    stored_outcome == "COMMITTED") {
+				rec.outcome = WriteOutcomeState::COMMITTED;
+				rec.terminal = true;
+				return rec;
+			}
+		} catch (...) {
+			// Corrupt or unreadable receipt is never trusted as COMMITTED.
+		}
+	}
+
+	const string backup_dir = JoinDirectoryPath(norm_target, ".duckskein_backup_" + write_request_id);
+	if (fs.DirectoryExists(backup_dir)) {
+		rec.outcome = WriteOutcomeState::UNKNOWN;
+		rec.terminal = false;
+		rec.safe_error_message = "[COMMIT_ROLLBACK_INCOMPLETE] Unresolved backup directory found at '" + backup_dir +
+		                         "' without a valid commit receipt for write_request_id '" + write_request_id + "'";
 		return rec;
 	}
+
 	rec.outcome = WriteOutcomeState::NOT_COMMITTED;
 	rec.terminal = true;
 	rec.safe_error_message = "No commit receipt found for write_request_id";
@@ -1395,6 +1529,10 @@ LakehouseManifestCommitAdapter::LakehouseManifestCommitAdapter(string table_iden
 		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "INVALID_TABLE_IDENTIFIER",
 		                    "LakehouseManifestCommitAdapter requires a non-empty table_identifier");
 	}
+	if (initial_version_p == NumericLimits<uint64_t>::Maximum()) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "INVALID_INITIAL_VERSION",
+		                    "LakehouseManifestCommitAdapter initial_version cannot be UINT64_MAX");
+	}
 	state->config.table_identifier = std::move(table_identifier_p);
 	state->config.warehouse_root = DirectoryParquetCommitAdapter::NormalizeDirectoryTarget(warehouse_root_p);
 	state->current_version = initial_version_p;
@@ -1419,11 +1557,25 @@ ParallelWriteCommitResult LakehouseManifestCommitAdapter::Commit(FileSystem &fs,
 	const string effective_target = target.empty() ? state->config.table_identifier : target;
 
 	lock_guard<mutex> guard(state->lock);
-	const LakehouseCommitFaultMode fault_mode = state->next_fault_mode;
-	state->next_fault_mode = LakehouseCommitFaultMode::NONE;
-
 	const string metadata_dir = JoinDirectoryPath(state->config.warehouse_root, "metadata");
 	const string receipt_path = JoinDirectoryPath(metadata_dir, "receipt_" + write_request_id + ".json");
+	fs.CreateDirectoriesRecursive(metadata_dir);
+
+	// Serialize concurrent commits across adapter instances and OS processes via an exclusive lockfile.
+	ScopedCommitLockFile commit_lock;
+	const string lock_path = JoinDirectoryPath(metadata_dir, ".commit.lock");
+	if (!commit_lock.TryAcquire(fs, lock_path, state->commit_lock_timeout_ms)) {
+		ParallelWriteCommitResult res;
+		res.outcome = WriteOutcomeState::NOT_COMMITTED;
+		res.write_request_id = write_request_id;
+		res.target = effective_target;
+		res.safe_error_message =
+		    "[COMMIT_LOCK_TIMEOUT] Timed out waiting for Lakehouse manifest commit lock on '" + metadata_dir + "'";
+		return res;
+	}
+
+	const LakehouseCommitFaultMode fault_mode = state->next_fault_mode;
+	state->next_fault_mode = LakehouseCommitFaultMode::NONE;
 
 	// 1. Check in-memory and durable on-disk idempotency records before OCC or fault injection so duplicate replays
 	//    (including cold restarts after a crash between v{N}.json and receipt_<id>.json) never double-commit.
@@ -1531,7 +1683,11 @@ ParallelWriteCommitResult LakehouseManifestCommitAdapter::Commit(FileSystem &fs,
 	}
 
 	// 5. Single atomic commit point: publish metadata/v{N+1}.json first, then best-effort cache receipt_<id>.json.
-	const uint64_t next_version = state->current_version + 1;
+	if (state->current_version >= NumericLimits<uint64_t>::Maximum() - 1ULL) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "MANIFEST_VERSION_OVERFLOW",
+		                    "Lakehouse manifest version has reached maximum representable snapshot version");
+	}
+	const uint64_t next_version = state->current_version + 1ULL;
 	LakehouseSnapshot snap;
 	snap.version = next_version;
 	snap.write_request_id = write_request_id;
@@ -1540,7 +1696,6 @@ ParallelWriteCommitResult LakehouseManifestCommitAdapter::Commit(FileSystem &fs,
 	snap.total_rows = write_set.total_rows;
 	snap.total_bytes = write_set.total_bytes;
 
-	fs.CreateDirectoriesRecursive(metadata_dir);
 	const string manifest_json = FormatLakehouseManifestJson(state->config.table_identifier, snap);
 	const string snapshot_path = JoinDirectoryPath(metadata_dir, "v" + std::to_string(next_version) + ".json");
 	WriteFileAtomically(fs, snapshot_path, manifest_json);
@@ -1555,6 +1710,7 @@ ParallelWriteCommitResult LakehouseManifestCommitAdapter::Commit(FileSystem &fs,
 	} catch (...) {
 		// v{N+1}.json is already durably committed; LookupOutcomeFromStorage recovers via metadata/v*.json.
 	}
+	commit_lock.Release();
 
 	// 6. Post-commit response-loss fault: catalog commit succeeded durably, caller receives UNKNOWN.
 	if (fault_mode == LakehouseCommitFaultMode::POST_COMMIT_TIMEOUT_UNKNOWN) {
@@ -1612,6 +1768,11 @@ void LakehouseManifestCommitAdapter::SetExpectedBaseVersion(uint64_t expected_ba
 void LakehouseManifestCommitAdapter::SetNextCommitFaultMode(LakehouseCommitFaultMode mode) {
 	lock_guard<mutex> guard(state->lock);
 	state->next_fault_mode = mode;
+}
+
+void LakehouseManifestCommitAdapter::SetCommitLockTimeoutMs(uint64_t timeout_ms) {
+	lock_guard<mutex> guard(state->lock);
+	state->commit_lock_timeout_ms = timeout_ms;
 }
 
 CommitOutcome LakehouseManifestCommitAdapter::ToCoreSeam13Outcome(const ParallelWriteCommitResult &result) {

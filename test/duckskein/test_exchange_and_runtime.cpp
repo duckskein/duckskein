@@ -7,6 +7,7 @@
 #include "duckdb/common/allocator.hpp"
 #include "duckdb/common/atomic.hpp"
 #include "duckdb/common/enums/pipeline_dependency_mode.hpp"
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/identifier.hpp"
 #include "duckdb/common/limits.hpp"
 #include "duckdb/common/local_file_system.hpp"
@@ -247,6 +248,76 @@ public:
 			return 0;
 		}
 		return LocalFileSystem::Read(handle, buffer, nr_bytes);
+	}
+};
+
+// Mock FileSystem injecting sync/move/abort/remove failures and mapping a synthetic s3:// prefix to a local dir.
+class FaultySpoolFileSystem : public LocalFileSystem {
+public:
+	using LocalFileSystem::OpenFile;
+
+	string remote_prefix;
+	string local_root;
+	bool fail_sync = false;
+	bool fail_move = false;
+	bool fail_abort = false;
+	bool fail_try_remove = false;
+	atomic<uint64_t> abort_calls {0};
+	atomic<uint64_t> move_calls {0};
+
+	string MapPath(const string &path) const {
+		if (!remote_prefix.empty() && StringUtil::StartsWith(path, remote_prefix)) {
+			return local_root + "/" + path.substr(remote_prefix.size());
+		}
+		return path;
+	}
+
+	unique_ptr<FileHandle> OpenFile(const string &path, FileOpenFlags flags,
+	                                optional_ptr<FileOpener> opener = nullptr) override {
+		return LocalFileSystem::OpenFile(MapPath(path), flags, opener);
+	}
+
+	void CreateDirectoriesRecursive(const string &path, optional_ptr<FileOpener> opener = nullptr) override {
+		LocalFileSystem::CreateDirectoriesRecursive(MapPath(path), opener);
+	}
+
+	bool FileExists(const string &filename, optional_ptr<FileOpener> opener = nullptr) override {
+		return LocalFileSystem::FileExists(MapPath(filename), opener);
+	}
+
+	bool DirectoryExists(const string &directory, optional_ptr<FileOpener> opener = nullptr) override {
+		return LocalFileSystem::DirectoryExists(MapPath(directory), opener);
+	}
+
+	void MoveFile(const string &source, const string &target, optional_ptr<FileOpener> opener = nullptr) override {
+		move_calls.fetch_add(1, std::memory_order_acq_rel);
+		if (fail_move) {
+			throw IOException("Injected MoveFile failure");
+		}
+		LocalFileSystem::MoveFile(MapPath(source), MapPath(target), opener);
+	}
+
+	bool TryRemoveFile(const string &filename, optional_ptr<FileOpener> opener = nullptr) override {
+		if (fail_try_remove) {
+			throw IOException("Injected TryRemoveFile failure");
+		}
+		return LocalFileSystem::TryRemoveFile(MapPath(filename), opener);
+	}
+
+	void FileSync(FileHandle &handle) override {
+		if (fail_sync) {
+			throw IOException("Injected FileSync failure");
+		}
+		LocalFileSystem::FileSync(handle);
+	}
+
+	void AbortFileWrite(FileHandle &handle) override {
+		abort_calls.fetch_add(1, std::memory_order_acq_rel);
+		if (fail_abort) {
+			handle.Close();
+			throw IOException("Injected AbortFileWrite failure");
+		}
+		LocalFileSystem::AbortFileWrite(handle);
 	}
 };
 
@@ -967,15 +1038,36 @@ TEST_CASE("SharedSpoolExchange writes, verifies, reads, and cleans up native Dat
 		REQUIRE_THROWS_WITH(SharedSpoolExchange::ReadSegment(tmp.fs, tiny_path, alloc.Get(), 1, 0),
 		                    Catch::Contains("SPOOL_SEGMENT_TRUNCATED"));
 
-		// Unsealed segment (writer destroyed before SealSegment).
+		// Unsealed segment (writer destroyed before SealSegment): atomic staging cleans up temp file and never
+		// publishes.
 		string unsealed_path;
+		string unsealed_staging;
 		{
 			auto c0 = MakeSimpleChunk(1, 20);
 			auto w = SharedSpoolExchange::CreateWriter(tmp.fs, tmp.path, "q_unsealed", 1, 0, false);
 			unsealed_path = w->SegmentPath();
+			unsealed_staging = w->StagingPath();
+			REQUIRE(!unsealed_staging.empty());
+			REQUIRE(unsealed_staging != unsealed_path);
 			w->AppendChunk(*c0);
+			REQUIRE(tmp.fs.FileExists(unsealed_staging));
+			REQUIRE(!tmp.fs.FileExists(unsealed_path));
 		}
+		REQUIRE(!tmp.fs.FileExists(unsealed_path));
+		REQUIRE(!tmp.fs.FileExists(unsealed_staging));
 		REQUIRE_THROWS_WITH(SharedSpoolExchange::ReadSegment(tmp.fs, unsealed_path, alloc.Get(), 1, 0),
+		                    Catch::Contains("SPOOL_SEGMENT_MISSING"));
+
+		// Raw corrupt/unsealed file >= trailer size with invalid trailer magic is rejected.
+		const string corrupt_trailer_path = tmp.path + "/corrupt_trailer.dskseg";
+		{
+			auto fh = tmp.fs.OpenFile(corrupt_trailer_path,
+			                          FileFlags::FILE_FLAGS_WRITE | FileFlags::FILE_FLAGS_FILE_CREATE_NEW);
+			vector<data_t> garbage_bytes(SharedSpoolExchange::SPOOL_TRAILER_BYTES + 32, data_t(0xAB));
+			fh->Write(garbage_bytes.data(), garbage_bytes.size());
+			fh->Close();
+		}
+		REQUIRE_THROWS_WITH(SharedSpoolExchange::ReadSegment(tmp.fs, corrupt_trailer_path, alloc.Get(), 1, 0),
 		                    Catch::Contains("SPOOL_SEGMENT_UNSEALED_OR_CORRUPT"));
 
 		// Build a valid sealed segment and test all tampering vectors on copies.
@@ -1348,16 +1440,31 @@ TEST_CASE("WorkerQueryDriverPool executes physical plans via Core Seams #1/#2/#4
 		                    Catch::Contains("DuckSkein QUERY_CANCELLED:"));
 		worker_con.context->ClearInterrupt();
 
-		// Runtime execution error (non-DuckSkein, non-constant-foldable table cast) propagates and caches for replay.
+		// Runtime execution error (non-DuckSkein, non-constant-foldable table cast) propagates and caches exact
+		// ExceptionType via ErrorData::Throw() on replay (M2-8).
 		auto cast_err_plan = EncodeSqlPlan(coord_con, "SELECT ('bad_' || id::VARCHAR)::INTEGER FROM dim1");
 		const auto cast_digest = WorkerQueryDriverPool::ComputePipelineGraphDigest(
 		    *coord_con.context, cast_err_plan.bytes, cast_err_plan.metadata, true);
-		REQUIRE_THROWS(pool.ExecuteWorkerPlan(*worker_con.context, "q_cast_err", "sess_1", cast_err_plan.bytes,
-		                                      cast_err_plan.metadata, cast_digest, true));
+		ExceptionType first_err_type = ExceptionType::INVALID;
+		try {
+			pool.ExecuteWorkerPlan(*worker_con.context, "q_cast_err", "sess_1", cast_err_plan.bytes,
+			                       cast_err_plan.metadata, cast_digest, true);
+			FAIL("Expected ConversionException on first execution");
+		} catch (const duckdb::Exception &ex) {
+			first_err_type = ErrorData(ex).Type();
+		}
+		REQUIRE(first_err_type == ExceptionType::CONVERSION);
+
 		const uint64_t execs_after_cast = pool.TotalExecutorsCreated();
-		REQUIRE_THROWS_AS(pool.ExecuteWorkerPlan(*worker_con.context, "q_cast_err", "sess_1", cast_err_plan.bytes,
-		                                         cast_err_plan.metadata, cast_digest, true),
-		                  InvalidInputException);
+		ExceptionType replay_err_type = ExceptionType::INVALID;
+		try {
+			pool.ExecuteWorkerPlan(*worker_con.context, "q_cast_err", "sess_1", cast_err_plan.bytes,
+			                       cast_err_plan.metadata, cast_digest, true);
+			FAIL("Expected ConversionException on cached replay");
+		} catch (const duckdb::Exception &ex) {
+			replay_err_type = ErrorData(ex).Type();
+		}
+		REQUIRE(replay_err_type == ExceptionType::CONVERSION);
 		REQUIRE(pool.TotalExecutorsCreated() == execs_after_cast);
 	}
 
@@ -1949,4 +2056,798 @@ TEST_CASE("CheckOwnerLoss and TriggerOwnerLossIfExpired enforce heartbeat timeou
 	REQUIRE(active.size() == 1);
 	REQUIRE(active[0].state == "CANCELLING");
 	REQUIRE(StringUtil::Contains(active[0].primary_error, "DuckSkein OWNER_UNREACHABLE:"));
+}
+
+//===--------------------------------------------------------------------===//
+// 9. Deep-Review Hardening Tests (M2-1..M2-15, SharedSpoolSegmentReader, M5-7)
+//===--------------------------------------------------------------------===//
+
+TEST_CASE("M2-1: DataChunkWireCodec::DecodeFrame supports DataChunk reuse and strong exception safety",
+          "[duckskein][exchange][hardening]") {
+	AccountingAllocator alloc;
+
+	auto chunk_two_col = MakeSimpleChunk(10, 6);
+	auto chunk_one_col = make_uniq<DataChunk>();
+	chunk_one_col->Initialize(Allocator::DefaultAllocator(), {LogicalType::INTEGER}, 4);
+	for (idx_t r = 0; r < 4; r++) {
+		FlatVector::GetDataMutable<int32_t>(chunk_one_col->data[0])[r] = static_cast<int32_t>(r * 100);
+	}
+	chunk_one_col->SetChildCardinality(4);
+
+	const auto frame0 = DataChunkWireCodec::EncodeChunk(*chunk_two_col, 1, 0, 0, optional_idx(0), false);
+	const auto frame1 = DataChunkWireCodec::EncodeChunk(*chunk_one_col, 1, 0, 1, optional_idx(1), true);
+	const auto frame2 = DataChunkWireCodec::EncodeChunk(*chunk_two_col, 1, 0, 2, optional_idx(2), true);
+	const auto eos_frame = DataChunkWireCodec::EncodeEos(1, 0, 3);
+
+	{
+		// Sequential DecodeFrame calls reusing the exact same DataChunk across varying schemas without column doubling.
+		DataChunk reused;
+		DataChunkFrameHeader hdr;
+		REQUIRE(DataChunkWireCodec::DecodeFrame(frame0, alloc.Get(), reused, hdr));
+		RequireChunksEqual(*chunk_two_col, reused);
+
+		REQUIRE(DataChunkWireCodec::DecodeFrame(frame1, alloc.Get(), reused, hdr));
+		REQUIRE(reused.ColumnCount() == 1);
+		RequireChunksEqual(*chunk_one_col, reused);
+
+		REQUIRE(DataChunkWireCodec::DecodeFrame(frame2, alloc.Get(), reused, hdr));
+		REQUIRE(reused.ColumnCount() == 2);
+		RequireChunksEqual(*chunk_two_col, reused);
+
+		// Strong exception guarantee on TRAILING_PAYLOAD_BYTES: `reused` and `hdr` remain untouched.
+		auto trailing_frame = frame1;
+		trailing_frame.push_back(data_t(0xDE));
+		trailing_frame.push_back(data_t(0xAD));
+		const uint32_t new_payload = static_cast<uint32_t>(trailing_frame.size() - DATA_CHUNK_FRAME_HEADER_BYTES);
+		WriteLeU32Test(trailing_frame.data() + 32, new_payload);
+		WriteLeU32Test(
+		    trailing_frame.data() + 36,
+		    DataChunkWireCodec::ComputeCrc32(trailing_frame.data() + DATA_CHUNK_FRAME_HEADER_BYTES, new_payload));
+		REQUIRE_THROWS_WITH(DataChunkWireCodec::DecodeFrame(trailing_frame, alloc.Get(), reused, hdr),
+		                    Catch::Contains("TRAILING_PAYLOAD_BYTES"));
+		REQUIRE(hdr.sequence_no == 2);
+		RequireChunksEqual(*chunk_two_col, reused);
+
+		// Strong exception guarantee on nullptr pointer input.
+		REQUIRE_THROWS_WITH(DataChunkWireCodec::DecodeFrame(nullptr, 64, alloc.Get(), reused, hdr),
+		                    Catch::Contains("TRUNCATED_FRAME_HEADER"));
+		RequireChunksEqual(*chunk_two_col, reused);
+
+		// Sequential ExchangeChannel::PopChunk calls reusing the same DataChunk, ending cleanly on EOS.
+		ExchangeChannel ch(64ULL * 1024ULL);
+		REQUIRE(ch.PushFrame(frame0, InterruptState()) == PushStatus::ACCEPTED);
+		REQUIRE(ch.PushFrame(frame1, InterruptState()) == PushStatus::ACCEPTED);
+		REQUIRE(ch.PushFrame(eos_frame, InterruptState()) == PushStatus::ACCEPTED);
+
+		REQUIRE(ch.PopChunk(alloc.Get(), reused, hdr, InterruptState()) == PopStatus::CHUNK);
+		RequireChunksEqual(*chunk_two_col, reused);
+		REQUIRE(ch.PopChunk(alloc.Get(), reused, hdr, InterruptState()) == PopStatus::CHUNK);
+		RequireChunksEqual(*chunk_one_col, reused);
+		REQUIRE(ch.PopChunk(alloc.Get(), reused, hdr, InterruptState()) == PopStatus::FINISHED);
+		REQUIRE(hdr.IsEndOfStream());
+		// EOS leaves `reused` untouched.
+		RequireChunksEqual(*chunk_one_col, reused);
+	}
+	REQUIRE(alloc.LiveBytes() == 0);
+	REQUIRE(alloc.LiveAllocations() == 0);
+}
+
+TEST_CASE("M2-2, M2-3, M2-4, M2-5: SharedSpoolExchange hardening, atomic publication, and SharedSpoolSegmentReader",
+          "[duckskein][exchange][spool][hardening]") {
+	TempSpoolDir tmp;
+
+	SECTION("M2-2: ValidateQueryId rejects control chars, NUL, dots, slashes, backslashes, and colons") {
+		const vector<string> bad_ids = {
+		    "",        ".",       "..",      "foo..bar", string("q\0id", 4), "q\nid",
+		    "q\x1fid", "q\x7fid", "dir/sub", "dir\\sub", "C:drive",
+		};
+		for (const auto &bad_id : bad_ids) {
+			REQUIRE_THROWS_WITH(SharedSpoolExchange::ValidateQueryId(bad_id),
+			                    Catch::Contains("DuckSkein EXCHANGE_FAILED:") &&
+			                        Catch::Contains("INVALID_SPOOL_QUERY_ID"));
+			REQUIRE_THROWS_WITH(SharedSpoolExchange::BuildQueryDirectoryPath(tmp.path, bad_id),
+			                    Catch::Contains("INVALID_SPOOL_QUERY_ID"));
+			REQUIRE_THROWS_WITH(SharedSpoolExchange::BuildSegmentPath(tmp.path, bad_id, 1, 0),
+			                    Catch::Contains("INVALID_SPOOL_QUERY_ID"));
+			REQUIRE_THROWS_WITH(SharedSpoolExchange::CleanupQuerySpool(tmp.fs, tmp.path, bad_id),
+			                    Catch::Contains("INVALID_SPOOL_QUERY_ID"));
+		}
+		REQUIRE_NOTHROW(SharedSpoolExchange::ValidateQueryId("query_valid-123.v1"));
+	}
+
+	SECTION("M2-3 & M2-4: atomic staging, concurrent writers, failure rollback, remote path, and noexcept destructor") {
+		auto c0 = MakeSimpleChunk(0, 8);
+		auto c1 = MakeSimpleChunk(100, 10);
+		auto c2 = MakeSimpleChunk(200, 12);
+
+		// Seal initial segment S with c0.
+		auto w0 = SharedSpoolExchange::CreateWriter(tmp.fs, tmp.path, "q_atomic", 3, 1, false);
+		const string seg_path = w0->SegmentPath();
+		w0->AppendChunk(*c0);
+		const auto seal0 = w0->SealSegment();
+		REQUIRE(tmp.fs.FileExists(seg_path));
+
+		// Concurrent writers targeting the same segment write to distinct staging files without clobbering live S.
+		auto w_a = SharedSpoolExchange::CreateWriter(tmp.fs, tmp.path, "q_atomic", 3, 1, false);
+		auto w_b = SharedSpoolExchange::CreateWriter(tmp.fs, tmp.path, "q_atomic", 3, 1, false);
+		REQUIRE(w_a->StagingPath() != w_b->StagingPath());
+		w_a->AppendChunk(*c1);
+		w_b->AppendChunk(*c2);
+
+		// Live sealed segment S still returns c0 untouched while w_a and w_b are in flight.
+		AccountingAllocator alloc;
+		{
+			auto live = SharedSpoolExchange::ReadSegment(tmp.fs, seg_path, alloc.Get(), 3, 1, seal0.segment_digest_hex);
+			REQUIRE(live.size() == 1);
+			RequireChunksEqual(*c0, *live[0]);
+		}
+		REQUIRE(alloc.LiveBytes() == 0);
+
+		// Destroying unsealed w_b removes its staging file and leaves w_a and live S intact.
+		const string wb_staging = w_b->StagingPath();
+		w_b.reset();
+		REQUIRE(!tmp.fs.FileExists(wb_staging));
+
+		// Sealing w_a atomically replaces S with c1 and removes w_a's staging file.
+		const string wa_staging = w_a->StagingPath();
+		const auto seal_a = w_a->SealSegment();
+		REQUIRE(!tmp.fs.FileExists(wa_staging));
+		{
+			auto replaced =
+			    SharedSpoolExchange::ReadSegment(tmp.fs, seg_path, alloc.Get(), 3, 1, seal_a.segment_digest_hex);
+			REQUIRE(replaced.size() == 1);
+			RequireChunksEqual(*c1, *replaced[0]);
+		}
+		REQUIRE(alloc.LiveBytes() == 0);
+
+		// Fault injection: FileSync failure closes handle once, removes staging file, and leaves SEGMENT_NOT_OPEN.
+		{
+			FaultySpoolFileSystem faulty_fs;
+			faulty_fs.fail_sync = true;
+			auto fw = SharedSpoolExchange::CreateWriter(faulty_fs, tmp.path, "q_fail_sync", 2, 0, false);
+			const string staging = fw->StagingPath();
+			fw->AppendChunk(*c0);
+			REQUIRE_THROWS_WITH(fw->SealSegment(), Catch::Contains("Injected FileSync failure"));
+			REQUIRE(faulty_fs.abort_calls.load() == 1);
+			REQUIRE(!tmp.fs.FileExists(staging));
+			REQUIRE(!tmp.fs.FileExists(fw->SegmentPath()));
+			REQUIRE_THROWS_WITH(fw->AppendChunk(*c0), Catch::Contains("SEGMENT_NOT_OPEN"));
+			REQUIRE_THROWS_WITH(fw->SealSegment(), Catch::Contains("SEGMENT_NOT_OPEN"));
+			// Destructor does not double-abort or throw.
+			fw.reset();
+			REQUIRE(faulty_fs.abort_calls.load() == 1);
+		}
+
+		// Fault injection: MoveFile failure cleans up staging file and never publishes target.
+		{
+			FaultySpoolFileSystem faulty_fs;
+			faulty_fs.fail_move = true;
+			auto fw = SharedSpoolExchange::CreateWriter(faulty_fs, tmp.path, "q_fail_move", 2, 1, false);
+			const string staging = fw->StagingPath();
+			fw->AppendChunk(*c0);
+			REQUIRE_THROWS_WITH(fw->SealSegment(), Catch::Contains("Injected MoveFile failure"));
+			REQUIRE(faulty_fs.move_calls.load() == 1);
+			REQUIRE(!tmp.fs.FileExists(staging));
+			REQUIRE(!tmp.fs.FileExists(fw->SegmentPath()));
+		}
+
+		// Fault injection: throwing AbortFileWrite and TryRemoveFile in ~SharedSpoolSegmentWriter never terminate.
+		{
+			FaultySpoolFileSystem faulty_fs;
+			faulty_fs.fail_abort = true;
+			faulty_fs.fail_try_remove = true;
+			string leaked_staging;
+			{
+				auto fw = SharedSpoolExchange::CreateWriter(faulty_fs, tmp.path, "q_fail_dtor", 2, 2, false);
+				leaked_staging = fw->StagingPath();
+				fw->AppendChunk(*c0);
+			}
+			REQUIRE(faulty_fs.abort_calls.load() == 1);
+			tmp.fs.TryRemoveFile(leaked_staging);
+		}
+
+		// Remote URI path (IsRemoteFile == true) writes directly without local MoveFile staging.
+		{
+			FaultySpoolFileSystem remote_fs;
+			remote_fs.remote_prefix = "s3://mock_spool/";
+			remote_fs.local_root = tmp.path + "/remote_backing";
+			auto rw = SharedSpoolExchange::CreateWriter(remote_fs, "s3://mock_spool", "q_remote", 4, 0, false);
+			REQUIRE(rw->StagingPath().empty());
+			rw->AppendChunk(*c0);
+			const auto rseal = rw->SealSegment();
+			REQUIRE(remote_fs.move_calls.load() == 0);
+			auto rchunks = SharedSpoolExchange::ReadSegment(remote_fs, rseal.segment_path, alloc.Get(), 4, 0,
+			                                                rseal.segment_digest_hex);
+			REQUIRE(rchunks.size() == 1);
+			RequireChunksEqual(*c0, *rchunks[0]);
+		}
+	}
+
+	SECTION("M2-5 & SharedSpoolSegmentReader: streaming decode, max_frame_bytes guard, allocator tracking, and header "
+	        "staging") {
+		auto small_c = MakeSimpleChunk(1, 4);
+		auto large_c = MakeSimpleChunk(100, 32);
+		auto w = SharedSpoolExchange::CreateWriter(tmp.fs, tmp.path, "q_stream", 9, 4, false);
+		w->AppendChunk(*small_c, optional_idx(10));
+		w->AppendChunk(*large_c, optional_idx(20));
+		const auto seal = w->SealSegment();
+
+		// Streaming SharedSpoolSegmentReader reuses one DataChunk and releases scratch buffer at verified EOF.
+		AccountingAllocator alloc;
+		{
+			SharedSpoolSegmentReader reader(tmp.fs, seal.segment_path, 9, 4, seal.segment_digest_hex);
+			REQUIRE(reader.DeclaredFrames() == 2);
+			REQUIRE(reader.DeclaredBodyBytes() == seal.body_bytes);
+			REQUIRE(reader.TrailerDigestHex() == seal.segment_digest_hex);
+
+			DataChunk chunk;
+			DataChunkFrameHeader hdr;
+			REQUIRE(reader.NextChunk(alloc.Get(), chunk, &hdr));
+			REQUIRE(hdr.sequence_no == 0);
+			REQUIRE(hdr.batch_index == 10);
+			RequireChunksEqual(*small_c, chunk);
+
+			// Second chunk is larger, exercising scratch_buffer growth and chunk reuse.
+			REQUIRE(reader.NextChunk(alloc.Get(), chunk, &hdr));
+			REQUIRE(hdr.sequence_no == 1);
+			REQUIRE(hdr.batch_index == 20);
+			RequireChunksEqual(*large_c, chunk);
+
+			// Verified EOF returns false, releases scratch buffer, and is idempotent on repeat calls.
+			REQUIRE(!reader.NextChunk(alloc.Get(), chunk, &hdr));
+			REQUIRE(!reader.NextChunk(alloc.Get(), chunk, &hdr));
+			chunk.Destroy();
+			REQUIRE(alloc.LiveBytes() == 0);
+			REQUIRE(alloc.LiveAllocations() == 0);
+		}
+
+		// max_frame_bytes rejects oversized frames BEFORE allocating any buffer from `allocator`.
+		{
+			AccountingAllocator strict_alloc;
+			REQUIRE_THROWS_WITH(
+			    SharedSpoolExchange::ReadSegment(tmp.fs, seal.segment_path, strict_alloc.Get(), 9, 4, "", nullptr, 64),
+			    Catch::Contains("DuckSkein EXCHANGE_FAILED:") && Catch::Contains("SPOOL_FRAME_TOO_LARGE"));
+			REQUIRE(strict_alloc.LiveBytes() == 0);
+			REQUIRE(strict_alloc.LiveAllocations() == 0);
+		}
+
+		// Zero frame_len is rejected with SPOOL_FRAME_TOO_LARGE before allocation, and subsequent NextChunk throws
+		// SPOOL_READER_CLOSED.
+		{
+			auto fh = tmp.fs.OpenFile(seal.segment_path, FileFlags::FILE_FLAGS_READ);
+			const auto sz = static_cast<idx_t>(tmp.fs.GetFileSize(*fh));
+			vector<data_t> bad(sz);
+			fh->Read(bad.data(), sz);
+			fh->Close();
+
+			WriteLeU32Test(bad.data(), 0);
+			const string zero_len_path = tmp.path + "/zero_frame_len.dskseg";
+			auto out_fh =
+			    tmp.fs.OpenFile(zero_len_path, FileFlags::FILE_FLAGS_WRITE | FileFlags::FILE_FLAGS_FILE_CREATE_NEW);
+			out_fh->Write(bad.data(), bad.size());
+			out_fh->Close();
+
+			AccountingAllocator zero_alloc;
+			SharedSpoolSegmentReader reader(tmp.fs, zero_len_path, 9, 4);
+			DataChunk out;
+			REQUIRE_THROWS_WITH(reader.NextChunk(zero_alloc.Get(), out), Catch::Contains("SPOOL_FRAME_TOO_LARGE"));
+			REQUIRE(zero_alloc.LiveBytes() == 0);
+			REQUIRE_THROWS_WITH(reader.NextChunk(zero_alloc.Get(), out), Catch::Contains("SPOOL_READER_CLOSED"));
+		}
+
+		// ReadSegment stages headers locally: tampered frame count does NOT pollute caller's `*out_headers`.
+		{
+			auto fh = tmp.fs.OpenFile(seal.segment_path, FileFlags::FILE_FLAGS_READ);
+			const auto sz = static_cast<idx_t>(tmp.fs.GetFileSize(*fh));
+			vector<data_t> bad(sz);
+			fh->Read(bad.data(), sz);
+			fh->Close();
+
+			const idx_t trailer_pos = sz - SharedSpoolExchange::SPOOL_TRAILER_BYTES;
+			WriteLeU64Test(bad.data() + trailer_pos + 8, 99);
+			const string bad_cnt_path = tmp.path + "/staged_hdr_bad_count.dskseg";
+			auto out_fh =
+			    tmp.fs.OpenFile(bad_cnt_path, FileFlags::FILE_FLAGS_WRITE | FileFlags::FILE_FLAGS_FILE_CREATE_NEW);
+			out_fh->Write(bad.data(), bad.size());
+			out_fh->Close();
+
+			vector<DataChunkFrameHeader> headers;
+			DataChunkFrameHeader sentinel_hdr;
+			sentinel_hdr.sequence_no = 777;
+			headers.push_back(sentinel_hdr);
+
+			REQUIRE_THROWS_WITH(SharedSpoolExchange::ReadSegment(tmp.fs, bad_cnt_path, alloc.Get(), 9, 4, "", &headers),
+			                    Catch::Contains("SPOOL_FRAME_COUNT_MISMATCH"));
+			REQUIRE(headers.size() == 1);
+			REQUIRE(headers[0].sequence_no == 777);
+			REQUIRE(alloc.LiveBytes() == 0);
+		}
+	}
+}
+
+TEST_CASE("M2-6 & M5-7: ExchangeChannel rejects empty frames, wakes producers on FinishProducer, and reserves outside "
+          "mutex",
+          "[duckskein][exchange][hardening]") {
+	DuckDB db(nullptr);
+	auto &bm = BufferManager::GetBufferManager(*db.instance);
+	const idx_t baseline_used = bm.GetUsedMemory();
+
+	auto chunk = MakeSimpleChunk(1, 8);
+	const auto frame = DataChunkWireCodec::EncodeChunk(*chunk, 1, 0, 0, optional_idx(), false);
+
+	// M2-6(b): 0-byte frame rejected immediately with EMPTY_EXCHANGE_FRAME.
+	ExchangeChannel ch(frame.size(), &bm);
+	REQUIRE(!ch.IsProducerFinished());
+	REQUIRE_THROWS_WITH(ch.PushFrame({}, InterruptState()),
+	                    Catch::Contains("DuckSkein EXCHANGE_FAILED:") && Catch::Contains("EMPTY_EXCHANGE_FRAME"));
+	REQUIRE(ch.InFlightBytes() == 0);
+
+	// Credit-blocked producer is woken immediately by FinishProducer() (M5-7).
+	REQUIRE(ch.PushFrame(frame, InterruptState()) == PushStatus::ACCEPTED);
+	auto prod_task = make_shared_ptr<CountingRescheduleTask>();
+	InterruptState prod_int {weak_ptr<Task>(prod_task)};
+	REQUIRE(ch.PushFrame(frame, prod_int) == PushStatus::BLOCKED);
+	REQUIRE(prod_task->reschedule_calls.load() == 0);
+
+	ch.FinishProducer();
+	REQUIRE(ch.IsProducerFinished());
+	REQUIRE(prod_task->reschedule_calls.load() == 1);
+	REQUIRE(ch.PushFrame(frame, InterruptState()) == PushStatus::CLOSED);
+
+	// Drain remaining frame and verify zero leaked BufferManager memory.
+	DataChunk out;
+	DataChunkFrameHeader hdr;
+	REQUIRE(ch.PopChunk(Allocator::DefaultAllocator(), out, hdr, InterruptState()) == PopStatus::CHUNK);
+	REQUIRE(ch.PopChunk(Allocator::DefaultAllocator(), out, hdr, InterruptState()) == PopStatus::FINISHED);
+	REQUIRE(ch.InFlightBytes() == 0);
+	REQUIRE(bm.GetUsedMemory() == baseline_used);
+
+	// BufferManager precheck paths (CREDIT_VIOLATION, FAILED, CLOSED) never leak reservations.
+	{
+		ExchangeChannel small_ch(16, &bm);
+		REQUIRE_THROWS_WITH(small_ch.PushFrame(frame, InterruptState()), Catch::Contains("CREDIT_VIOLATION"));
+		small_ch.Fail("forced fail");
+		REQUIRE(small_ch.PushFrame(frame, InterruptState()) == PushStatus::FAILED);
+		REQUIRE(bm.GetUsedMemory() == baseline_used);
+	}
+
+	// Concurrent producers contending on tight 1-frame credit with BufferManager attached release rolled-back
+	// reservations cleanly outside mutex.
+	{
+		ExchangeChannel tight_ch(frame.size(), &bm);
+		constexpr idx_t PER_PRODUCER = 8;
+		auto run_producer = [&]() {
+			for (idx_t i = 0; i < PER_PRODUCER; i++) {
+				while (true) {
+					auto sig = make_shared_ptr<InterruptDoneSignalState>();
+					InterruptState prod_state(sig);
+					const auto st = tight_ch.PushFrame(frame, prod_state);
+					if (st == PushStatus::ACCEPTED) {
+						break;
+					}
+					REQUIRE(st == PushStatus::BLOCKED);
+					sig->Await();
+				}
+			}
+		};
+		std::thread p1(run_producer);
+		std::thread p2(run_producer);
+
+		idx_t popped = 0;
+		DataChunk pop_chunk;
+		DataChunkFrameHeader pop_hdr;
+		while (popped < PER_PRODUCER * 2) {
+			auto sig = make_shared_ptr<InterruptDoneSignalState>();
+			InterruptState cons_state(sig);
+			const auto st = tight_ch.PopChunk(Allocator::DefaultAllocator(), pop_chunk, pop_hdr, cons_state);
+			if (st == PopStatus::CHUNK) {
+				popped++;
+			} else {
+				REQUIRE(st == PopStatus::BLOCKED);
+				sig->Await();
+			}
+		}
+		p1.join();
+		p2.join();
+		tight_ch.Close();
+		REQUIRE(popped == PER_PRODUCER * 2);
+		REQUIRE(tight_ch.InFlightBytes() == 0);
+		REQUIRE(bm.GetUsedMemory() == baseline_used);
+	}
+}
+
+TEST_CASE("M2-7, M2-8, M2-9, M2-11, M2-15: WorkerQueryDriverPool admission retry, bounded cache, metadata digest, "
+          "key collision resistance, and trailing plan bytes",
+          "[duckskein][runtime][worker_pool][hardening]") {
+	DuckDB db(nullptr);
+	Connection plan_con(db);
+	Connection wcon1(db);
+	Connection wcon2(db);
+	Connection wcon3(db);
+
+	auto plan_a = EncodeSqlPlan(plan_con, "SELECT i FROM range(4) r(i)", "plan_a");
+	auto plan_b = EncodeSqlPlan(plan_con, "SELECT i * 10 AS v FROM range(4) r(i)", "plan_b");
+	const string digest_a =
+	    WorkerQueryDriverPool::ComputePipelineGraphDigest(*plan_con.context, plan_a.bytes, plan_a.metadata, true);
+	const string digest_b =
+	    WorkerQueryDriverPool::ComputePipelineGraphDigest(*plan_con.context, plan_b.bytes, plan_b.metadata, true);
+
+	SECTION("M2-15: trailing plan bytes rejected, MakeExecutionKey collision-free, and metadata included in digest") {
+		auto trailing_plan = plan_a.bytes;
+		trailing_plan.push_back(data_t(0xAA));
+		REQUIRE_THROWS_WITH(
+		    WorkerQueryDriverPool::ComputePipelineGraphDigest(*plan_con.context, trailing_plan, plan_a.metadata, true),
+		    Catch::Contains("STRICT_DESERIALIZATION_REJECTED") && Catch::Contains("TRAILING_PLAN_BYTES"));
+
+		WorkerQueryDriverPool pool(4);
+		REQUIRE_THROWS_WITH(
+		    pool.ExecuteWorkerPlan(*wcon1.context, "q_trail", "s1", trailing_plan, plan_a.metadata, digest_a, true),
+		    Catch::Contains("STRICT_DESERIALIZATION_REJECTED") && Catch::Contains("TRAILING_PLAN_BYTES"));
+
+		// Length-prefixed execution keys prevent separator collisions on '\x1f' and ':'.
+		const string key_ab = string("a") + '\x1f' + "b";
+		const string key_bc = string("b") + '\x1f' + "c";
+		const auto r1 =
+		    pool.ExecuteWorkerPlan(*wcon1.context, key_ab, "c", plan_a.bytes, plan_a.metadata, digest_a, true);
+		const auto r2 =
+		    pool.ExecuteWorkerPlan(*wcon1.context, "a", key_bc, plan_b.bytes, plan_b.metadata, digest_b, true);
+		const auto r3 =
+		    pool.ExecuteWorkerPlan(*wcon1.context, "a:b", "c", plan_a.bytes, plan_a.metadata, digest_a, true);
+		const auto r4 =
+		    pool.ExecuteWorkerPlan(*wcon1.context, "a", "b:c", plan_b.bytes, plan_b.metadata, digest_b, true);
+		REQUIRE(r1.succeeded);
+		REQUIRE(r2.succeeded);
+		REQUIRE(r3.succeeded);
+		REQUIRE(r4.succeeded);
+		REQUIRE(!r2.deduplicated_replay);
+		REQUIRE(!r4.deduplicated_replay);
+
+		// Mutating PhysicalPlanStartMetadata fields changes request_digest and triggers START_IDEMPOTENCY_CONFLICT.
+		auto rich_meta = plan_a.metadata;
+		rich_meta.properties.read_databases[Identifier("memory")] = {42, optional_idx(7)};
+		rich_meta.properties.read_databases[Identifier("temp")] = {43, optional_idx()};
+		DatabaseModificationType all_mods(
+		    DatabaseModificationType::INSERT_DATA | DatabaseModificationType::DELETE_DATA |
+		    DatabaseModificationType::UPDATE_DATA | DatabaseModificationType::ALTER_TABLE |
+		    DatabaseModificationType::CREATE_CATALOG_ENTRY | DatabaseModificationType::DROP_CATALOG_ENTRY |
+		    DatabaseModificationType::SEQUENCE | DatabaseModificationType::CREATE_INDEX);
+		rich_meta.properties.modified_databases[Identifier("memory")] = {{99, optional_idx(3)}, all_mods};
+		const auto base_res =
+		    pool.ExecuteWorkerPlan(*wcon1.context, "q_meta", "s1", plan_a.bytes, rich_meta, digest_a, true);
+		REQUIRE(base_res.succeeded);
+
+		auto diff_collector = rich_meta;
+		diff_collector.collector_mode = PhysicalPlanCollectorMode::DEFAULT_BATCH_ORDERED;
+		REQUIRE_THROWS_WITH(
+		    pool.ExecuteWorkerPlan(*wcon1.context, "q_meta", "s1", plan_a.bytes, diff_collector, digest_a, true),
+		    Catch::Contains("START_IDEMPOTENCY_CONFLICT"));
+
+		auto diff_stmt = rich_meta;
+		diff_stmt.statement_type = StatementType::INSERT_STATEMENT;
+		REQUIRE_THROWS_WITH(
+		    pool.ExecuteWorkerPlan(*wcon1.context, "q_meta", "s1", plan_a.bytes, diff_stmt, digest_a, true),
+		    Catch::Contains("START_IDEMPOTENCY_CONFLICT"));
+
+		auto diff_name = rich_meta;
+		diff_name.names = {"renamed_col"};
+		REQUIRE_THROWS_WITH(
+		    pool.ExecuteWorkerPlan(*wcon1.context, "q_meta", "s1", plan_a.bytes, diff_name, digest_a, true),
+		    Catch::Contains("START_IDEMPOTENCY_CONFLICT"));
+
+		auto diff_type = rich_meta;
+		diff_type.types = {LogicalType::INTEGER};
+		REQUIRE_THROWS_WITH(
+		    pool.ExecuteWorkerPlan(*wcon1.context, "q_meta", "s1", plan_a.bytes, diff_type, digest_a, true),
+		    Catch::Contains("START_IDEMPOTENCY_CONFLICT"));
+
+		auto diff_props = rich_meta;
+		diff_props.properties.parameter_count = 3;
+		REQUIRE_THROWS_WITH(
+		    pool.ExecuteWorkerPlan(*wcon1.context, "q_meta", "s1", plan_a.bytes, diff_props, digest_a, true),
+		    Catch::Contains("START_IDEMPOTENCY_CONFLICT"));
+
+		auto diff_mods = rich_meta;
+		diff_mods.properties.modified_databases[Identifier("memory")].modifications =
+		    DatabaseModificationType(DatabaseModificationType::INSERT_DATA);
+		REQUIRE_THROWS_WITH(
+		    pool.ExecuteWorkerPlan(*wcon1.context, "q_meta", "s1", plan_a.bytes, diff_mods, digest_a, true),
+		    Catch::Contains("START_IDEMPOTENCY_CONFLICT"));
+	}
+
+	SECTION("M2-7 & M2-11: transient WORKER_QUERY_LIMIT is not permanently cached and UINT64_MAX wait is safe") {
+		WorkerQueryDriverPool tight_pool(1, 0);
+		auto barrier = make_shared_ptr<CheckpointBarrierState>();
+		wcon1.context->registered_state->Insert("m2_7_barrier", barrier);
+
+		std::thread holder([&]() {
+			const auto res =
+			    tight_pool.ExecuteWorkerPlan(*wcon1.context, "q_hold", "s1", plan_a.bytes, plan_a.metadata, digest_a);
+			REQUIRE(res.succeeded);
+		});
+		barrier->WaitUntilEntered();
+
+		REQUIRE_THROWS_WITH(
+		    tight_pool.ExecuteWorkerPlan(*wcon2.context, "q_retryable", "s1", plan_a.bytes, plan_a.metadata, digest_a),
+		    Catch::Contains("WORKER_QUERY_LIMIT"));
+
+		barrier->Release();
+		holder.join();
+		wcon1.context->registered_state->Remove("m2_7_barrier");
+
+		// Retrying the exact same (query_id, worker_session_id) after drain succeeds cleanly!
+		const auto retried =
+		    tight_pool.ExecuteWorkerPlan(*wcon2.context, "q_retryable", "s1", plan_a.bytes, plan_a.metadata, digest_a);
+		REQUIRE(retried.succeeded);
+		REQUIRE(!retried.deduplicated_replay);
+
+		// M2-11: UINT64_MAX admission_wait_ms clamps safely without int64_t overflow UB.
+		WorkerQueryDriverPool max_wait_pool(1, NumericLimits<uint64_t>::Maximum());
+		auto max_barrier = make_shared_ptr<CheckpointBarrierState>();
+		wcon1.context->registered_state->Insert("m2_11_barrier", max_barrier);
+
+		std::thread t_hold([&]() {
+			const auto res = max_wait_pool.ExecuteWorkerPlan(*wcon1.context, "q_max_1", "s1", plan_a.bytes,
+			                                                 plan_a.metadata, digest_a);
+			REQUIRE(res.succeeded);
+		});
+		max_barrier->WaitUntilEntered();
+
+		WorkerPlanExecutionResult t_wait_res;
+		std::thread t_wait([&]() {
+			t_wait_res = max_wait_pool.ExecuteWorkerPlan(*wcon2.context, "q_max_2", "s1", plan_a.bytes, plan_a.metadata,
+			                                             digest_a);
+		});
+		while (max_wait_pool.QueuedWaiters() == 0) {
+			std::this_thread::yield();
+		}
+		max_barrier->Release();
+		t_hold.join();
+		t_wait.join();
+		wcon1.context->registered_state->Remove("m2_11_barrier");
+		REQUIRE(t_wait_res.succeeded);
+	}
+
+	SECTION("M2-9: bounded FIFO completed cache, EvictExecution, and zero-cache mode") {
+		WorkerQueryDriverPool bounded_pool(2, 0, 2);
+		REQUIRE(bounded_pool.ExecuteWorkerPlan(*wcon1.context, "q1", "s1", plan_a.bytes, plan_a.metadata, digest_a)
+		            .succeeded);
+		REQUIRE(bounded_pool.ExecuteWorkerPlan(*wcon1.context, "q2", "s1", plan_a.bytes, plan_a.metadata, digest_a)
+		            .succeeded);
+		REQUIRE(bounded_pool.ExecuteWorkerPlan(*wcon1.context, "q3", "s1", plan_a.bytes, plan_a.metadata, digest_a)
+		            .succeeded);
+		REQUIRE(bounded_pool.CachedExecutionCount() == 2);
+		REQUIRE(bounded_pool.TotalExecutorsCreated() == 3);
+
+		// q2 and q3 remain cached; q1 was FIFO-evicted and re-executes fresh.
+		REQUIRE(bounded_pool.ExecuteWorkerPlan(*wcon1.context, "q2", "s1", plan_a.bytes, plan_a.metadata, digest_a)
+		            .deduplicated_replay);
+		REQUIRE(bounded_pool.TotalExecutorsCreated() == 3);
+
+		const auto q1_reexec =
+		    bounded_pool.ExecuteWorkerPlan(*wcon1.context, "q1", "s1", plan_a.bytes, plan_a.metadata, digest_a);
+		REQUIRE(!q1_reexec.deduplicated_replay);
+		REQUIRE(bounded_pool.TotalExecutorsCreated() == 4);
+		REQUIRE(bounded_pool.CachedExecutionCount() == 2);
+
+		// EvictExecution: false on missing, true on completed, false while active.
+		REQUIRE(!bounded_pool.EvictExecution("nonexistent", "s1"));
+		REQUIRE(bounded_pool.EvictExecution("q1", "s1"));
+		REQUIRE(bounded_pool.CachedExecutionCount() == 1);
+
+		auto active_barrier = make_shared_ptr<CheckpointBarrierState>();
+		wcon1.context->registered_state->Insert("evict_barrier", active_barrier);
+		std::thread active_t([&]() {
+			REQUIRE(
+			    bounded_pool.ExecuteWorkerPlan(*wcon1.context, "q_live", "s1", plan_a.bytes, plan_a.metadata, digest_a)
+			        .succeeded);
+		});
+		active_barrier->WaitUntilEntered();
+		REQUIRE(!bounded_pool.EvictExecution("q_live", "s1"));
+		active_barrier->Release();
+		active_t.join();
+		wcon1.context->registered_state->Remove("evict_barrier");
+		REQUIRE(bounded_pool.EvictExecution("q_live", "s1"));
+
+		// Zero-cache mode (max_cached_completed == 0): unshared single run caches nothing; in-flight duplicate still
+		// receives the deduplicated result cleanly.
+		WorkerQueryDriverPool zero_cache_pool(2, 0, 0);
+		const auto single_res =
+		    zero_cache_pool.ExecuteWorkerPlan(*wcon1.context, "q_zc_1", "s1", plan_a.bytes, plan_a.metadata, digest_a);
+		REQUIRE(single_res.succeeded);
+		REQUIRE(zero_cache_pool.CachedExecutionCount() == 0);
+
+		auto zc_barrier = make_shared_ptr<CheckpointBarrierState>();
+		wcon1.context->registered_state->Insert("zc_barrier", zc_barrier);
+		WorkerPlanExecutionResult zc_first;
+		WorkerPlanExecutionResult zc_dup;
+		std::thread zc_t1([&]() {
+			zc_first = zero_cache_pool.ExecuteWorkerPlan(*wcon1.context, "q_zc_dup", "s1", plan_a.bytes,
+			                                             plan_a.metadata, digest_a);
+		});
+		zc_barrier->WaitUntilEntered();
+		std::thread zc_t2([&]() {
+			zc_dup = zero_cache_pool.ExecuteWorkerPlan(*wcon2.context, "q_zc_dup", "s1", plan_a.bytes, plan_a.metadata,
+			                                           digest_a);
+		});
+		while (zero_cache_pool.DuplicateWaiters() == 0) {
+			std::this_thread::yield();
+		}
+		zc_barrier->Release();
+		zc_t1.join();
+		zc_t2.join();
+		wcon1.context->registered_state->Remove("zc_barrier");
+		REQUIRE(zc_first.succeeded);
+		REQUIRE(zc_dup.succeeded);
+		REQUIRE(zc_dup.deduplicated_replay);
+		REQUIRE(zero_cache_pool.CachedExecutionCount() == 0);
+	}
+}
+
+TEST_CASE("M2-10 & M2-14: QueryRegistry bounded terminal retention, O(active) snapshots, immutable query_id, and "
+          "atomic owner-loss cancellation",
+          "[duckskein][runtime][hardening]") {
+	QueryRegistry reg(2);
+
+	auto make_rec = [](const string &qid, const string &state, uint64_t ts) {
+		QueryRuntimeRecord r;
+		r.query_id = qid;
+		r.role = "WORKER";
+		r.state = state;
+		r.started_at_ms = ts;
+		return r;
+	};
+
+	reg.RegisterQuery(make_rec("q1", "RUNNING", 10));
+	reg.RegisterQuery(make_rec("q2", "RUNNING", 20));
+	reg.RegisterQuery(make_rec("q3", "RUNNING", 30));
+	reg.RegisterQuery(make_rec("q4", "RUNNING", 40));
+	REQUIRE(reg.TotalRecordCount() == 4);
+
+	// M2-14: UpdateQuery rejects query_id mutation and restores the original key.
+	REQUIRE_THROWS_WITH(reg.UpdateQuery("q1", [](QueryRuntimeRecord &r) { r.query_id = "hijacked"; }),
+	                    Catch::Contains("IMMUTABLE_QUERY_ID"));
+	reg.UpdateQuery("q1", [](QueryRuntimeRecord &r) { REQUIRE(r.query_id == "q1"); });
+
+	// M2-10: Finishing q1, q2, q3 evicts oldest terminal record (q1), keeping 1 active (q4) + 2 terminal (q2, q3).
+	reg.FinishQuery("q1", "FINISHED");
+	reg.FinishQuery("q2", "FAILED", "boom");
+	reg.FinishQuery("q3", "FINISHED");
+	REQUIRE(reg.TotalRecordCount() == 3);
+	REQUIRE_THROWS_WITH(reg.CancelQuery("q1"), Catch::Contains("UNKNOWN_QUERY"));
+	REQUIRE_THROWS_WITH(reg.CancelQuery("q2"), Catch::Contains("QUERY_ALREADY_FINISHED"));
+
+	const auto active_snap = reg.SnapshotActiveQueries();
+	REQUIRE(active_snap.size() == 1);
+	REQUIRE(active_snap[0].query_id == "q4");
+
+	// Directly registering a terminal record also honors bounded terminal eviction.
+	reg.RegisterQuery(make_rec("q_term", "FINISHED", 50));
+	REQUIRE(reg.TotalRecordCount() == 3);
+	REQUIRE_THROWS_WITH(reg.CancelQuery("q2"), Catch::Contains("UNKNOWN_QUERY"));
+
+	// UpdateQuery state transitions synchronize active_ids cleanly.
+	reg.UpdateQuery("q4", [](QueryRuntimeRecord &r) { r.state = "FINISHED"; });
+	REQUIRE(reg.SnapshotActiveQueries().empty());
+	reg.UpdateQuery("q4", [](QueryRuntimeRecord &r) { r.state = "RUNNING"; });
+	REQUIRE(reg.SnapshotActiveQueries().size() == 1);
+
+	// M2-14: Atomic TryMarkOwnerLossAndCancel & TriggerOwnerLossIfExpired never corrupt terminal/cancelling records
+	// or throw QUERY_ALREADY_FINISHED.
+	atomic<uint64_t> owner_cancels {0};
+	QueryRuntimeRecord live = make_rec("q_owner", "RUNNING", 100);
+	live.cancel_callback = [&]() {
+		owner_cancels++;
+	};
+	reg.RegisterQuery(std::move(live));
+
+	REQUIRE(TriggerOwnerLossIfExpired(reg, "q_owner", 1000, 12000, 10000));
+	REQUIRE(owner_cancels.load() == 1);
+	// Repeated trigger on already-CANCELLING query returns false without re-invoking callback or mutating error.
+	REQUIRE(!TriggerOwnerLossIfExpired(reg, "q_owner", 1000, 15000, 10000));
+	REQUIRE(owner_cancels.load() == 1);
+
+	// Already FINISHED query: returns false without throwing and preserves primary_error untouched.
+	QueryRuntimeRecord done = make_rec("q_done", "RUNNING", 101);
+	reg.RegisterQuery(std::move(done));
+	reg.FinishQuery("q_done", "FAILED", "original_error");
+	REQUIRE(!TriggerOwnerLossIfExpired(reg, "q_done", 1000, 20000, 10000));
+	reg.UpdateQuery("q_done", [](QueryRuntimeRecord &r) { REQUIRE(r.primary_error == "original_error"); });
+
+	// Unknown / evicted query_id returns false cleanly without throwing.
+	REQUIRE(!TriggerOwnerLossIfExpired(reg, "q_does_not_exist", 1000, 20000, 10000));
+}
+
+TEST_CASE("M2-11, M2-12, M2-13: SpeculativeRaceCoordinator exception safety, UINT64_MAX timeout clamp, and atomic "
+          "TryArmDistributedBranch",
+          "[duckskein][runtime][race][hardening]") {
+	// M2-13: TryArmDistributedBranch atomically rejects already-decided latches without invoking cancel_cb.
+	{
+		QueryCompletionLatch latch;
+		atomic<uint64_t> dist_cancel_calls {0};
+		REQUIRE(latch.TryArmDistributedBranch([&]() { dist_cancel_calls++; }));
+		REQUIRE(latch.TryClaimWinner(RaceBranch::LOCAL));
+		REQUIRE(dist_cancel_calls.load() == 1);
+
+		atomic<uint64_t> late_arm_calls {0};
+		REQUIRE(!latch.TryArmDistributedBranch([&]() { late_arm_calls++; }));
+		REQUIRE(late_arm_calls.load() == 0);
+
+		QueryCompletionLatch cancelled_latch;
+		REQUIRE(cancelled_latch.TryCancel());
+		REQUIRE(!cancelled_latch.TryArmDistributedBranch([&]() { late_arm_calls++; }));
+		REQUIRE(late_arm_calls.load() == 0);
+	}
+
+	// M2-11: UINT64_MAX race_delay_ms clamps safely without signed steady_clock overflow UB.
+	{
+		const auto res = SpeculativeRaceCoordinator::RunRace(
+		    NumericLimits<uint64_t>::Maximum(), []() { return RaceBranchOutcome {true, "fast_ok", ""}; },
+		    []() { return RaceBranchOutcome {true, "unused_dist", ""}; }, nullptr, nullptr);
+		REQUIRE(res.winner == CompletionState::LOCAL_WON);
+		REQUIRE(!res.distributed_launched);
+		REQUIRE(res.winner_payload == "fast_ok");
+	}
+
+	// M2-12: Exceptions thrown by local_fn / distributed_fn (std::exception and non-std::exception) never terminate.
+	{
+		const auto r_local_std = SpeculativeRaceCoordinator::RunRace(
+		    0, []() -> RaceBranchOutcome { throw std::runtime_error("local std boom"); }, nullptr, nullptr, nullptr);
+		REQUIRE(r_local_std.winner == CompletionState::PENDING);
+		REQUIRE(r_local_std.error_message == "local std boom");
+
+		const auto r_local_unknown =
+		    SpeculativeRaceCoordinator::RunRace(0, []() -> RaceBranchOutcome { throw 42; }, nullptr, nullptr, nullptr);
+		REQUIRE(r_local_unknown.winner == CompletionState::PENDING);
+		REQUIRE(StringUtil::Contains(r_local_unknown.error_message, "Unknown exception"));
+
+		// Threaded race: local throws std::exception while distributed wins cleanly.
+		std::function<void()> fire_delay;
+		std::mutex mu;
+		std::condition_variable cv;
+		bool dist_started = false;
+		const auto r_dist_wins_after_local_throw = SpeculativeRaceCoordinator::RunRace(
+		    60000,
+		    [&]() -> RaceBranchOutcome {
+			    fire_delay();
+			    std::unique_lock<std::mutex> lk(mu);
+			    cv.wait(lk, [&]() { return dist_started; });
+			    throw std::runtime_error("local thread boom");
+		    },
+		    [&]() {
+			    {
+				    std::lock_guard<std::mutex> lk(mu);
+				    dist_started = true;
+			    }
+			    cv.notify_all();
+			    return RaceBranchOutcome {true, "dist_saved_day", ""};
+		    },
+		    nullptr, nullptr, nullptr, [&](std::function<void()> trigger) { fire_delay = std::move(trigger); });
+		REQUIRE(r_dist_wins_after_local_throw.winner == CompletionState::DISTRIBUTED_WON);
+		REQUIRE(r_dist_wins_after_local_throw.distributed_launched);
+		REQUIRE(r_dist_wins_after_local_throw.winner_payload == "dist_saved_day");
+
+		// Threaded race: distributed throws non-std::exception while local fails.
+		std::function<void()> fire_delay2;
+		bool dist_started2 = false;
+		const auto r_both_throw = SpeculativeRaceCoordinator::RunRace(
+		    60000,
+		    [&]() -> RaceBranchOutcome {
+			    fire_delay2();
+			    std::unique_lock<std::mutex> lk(mu);
+			    cv.wait(lk, [&]() { return dist_started2; });
+			    return RaceBranchOutcome {false, "", ""};
+		    },
+		    [&]() -> RaceBranchOutcome {
+			    {
+				    std::lock_guard<std::mutex> lk(mu);
+				    dist_started2 = true;
+			    }
+			    cv.notify_all();
+			    throw 99;
+		    },
+		    nullptr, nullptr, nullptr, [&](std::function<void()> trigger) { fire_delay2 = std::move(trigger); });
+		REQUIRE(r_both_throw.winner == CompletionState::PENDING);
+		REQUIRE(r_both_throw.distributed_launched);
+		REQUIRE(StringUtil::Contains(r_both_throw.error_message, "Unknown exception"));
+	}
 }

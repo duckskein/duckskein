@@ -11,6 +11,7 @@
 #include "duckskein/network/tcp_transport.hpp"
 
 #include <atomic>
+#include <condition_variable>
 #include <functional>
 #include <mutex>
 #include <thread>
@@ -288,7 +289,10 @@ struct WorkerRpcHandlers {
 // Multi-threaded TCP/mTLS RPC server serving persistent control and native DataChunk exchange connections.
 class WorkerRpcServer {
 public:
-	WorkerRpcServer(unique_ptr<TcpListener> listener_p, WorkerRpcHandlers handlers_p);
+	static constexpr idx_t DEFAULT_MAX_CONCURRENT_CONNECTIONS = 128;
+
+	WorkerRpcServer(unique_ptr<TcpListener> listener_p, WorkerRpcHandlers handlers_p,
+	                idx_t max_concurrent_connections_p = DEFAULT_MAX_CONCURRENT_CONNECTIONS);
 	~WorkerRpcServer();
 
 	WorkerRpcServer(const WorkerRpcServer &) = delete;
@@ -300,6 +304,8 @@ public:
 	const NormalizedEndpoint &BoundEndpoint() const;
 	TlsMode ActiveTlsMode() const;
 	uint64_t HandledRequests() const;
+	uint64_t RejectedConnections() const;
+	idx_t MaxConcurrentConnections() const;
 	idx_t TrackedConnectionThreadCount() const;
 	// Returns true iff the calling thread is one of this server's active connection worker threads.
 	bool IsCurrentThreadConnectionWorker() const;
@@ -311,18 +317,26 @@ private:
 	};
 
 	void AcceptLoop();
-	void ReapFinishedConnections();
+	void ReapLoop();
+	void ExtractFinishedWorkersLocked(vector<std::thread> &out_workers);
+	void NotifyConnectionFinished();
 	void HandleConnection(unique_ptr<TcpStream> stream, shared_ptr<std::atomic<bool>> finished);
 	void DispatchFrame(TcpStream &stream, const RpcFrame &frame);
 
 	unique_ptr<TcpListener> listener;
 	WorkerRpcHandlers handlers;
+	idx_t max_concurrent_connections = DEFAULT_MAX_CONCURRENT_CONNECTIONS;
 	std::atomic<bool> started {false};
 	std::atomic<bool> stopping {false};
 	std::atomic<uint64_t> handled_requests {0};
+	std::atomic<uint64_t> rejected_connections {0};
 	std::thread accept_thread;
+	std::thread reaper_thread;
 
 	mutable std::mutex conn_mutex;
+	std::condition_variable stop_cv;
+	std::condition_variable reap_cv;
+	bool has_finished_connections = false;
 	vector<ConnectionThreadSlot> connection_threads;
 };
 
@@ -390,6 +404,8 @@ public:
 
 	static WorkerConnectionPoolStats GetConnectionPoolStats();
 	static void ClearConnectionPool();
+	// Caps outbound TCP connect + mTLS handshake timeout independently from long-running RPC execution timeouts.
+	static uint32_t EffectiveConnectTimeoutMs(uint32_t rpc_timeout_ms);
 };
 
 } // namespace duckskein

@@ -89,10 +89,11 @@ void WriteCoordinator::RecordWriteOutcome(connection_t connection_id, const Writ
 	}
 	WriteOutcomeRecord sanitized = record;
 	sanitized.safe_error_message = SanitizeErrorMessage(record.safe_error_message);
-	const uint64_t seq = AllocateOutcomeSequence();
+	uint64_t seq = 0;
 
 	{
 		lock_guard<mutex> guard(lock);
+		seq = AllocateOutcomeSequence();
 		last_outcome_by_connection[connection_id] = SequencedWriteOutcome {seq, sanitized};
 		if (!sanitized.write_request_id.empty()) {
 			records_by_request_id[sanitized.write_request_id] = std::move(sanitized);
@@ -161,16 +162,47 @@ WriteOutcomeRecord WriteCoordinator::ResolveWrite(const string &write_request_id
 			resolver = FindMatchingResolverLocked(fallback_target);
 		} else {
 			resolver = FindMatchingResolverLocked(write_request_id);
-			if (!resolver && !resolvers.empty()) {
-				probed_resolvers.reserve(resolvers.size());
-				for (const auto &entry : resolvers) {
-					probed_resolvers.emplace_back(entry.first, entry.second);
+		}
+		if (!resolver && !resolvers.empty()) {
+			// When no exact prefix matches (e.g., Seam #13 recorded db name "lakehouse" while resolvers were
+			// registered per table "lakehouse.orders"), prioritize child-scoped resolvers before remaining ones.
+			const string dot_prefix = fallback_target.empty() ? string() : (fallback_target + ".");
+			const string slash_prefix = fallback_target.empty() ? string() : (fallback_target + "/");
+			vector<std::pair<string, write_outcome_resolver_t>> preferred;
+			vector<std::pair<string, write_outcome_resolver_t>> others;
+			for (const auto &entry : resolvers) {
+				if (!fallback_target.empty() && (StringUtil::StartsWith(entry.first, dot_prefix) ||
+				                                 StringUtil::StartsWith(entry.first, slash_prefix))) {
+					preferred.emplace_back(entry.first, entry.second);
+				} else {
+					others.emplace_back(entry.first, entry.second);
 				}
-				std::sort(probed_resolvers.begin(), probed_resolvers.end(),
-				          [](const auto &a, const auto &b) { return a.first < b.first; });
+			}
+			auto by_key = [](const auto &a, const auto &b) {
+				return a.first < b.first;
+			};
+			std::sort(preferred.begin(), preferred.end(), by_key);
+			std::sort(others.begin(), others.end(), by_key);
+			probed_resolvers.reserve(preferred.size() + others.size());
+			for (auto &entry : preferred) {
+				probed_resolvers.push_back(std::move(entry));
+			}
+			for (auto &entry : others) {
+				probed_resolvers.push_back(std::move(entry));
 			}
 		}
 	}
+
+	auto cache_terminal_if_not_terminal = [&](const WriteOutcomeRecord &resolved) {
+		if (!resolved.terminal) {
+			return;
+		}
+		lock_guard<mutex> guard(lock);
+		const auto it = records_by_request_id.find(write_request_id);
+		if (it == records_by_request_id.end() || !it->second.terminal) {
+			records_by_request_id[write_request_id] = resolved;
+		}
+	};
 
 	if (resolver) {
 		// Invoke resolver outside lock to prevent lock inversion if the provider callback re-enters.
@@ -182,12 +214,16 @@ WriteOutcomeRecord WriteCoordinator::ResolveWrite(const string &write_request_id
 			resolved.target = fallback_target;
 		}
 		resolved.safe_error_message = SanitizeErrorMessage(resolved.safe_error_message);
+		cache_terminal_if_not_terminal(resolved);
 		return resolved;
 	}
 
 	if (!probed_resolvers.empty()) {
-		bool any_succeeded = false;
-		WriteOutcomeRecord not_committed_fallback;
+		bool has_unknown = false;
+		WriteOutcomeRecord first_unknown;
+		bool has_not_committed = false;
+		WriteOutcomeRecord first_not_committed;
+
 		for (const auto &entry : probed_resolvers) {
 			WriteOutcomeRecord candidate;
 			try {
@@ -202,18 +238,29 @@ WriteOutcomeRecord WriteCoordinator::ResolveWrite(const string &write_request_id
 				candidate.target = entry.first;
 			}
 			candidate.safe_error_message = SanitizeErrorMessage(candidate.safe_error_message);
-			if (candidate.outcome == WriteOutcomeState::COMMITTED || candidate.outcome == WriteOutcomeState::UNKNOWN) {
-				lock_guard<mutex> guard(lock);
-				records_by_request_id[write_request_id] = candidate;
+
+			if (candidate.outcome == WriteOutcomeState::COMMITTED) {
+				cache_terminal_if_not_terminal(candidate);
 				return candidate;
 			}
-			if (!any_succeeded) {
-				not_committed_fallback = std::move(candidate);
-				any_succeeded = true;
+			if (candidate.outcome == WriteOutcomeState::UNKNOWN) {
+				if (!has_unknown) {
+					first_unknown = std::move(candidate);
+					has_unknown = true;
+				}
+				continue;
+			}
+			if (!has_not_committed) {
+				first_not_committed = std::move(candidate);
+				has_not_committed = true;
 			}
 		}
-		if (any_succeeded) {
-			return not_committed_fallback;
+		if (has_unknown) {
+			// Do not pin records_by_request_id[id].target on a non-terminal UNKNOWN so later calls still probe all.
+			return first_unknown;
+		}
+		if (has_not_committed) {
+			return first_not_committed;
 		}
 	}
 
@@ -254,21 +301,42 @@ string WriteCoordinator::SanitizeErrorMessage(const string &raw_message) {
 	const idx_t n = raw_message.size();
 
 	while (i < n) {
-		// Redact query parameters on URLs/signed URIs (e.g., https://...?, s3://...?).
+		// Redact URL userinfo credentials (scheme://user:pass@host) and signed query strings (scheme://...?...).
 		if (i + 3 <= n && raw_message[i] == ':' && raw_message[i + 1] == '/' && raw_message[i + 2] == '/') {
 			idx_t j = i + 3;
+			idx_t authority_end = string::npos;
+			idx_t at_pos = string::npos;
 			idx_t query_pos = string::npos;
 			while (j < n && !StringUtil::CharacterIsSpace(raw_message[j]) && raw_message[j] != '"' &&
 			       raw_message[j] != '\'' && raw_message[j] != ')' && raw_message[j] != ']' && raw_message[j] != '}' &&
 			       raw_message[j] != ',' && raw_message[j] != ';') {
-				if (raw_message[j] == '?' && query_pos == string::npos) {
+				const char ch = raw_message[j];
+				if (authority_end == string::npos) {
+					if (ch == '/' || ch == '?' || ch == '#') {
+						authority_end = j;
+					} else if (ch == '@') {
+						// Last '@' in the authority delimits userinfo per RFC 3986 (handles '@' in passwords).
+						at_pos = j;
+					}
+				}
+				if (ch == '?' && query_pos == string::npos) {
 					query_pos = j;
 				}
 				j++;
 			}
-			if (query_pos != string::npos) {
-				out.append(raw_message, i, query_pos - i + 1);
-				out.append("[REDACTED]");
+			if (at_pos != string::npos || query_pos != string::npos) {
+				out.append("://");
+				idx_t cursor = i + 3;
+				if (at_pos != string::npos) {
+					out.append("[REDACTED]@");
+					cursor = at_pos + 1;
+				}
+				if (query_pos != string::npos) {
+					out.append(raw_message, cursor, query_pos - cursor + 1);
+					out.append("[REDACTED]");
+				} else {
+					out.append(raw_message, cursor, j - cursor);
+				}
 				i = j;
 				continue;
 			}
@@ -304,14 +372,25 @@ string WriteCoordinator::SanitizeErrorMessage(const string &raw_message) {
 					continue;
 				}
 				idx_t j = i + klen;
-				while (j < n && (raw_message[j] == ' ' || raw_message[j] == '\t')) {
+				// Support JSON/single-quoted keys (e.g., {"aws_secret_access_key": "..."}, {'token': '...'}).
+				bool key_quoted = false;
+				if (i > 0 && (raw_message[i - 1] == '"' || raw_message[i - 1] == '\'')) {
+					if (j < n && raw_message[j] == raw_message[i - 1]) {
+						key_quoted = true;
+						j++;
+					}
+				}
+				auto is_key_ws = [key_quoted](char c) {
+					return c == ' ' || c == '\t' || (key_quoted && (c == '\r' || c == '\n'));
+				};
+				while (j < n && is_key_ws(raw_message[j])) {
 					j++;
 				}
 				if (j >= n || (raw_message[j] != '=' && raw_message[j] != ':')) {
 					continue;
 				}
 				j++;
-				while (j < n && (raw_message[j] == ' ' || raw_message[j] == '\t')) {
+				while (j < n && is_key_ws(raw_message[j])) {
 					j++;
 				}
 				out.append(raw_message, i, j - i);
@@ -319,6 +398,10 @@ string WriteCoordinator::SanitizeErrorMessage(const string &raw_message) {
 					const char quote = raw_message[j++];
 					out.push_back(quote);
 					while (j < n && raw_message[j] != quote) {
+						if (raw_message[j] == '\\' && j + 1 < n) {
+							j += 2;
+							continue;
+						}
 						j++;
 					}
 					out.append("[REDACTED]");

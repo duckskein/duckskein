@@ -1648,7 +1648,7 @@ index 23ddfcaba37..81d63b12066 100644
  
  	ScalarFunction list_fun({}, LogicalType::LIST(LogicalType::TEMPLATE("T")), RepeatListFunction);
 diff --git a/extension/core_functions/scalar/union/union_extract.cpp b/extension/core_functions/scalar/union/union_extract.cpp
-index 7edb6ecc9ed..85868265875 100644
+index 7edb6ecc9ed..498c6d2cb27 100644
 --- a/extension/core_functions/scalar/union/union_extract.cpp
 +++ b/extension/core_functions/scalar/union/union_extract.cpp
 @@ -1,5 +1,7 @@
@@ -1659,7 +1659,7 @@ index 7edb6ecc9ed..85868265875 100644
  #include "duckdb/common/string_util.hpp"
  #include "duckdb/execution/expression_executor.hpp"
  #include "duckdb/planner/expression/bound_function_expression.hpp"
-@@ -103,6 +105,25 @@ unique_ptr<FunctionData> UnionExtractBind(BindScalarFunctionInput &input) {
+@@ -103,6 +105,33 @@ unique_ptr<FunctionData> UnionExtractBind(BindScalarFunctionInput &input) {
  	return make_uniq<UnionExtractBindData>(key, key_index, return_type);
  }
  
@@ -1674,18 +1674,26 @@ index 7edb6ecc9ed..85868265875 100644
 +unique_ptr<FunctionData> UnionExtractDeserialize(Deserializer &deserializer, BoundScalarFunction &function) {
 +	auto key = deserializer.ReadProperty<string>(100, "key");
 +	auto index = deserializer.ReadProperty<idx_t>(101, "index");
++	if (function.GetArguments().empty()) {
++		throw SerializationException("union_extract requires at least one argument");
++	}
 +	auto &union_type = function.GetArguments()[0];
 +	if (union_type.id() != LogicalTypeId::UNION || index >= UnionType::GetMemberCount(union_type)) {
 +		throw SerializationException("union_extract extracts member %llu of %s", index, union_type.ToString());
 +	}
-+	function.SetReturnType(deserializer.Get<const LogicalType &>());
++	auto &return_type = deserializer.Get<const LogicalType &>();
++	if (UnionType::GetMemberType(union_type, index) != return_type) {
++		throw SerializationException("union_extract return type %s does not match union member type %s",
++		                             return_type.ToString(), UnionType::GetMemberType(union_type, index).ToString());
++	}
++	function.SetReturnType(return_type);
 +	return make_uniq<UnionExtractBindData>(Identifier(key), index, function.GetReturnType());
 +}
 +
  } // namespace
  
  ScalarFunction UnionExtractFun::GetFunction() {
-@@ -110,6 +131,8 @@ ScalarFunction UnionExtractFun::GetFunction() {
+@@ -110,6 +139,8 @@ ScalarFunction UnionExtractFun::GetFunction() {
  	ScalarFunction fun({}, LogicalType::ANY, UnionExtractFunction, UnionExtractBind, nullptr, nullptr);
  	fun.GetSignature().AddParameter("union", LogicalTypeId::UNION).AddParameter("tag", LogicalType::VARCHAR);
  	fun.SetResolveTypesCallback(UnionExtractResolveTypes);
@@ -2805,6 +2813,47 @@ index c1298e6cbb8..c617603696e 100644
  vector<PartitionStatistics> TableFunctionMultiFileWrapper::GetPartitionStats(ClientContext &context,
                                                                               GetPartitionStatsInput &input) {
  	vector<PartitionStatistics> result;
+diff --git a/src/common/serializer/binary_deserializer.cpp b/src/common/serializer/binary_deserializer.cpp
+index 3312a4b802a..e2959ca566e 100644
+--- a/src/common/serializer/binary_deserializer.cpp
++++ b/src/common/serializer/binary_deserializer.cpp
+@@ -29,6 +29,10 @@ void BinaryDeserializer::OnOptionalPropertyEnd(bool present) {
+ }
+ 
+ void BinaryDeserializer::OnObjectBegin() {
++	static constexpr idx_t MAX_DESERIALIZATION_NESTING_LEVEL = 512;
++	if (nesting_level >= MAX_DESERIALIZATION_NESTING_LEVEL) {
++		throw SerializationException("Failed to deserialize: maximum object nesting depth exceeded");
++	}
+ 	nesting_level++;
+ }
+ 
+@@ -118,9 +122,22 @@ string BinaryDeserializer::ReadString() {
+ 	if (len == 0) {
+ 		return string();
+ 	}
+-	auto buffer = make_unsafe_uniq_array_uninitialized<data_t>(len);
+-	ReadData(buffer.get(), len);
+-	return string(const_char_ptr_cast(buffer.get()), len);
++	static constexpr idx_t STRING_READ_CHUNK_SIZE = 65536;
++	if (len <= STRING_READ_CHUNK_SIZE) {
++		string result(len, '\0');
++		ReadData(data_ptr_cast(result.data()), len);
++		return result;
++	}
++	string result;
++	idx_t remaining = len;
++	data_t chunk[STRING_READ_CHUNK_SIZE];
++	while (remaining > 0) {
++		auto to_read = MinValue<idx_t>(remaining, STRING_READ_CHUNK_SIZE);
++		ReadData(chunk, to_read);
++		result.append(const_char_ptr_cast(chunk), to_read);
++		remaining -= to_read;
++	}
++	return result;
+ }
+ 
+ hugeint_t BinaryDeserializer::ReadHugeInt() {
 diff --git a/src/common/settings.json b/src/common/settings.json
 index c9ba3085ede..105e5736198 100644
 --- a/src/common/settings.json
@@ -3344,6 +3393,33 @@ index 2f1c27bef3a..f3868b7be75 100644
  //===--------------------------------------------------------------------===//
  // Sink
  //===--------------------------------------------------------------------===//
+diff --git a/src/execution/operator/projection/physical_pivot.cpp b/src/execution/operator/projection/physical_pivot.cpp
+index 86dc1bf44bb..f62cb4c0f0d 100644
+--- a/src/execution/operator/projection/physical_pivot.cpp
++++ b/src/execution/operator/projection/physical_pivot.cpp
+@@ -30,8 +30,20 @@ PhysicalPivot::PhysicalPivot(PhysicalPlan &physical_plan, vector<LogicalType> ty
+ 		Vector state_vector(Value::POINTER(CastPointerToValue(state.get())), count_t(1));
+ 		Vector result_vector(aggr_expr->GetReturnType());
+ 		AggregateFinalizeInputData aggr_input_data(aggr, physical_plan.ArenaRef());
+-		aggr.Function().GetStateFinalizeCallback()(state_vector, aggr_input_data, result_vector, 1, 0);
+-		empty_aggregates.push_back(result_vector.GetValue(0));
++		auto destroy_state = [&]() {
++			if (aggr.Function().HasStateDestructorCallback()) {
++				AggregateInputData destroy_input(aggr, physical_plan.ArenaRef());
++				aggr.Function().GetStateDestructorCallback()(state_vector, destroy_input, 1);
++			}
++		};
++		try {
++			aggr.Function().GetStateFinalizeCallback()(state_vector, aggr_input_data, result_vector, 1, 0);
++			empty_aggregates.push_back(result_vector.GetValue(0));
++		} catch (...) {
++			destroy_state();
++			throw;
++		}
++		destroy_state();
+ 	}
+ }
+ 
 diff --git a/src/execution/physical_plan/plan_asof_join.cpp b/src/execution/physical_plan/plan_asof_join.cpp
 index 5c2c0e0a1dd..13f4c1d7add 100644
 --- a/src/execution/physical_plan/plan_asof_join.cpp
@@ -3359,10 +3435,10 @@ index 5c2c0e0a1dd..13f4c1d7add 100644
  
 diff --git a/src/execution/physical_plan_codec.cpp b/src/execution/physical_plan_codec.cpp
 new file mode 100644
-index 00000000000..319f846793e
+index 00000000000..3ea33d20aa9
 --- /dev/null
 +++ b/src/execution/physical_plan_codec.cpp
-@@ -0,0 +1,2258 @@
+@@ -0,0 +1,2465 @@
 +#include "duckdb/execution/physical_plan_codec.hpp"
 +
 +#include "duckdb/common/error_data.hpp"
@@ -3642,8 +3718,10 @@ index 00000000000..319f846793e
 +		auto use_batch_index = definition.ReadProperty<bool>(103, "use_batch_index");
 +		auto buffer_mode = definition.ReadProperty<uint8_t>(104, "buffer_mode");
 +		auto consumer_count = definition.ReadProperty<idx_t>(105, "consumer_count");
++		static constexpr idx_t MAX_DESERIALIZED_EXCHANGE_CONSUMERS = 65536;
 +		if (buffer_mode > static_cast<uint8_t>(PipelineBroadcastExchangeBufferMode::BUFFER_ALL) ||
-+		    (use_batch_index && source_order == OrderPreservationType::NO_ORDER)) {
++		    (use_batch_index && source_order == OrderPreservationType::NO_ORDER) ||
++		    consumer_count > MAX_DESERIALIZED_EXCHANGE_CONSUMERS) {
 +			throw SerializationException("Physical plan codec: invalid exchange definition");
 +		}
 +		auto completion_mode = run_to_completion ? PipelineBroadcastExchangeCompletionMode::RUN_TO_COMPLETION
@@ -3689,6 +3767,9 @@ index 00000000000..319f846793e
 +void CheckExpressionClass(const vector<unique_ptr<Expression>> &expressions, ExpressionClass expression_class,
 +                          const char *tag) {
 +	for (auto &expression : expressions) {
++		if (!expression) {
++			throw SerializationException("Physical plan codec: missing expression in %s", tag);
++		}
 +		if (expression->GetExpressionClass() != expression_class) {
 +			throw SerializationException("Physical plan codec: unexpected %s in %s",
 +			                             EnumUtil::ToString(expression->GetExpressionClass()), tag);
@@ -4384,11 +4465,29 @@ index 00000000000..319f846793e
 +	serializer.WriteProperty(204, "required_bits", aggregate.required_bits);
 +}
 +
++static bool IsPerfectHashGroupType(PhysicalType type) {
++	switch (type) {
++	case PhysicalType::INT8:
++	case PhysicalType::INT16:
++	case PhysicalType::INT32:
++	case PhysicalType::INT64:
++	case PhysicalType::UINT8:
++	case PhysicalType::UINT16:
++	case PhysicalType::UINT32:
++	case PhysicalType::UINT64:
++		return true;
++	default:
++		return false;
++	}
++}
++
 +PhysicalOperator &DeserializePerfectHashAggregate(Deserializer &deserializer, PhysicalPlan &plan,
-+                                                  vector<LogicalType> types, idx_t estimated_cardinality) {
++                                                  vector<LogicalType> types, idx_t estimated_cardinality,
++                                                  const PhysicalOperator &child) {
 +	auto aggregates = DeserializeAggregates(deserializer, 200, "aggregates");
 +	RestoreFilterIndexes(aggregates, deserializer.ReadProperty<vector<idx_t>>(201, "filter_indexes"));
 +	auto groups = DeserializeExpressions(deserializer, 202, "groups");
++	CheckExpressionClass(groups, ExpressionClass::BOUND_REF, "groups");
 +	auto group_minima = deserializer.ReadProperty<vector<Value>>(203, "group_minima");
 +	auto required_bits = deserializer.ReadProperty<vector<idx_t>>(204, "required_bits");
 +	if (groups.empty() || group_minima.size() != groups.size() || required_bits.size() != groups.size()) {
@@ -4396,10 +4495,62 @@ index 00000000000..319f846793e
 +		                             "%llu bit widths",
 +		                             groups.size(), group_minima.size(), required_bits.size());
 +	}
++	if (types.size() != groups.size() + aggregates.size()) {
++		throw SerializationException(
++		    "Physical plan codec: perfect hash aggregate has %llu columns for %llu groups and %llu aggregates",
++		    types.size(), groups.size(), aggregates.size());
++	}
++	for (idx_t i = 0; i < groups.size(); i++) {
++		auto &group_ref = groups[i]->Cast<BoundReferenceExpression>();
++		auto &group_type = group_ref.GetReturnType();
++		if (group_ref.Index() >= child.types.size() || child.types[group_ref.Index()] != group_type) {
++			throw SerializationException("Physical plan codec: perfect hash aggregate group %llu does not match child",
++			                             i);
++		}
++		if (!IsPerfectHashGroupType(group_type.InternalType())) {
++			throw SerializationException("Physical plan codec: perfect hash aggregate group %llu has unsupported "
++			                             "type %s",
++			                             i, group_type.ToString());
++		}
++		if (group_minima[i].IsNull() || group_minima[i].type().InternalType() != group_type.InternalType()) {
++			throw SerializationException("Physical plan codec: perfect hash aggregate minimum %llu does not match "
++			                             "group type %s",
++			                             i, group_type.ToString());
++		}
++	}
++	for (auto &aggregate : aggregates) {
++		auto &aggr = aggregate->Cast<BoundAggregateExpression>();
++		if (aggr.IsDistinct() || !aggr.Function().HasStateCombineCallback()) {
++			throw SerializationException("Physical plan codec: perfect hash aggregate does not support aggregate %s",
++			                             aggr.Function().GetName());
++		}
++		for (auto &aggr_child : aggr.GetChildren()) {
++			if (!aggr_child || aggr_child->GetExpressionClass() != ExpressionClass::BOUND_REF) {
++				throw SerializationException(
++				    "Physical plan codec: perfect hash aggregate argument is not a column reference");
++			}
++			auto &arg_ref = aggr_child->Cast<BoundReferenceExpression>();
++			if (arg_ref.Index() >= child.types.size()) {
++				throw SerializationException("Physical plan codec: perfect hash aggregate argument index %llu is out "
++				                             "of range",
++				                             arg_ref.Index());
++			}
++		}
++		if (aggr.GetFilter()) {
++			auto &filter_ref = aggr.GetFilter()->Cast<BoundReferenceExpression>();
++			if (filter_ref.Index() >= child.types.size()) {
++				throw SerializationException("Physical plan codec: perfect hash aggregate filter index %llu is out of "
++				                             "range",
++				                             filter_ref.Index());
++			}
++		}
++	}
++	static constexpr idx_t MAX_PERFECT_HASH_BITS = 32;
 +	idx_t total_required_bits = 0;
 +	for (auto bits : required_bits) {
-+		if (bits >= 64 || total_required_bits > 63 - bits) {
-+			throw SerializationException("Physical plan codec: perfect hash aggregate required_bits exceeds 63");
++		if (bits == 0 || bits > MAX_PERFECT_HASH_BITS || total_required_bits > MAX_PERFECT_HASH_BITS - bits) {
++			throw SerializationException("Physical plan codec: perfect hash aggregate required_bits exceeds %llu",
++			                             MAX_PERFECT_HASH_BITS);
 +		}
 +		total_required_bits += bits;
 +	}
@@ -4630,6 +4781,25 @@ index 00000000000..319f846793e
 +	if (join.children.size() != 2 || delim_scans.empty()) {
 +		throw SerializationException("Physical plan codec: invalid duplicate eliminated join");
 +	}
++	if constexpr (std::is_same_v<T, PhysicalLeftDelimJoin>) {
++		auto &left_child = join.children[0].get();
++		if (typeid(left_child) != typeid(PhysicalColumnDataScan) ||
++		    left_child.type != PhysicalOperatorType::COLUMN_DATA_SCAN) {
++			throw SerializationException(
++			    "Physical plan codec: left duplicate eliminated join requires a COLUMN_DATA_SCAN left child, got %s",
++			    left_child.GetName());
++		}
++	}
++	if constexpr (std::is_same_v<T, PhysicalRightDelimJoin>) {
++		const bool is_valid_join = join.type == PhysicalOperatorType::CROSS_PRODUCT ||
++		                           join.type == PhysicalOperatorType::POSITIONAL_JOIN ||
++		                           dynamic_cast<const PhysicalJoin *>(&join) != nullptr;
++		if (!join.IsSink() || !is_valid_join) {
++			throw SerializationException(
++			    "Physical plan codec: right duplicate eliminated join requires a sink join operator, got %s",
++			    join.GetName());
++		}
++	}
 +	for (auto &scan : delim_scans) {
 +		if (scan.get().type != PhysicalOperatorType::DELIM_SCAN) {
 +			throw SerializationException("Physical plan codec: duplicate eliminated join reads a %s",
@@ -4840,6 +5010,65 @@ index 00000000000..319f846793e
 +	auto probe_key_normalizers = DeserializeExpressions(deserializer, 205, "probe_key_normalizers");
 +	auto left_projection_map = deserializer.ReadProperty<vector<idx_t>>(206, "left_projection_map");
 +	auto right_projection_map = deserializer.ReadProperty<vector<idx_t>>(207, "right_projection_map");
++	auto &probe = children[0].get();
++	if (state_key_indices.empty() || state_key_indices.size() != probe_key_indices.size() ||
++	    state_key_indices.size() != key_comparisons.size() ||
++	    state_key_indices.size() > state_scan.distinct_idx.size() ||
++	    !std::is_sorted(state_key_indices.begin(), state_key_indices.end()) ||
++	    std::adjacent_find(state_key_indices.begin(), state_key_indices.end()) != state_key_indices.end()) {
++		throw SerializationException("Physical plan codec: invalid recursive CTE key join key layout");
++	}
++	for (idx_t key_idx = 0; key_idx < state_scan.distinct_idx.size(); key_idx++) {
++		if (state_scan.distinct_idx[key_idx] >= state_scan.GetTypes().size() ||
++		    key_idx >= state_scan.hash_key_types.size()) {
++			throw SerializationException("Physical plan codec: invalid recursive CTE key join state key ordinal");
++		}
++	}
++	for (idx_t join_key_idx = 0; join_key_idx < state_key_indices.size(); join_key_idx++) {
++		const auto state_key_idx = state_key_indices[join_key_idx];
++		const auto probe_key_idx = probe_key_indices[join_key_idx];
++		if (state_key_idx >= state_scan.distinct_idx.size() || probe_key_idx >= probe.GetTypes().size()) {
++			throw SerializationException("Physical plan codec: invalid recursive CTE key join key ordinal");
++		}
++		const auto state_column_idx = state_scan.distinct_idx[state_key_idx];
++		if (state_scan.GetTypes()[state_column_idx] != probe.GetTypes()[probe_key_idx]) {
++			throw SerializationException("Physical plan codec: recursive CTE key join key type mismatch");
++		}
++		if (key_comparisons[join_key_idx] != ExpressionType::COMPARE_EQUAL &&
++		    key_comparisons[join_key_idx] != ExpressionType::COMPARE_NOT_DISTINCT_FROM) {
++			throw SerializationException("Physical plan codec: invalid recursive CTE key join comparison type");
++		}
++	}
++	if (!probe_key_normalizers.empty()) {
++		if (probe_key_normalizers.size() != state_key_indices.size()) {
++			throw SerializationException("Physical plan codec: invalid recursive CTE key join probe key normalizers");
++		}
++		for (idx_t key_idx = 0; key_idx < probe_key_normalizers.size(); key_idx++) {
++			if (probe_key_normalizers[key_idx]->GetReturnType() !=
++			    state_scan.hash_key_types[state_key_indices[key_idx]]) {
++				throw SerializationException(
++				    "Physical plan codec: recursive CTE key join normalized probe key type mismatch");
++			}
++		}
++	}
++	for (auto payload_col : state_scan.payload_idx) {
++		if (payload_col >= state_scan.GetTypes().size()) {
++			throw SerializationException("Physical plan codec: invalid recursive CTE key join state payload ordinal");
++		}
++	}
++	const auto &left_types = state_on_left ? state_scan.GetTypes() : probe.GetTypes();
++	const auto &right_types = state_on_left ? probe.GetTypes() : state_scan.GetTypes();
++	for (auto projection_idx : left_projection_map) {
++		if (projection_idx >= left_types.size()) {
++			throw SerializationException("Physical plan codec: invalid recursive CTE key join left projection ordinal");
++		}
++	}
++	for (auto projection_idx : right_projection_map) {
++		if (projection_idx >= right_types.size()) {
++			throw SerializationException(
++			    "Physical plan codec: invalid recursive CTE key join right projection ordinal");
++		}
++	}
 +	// the layout of the join is derived from the keys of the state again
 +	return state.plan.Make<PhysicalRecursiveCTEKeyJoin>(
 +	    std::move(types), children[0], state_scan, state_on_left, std::move(state_key_indices),
@@ -5228,8 +5457,9 @@ index 00000000000..319f846793e
 +		return AttachChildren(DeserializeHashAggregate(deserializer, plan, std::move(types), estimated_cardinality),
 +		                      children);
 +	case PhysicalOperatorType::PERFECT_HASH_GROUP_BY:
-+		return AttachChildren(
-+		    DeserializePerfectHashAggregate(deserializer, plan, std::move(types), estimated_cardinality), children);
++		return AttachChildren(DeserializePerfectHashAggregate(deserializer, plan, std::move(types),
++		                                                      estimated_cardinality, children[0].get()),
++		                      children);
 +	case PhysicalOperatorType::UNGROUPED_AGGREGATE:
 +		return AttachChildren(
 +		    DeserializeUngroupedAggregate(deserializer, plan, std::move(types), estimated_cardinality), children);
@@ -5446,6 +5676,52 @@ index 00000000000..319f846793e
 +	case PhysicalOperatorType::PIVOT: {
 +		auto bound_pivot = deserializer.ReadProperty<BoundPivotInfo>(200, "bound_pivot");
 +		CheckExpressionClass(bound_pivot.aggregates, ExpressionClass::BOUND_AGGREGATE, "pivot aggregates");
++		const auto aggregate_count = bound_pivot.aggregates.size();
++		if (aggregate_count == 0) {
++			throw SerializationException("Physical plan codec: pivot without aggregates");
++		}
++		for (auto &aggr_expr : bound_pivot.aggregates) {
++			auto &fn = aggr_expr->Cast<BoundAggregateExpression>().Function();
++			if (!fn.HasStateSizeCallback() || !fn.HasStateInitCallback() || !fn.HasStateFinalizeCallback()) {
++				throw SerializationException(
++				    "Physical plan codec: pivot aggregate %s was restored without its state functions", fn.GetName());
++			}
++		}
++		if (bound_pivot.group_count > types.size() || bound_pivot.types != types ||
++		    bound_pivot.pivot_values.size() != types.size() - bound_pivot.group_count ||
++		    bound_pivot.pivot_values.size() % aggregate_count != 0) {
++			throw SerializationException("Physical plan codec: inconsistent pivot output layout");
++		}
++		auto &child_types = children[0].get().types;
++		if (child_types.size() != bound_pivot.group_count + aggregate_count + 1) {
++			throw SerializationException("Physical plan codec: pivot child has %llu columns, expected %llu",
++			                             child_types.size(), bound_pivot.group_count + aggregate_count + 1);
++		}
++		for (idx_t group_idx = 0; group_idx < bound_pivot.group_count; group_idx++) {
++			if (child_types[group_idx] != types[group_idx]) {
++				throw SerializationException("Physical plan codec: pivot group column %llu type mismatch", group_idx);
++			}
++		}
++		for (idx_t aggr_idx = 0; aggr_idx < aggregate_count; aggr_idx++) {
++			auto &aggr_type = bound_pivot.aggregates[aggr_idx]->GetReturnType();
++			auto &list_type = child_types[bound_pivot.group_count + aggr_idx];
++			if (list_type.id() != LogicalTypeId::LIST || ListType::GetChildType(list_type) != aggr_type) {
++				throw SerializationException("Physical plan codec: pivot aggregate input column %llu is not a matching "
++				                             "LIST",
++				                             bound_pivot.group_count + aggr_idx);
++			}
++			for (idx_t target_idx = 0; target_idx < bound_pivot.pivot_values.size(); target_idx += aggregate_count) {
++				if (bound_pivot.pivot_values[target_idx + aggr_idx] != bound_pivot.pivot_values[target_idx] ||
++				    types[bound_pivot.group_count + target_idx + aggr_idx] != aggr_type) {
++					throw SerializationException("Physical plan codec: inconsistent pivot value or output type layout");
++				}
++			}
++		}
++		auto &pivot_key_type = child_types.back();
++		if (pivot_key_type.id() != LogicalTypeId::LIST ||
++		    ListType::GetChildType(pivot_key_type).id() != LogicalTypeId::VARCHAR) {
++			throw SerializationException("Physical plan codec: pivot key column must be LIST(VARCHAR)");
++		}
 +		// the constructor derives the pivot map and the results of the aggregates over no rows again
 +		auto &pivot = plan.Make<PhysicalPivot>(std::move(types), children[0], std::move(bound_pivot));
 +		pivot.estimated_cardinality = estimated_cardinality;
@@ -5501,6 +5777,7 @@ index 00000000000..319f846793e
 +
 +	auto plan = make_uniq<PhysicalPlan>(Allocator::Get(context));
 +	PhysicalPlanReadState state(*plan);
++	vector<bool> has_parent;
 +	deserializer.Begin();
 +	deserializer.ReadList(100, "operators", [&](Deserializer::List &list, idx_t) {
 +		list.ReadObject([&](Deserializer &object) {
@@ -5516,6 +5793,11 @@ index 00000000000..319f846793e
 +					throw SerializationException("Physical plan codec: operator %llu has child %llu, which follows it",
 +					                             state.operators.size(), child);
 +				}
++				if (has_parent[child]) {
++					throw SerializationException("Physical plan codec: operator %llu appears as a child more than once",
++					                             child);
++				}
++				has_parent[child] = true;
 +				children.push_back(state.operators[child]);
 +				state.referenced[child] = true;
 +			}
@@ -5526,6 +5808,7 @@ index 00000000000..319f846793e
 +			}
 +			state.operators.push_back(op);
 +			state.referenced.push_back(false);
++			has_parent.push_back(false);
 +		});
 +	});
 +	deserializer.End();
@@ -8440,7 +8723,7 @@ index b96c2bedc27..fa97edf0e20 100644
  }
  
 diff --git a/src/function/scalar/struct/struct_extract.cpp b/src/function/scalar/struct/struct_extract.cpp
-index 67037601712..634d1d048a8 100644
+index 67037601712..389e5e4414e 100644
 --- a/src/function/scalar/struct/struct_extract.cpp
 +++ b/src/function/scalar/struct/struct_extract.cpp
 @@ -2,6 +2,7 @@
@@ -8451,7 +8734,7 @@ index 67037601712..634d1d048a8 100644
  #include "duckdb/function/scalar/struct_functions.hpp"
  #include "duckdb/function/scalar/nested_functions.hpp"
  #include "duckdb/planner/expression/bound_function_expression.hpp"
-@@ -136,11 +137,33 @@ unique_ptr<FunctionData> StructExtractAtFun::GetBindData(idx_t index) {
+@@ -136,11 +137,41 @@ unique_ptr<FunctionData> StructExtractAtFun::GetBindData(idx_t index) {
  	return make_uniq<StructExtractBindData>(index);
  }
  
@@ -8463,11 +8746,19 @@ index 67037601712..634d1d048a8 100644
 +
 +static unique_ptr<FunctionData> StructExtractDeserialize(Deserializer &deserializer, BoundScalarFunction &function) {
 +	auto index = deserializer.ReadProperty<idx_t>(100, "index");
++	if (function.GetArguments().empty()) {
++		throw SerializationException("struct_extract requires at least one argument");
++	}
 +	auto &struct_type = function.GetArguments()[0];
 +	if (struct_type.InternalType() != PhysicalType::STRUCT || index >= StructType::GetChildCount(struct_type)) {
 +		throw SerializationException("Entry %llu cannot be extracted from %s", index, struct_type);
 +	}
-+	function.SetReturnType(deserializer.Get<const LogicalType &>());
++	auto &return_type = deserializer.Get<const LogicalType &>();
++	if (StructType::GetChildType(struct_type, index) != return_type) {
++		throw SerializationException("struct_extract return type %s does not match struct entry type %s",
++		                             return_type.ToString(), StructType::GetChildType(struct_type, index).ToString());
++	}
++	function.SetReturnType(return_type);
 +	return StructExtractAtFun::GetBindData(index);
 +}
 +
@@ -8485,7 +8776,7 @@ index 67037601712..634d1d048a8 100644
  	return fun;
  }
  
-@@ -149,6 +172,7 @@ ScalarFunction GetIndexExtractFunction() {
+@@ -149,6 +180,7 @@ ScalarFunction GetIndexExtractFunction() {
  	                   PropagateStructExtractStats);
  	fun.GetSignature().AddParameter("tuple", LogicalTypeId::TUPLE).AddParameter("index", LogicalType::BIGINT);
  	fun.SetResolveTypesCallback(StructExtractResolveTypes<StructExtractKey::INDEX>);
@@ -8493,7 +8784,7 @@ index 67037601712..634d1d048a8 100644
  	return fun;
  }
  
-@@ -157,6 +181,7 @@ ScalarFunction GetExtractAtFunction() {
+@@ -157,6 +189,7 @@ ScalarFunction GetExtractAtFunction() {
  	                   PropagateStructExtractStats);
  	fun.GetSignature().AddParameter("struct", LogicalTypeId::STRUCT).AddParameter("index", LogicalType::BIGINT);
  	fun.SetResolveTypesCallback(StructExtractResolveTypes<StructExtractKey::INDEX_AT>);
@@ -9538,10 +9829,10 @@ index 6bc03ded8c3..a5500276b7d 100644
  	BindWindowFunction(shared_ptr<const WindowFunction> function, vector<unique_ptr<Expression>> children,
  	                   vector<pair<Identifier, unique_ptr<Expression>>> keyword_args, vector<LogicalType> &order_types,
 diff --git a/src/include/duckdb/function/function_serialization.hpp b/src/include/duckdb/function/function_serialization.hpp
-index b2593883d50..628791c29ab 100644
+index b2593883d50..e6de11cb7db 100644
 --- a/src/include/duckdb/function/function_serialization.hpp
 +++ b/src/include/duckdb/function/function_serialization.hpp
-@@ -8,7 +8,10 @@
+@@ -8,28 +8,53 @@
  
  #pragma once
  
@@ -9552,7 +9843,9 @@ index b2593883d50..628791c29ab 100644
  #include "duckdb/planner/binder.hpp"
  #include "duckdb/catalog/catalog.hpp"
  #include "duckdb/common/serializer/serializer.hpp"
-@@ -17,19 +20,40 @@
+ #include "duckdb/common/serializer/deserializer.hpp"
++#include "duckdb/common/type_visitor.hpp"
+ #include "duckdb/function/function_binder.hpp"
  
  namespace duckdb {
  class ClientContext;
@@ -9600,7 +9893,7 @@ index b2593883d50..628791c29ab 100644
  		}
  		return QualifiedName(catalog.empty() ? Identifier::SystemCatalog() : catalog,
  		                     schema.empty() ? Identifier::DefaultSchema() : schema, std::move(name));
-@@ -73,10 +97,202 @@ private:
+@@ -73,10 +98,202 @@ private:
  		function.SetLogicalReturnType(return_type.IsAggregateState() ? function.GetReturnType() : return_type);
  	}
  
@@ -9804,7 +10097,7 @@ index b2593883d50..628791c29ab 100644
  		if (!serializer.ShouldSerialize(StorageVersion::V2_0_0)) {
  			serializer.WriteProperty(500, "name", function.GetName());
  		}
-@@ -94,16 +310,37 @@ public:
+@@ -94,16 +311,37 @@ public:
  			serializer.WritePropertyWithDefault(506, "schema_name", function.GetSchemaName(), Identifier());
  		}
  
@@ -9843,7 +10136,7 @@ index b2593883d50..628791c29ab 100644
  	}
  
  	//! Older versions select a table function by its positional arguments alone
-@@ -237,10 +474,16 @@ public:
+@@ -237,10 +475,16 @@ public:
  		auto name = deserializer.ReadPropertyWithDefault<Identifier>(500, "name");
  		auto arguments = deserializer.ReadProperty<vector<LogicalType>>(501, "arguments");
  		auto original_arguments = deserializer.ReadPropertyWithDefault<vector<LogicalType>>(502, "original_arguments");
@@ -9861,7 +10154,7 @@ index b2593883d50..628791c29ab 100644
  
  		RestoreErasedArguments(arguments, original_arguments);
  		if (named_arguments.empty()) {
-@@ -261,8 +504,10 @@ public:
+@@ -261,8 +505,10 @@ public:
  		                   keyword_types);
  		FunctionBinder binder(context);
  		ErrorData error;
@@ -9874,7 +10167,7 @@ index b2593883d50..628791c29ab 100644
  			func_idx = SelectWithoutNamedArguments(binder, qualified_name.Name(), functions, positional_types);
  		}
  		if (!func_idx.IsValid()) {
-@@ -271,6 +516,9 @@ public:
+@@ -271,6 +517,9 @@ public:
  		}
  
  		BoundTableFunction function(functions.GetFunctionByOffset(func_idx.GetIndex()));
@@ -9884,7 +10177,176 @@ index b2593883d50..628791c29ab 100644
  		function.GetArguments() = std::move(arguments);
  		function.SetNamedArguments(positional_count, std::move(named_arguments));
  		return make_pair(std::move(function), has_serialize);
-@@ -375,10 +623,16 @@ public:
+@@ -288,6 +537,168 @@ public:
+ 		return result;
+ 	}
+ 
++	static bool IsTypeCompatibleWithDeclared(const LogicalType &declared, const LogicalType &actual) {
++		if (declared.id() == LogicalTypeId::ANY || declared.id() == LogicalTypeId::TEMPLATE ||
++		    declared.id() == LogicalTypeId::INVALID || declared.id() == LogicalTypeId::UNKNOWN) {
++			return true;
++		}
++		if (declared == actual) {
++			return true;
++		}
++		if (declared.id() != actual.id()) {
++			if (declared.id() == LogicalTypeId::STRUCT && !declared.HasParameters() &&
++			    actual.id() == LogicalTypeId::TUPLE) {
++				return true;
++			}
++			return false;
++		}
++		switch (declared.id()) {
++		case LogicalTypeId::LIST:
++			if (!declared.HasParameters()) {
++				return true;
++			}
++			if (!actual.HasParameters()) {
++				return false;
++			}
++			return IsTypeCompatibleWithDeclared(ListType::GetChildType(declared), ListType::GetChildType(actual));
++		case LogicalTypeId::ARRAY:
++			if (!declared.HasParameters()) {
++				return true;
++			}
++			if (!actual.HasParameters()) {
++				return false;
++			}
++			if (ArrayType::GetSize(declared) != 0 && ArrayType::GetSize(declared) != ArrayType::GetSize(actual)) {
++				return false;
++			}
++			return IsTypeCompatibleWithDeclared(ArrayType::GetChildType(declared), ArrayType::GetChildType(actual));
++		case LogicalTypeId::MAP:
++			if (!declared.HasParameters()) {
++				return true;
++			}
++			if (!actual.HasParameters()) {
++				return false;
++			}
++			return IsTypeCompatibleWithDeclared(MapType::KeyType(declared), MapType::KeyType(actual)) &&
++			       IsTypeCompatibleWithDeclared(MapType::ValueType(declared), MapType::ValueType(actual));
++		case LogicalTypeId::STRUCT:
++		case LogicalTypeId::TUPLE: {
++			if (!declared.HasParameters() || StructType::GetChildCount(declared) == 0) {
++				return true;
++			}
++			if (!actual.HasParameters() || StructType::GetChildCount(declared) != StructType::GetChildCount(actual)) {
++				return false;
++			}
++			for (idx_t i = 0; i < StructType::GetChildCount(declared); i++) {
++				if (!IsTypeCompatibleWithDeclared(StructType::GetChildType(declared, i),
++				                                  StructType::GetChildType(actual, i))) {
++					return false;
++				}
++			}
++			return true;
++		}
++		case LogicalTypeId::DECIMAL:
++		case LogicalTypeId::UNION:
++		case LogicalTypeId::ENUM:
++		case LogicalTypeId::VARIANT:
++			return !declared.HasParameters();
++		default:
++			return declared.InternalType() == actual.InternalType();
++		}
++	}
++
++	static void ValidateStrictFunctionArguments(const QualifiedName &qualified_name, const FunctionSignature &sig,
++	                                            const vector<LogicalType> &arguments, idx_t positional_count,
++	                                            const vector<Identifier> &named_arguments,
++	                                            const vector<unique_ptr<Expression>> &children, bool has_serialize,
++	                                            bool has_bind_lambda) {
++		const auto args_param = sig.GetArgs();
++		const auto kwargs_param = sig.GetKwargs();
++		const auto sig_pos_count = sig.GetPositionalParameterCount();
++
++		if (has_bind_lambda) {
++			if (children.size() < arguments.size()) {
++				throw SerializationException("Function %s has %llu argument types for %llu child expressions",
++				                             qualified_name.ToString(), arguments.size(), children.size());
++			}
++		} else if (!has_serialize || !args_param) {
++			if (children.size() != arguments.size()) {
++				throw SerializationException("Function %s has %llu argument types for %llu child expressions",
++				                             qualified_name.ToString(), arguments.size(), children.size());
++			}
++		} else {
++			if (children.size() > arguments.size() || children.size() < sig_pos_count) {
++				throw SerializationException("Function %s has %llu child expressions for %llu argument types",
++				                             qualified_name.ToString(), children.size(), arguments.size());
++			}
++		}
++
++		if (!has_serialize) {
++			idx_t kw_only_count = 0;
++			for (const auto &param : sig.GetParameters()) {
++				if (param.GetKind() == FunctionParameterKind::KEYWORD_ONLY) {
++					kw_only_count++;
++				}
++			}
++			if (args_param ? (positional_count < sig_pos_count) : (positional_count != sig_pos_count)) {
++				throw SerializationException("Function %s positional argument count %llu does not match overload %s",
++				                             qualified_name.ToString(), positional_count, sig.ToString());
++			}
++			if (kwargs_param ? (named_arguments.size() < kw_only_count) : (named_arguments.size() != kw_only_count)) {
++				throw SerializationException("Function %s named argument count %llu does not match overload %s",
++				                             qualified_name.ToString(), named_arguments.size(), sig.ToString());
++			}
++			for (idx_t i = 0; i < arguments.size(); i++) {
++				const LogicalType *declared_type = nullptr;
++				if (i < sig_pos_count) {
++					declared_type = &sig.GetParameter(i).GetType();
++				} else if (i < positional_count) {
++					declared_type = &args_param->GetType();
++				} else {
++					const auto &kw_name = named_arguments[i - positional_count];
++					auto param_idx = sig.GetParameterIndexByName(kw_name);
++					if (param_idx.IsValid()) {
++						declared_type = &sig.GetParameter(param_idx.GetIndex()).GetType();
++					} else if (kwargs_param) {
++						declared_type = &kwargs_param->GetType();
++					} else {
++						throw SerializationException("Function %s received unknown named argument %s",
++						                             qualified_name.ToString(), kw_name);
++					}
++				}
++				if (!IsTypeCompatibleWithDeclared(*declared_type, arguments[i])) {
++					throw SerializationException(
++					    "Function %s argument %llu type %s is incompatible with overload parameter type %s",
++					    qualified_name.ToString(), i, arguments[i].ToString(), declared_type->ToString());
++				}
++			}
++		} else if (!args_param && !kwargs_param && arguments.size() > sig.GetParameterCount()) {
++			throw SerializationException("Function %s has %llu arguments, exceeding overload parameter count %llu",
++			                             qualified_name.ToString(), arguments.size(), sig.GetParameterCount());
++		}
++
++		const auto checked_children = MinValue(children.size(), arguments.size());
++		for (idx_t i = 0; i < checked_children; i++) {
++			const auto &child_type = children[i]->GetReturnType();
++			const auto &arg_type = arguments[i];
++			if (child_type.id() == LogicalTypeId::LAMBDA && arg_type.id() == LogicalTypeId::LAMBDA) {
++				continue;
++			}
++			if (TypeVisitor::Contains(arg_type, LogicalTypeId::ANY) &&
++			    (child_type.id() == LogicalTypeId::SQLNULL || child_type.id() == LogicalTypeId::VARIANT)) {
++				continue;
++			}
++			if (child_type.id() == LogicalTypeId::DECIMAL && TypeIsIntegral(arg_type.InternalType()) &&
++			    child_type.InternalType() == arg_type.InternalType()) {
++				continue;
++			}
++			if (!IsTypeCompatibleWithDeclared(arg_type, child_type)) {
++				throw SerializationException("Function %s child %llu type %s does not match argument type %s",
++				                             qualified_name.ToString(), i, child_type.ToString(), arg_type.ToString());
++			}
++		}
++	}
++
+ 	static bool TypeRequiresAssignment(const LogicalType &type) {
+ 		switch (type.id()) {
+ 		case LogicalTypeId::SQLNULL:
+@@ -375,15 +786,27 @@ public:
  		auto name = deserializer.ReadPropertyWithDefault<Identifier>(500, "name");
  		auto arguments = deserializer.ReadProperty<vector<LogicalType>>(501, "arguments");
  		auto original_arguments = deserializer.ReadPropertyWithDefault<vector<LogicalType>>(502, "original_arguments");
@@ -9899,10 +10361,22 @@ index b2593883d50..628791c29ab 100644
 +		if (strict) {
 +			qualified_name = GetLookupName(deserializer.ReadProperty<QualifiedName>(511, "overload_entry"));
 +		}
++
++		for (auto &child : children) {
++			if (!child) {
++				throw SerializationException("Function %s has a null argument expression", qualified_name.ToString());
++			}
++		}
  
  		const bool legacy_without_original_arguments = original_arguments.empty() && positional_count == 0;
  		RestoreErasedArguments(arguments, original_arguments);
-@@ -409,7 +663,7 @@ public:
+ 
+-		if (arguments.empty() && !children.empty()) {
++		if (!strict && arguments.empty() && !children.empty()) {
+ 			// The function is specified as having no arguments, but somehow expressions were passed anyway
+ 			// Assume this is a "varargs" function and use the types of the expressions as the arguments
+ 			// This can happen when we change a function that used to take varargs, to no longer do so.
+@@ -409,7 +832,7 @@ public:
  			// names were serialized leaves both fields empty and holds the names in the aliases of its children
  			const bool argument_names_serialized = positional_count != 0;
  			positional_count = arguments.size();
@@ -9911,7 +10385,7 @@ index b2593883d50..628791c29ab 100644
  				RestoreNamesFromAliases(functions, children, return_type, positional_count, named_arguments);
  			}
  		}
-@@ -439,8 +693,10 @@ public:
+@@ -439,8 +862,10 @@ public:
  		FunctionBinder binder(context);
  		binder.arguments_collated = true;
  		ErrorData error;
@@ -9924,7 +10398,7 @@ index b2593883d50..628791c29ab 100644
  		    legacy_without_original_arguments && named_arguments.empty() && !arguments.empty()) {
  			overload = SelectByLeadingArguments(functions, arguments, return_type);
  			positional_count = arguments.size();
-@@ -454,8 +710,8 @@ public:
+@@ -454,8 +879,8 @@ public:
  
  		const auto function = functions.GetFunctionByOffset(overload.GetIndex());
  
@@ -9935,13 +10409,21 @@ index b2593883d50..628791c29ab 100644
  			// No, then just rebind the function
  			try {
  				// Split children into positional and keyword args expression
-@@ -484,18 +740,29 @@ public:
+@@ -484,24 +909,57 @@ public:
  
  		// Otherwise, construct the bound function from its parts
  		FUNC bound_function(function);
 +		if (!has_serialize && (bound_function.HasSerializationCallbacks() || CanBindChangeFunction(bound_function))) {
 +			throw SerializationException("Function %s cannot be restored without binding it again",
 +			                             qualified_name.ToString());
++		}
++		if (strict) {
++			bool has_bind_lambda = false;
++			if constexpr (std::is_same_v<FUNC, BoundScalarFunction>) {
++				has_bind_lambda = bound_function.HasBindLambdaCallback();
++			}
++			ValidateStrictFunctionArguments(qualified_name, function->GetSignature(), arguments, positional_count,
++			                                named_arguments, children, has_serialize, has_bind_lambda);
 +		}
 +		if (strict && !bound_name.Name().empty()) {
 +			bound_function.SetQualifiedName(std::move(bound_name));
@@ -9950,9 +10432,16 @@ index b2593883d50..628791c29ab 100644
  
  		bound_function.SetNamedArguments(positional_count, std::move(named_arguments));
  		RestoreLogicalSignature(bound_function, children, return_type);
++		const auto catalog_return_type = function->GetSignature().GetReturnType();
 +		if (strict && !return_type.IsAggregateState()) {
-+			// the encoded return type is the bound one, also where binding resolved a template type
-+			bound_function.SetReturnType(return_type);
++			if (catalog_return_type.id() == LogicalTypeId::SQLNULL ||
++			    IsTypeCompatibleWithDeclared(catalog_return_type, return_type)) {
++				bound_function.SetReturnType(return_type);
++			} else if (!has_serialize) {
++				throw SerializationException("Function %s return type %s is incompatible with overload return type %s",
++				                             qualified_name.ToString(), return_type.ToString(),
++				                             catalog_return_type.ToString());
++			}
 +		}
  
  		// Invoke deserialization function
@@ -9970,6 +10459,19 @@ index b2593883d50..628791c29ab 100644
  			DeserializeContext scope(deserializer, return_type, child_references);
  			bound_data = FunctionDeserialize(deserializer, bound_function);
  		}
+ 
+ 		if (TypeRequiresAssignment(bound_function.GetReturnType())) {
+ 			bound_function.SetReturnType(std::move(return_type));
++		} else if (strict && !return_type.IsAggregateState() && bound_function.GetReturnType() != return_type) {
++			if (!IsTypeCompatibleWithDeclared(bound_function.GetReturnType(), return_type)) {
++				throw SerializationException("Function %s was restored with return type %s instead of %s",
++				                             qualified_name.ToString(), bound_function.GetReturnType().ToString(),
++				                             return_type.ToString());
++			}
++			bound_function.SetReturnType(std::move(return_type));
+ 		}
+ 
+ 		return make_pair(std::move(bound_function), std::move(bound_data));
 diff --git a/src/include/duckdb/function/scalar/generic_common.hpp b/src/include/duckdb/function/scalar/generic_common.hpp
 index 6e77374f955..258acb875fe 100644
 --- a/src/include/duckdb/function/scalar/generic_common.hpp
@@ -10856,37 +11358,46 @@ index c3b5f3ee449..c55ef670ae9 100644
      test_lifecycle_hooks.cpp
 diff --git a/test/api/test_physical_plan_codec.cpp b/test/api/test_physical_plan_codec.cpp
 new file mode 100644
-index 00000000000..49dab23fb3b
+index 00000000000..b14855ec71e
 --- /dev/null
 +++ b/test/api/test_physical_plan_codec.cpp
-@@ -0,0 +1,862 @@
+@@ -0,0 +1,1505 @@
 +#include "catch.hpp"
 +#include "test_config.hpp"
 +#include "test_helpers.hpp"
 +
++#include "duckdb/common/serializer/binary_deserializer.hpp"
++#include "duckdb/common/serializer/binary_serializer.hpp"
 +#include "duckdb/common/serializer/memory_stream.hpp"
++#include "duckdb/common/storage_compatibility.hpp"
 +#include "duckdb/execution/operator/aggregate/physical_hash_aggregate.hpp"
 +#include "duckdb/execution/operator/aggregate/physical_perfecthash_aggregate.hpp"
 +#include "duckdb/execution/operator/join/physical_hash_join.hpp"
 +#include "duckdb/execution/operator/join/physical_left_delim_join.hpp"
 +#include "duckdb/execution/operator/order/physical_top_n.hpp"
++#include "duckdb/execution/operator/projection/physical_pivot.hpp"
 +#include "duckdb/execution/operator/projection/physical_projection.hpp"
 +#include "duckdb/execution/operator/scan/physical_column_data_scan.hpp"
 +#include "duckdb/execution/operator/scan/physical_table_scan.hpp"
 +#include "duckdb/execution/operator/set/physical_cte.hpp"
 +#include "duckdb/execution/physical_plan_codec.hpp"
 +#include "duckdb/execution/physical_plan_generator.hpp"
++#include "duckdb/function/function_serialization.hpp"
 +#include "duckdb/main/client_context.hpp"
 +#include "duckdb/main/prepared_statement_data.hpp"
 +#include "duckdb/optimizer/optimizer.hpp"
++#include "duckdb/parallel/pipeline_broadcast_exchange.hpp"
 +#include "duckdb/parser/parser.hpp"
++#include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 +#include "duckdb/planner/expression/bound_constant_expression.hpp"
 +#include "duckdb/planner/expression/bound_function_expression.hpp"
++#include "duckdb/planner/expression/bound_reference_expression.hpp"
 +#include "duckdb/planner/expression_iterator.hpp"
 +#include "duckdb/planner/filter/expression_filter.hpp"
 +#include "duckdb/planner/filter/table_filter_functions.hpp"
 +#include "duckdb/planner/operator/logical_multi_sink_root.hpp"
 +#include "duckdb/planner/planner.hpp"
++#include "duckdb/planner/tableref/bound_pivotref.hpp"
 +
 +#include <fstream>
 +
@@ -11648,6 +12159,640 @@ index 00000000000..49dab23fb3b
 +		bytes.resize(bytes.size() / 2);
 +		REQUIRE_THROWS(Decode(*con.context, bytes));
 +	});
++}
++
++TEST_CASE("Physical plan codec rejects malformed and adversarial wire payloads with SerializationException",
++          "[api][physical_plan_codec]") {
++	DuckDB db(nullptr);
++	Connection con(db);
++	REQUIRE_NO_FAIL(
++	    con.Query("CREATE TABLE t AS SELECT i::INT AS a, (i % 5)::INT AS b, 'v' || i AS c FROM range(20) r(i)"));
++
++	auto build_ops = [&](const vector<std::function<void(Serializer &)>> &writers) {
++		MemoryStream stream;
++		StrictFunctionSerialization strict;
++		SerializationOptions options;
++		options.storage_compatibility = StorageCompatibility::Latest();
++		BinarySerializer serializer(stream, options);
++		serializer.GetSerializationData().Set<ClientContext &>(*con.context);
++		serializer.GetSerializationData().SetCustom(strict);
++		serializer.Begin();
++		serializer.WriteList(100, "operators", writers.size(), [&](Serializer::List &list, idx_t i) {
++			list.WriteObject([&](Serializer &obj) { writers[i](obj); });
++		});
++		serializer.End();
++		return vector<data_t>(stream.GetData(), stream.GetData() + stream.GetPosition());
++	};
++
++	auto write_dummy_scan = [](Serializer &obj, vector<LogicalType> types = {LogicalType::INTEGER}) {
++		obj.WriteProperty(100, "type", PhysicalOperatorType::DUMMY_SCAN);
++		obj.WriteProperty(101, "types", types);
++		obj.WriteProperty<idx_t>(102, "estimated_cardinality", 1);
++		obj.WriteProperty<vector<idx_t>>(103, "children", {});
++	};
++
++	con.context->RunFunctionInTransaction([&]() {
++		auto &context = *con.context;
++
++		SECTION("M6-1: LEFT_DELIM_JOIN rejects non-COLUMN_DATA_SCAN left join child and RIGHT_DELIM_JOIN rejects "
++		        "non-sink join") {
++			// Helper: write a minimal DELIM_SCAN (op 0), DUMMY_SCAN (op 1), DUMMY_SCAN (op 2),
++			// CROSS_PRODUCT(1, 2) (op 3), HASH_GROUP_BY(1) (op 4), LEFT_DELIM_JOIN(op 5).
++			// For LEFT_DELIM_JOIN, join.children[0] is DUMMY_SCAN instead of PhysicalColumnDataScan!
++			auto write_delim_scan = [](Serializer &obj) {
++				obj.WriteProperty(100, "type", PhysicalOperatorType::DELIM_SCAN);
++				obj.WriteProperty<vector<LogicalType>>(101, "types", {LogicalType::INTEGER});
++				obj.WriteProperty<idx_t>(102, "estimated_cardinality", 1);
++				obj.WriteProperty<vector<idx_t>>(103, "children", {});
++				obj.WriteProperty<vector<column_t>>(201, "column_ids", {0});
++				obj.WriteProperty<TableIndex>(202, "cte_index", TableIndex(0));
++				obj.WriteProperty<optional_idx>(203, "delim_index", optional_idx(0));
++				obj.WriteProperty(204, "source_order", OrderPreservationType::NO_ORDER);
++				obj.WriteProperty(205, "has_collection", false);
++			};
++			auto write_distinct = [](Serializer &obj, idx_t child_id) {
++				obj.WriteProperty(100, "type", PhysicalOperatorType::HASH_GROUP_BY);
++				obj.WriteProperty<vector<LogicalType>>(101, "types", {LogicalType::INTEGER});
++				obj.WriteProperty<idx_t>(102, "estimated_cardinality", 1);
++				obj.WriteProperty<vector<idx_t>>(103, "children", {child_id});
++				obj.WriteProperty<vector<unique_ptr<Expression>>>(200, "aggregates", {});
++				obj.WriteProperty<vector<idx_t>>(201, "filter_indexes", {});
++				vector<unique_ptr<Expression>> groups;
++				groups.push_back(make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0));
++				obj.WriteProperty(202, "groups", groups);
++				obj.WriteProperty<vector<GroupingSet>>(203, "grouping_sets", {{ProjectionIndex(0)}});
++				obj.WriteProperty<vector<vector<ProjectionIndex>>>(204, "grouping_functions", {});
++				obj.WriteProperty(205, "group_validity", TupleDataValidityType::CAN_HAVE_NULL_VALUES);
++				obj.WriteProperty(206, "distinct_validity", TupleDataValidityType::CAN_HAVE_NULL_VALUES);
++			};
++
++			auto bad_left_delim = build_ops({
++			    write_delim_scan,
++			    [&](Serializer &o) { write_dummy_scan(o); },
++			    [&](Serializer &o) { write_dummy_scan(o); },
++			    [&](Serializer &o) {
++				    o.WriteProperty(100, "type", PhysicalOperatorType::CROSS_PRODUCT);
++				    o.WriteProperty<vector<LogicalType>>(101, "types", {LogicalType::INTEGER, LogicalType::INTEGER});
++				    o.WriteProperty<idx_t>(102, "estimated_cardinality", 1);
++				    o.WriteProperty<vector<idx_t>>(103, "children", {1, 2});
++			    },
++			    [&](Serializer &o) { write_dummy_scan(o); },
++			    [&](Serializer &o) { write_distinct(o, 4); },
++			    [&](Serializer &o) { write_dummy_scan(o); },
++			    [&](Serializer &o) {
++				    o.WriteProperty(100, "type", PhysicalOperatorType::LEFT_DELIM_JOIN);
++				    o.WriteProperty<vector<LogicalType>>(101, "types", {LogicalType::INTEGER, LogicalType::INTEGER});
++				    o.WriteProperty<idx_t>(102, "estimated_cardinality", 1);
++				    o.WriteProperty<vector<idx_t>>(103, "children", {6});
++				    o.WriteProperty<idx_t>(200, "join", 3);
++				    o.WriteProperty<idx_t>(201, "distinct", 5);
++				    o.WriteProperty<vector<idx_t>>(202, "delim_scans", {0});
++				    o.WriteProperty<optional_idx>(203, "delim_idx", optional_idx(0));
++			    },
++			});
++			REQUIRE_THROWS_AS(Decode(context, bad_left_delim), SerializationException);
++
++			// RIGHT_DELIM_JOIN referencing a UNION (2 children, NOT a sink/join).
++			auto bad_right_delim = build_ops({
++			    write_delim_scan,
++			    [&](Serializer &o) { write_dummy_scan(o); },
++			    [&](Serializer &o) { write_dummy_scan(o); },
++			    [&](Serializer &o) {
++				    o.WriteProperty(100, "type", PhysicalOperatorType::UNION);
++				    o.WriteProperty<vector<LogicalType>>(101, "types", {LogicalType::INTEGER});
++				    o.WriteProperty<idx_t>(102, "estimated_cardinality", 1);
++				    o.WriteProperty<vector<idx_t>>(103, "children", {1, 2});
++				    o.WriteProperty(200, "allow_out_of_order", true);
++			    },
++			    [&](Serializer &o) { write_dummy_scan(o); },
++			    [&](Serializer &o) { write_distinct(o, 4); },
++			    [&](Serializer &o) { write_dummy_scan(o); },
++			    [&](Serializer &o) {
++				    o.WriteProperty(100, "type", PhysicalOperatorType::RIGHT_DELIM_JOIN);
++				    o.WriteProperty<vector<LogicalType>>(101, "types", {LogicalType::INTEGER});
++				    o.WriteProperty<idx_t>(102, "estimated_cardinality", 1);
++				    o.WriteProperty<vector<idx_t>>(103, "children", {6});
++				    o.WriteProperty<idx_t>(200, "join", 3);
++				    o.WriteProperty<idx_t>(201, "distinct", 5);
++				    o.WriteProperty<vector<idx_t>>(202, "delim_scans", {0});
++				    o.WriteProperty<optional_idx>(203, "delim_idx", optional_idx(0));
++			    },
++			});
++			REQUIRE_THROWS_AS(Decode(context, bad_right_delim), SerializationException);
++		}
++
++		SECTION(
++		    "M6-2: FunctionSerializer, StructExtract, and UnionExtract reject forged signatures and empty arguments") {
++			auto write_projection_with_raw_fn = [&](const std::function<void(Serializer &)> &write_expr,
++			                                        LogicalType out_type) {
++				return build_ops({
++				    [&](Serializer &o) { write_dummy_scan(o); },
++				    [&](Serializer &o) {
++					    o.WriteProperty(100, "type", PhysicalOperatorType::PROJECTION);
++					    o.WriteProperty<vector<LogicalType>>(101, "types", {out_type});
++					    o.WriteProperty<idx_t>(102, "estimated_cardinality", 1);
++					    o.WriteProperty<vector<idx_t>>(103, "children", {0});
++					    o.WriteList(200, "select_list", 1, [&](Serializer::List &list, idx_t) {
++						    list.WriteObject([&](Serializer &expr) { write_expr(expr); });
++					    });
++				    },
++				});
++			};
++
++			// 1. Concrete function isnan(FLOAT) -> BOOLEAN with tampered return_type = VARCHAR.
++			auto forged_return = write_projection_with_raw_fn(
++			    [&](Serializer &e) {
++				    e.WriteProperty(100, "class", ExpressionClass::BOUND_FUNCTION);
++				    e.WriteProperty(101, "type", ExpressionType::BOUND_FUNCTION);
++				    e.WriteProperty(200, "return_type", LogicalType::VARCHAR);
++				    vector<unique_ptr<Expression>> kids;
++				    kids.push_back(make_uniq<BoundConstantExpression>(Value::FLOAT(1.0f)));
++				    e.WriteProperty(201, "children", kids);
++				    e.WriteProperty<vector<LogicalType>>(501, "arguments", {LogicalType::FLOAT});
++				    e.WriteProperty(
++				        507, "qname",
++				        QualifiedName(Identifier::SystemCatalog(), Identifier::DefaultSchema(), Identifier("isnan")));
++				    e.WriteProperty(503, "has_serialize", false);
++				    e.WriteProperty<idx_t>(508, "positional_arguments", 1);
++				    e.WriteProperty<string>(510, "overload", "(FLOAT)");
++				    e.WriteProperty(
++				        511, "overload_entry",
++				        QualifiedName(Identifier::SystemCatalog(), Identifier::DefaultSchema(), Identifier("isnan")));
++				    e.WriteProperty(202, "is_operator", false);
++			    },
++			    LogicalType::VARCHAR);
++			REQUIRE_THROWS_AS(Decode(context, forged_return), SerializationException);
++
++			// 2. Concrete function isnan(FLOAT) with tampered child type VARCHAR.
++			auto forged_arg = write_projection_with_raw_fn(
++			    [&](Serializer &e) {
++				    e.WriteProperty(100, "class", ExpressionClass::BOUND_FUNCTION);
++				    e.WriteProperty(101, "type", ExpressionType::BOUND_FUNCTION);
++				    e.WriteProperty(200, "return_type", LogicalType::BOOLEAN);
++				    vector<unique_ptr<Expression>> kids;
++				    kids.push_back(make_uniq<BoundConstantExpression>(Value("not_a_float")));
++				    e.WriteProperty(201, "children", kids);
++				    e.WriteProperty<vector<LogicalType>>(501, "arguments", {LogicalType::FLOAT});
++				    e.WriteProperty(
++				        507, "qname",
++				        QualifiedName(Identifier::SystemCatalog(), Identifier::DefaultSchema(), Identifier("isnan")));
++				    e.WriteProperty(503, "has_serialize", false);
++				    e.WriteProperty<idx_t>(508, "positional_arguments", 1);
++				    e.WriteProperty<string>(510, "overload", "(FLOAT)");
++				    e.WriteProperty(
++				        511, "overload_entry",
++				        QualifiedName(Identifier::SystemCatalog(), Identifier::DefaultSchema(), Identifier("isnan")));
++				    e.WriteProperty(202, "is_operator", false);
++			    },
++			    LogicalType::BOOLEAN);
++			REQUIRE_THROWS_AS(Decode(context, forged_arg), SerializationException);
++
++			// 3. struct_extract with empty arguments (previously OOB crash in StructExtractDeserialize).
++			auto empty_struct_extract = write_projection_with_raw_fn(
++			    [&](Serializer &e) {
++				    e.WriteProperty(100, "class", ExpressionClass::BOUND_FUNCTION);
++				    e.WriteProperty(101, "type", ExpressionType::BOUND_FUNCTION);
++				    e.WriteProperty(200, "return_type", LogicalType::INTEGER);
++				    e.WriteProperty<vector<unique_ptr<Expression>>>(201, "children", {});
++				    e.WriteProperty<vector<LogicalType>>(501, "arguments", {});
++				    e.WriteProperty(507, "qname",
++				                    QualifiedName(Identifier::SystemCatalog(), Identifier::DefaultSchema(),
++				                                  Identifier("struct_extract")));
++				    e.WriteProperty(503, "has_serialize", true);
++				    e.WriteProperty<idx_t>(508, "positional_arguments", 0);
++				    e.WriteProperty<string>(510, "overload", "(struct := STRUCT, entry := VARCHAR)");
++				    e.WriteProperty(511, "overload_entry",
++				                    QualifiedName(Identifier::SystemCatalog(), Identifier::DefaultSchema(),
++				                                  Identifier("struct_extract")));
++				    e.WriteObject(504, "function_data",
++				                  [](Serializer &fd) { fd.WriteProperty<idx_t>(100, "index", 0); });
++				    e.WriteProperty(202, "is_operator", false);
++			    },
++			    LogicalType::INTEGER);
++			REQUIRE_THROWS_AS(Decode(context, empty_struct_extract), SerializationException);
++
++			// 4. union_extract with empty arguments (previously OOB crash in UnionExtractDeserialize).
++			auto empty_union_extract = write_projection_with_raw_fn(
++			    [&](Serializer &e) {
++				    e.WriteProperty(100, "class", ExpressionClass::BOUND_FUNCTION);
++				    e.WriteProperty(101, "type", ExpressionType::BOUND_FUNCTION);
++				    e.WriteProperty(200, "return_type", LogicalType::INTEGER);
++				    e.WriteProperty<vector<unique_ptr<Expression>>>(201, "children", {});
++				    e.WriteProperty<vector<LogicalType>>(501, "arguments", {});
++				    e.WriteProperty(507, "qname",
++				                    QualifiedName(Identifier::SystemCatalog(), Identifier::DefaultSchema(),
++				                                  Identifier("union_extract")));
++				    e.WriteProperty(503, "has_serialize", true);
++				    e.WriteProperty<idx_t>(508, "positional_arguments", 0);
++				    e.WriteProperty<string>(510, "overload", "(union := UNION, tag := VARCHAR)");
++				    e.WriteProperty(511, "overload_entry",
++				                    QualifiedName(Identifier::SystemCatalog(), Identifier::DefaultSchema(),
++				                                  Identifier("union_extract")));
++				    e.WriteObject(504, "function_data", [](Serializer &fd) {
++					    fd.WriteProperty<string>(100, "key", "a");
++					    fd.WriteProperty<idx_t>(101, "index", 0);
++				    });
++				    e.WriteProperty(202, "is_operator", false);
++			    },
++			    LogicalType::INTEGER);
++			REQUIRE_THROWS_AS(Decode(context, empty_union_extract), SerializationException);
++
++			// 5. struct_extract with forged return_type (VARCHAR instead of field type INTEGER).
++			auto struct_type = LogicalType::STRUCT({{"a", LogicalType::INTEGER}});
++			auto forged_struct_return = write_projection_with_raw_fn(
++			    [&](Serializer &e) {
++				    e.WriteProperty(100, "class", ExpressionClass::BOUND_FUNCTION);
++				    e.WriteProperty(101, "type", ExpressionType::BOUND_FUNCTION);
++				    e.WriteProperty(200, "return_type", LogicalType::VARCHAR);
++				    vector<unique_ptr<Expression>> kids;
++				    kids.push_back(make_uniq<BoundConstantExpression>(Value::STRUCT(struct_type, {Value::INTEGER(7)})));
++				    kids.push_back(make_uniq<BoundConstantExpression>(Value("a")));
++				    e.WriteProperty(201, "children", kids);
++				    e.WriteProperty<vector<LogicalType>>(501, "arguments", {struct_type, LogicalType::VARCHAR});
++				    e.WriteProperty(507, "qname",
++				                    QualifiedName(Identifier::SystemCatalog(), Identifier::DefaultSchema(),
++				                                  Identifier("struct_extract")));
++				    e.WriteProperty(503, "has_serialize", true);
++				    e.WriteProperty<idx_t>(508, "positional_arguments", 2);
++				    e.WriteProperty<string>(510, "overload", "(struct := STRUCT, entry := VARCHAR)");
++				    e.WriteProperty(511, "overload_entry",
++				                    QualifiedName(Identifier::SystemCatalog(), Identifier::DefaultSchema(),
++				                                  Identifier("struct_extract")));
++				    e.WriteObject(504, "function_data",
++				                  [](Serializer &fd) { fd.WriteProperty<idx_t>(100, "index", 0); });
++				    e.WriteProperty(202, "is_operator", false);
++			    },
++			    LogicalType::VARCHAR);
++			REQUIRE_THROWS_AS(Decode(context, forged_struct_return), SerializationException);
++
++			// 6. union_extract with forged return_type (VARCHAR instead of member type INTEGER).
++			auto union_type = LogicalType::UNION({{"a", LogicalType::INTEGER}, {"b", LogicalType::VARCHAR}});
++			auto forged_union_return = write_projection_with_raw_fn(
++			    [&](Serializer &e) {
++				    e.WriteProperty(100, "class", ExpressionClass::BOUND_FUNCTION);
++				    e.WriteProperty(101, "type", ExpressionType::BOUND_FUNCTION);
++				    e.WriteProperty(200, "return_type", LogicalType::VARCHAR);
++				    vector<unique_ptr<Expression>> kids;
++				    kids.push_back(make_uniq<BoundConstantExpression>(
++				        Value::UNION(UnionType::CopyMemberTypes(union_type), 0, Value::INTEGER(7))));
++				    kids.push_back(make_uniq<BoundConstantExpression>(Value("a")));
++				    e.WriteProperty(201, "children", kids);
++				    e.WriteProperty<vector<LogicalType>>(501, "arguments", {union_type, LogicalType::VARCHAR});
++				    e.WriteProperty(507, "qname",
++				                    QualifiedName(Identifier::SystemCatalog(), Identifier::DefaultSchema(),
++				                                  Identifier("union_extract")));
++				    e.WriteProperty(503, "has_serialize", true);
++				    e.WriteProperty<idx_t>(508, "positional_arguments", 2);
++				    e.WriteProperty<string>(510, "overload", "(union := UNION, tag := VARCHAR)");
++				    e.WriteProperty(511, "overload_entry",
++				                    QualifiedName(Identifier::SystemCatalog(), Identifier::DefaultSchema(),
++				                                  Identifier("union_extract")));
++				    e.WriteObject(504, "function_data", [](Serializer &fd) {
++					    fd.WriteProperty<string>(100, "key", "a");
++					    fd.WriteProperty<idx_t>(101, "index", 0);
++				    });
++				    e.WriteProperty(202, "is_operator", false);
++			    },
++			    LogicalType::VARCHAR);
++			REQUIRE_THROWS_AS(Decode(context, forged_union_return), SerializationException);
++		}
++
++		SECTION("M6-3: Operator children must form a strict tree without duplicate or shared DAG edges") {
++			// Same child referenced twice by one parent: children = [0, 0].
++			auto dup_child = build_ops({
++			    [&](Serializer &o) { write_dummy_scan(o); },
++			    [&](Serializer &o) {
++				    o.WriteProperty(100, "type", PhysicalOperatorType::CROSS_PRODUCT);
++				    o.WriteProperty<vector<LogicalType>>(101, "types", {LogicalType::INTEGER, LogicalType::INTEGER});
++				    o.WriteProperty<idx_t>(102, "estimated_cardinality", 1);
++				    o.WriteProperty<vector<idx_t>>(103, "children", {0, 0});
++			    },
++			});
++			REQUIRE_THROWS_AS(Decode(context, dup_child), SerializationException);
++
++			// Diamond DAG: op 1 and op 2 both have op 0 as child, joined by op 3.
++			auto diamond_dag = build_ops({
++			    [&](Serializer &o) { write_dummy_scan(o); },
++			    [&](Serializer &o) {
++				    o.WriteProperty(100, "type", PhysicalOperatorType::PROJECTION);
++				    o.WriteProperty<vector<LogicalType>>(101, "types", {LogicalType::INTEGER});
++				    o.WriteProperty<idx_t>(102, "estimated_cardinality", 1);
++				    o.WriteProperty<vector<idx_t>>(103, "children", {0});
++				    vector<unique_ptr<Expression>> proj;
++				    proj.push_back(make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0));
++				    o.WriteProperty(200, "select_list", proj);
++			    },
++			    [&](Serializer &o) {
++				    o.WriteProperty(100, "type", PhysicalOperatorType::PROJECTION);
++				    o.WriteProperty<vector<LogicalType>>(101, "types", {LogicalType::INTEGER});
++				    o.WriteProperty<idx_t>(102, "estimated_cardinality", 1);
++				    o.WriteProperty<vector<idx_t>>(103, "children", {0});
++				    vector<unique_ptr<Expression>> proj;
++				    proj.push_back(make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0));
++				    o.WriteProperty(200, "select_list", proj);
++			    },
++			    [&](Serializer &o) {
++				    o.WriteProperty(100, "type", PhysicalOperatorType::CROSS_PRODUCT);
++				    o.WriteProperty<vector<LogicalType>>(101, "types", {LogicalType::INTEGER, LogicalType::INTEGER});
++				    o.WriteProperty<idx_t>(102, "estimated_cardinality", 1);
++				    o.WriteProperty<vector<idx_t>>(103, "children", {1, 2});
++			    },
++			});
++			REQUIRE_THROWS_AS(Decode(context, diamond_dag), SerializationException);
++		}
++
++		SECTION(
++		    "M6-4: PERFECT_HASH_GROUP_BY validates bit cap, group expressions, minima, and non-distinct aggregates") {
++			auto write_perfect_hash = [&](vector<LogicalType> child_types, vector<LogicalType> out_types,
++			                              vector<unique_ptr<Expression>> groups, vector<Value> minima,
++			                              vector<idx_t> req_bits) {
++				return build_ops({
++				    [&](Serializer &o) { write_dummy_scan(o, child_types); },
++				    [&](Serializer &o) {
++					    o.WriteProperty(100, "type", PhysicalOperatorType::PERFECT_HASH_GROUP_BY);
++					    o.WriteProperty(101, "types", out_types);
++					    o.WriteProperty<idx_t>(102, "estimated_cardinality", 1);
++					    o.WriteProperty<vector<idx_t>>(103, "children", {0});
++					    o.WriteProperty<vector<unique_ptr<Expression>>>(200, "aggregates", {});
++					    o.WriteProperty<vector<idx_t>>(201, "filter_indexes", {});
++					    o.WriteProperty(202, "groups", groups);
++					    o.WriteProperty(203, "group_minima", minima);
++					    o.WriteProperty(204, "required_bits", req_bits);
++				    },
++				});
++			};
++
++			// required_bits > 32 rejected
++			{
++				vector<unique_ptr<Expression>> groups;
++				groups.push_back(make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0));
++				auto payload = write_perfect_hash({LogicalType::INTEGER}, {LogicalType::INTEGER}, std::move(groups),
++				                                  {Value::INTEGER(0)}, {33});
++				REQUIRE_THROWS_AS(Decode(context, payload), SerializationException);
++			}
++			// required_bits == 0 rejected
++			{
++				vector<unique_ptr<Expression>> groups;
++				groups.push_back(make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0));
++				auto payload = write_perfect_hash({LogicalType::INTEGER}, {LogicalType::INTEGER}, std::move(groups),
++				                                  {Value::INTEGER(0)}, {0});
++				REQUIRE_THROWS_AS(Decode(context, payload), SerializationException);
++			}
++			// NULL minimum rejected
++			{
++				vector<unique_ptr<Expression>> groups;
++				groups.push_back(make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0));
++				auto payload = write_perfect_hash({LogicalType::INTEGER}, {LogicalType::INTEGER}, std::move(groups),
++				                                  {Value(LogicalType::INTEGER)}, {4});
++				REQUIRE_THROWS_AS(Decode(context, payload), SerializationException);
++			}
++			// Mismatched minimum type rejected
++			{
++				vector<unique_ptr<Expression>> groups;
++				groups.push_back(make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0));
++				auto payload = write_perfect_hash({LogicalType::INTEGER}, {LogicalType::INTEGER}, std::move(groups),
++				                                  {Value("bad_min")}, {4});
++				REQUIRE_THROWS_AS(Decode(context, payload), SerializationException);
++			}
++			// Non-BOUND_REF group expression rejected
++			{
++				vector<unique_ptr<Expression>> groups;
++				groups.push_back(make_uniq<BoundConstantExpression>(Value::INTEGER(1)));
++				auto payload = write_perfect_hash({LogicalType::INTEGER}, {LogicalType::INTEGER}, std::move(groups),
++				                                  {Value::INTEGER(0)}, {4});
++				REQUIRE_THROWS_AS(Decode(context, payload), SerializationException);
++			}
++			// Non-integral group type (VARCHAR) rejected
++			{
++				vector<unique_ptr<Expression>> groups;
++				groups.push_back(make_uniq<BoundReferenceExpression>(LogicalType::VARCHAR, 0));
++				auto payload = write_perfect_hash({LogicalType::VARCHAR}, {LogicalType::VARCHAR}, std::move(groups),
++				                                  {Value("a")}, {4});
++				REQUIRE_THROWS_AS(Decode(context, payload), SerializationException);
++			}
++		}
++
++		SECTION("M6-5: Exchange deserialization caps consumer_count to prevent DoS loop") {
++			auto huge_consumers = build_ops({
++			    [&](Serializer &o) {
++				    o.WriteProperty(100, "type", PhysicalOperatorType::CTE_SCAN);
++				    o.WriteProperty<vector<LogicalType>>(101, "types", {LogicalType::INTEGER});
++				    o.WriteProperty<idx_t>(102, "estimated_cardinality", 1);
++				    o.WriteProperty<vector<idx_t>>(103, "children", {});
++				    o.WriteProperty(200, "consumer_source", true);
++				    o.WriteProperty<TableIndex>(201, "cte_index", TableIndex(0));
++				    o.WriteObject(202, "exchange", [](Serializer &shared) {
++					    shared.WriteProperty<idx_t>(100, "id", 0);
++					    shared.WriteObject(101, "definition", [](Serializer &def) {
++						    def.WriteProperty<vector<LogicalType>>(100, "types", {LogicalType::INTEGER});
++						    def.WriteProperty(101, "run_to_completion", true);
++						    def.WriteProperty(102, "source_order", OrderPreservationType::NO_ORDER);
++						    def.WriteProperty(103, "use_batch_index", false);
++						    def.WriteProperty<uint8_t>(
++						        104, "buffer_mode",
++						        static_cast<uint8_t>(PipelineBroadcastExchangeBufferMode::BUFFER_ALL));
++						    def.WriteProperty<idx_t>(105, "consumer_count", 1000000);
++					    });
++				    });
++				    o.WriteProperty<idx_t>(203, "consumer_idx", 0);
++			    },
++			});
++			REQUIRE_THROWS_AS(Decode(context, huge_consumers), SerializationException);
++		}
++
++		SECTION("M6-6: PIVOT rejects null/empty aggregates and inconsistent child/output layouts") {
++			// Null aggregate pointer inside bound_pivot.aggregates.
++			auto null_aggr_pivot = build_ops({
++			    [&](Serializer &o) {
++				    write_dummy_scan(o, {LogicalType::VARCHAR, LogicalType::LIST(LogicalType::BIGINT),
++				                         LogicalType::LIST(LogicalType::VARCHAR)});
++			    },
++			    [&](Serializer &o) {
++				    o.WriteProperty(100, "type", PhysicalOperatorType::PIVOT);
++				    o.WriteProperty<vector<LogicalType>>(101, "types", {LogicalType::VARCHAR, LogicalType::BIGINT});
++				    o.WriteProperty<idx_t>(102, "estimated_cardinality", 1);
++				    o.WriteProperty<vector<idx_t>>(103, "children", {0});
++				    BoundPivotInfo info;
++				    info.group_count = 1;
++				    info.types = {LogicalType::VARCHAR, LogicalType::BIGINT};
++				    info.pivot_values = {"p0"};
++				    info.aggregates.push_back(nullptr);
++				    o.WriteProperty(200, "bound_pivot", info);
++			    },
++			});
++			REQUIRE_THROWS_AS(Decode(context, null_aggr_pivot), SerializationException);
++
++			// Empty aggregates list inside bound_pivot.
++			auto empty_aggr_pivot = build_ops({
++			    [&](Serializer &o) {
++				    write_dummy_scan(o, {LogicalType::VARCHAR, LogicalType::LIST(LogicalType::VARCHAR)});
++			    },
++			    [&](Serializer &o) {
++				    o.WriteProperty(100, "type", PhysicalOperatorType::PIVOT);
++				    o.WriteProperty<vector<LogicalType>>(101, "types", {LogicalType::VARCHAR});
++				    o.WriteProperty<idx_t>(102, "estimated_cardinality", 1);
++				    o.WriteProperty<vector<idx_t>>(103, "children", {0});
++				    BoundPivotInfo info;
++				    info.group_count = 1;
++				    info.types = {LogicalType::VARCHAR};
++				    o.WriteProperty(200, "bound_pivot", info);
++			    },
++			});
++			REQUIRE_THROWS_AS(Decode(context, empty_aggr_pivot), SerializationException);
++
++			// Non-LIST child column for a valid PIVOT aggregate.
++			auto valid_pivot_plan = PlanQuery(context, "PIVOT t ON b IN (0, 1) USING list(a) GROUP BY c");
++			auto valid_pivot = FindOperator<PhysicalPivot>(valid_pivot_plan->Root());
++			if (valid_pivot) {
++				auto bad_child_pivot = build_ops({
++				    [&](Serializer &o) { write_dummy_scan(o, {LogicalType::VARCHAR}); },
++				    [&](Serializer &o) {
++					    o.WriteProperty(100, "type", PhysicalOperatorType::PIVOT);
++					    o.WriteProperty(101, "types", valid_pivot->types);
++					    o.WriteProperty<idx_t>(102, "estimated_cardinality", 1);
++					    o.WriteProperty<vector<idx_t>>(103, "children", {0});
++					    o.WriteProperty(200, "bound_pivot", valid_pivot->bound_pivot);
++				    },
++				});
++				REQUIRE_THROWS_AS(Decode(context, bad_child_pivot), SerializationException);
++			}
++		}
++
++		SECTION("M6-7: RECURSIVE_KEY_JOIN rejects malformed layouts with SerializationException") {
++			auto write_state_scan = [](Serializer &o) {
++				o.WriteProperty(100, "type", PhysicalOperatorType::RECURSIVE_RECURRING_CTE_SCAN);
++				o.WriteProperty<vector<LogicalType>>(101, "types", {LogicalType::INTEGER, LogicalType::INTEGER});
++				o.WriteProperty<idx_t>(102, "estimated_cardinality", 1);
++				o.WriteProperty<vector<idx_t>>(103, "children", {});
++				o.WriteProperty(200, "state_scan", true);
++				o.WriteProperty<TableIndex>(201, "cte_index", TableIndex(0));
++				o.WriteProperty<idx_t>(202, "recursive_cte", 0);
++				o.WriteProperty<vector<idx_t>>(203, "distinct_idx", {0});
++				o.WriteProperty<vector<idx_t>>(204, "payload_idx", {1});
++				o.WriteProperty<vector<LogicalType>>(205, "hash_key_types", {LogicalType::INTEGER});
++				o.WriteProperty<vector<LogicalType>>(206, "aggregate_types", {});
++				o.WriteProperty<vector<bool>>(207, "key_requires_normalization", {false});
++				o.WriteProperty<vector<vector<idx_t>>>(208, "partial_key_index_specs", {});
++			};
++
++			// Empty state_key_indices -> SerializationException (not InternalException).
++			auto empty_keys = build_ops({
++			    write_state_scan,
++			    [&](Serializer &o) { write_dummy_scan(o); },
++			    [&](Serializer &o) {
++				    o.WriteProperty(100, "type", PhysicalOperatorType::RECURSIVE_KEY_JOIN);
++				    o.WriteProperty<vector<LogicalType>>(101, "types", {LogicalType::INTEGER});
++				    o.WriteProperty<idx_t>(102, "estimated_cardinality", 1);
++				    o.WriteProperty<vector<idx_t>>(103, "children", {1});
++				    o.WriteProperty<idx_t>(200, "state_scan", 0);
++				    o.WriteProperty(201, "state_on_left", false);
++				    o.WriteProperty<vector<idx_t>>(202, "state_key_indices", {});
++				    o.WriteProperty<vector<idx_t>>(203, "probe_key_indices", {});
++				    o.WriteProperty<vector<ExpressionType>>(204, "key_comparisons", {});
++				    o.WriteProperty<vector<unique_ptr<Expression>>>(205, "probe_key_normalizers", {});
++				    o.WriteProperty<vector<idx_t>>(206, "left_projection_map", {});
++				    o.WriteProperty<vector<idx_t>>(207, "right_projection_map", {});
++			    },
++			});
++			REQUIRE_THROWS_AS(Decode(context, empty_keys), SerializationException);
++
++			// Out-of-bounds left_projection_map -> SerializationException.
++			auto bad_proj = build_ops({
++			    write_state_scan,
++			    [&](Serializer &o) { write_dummy_scan(o); },
++			    [&](Serializer &o) {
++				    o.WriteProperty(100, "type", PhysicalOperatorType::RECURSIVE_KEY_JOIN);
++				    o.WriteProperty<vector<LogicalType>>(101, "types", {LogicalType::INTEGER});
++				    o.WriteProperty<idx_t>(102, "estimated_cardinality", 1);
++				    o.WriteProperty<vector<idx_t>>(103, "children", {1});
++				    o.WriteProperty<idx_t>(200, "state_scan", 0);
++				    o.WriteProperty(201, "state_on_left", false);
++				    o.WriteProperty<vector<idx_t>>(202, "state_key_indices", {0});
++				    o.WriteProperty<vector<idx_t>>(203, "probe_key_indices", {0});
++				    o.WriteProperty<vector<ExpressionType>>(204, "key_comparisons", {ExpressionType::COMPARE_EQUAL});
++				    o.WriteProperty<vector<unique_ptr<Expression>>>(205, "probe_key_normalizers", {});
++				    o.WriteProperty<vector<idx_t>>(206, "left_projection_map", {99});
++				    o.WriteProperty<vector<idx_t>>(207, "right_projection_map", {});
++			    },
++			});
++			REQUIRE_THROWS_AS(Decode(context, bad_proj), SerializationException);
++		}
++	});
++
++	SECTION("M1-6: BinaryDeserializer rejects oversized string length without allocation and caps nesting depth") {
++		// 1. Truncated stream claiming 0xFFFFFFFF-byte string throws SerializationException immediately.
++		{
++			MemoryStream stream;
++			field_id_t field_id = 100;
++			stream.WriteData(const_data_ptr_cast(&field_id), sizeof(field_id));
++			// Varint encoding of 0xFFFFFFFF (5 bytes: 0xFF 0xFF 0xFF 0xFF 0x0F).
++			data_t huge_len[5] = {0xFF, 0xFF, 0xFF, 0xFF, 0x0F};
++			stream.WriteData(huge_len, sizeof(huge_len));
++			data_t trailing[4] = {'a', 'b', 'c', 'd'};
++			stream.WriteData(trailing, sizeof(trailing));
++
++			stream.Rewind();
++			BinaryDeserializer deserializer(stream);
++			deserializer.Begin();
++			REQUIRE_THROWS_AS(deserializer.ReadProperty<string>(100, "huge"), SerializationException);
++		}
++
++		// 2. Valid large string (> 65536 bytes) round-trips bit-for-bit via chunked ReadString.
++		{
++			string large(150000, 'x');
++			for (idx_t i = 0; i < large.size(); i++) {
++				large[i] = static_cast<char>('a' + (i % 26));
++			}
++			MemoryStream stream;
++			BinarySerializer serializer(stream);
++			serializer.Begin();
++			serializer.WriteProperty(100, "large", large);
++			serializer.End();
++
++			stream.Rewind();
++			BinaryDeserializer deserializer(stream);
++			deserializer.Begin();
++			auto restored = deserializer.ReadProperty<string>(100, "large");
++			deserializer.End();
++			REQUIRE(restored == large);
++		}
++
++		// 3. Excessive object nesting depth (> 512) throws SerializationException cleanly.
++		{
++			MemoryStream stream;
++			BinarySerializer serializer(stream);
++			std::function<void(idx_t)> write_nested = [&](idx_t depth) {
++				if (depth == 0) {
++					serializer.WriteProperty<int32_t>(101, "leaf", 1);
++					return;
++				}
++				serializer.WriteObject(100, "nested", [&](Serializer &) { write_nested(depth - 1); });
++			};
++			serializer.Begin();
++			write_nested(520);
++			serializer.End();
++
++			stream.Rewind();
++			BinaryDeserializer deserializer(stream);
++			std::function<void(idx_t)> read_nested = [&](idx_t depth) {
++				if (depth == 0) {
++					(void)deserializer.ReadProperty<int32_t>(101, "leaf");
++					return;
++				}
++				deserializer.ReadObject(100, "nested", [&](Deserializer &) { read_nested(depth - 1); });
++			};
++			deserializer.Begin();
++			REQUIRE_THROWS_AS(read_nested(520), SerializationException);
++		}
++	}
++
++	// Verify complex aggregate with StateDestroy (list/string_agg) in PIVOT round-trips cleanly.
++	REQUIRE_NO_FAIL(con.Query("SET pivot_filter_threshold = 1"));
++	REQUIRE_NO_FAIL(con.Query("SET debug_verify_physical_plan_codec = true"));
++	auto pivot_res = con.Query("PIVOT t ON b IN (0, 1, 2) USING list(a), string_agg(c, ',') GROUP BY c");
++	REQUIRE_NO_FAIL(*pivot_res);
++	REQUIRE_NO_FAIL(con.Query("RESET debug_verify_physical_plan_codec"));
++	REQUIRE_NO_FAIL(con.Query("RESET pivot_filter_threshold"));
 +}
 +
 +// The digests of the same payloads must not depend on the process: scripts/physical_plan_digest_check.py runs this test

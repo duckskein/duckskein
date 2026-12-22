@@ -16,6 +16,9 @@ namespace duckskein {
 
 namespace {
 
+static constexpr uint64_t MAX_SAFE_DURATION_MS = 1000000000000ULL;
+static constexpr uint64_t MAX_PARTITIONS_PER_WORKER = 65536ULL;
+
 bool IsBlankString(const string &value) {
 	for (char ch : value) {
 		if (!std::isspace(static_cast<unsigned char>(ch))) {
@@ -32,6 +35,14 @@ void RejectNullSetting(const char *name, const Value &parameter) {
 	}
 }
 
+SettingLookupResult TryGetPairedSetting(const ClientContext &context, SetScope scope, const Identifier &key,
+                                        Value &result) {
+	if (scope == SetScope::GLOBAL) {
+		return DatabaseInstance::GetDatabase(context).TryGetCurrentSetting(key, result);
+	}
+	return context.TryGetCurrentSetting(key, result);
+}
+
 void ValidateExecutionSetting(ClientContext &, SetScope, Value &parameter) {
 	RejectNullSetting("duckskein_execution", parameter);
 	const auto mode = ParseExecutionMode(parameter.ToString());
@@ -44,17 +55,35 @@ void ValidateNonNullVarcharSetting(ClientContext &, SetScope, Value &parameter) 
 
 void ValidateMaxQueryDurationSetting(ClientContext &, SetScope, Value &parameter) {
 	RejectNullSetting("duckskein_max_query_duration", parameter);
-	if (parameter.GetValue<uint64_t>() == 0) {
+	const uint64_t duration_ms = parameter.GetValue<uint64_t>();
+	if (duration_ms == 0 || duration_ms > MAX_SAFE_DURATION_MS) {
 		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "INVALID_SETTING_RANGE",
-		                    "duckskein_max_query_duration must be strictly positive (> 0 ms)");
+		                    "duckskein_max_query_duration must be in [1, 1000000000000] ms");
 	}
 }
 
 void ValidateOwnerLossTimeoutSetting(ClientContext &, SetScope, Value &parameter) {
 	RejectNullSetting("duckskein_owner_loss_timeout", parameter);
-	if (parameter.GetValue<uint64_t>() < MIN_OWNER_LOSS_TIMEOUT_MS) {
+	const uint64_t timeout_ms = parameter.GetValue<uint64_t>();
+	if (timeout_ms < MIN_OWNER_LOSS_TIMEOUT_MS || timeout_ms > MAX_SAFE_DURATION_MS) {
 		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "INVALID_SETTING_RANGE",
-		                    "duckskein_owner_loss_timeout must be at least 3000 ms");
+		                    "duckskein_owner_loss_timeout must be in [3000, 1000000000000] ms");
+	}
+}
+
+void ValidateSafeDurationMsSetting(ClientContext &, SetScope, Value &parameter) {
+	RejectNullSetting("duckskein duration setting", parameter);
+	if (parameter.GetValue<uint64_t>() > MAX_SAFE_DURATION_MS) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "INVALID_SETTING_RANGE",
+		                    "Duration setting must be <= 1000000000000 ms");
+	}
+}
+
+void ValidatePartitionsPerWorkerSetting(ClientContext &, SetScope, Value &parameter) {
+	RejectNullSetting("duckskein_partitions_per_worker", parameter);
+	if (parameter.GetValue<uint64_t>() > MAX_PARTITIONS_PER_WORKER) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "INVALID_SETTING_RANGE",
+		                    "duckskein_partitions_per_worker must be <= 65536");
 	}
 }
 
@@ -90,13 +119,13 @@ void ValidateExchangeCreditBytesSetting(ClientContext &, SetScope, Value &parame
 	}
 }
 
-void ValidateExchangeModeSetting(ClientContext &context, SetScope, Value &parameter) {
+void ValidateExchangeModeSetting(ClientContext &context, SetScope scope, Value &parameter) {
 	RejectNullSetting("duckskein_exchange_mode", parameter);
 	const auto mode = ParseExchangeTransportMode(parameter.ToString());
 	if (mode == ExchangeTransportMode::OBJECT_STORE) {
 		Value uri_val;
-		const bool has_uri = context.TryGetCurrentSetting("duckskein_exchange_spool_uri", uri_val) &&
-		                     !uri_val.IsNull() && !uri_val.ToString().empty();
+		const bool has_uri = TryGetPairedSetting(context, scope, "duckskein_exchange_spool_uri", uri_val) &&
+		                     !uri_val.IsNull() && !IsBlankString(uri_val.ToString());
 		if (!has_uri) {
 			ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "MISSING_EXCHANGE_SPOOL_URI",
 			                    "duckskein_exchange_spool_uri must be set before enabling "
@@ -106,12 +135,16 @@ void ValidateExchangeModeSetting(ClientContext &context, SetScope, Value &parame
 	parameter = Value(ExchangeTransportModeToString(mode));
 }
 
-void ValidateExchangeSpoolUriSetting(ClientContext &context, SetScope, Value &parameter) {
+void ValidateExchangeSpoolUriSetting(ClientContext &context, SetScope scope, Value &parameter) {
 	RejectNullSetting("duckskein_exchange_spool_uri", parameter);
 	const string uri = parameter.ToString();
+	if (!uri.empty() && IsBlankString(uri)) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "INVALID_EXCHANGE_SPOOL_URI",
+		                    "duckskein_exchange_spool_uri must not be whitespace-only");
+	}
 	if (uri.empty()) {
 		Value mode_val;
-		if (context.TryGetCurrentSetting("duckskein_exchange_mode", mode_val) && !mode_val.IsNull() &&
+		if (TryGetPairedSetting(context, scope, "duckskein_exchange_mode", mode_val) && !mode_val.IsNull() &&
 		    ParseExchangeTransportMode(mode_val.ToString()) == ExchangeTransportMode::OBJECT_STORE) {
 			ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "MISSING_EXCHANGE_SPOOL_URI",
 			                    "duckskein_exchange_spool_uri cannot be cleared while "
@@ -120,12 +153,12 @@ void ValidateExchangeSpoolUriSetting(ClientContext &context, SetScope, Value &pa
 	}
 }
 
-void ValidateRaceMinRowsSetting(ClientContext &context, SetScope, Value &parameter) {
+void ValidateRaceMinRowsSetting(ClientContext &context, SetScope scope, Value &parameter) {
 	RejectNullSetting("duckskein_race_min_rows", parameter);
 	const uint64_t new_min = parameter.GetValue<uint64_t>();
 	Value max_val;
 	uint64_t current_max = 50000000ULL;
-	if (context.TryGetCurrentSetting("duckskein_race_max_rows", max_val) && !max_val.IsNull()) {
+	if (TryGetPairedSetting(context, scope, "duckskein_race_max_rows", max_val) && !max_val.IsNull()) {
 		current_max = max_val.GetValue<uint64_t>();
 	}
 	if (new_min > current_max) {
@@ -134,12 +167,12 @@ void ValidateRaceMinRowsSetting(ClientContext &context, SetScope, Value &paramet
 	}
 }
 
-void ValidateRaceMaxRowsSetting(ClientContext &context, SetScope, Value &parameter) {
+void ValidateRaceMaxRowsSetting(ClientContext &context, SetScope scope, Value &parameter) {
 	RejectNullSetting("duckskein_race_max_rows", parameter);
 	const uint64_t new_max = parameter.GetValue<uint64_t>();
 	Value min_val;
 	uint64_t current_min = 100000ULL;
-	if (context.TryGetCurrentSetting("duckskein_race_min_rows", min_val) && !min_val.IsNull()) {
+	if (TryGetPairedSetting(context, scope, "duckskein_race_min_rows", min_val) && !min_val.IsNull()) {
 		current_min = min_val.GetValue<uint64_t>();
 	}
 	if (new_max < current_min) {
@@ -148,13 +181,28 @@ void ValidateRaceMaxRowsSetting(ClientContext &context, SetScope, Value &paramet
 	}
 }
 
-void ValidateTlsPathSetting(ClientContext &, SetScope, Value &parameter) {
+void ValidateTlsPathSetting(ClientContext &context, SetScope, Value &parameter) {
 	RejectNullSetting("duckskein_tls_*_path", parameter);
 	const string path = parameter.ToString();
 	if (!path.empty() && IsBlankString(path)) {
 		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "INVALID_TLS_PATH",
 		                    "TLS file path setting must not be whitespace-only");
 	}
+	GetDatabaseState(DatabaseInstance::GetDatabase(context))->GetClusterManager().ClearHealthCache();
+}
+
+void ValidateInsecurePlaintextSetting(ClientContext &context, SetScope, Value &parameter) {
+	RejectNullSetting("duckskein_insecure_plaintext", parameter);
+	GetDatabaseState(DatabaseInstance::GetDatabase(context))->GetClusterManager().ClearHealthCache();
+}
+
+void AddGlobalOnlyExtensionOption(DBConfig &config, const Identifier &name, string description, LogicalType type,
+                                  const Value &default_value, set_option_callback_t callback) {
+	ExtensionOption option(std::move(description), std::move(type), callback, default_value, SetScope::GLOBAL,
+	                       /*is_debug_p=*/false, /*is_deprecated_p=*/false);
+	option.supports_global = true;
+	option.supports_session = false;
+	config.AddExtensionOption(name, std::move(option));
 }
 
 void RegisterAllSettings(DBConfig &config) {
@@ -174,10 +222,10 @@ void RegisterAllSettings(DBConfig &config) {
 	    LogicalType::UBIGINT, Value::UBIGINT(65536ULL), ValidateNonNullUbigintSetting, SetScope::SESSION);
 	config.AddExtensionOption("duckskein_planning_sample_budget_ms",
 	                          "Total planning-time sampling time budget in milliseconds", LogicalType::UBIGINT,
-	                          Value::UBIGINT(200ULL), ValidateNonNullUbigintSetting, SetScope::SESSION);
+	                          Value::UBIGINT(200ULL), ValidateSafeDurationMsSetting, SetScope::SESSION);
 	config.AddExtensionOption("duckskein_partitions_per_worker",
 	                          "Partitions per Worker (0 inherits native DuckDB threads count)", LogicalType::UBIGINT,
-	                          Value::UBIGINT(0ULL), ValidateNonNullUbigintSetting, SetScope::SESSION);
+	                          Value::UBIGINT(0ULL), ValidatePartitionsPerWorkerSetting, SetScope::SESSION);
 	config.AddExtensionOption("duckskein_recursive_cte_mode",
 	                          "Distributed recursive CTE mode: 'auto', 'single_owner', or 'rounds'",
 	                          LogicalType::VARCHAR, Value("auto"), ValidateRecursiveCteModeSetting, SetScope::SESSION);
@@ -194,7 +242,7 @@ void RegisterAllSettings(DBConfig &config) {
 	                          LogicalType::VARCHAR, Value(""), ValidateExchangeSpoolUriSetting, SetScope::SESSION);
 	config.AddExtensionOption(
 	    "duckskein_race_delay_ms", "Delay in ms before launching speculative cluster race in auto mode (0 disables)",
-	    LogicalType::UBIGINT, Value::UBIGINT(1000ULL), ValidateNonNullUbigintSetting, SetScope::SESSION);
+	    LogicalType::UBIGINT, Value::UBIGINT(1000ULL), ValidateSafeDurationMsSetting, SetScope::SESSION);
 	config.AddExtensionOption("duckskein_race_min_rows",
 	                          "Lower estimated row bound for speculative racing in auto mode", LogicalType::UBIGINT,
 	                          Value::UBIGINT(100000ULL), ValidateRaceMinRowsSetting, SetScope::SESSION);
@@ -209,22 +257,22 @@ void RegisterAllSettings(DBConfig &config) {
 	                          Value::BOOLEAN(true), ValidateNonNullBoolSetting, SetScope::SESSION);
 
 	// 6 DatabaseInstance-scoped settings (GLOBAL / WORKER_START, design doc 12 section 9.2).
-	config.AddExtensionOption(
-	    "duckskein_worker_max_active_queries", "Worker QueryDriver pool limit (0 inherits native DuckDB threads count)",
-	    LogicalType::UBIGINT, Value::UBIGINT(0ULL), ValidateNonNullUbigintSetting, SetScope::GLOBAL);
-	config.AddExtensionOption("duckskein_spool_directory",
-	                          "Directory for LOCAL_WORKER materialized inputs and local spool", LogicalType::VARCHAR,
-	                          Value(""), ValidateNonNullVarcharSetting, SetScope::GLOBAL);
-	config.AddExtensionOption("duckskein_tls_cert_path", "PEM certificate file path for internal mTLS",
-	                          LogicalType::VARCHAR, Value(""), ValidateTlsPathSetting, SetScope::GLOBAL);
-	config.AddExtensionOption("duckskein_tls_key_path", "PEM private key file path for internal mTLS",
-	                          LogicalType::VARCHAR, Value(""), ValidateTlsPathSetting, SetScope::GLOBAL);
-	config.AddExtensionOption("duckskein_tls_ca_path", "Trusted CA bundle file path for internal mTLS",
-	                          LogicalType::VARCHAR, Value(""), ValidateTlsPathSetting, SetScope::GLOBAL);
-	config.AddExtensionOption("duckskein_insecure_plaintext",
-	                          "Development-only opt-out permitting plaintext on non-loopback cluster addresses",
-	                          LogicalType::BOOLEAN, Value::BOOLEAN(false), ValidateNonNullBoolSetting,
-	                          SetScope::GLOBAL);
+	// Registered with supports_session = false so SET SESSION cannot bypass instance-level security or worker policy.
+	AddGlobalOnlyExtensionOption(config, "duckskein_worker_max_active_queries",
+	                             "Worker QueryDriver pool limit (0 inherits native DuckDB threads count)",
+	                             LogicalType::UBIGINT, Value::UBIGINT(0ULL), ValidateNonNullUbigintSetting);
+	AddGlobalOnlyExtensionOption(config, "duckskein_spool_directory",
+	                             "Directory for LOCAL_WORKER materialized inputs and local spool", LogicalType::VARCHAR,
+	                             Value(""), ValidateNonNullVarcharSetting);
+	AddGlobalOnlyExtensionOption(config, "duckskein_tls_cert_path", "PEM certificate file path for internal mTLS",
+	                             LogicalType::VARCHAR, Value(""), ValidateTlsPathSetting);
+	AddGlobalOnlyExtensionOption(config, "duckskein_tls_key_path", "PEM private key file path for internal mTLS",
+	                             LogicalType::VARCHAR, Value(""), ValidateTlsPathSetting);
+	AddGlobalOnlyExtensionOption(config, "duckskein_tls_ca_path", "Trusted CA bundle file path for internal mTLS",
+	                             LogicalType::VARCHAR, Value(""), ValidateTlsPathSetting);
+	AddGlobalOnlyExtensionOption(config, "duckskein_insecure_plaintext",
+	                             "Development-only opt-out permitting plaintext on non-loopback cluster addresses",
+	                             LogicalType::BOOLEAN, Value::BOOLEAN(false), ValidateInsecurePlaintextSetting);
 }
 
 // Generic single-execution state for CALL procedures.
@@ -464,7 +512,8 @@ void CancelQueryFunc(ClientContext &context, TableFunctionInput &data, DataChunk
 
 	output.data[0].Append(Value(bind_data.id));
 	output.data[1].Append(Value::BOOLEAN(cancelled));
-	output.data[2].Append(Value("Cancellation requested for query '" + bind_data.id + "'"));
+	output.data[2].Append(Value(cancelled ? ("Cancellation requested for query '" + bind_data.id + "'")
+	                                      : ("Query '" + bind_data.id + "' is already cancelling")));
 }
 
 // ---------------------------------------------------------------------------
@@ -742,7 +791,11 @@ unique_ptr<GlobalTableFunctionState> ResolveWriteInit(ClientContext &context, Ta
 	auto gstate = make_uniq<WriteOutcomeGlobalState>();
 	const auto &bind_data = input.bind_data->Cast<SingleIdBindData>();
 	auto db_state = GetDatabaseState(DatabaseInstance::GetDatabase(context));
-	gstate->rows.push_back(db_state->ResolveWrite(bind_data.id));
+	auto resolved = db_state->ResolveWrite(bind_data.id);
+	if (resolved.terminal) {
+		db_state->RefreshConnectionLastWriteOutcome(context, resolved);
+	}
+	gstate->rows.push_back(std::move(resolved));
 	return std::move(gstate);
 }
 
@@ -835,7 +888,12 @@ void DuckSkeinDatabaseState::RegisterQuery(QueryRegistryEntry entry) {
 		                    "Query ID must not be empty when registering an active query");
 	}
 	lock_guard<mutex> guard(queries_lock);
-	active_queries[entry.query_id] = std::move(entry);
+	if (active_queries.find(entry.query_id) != active_queries.end()) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "DUPLICATE_QUERY_ID",
+		                    "Query '" + entry.query_id + "' is already registered on this DatabaseInstance");
+	}
+	const string key = entry.query_id;
+	active_queries.emplace(key, std::move(entry));
 }
 
 void DuckSkeinDatabaseState::UpdateQuery(const string &query_id, uint64_t bytes_exchanged, uint64_t tasks_live,
@@ -848,6 +906,9 @@ void DuckSkeinDatabaseState::UpdateQuery(const string &query_id, uint64_t bytes_
 	it->second.bytes_exchanged = bytes_exchanged;
 	it->second.tasks_live = tasks_live;
 	it->second.state = state;
+	if (state == "FINISHED" || state == "FAILED") {
+		it->second.cancel_callback = nullptr;
+	}
 	if (!primary_error.empty()) {
 		it->second.primary_error = primary_error;
 	}
@@ -863,7 +924,9 @@ vector<QueryRegistryEntry> DuckSkeinDatabaseState::ListQueries() const {
 	vector<QueryRegistryEntry> rows;
 	rows.reserve(active_queries.size());
 	for (const auto &entry : active_queries) {
-		rows.push_back(entry.second);
+		QueryRegistryEntry copy = entry.second;
+		copy.cancel_callback = nullptr;
+		rows.push_back(std::move(copy));
 	}
 	std::sort(rows.begin(), rows.end(),
 	          [](const QueryRegistryEntry &a, const QueryRegistryEntry &b) { return a.query_id < b.query_id; });
@@ -883,13 +946,39 @@ bool DuckSkeinDatabaseState::CancelQuery(const string &query_id) {
 			ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "QUERY_NOT_FOUND",
 			                    "Query '" + query_id + "' is unknown or has already finished on this DatabaseInstance");
 		}
+		if (it->second.state == "FINISHED" || it->second.state == "FAILED") {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "QUERY_ALREADY_FINISHED",
+			                    "Query '" + query_id + "' has already finished on this DatabaseInstance");
+		}
+		if (it->second.state == "CANCELLING") {
+			return false;
+		}
 		it->second.state = "CANCELLING";
-		callback = it->second.cancel_callback;
+		callback = std::move(it->second.cancel_callback);
+		it->second.cancel_callback = nullptr;
 	}
 	if (callback) {
 		callback();
 	}
 	return true;
+}
+
+void DuckSkeinDatabaseState::StoreWriteOutcomeLocked(const WriteOutcomeRow &record) {
+	auto it = write_outcomes.find(record.write_request_id);
+	if (it != write_outcomes.end()) {
+		if (it->second.terminal && !record.terminal) {
+			return;
+		}
+		it->second = record;
+		return;
+	}
+	write_outcomes.emplace(record.write_request_id, record);
+	write_outcome_order.push_back(record.write_request_id);
+	while (write_outcomes.size() > MAX_WRITE_OUTCOMES && !write_outcome_order.empty()) {
+		const string oldest = std::move(write_outcome_order.front());
+		write_outcome_order.pop_front();
+		write_outcomes.erase(oldest);
+	}
 }
 
 void DuckSkeinDatabaseState::RecordWriteOutcome(ClientContext &context, WriteOutcomeRow record) {
@@ -898,6 +987,16 @@ void DuckSkeinDatabaseState::RecordWriteOutcome(ClientContext &context, WriteOut
 		                    "write_request_id must not be empty");
 	}
 	record.safe_error_message = WriteCoordinator::SanitizeErrorMessage(record.safe_error_message);
+
+	{
+		lock_guard<mutex> guard(writes_lock);
+		auto it = write_outcomes.find(record.write_request_id);
+		if (it != write_outcomes.end() && it->second.terminal && !record.terminal) {
+			// Enforce terminal monotonicity: refuse to regress a terminal COMMITTED/NOT_COMMITTED outcome.
+			return;
+		}
+		StoreWriteOutcomeLocked(record);
+	}
 
 	auto wc = WriteCoordinator::Get(context);
 	uint64_t seq = 0;
@@ -920,10 +1019,7 @@ void DuckSkeinDatabaseState::RecordWriteOutcome(ClientContext &context, WriteOut
 	    context.registered_state->GetOrCreate<DuckSkeinConnectionState>(DuckSkeinConnectionState::STATE_KEY);
 	conn_state->has_last_write_outcome = true;
 	conn_state->last_write_seq = seq;
-	conn_state->last_write_outcome = record;
-
-	lock_guard<mutex> guard(writes_lock);
-	write_outcomes[record.write_request_id] = std::move(record);
+	conn_state->last_write_outcome = std::move(record);
 }
 
 bool DuckSkeinDatabaseState::GetLastWriteOutcome(ClientContext &context, WriteOutcomeRow &out) const {
@@ -935,15 +1031,55 @@ bool DuckSkeinDatabaseState::GetLastWriteOutcome(ClientContext &context, WriteOu
 	auto conn_state = context.registered_state->Get<DuckSkeinConnectionState>(DuckSkeinConnectionState::STATE_KEY);
 	const bool has_conn = (conn_state && conn_state->has_last_write_outcome);
 
+	bool found = false;
 	if (has_wc && (!has_conn || wc_seq >= conn_state->last_write_seq)) {
 		out = ProjectWriteOutcomeRecord(wc_rec);
-		return true;
-	}
-	if (has_conn) {
+		found = true;
+	} else if (has_conn) {
 		out = conn_state->last_write_outcome;
-		return true;
+		found = true;
 	}
-	return false;
+	if (!found) {
+		return false;
+	}
+	if (!out.terminal && !out.write_request_id.empty()) {
+		lock_guard<mutex> guard(writes_lock);
+		auto it = write_outcomes.find(out.write_request_id);
+		if (it != write_outcomes.end() && it->second.terminal) {
+			out = it->second;
+		}
+	}
+	return true;
+}
+
+void DuckSkeinDatabaseState::RefreshConnectionLastWriteOutcome(ClientContext &context,
+                                                               const WriteOutcomeRow &resolved) {
+	if (!resolved.terminal || resolved.write_request_id.empty()) {
+		return;
+	}
+	WriteOutcomeRow current;
+	if (!GetLastWriteOutcome(context, current) || current.write_request_id != resolved.write_request_id) {
+		return;
+	}
+	auto wc = WriteCoordinator::Get(context);
+	uint64_t seq = 0;
+	WriteOutcomeState parsed_state = WriteOutcomeState::UNKNOWN;
+	if (TryParseWriteOutcomeState(resolved.outcome, parsed_state)) {
+		WriteOutcomeRecord wc_rec;
+		wc_rec.write_request_id = resolved.write_request_id;
+		wc_rec.target = resolved.target;
+		wc_rec.outcome = parsed_state;
+		wc_rec.terminal = resolved.terminal;
+		wc_rec.safe_error_message = resolved.safe_error_message;
+		wc->RecordWriteOutcome(context.GetConnectionId(), wc_rec, &seq);
+	} else {
+		seq = wc->AllocateOutcomeSequence();
+	}
+	auto conn_state =
+	    context.registered_state->GetOrCreate<DuckSkeinConnectionState>(DuckSkeinConnectionState::STATE_KEY);
+	conn_state->has_last_write_outcome = true;
+	conn_state->last_write_seq = seq;
+	conn_state->last_write_outcome = resolved;
 }
 
 void DuckSkeinDatabaseState::SetWriteResolver(write_resolver_fn_t resolver) {
@@ -951,7 +1087,7 @@ void DuckSkeinDatabaseState::SetWriteResolver(write_resolver_fn_t resolver) {
 	write_resolver = std::move(resolver);
 }
 
-WriteOutcomeRow DuckSkeinDatabaseState::ResolveWrite(const string &write_request_id) const {
+WriteOutcomeRow DuckSkeinDatabaseState::ResolveWrite(const string &write_request_id) {
 	if (write_request_id.empty()) {
 		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "INVALID_WRITE_REQUEST_ID",
 		                    "duckskein_resolve_write requires a non-empty write_request_id");
@@ -960,6 +1096,11 @@ WriteOutcomeRow DuckSkeinDatabaseState::ResolveWrite(const string &write_request
 	shared_ptr<WriteCoordinator> wc_copy;
 	{
 		lock_guard<mutex> guard(writes_lock);
+		// Check cached terminal outcomes first so a terminal COMMITTED/NOT_COMMITTED can never regress to UNKNOWN.
+		auto it = write_outcomes.find(write_request_id);
+		if (it != write_outcomes.end() && it->second.terminal) {
+			return it->second;
+		}
 		resolver_copy = write_resolver;
 		wc_copy = write_coordinator;
 	}
@@ -970,20 +1111,30 @@ WriteOutcomeRow DuckSkeinDatabaseState::ResolveWrite(const string &write_request
 				resolved.write_request_id = write_request_id;
 			}
 			resolved.safe_error_message = WriteCoordinator::SanitizeErrorMessage(resolved.safe_error_message);
+			if (resolved.terminal) {
+				lock_guard<mutex> guard(writes_lock);
+				auto it = write_outcomes.find(write_request_id);
+				if (it != write_outcomes.end() && it->second.terminal) {
+					return it->second;
+				}
+				StoreWriteOutcomeLocked(resolved);
+			}
 			return resolved;
-		}
-	}
-	{
-		lock_guard<mutex> guard(writes_lock);
-		auto it = write_outcomes.find(write_request_id);
-		if (it != write_outcomes.end() && it->second.terminal) {
-			return it->second;
 		}
 	}
 	if (wc_copy) {
 		try {
 			auto wc_resolved = wc_copy->ResolveWrite(write_request_id);
-			return ProjectWriteOutcomeRecord(wc_resolved);
+			WriteOutcomeRow row = ProjectWriteOutcomeRecord(wc_resolved);
+			if (row.terminal) {
+				lock_guard<mutex> guard(writes_lock);
+				auto it = write_outcomes.find(write_request_id);
+				if (it != write_outcomes.end() && it->second.terminal) {
+					return it->second;
+				}
+				StoreWriteOutcomeLocked(row);
+			}
+			return row;
 		} catch (const InvalidInputException &ex) {
 			if (string(ex.what()).find("[WRITE_RESOLVER_NOT_FOUND]") == string::npos) {
 				throw;
@@ -1081,24 +1232,26 @@ FrozenQuerySettings ReadFrozenQuerySettings(const ClientContext &context) {
 }
 
 GlobalWorkerSettings ReadGlobalWorkerSettings(const ClientContext &context) {
+	// Read strictly from DatabaseInstance global settings (never session overrides).
+	const auto &db = DatabaseInstance::GetDatabase(context);
 	GlobalWorkerSettings settings;
 	Value val;
-	if (context.TryGetCurrentSetting("duckskein_worker_max_active_queries", val) && !val.IsNull()) {
+	if (db.TryGetCurrentSetting("duckskein_worker_max_active_queries", val) && !val.IsNull()) {
 		settings.worker_max_active_queries = val.GetValue<uint64_t>();
 	}
-	if (context.TryGetCurrentSetting("duckskein_spool_directory", val) && !val.IsNull()) {
+	if (db.TryGetCurrentSetting("duckskein_spool_directory", val) && !val.IsNull()) {
 		settings.spool_directory = val.ToString();
 	}
-	if (context.TryGetCurrentSetting("duckskein_tls_cert_path", val) && !val.IsNull()) {
+	if (db.TryGetCurrentSetting("duckskein_tls_cert_path", val) && !val.IsNull()) {
 		settings.tls_cert_path = val.ToString();
 	}
-	if (context.TryGetCurrentSetting("duckskein_tls_key_path", val) && !val.IsNull()) {
+	if (db.TryGetCurrentSetting("duckskein_tls_key_path", val) && !val.IsNull()) {
 		settings.tls_key_path = val.ToString();
 	}
-	if (context.TryGetCurrentSetting("duckskein_tls_ca_path", val) && !val.IsNull()) {
+	if (db.TryGetCurrentSetting("duckskein_tls_ca_path", val) && !val.IsNull()) {
 		settings.tls_ca_path = val.ToString();
 	}
-	if (context.TryGetCurrentSetting("duckskein_insecure_plaintext", val) && !val.IsNull()) {
+	if (db.TryGetCurrentSetting("duckskein_insecure_plaintext", val) && !val.IsNull()) {
 		settings.insecure_plaintext = val.GetValue<bool>();
 	}
 	return settings;
@@ -1120,30 +1273,21 @@ void RegisterDuckSkeinInterface(ExtensionLoader &loader) {
 		    const auto frozen = ReadFrozenQuerySettings(context);
 		    if (frozen.execution != ExecutionMode::OFF && snap.decision == "LOCAL" &&
 		        snap.decision_reason == "COST_WINNER") {
-			    const auto clusters = db_state->GetClusterManager().ListClusters();
-			    if (clusters.empty() && frozen.cluster.empty()) {
+			    // Single-lock atomic snapshot avoids ListClusters -> ListWorkers TOCTOU and DropCluster races (M2-21).
+			    const auto cluster_snap = db_state->GetClusterManager().SnapshotClusterForExplain(
+			        frozen.cluster, ReadGlobalWorkerSettings(context));
+			    if (!cluster_snap.has_any_clusters && frozen.cluster.empty()) {
 				    snap.decision_reason = "NO_CLUSTER_CONFIGURED";
-			    } else if (!snap.has_cluster) {
-				    const auto target_name =
-				        !frozen.cluster.empty() ? frozen.cluster : (clusters.size() == 1 ? clusters[0].name : string());
-				    if (!target_name.empty()) {
-					    for (const auto &c : clusters) {
-						    if (StringUtil::CIEquals(c.name, target_name)) {
-							    const auto workers = db_state->GetClusterManager().ListWorkers(
-							        c.name, ReadGlobalWorkerSettings(context), /*probe_if_missing=*/false);
-							    snap.has_cluster = true;
-							    snap.cluster.name = c.name;
-							    snap.cluster.configured_worker_count = c.worker_count;
-							    snap.cluster.available_worker_count = 0;
-							    for (const auto &w : workers) {
-								    if (w.status == WorkerAvailability::AVAILABLE) {
-									    snap.cluster.available_worker_count++;
-								    } else {
-									    snap.cluster.excluded_workers.push_back(w.endpoint + ":" + w.reason);
-								    }
-							    }
-							    break;
-						    }
+			    } else if (!snap.has_cluster && cluster_snap.resolved_cluster) {
+				    snap.has_cluster = true;
+				    snap.cluster.name = cluster_snap.summary.name;
+				    snap.cluster.configured_worker_count = cluster_snap.summary.worker_count;
+				    snap.cluster.available_worker_count = 0;
+				    for (const auto &w : cluster_snap.workers) {
+					    if (w.status == WorkerAvailability::AVAILABLE) {
+						    snap.cluster.available_worker_count++;
+					    } else {
+						    snap.cluster.excluded_workers.push_back(w.endpoint + ":" + w.reason);
 					    }
 				    }
 			    }

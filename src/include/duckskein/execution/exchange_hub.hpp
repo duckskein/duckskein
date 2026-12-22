@@ -58,8 +58,11 @@ public:
 	                             optional_ptr<BufferManager> buffer_manager_p = nullptr);
 
 	// Pushes one framed DataChunk into the channel, waiting cleanly on credit availability if full.
-	// Returns false if the channel was closed or failed before acceptance.
-	bool PushFrameBlocking(uint32_t producer_partition, vector<data_t> frame_bytes, uint32_t timeout_ms = 30000);
+	// When `on_backpressure` is provided and the channel lacks immediate credit, invokes `on_backpressure`
+	// outside `state_mutex` before waiting so callers can wake pre-start Runtime Filter waits fail-open.
+	// Returns false if the channel was closed, failed, or producer-finished before acceptance.
+	bool PushFrameBlocking(uint32_t producer_partition, vector<data_t> frame_bytes, uint32_t timeout_ms = 30000,
+	                       std::function<void()> on_backpressure = nullptr);
 
 	// Records end-of-stream from one upstream producer partition (idempotent). Transitions channel to
 	// finished once all expected producers have reported EOS.
@@ -91,6 +94,9 @@ public:
 	bool IsClosed() const {
 		return channel.IsClosed();
 	}
+	bool IsProducerFinished() const {
+		return channel.IsProducerFinished();
+	}
 
 private:
 	const uint32_t expected_producers;
@@ -118,7 +124,7 @@ struct PublishedRuntimeFilter {
 	SplitBlockBloomFilter bloom_filter;
 	unordered_set<string> string_keys;
 
-	// Resolves effective mode for both OceanBase adaptive artifacts and legacy direct-field structs.
+	// Resolves effective mode for both adaptive runtime filter artifacts and legacy direct-field structs.
 	AdaptiveFilterMode ResolveEffectiveMode() const;
 
 	// Evaluates a single typed key against this filter (always returns true when NOT_READY or DISABLED).
@@ -180,8 +186,13 @@ public:
 	// Publishes a merged Runtime Filter artifact and wakes any waiting probe stages (Design Doc 05).
 	void PublishRuntimeFilter(const PublishRuntimeFilterRequest &req);
 
-	// Waits up to `timeout_ms` for (query_id, filter_id) to transition to PUBLISHED or DISABLED (or query cancel).
-	// Returns nullptr only if the wait timed out without publication (caller proceeds safely in PASS_ALL mode).
+	// Marks `query_id` as experiencing exchange credit backpressure and wakes any pre-start Runtime Filter waiters
+	// on this Worker fail-open immediately to break Broadcast-to-Scan circular credit waits.
+	void NotifyExchangeBackpressure(const string &query_id);
+	bool IsQueryBackpressureBypassed(const string &query_id) const;
+
+	// Waits up to `timeout_ms` for (query_id, filter_id) to transition to PUBLISHED or DISABLED (or query cancel /
+	// exchange backpressure bypass). Returns nullptr on timeout or bypass (caller proceeds safely in PASS_ALL mode).
 	shared_ptr<const PublishedRuntimeFilter> WaitForRuntimeFilter(const string &query_id, uint32_t filter_id,
 	                                                              uint32_t timeout_ms);
 
@@ -207,6 +218,7 @@ private:
 	unordered_map<ExchangeKey, shared_ptr<MultiProducerExchangeChannel>, ExchangeKeyHash> channels;
 	unordered_map<RuntimeFilterKey, shared_ptr<PublishedRuntimeFilter>, RuntimeFilterKeyHash> runtime_filters;
 	unordered_set<string> cancelled_queries;
+	unordered_set<string> backpressure_bypassed_queries;
 	unordered_map<string, unordered_map<uint64_t, std::function<void()>>> cancel_callbacks;
 	atomic<uint64_t> next_cancel_handle {1};
 };
@@ -235,9 +247,10 @@ void RegisterExchangeSourceFunction(ExtensionLoader &loader);
 // Partitions `input` into `num_partitions` DataChunks using DuckDB VectorOperations::Hash on `hash_key_columns`.
 // Entries with zero matching rows are returned as nullptr.
 vector<unique_ptr<DataChunk>> HashPartitionChunk(const DataChunk &input, const vector<uint32_t> &hash_key_columns,
-                                                 uint32_t num_partitions);
+                                                 uint32_t num_partitions,
+                                                 Allocator &allocator = Allocator::DefaultAllocator());
 
-// Returns true if `type` is supported for OceanBase adaptive distributed Runtime Filters (including binary VARCHAR).
+// Returns true if `type` is supported for adaptive distributed Runtime Filters (including binary VARCHAR).
 bool IsRuntimeFilterTypeSupported(const LogicalType &type);
 
 // Returns true if `type` supports lossless int64_t [min_val, max_val] bounds for ZoneMap pushdown & degradation.
@@ -266,7 +279,7 @@ void ExtractRuntimeFilterContribution(const DataChunk &chunk, uint32_t key_colum
 // Prunes rows of `chunk` whose `key_column_idx` value does not satisfy `filter`, writing surviving rows to `out_chunk`.
 // Supports all types in IsRuntimeFilterTypeSupported(). NULL keys are pruned for INNER/SEMI equality joins.
 idx_t ApplyRuntimeFilterToChunk(const DataChunk &chunk, uint32_t key_column_idx, const PublishedRuntimeFilter &filter,
-                                DataChunk &out_chunk);
+                                DataChunk &out_chunk, Allocator &allocator = Allocator::DefaultAllocator());
 
 // Pushes a published Runtime Filter down into a DuckDB PhysicalTableScan's TableFilterSet for RowGroup ZoneMap
 // pruning and scan-level IN/range filtering. Always fail-open (returns false without mutating `scan.table_filters`).

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "duckdb/common/allocator.hpp"
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/optional_idx.hpp"
 #include "duckdb/common/optional_ptr.hpp"
@@ -68,7 +69,10 @@ public:
 	static vector<data_t> EncodeEos(uint32_t exchange_id, uint32_t partition_id, uint64_t seq_no);
 
 	// Validates framing header and checksum, then decodes strictly onto `allocator` via Core Seam #6.
+	// Stages deserialization so `out_chunk` can be reused across calls and stays untouched on error or EOS.
 	// Returns false for END_OF_STREAM frames (leaving `out_chunk` untouched), true for data frames.
+	static bool DecodeFrame(const data_t *frame_data, idx_t frame_len, Allocator &allocator, DataChunk &out_chunk,
+	                        DataChunkFrameHeader &out_header);
 	static bool DecodeFrame(const vector<data_t> &frame_bytes, Allocator &allocator, DataChunk &out_chunk,
 	                        DataChunkFrameHeader &out_header);
 };
@@ -91,7 +95,7 @@ public:
 	// Rejects any single frame larger than `credit_limit_bytes` with EXCHANGE_FAILED (CREDIT_VIOLATION).
 	PushStatus PushFrame(vector<data_t> frame_bytes, const InterruptState &producer_interrupt);
 
-	// Signals normal end-of-stream from the producer and wakes blocked consumers.
+	// Signals normal end-of-stream from the producer and wakes blocked producers and consumers.
 	void FinishProducer();
 
 	// Pops and decodes the next chunk onto `allocator`, replenishing credit and waking blocked producers.
@@ -112,11 +116,14 @@ public:
 	uint64_t ConsumerBlockCount() const;
 	bool IsFailed() const;
 	bool IsClosed() const;
+	bool IsProducerFinished() const;
 	string FailureReason() const;
 
 private:
-	// Releases all queued frames and frees BufferManager reservations. Must be called while holding `mutex`.
-	void ReleaseQueueLocked();
+	// Validates terminal/credit state under `mutex` and registers `producer_interrupt` on BLOCKED.
+	PushStatus CheckPushStateLocked(uint64_t frame_size, const InterruptState &producer_interrupt);
+	// Clears queued frames under `mutex` and returns the byte count to free outside `mutex`.
+	uint64_t DrainQueueLocked();
 	static void WakeWaiters(vector<InterruptState> &waiters);
 
 private:
@@ -168,10 +175,14 @@ public:
 	const string &SegmentPath() const {
 		return segment_path;
 	}
+	const string &StagingPath() const {
+		return staging_path;
+	}
 
 private:
 	FileSystem &fs;
 	string segment_path;
+	string staging_path;
 	uint32_t exchange_id;
 	uint32_t partition_id;
 	bool compressed;
@@ -184,6 +195,52 @@ private:
 	bool sealed = false;
 };
 
+// Streaming reader for a sealed native DataChunk SHARED_SPOOL segment (DSK-EXCHANGE-018).
+// Reads and decodes one chunk at a time into caller-provided Allocator memory while verifying
+// frame size limits, frame identity/sequence order, frame count, and SHA-256 segment trailer integrity.
+class SharedSpoolSegmentReader {
+public:
+	SharedSpoolSegmentReader(FileSystem &fs, const string &segment_path, uint32_t expected_exchange_id,
+	                         uint32_t expected_partition_id, const string &expected_digest_hex = "",
+	                         uint64_t max_frame_bytes = DataChunkWireCodec::DEFAULT_MAX_FRAME_BYTES);
+	~SharedSpoolSegmentReader();
+
+	SharedSpoolSegmentReader(const SharedSpoolSegmentReader &) = delete;
+	SharedSpoolSegmentReader &operator=(const SharedSpoolSegmentReader &) = delete;
+
+	// Decodes the next chunk onto `allocator`, writing its header into `*out_header` if non-null.
+	// Returns true when a chunk was produced, or false at verified EOF after checking frame count and trailer digest.
+	bool NextChunk(Allocator &allocator, DataChunk &out_chunk, DataChunkFrameHeader *out_header = nullptr);
+
+	uint64_t DeclaredFrames() const {
+		return declared_frames;
+	}
+	uint64_t DeclaredBodyBytes() const {
+		return declared_body_bytes;
+	}
+	const string &TrailerDigestHex() const {
+		return trailer_digest;
+	}
+
+private:
+	void CloseHandleNoThrow();
+
+private:
+	string segment_path;
+	uint32_t expected_exchange_id;
+	uint32_t expected_partition_id;
+	uint64_t max_frame_bytes;
+	unique_ptr<FileHandle> file_handle;
+	uint64_t declared_frames = 0;
+	uint64_t declared_body_bytes = 0;
+	string trailer_digest;
+	string running_digest;
+	uint64_t offset = 0;
+	uint64_t actual_frames = 0;
+	bool finished = false;
+	AllocatedData scratch_buffer;
+};
+
 // Native DataChunk object-store / SHARED_SPOOL exchange helpers (zero Arrow/Parquet conversion).
 class SharedSpoolExchange {
 public:
@@ -193,6 +250,8 @@ public:
 	static constexpr idx_t SPOOL_DIGEST_HEX_BYTES = 64;
 	static constexpr idx_t SPOOL_TRAILER_BYTES = 4 + 4 + 8 + 8 + SPOOL_DIGEST_HEX_BYTES + 4;
 
+	// Validates `query_id` as a safe single path component (throws EXCHANGE_FAILED [INVALID_SPOOL_QUERY_ID]).
+	static void ValidateQueryId(const string &query_id);
 	static string BuildQueryDirectoryPath(const string &spool_uri, const string &query_id);
 	static string BuildSegmentPath(const string &spool_uri, const string &query_id, uint32_t exchange_id,
 	                               uint32_t partition_id);
@@ -203,10 +262,11 @@ public:
 	             uint64_t max_frame_bytes = DataChunkWireCodec::DEFAULT_MAX_FRAME_BYTES);
 
 	// Reads and verifies a sealed spool segment, decoding all chunks strictly onto `allocator`.
-	static vector<unique_ptr<DataChunk>> ReadSegment(FileSystem &fs, const string &segment_path, Allocator &allocator,
-	                                                 uint32_t expected_exchange_id, uint32_t expected_partition_id,
-	                                                 const string &expected_digest_hex = "",
-	                                                 vector<DataChunkFrameHeader> *out_headers = nullptr);
+	static vector<unique_ptr<DataChunk>>
+	ReadSegment(FileSystem &fs, const string &segment_path, Allocator &allocator, uint32_t expected_exchange_id,
+	            uint32_t expected_partition_id, const string &expected_digest_hex = "",
+	            vector<DataChunkFrameHeader> *out_headers = nullptr,
+	            uint64_t max_frame_bytes = DataChunkWireCodec::DEFAULT_MAX_FRAME_BYTES);
 
 	// Removes all spooled segments for `query_id` under `spool_uri` (idempotent if already removed).
 	static void CleanupQuerySpool(FileSystem &fs, const string &spool_uri, const string &query_id);

@@ -1,6 +1,7 @@
 #include "duckskein/exchange/native_chunk_exchange.hpp"
 
 #include "duckskein/error.hpp"
+#include "duckdb/common/atomic.hpp"
 #include "duckdb/common/limits.hpp"
 #include "duckdb/common/serializer/binary_deserializer.hpp"
 #include "duckdb/common/serializer/binary_serializer.hpp"
@@ -10,6 +11,11 @@
 
 #include <array>
 #include <cstring>
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace duckdb {
 namespace duckskein {
@@ -145,6 +151,20 @@ void ReadExact(FileHandle &handle, data_t *buffer, idx_t len) {
 	}
 }
 
+uint64_t CurrentProcessId() {
+#ifdef _WIN32
+	return static_cast<uint64_t>(_getpid());
+#else
+	return static_cast<uint64_t>(::getpid());
+#endif
+}
+
+string MakeUniqueStagingPath(const string &segment_path) {
+	static atomic<uint64_t> staging_nonce {0};
+	const uint64_t nonce = staging_nonce.fetch_add(1, std::memory_order_relaxed);
+	return StringUtil::Format("%s.tmp.%llu.%llu", segment_path, CurrentProcessId(), nonce);
+}
+
 } // namespace
 
 //===--------------------------------------------------------------------===//
@@ -235,15 +255,15 @@ vector<data_t> DataChunkWireCodec::EncodeEos(uint32_t exchange_id, uint32_t part
 	return frame;
 }
 
-bool DataChunkWireCodec::DecodeFrame(const vector<data_t> &frame_bytes, Allocator &allocator, DataChunk &out_chunk,
-                                     DataChunkFrameHeader &out_header) {
-	if (frame_bytes.size() < DATA_CHUNK_FRAME_HEADER_BYTES) {
+bool DataChunkWireCodec::DecodeFrame(const data_t *frame_data, idx_t frame_len, Allocator &allocator,
+                                     DataChunk &out_chunk, DataChunkFrameHeader &out_header) {
+	if (!frame_data || frame_len < DATA_CHUNK_FRAME_HEADER_BYTES) {
 		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "TRUNCATED_FRAME_HEADER",
-		                    StringUtil::Format("Frame length %llu is smaller than header size %llu", frame_bytes.size(),
+		                    StringUtil::Format("Frame length %llu is smaller than header size %llu", frame_len,
 		                                       DATA_CHUNK_FRAME_HEADER_BYTES));
 	}
 
-	const auto header = DecodeFrameHeader(frame_bytes.data());
+	const auto header = DecodeFrameHeader(frame_data);
 	if (header.magic != DATA_CHUNK_FRAME_MAGIC) {
 		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "INVALID_FRAME_MAGIC",
 		                    StringUtil::Format("Unexpected frame magic 0x%08x", header.magic));
@@ -257,15 +277,14 @@ bool DataChunkWireCodec::DecodeFrame(const vector<data_t> &frame_bytes, Allocato
 		                    StringUtil::Format("Unknown frame flags 0x%04x", header.flags));
 	}
 
-	const idx_t actual_payload_bytes = frame_bytes.size() - DATA_CHUNK_FRAME_HEADER_BYTES;
+	const idx_t actual_payload_bytes = frame_len - DATA_CHUNK_FRAME_HEADER_BYTES;
 	if (actual_payload_bytes != static_cast<idx_t>(header.payload_bytes)) {
 		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "FRAME_LENGTH_MISMATCH",
 		                    StringUtil::Format("Header declared %u payload bytes but frame carries %llu",
 		                                       header.payload_bytes, actual_payload_bytes));
 	}
 
-	const data_t *payload_ptr =
-	    header.payload_bytes > 0 ? (frame_bytes.data() + DATA_CHUNK_FRAME_HEADER_BYTES) : nullptr;
+	const data_t *payload_ptr = header.payload_bytes > 0 ? (frame_data + DATA_CHUNK_FRAME_HEADER_BYTES) : nullptr;
 	const uint32_t actual_crc = ComputeCrc32(payload_ptr, header.payload_bytes);
 	if (actual_crc != header.payload_crc32) {
 		ThrowDuckSkeinError(
@@ -287,12 +306,14 @@ bool DataChunkWireCodec::DecodeFrame(const vector<data_t> &frame_bytes, Allocato
 		                    "Data frame must contain a serialized DataChunk payload");
 	}
 
-	// Core Seam #6: deserialize strictly onto `allocator` so all chunk buffers are memory-accounted.
+	// Core Seam #6: deserialize strictly onto `allocator` into a fresh staged chunk so callers may reuse
+	// `out_chunk` across frames and preserve strong exception safety on trailing/corrupt payloads.
+	DataChunk staged;
 	ConstMemoryReadStream read_stream(payload_ptr, header.payload_bytes);
 	BinaryDeserializer deserializer(read_stream);
 	try {
 		deserializer.Begin();
-		out_chunk.Deserialize(deserializer, allocator);
+		staged.Deserialize(deserializer, allocator);
 		deserializer.End();
 	} catch (const OutOfMemoryException &) {
 		throw;
@@ -306,8 +327,15 @@ bool DataChunkWireCodec::DecodeFrame(const vector<data_t> &frame_bytes, Allocato
 		                                       read_stream.Remaining()));
 	}
 
+	out_chunk.Destroy();
+	out_chunk.Move(staged);
 	out_header = header;
 	return true;
+}
+
+bool DataChunkWireCodec::DecodeFrame(const vector<data_t> &frame_bytes, Allocator &allocator, DataChunk &out_chunk,
+                                     DataChunkFrameHeader &out_header) {
+	return DecodeFrame(frame_bytes.data(), frame_bytes.size(), allocator, out_chunk, out_header);
 }
 
 //===--------------------------------------------------------------------===//
@@ -323,16 +351,21 @@ ExchangeChannel::ExchangeChannel(uint64_t credit_limit_bytes_p, optional_ptr<Buf
 }
 
 ExchangeChannel::~ExchangeChannel() {
-	std::lock_guard<std::mutex> lock(mutex);
-	ReleaseQueueLocked();
+	uint64_t freed_bytes = 0;
+	{
+		std::lock_guard<std::mutex> lock(mutex);
+		freed_bytes = DrainQueueLocked();
+	}
+	if (buffer_manager && freed_bytes > 0) {
+		buffer_manager->FreeReservedMemory(freed_bytes);
+	}
 }
 
-void ExchangeChannel::ReleaseQueueLocked() {
+uint64_t ExchangeChannel::DrainQueueLocked() {
 	queue.clear();
-	if (buffer_manager && in_flight_bytes > 0) {
-		buffer_manager->FreeReservedMemory(in_flight_bytes);
-	}
+	const uint64_t freed_bytes = in_flight_bytes;
 	in_flight_bytes = 0;
+	return freed_bytes;
 }
 
 void ExchangeChannel::WakeWaiters(vector<InterruptState> &waiters) {
@@ -343,44 +376,71 @@ void ExchangeChannel::WakeWaiters(vector<InterruptState> &waiters) {
 	}
 }
 
+PushStatus ExchangeChannel::CheckPushStateLocked(uint64_t frame_size, const InterruptState &producer_interrupt) {
+	if (failed) {
+		return PushStatus::FAILED;
+	}
+	if (closed || producer_finished) {
+		return PushStatus::CLOSED;
+	}
+	if (frame_size > credit_limit_bytes) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "CREDIT_VIOLATION",
+		                    StringUtil::Format("Single frame size %llu exceeds channel credit_limit_bytes %llu",
+		                                       frame_size, credit_limit_bytes));
+	}
+	if (in_flight_bytes > 0 && frame_size > credit_limit_bytes - in_flight_bytes) {
+		if (producer_interrupt.CanCallback()) {
+			producer_waiters.push_back(producer_interrupt);
+		}
+		producer_block_count++;
+		return PushStatus::BLOCKED;
+	}
+	return PushStatus::ACCEPTED;
+}
+
 PushStatus ExchangeChannel::PushFrame(vector<data_t> frame_bytes, const InterruptState &producer_interrupt) {
+	if (frame_bytes.empty()) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "EMPTY_EXCHANGE_FRAME",
+		                    "Exchange frame payload must not be empty");
+	}
 	const uint64_t frame_size = static_cast<uint64_t>(frame_bytes.size());
+	if (buffer_manager) {
+		{
+			std::lock_guard<std::mutex> lock(mutex);
+			const PushStatus precheck = CheckPushStateLocked(frame_size, producer_interrupt);
+			if (precheck != PushStatus::ACCEPTED) {
+				return precheck;
+			}
+		}
+		// Reserve strictly outside `mutex` to prevent lock-order inversions with BufferManager eviction/locks.
+		buffer_manager->ReserveMemory(frame_size);
+	}
+
+	bool release_reservation = (buffer_manager != nullptr);
+	PushStatus status = PushStatus::ACCEPTED;
 	vector<InterruptState> consumers_to_wake;
-	{
+	try {
 		std::lock_guard<std::mutex> lock(mutex);
-		if (failed) {
-			return PushStatus::FAILED;
-		}
-		if (closed || producer_finished) {
-			return PushStatus::CLOSED;
-		}
-		if (frame_size > credit_limit_bytes) {
-			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "CREDIT_VIOLATION",
-			                    StringUtil::Format("Single frame size %llu exceeds channel credit_limit_bytes %llu",
-			                                       frame_size, credit_limit_bytes));
-		}
-		if (in_flight_bytes > 0 && in_flight_bytes + frame_size > credit_limit_bytes) {
-			if (producer_interrupt.CanCallback()) {
-				producer_waiters.push_back(producer_interrupt);
-			}
-			producer_block_count++;
-			return PushStatus::BLOCKED;
-		}
-		if (buffer_manager && frame_size > 0) {
-			// Reserve before mutating queue state so OOM leaves channel accounting untouched.
-			buffer_manager->ReserveMemory(frame_size);
-		}
-		try {
+		status = CheckPushStateLocked(frame_size, producer_interrupt);
+		if (status == PushStatus::ACCEPTED) {
 			queue.push_back(std::move(frame_bytes));
-		} catch (...) {
-			if (buffer_manager && frame_size > 0) {
-				buffer_manager->FreeReservedMemory(frame_size);
-			}
-			throw;
+			in_flight_bytes += frame_size;
+			total_bytes_exchanged += frame_size;
+			consumers_to_wake.swap(consumer_waiters);
+			release_reservation = false;
 		}
-		in_flight_bytes += frame_size;
-		total_bytes_exchanged += frame_size;
-		consumers_to_wake.swap(consumer_waiters);
+	} catch (...) {
+		if (release_reservation) {
+			buffer_manager->FreeReservedMemory(frame_size);
+		}
+		throw;
+	}
+	if (release_reservation) {
+		buffer_manager->FreeReservedMemory(frame_size);
+		return status;
+	}
+	if (status != PushStatus::ACCEPTED) {
+		return status;
 	}
 	// Invoke callbacks outside `mutex` to prevent lock-order inversions with TaskScheduler/Executor.
 	WakeWaiters(consumers_to_wake);
@@ -388,6 +448,7 @@ PushStatus ExchangeChannel::PushFrame(vector<data_t> frame_bytes, const Interrup
 }
 
 void ExchangeChannel::FinishProducer() {
+	vector<InterruptState> producers_to_wake;
 	vector<InterruptState> consumers_to_wake;
 	{
 		std::lock_guard<std::mutex> lock(mutex);
@@ -395,14 +456,17 @@ void ExchangeChannel::FinishProducer() {
 			return;
 		}
 		producer_finished = true;
+		producers_to_wake.swap(producer_waiters);
 		consumers_to_wake.swap(consumer_waiters);
 	}
+	WakeWaiters(producers_to_wake);
 	WakeWaiters(consumers_to_wake);
 }
 
 PopStatus ExchangeChannel::PopChunk(Allocator &allocator, DataChunk &out_chunk, DataChunkFrameHeader &out_header,
                                     const InterruptState &consumer_interrupt) {
 	vector<data_t> frame;
+	uint64_t frame_size = 0;
 	vector<InterruptState> producers_to_wake;
 	{
 		std::lock_guard<std::mutex> lock(mutex);
@@ -422,13 +486,13 @@ PopStatus ExchangeChannel::PopChunk(Allocator &allocator, DataChunk &out_chunk, 
 		}
 		frame = std::move(queue.front());
 		queue.pop_front();
-		const uint64_t frame_size = static_cast<uint64_t>(frame.size());
+		frame_size = static_cast<uint64_t>(frame.size());
 		D_ASSERT(in_flight_bytes >= frame_size);
 		in_flight_bytes -= frame_size;
-		if (buffer_manager && frame_size > 0) {
-			buffer_manager->FreeReservedMemory(frame_size);
-		}
 		producers_to_wake.swap(producer_waiters);
+	}
+	if (buffer_manager && frame_size > 0) {
+		buffer_manager->FreeReservedMemory(frame_size);
 	}
 	WakeWaiters(producers_to_wake);
 
@@ -437,6 +501,7 @@ PopStatus ExchangeChannel::PopChunk(Allocator &allocator, DataChunk &out_chunk, 
 }
 
 void ExchangeChannel::Fail(const string &reason) {
+	uint64_t freed_bytes = 0;
 	vector<InterruptState> producers_to_wake;
 	vector<InterruptState> consumers_to_wake;
 	{
@@ -445,23 +510,30 @@ void ExchangeChannel::Fail(const string &reason) {
 			failed = true;
 			failure_reason = reason.empty() ? "exchange channel failed" : reason;
 		}
-		ReleaseQueueLocked();
+		freed_bytes = DrainQueueLocked();
 		producers_to_wake.swap(producer_waiters);
 		consumers_to_wake.swap(consumer_waiters);
+	}
+	if (buffer_manager && freed_bytes > 0) {
+		buffer_manager->FreeReservedMemory(freed_bytes);
 	}
 	WakeWaiters(producers_to_wake);
 	WakeWaiters(consumers_to_wake);
 }
 
 void ExchangeChannel::Close() {
+	uint64_t freed_bytes = 0;
 	vector<InterruptState> producers_to_wake;
 	vector<InterruptState> consumers_to_wake;
 	{
 		std::lock_guard<std::mutex> lock(mutex);
 		closed = true;
-		ReleaseQueueLocked();
+		freed_bytes = DrainQueueLocked();
 		producers_to_wake.swap(producer_waiters);
 		consumers_to_wake.swap(consumer_waiters);
+	}
+	if (buffer_manager && freed_bytes > 0) {
+		buffer_manager->FreeReservedMemory(freed_bytes);
 	}
 	WakeWaiters(producers_to_wake);
 	WakeWaiters(consumers_to_wake);
@@ -501,25 +573,40 @@ bool ExchangeChannel::IsClosed() const {
 	return closed;
 }
 
+bool ExchangeChannel::IsProducerFinished() const {
+	std::lock_guard<std::mutex> lock(mutex);
+	return producer_finished;
+}
+
 string ExchangeChannel::FailureReason() const {
 	std::lock_guard<std::mutex> lock(mutex);
 	return failure_reason;
 }
 
 //===--------------------------------------------------------------------===//
-// SharedSpoolSegmentWriter & SharedSpoolExchange
+// SharedSpoolSegmentWriter, SharedSpoolSegmentReader & SharedSpoolExchange
 //===--------------------------------------------------------------------===//
+
+void SharedSpoolExchange::ValidateQueryId(const string &query_id) {
+	if (query_id.empty() || query_id == "." || query_id == ".." || StringUtil::Contains(query_id, "..")) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "INVALID_SPOOL_QUERY_ID",
+		                    "query_id must be a non-empty single path component without traversal segments");
+	}
+	for (const char c : query_id) {
+		const unsigned char uc = static_cast<unsigned char>(c);
+		if (uc < 0x20U || uc == 0x7FU || c == '/' || c == '\\' || c == ':') {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "INVALID_SPOOL_QUERY_ID",
+			                    "query_id contains forbidden control, separator, or drive characters");
+		}
+	}
+}
 
 string SharedSpoolExchange::BuildQueryDirectoryPath(const string &spool_uri, const string &query_id) {
 	if (spool_uri.empty()) {
 		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "MISSING_EXCHANGE_SPOOL_URI",
 		                    "spool_uri must not be empty");
 	}
-	if (query_id.empty() || StringUtil::Contains(query_id, "/") || StringUtil::Contains(query_id, "\\") ||
-	    StringUtil::Contains(query_id, "..")) {
-		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "INVALID_SPOOL_QUERY_ID",
-		                    "query_id must be non-empty and must not contain path separators or traversal segments");
-	}
+	ValidateQueryId(query_id);
 	string base = spool_uri;
 	while (base.size() > 1 && base.back() == '/') {
 		base.pop_back();
@@ -541,13 +628,31 @@ SharedSpoolSegmentWriter::SharedSpoolSegmentWriter(FileSystem &fs_p, const strin
 	const auto query_dir = SharedSpoolExchange::BuildQueryDirectoryPath(spool_uri, query_id);
 	segment_path = SharedSpoolExchange::BuildSegmentPath(spool_uri, query_id, exchange_id, partition_id);
 	fs.CreateDirectoriesRecursive(query_dir);
-	file_handle = fs.OpenFile(segment_path, FileFlags::FILE_FLAGS_WRITE | FileFlags::FILE_FLAGS_FILE_CREATE_NEW);
+	if (!FileSystem::IsRemoteFile(segment_path)) {
+		// Stage local/POSIX writes into a unique temp file opened exclusively so concurrent writers cannot
+		// clobber each other or expose an unsealed segment before atomic MoveFile publication.
+		staging_path = MakeUniqueStagingPath(segment_path);
+		file_handle = fs.OpenFile(staging_path, FileFlags::FILE_FLAGS_WRITE | FileFlags::FILE_FLAGS_FILE_CREATE |
+		                                            FileFlags::FILE_FLAGS_EXCLUSIVE_CREATE);
+	} else {
+		file_handle = fs.OpenFile(segment_path, FileFlags::FILE_FLAGS_WRITE | FileFlags::FILE_FLAGS_FILE_CREATE_NEW);
+	}
 	running_digest = InitSpoolDigest(exchange_id, partition_id);
 }
 
 SharedSpoolSegmentWriter::~SharedSpoolSegmentWriter() {
 	if (file_handle) {
-		file_handle->Close();
+		try {
+			file_handle->AbortWrite();
+		} catch (...) {
+		}
+		file_handle.reset();
+	}
+	if (!sealed && !staging_path.empty()) {
+		try {
+			fs.TryRemoveFile(staging_path);
+		} catch (...) {
+		}
 	}
 }
 
@@ -555,6 +660,10 @@ void SharedSpoolSegmentWriter::AppendChunk(const DataChunk &chunk, optional_idx 
 	if (sealed) {
 		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "SEGMENT_ALREADY_SEALED",
 		                    "Cannot append chunk to already sealed spool segment '" + segment_path + "'");
+	}
+	if (!file_handle) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "SEGMENT_NOT_OPEN",
+		                    "Cannot append chunk to closed spool segment '" + segment_path + "'");
 	}
 	auto frame = DataChunkWireCodec::EncodeChunk(chunk, exchange_id, partition_id, next_seq_no, batch_index, compressed,
 	                                             max_frame_bytes);
@@ -574,6 +683,10 @@ SpoolSegmentSealInfo SharedSpoolSegmentWriter::SealSegment() {
 		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "SEGMENT_ALREADY_SEALED",
 		                    "Spool segment '" + segment_path + "' is already sealed");
 	}
+	if (!file_handle) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "SEGMENT_NOT_OPEN",
+		                    "Spool segment '" + segment_path + "' handle is no longer open");
+	}
 	const string final_digest = FinalizeSpoolDigest(running_digest, frame_count, body_bytes);
 	D_ASSERT(final_digest.size() == SharedSpoolExchange::SPOOL_DIGEST_HEX_BYTES);
 
@@ -586,10 +699,37 @@ SpoolSegmentSealInfo SharedSpoolSegmentWriter::SealSegment() {
 	WriteLeU32(trailer.data() + 24 + SharedSpoolExchange::SPOOL_DIGEST_HEX_BYTES,
 	           SharedSpoolExchange::SPOOL_TRAILER_END_MAGIC);
 
-	WriteExact(*file_handle, trailer.data(), trailer.size());
-	file_handle->Sync();
-	file_handle->Close();
-	file_handle.reset();
+	// Take ownership into a local handle so `file_handle` is null even if Sync/Close/MoveFile throws,
+	// preventing double-close in `~SharedSpoolSegmentWriter()`.
+	auto handle = std::move(file_handle);
+	bool close_attempted = false;
+	try {
+		WriteExact(*handle, trailer.data(), trailer.size());
+		handle->Sync();
+		close_attempted = true;
+		handle->Close();
+		handle.reset();
+		if (!staging_path.empty()) {
+			fs.MoveFile(staging_path, segment_path);
+		}
+	} catch (...) {
+		if (handle) {
+			if (!close_attempted) {
+				try {
+					handle->AbortWrite();
+				} catch (...) {
+				}
+			}
+			handle.reset();
+		}
+		if (!staging_path.empty()) {
+			try {
+				fs.TryRemoveFile(staging_path);
+			} catch (...) {
+			}
+		}
+		throw;
+	}
 	sealed = true;
 
 	SpoolSegmentSealInfo info;
@@ -601,6 +741,149 @@ SpoolSegmentSealInfo SharedSpoolSegmentWriter::SealSegment() {
 	info.total_bytes = body_bytes + SharedSpoolExchange::SPOOL_TRAILER_BYTES;
 	info.segment_digest_hex = final_digest;
 	return info;
+}
+
+SharedSpoolSegmentReader::SharedSpoolSegmentReader(FileSystem &fs, const string &segment_path_p,
+                                                   uint32_t expected_exchange_id_p, uint32_t expected_partition_id_p,
+                                                   const string &expected_digest_hex, uint64_t max_frame_bytes_p)
+    : segment_path(segment_path_p), expected_exchange_id(expected_exchange_id_p),
+      expected_partition_id(expected_partition_id_p), max_frame_bytes(max_frame_bytes_p) {
+	if (!fs.FileExists(segment_path)) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "SPOOL_SEGMENT_MISSING",
+		                    "Spool segment does not exist: '" + segment_path + "'");
+	}
+	file_handle = fs.OpenFile(segment_path, FileFlags::FILE_FLAGS_READ);
+	const int64_t raw_file_size = fs.GetFileSize(*file_handle);
+	if (raw_file_size < static_cast<int64_t>(SharedSpoolExchange::SPOOL_TRAILER_BYTES)) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "SPOOL_SEGMENT_TRUNCATED",
+		                    "Spool segment is smaller than integrity trailer: '" + segment_path + "'");
+	}
+
+	const uint64_t file_size = static_cast<uint64_t>(raw_file_size);
+	const uint64_t trailer_offset = file_size - SharedSpoolExchange::SPOOL_TRAILER_BYTES;
+	std::array<data_t, SharedSpoolExchange::SPOOL_TRAILER_BYTES> trailer {};
+	file_handle->Seek(trailer_offset);
+	ReadExact(*file_handle, trailer.data(), trailer.size());
+
+	const uint32_t magic = ReadLeU32(trailer.data() + 0);
+	const uint32_t version = ReadLeU32(trailer.data() + 4);
+	declared_frames = ReadLeU64(trailer.data() + 8);
+	declared_body_bytes = ReadLeU64(trailer.data() + 16);
+	trailer_digest.assign(reinterpret_cast<const char *>(trailer.data() + 24),
+	                      SharedSpoolExchange::SPOOL_DIGEST_HEX_BYTES);
+	const uint32_t end_magic = ReadLeU32(trailer.data() + 24 + SharedSpoolExchange::SPOOL_DIGEST_HEX_BYTES);
+
+	if (magic != SharedSpoolExchange::SPOOL_TRAILER_MAGIC || version != SharedSpoolExchange::SPOOL_TRAILER_VERSION ||
+	    end_magic != SharedSpoolExchange::SPOOL_TRAILER_END_MAGIC) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "SPOOL_SEGMENT_UNSEALED_OR_CORRUPT",
+		                    "Spool segment trailer magic or version is invalid: '" + segment_path + "'");
+	}
+	if (declared_body_bytes != trailer_offset) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "SPOOL_SEGMENT_SIZE_MISMATCH",
+		                    StringUtil::Format("Spool segment declared %llu body bytes but file contains %llu",
+		                                       declared_body_bytes, trailer_offset));
+	}
+	if (!expected_digest_hex.empty() && trailer_digest != expected_digest_hex) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "SPOOL_SEGMENT_DIGEST_MISMATCH",
+		                    "Spool segment trailer digest does not match expected sealed digest");
+	}
+
+	file_handle->Seek(0);
+	running_digest = InitSpoolDigest(expected_exchange_id, expected_partition_id);
+}
+
+SharedSpoolSegmentReader::~SharedSpoolSegmentReader() {
+	CloseHandleNoThrow();
+	scratch_buffer.Reset();
+}
+
+void SharedSpoolSegmentReader::CloseHandleNoThrow() {
+	if (file_handle) {
+		try {
+			file_handle->Close();
+		} catch (...) {
+		}
+		file_handle.reset();
+	}
+}
+
+bool SharedSpoolSegmentReader::NextChunk(Allocator &allocator, DataChunk &out_chunk, DataChunkFrameHeader *out_header) {
+	if (finished) {
+		return false;
+	}
+	if (offset >= declared_body_bytes) {
+		scratch_buffer.Reset();
+		CloseHandleNoThrow();
+		if (actual_frames != declared_frames) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "SPOOL_FRAME_COUNT_MISMATCH",
+			                    StringUtil::Format("Spool segment declared %llu frames but decoded %llu",
+			                                       declared_frames, actual_frames));
+		}
+		const string actual_digest = FinalizeSpoolDigest(running_digest, actual_frames, declared_body_bytes);
+		if (actual_digest != trailer_digest) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "SPOOL_SEGMENT_DIGEST_MISMATCH",
+			                    "Spool segment computed digest does not match integrity trailer");
+		}
+		finished = true;
+		return false;
+	}
+
+	try {
+		if (!file_handle) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "SPOOL_READER_CLOSED",
+			                    "Spool segment reader is closed: '" + segment_path + "'");
+		}
+		if (declared_body_bytes - offset < 4ULL) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "SPOOL_FRAME_TRUNCATED",
+			                    "Truncated frame length prefix in spool segment '" + segment_path + "'");
+		}
+		std::array<data_t, 4> len_buf {};
+		ReadExact(*file_handle, len_buf.data(), len_buf.size());
+		const uint32_t frame_len = ReadLeU32(len_buf.data());
+		if (frame_len == 0 || static_cast<uint64_t>(frame_len) > max_frame_bytes) {
+			ThrowDuckSkeinError(
+			    DuckSkeinErrorClass::EXCHANGE_FAILED, "SPOOL_FRAME_TOO_LARGE",
+			    StringUtil::Format("Spool frame length %u is invalid or exceeds max_frame_bytes %llu in '%s'",
+			                       frame_len, max_frame_bytes, segment_path));
+		}
+		if (frame_len < DATA_CHUNK_FRAME_HEADER_BYTES ||
+		    static_cast<uint64_t>(frame_len) > declared_body_bytes - offset - 4ULL) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "SPOOL_FRAME_TRUNCATED",
+			                    "Invalid or truncated frame length in spool segment '" + segment_path + "'");
+		}
+
+		// Reuse an Allocator-tracked scratch buffer instead of untracked std::vector allocations.
+		if (!scratch_buffer.IsSet() || scratch_buffer.GetAllocator().get() != &allocator ||
+		    scratch_buffer.GetSize() < frame_len) {
+			scratch_buffer.Reset();
+			scratch_buffer = allocator.Allocate(frame_len);
+		}
+		ReadExact(*file_handle, scratch_buffer.get(), frame_len);
+
+		DataChunk staged;
+		DataChunkFrameHeader header;
+		const bool has_data =
+		    DataChunkWireCodec::DecodeFrame(scratch_buffer.get(), frame_len, allocator, staged, header);
+		if (!has_data || header.exchange_id != expected_exchange_id || header.partition_id != expected_partition_id ||
+		    header.sequence_no != actual_frames) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "SPOOL_FRAME_IDENTITY_MISMATCH",
+			                    "Spool frame exchange_id, partition_id, or sequence_no does not match segment");
+		}
+
+		running_digest = ChainSpoolDigest(running_digest, scratch_buffer.get(), frame_len);
+		offset += 4ULL + static_cast<uint64_t>(frame_len);
+		actual_frames++;
+		out_chunk.Destroy();
+		out_chunk.Move(staged);
+		if (out_header) {
+			*out_header = header;
+		}
+		return true;
+	} catch (...) {
+		scratch_buffer.Reset();
+		CloseHandleNoThrow();
+		throw;
+	}
 }
 
 unique_ptr<SharedSpoolSegmentWriter> SharedSpoolExchange::CreateWriter(FileSystem &fs, const string &spool_uri,
@@ -615,96 +898,26 @@ vector<unique_ptr<DataChunk>> SharedSpoolExchange::ReadSegment(FileSystem &fs, c
                                                                Allocator &allocator, uint32_t expected_exchange_id,
                                                                uint32_t expected_partition_id,
                                                                const string &expected_digest_hex,
-                                                               vector<DataChunkFrameHeader> *out_headers) {
-	if (!fs.FileExists(segment_path)) {
-		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "SPOOL_SEGMENT_MISSING",
-		                    "Spool segment does not exist: '" + segment_path + "'");
-	}
-	auto handle = fs.OpenFile(segment_path, FileFlags::FILE_FLAGS_READ);
-	const int64_t raw_file_size = fs.GetFileSize(*handle);
-	if (raw_file_size < static_cast<int64_t>(SPOOL_TRAILER_BYTES)) {
-		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "SPOOL_SEGMENT_TRUNCATED",
-		                    "Spool segment is smaller than integrity trailer: '" + segment_path + "'");
-	}
-
-	const uint64_t file_size = static_cast<uint64_t>(raw_file_size);
-	const uint64_t trailer_offset = file_size - SPOOL_TRAILER_BYTES;
-	std::array<data_t, SPOOL_TRAILER_BYTES> trailer {};
-	handle->Seek(trailer_offset);
-	ReadExact(*handle, trailer.data(), trailer.size());
-
-	const uint32_t magic = ReadLeU32(trailer.data() + 0);
-	const uint32_t version = ReadLeU32(trailer.data() + 4);
-	const uint64_t declared_frames = ReadLeU64(trailer.data() + 8);
-	const uint64_t declared_body_bytes = ReadLeU64(trailer.data() + 16);
-	const string trailer_digest(reinterpret_cast<const char *>(trailer.data() + 24), SPOOL_DIGEST_HEX_BYTES);
-	const uint32_t end_magic = ReadLeU32(trailer.data() + 24 + SPOOL_DIGEST_HEX_BYTES);
-
-	if (magic != SPOOL_TRAILER_MAGIC || version != SPOOL_TRAILER_VERSION || end_magic != SPOOL_TRAILER_END_MAGIC) {
-		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "SPOOL_SEGMENT_UNSEALED_OR_CORRUPT",
-		                    "Spool segment trailer magic or version is invalid: '" + segment_path + "'");
-	}
-	if (declared_body_bytes != trailer_offset) {
-		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "SPOOL_SEGMENT_SIZE_MISMATCH",
-		                    StringUtil::Format("Spool segment declared %llu body bytes but file contains %llu",
-		                                       declared_body_bytes, trailer_offset));
-	}
-	if (!expected_digest_hex.empty() && trailer_digest != expected_digest_hex) {
-		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "SPOOL_SEGMENT_DIGEST_MISMATCH",
-		                    "Spool segment trailer digest does not match expected sealed digest");
-	}
-
-	handle->Seek(0);
-	string running_digest = InitSpoolDigest(expected_exchange_id, expected_partition_id);
+                                                               vector<DataChunkFrameHeader> *out_headers,
+                                                               uint64_t max_frame_bytes) {
+	SharedSpoolSegmentReader reader(fs, segment_path, expected_exchange_id, expected_partition_id, expected_digest_hex,
+	                                max_frame_bytes);
 	vector<unique_ptr<DataChunk>> chunks;
-	uint64_t offset = 0;
-	uint64_t actual_frames = 0;
-
-	while (offset < declared_body_bytes) {
-		if (declared_body_bytes - offset < 4ULL) {
-			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "SPOOL_FRAME_TRUNCATED",
-			                    "Truncated frame length prefix in spool segment '" + segment_path + "'");
-		}
-		std::array<data_t, 4> len_buf {};
-		ReadExact(*handle, len_buf.data(), len_buf.size());
-		const uint32_t frame_len = ReadLeU32(len_buf.data());
-		if (frame_len < DATA_CHUNK_FRAME_HEADER_BYTES ||
-		    static_cast<uint64_t>(frame_len) > declared_body_bytes - offset - 4ULL) {
-			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "SPOOL_FRAME_TRUNCATED",
-			                    "Invalid or truncated frame length in spool segment '" + segment_path + "'");
-		}
-
-		vector<data_t> frame(frame_len);
-		ReadExact(*handle, frame.data(), frame.size());
-		running_digest = ChainSpoolDigest(running_digest, frame.data(), frame.size());
-
+	vector<DataChunkFrameHeader> staged_headers;
+	while (true) {
 		auto chunk = make_uniq<DataChunk>();
 		DataChunkFrameHeader header;
-		const bool has_data = DataChunkWireCodec::DecodeFrame(frame, allocator, *chunk, header);
-		if (!has_data || header.exchange_id != expected_exchange_id || header.partition_id != expected_partition_id ||
-		    header.sequence_no != actual_frames) {
-			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "SPOOL_FRAME_IDENTITY_MISMATCH",
-			                    "Spool frame exchange_id, partition_id, or sequence_no does not match segment");
+		if (!reader.NextChunk(allocator, *chunk, out_headers ? &header : nullptr)) {
+			break;
 		}
-
 		chunks.push_back(std::move(chunk));
 		if (out_headers) {
-			out_headers->push_back(header);
+			staged_headers.push_back(header);
 		}
-		offset += 4ULL + static_cast<uint64_t>(frame_len);
-		actual_frames++;
 	}
-
-	if (actual_frames != declared_frames) {
-		ThrowDuckSkeinError(
-		    DuckSkeinErrorClass::EXCHANGE_FAILED, "SPOOL_FRAME_COUNT_MISMATCH",
-		    StringUtil::Format("Spool segment declared %llu frames but decoded %llu", declared_frames, actual_frames));
-	}
-
-	const string actual_digest = FinalizeSpoolDigest(running_digest, actual_frames, declared_body_bytes);
-	if (actual_digest != trailer_digest) {
-		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "SPOOL_SEGMENT_DIGEST_MISMATCH",
-		                    "Spool segment computed digest does not match integrity trailer");
+	// Commit headers only after frame count and SHA-256 trailer digest verification succeed.
+	if (out_headers && !staged_headers.empty()) {
+		out_headers->insert(out_headers->end(), staged_headers.begin(), staged_headers.end());
 	}
 	return chunks;
 }

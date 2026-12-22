@@ -75,7 +75,7 @@ struct SessionSemanticsManifest {
 
 	string ComputeDigest() const;
 
-	// Captures the current SQL-affecting core settings from `context`.
+	// Captures the current SQL-affecting core settings and supported temporal extension settings from `context`.
 	static SessionSemanticsManifest CaptureFromContext(ClientContext &context);
 
 	// Applies every APPLY_AND_VERIFY entry to `context` in session scope, reads back and verifies.

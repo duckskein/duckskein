@@ -288,6 +288,7 @@ public:
 	bool has_finalized_plan = false;
 	PhysicalPlanFinalizationKind last_finalized_kind = PhysicalPlanFinalizationKind::QUERY;
 	string last_explain_format;
+	bool explaining_profiling_setting = false;
 	shared_ptr<const DuckSkeinExplainSnapshot> pending_custom_snapshot;
 	shared_ptr<const DuckSkeinExplainSnapshot> sealed_snapshot;
 	shared_ptr<const DuckSkeinRuntimeProfileOverlay> pending_custom_overlay;
@@ -297,15 +298,24 @@ public:
 		has_finalized_plan = false;
 		last_finalized_kind = PhysicalPlanFinalizationKind::QUERY;
 		last_explain_format.clear();
+		explaining_profiling_setting = false;
 		sealed_snapshot.reset();
 	}
 
 	void StatementBegin(ClientContext &) override {
 		has_finalized_plan = false;
+		last_finalized_kind = PhysicalPlanFinalizationKind::QUERY;
+		last_explain_format.clear();
+		explaining_profiling_setting = false;
 	}
 
 	void QueryEnd(ClientContext &) override {
 		has_finalized_plan = false;
+		last_finalized_kind = PhysicalPlanFinalizationKind::QUERY;
+		last_explain_format.clear();
+		explaining_profiling_setting = false;
+		pending_custom_snapshot.reset();
+		pending_custom_overlay.reset();
 	}
 };
 

@@ -498,8 +498,16 @@ void AdaptiveRuntimeFilterMerger::SubmitWorkerContribution(const AdaptiveFilterC
 		    StringUtil::Format("contribution min_val (%lld) exceeds max_val (%lld)", contrib.min_val, contrib.max_val));
 	}
 	if (!contrib.exact_int_keys.empty() && !contrib.exact_string_keys.empty()) {
-		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "MIXED_CONTRIBUTION_KEY_TYPES",
+		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "MIXED_RUNTIME_FILTER_KEY_TYPE",
 		                    "Worker contribution cannot provide both exact_int_keys and exact_string_keys");
+	}
+	if (contrib.is_string_key && !contrib.exact_int_keys.empty()) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "MIXED_RUNTIME_FILTER_KEY_TYPE",
+		                    "Worker contribution with is_string_key = true cannot provide exact_int_keys");
+	}
+	if (!contrib.is_string_key && !contrib.exact_string_keys.empty()) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "MIXED_RUNTIME_FILTER_KEY_TYPE",
+		                    "Worker contribution with is_string_key = false cannot provide exact_string_keys");
 	}
 
 	SplitBlockBloomFilter incoming_bloom;
@@ -525,6 +533,17 @@ void AdaptiveRuntimeFilterMerger::SubmitWorkerContribution(const AdaptiveFilterC
 			                    StringUtil::Format("duplicate runtime filter contribution for producer_partition %u",
 			                                       contrib.producer_partition));
 		}
+		const bool contrib_declares_key_type = !contrib.empty || contrib.is_string_key ||
+		                                       !contrib.exact_int_keys.empty() || !contrib.exact_string_keys.empty();
+		if (contrib_declares_key_type) {
+			if (key_type_established && is_string_key != contrib.is_string_key) {
+				ThrowDuckSkeinError(
+				    DuckSkeinErrorClass::INVALID_ARGUMENT, "MIXED_RUNTIME_FILTER_KEY_TYPE",
+				    "Worker contribution key type (is_string_key) conflicts with previously submitted contributions");
+			}
+			key_type_established = true;
+			is_string_key = contrib.is_string_key;
+		}
 		received_producers[contrib.producer_partition] = true;
 		received_count++;
 
@@ -543,7 +562,6 @@ void AdaptiveRuntimeFilterMerger::SubmitWorkerContribution(const AdaptiveFilterC
 
 		if (!contrib.empty) {
 			any_non_empty = true;
-			is_string_key = is_string_key || contrib.is_string_key || !contrib.exact_string_keys.empty();
 
 			// Always widen global min/max bounds across every non-empty producer so degraded MIN_MAX is exact.
 			if (supports_min_max) {

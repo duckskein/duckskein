@@ -188,6 +188,11 @@ public:
 
 	// Returns execution telemetry for the most recent distributed query run on `db` (false if none yet).
 	static bool GetLastExecutionSummary(DatabaseInstance &db, DistributedQueryExecutionSummary &out_summary);
+
+	// Builds lifetime-safe WorkerRpcHandlers capturing a weak_ptr<DatabaseInstance> so RPC callbacks fail cleanly
+	// with WORKER_SHUTTING_DOWN if invoked during or after DatabaseInstance teardown.
+	static WorkerRpcHandlers BuildWorkerRpcHandlers(DatabaseInstance &db, const GlobalWorkerSettings &worker_settings,
+	                                                const string &advertised_endpoint, const string &session_id);
 };
 
 // Registers `duckskein_exchange_source`, internal distributed plan scan, the automatic SQL OptimizerExtension hook,

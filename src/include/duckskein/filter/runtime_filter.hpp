@@ -227,6 +227,7 @@ private:
 	bool bounds_incomplete = false;
 	int64_t merged_min = 0;
 	int64_t merged_max = 0;
+	bool key_type_established = false;
 	bool is_string_key = false;
 	bool using_bloom = false;
 	bool is_saturated = false;

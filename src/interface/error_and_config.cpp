@@ -5,10 +5,30 @@
 #include "duckdb/common/string_util.hpp"
 #include "mbedtls_wrapper.hpp"
 
+#include <cctype>
 #include <cstring>
 
 namespace duckdb {
 namespace duckskein {
+
+namespace {
+
+static void EncodeLE64(uint64_t value, data_t out[8]) {
+	for (idx_t i = 0; i < 8; i++) {
+		out[i] = static_cast<data_t>((value >> (i * 8U)) & 0xFFULL);
+	}
+}
+
+static bool IsBlankString(const string &value) {
+	for (char ch : value) {
+		if (!std::isspace(static_cast<unsigned char>(ch))) {
+			return false;
+		}
+	}
+	return true;
+}
+
+} // namespace
 
 const char *ErrorClassToString(DuckSkeinErrorClass error_class) {
 	switch (error_class) {
@@ -108,15 +128,21 @@ string FormatDuckSkeinError(DuckSkeinErrorClass error_class, const string &sub_c
 }
 
 string ComputeSha256Hex(const string &domain, const void *data, idx_t len) {
+	if (len > 0 && data == nullptr) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "NULL_HASH_PAYLOAD",
+		                    "ComputeSha256Hex received null payload pointer with non-zero length");
+	}
 	duckdb_mbedtls::MbedTlsWrapper::SHA256State sha;
-	const uint64_t domain_len = static_cast<uint64_t>(domain.size());
-	sha.AddBytes(const_data_ptr_cast(&domain_len), sizeof(domain_len));
+	data_t domain_len_le[8];
+	EncodeLE64(static_cast<uint64_t>(domain.size()), domain_len_le);
+	sha.AddBytes(domain_len_le, sizeof(domain_len_le));
 	if (!domain.empty()) {
 		sha.AddBytes(const_data_ptr_cast(domain.data()), domain.size());
 	}
-	const uint64_t payload_len = static_cast<uint64_t>(len);
-	sha.AddBytes(const_data_ptr_cast(&payload_len), sizeof(payload_len));
-	if (len > 0 && data != nullptr) {
+	data_t payload_len_le[8];
+	EncodeLE64(static_cast<uint64_t>(len), payload_len_le);
+	sha.AddBytes(payload_len_le, sizeof(payload_len_le));
+	if (len > 0) {
 		sha.AddBytes(const_data_ptr_cast(data), len);
 	}
 	char hex_out[duckdb_mbedtls::MbedTlsWrapper::SHA256_HASH_LENGTH_TEXT];
@@ -212,13 +238,26 @@ RecursiveCTEMode ParseRecursiveCTEMode(const string &value) {
 }
 
 void FrozenQuerySettings::Validate() const {
-	if (max_query_duration_ms == 0) {
+	if (max_query_duration_ms == 0 || max_query_duration_ms > MAX_SAFE_DURATION_MS) {
 		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "INVALID_SETTING_RANGE",
-		                    "duckskein_max_query_duration must be strictly positive (> 0 ms)");
+		                    StringUtil::Format("duckskein_max_query_duration must be in (0, %llu] ms",
+		                                       static_cast<unsigned long long>(MAX_SAFE_DURATION_MS)));
 	}
-	if (owner_loss_timeout_ms < MIN_OWNER_LOSS_TIMEOUT_MS) {
+	if (owner_loss_timeout_ms < MIN_OWNER_LOSS_TIMEOUT_MS || owner_loss_timeout_ms > MAX_SAFE_DURATION_MS) {
 		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "INVALID_SETTING_RANGE",
-		                    "duckskein_owner_loss_timeout must be at least 3000 ms");
+		                    StringUtil::Format("duckskein_owner_loss_timeout must be in [%llu, %llu] ms",
+		                                       static_cast<unsigned long long>(MIN_OWNER_LOSS_TIMEOUT_MS),
+		                                       static_cast<unsigned long long>(MAX_SAFE_DURATION_MS)));
+	}
+	if (planning_sample_budget_ms > MAX_SAFE_DURATION_MS) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "INVALID_SETTING_RANGE",
+		                    StringUtil::Format("duckskein_planning_sample_budget_ms must be <= %llu ms",
+		                                       static_cast<unsigned long long>(MAX_SAFE_DURATION_MS)));
+	}
+	if (race_delay_ms > MAX_SAFE_DURATION_MS) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "INVALID_SETTING_RANGE",
+		                    StringUtil::Format("duckskein_race_delay_ms must be <= %llu ms",
+		                                       static_cast<unsigned long long>(MAX_SAFE_DURATION_MS)));
 	}
 	if (recursive_assumed_rounds < MIN_RECURSIVE_ASSUMED_ROUNDS ||
 	    recursive_assumed_rounds > MAX_RECURSIVE_ASSUMED_ROUNDS) {
@@ -229,7 +268,7 @@ void FrozenQuerySettings::Validate() const {
 		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "INVALID_SETTING_RANGE",
 		                    "duckskein_exchange_credit_bytes must be in [1 MiB, 1 GiB]");
 	}
-	if (exchange_mode == ExchangeTransportMode::OBJECT_STORE && exchange_spool_uri.empty()) {
+	if (exchange_mode == ExchangeTransportMode::OBJECT_STORE && IsBlankString(exchange_spool_uri)) {
 		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "MISSING_EXCHANGE_SPOOL_URI",
 		                    "duckskein_exchange_spool_uri must be set when duckskein_exchange_mode = 'object_store'");
 	}
@@ -240,13 +279,27 @@ void FrozenQuerySettings::Validate() const {
 }
 
 string FrozenQuerySettings::ToCanonicalString() const {
-	return StringUtil::Format(
-	    "exec=%s;cluster=%s;dur=%llu;olt=%llu;srows=%llu;sbudget=%llu;ppw=%llu;rcte=%s;rrounds=%llu;"
-	    "credit=%llu;xmode=%s;xuri=%s;rdelay=%llu;rmin=%llu;rmax=%llu;retries=%llu;bgndv=%d",
-	    ExecutionModeToString(execution), cluster, max_query_duration_ms, owner_loss_timeout_ms, planning_sample_rows,
-	    planning_sample_budget_ms, partitions_per_worker, RecursiveCTEModeToString(recursive_cte_mode),
-	    recursive_assumed_rounds, exchange_credit_bytes, ExchangeTransportModeToString(exchange_mode),
-	    exchange_spool_uri, race_delay_ms, race_min_rows, race_max_rows, query_retries, background_ndv_sketch ? 1 : 0);
+	// Length-prefix arbitrary string fields (cluster, exchange_spool_uri) so distinct settings cannot collide.
+	string out;
+	out.reserve(192 + cluster.size() + exchange_spool_uri.size());
+	out += "exec=";
+	out += ExecutionModeToString(execution);
+	out += ";cluster=";
+	out += std::to_string(cluster.size());
+	out.push_back(':');
+	out.append(cluster.data(), cluster.size());
+	out += StringUtil::Format(";dur=%llu;olt=%llu;srows=%llu;sbudget=%llu;ppw=%llu;rcte=%s;rrounds=%llu;"
+	                          "credit=%llu;xmode=%s;xuri=",
+	                          max_query_duration_ms, owner_loss_timeout_ms, planning_sample_rows,
+	                          planning_sample_budget_ms, partitions_per_worker,
+	                          RecursiveCTEModeToString(recursive_cte_mode), recursive_assumed_rounds,
+	                          exchange_credit_bytes, ExchangeTransportModeToString(exchange_mode));
+	out += std::to_string(exchange_spool_uri.size());
+	out.push_back(':');
+	out.append(exchange_spool_uri.data(), exchange_spool_uri.size());
+	out += StringUtil::Format(";rdelay=%llu;rmin=%llu;rmax=%llu;retries=%llu;bgndv=%d", race_delay_ms, race_min_rows,
+	                          race_max_rows, query_retries, background_ndv_sketch ? 1 : 0);
+	return out;
 }
 
 } // namespace duckskein

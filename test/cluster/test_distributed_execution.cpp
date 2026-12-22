@@ -34,6 +34,7 @@
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/main/physical_plan_start.hpp"
+#include "duckdb/main/query_result_stream.hpp"
 #include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/parallel/interrupt.hpp"
 #include "duckdb/parallel/task.hpp"
@@ -1799,7 +1800,7 @@ TEST_CASE("Distributed optimizer upgrades: Runtime Filters, Partial-Final Agg, L
 		REQUIRE(varchar_rf_summary.per_filter[0].effective_mode == "EXACT_IN_SET");
 		REQUIRE((varchar_rf_summary.per_filter[0].pruned_rows > 0 || varchar_rf_summary.per_filter[0].scan_pushed));
 
-		// OceanBase BROADCAST-to-Scan pushdown (BC2HOST): small_dim broadcasts and pushes RF into fact_events scan.
+		// Adaptive broadcast-to-scan Runtime Filter pushdown: small_dim broadcasts and pushes RF into fact_events scan.
 		const string bc_rf_sql = "SELECT COUNT(*) AS cnt, SUM(e.e_val) AS sv "
 		                         "FROM fact_events e JOIN small_dim s ON e.e_key = s.s_key "
 		                         "WHERE s.s_tag < 5";
@@ -1849,7 +1850,7 @@ TEST_CASE("Distributed optimizer upgrades: Runtime Filters, Partial-Final Agg, L
 		run_and_compare(loj_sql, false, "left_outer_join_no_rf", loj_summary);
 
 		// When DuckDB flips a selective LEFT OUTER JOIN into PhysicalHashJoin(RIGHT) (build=preserved fact_events,
-		// probe=non-preserved dim_keys), OceanBase RF legally filters the non-preserved probe side bit-exact.
+		// probe=non-preserved dim_keys), adaptive RF legally filters the non-preserved probe side bit-exact.
 		const string roj_sql = "SELECT COUNT(*) AS cnt, COUNT(d.d_score) AS matched "
 		                       "FROM fact_events e LEFT OUTER JOIN dim_keys d ON e.e_key = d.d_key "
 		                       "WHERE e.e_key <= 1000";
@@ -2407,7 +2408,7 @@ TEST_CASE("Distributed execution operator, aggregation, adaptive RF bypass, and 
 		                     true, "order_semi_topn_without_file_index", summary);
 	}
 
-	// 2. Aggregation, PerfectHashAggregate, Collation, & OceanBase Adaptive Low-Selectivity Bypass Suite.
+	// 2. Aggregation, PerfectHashAggregate, Collation, & Adaptive Low-Selectivity Bypass Suite.
 	{
 		DistributedQueryExecutionSummary summary;
 
@@ -2501,7 +2502,7 @@ TEST_CASE("Distributed execution operator, aggregation, adaptive RF bypass, and 
 		run_and_compare_dist("SELECT e_tiny, BIT_XOR(e_val) AS bx FROM fact_events GROUP BY e_tiny ORDER BY e_tiny",
 		                     true, "perfect_hash_agg_direct_repartition", summary);
 
-		// OceanBase Adaptive Low-Selectivity SPLIT_BLOCK_BLOOM Bypass:
+		// Adaptive Low-Selectivity SPLIT_BLOCK_BLOOM Bypass:
 		// 72,000 probe rows (24,000/worker >= 16,384) against ~11,880 / 12,000 build keys (~1% pruned < 5%).
 		const string bypass_sql =
 		    "SELECT COUNT(*) AS cnt, SUM(e.e_val) AS sv "
@@ -2509,7 +2510,7 @@ TEST_CASE("Distributed execution operator, aggregation, adaptive RF bypass, and 
 		    "JOIN (SELECT d_key, d_score FROM dim_keys UNION ALL SELECT d_key, d_score FROM dim_keys) d "
 		    "ON e.e_key = d.d_key WHERE (d.d_score % 500) < 495";
 		DistributedQueryExecutionSummary bypass_summary;
-		run_and_compare_dist(bypass_sql, false, "rf_oceanbase_adaptive_low_selectivity_bypass", bypass_summary);
+		run_and_compare_dist(bypass_sql, false, "rf_adaptive_low_selectivity_bypass", bypass_summary);
 		REQUIRE(bypass_summary.per_filter.size() >= 1);
 		REQUIRE(bypass_summary.per_filter[0].state == "PUBLISHED");
 		REQUIRE(bypass_summary.per_filter[0].effective_mode == "SPLIT_BLOCK_BLOOM");
@@ -3936,6 +3937,906 @@ TEST_CASE("Adversarial review regressions: drain self-join, Hive partition_info,
 			REQUIRE(cancel_invoked.load(std::memory_order_acquire));
 			REQUIRE(heavy_res != nullptr);
 			REQUIRE(heavy_res->HasError());
+		}
+	}
+
+	REQUIRE(Cell(*QueryOk(w1_con, "CALL duckskein_stop_worker(drain := true, wait_ms := 5000)"), 0, 0).ToString() ==
+	        "STOPPED");
+	REQUIRE(Cell(*QueryOk(con, "CALL duckskein_stop_worker(drain := true, wait_ms := 5000)"), 0, 0).ToString() ==
+	        "STOPPED");
+}
+
+//===--------------------------------------------------------------------===//
+// Module 5 Deep Review Hardening Regressions (M5-1 through M5-11)
+//===--------------------------------------------------------------------===//
+
+TEST_CASE("Module 5 deep review hardening regressions (M5-1 through M5-11)",
+          "[duckskein][execution][distributed_execution][cluster]") {
+	ScopedTempDir data_dir("duckskein_m5_data");
+	ScopedTempDir spool_dir("duckskein_m5_spool");
+	const string abs_spool = std::filesystem::absolute(spool_dir.dir).string();
+	const auto ports = PickFreeLoopbackPorts(2);
+	const string ep0 = "127.0.0.1:" + std::to_string(ports[0]);
+	const string ep1 = "127.0.0.1:" + std::to_string(ports[1]);
+
+	// 1. M5-11 & M5-10: PrepareOutputChunk aliasing safety + tracked Allocator on ApplyRuntimeFilterToChunk and
+	//    HashPartitionChunk.
+	{
+		DuckDB alloc_db(nullptr);
+		Connection alloc_con(alloc_db);
+		auto &tracked_alloc = Allocator::Get(*alloc_con.context);
+
+		const vector<LogicalType> types = {LogicalType::BIGINT, LogicalType::VARCHAR};
+		auto aliased_src = MakeIntStringChunk(1, 8, false);
+		auto input_chunk = MakeIntStringChunk(101, 8, false);
+
+		DataChunk dst;
+		dst.InitializeEmpty(types);
+		dst.Reference(*aliased_src);
+
+		PublishedRuntimeFilter rf;
+		rf.filter_id = 1;
+		rf.kind = RuntimeFilterKind::BLOOM_SET;
+		rf.state = FilterPublishState::PUBLISHED;
+		rf.effective_mode = AdaptiveFilterMode::EXACT_IN_SET;
+		rf.bloom_keys = {102, 105, 107};
+
+		REQUIRE(ApplyRuntimeFilterToChunk(*input_chunk, 0, rf, dst, tracked_alloc) == 3);
+		REQUIRE(dst.size() == 3);
+		REQUIRE(dst.GetValue(0, 0).GetValue<int64_t>() == 102);
+		REQUIRE(dst.GetValue(0, 1).GetValue<int64_t>() == 105);
+		REQUIRE(dst.GetValue(0, 2).GetValue<int64_t>() == 107);
+		// Original aliased_src buffers MUST be completely untouched.
+		REQUIRE(aliased_src->size() == 8);
+		for (idx_t r = 0; r < 8; r++) {
+			REQUIRE(aliased_src->GetValue(0, r).GetValue<int64_t>() == static_cast<int64_t>(r + 1));
+			REQUIRE(aliased_src->GetValue(1, r).ToString() == "row_val_" + std::to_string(r + 1));
+		}
+
+		// HashPartitionChunk accepts a tracked Allocator and leaves input buffers completely untouched.
+		auto part_outs = HashPartitionChunk(*input_chunk, {0}, 2, tracked_alloc);
+		REQUIRE(part_outs.size() == 2);
+		const idx_t total_part_rows =
+		    (part_outs[0] ? part_outs[0]->size() : 0) + (part_outs[1] ? part_outs[1]->size() : 0);
+		REQUIRE(total_part_rows == 8);
+		for (idx_t r = 0; r < 8; r++) {
+			REQUIRE(aliased_src->GetValue(0, r).GetValue<int64_t>() == static_cast<int64_t>(r + 1));
+			REQUIRE(aliased_src->GetValue(1, r).ToString() == "row_val_" + std::to_string(r + 1));
+		}
+
+		// Unsupported key type (DOUBLE) fails open via PrepareOutputChunk without touching input.
+		DataChunk dbl_chunk;
+		dbl_chunk.Initialize(tracked_alloc, {LogicalType::DOUBLE});
+		dbl_chunk.data[0].Append(Value::DOUBLE(1.5));
+		dbl_chunk.data[0].Append(Value::DOUBLE(2.5));
+		dbl_chunk.CheckCardinality(2);
+		DataChunk dbl_out;
+		REQUIRE(ApplyRuntimeFilterToChunk(dbl_chunk, 0, rf, dbl_out, tracked_alloc) == 2);
+		REQUIRE(dbl_out.size() == 2);
+	}
+
+	// 2. M5-7 + M2-2 + M5-2 backpressure wakeup unit test in MultiProducerExchangeChannel & QueryExchangeHub.
+	{
+		DuckDB hub_db(nullptr);
+		LoadDuckSkeinFull(hub_db);
+		Connection hub_con(hub_db);
+		auto hub = QueryExchangeHub::Get(*hub_db.instance);
+
+		auto chunk = MakeIntStringChunk(1, 16, false);
+		auto frame = DataChunkWireCodec::EncodeChunk(*chunk, 1, 0, 0, optional_idx(), false);
+		const uint64_t tight_credit = static_cast<uint64_t>(frame.size()) + 16ULL;
+
+		// 2a. Out-of-range producer_partition rejected loudly with INVALID_PRODUCER_PARTITION.
+		auto ch_eos = hub->PrepareChannel("q_m5_7_eos", 1, 0, 2, 1024ULL * 1024ULL);
+		ExpectThrowsContaining([&]() { ch_eos->MarkProducerEos(2); }, "INVALID_PRODUCER_PARTITION");
+		ExpectThrowsContaining([&]() { ch_eos->MarkProducerEos(999); }, "INVALID_PRODUCER_PARTITION");
+
+		// 2b. PushFrameBlocking & QueryExchangeHub::PushFrame wake immediately after all producers EOS (no 30s stall).
+		auto ch_full = hub->PrepareChannel("q_m5_7_full", 1, 0, 1, tight_credit);
+		REQUIRE(ch_full->PushFrameBlocking(0, frame, 5000));
+		ch_full->MarkProducerEos(0);
+		REQUIRE(ch_full->IsProducerFinished());
+
+		const auto t0 = std::chrono::steady_clock::now();
+		REQUIRE(!ch_full->PushFrameBlocking(0, frame, 30000));
+		ExpectThrowsContaining([&]() { hub->PushFrame("q_m5_7_full", 1, 0, 0, frame); }, "CHANNEL_CLOSED_OR_FAILED");
+		const auto eos_ms =
+		    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+		REQUIRE(eos_ms < 1000);
+		hub->CleanupQuery("q_m5_7_eos");
+		hub->CleanupQuery("q_m5_7_full");
+
+		// 2c. M5-2 backpressure-triggered WaitForRuntimeFilter wakeup (< 1s despite 5000ms RF timeout).
+		hub->NotifyExchangeBackpressure("");
+		const string bp_qid = "q_m5_2_bp_wake";
+		auto ch_bp = hub->PrepareChannel(bp_qid, 7, 0, 1, tight_credit);
+		hub->PushFrame(bp_qid, 7, 0, 0, frame);
+		REQUIRE(!hub->IsQueryBackpressureBypassed(bp_qid));
+
+		std::atomic<bool> waiter_started {false};
+		shared_ptr<const PublishedRuntimeFilter> wait_res;
+		std::thread rf_waiter([&]() {
+			waiter_started.store(true, std::memory_order_release);
+			wait_res = hub->WaitForRuntimeFilter(bp_qid, 42, 5000);
+		});
+		while (!waiter_started.load(std::memory_order_acquire)) {
+			std::this_thread::yield();
+		}
+
+		// Second push hits credit backpressure, calls NotifyExchangeBackpressure(bp_qid), waking rf_waiter immediately.
+		std::atomic<bool> push_done {false};
+		const auto bp_start = std::chrono::steady_clock::now();
+		std::thread pusher([&]() {
+			hub->PushFrame(bp_qid, 7, 0, 0, frame);
+			push_done.store(true, std::memory_order_release);
+		});
+		rf_waiter.join();
+		const auto bp_wake_ms =
+		    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - bp_start).count();
+		REQUIRE(wait_res == nullptr);
+		REQUIRE(hub->IsQueryBackpressureBypassed(bp_qid));
+		REQUIRE(bp_wake_ms < 1000);
+
+		// Drain first frame so pusher completes cleanly.
+		DataChunk popped;
+		DataChunkFrameHeader popped_hdr;
+		REQUIRE(ch_bp->PopChunkBlocking(Allocator::DefaultAllocator(), popped, popped_hdr, *hub_con.context) ==
+		        PopStatus::CHUNK);
+		pusher.join();
+		REQUIRE(push_done.load(std::memory_order_acquire));
+
+		hub->CleanupQuery(bp_qid);
+		REQUIRE(!hub->IsQueryBackpressureBypassed(bp_qid));
+
+		// 2d. M2-2: ExchangeSourceDeserialize and ExchangeSourceInitGlobal reject path-traversal spool query_id.
+		{
+			const vector<LogicalType> k_types = {LogicalType::BIGINT};
+			const vector<string> k_names = {"k"};
+			PhysicalPlan bad_plan(Allocator::Get(*hub_con.context));
+			auto bad_bd = make_uniq<ExchangeSourceBindData>();
+			bad_bd->query_id = "../escape_spool";
+			bad_bd->exchange_id = 1;
+			bad_bd->partition_id = 0;
+			bad_bd->column_names = k_names;
+			bad_bd->column_types = k_types;
+			bad_bd->use_shared_spool = true;
+			bad_bd->spool_uri = abs_spool;
+			bad_bd->producer_count = 1;
+
+			auto bad_bd_copy = bad_bd->Copy();
+			vector<ColumnIndex> col_ids = {ColumnIndex(0)};
+			BoundTableFunction bfn(CreateExchangeSourceTableFunction());
+			auto &bad_scan = bad_plan.Make<PhysicalTableScan>(
+			    k_types, bfn, std::move(bad_bd), k_types, col_ids, vector<idx_t> {}, k_names, nullptr, 1,
+			    ExtraOperatorInfo {}, vector<Value> {}, virtual_column_map_t {});
+			bad_plan.SetRoot(bad_scan);
+
+			MemoryStream out_stream;
+			hub_con.context->RunFunctionInTransaction(
+			    [&]() { PhysicalPlanCodec::Serialize(*hub_con.context, bad_plan.Root(), out_stream); });
+			vector<data_t> wire_bytes(out_stream.GetData(), out_stream.GetData() + out_stream.GetPosition());
+
+			ExpectThrowsContaining(
+			    [&]() {
+				    hub_con.context->RunFunctionInTransaction([&]() {
+					    ConstBytesReadStream in_stream(wire_bytes.data(), wire_bytes.size());
+					    bound_parameter_map_t params;
+					    (void)PhysicalPlanCodec::Deserialize(*hub_con.context, in_stream, params);
+				    });
+			    },
+			    "INVALID_SPOOL_QUERY_ID");
+
+			auto fn = CreateExchangeSourceTableFunction();
+			TableFunctionInitInput init_input(bad_bd_copy.get(), vector<column_t> {0}, vector<idx_t> {}, nullptr);
+			ExpectThrowsContaining([&]() { (void)fn.init_global(*hub_con.context, init_input); },
+			                       "INVALID_SPOOL_QUERY_ID");
+
+			auto empty_uri_bd = make_uniq<ExchangeSourceBindData>();
+			empty_uri_bd->query_id = "q_m5_empty_uri";
+			empty_uri_bd->exchange_id = 1;
+			empty_uri_bd->partition_id = 0;
+			empty_uri_bd->column_names = k_names;
+			empty_uri_bd->column_types = k_types;
+			empty_uri_bd->use_shared_spool = true;
+			empty_uri_bd->spool_uri = "";
+			empty_uri_bd->producer_count = 1;
+			TableFunctionInitInput empty_uri_in(empty_uri_bd.get(), vector<column_t> {0}, vector<idx_t> {}, nullptr);
+			ExpectThrowsContaining([&]() { (void)fn.init_global(*hub_con.context, empty_uri_in); },
+			                       "MISSING_EXCHANGE_SPOOL_URI");
+		}
+
+		// 2e. M5-10: Incremental SHARED_SPOOL streaming across multiple producer segments (including 0-row chunks and
+		//     an empty segment) via ExchangeSourceInitGlobal + ExchangeSourceScan.
+		{
+			auto &fs = FileSystem::GetFileSystem(*hub_con.context);
+			const string sp_qid = "q_m5_10_spool_stream";
+			const vector<LogicalType> sp_types = {LogicalType::BIGINT, LogicalType::VARCHAR};
+			auto c0 = MakeIntStringChunk(1, 100, false);
+			auto c1 = make_uniq<DataChunk>();
+			c1->Initialize(Allocator::DefaultAllocator(), sp_types);
+			c1->Reset();
+			auto c2 = MakeIntStringChunk(101, 150, false);
+			auto c3 = MakeIntStringChunk(251, 80, false);
+
+			{
+				auto w0 = SharedSpoolExchange::CreateWriter(fs, abs_spool, sp_qid, 3, 0, false);
+				w0->AppendChunk(*c0);
+				w0->AppendChunk(*c1);
+				w0->AppendChunk(*c2);
+				(void)w0->SealSegment();
+
+				auto w1 = SharedSpoolExchange::CreateWriter(fs, abs_spool, sp_qid, 3, 1, false);
+				(void)w1->SealSegment();
+
+				auto w2 = SharedSpoolExchange::CreateWriter(fs, abs_spool, sp_qid, 3, 2, false);
+				w2->AppendChunk(*c3);
+				(void)w2->SealSegment();
+			}
+
+			auto sp_bd = make_uniq<ExchangeSourceBindData>();
+			sp_bd->query_id = sp_qid;
+			sp_bd->exchange_id = 3;
+			sp_bd->partition_id = 0;
+			sp_bd->column_names = {"k", "s"};
+			sp_bd->column_types = sp_types;
+			sp_bd->use_shared_spool = true;
+			sp_bd->spool_uri = abs_spool;
+			sp_bd->producer_count = 3;
+
+			auto fn = CreateExchangeSourceTableFunction();
+			TableFunctionInitInput init_input(sp_bd.get(), vector<column_t> {0, 1}, vector<idx_t> {}, nullptr);
+			auto gstate = fn.init_global(*hub_con.context, init_input);
+			REQUIRE(gstate != nullptr);
+
+			TableFunctionInput tf_input(sp_bd.get(), nullptr, gstate.get());
+			vector<idx_t> chunk_sizes;
+			idx_t total_rows = 0;
+			while (true) {
+				DataChunk out;
+				out.Initialize(Allocator::Get(*hub_con.context), sp_types);
+				fn.function(*hub_con.context, tf_input, out);
+				if (out.size() == 0) {
+					break;
+				}
+				chunk_sizes.push_back(out.size());
+				total_rows += out.size();
+			}
+			REQUIRE(chunk_sizes == vector<idx_t> {100, 150, 80});
+			REQUIRE(total_rows == 330);
+
+			// Interrupted ClientContext during spool scan throws InterruptException cleanly.
+			auto gstate_int = fn.init_global(*hub_con.context, init_input);
+			TableFunctionInput tf_int(sp_bd.get(), nullptr, gstate_int.get());
+			hub_con.context->Interrupt();
+			bool saw_spool_interrupt = false;
+			try {
+				DataChunk out_int;
+				out_int.Initialize(Allocator::Get(*hub_con.context), sp_types);
+				fn.function(*hub_con.context, tf_int, out_int);
+			} catch (const InterruptException &) {
+				saw_spool_interrupt = true;
+			}
+			hub_con.context->ClearInterrupt();
+			REQUIRE(saw_spool_interrupt);
+
+			SharedSpoolExchange::CleanupQuerySpool(fs, abs_spool, sp_qid);
+		}
+	}
+
+	// 3. M5-9: BuildWorkerRpcHandlers captures weak_ptr<DatabaseInstance>; every single RPC callback throws
+	//    WORKER_SHUTTING_DOWN cleanly after DatabaseInstance destruction (zero UAF).
+	{
+		WorkerRpcHandlers handlers;
+		{
+			DuckDB temp_db(nullptr);
+			LoadDuckSkeinFull(temp_db);
+			handlers = DistributedQueryCoordinator::BuildWorkerRpcHandlers(*temp_db.instance, GlobalWorkerSettings(),
+			                                                               "127.0.0.1:19999", "sess-m5-9-shutdown");
+		}
+		ExpectThrowsContaining([&]() { (void)handlers.on_hello(HelloRequest {}); }, "WORKER_SHUTTING_DOWN");
+		ExpectThrowsContaining([&]() { (void)handlers.on_prepare_exchange(PrepareExchangeRequest {}); },
+		                       "WORKER_SHUTTING_DOWN");
+		ExpectThrowsContaining([&]() { (void)handlers.on_start_stage(StartStageRequest {}); }, "WORKER_SHUTTING_DOWN");
+		ExpectThrowsContaining([&]() { handlers.on_exchange_data(ExchangeDataRequest {}); }, "WORKER_SHUTTING_DOWN");
+		ExpectThrowsContaining([&]() { handlers.on_exchange_eos(ExchangeEosRequest {}); }, "WORKER_SHUTTING_DOWN");
+		ExpectThrowsContaining([&]() { handlers.on_exchange_error(ExchangeErrorRequest {}); }, "WORKER_SHUTTING_DOWN");
+		ExpectThrowsContaining([&]() { (void)handlers.on_cancel_query(CancelQueryRequest {}); },
+		                       "WORKER_SHUTTING_DOWN");
+		ExpectThrowsContaining([&]() { (void)handlers.on_heartbeat(HeartbeatRequest {}); }, "WORKER_SHUTTING_DOWN");
+		ExpectThrowsContaining([&]() { (void)handlers.on_publish_runtime_filter(PublishRuntimeFilterRequest {}); },
+		                       "WORKER_SHUTTING_DOWN");
+		ExpectThrowsContaining([&]() { (void)handlers.on_cleanup_query(CleanupQueryRequest {}); },
+		                       "WORKER_SHUTTING_DOWN");
+	}
+
+	// Start a live 2-worker cluster for M5-5, M5-1 (+ M2-24), M5-3, M5-6, M5-2, M5-8, M5-10 end-to-end regressions.
+	DuckDB db0(nullptr);
+	DuckDB db1(nullptr);
+	LoadDuckSkeinFull(db0);
+	LoadDuckSkeinFull(db1);
+	Connection con(db0);
+	Connection w1_con(db1);
+
+	REQUIRE(Cell(*QueryOk(con, "CALL duckskein_start_worker('" + ep0 + "')"), 0, 0).ToString() == "READY");
+	REQUIRE(Cell(*QueryOk(w1_con, "CALL duckskein_start_worker('" + ep1 + "')"), 0, 0).ToString() == "READY");
+	QueryOk(con, "CALL duckskein_create_cluster('m5_2node')");
+	QueryOk(con, "CALL duckskein_add_worker('m5_2node', '" + ep1 + "')");
+
+	auto coord_hub = QueryExchangeHub::Get(*db0.instance);
+	auto w1_hub = QueryExchangeHub::Get(*db1.instance);
+	const auto wsettings = ReadGlobalWorkerSettings(*con.context);
+	const auto frozen = ReadFrozenQuerySettings(*con.context);
+
+	// 4. M5-5 & M5-2 shared deadline: Draining Worker on_hello/admission/session fencing + shared pre-start RF wait.
+	{
+		DuckDB drain_db(nullptr);
+		LoadDuckSkeinFull(drain_db);
+		Connection drain_con(drain_db);
+		const auto drain_port = PickFreeLoopbackPorts(1)[0];
+		const string drain_ep = "127.0.0.1:" + std::to_string(drain_port);
+		REQUIRE(Cell(*QueryOk(drain_con, "CALL duckskein_start_worker('" + drain_ep + "')"), 0, 0).ToString() ==
+		        "READY");
+
+		auto &drain_mgr = GetDatabaseState(*drain_db.instance)->GetClusterManager();
+		const string live_sess = drain_mgr.GetWorkerStatus().worker_session_id;
+		REQUIRE(!live_sess.empty());
+		auto handlers =
+		    DistributedQueryCoordinator::BuildWorkerRpcHandlers(*drain_db.instance, wsettings, drain_ep, live_sess);
+
+		// READY -> reachable == true, detail == "Ready".
+		const auto ready_hello = handlers.on_hello(HelloRequest {});
+		REQUIRE(ready_hello.reachable);
+		REQUIRE(ready_hello.detail == "Ready");
+
+		// Build a valid trivial scalar plan envelope for drain_db.
+		unique_ptr<PhysicalPlan> scalar_phys;
+		drain_con.context->RunFunctionInTransaction([&]() {
+			Parser parser(*drain_con.context);
+			parser.ParseQuery("SELECT 7 AS v");
+			Planner planner(*drain_con.context);
+			planner.CreatePlan(std::move(parser.statements[0]));
+			Optimizer optimizer(*planner.binder, *drain_con.context);
+			auto logical = optimizer.Optimize(std::move(planner.plan));
+			PhysicalPlanGenerator gen(*drain_con.context);
+			scalar_phys = gen.Plan(std::move(logical));
+		});
+		PhysicalPlanStartMetadata meta;
+		meta.query_label = "m5_5_scalar";
+		meta.types = {LogicalType::INTEGER};
+		meta.names = {"v"};
+
+		// Session fencing: FORGED-SESSION-ID rejected while READY.
+		PlanEnvelope forged_env;
+		drain_con.context->RunFunctionInTransaction([&]() {
+			forged_env = PlanEnvelopeCodec::SealFromPhysicalPlan(
+			    *drain_con.context, "q_m5_5_forged", "FORGED-SESSION-ID", 0, scalar_phys->Root(), meta, frozen, 60000);
+		});
+		StartStageRequest forged_req;
+		forged_req.query_id = "q_m5_5_forged";
+		forged_req.worker_session_id = "FORGED-SESSION-ID";
+		forged_req.plan_envelope_bytes = PlanEnvelopeCodec::Encode(forged_env);
+		forged_req.output_routing.kind = StageOutputRoutingKind::SHARED_SPOOL;
+		forged_req.output_routing.exchange_id = 1;
+		forged_req.output_routing.spool_uri = abs_spool;
+		const auto forged_resp =
+		    DistributedQueryCoordinator::ExecuteStageTaskOnWorker(*drain_db.instance, wsettings, forged_req);
+		REQUIRE(!forged_resp.ok);
+		REQUIRE(forged_resp.error_message.find("SESSION") != string::npos);
+
+		// M5-2 shared single pre-start RF wait deadline: 4 unpublished filters with wait_timeout_ms=100 wait ~100ms
+		// total (NOT 400ms sequential!).
+		PlanEnvelope rf_budget_env;
+		drain_con.context->RunFunctionInTransaction([&]() {
+			rf_budget_env =
+			    PlanEnvelopeCodec::SealFromPhysicalPlan(*drain_con.context, "q_m5_2_shared_rf_deadline", live_sess, 0,
+			                                            scalar_phys->Root(), meta, frozen, 60000);
+		});
+		StartStageRequest rf_budget_req;
+		rf_budget_req.query_id = "q_m5_2_shared_rf_deadline";
+		rf_budget_req.worker_session_id = live_sess;
+		rf_budget_req.plan_envelope_bytes = PlanEnvelopeCodec::Encode(rf_budget_env);
+		rf_budget_req.output_routing.kind = StageOutputRoutingKind::SHARED_SPOOL;
+		rf_budget_req.output_routing.exchange_id = 1;
+		rf_budget_req.output_routing.spool_uri = abs_spool;
+		for (uint32_t fid = 1; fid <= 4; fid++) {
+			ProbeRuntimeFilterSpec pf;
+			pf.filter_id = fid;
+			pf.key_column_idx = 0;
+			pf.wait_timeout_ms = 100;
+			rf_budget_req.probe_filters.push_back(pf);
+		}
+		auto &drain_fs = FileSystem::GetFileSystem(*drain_con.context);
+		drain_fs.CreateDirectoriesRecursive(
+		    SharedSpoolExchange::BuildQueryDirectoryPath(abs_spool, rf_budget_req.query_id));
+		const auto t_rf0 = std::chrono::steady_clock::now();
+		const auto rf_budget_resp =
+		    DistributedQueryCoordinator::ExecuteStageTaskOnWorker(*drain_db.instance, wsettings, rf_budget_req);
+		const auto rf_budget_ms =
+		    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t_rf0).count();
+		REQUIRE(rf_budget_resp.ok);
+		REQUIRE(rf_budget_ms < 280);
+		SharedSpoolExchange::CleanupQuerySpool(drain_fs, abs_spool, rf_budget_req.query_id);
+
+		// Transition to DRAINING while holding 1 active query generation token.
+		const uint64_t active_gen = drain_mgr.TryAcquireActiveWorkerQuery();
+		REQUIRE(active_gen != 0);
+		Connection stop_con(drain_db);
+		string stop_state;
+		std::thread stopper([&]() {
+			auto res = QueryOk(stop_con, "CALL duckskein_stop_worker(drain := true, wait_ms := 5000)");
+			stop_state = Cell(*res, 0, 0).ToString();
+		});
+		while (drain_mgr.GetWorkerStatus().worker_state != WorkerServiceState::DRAINING) {
+			std::this_thread::yield();
+		}
+
+		const auto draining_hello = handlers.on_hello(HelloRequest {});
+		REQUIRE(!draining_hello.reachable);
+		REQUIRE(draining_hello.detail == "Draining");
+
+		PlanEnvelope drain_env;
+		drain_con.context->RunFunctionInTransaction([&]() {
+			drain_env = PlanEnvelopeCodec::SealFromPhysicalPlan(*drain_con.context, "q_m5_5_draining", live_sess, 0,
+			                                                    scalar_phys->Root(), meta, frozen, 60000);
+		});
+		StartStageRequest drain_req;
+		drain_req.query_id = "q_m5_5_draining";
+		drain_req.worker_session_id = live_sess;
+		drain_req.plan_envelope_bytes = PlanEnvelopeCodec::Encode(drain_env);
+		drain_req.output_routing.kind = StageOutputRoutingKind::SHARED_SPOOL;
+		drain_req.output_routing.exchange_id = 1;
+		drain_req.output_routing.spool_uri = abs_spool;
+		const auto drain_resp =
+		    DistributedQueryCoordinator::ExecuteStageTaskOnWorker(*drain_db.instance, wsettings, drain_req);
+		REQUIRE(!drain_resp.ok);
+		REQUIRE(drain_resp.error_message.find("WORKER_DRAINING") != string::npos);
+		REQUIRE(drain_mgr.GetWorkerStatus().active_query_count == 1);
+
+		const auto drain_forged_resp =
+		    DistributedQueryCoordinator::ExecuteStageTaskOnWorker(*drain_db.instance, wsettings, forged_req);
+		REQUIRE(!drain_forged_resp.ok);
+		REQUIRE(drain_forged_resp.error_message.find("WORKER_DRAINING") != string::npos);
+
+		drain_mgr.ReleaseActiveWorkerQuery(active_gen);
+		stopper.join();
+		REQUIRE(stop_state == "STOPPED");
+
+		const auto stopped_hello = handlers.on_hello(HelloRequest {});
+		REQUIRE(!stopped_hello.reachable);
+		REQUIRE(stopped_hello.detail == "Stopped");
+	}
+
+	// Generate Parquet fixtures for end-to-end M5-1, M5-2, M5-3, M5-6, M5-10 tests.
+	const string pf0 = std::filesystem::absolute(data_dir.dir / "m5_f0.parquet").string();
+	const string pf1 = std::filesystem::absolute(data_dir.dir / "m5_f1.parquet").string();
+	const string rep0 = std::filesystem::absolute(data_dir.dir / "m5_rep0.parquet").string();
+	QueryOk(con, "COPY (SELECT i::BIGINT AS id, (i % 500)::INTEGER AS col_a, ((i * 37) % 1000)::INTEGER AS col_b, "
+	             "('p_' || CAST(i AS VARCHAR)) AS payload FROM range(1, 501) t(i)) TO '" +
+	                 pf0 + "' (FORMAT PARQUET)");
+	QueryOk(con, "COPY (SELECT i::BIGINT AS id, (i % 500)::INTEGER AS col_a, ((i * 37) % 1000)::INTEGER AS col_b, "
+	             "('p_' || CAST(i AS VARCHAR)) AS payload FROM range(501, 1001) t(i)) TO '" +
+	                 pf1 + "' (FORMAT PARQUET)");
+	QueryOk(con, "COPY (SELECT i::BIGINT AS rk, (i * 10)::INTEGER AS rv FROM range(1, 11) t(i)) TO '" + rep0 +
+	                 "' (FORMAT PARQUET)");
+	const string p_list = "['" + pf0 + "', '" + pf1 + "']";
+
+	auto run_compare_exact = [&](const string &sql, bool ordered, const string &label) {
+		QueryOk(con, "SET duckskein_execution = 'off'");
+		auto expected = QueryOk(con, sql);
+		QueryOk(con, "SET duckskein_execution = 'force'");
+		QueryOk(con, "SET duckskein_cluster = 'm5_2node'");
+		auto actual = QueryOk(con, sql);
+		AssertResultsEqual(*expected, *actual, ordered, label);
+		return actual;
+	};
+
+	// 5. M5-1 + M2-24: Explicit transactions, TEMP tables on SELECT & EXPLAIN ANALYZE, and overlay format guard.
+	{
+		QueryOk(con, "CREATE TABLE m5_tx_local(id BIGINT, tag VARCHAR)");
+		QueryOk(con, "INSERT INTO m5_tx_local VALUES (1, 'committed_1')");
+
+		QueryOk(con, "SET duckskein_execution = 'force'");
+		QueryOk(con, "SET duckskein_cluster = 'm5_2node'");
+		// Prime last execution summary before transaction test.
+		(void)QueryOk(con, "SELECT COUNT(*) FROM read_parquet(" + p_list + ")");
+		DistributedQueryExecutionSummary before_tx;
+		REQUIRE(DistributedQueryCoordinator::GetLastExecutionSummary(*db0.instance, before_tx));
+
+		QueryOk(con, "BEGIN TRANSACTION");
+		QueryOk(con, "INSERT INTO m5_tx_local VALUES (2, 'uncommitted_2')");
+		auto tx_res = QueryOk(con, "SELECT p.id, l.tag FROM read_parquet(" + p_list +
+		                               ") p JOIN m5_tx_local l ON p.id = l.id ORDER BY p.id");
+		REQUIRE(tx_res->RowCount() == 2);
+		REQUIRE(Cell(*tx_res, 0, 0).GetValue<int64_t>() == 1);
+		REQUIRE(Cell(*tx_res, 1, 0).ToString() == "committed_1");
+		REQUIRE(Cell(*tx_res, 0, 1).GetValue<int64_t>() == 2);
+		REQUIRE(Cell(*tx_res, 1, 1).ToString() == "uncommitted_2");
+
+		auto tx_explain = QueryOk(con, "EXPLAIN ANALYZE SELECT p.id, l.tag FROM read_parquet(" + p_list +
+		                                   ") p JOIN m5_tx_local l ON p.id = l.id ORDER BY p.id");
+		REQUIRE(tx_explain->RowCount() >= 1);
+		QueryOk(con, "ROLLBACK");
+
+		DistributedQueryExecutionSummary after_tx;
+		REQUIRE(DistributedQueryCoordinator::GetLastExecutionSummary(*db0.instance, after_tx));
+		REQUIRE(after_tx.query_id == before_tx.query_id);
+
+		// TEMP table joined with Parquet on both SELECT and EXPLAIN ANALYZE falls back locally bit-exact.
+		QueryOk(con, "CREATE TEMP TABLE m5_tmp_tbl(id BIGINT, note VARCHAR)");
+		QueryOk(con, "INSERT INTO m5_tmp_tbl VALUES (3, 'tmp3'), (700, 'tmp700')");
+		auto tmp_res = run_compare_exact("SELECT p.id, t.note FROM read_parquet(" + p_list +
+		                                     ") p JOIN m5_tmp_tbl t ON p.id = t.id ORDER BY p.id",
+		                                 true, "m5_1_temp_table_select");
+		REQUIRE(tmp_res->RowCount() == 2);
+		QueryOk(con, "SET duckskein_execution = 'force'");
+		QueryOk(con, "SET duckskein_cluster = 'm5_2node'");
+		auto tmp_ex = QueryOk(con, "EXPLAIN ANALYZE SELECT p.id, t.note FROM read_parquet(" + p_list +
+		                               ") p JOIN m5_tmp_tbl t ON p.id = t.id");
+		REQUIRE(tmp_ex->RowCount() >= 1);
+
+		// M2-24: EXPLAIN ANALYZE (FORMAT text) must NOT populate pending_custom_overlay.
+		auto text_ex = QueryOk(con, "EXPLAIN ANALYZE (FORMAT text) SELECT COUNT(*) FROM read_parquet(" + p_list + ")");
+		REQUIRE(text_ex->RowCount() >= 1);
+		auto ex_state = con.context->registered_state->Get<DuckSkeinExplainState>(DuckSkeinExplainState::STATE_KEY);
+		if (ex_state) {
+			REQUIRE(ex_state->pending_custom_overlay == nullptr);
+		}
+		auto dsk_ex =
+		    QueryOk(con, "EXPLAIN ANALYZE (FORMAT duckskein_json) SELECT COUNT(*) FROM read_parquet(" + p_list + ")");
+		REQUIRE(dsk_ex->RowCount() == 1);
+		REQUIRE(Cell(*dsk_ex, 1, 0).ToString().find("ANALYZE_SUCCESS") != string::npos);
+	}
+
+	// 6. M5-3: Sequence/state-mutating functions execute locally; volatile expressions are NEVER REPLICATED.
+	{
+		QueryOk(con, "SET duckskein_execution = 'force'");
+		QueryOk(con, "SET duckskein_cluster = 'm5_2node'");
+		QueryOk(con, "CREATE SEQUENCE m5_seq START 1");
+
+		DistributedQueryExecutionSummary before_seq;
+		REQUIRE(DistributedQueryCoordinator::GetLastExecutionSummary(*db0.instance, before_seq));
+		auto seq_res =
+		    QueryOk(con, "SELECT nextval('m5_seq') AS nv, COUNT(*) AS cnt FROM read_parquet(" + p_list + ")");
+		REQUIRE(seq_res->RowCount() == 1);
+		REQUIRE(Cell(*seq_res, 0, 0).GetValue<int64_t>() == 1);
+		REQUIRE(Cell(*seq_res, 1, 0).GetValue<int64_t>() == 1000);
+		auto curr_res =
+		    QueryOk(con, "SELECT currval('m5_seq') AS cv, COUNT(*) AS cnt FROM read_parquet(" + p_list + ")");
+		REQUIRE(Cell(*curr_res, 0, 0).GetValue<int64_t>() == 1);
+		auto seed_res = QueryOk(con, "SELECT setseed(0.5) AS sd, COUNT(*) AS cnt FROM read_parquet(" + p_list + ")");
+		REQUIRE(Cell(*seed_res, 1, 0).GetValue<int64_t>() == 1000);
+
+		DistributedQueryExecutionSummary after_seq;
+		REQUIRE(DistributedQueryCoordinator::GetLastExecutionSummary(*db0.instance, after_seq));
+		REQUIRE(after_seq.query_id == before_seq.query_id);
+
+		// Volatile expressions in single-row DUMMY_SCAN / EXPRESSION_SCAN / small REPLICATED scan must NOT replicate
+		// across W workers (every joined row must see ONE identical uuid()/random()/current_query_id() value).
+		auto uuid_res = QueryOk(con, "SELECT COUNT(*) AS cnt, COUNT(DISTINCT v.u) AS distinct_u "
+		                             "FROM read_parquet(" +
+		                                 p_list + ") p CROSS JOIN (SELECT uuid() AS u) v");
+		REQUIRE(Cell(*uuid_res, 0, 0).GetValue<int64_t>() == 1000);
+		REQUIRE(Cell(*uuid_res, 1, 0).GetValue<int64_t>() == 1);
+
+		auto rand_res = QueryOk(con, "SELECT COUNT(*) AS cnt, COUNT(DISTINCT v.r) AS distinct_r "
+		                             "FROM read_parquet(" +
+		                                 p_list + ") p CROSS JOIN (SELECT random() AS r) v");
+		REQUIRE(Cell(*rand_res, 0, 0).GetValue<int64_t>() == 1000);
+		REQUIRE(Cell(*rand_res, 1, 0).GetValue<int64_t>() == 1);
+
+		auto qid_res = QueryOk(con, "SELECT COUNT(*) AS cnt, COUNT(DISTINCT v.qid) AS distinct_q "
+		                            "FROM read_parquet(" +
+		                                p_list + ") p CROSS JOIN (SELECT current_query_id() AS qid) v");
+		REQUIRE(Cell(*qid_res, 0, 0).GetValue<int64_t>() == 1000);
+		REQUIRE(Cell(*qid_res, 1, 0).GetValue<int64_t>() == 1);
+
+		auto vals_res = QueryOk(con, "SELECT COUNT(*) AS cnt, COUNT(DISTINCT v.u) AS distinct_u "
+		                             "FROM read_parquet(" +
+		                                 p_list + ") p CROSS JOIN (VALUES (uuid())) v(u)");
+		REQUIRE(Cell(*vals_res, 0, 0).GetValue<int64_t>() == 1000);
+		REQUIRE(Cell(*vals_res, 1, 0).GetValue<int64_t>() == 1);
+
+		// Single-file REPLICATED scan with volatile projection / filter / join / aggregates / TopN / unnest / window
+		// stays consistent (downgraded off REPLICATED so volatile values never diverge across W workers).
+		auto rep_vol_res = QueryOk(con, "SELECT COUNT(*) AS cnt, COUNT(DISTINCT r.u) AS distinct_u "
+		                                "FROM read_parquet(" +
+		                                    p_list + ") p JOIN (SELECT rk, uuid() AS u FROM read_parquet('" + rep0 +
+		                                    "')) r ON (p.id % 10) + 1 = r.rk");
+		REQUIRE(Cell(*rep_vol_res, 0, 0).GetValue<int64_t>() == 1000);
+		REQUIRE(Cell(*rep_vol_res, 1, 0).GetValue<int64_t>() == 10);
+
+		auto rep_vol_filter =
+		    QueryOk(con, "SELECT COUNT(*) FROM read_parquet(" + p_list + ") p JOIN (SELECT rk FROM read_parquet('" +
+		                     rep0 + "') WHERE random() < 2.0) r ON (p.id % 10) + 1 = r.rk");
+		REQUIRE(Cell(*rep_vol_filter, 0, 0).GetValue<int64_t>() == 1000);
+
+		auto rep_vol_join =
+		    QueryOk(con, "SELECT COUNT(*) FROM read_parquet(" + p_list + ") p JOIN (SELECT a.rk FROM read_parquet('" +
+		                     rep0 + "') a JOIN read_parquet('" + rep0 +
+		                     "') b ON a.rk = b.rk AND (a.rv + b.rv + random()) > 0) r "
+		                     "ON (p.id % 10) + 1 = r.rk");
+		REQUIRE(Cell(*rep_vol_join, 0, 0).GetValue<int64_t>() == 1000);
+
+		auto rep_vol_agg =
+		    QueryOk(con, "SELECT COUNT(*), COUNT(DISTINCT r.u) FROM read_parquet(" + p_list +
+		                     ") p CROSS JOIN (SELECT COUNT(uuid()) AS u FROM read_parquet('" + rep0 + "')) r");
+		REQUIRE(Cell(*rep_vol_agg, 0, 0).GetValue<int64_t>() == 1000);
+
+		auto rep_vol_hgb = QueryOk(con, "SELECT COUNT(*), COUNT(DISTINCT r.u) FROM read_parquet(" + p_list +
+		                                    ") p JOIN (SELECT rk, MIN(uuid()) AS u FROM read_parquet('" + rep0 +
+		                                    "' ) GROUP BY rk) r ON (p.id % 10) + 1 = r.rk");
+		REQUIRE(Cell(*rep_vol_hgb, 0, 0).GetValue<int64_t>() == 1000);
+		REQUIRE(Cell(*rep_vol_hgb, 1, 0).GetValue<int64_t>() == 10);
+
+		auto rep_vol_phgb =
+		    QueryOk(con, "SELECT COUNT(*) FROM read_parquet(" + p_list +
+		                     ") p JOIN (SELECT (rk::UTINYINT) AS k, COUNT(uuid()) AS c FROM read_parquet('" + rep0 +
+		                     "') GROUP BY 1) r ON (p.id % 10) + 1 = r.k");
+		REQUIRE(Cell(*rep_vol_phgb, 0, 0).GetValue<int64_t>() == 1000);
+
+		auto rep_vol_topn =
+		    QueryOk(con, "SELECT COUNT(*) FROM read_parquet(" + p_list + ") p JOIN (SELECT rk FROM read_parquet('" +
+		                     rep0 + "') ORDER BY random() LIMIT 5) r ON (p.id % 10) + 1 = r.rk");
+		REQUIRE(Cell(*rep_vol_topn, 0, 0).GetValue<int64_t>() == 500);
+
+		auto rep_vol_unnest = QueryOk(con, "SELECT COUNT(*), COUNT(DISTINCT r.u) FROM read_parquet(" + p_list +
+		                                       ") p JOIN (SELECT rk, unnest([uuid()]) AS u FROM read_parquet('" + rep0 +
+		                                       "')) r ON (p.id % 10) + 1 = r.rk");
+		REQUIRE(Cell(*rep_vol_unnest, 0, 0).GetValue<int64_t>() == 1000);
+		REQUIRE(Cell(*rep_vol_unnest, 1, 0).GetValue<int64_t>() == 10);
+
+		auto rep_vol_win =
+		    QueryOk(con, "SELECT COUNT(*) FROM read_parquet(" + p_list +
+		                     ") p JOIN (SELECT rk, SUM(random()) OVER (PARTITION BY rk) AS rn FROM read_parquet('" +
+		                     rep0 + "')) r ON (p.id % 10) + 1 = r.rk");
+		REQUIRE(Cell(*rep_vol_win, 0, 0).GetValue<int64_t>() == 1000);
+	}
+
+	// 7. M5-6: HandleOrder LateMaterialization TopN guards (file_index exposure/sort/filter, mandatory payload_scan
+	//    table_filters, and join.predicate).
+	{
+		// Exposed virtual file_index in SELECT list MUST return global file_index (0 and 1), never re-indexed 0s.
+		auto fi_proj = run_compare_exact("SELECT id, file_index, col_b FROM read_parquet(" + p_list +
+		                                     ") ORDER BY col_b DESC, id ASC LIMIT 20",
+		                                 true, "m5_6_exposed_file_index");
+		REQUIRE(fi_proj->RowCount() == 20);
+		bool saw_fi_0 = false;
+		bool saw_fi_1 = false;
+		for (idx_t r = 0; r < fi_proj->RowCount(); r++) {
+			const int64_t fi = Cell(*fi_proj, 1, r).GetValue<int64_t>();
+			if (fi == 0) {
+				saw_fi_0 = true;
+			} else if (fi == 1) {
+				saw_fi_1 = true;
+			}
+		}
+		REQUIRE(saw_fi_0);
+		REQUIRE(saw_fi_1);
+
+		// Derived expression on file_index in SELECT list.
+		(void)run_compare_exact("SELECT id, file_index + 10 AS fi10, col_b FROM read_parquet(" + p_list +
+		                            ") ORDER BY col_b DESC, id ASC LIMIT 20",
+		                        true, "m5_6_derived_file_index");
+
+		// Ordered by file_index.
+		(void)run_compare_exact("SELECT id, col_b FROM read_parquet(" + p_list +
+		                            ") ORDER BY file_index DESC, id ASC LIMIT 20",
+		                        true, "m5_6_order_by_file_index");
+
+		// Filtered on file_index (direct table filter and post-scan FILTER expression).
+		(void)run_compare_exact("SELECT id, col_b FROM read_parquet(" + p_list +
+		                            ") WHERE file_index = 1 ORDER BY col_b DESC, id ASC LIMIT 10",
+		                        true, "m5_6_filter_on_file_index");
+		(void)run_compare_exact("SELECT id, col_b FROM read_parquet(" + p_list +
+		                            ") WHERE (file_index + 1) = 2 ORDER BY col_b DESC, id ASC LIMIT 10",
+		                        true, "m5_6_post_scan_filter_on_file_index");
+
+		// Genuine DuckDB LateMaterialization where TopN pushes a dynamic filter onto the same column as WHERE
+		// (exercises CONJUNCTION_AND matching in KeyFilterContainsExpr).
+		auto lm_conj = run_compare_exact("SELECT id, col_a, col_b, payload FROM read_parquet(" + p_list +
+		                                     ") WHERE col_a > 100 ORDER BY col_a DESC, id ASC LIMIT 10",
+		                                 true, "m5_6_genuine_late_mat_same_col_where_and_order");
+		REQUIRE(lm_conj->RowCount() == 10);
+
+		// Mandatory payload_scan table_filter on explicit row-id SEMI JOIN.
+		(void)run_compare_exact("SELECT p.id, p.col_b FROM read_parquet(" + p_list +
+		                            ") p SEMI JOIN (SELECT file_index, file_row_number, col_b FROM read_parquet(" +
+		                            p_list +
+		                            ") ORDER BY col_b DESC LIMIT 40) k "
+		                            "ON p.file_index = k.file_index AND p.file_row_number = k.file_row_number "
+		                            "WHERE p.id > 500 ORDER BY p.col_b DESC, p.id ASC",
+		                        true, "m5_6_mandatory_payload_table_filter");
+
+		// Non-null join.predicate on explicit row-id SEMI JOIN.
+		(void)run_compare_exact("SELECT p.id, p.col_b FROM read_parquet(" + p_list +
+		                            ") p SEMI JOIN (SELECT file_index, file_row_number, col_b, id FROM read_parquet(" +
+		                            p_list +
+		                            ") ORDER BY col_b DESC LIMIT 40) k "
+		                            "ON p.file_index = k.file_index AND p.file_row_number = k.file_row_number "
+		                            "AND (p.id + k.id) > 1000 ORDER BY p.col_b DESC, p.id ASC",
+		                        true, "m5_6_non_null_join_predicate");
+
+		// Genuine DuckDB LateMaterialization with WHERE predicate still distributes across workers cleanly.
+		auto lm_ok = run_compare_exact("SELECT id, col_a, col_b, payload FROM read_parquet(" + p_list +
+		                                   ") WHERE col_a > 100 ORDER BY col_b DESC, id ASC LIMIT 10",
+		                               true, "m5_6_genuine_late_mat_with_where");
+		REQUIRE(lm_ok->RowCount() == 10);
+		DistributedQueryExecutionSummary lm_summary;
+		REQUIRE(DistributedQueryCoordinator::GetLastExecutionSummary(*db0.instance, lm_summary));
+		REQUIRE(lm_summary.total_stages >= 2);
+	}
+
+	// 8. M5-2 end-to-end: Trigger A (overflowing BROADCAST > 1 MiB exchange_credit_bytes completes << 1s via
+	//    backpressure wakeup, zero 5s stall!) + Trigger B (reversed LHS < half RHS HASH_REPARTITION has zero cycle).
+	{
+		const string big_f0 = std::filesystem::absolute(data_dir.dir / "m5_big0.parquet").string();
+		const string big_f1 = std::filesystem::absolute(data_dir.dir / "m5_big1.parquet").string();
+		const string bc_d0 = std::filesystem::absolute(data_dir.dir / "m5_bc0.parquet").string();
+		const string bc_d1 = std::filesystem::absolute(data_dir.dir / "m5_bc1.parquet").string();
+		const string hr_l0 = std::filesystem::absolute(data_dir.dir / "m5_hrl0.parquet").string();
+		const string hr_l1 = std::filesystem::absolute(data_dir.dir / "m5_hrl1.parquet").string();
+		const string hr_r0 = std::filesystem::absolute(data_dir.dir / "m5_hrr0.parquet").string();
+		const string hr_r1 = std::filesystem::absolute(data_dir.dir / "m5_hrr1.parquet").string();
+
+		QueryOk(con, "COPY (SELECT i::INTEGER AS k, (i % 100)::INTEGER AS v FROM range(1, 15001) t(i)) TO '" + big_f0 +
+		                 "' (FORMAT PARQUET)");
+		QueryOk(con, "COPY (SELECT i::INTEGER AS k, (i % 100)::INTEGER AS v FROM range(15001, 30001) t(i)) TO '" +
+		                 big_f1 + "' (FORMAT PARQUET)");
+		// 8,000 rows (<= 10,000 BROADCAST threshold) * ~320 bytes/row ~= 2.5 MiB > 1 MiB credit limit!
+		QueryOk(con, "COPY (SELECT i::INTEGER AS k, repeat('b', 320) || CAST(i AS VARCHAR) AS pad "
+		             "FROM range(1, 4001) t(i)) TO '" +
+		                 bc_d0 + "' (FORMAT PARQUET)");
+		QueryOk(con, "COPY (SELECT i::INTEGER AS k, repeat('b', 320) || CAST(i AS VARCHAR) AS pad "
+		             "FROM range(4001, 8001) t(i)) TO '" +
+		                 bc_d1 + "' (FORMAT PARQUET)");
+		// Trigger B HASH_REPARTITION tables: lhs=14,000 (> 10k) vs rhs=36,000 (> 2 * 14,000), ~220 bytes/row > 1 MiB.
+		QueryOk(con, "COPY (SELECT i::INTEGER AS k, repeat('l', 220) || CAST(i AS VARCHAR) AS pad "
+		             "FROM range(1, 7001) t(i)) TO '" +
+		                 hr_l0 + "' (FORMAT PARQUET)");
+		QueryOk(con, "COPY (SELECT i::INTEGER AS k, repeat('l', 220) || CAST(i AS VARCHAR) AS pad "
+		             "FROM range(7001, 14001) t(i)) TO '" +
+		                 hr_l1 + "' (FORMAT PARQUET)");
+		QueryOk(con, "COPY (SELECT i::INTEGER AS k, repeat('r', 220) || CAST(i AS VARCHAR) AS pad "
+		             "FROM range(1, 18001) t(i)) TO '" +
+		                 hr_r0 + "' (FORMAT PARQUET)");
+		QueryOk(con, "COPY (SELECT i::INTEGER AS k, repeat('r', 220) || CAST(i AS VARCHAR) AS pad "
+		             "FROM range(18001, 36001) t(i)) TO '" +
+		                 hr_r1 + "' (FORMAT PARQUET)");
+
+		const string big_list = "['" + big_f0 + "', '" + big_f1 + "']";
+		const string bc_list = "['" + bc_d0 + "', '" + bc_d1 + "']";
+		const string hrl_list = "['" + hr_l0 + "', '" + hr_l1 + "']";
+		const string hrr_list = "['" + hr_r0 + "', '" + hr_r1 + "']";
+
+		QueryOk(con, "SET duckskein_exchange_credit_bytes = 1048576");
+
+		// Trigger A overflowing BROADCAST: finishes fast (<< 2s, zero 5s RF wait deadlock / zero 30s timeout).
+		const string trigger_a_sql = "SELECT COUNT(*) AS cnt, SUM(length(d.pad)) AS total_len "
+		                             "FROM read_parquet(" +
+		                             big_list + ") f JOIN read_parquet(" + bc_list + ") d ON f.k = d.k";
+		QueryOk(con, "SET duckskein_execution = 'off'");
+		auto expected_a = QueryOk(con, trigger_a_sql);
+		QueryOk(con, "SET duckskein_execution = 'force'");
+		QueryOk(con, "SET duckskein_cluster = 'm5_2node'");
+		const auto ta0 = std::chrono::steady_clock::now();
+		auto actual_a = QueryOk(con, trigger_a_sql);
+		const auto ta_ms =
+		    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - ta0).count();
+		AssertResultsEqual(*expected_a, *actual_a, false, "m5_2_trigger_a_overflowing_broadcast");
+		REQUIRE(ta_ms < 2500);
+
+		// Trigger B HASH_REPARTITION with LHS < half RHS under tight 1 MiB credit limit: finishes fast, zero deadlock.
+		const string trigger_b_sql = "SELECT COUNT(*) AS cnt, SUM(length(l.pad) + length(r.pad)) AS total_len "
+		                             "FROM read_parquet(" +
+		                             hrl_list + ") l JOIN read_parquet(" + hrr_list + ") r ON l.k = r.k";
+		QueryOk(con, "SET duckskein_execution = 'off'");
+		auto expected_b = QueryOk(con, trigger_b_sql);
+		QueryOk(con, "SET duckskein_execution = 'force'");
+		QueryOk(con, "SET duckskein_cluster = 'm5_2node'");
+		const auto tb0 = std::chrono::steady_clock::now();
+		auto actual_b = QueryOk(con, trigger_b_sql);
+		const auto tb_ms =
+		    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - tb0).count();
+		AssertResultsEqual(*expected_b, *actual_b, false, "m5_2_trigger_b_hash_repartition");
+		REQUIRE(tb_ms < 2500);
+
+		QueryOk(con, "RESET duckskein_exchange_credit_bytes");
+
+		// 9. M5-10: Incremental streaming Coordinator gather via Connection::SendQuery + early teardown cleanup
+		//    across DIRECT_STREAM direct-gather, SHARED_SPOOL direct-gather, and Coordinator-root modes.
+		QueryOk(con, "SET duckskein_execution = 'force'");
+		QueryOk(con, "SET duckskein_cluster = 'm5_2node'");
+		QueryOk(con, "SET duckskein_exchange_spool_uri = '" + EscapeSqlPath(abs_spool) + "'");
+
+		auto verify_streaming_early_stop = [&](const string &mode, const string &sql, idx_t total_expected_rows) {
+			QueryOk(con, "SET duckskein_exchange_mode = '" + mode + "'");
+			{
+				auto qres = con.Submit(sql);
+				REQUIRE(qres != nullptr);
+				REQUIRE(!qres->HasError());
+				QueryResultStream<ChunkFormat> stream(std::move(qres));
+				auto first_chunk = stream.Fetch();
+				REQUIRE(first_chunk != nullptr);
+				REQUIRE(first_chunk->size() > 0);
+				REQUIRE(first_chunk->size() < total_expected_rows);
+				// Destroy stream early after 1 chunk to exercise DistributedExecutionSession RAII teardown.
+			}
+			REQUIRE(coord_hub->ActiveChannelCount() == 0);
+			REQUIRE(coord_hub->ActiveCancelCallbackCount() == 0);
+			REQUIRE(w1_hub->ActiveChannelCount() == 0);
+			REQUIRE(w1_hub->ActiveCancelCallbackCount() == 0);
+			REQUIRE(CountFilesRecursive(spool_dir.dir) == 0);
+			auto active_q = QueryOk(con, "SELECT COUNT(*) FROM duckskein_queries()");
+			REQUIRE(Cell(*active_q, 0, 0).GetValue<int64_t>() == 0);
+		};
+
+		verify_streaming_early_stop("direct", "SELECT k, v FROM read_parquet(" + big_list + ")", 30000);
+		verify_streaming_early_stop("object_store", "SELECT k, v FROM read_parquet(" + big_list + ")", 30000);
+		verify_streaming_early_stop("direct", "SELECT k, v FROM read_parquet(" + big_list + ") ORDER BY k", 30000);
+		QueryOk(con, "SET duckskein_exchange_mode = 'direct'");
+
+		// Direct ExecuteDistributedPlan on a direct-gather DIRECT_STREAM plan (exercises PopChunkBlocking path)
+		// and invalid spool root_gather_exchange_id error path.
+		{
+			QueryOk(con, "SET duckskein_execution = 'off'");
+			unique_ptr<PhysicalPlan> gather_phys;
+			con.context->RunFunctionInTransaction([&]() {
+				Parser parser(*con.context);
+				parser.ParseQuery("SELECT k, v FROM read_parquet(" + big_list + ") WHERE k <= 50");
+				Planner planner(*con.context);
+				planner.CreatePlan(std::move(parser.statements[0]));
+				Optimizer optimizer(*planner.binder, *con.context);
+				auto logical = optimizer.Optimize(std::move(planner.plan));
+				PhysicalPlanGenerator gen(*con.context);
+				gather_phys = gen.Plan(std::move(logical));
+			});
+			auto &mgr0 = GetDatabaseState(*db0.instance)->GetClusterManager();
+			const auto sel = mgr0.SelectCluster(ExecutionMode::FORCE, "m5_2node", wsettings, false);
+			unique_ptr<DistributedQueryPlan> gather_plan;
+			con.context->RunFunctionInTransaction([&]() {
+				gather_plan = PhysicalPlanFragmenter::Fragment(*con.context, *gather_phys, {"k", "v"},
+				                                               "q_m5_10_direct_gather_sync", "m5_2node",
+				                                               sel.available_workers, frozen, wsettings);
+			});
+			REQUIRE(gather_plan != nullptr);
+			REQUIRE(!gather_plan->has_coordinator_root_plan);
+			auto chunks = DistributedQueryCoordinator::ExecuteDistributedPlan(*con.context, *gather_plan, ep0);
+			idx_t rows = 0;
+			for (const auto &ch : chunks) {
+				rows += ch->size();
+			}
+			REQUIRE(rows == 50);
+
+			// Out-of-range root_gather_exchange_id in SHARED_SPOOL mode throws MISSING_ROOT_GATHER_EXCHANGE.
+			DistributedQueryPlan bad_spool_plan = *gather_plan;
+			bad_spool_plan.query_id = "q_m5_10_bad_spool_root";
+			bad_spool_plan.use_shared_spool = true;
+			bad_spool_plan.spool_uri = abs_spool;
+			for (auto &st : bad_spool_plan.stages) {
+				st.output_routing.spool_uri = abs_spool;
+			}
+			bad_spool_plan.root_gather_exchange_id = 9999;
+			ExpectThrowsContaining(
+			    [&]() { (void)DistributedQueryCoordinator::ExecuteDistributedPlan(*con.context, bad_spool_plan, ep0); },
+			    "MISSING_ROOT_GATHER_EXCHANGE");
+
+			// Interrupted caller ClientContext mid-stream via Submit() triggers InterruptException teardown cleanly.
+			QueryOk(con, "SET duckskein_execution = 'force'");
+			QueryOk(con, "SET duckskein_cluster = 'm5_2node'");
+			{
+				auto qres = con.Submit("SELECT k, v FROM read_parquet(" + big_list + ") ORDER BY k");
+				REQUIRE(qres != nullptr);
+				REQUIRE(!qres->HasError());
+				QueryResultStream<ChunkFormat> stream(std::move(qres));
+				auto first = stream.Fetch();
+				REQUIRE(first != nullptr);
+				con.context->Interrupt();
+				while (stream.Fetch() != nullptr) {
+				}
+				con.context->ClearInterrupt();
+			}
+			REQUIRE(coord_hub->ActiveChannelCount() == 0);
+			REQUIRE(w1_hub->ActiveChannelCount() == 0);
 		}
 	}
 

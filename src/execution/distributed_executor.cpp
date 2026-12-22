@@ -3,6 +3,7 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/aggregate_function_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/common/atomic.hpp"
 #include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/common/constants.hpp"
@@ -25,6 +26,7 @@
 #include "duckdb/execution/operator/aggregate/physical_perfecthash_aggregate.hpp"
 #include "duckdb/execution/operator/aggregate/physical_ungrouped_aggregate.hpp"
 #include "duckdb/execution/operator/aggregate/physical_window.hpp"
+#include "duckdb/execution/operator/filter/physical_filter.hpp"
 #include "duckdb/execution/operator/join/join_filter_pushdown.hpp"
 #include "duckdb/execution/operator/join/physical_asof_join.hpp"
 #include "duckdb/execution/operator/join/physical_comparison_join.hpp"
@@ -35,7 +37,9 @@
 #include "duckdb/execution/operator/order/physical_order.hpp"
 #include "duckdb/execution/operator/order/physical_top_n.hpp"
 #include "duckdb/execution/operator/projection/physical_projection.hpp"
+#include "duckdb/execution/operator/projection/physical_unnest.hpp"
 #include "duckdb/execution/operator/scan/physical_column_data_scan.hpp"
+#include "duckdb/execution/operator/scan/physical_expression_scan.hpp"
 #include "duckdb/execution/operator/scan/physical_table_scan.hpp"
 #include "duckdb/execution/operator/set/physical_cte.hpp"
 #include "duckdb/execution/operator/set/physical_recursive_cte.hpp"
@@ -43,6 +47,7 @@
 #include "duckdb/execution/physical_plan_codec.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/function/function_binder.hpp"
+#include "duckdb/function/table/table_scan.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/client_context_state.hpp"
 #include "duckdb/main/config.hpp"
@@ -60,10 +65,14 @@
 #include "duckdb/planner/expression/bound_case_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression/bound_window_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
+#include "duckdb/planner/filter/expression_filter.hpp"
+#include "duckdb/planner/filter/table_filter_functions.hpp"
+#include "duckdb/planner/logical_operator_visitor.hpp"
 #include "duckdb/planner/operator/logical_copy_to_file.hpp"
 #include "duckdb/planner/operator/logical_explain.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
@@ -597,6 +606,224 @@ unique_ptr<Expression> InlineExpressionToScan(const Expression &expr, const Phys
 		});
 	}
 	return all_ok ? std::move(copy) : nullptr;
+}
+
+bool IsFileIndexColumnPos(const PhysicalTableScan &scan, idx_t col_id_pos) {
+	return col_id_pos >= scan.column_ids.size() ||
+	       (scan.column_ids[col_id_pos].HasPrimaryIndex() &&
+	        scan.column_ids[col_id_pos].GetPrimaryIndex() == MultiFileReader::COLUMN_IDENTIFIER_FILE_INDEX);
+}
+
+// Returns true if `expr` (evaluated on `root`'s output) references `MultiFileReader::COLUMN_IDENTIFIER_FILE_INDEX`
+// on `expected_scan`, failing closed on unrecognized operators or excessive depth so per-worker SealedFileList
+// re-indexing can never corrupt exposed or ordered `file_index` values.
+bool ExpressionReferencesFileIndexOnScan(const Expression &expr, const PhysicalOperator &root,
+                                         const PhysicalTableScan *expected_scan, idx_t depth = 0) {
+	if (depth > 32) {
+		return true;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_REF) {
+		const idx_t col_idx = expr.Cast<BoundReferenceExpression>().Index();
+		if (col_idx >= root.types.size()) {
+			return true;
+		}
+		if (root.type == PhysicalOperatorType::TABLE_SCAN) {
+			const auto &scan = root.Cast<PhysicalTableScan>();
+			if (&scan != expected_scan) {
+				return true;
+			}
+			const idx_t col_id_pos =
+			    scan.projection_ids.empty()
+			        ? col_idx
+			        : (col_idx < scan.projection_ids.size() ? scan.projection_ids[col_idx] : DConstants::INVALID_INDEX);
+			return IsFileIndexColumnPos(scan, col_id_pos);
+		}
+		if ((root.type == PhysicalOperatorType::FILTER || root.type == PhysicalOperatorType::VERIFY_VECTOR) &&
+		    root.children.size() == 1) {
+			return ExpressionReferencesFileIndexOnScan(expr, root.children[0].get(), expected_scan, depth + 1);
+		}
+		if (root.type == PhysicalOperatorType::PROJECTION) {
+			const auto &proj = root.Cast<PhysicalProjection>();
+			if (proj.children.size() == 1 && col_idx < proj.select_list.size() && proj.select_list[col_idx]) {
+				return ExpressionReferencesFileIndexOnScan(*proj.select_list[col_idx], proj.children[0].get(),
+				                                           expected_scan, depth + 1);
+			}
+			return true;
+		}
+		if (root.type == PhysicalOperatorType::HASH_JOIN) {
+			const auto &join = root.Cast<PhysicalHashJoin>();
+			if (join.join_type == JoinType::SEMI && join.children.size() == 2 &&
+			    col_idx < join.lhs_output_columns.col_idxs.size()) {
+				BoundReferenceExpression lhs_ref(expr.GetReturnType(),
+				                                 static_cast<storage_t>(join.lhs_output_columns.col_idxs[col_idx]));
+				return ExpressionReferencesFileIndexOnScan(lhs_ref, join.children[0].get(), expected_scan, depth + 1);
+			}
+			return true;
+		}
+		return true;
+	}
+
+	bool found = false;
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+		if (!found && ExpressionReferencesFileIndexOnScan(child, root, expected_scan, depth + 1)) {
+			found = true;
+		}
+	});
+	return found;
+}
+
+bool TableFilterSetReferencesFileIndex(const TableFilterSet &filters, const PhysicalTableScan &scan) {
+	for (const auto &entry : filters) {
+		if (IsFileIndexColumnPos(scan, entry.GetIndex().GetIndex())) {
+			return true;
+		}
+	}
+	for (const auto &mc_filter : filters.GetMultiColumnFilters()) {
+		if (!mc_filter || mc_filter->filter_type != TableFilterType::EXPRESSION_FILTER) {
+			return true;
+		}
+		for (const auto &proj_idx : mc_filter->Cast<ExpressionFilter>().column_indexes) {
+			if (IsFileIndexColumnPos(scan, proj_idx.GetIndex())) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+// LateMaterializationHelper::CreateLHSGet mirrors key_scan's non-dynamic table_filters onto payload_scan wrapped in
+// internal OptionalFilter (never user-callable). Reject any mandatory payload_scan filter, multi-column filter, or
+// file_index filter so per-worker TopN on key_scan cannot drop rows before payload_scan filtering.
+bool PayloadScanHasMandatoryFilter(const PhysicalTableScan &payload_scan) {
+	if (!payload_scan.table_filters || !payload_scan.table_filters->HasFilters()) {
+		return false;
+	}
+	if (payload_scan.table_filters->HasMultiColumnFilters() ||
+	    TableFilterSetReferencesFileIndex(*payload_scan.table_filters, payload_scan)) {
+		return true;
+	}
+	for (const auto &entry : *payload_scan.table_filters) {
+		const auto &flt = entry.Filter();
+		if (flt.filter_type != TableFilterType::EXPRESSION_FILTER || !ExpressionFilter::IsOptionalFilter(flt)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+template <class PRED>
+bool TableFilterSetMatchesExpr(const TableFilterSet &filters, PRED &&pred) {
+	auto matches_filter = [&](const TableFilter &filter) {
+		if (filter.filter_type != TableFilterType::EXPRESSION_FILTER) {
+			return false;
+		}
+		const auto &ef = filter.Cast<ExpressionFilter>();
+		return ef.expr && pred(*ef.expr);
+	};
+	for (const auto &entry : filters) {
+		if (matches_filter(entry.Filter())) {
+			return true;
+		}
+	}
+	for (const auto &mc_filter : filters.GetMultiColumnFilters()) {
+		if (mc_filter && matches_filter(*mc_filter)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool ExprListHasVolatile(const vector<unique_ptr<Expression>> &exprs) {
+	for (const auto &expr : exprs) {
+		if (expr && expr->IsVolatile()) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool PhysicalOperatorHasVolatileExpression(const PhysicalOperator &op) {
+	switch (op.type) {
+	case PhysicalOperatorType::TABLE_SCAN: {
+		const auto &scan = op.Cast<PhysicalTableScan>();
+		return scan.table_filters &&
+		       TableFilterSetMatchesExpr(*scan.table_filters, [](const Expression &e) { return e.IsVolatile(); });
+	}
+	case PhysicalOperatorType::EXPRESSION_SCAN: {
+		for (const auto &expr_list : op.Cast<PhysicalExpressionScan>().expressions) {
+			if (ExprListHasVolatile(expr_list)) {
+				return true;
+			}
+		}
+		return false;
+	}
+	case PhysicalOperatorType::FILTER: {
+		const auto &filter = op.Cast<PhysicalFilter>();
+		return filter.expression && filter.expression->IsVolatile();
+	}
+	case PhysicalOperatorType::PROJECTION:
+		return ExprListHasVolatile(op.Cast<PhysicalProjection>().select_list);
+	case PhysicalOperatorType::UNNEST:
+		return ExprListHasVolatile(op.Cast<PhysicalUnnest>().select_list);
+	case PhysicalOperatorType::HASH_JOIN: {
+		const auto &join = op.Cast<PhysicalHashJoin>();
+		if (join.predicate && join.predicate->IsVolatile()) {
+			return true;
+		}
+		for (const auto &cond : join.conditions) {
+			const bool cond_vol = cond.IsComparison() ? (cond.GetLHS().IsVolatile() || cond.GetRHS().IsVolatile())
+			                                          : cond.GetJoinExpression().IsVolatile();
+			if (cond_vol) {
+				return true;
+			}
+		}
+		return false;
+	}
+	case PhysicalOperatorType::HASH_GROUP_BY: {
+		const auto &data = op.Cast<PhysicalHashAggregate>().grouped_aggregate_data;
+		return ExprListHasVolatile(data.groups) || ExprListHasVolatile(data.aggregates);
+	}
+	case PhysicalOperatorType::PERFECT_HASH_GROUP_BY: {
+		const auto &agg = op.Cast<PhysicalPerfectHashAggregate>();
+		return ExprListHasVolatile(agg.groups) || ExprListHasVolatile(agg.aggregates);
+	}
+	case PhysicalOperatorType::UNGROUPED_AGGREGATE:
+		return ExprListHasVolatile(op.Cast<PhysicalUngroupedAggregate>().aggregates);
+	case PhysicalOperatorType::TOP_N: {
+		for (const auto &ord : op.Cast<PhysicalTopN>().orders) {
+			if (ord.expression && ord.expression->IsVolatile()) {
+				return true;
+			}
+		}
+		return false;
+	}
+	case PhysicalOperatorType::WINDOW:
+		return ExprListHasVolatile(op.Cast<PhysicalWindow>().select_list);
+	default:
+		return false;
+	}
+}
+
+bool IsStateMutatingOrSequenceFunctionName(const string &fn_name) {
+	const string lower = StringUtil::Lower(fn_name);
+	return lower == "nextval" || lower == "currval" || lower == "setval" || lower == "setseed" ||
+	       lower == "current_query_id" || lower == "current_connection_id" || lower == "current_transaction_id" ||
+	       lower == "txid_current";
+}
+
+bool ExpressionHasStateMutatingFunction(const Expression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+	    IsStateMutatingOrSequenceFunctionName(
+	        expr.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName())) {
+		return true;
+	}
+	bool found = false;
+	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+		if (!found && ExpressionHasStateMutatingFunction(child)) {
+			found = true;
+		}
+	});
+	return found;
 }
 
 bool IsNumericTypeForAvg(const LogicalType &type) {
@@ -1235,7 +1462,7 @@ public:
 		case PhysicalOperatorType::DUMMY_SCAN:
 		case PhysicalOperatorType::EXPRESSION_SCAN:
 		case PhysicalOperatorType::EMPTY_RESULT:
-			if (CanCutOperator(op)) {
+			if (CanCutOperator(op) && !PhysicalOperatorHasVolatileExpression(op)) {
 				return {SubtreeDist::REPLICATED, {}, {}};
 			}
 			return {SubtreeDist::LOCAL_ONLY, {}, {}};
@@ -1386,6 +1613,8 @@ public:
 					break;
 				}
 			}
+			// Broadcast-to-scan RFs stay enabled in DIRECT_STREAM mode because QueryExchangeHub breaks any
+			// credit-backpressure cycle fail-open in < 1 ms via NotifyExchangeBackpressure.
 			if (scan_ordinal < 0 || IsStageReachable(stage_id, psf.build_stage_id)) {
 				continue;
 			}
@@ -1657,9 +1886,11 @@ private:
 			return;
 		}
 
-		// Symmetric INNER selectivity direction: let the smaller LHS build the filter for RHS when < half as large.
+		// Symmetric INNER selectivity reversal (left -> right) is only safe in wave-ordered SHARED_SPOOL mode:
+		// in DIRECT_STREAM mode PhysicalHashJoin strictly drains RHS build (E1) before popping LHS probe (E0),
+		// so making RHS wait pre-start on LHS can deadlock under exchange credit backpressure.
 		bool reverse_direction = false;
-		if (join.join_type == JoinType::INNER &&
+		if (use_shared_spool && join.join_type == JoinType::INNER &&
 		    left_op.estimated_cardinality <= (NumericLimits<idx_t>::Maximum() / 2) &&
 		    left_op.estimated_cardinality * 2 < right_op.estimated_cardinality &&
 		    !IsStageReachable(right_stage_id, left_stage_id)) {
@@ -1700,7 +1931,7 @@ private:
 		}
 	}
 
-	// Attaches OceanBase-style BROADCAST or co-partitioned Runtime Filters by tracing each equality probe key down
+	// Attaches adaptive BROADCAST or co-partitioned Runtime Filters by tracing each equality probe key down
 	// `probe_op` to either an upstream ExchangeSourceScan (cross-stage RF) or an in-stage PhysicalTableScan (deferred
 	// PendingScanRuntimeFilter resolved when the enclosing stage is emitted).
 	void TryAttachInStageProbeRuntimeFilters(const PhysicalHashJoin &join, const PhysicalOperator &probe_op,
@@ -1843,6 +2074,9 @@ private:
 		}
 
 		if (files.size() == 1 && scan.estimated_cardinality <= REPLICATED_SCAN_ROW_THRESHOLD) {
+			if (PhysicalOperatorHasVolatileExpression(scan)) {
+				return {SubtreeDist::LOCAL_ONLY, {}, {}};
+			}
 			ScanSplitPlan plan;
 			plan.is_replicated = true;
 			auto replicated_list = SealedFileList::FromFiles(files);
@@ -1860,6 +2094,9 @@ private:
 			return {SubtreeDist::LOCAL_ONLY, {}, {}};
 		}
 		auto child_res = WalkChild(op, 0);
+		if (child_res.dist == SubtreeDist::REPLICATED && PhysicalOperatorHasVolatileExpression(op)) {
+			return {SubtreeDist::LOCAL_ONLY, {}, {}};
+		}
 		if (child_res.dist != SubtreeDist::LOCAL_ONLY && !CanCutOperator(op)) {
 			// If this operator itself cannot be serialized, gather the distributed child to Coordinator.
 			if (CanCutOperator(op.children[0].get())) {
@@ -1882,6 +2119,9 @@ private:
 			return {SubtreeDist::LOCAL_ONLY, {}, {}};
 		}
 		auto child_res = WalkChild(proj, 0);
+		if (child_res.dist == SubtreeDist::REPLICATED && PhysicalOperatorHasVolatileExpression(proj)) {
+			return {SubtreeDist::LOCAL_ONLY, {}, {}};
+		}
 		if (child_res.dist != SubtreeDist::LOCAL_ONLY && !CanCutOperator(proj)) {
 			if (CanCutOperator(proj.children[0].get())) {
 				const uint32_t ex_id =
@@ -1934,14 +2174,17 @@ private:
 			return {SubtreeDist::LOCAL_ONLY, std::move(merged), {}};
 		}
 
-		// Both replicated: keep in-place on workers with zero shuffle.
-		if (left_res.dist == SubtreeDist::REPLICATED && right_res.dist == SubtreeDist::REPLICATED &&
-		    CanCutOperator(join)) {
-			vector<uint32_t> merged = std::move(left_res.pending_input_exchanges);
-			AppendExchanges(merged, right_res.pending_input_exchanges);
-			vector<PendingScanRuntimeFilter> merged_scans = std::move(left_res.pending_scan_filters);
-			AppendPendingScanFilters(merged_scans, right_res.pending_scan_filters);
-			return {SubtreeDist::REPLICATED, std::move(merged), {}, nullptr, std::move(merged_scans)};
+		// Both replicated: keep in-place on workers with zero shuffle unless volatile expressions require single
+		// Coordinator evaluation.
+		if (left_res.dist == SubtreeDist::REPLICATED && right_res.dist == SubtreeDist::REPLICATED) {
+			if (CanCutOperator(join) && !PhysicalOperatorHasVolatileExpression(join)) {
+				vector<uint32_t> merged = std::move(left_res.pending_input_exchanges);
+				AppendExchanges(merged, right_res.pending_input_exchanges);
+				vector<PendingScanRuntimeFilter> merged_scans = std::move(left_res.pending_scan_filters);
+				AppendPendingScanFilters(merged_scans, right_res.pending_scan_filters);
+				return {SubtreeDist::REPLICATED, std::move(merged), {}, nullptr, std::move(merged_scans)};
+			}
+			return {SubtreeDist::LOCAL_ONLY, {}, {}};
 		}
 
 		const auto jt = join.join_type;
@@ -2027,7 +2270,7 @@ private:
 		}
 
 		// Small build-side BROADCAST avoids shuffling a large partitioned probe side and pushes Runtime Filters
-		// directly to upstream Exchanges or in-stage PhysicalTableScans (OceanBase BC2HOST pushdown).
+		// directly to upstream Exchanges or in-stage PhysicalTableScans (broadcast-to-scan pushdown).
 		const idx_t left_eff_est = EstimatePostFilterCardinality(join.children[0].get());
 		const idx_t right_eff_est = EstimatePostFilterCardinality(join.children[1].get());
 		if (IsPartitioned(left_res.dist) && right_broadcast_safe && right_eff_est <= BROADCAST_BUILD_ROW_THRESHOLD &&
@@ -2108,7 +2351,7 @@ private:
 				                       left_res.pending_input_exchanges, left_res.pending_scan_filters);
 				const uint32_t left_stage_id = exchanges[l_ex].producer_stage_id;
 				vector<PendingScanRuntimeFilter> merged_scans = std::move(right_res.pending_scan_filters);
-				if (join.join_type == JoinType::INNER &&
+				if (use_shared_spool && join.join_type == JoinType::INNER &&
 				    orig_left.estimated_cardinality <= (NumericLimits<idx_t>::Maximum() / 2) &&
 				    orig_left.estimated_cardinality * 2 < orig_right.estimated_cardinality) {
 					TryAttachInStageProbeRuntimeFilters(join, orig_right, orig_left, left_stage_id,
@@ -2385,6 +2628,22 @@ private:
 		return true;
 	}
 
+	bool TryPreserveOrDowngradeReplicated(PhysicalOperator &op, FragmentWalkResult &child_res,
+	                                      FragmentWalkResult &out_res) {
+		if (child_res.dist != SubtreeDist::REPLICATED) {
+			return false;
+		}
+		if (PhysicalOperatorHasVolatileExpression(op)) {
+			out_res = {SubtreeDist::LOCAL_ONLY, {}, {}};
+			return true;
+		}
+		if (CanCutOperator(op)) {
+			out_res = std::move(child_res);
+			return true;
+		}
+		return false;
+	}
+
 	FragmentWalkResult HandleUngroupedAggregate(PhysicalUngroupedAggregate &agg) {
 		if (agg.children.empty()) {
 			return {SubtreeDist::LOCAL_ONLY, {}, {}};
@@ -2393,8 +2652,9 @@ private:
 		if (child_res.dist == SubtreeDist::LOCAL_ONLY) {
 			return child_res;
 		}
-		if (child_res.dist == SubtreeDist::REPLICATED && CanCutOperator(agg)) {
-			return child_res;
+		FragmentWalkResult rep_res;
+		if (TryPreserveOrDowngradeReplicated(agg, child_res, rep_res)) {
+			return rep_res;
 		}
 
 		if (IsPartitioned(child_res.dist)) {
@@ -2728,8 +2988,9 @@ private:
 		if (child_res.dist == SubtreeDist::LOCAL_ONLY) {
 			return child_res;
 		}
-		if (child_res.dist == SubtreeDist::REPLICATED && CanCutOperator(agg)) {
-			return child_res;
+		FragmentWalkResult rep_res;
+		if (TryPreserveOrDowngradeReplicated(agg, child_res, rep_res)) {
+			return rep_res;
 		}
 
 		const auto &groups = agg.grouped_aggregate_data.groups;
@@ -2780,8 +3041,9 @@ private:
 		if (child_res.dist == SubtreeDist::LOCAL_ONLY) {
 			return child_res;
 		}
-		if (child_res.dist == SubtreeDist::REPLICATED && CanCutOperator(agg)) {
-			return child_res;
+		FragmentWalkResult rep_res;
+		if (TryPreserveOrDowngradeReplicated(agg, child_res, rep_res)) {
+			return rep_res;
 		}
 
 		vector<uint32_t> group_keys;
@@ -2828,8 +3090,9 @@ private:
 		if (child_res.dist == SubtreeDist::LOCAL_ONLY) {
 			return child_res;
 		}
-		if (child_res.dist == SubtreeDist::REPLICATED && CanCutOperator(top_n)) {
-			return child_res;
+		FragmentWalkResult rep_res;
+		if (TryPreserveOrDowngradeReplicated(top_n, child_res, rep_res)) {
+			return rep_res;
 		}
 
 		if (IsPartitioned(child_res.dist) && !top_n.orders.empty() && top_n.limit != NumericLimits<idx_t>::Maximum() &&
@@ -2889,7 +3152,7 @@ private:
 			return HandleCoordinatorBoundary(order);
 		}
 		auto &join = join_candidate->Cast<PhysicalHashJoin>();
-		if (join.join_type != JoinType::SEMI || join.children.size() != 2 ||
+		if (join.join_type != JoinType::SEMI || join.predicate != nullptr || join.children.size() != 2 ||
 		    join.children[1].get().type != PhysicalOperatorType::TOP_N) {
 			return HandleCoordinatorBoundary(order);
 		}
@@ -2909,8 +3172,22 @@ private:
 		}
 
 		auto *key_scan = FindSingleLeafTableScan(inner_top_n.children[0].get(), /*allow_filter=*/true);
-		if (!key_scan) {
+		if (!key_scan || PayloadScanHasMandatoryFilter(*payload_scan)) {
 			return HandleCoordinatorBoundary(order);
+		}
+		if (key_scan->table_filters && TableFilterSetReferencesFileIndex(*key_scan->table_filters, *key_scan)) {
+			return HandleCoordinatorBoundary(order);
+		}
+		// Reject if any FILTER between inner_top_n and key_scan filters on local virtual `file_index`.
+		for (PhysicalOperator *cur = &inner_top_n.children[0].get(); cur != nullptr && cur != key_scan;) {
+			if (cur->type == PhysicalOperatorType::FILTER) {
+				const auto &flt = cur->Cast<PhysicalFilter>();
+				if (flt.expression && !flt.children.empty() &&
+				    ExpressionReferencesFileIndexOnScan(*flt.expression, flt.children[0].get(), key_scan)) {
+					return HandleCoordinatorBoundary(order);
+				}
+			}
+			cur = (cur->children.size() == 1) ? &cur->children[0].get() : nullptr;
 		}
 
 		auto *payload_mbd = dynamic_cast<MultiFileBindData *>(payload_scan->bind_data.get());
@@ -2965,7 +3242,8 @@ private:
 			return HandleCoordinatorBoundary(order);
 		}
 
-		// Verify outer ORDER BY keys compare the exact same underlying scan expressions as inner TopN.
+		// Verify outer ORDER BY keys compare the exact same underlying scan expressions as inner TopN and never
+		// order by virtual `file_index` (whose value is re-indexed per worker SealedFileList).
 		for (idx_t i = 0; i < order.orders.size(); i++) {
 			auto outer_inlined = order.orders[i].expression ? InlineExpressionToScan(*order.orders[i].expression,
 			                                                                         worker_stage_root, payload_scan)
@@ -2974,7 +3252,8 @@ private:
 			    inner_top_n.orders[i].expression
 			        ? InlineExpressionToScan(*inner_top_n.orders[i].expression, inner_top_n.children[0].get(), key_scan)
 			        : nullptr;
-			if (!outer_inlined || !inner_inlined || !outer_inlined->Equals(*inner_inlined)) {
+			if (!outer_inlined || !inner_inlined || !outer_inlined->Equals(*inner_inlined) ||
+			    ExpressionReferencesFileIndexOnScan(*order.orders[i].expression, worker_stage_root, payload_scan)) {
 				return HandleCoordinatorBoundary(order);
 			}
 		}
@@ -3012,6 +3291,18 @@ private:
 				if (src_col != i) {
 					is_identity_projection = false;
 				}
+			}
+		}
+
+		// Reject if virtual `file_index` is exposed in ORDER's final output (direct or derived through PROJECTION /
+		// SEMI JOIN) so per-worker SealedFileList re-indexing can never corrupt projected `file_index` values.
+		const idx_t out_col_count =
+		    order.projections.empty() ? worker_stage_root.types.size() : order.projections.size();
+		for (idx_t i = 0; i < out_col_count; i++) {
+			const idx_t src_col = order.projections.empty() ? i : order.projections[i];
+			BoundReferenceExpression out_ref(worker_stage_root.types[src_col], static_cast<storage_t>(src_col));
+			if (ExpressionReferencesFileIndexOnScan(out_ref, worker_stage_root, payload_scan)) {
+				return HandleCoordinatorBoundary(order);
 			}
 		}
 
@@ -3181,8 +3472,9 @@ private:
 		if (child_res.dist == SubtreeDist::LOCAL_ONLY) {
 			return child_res;
 		}
-		if (child_res.dist == SubtreeDist::REPLICATED && CanCutOperator(window)) {
-			return child_res;
+		FragmentWalkResult rep_res;
+		if (TryPreserveOrDowngradeReplicated(window, child_res, rep_res)) {
+			return rep_res;
 		}
 
 		vector<uint32_t> common_part_keys;
@@ -3346,14 +3638,8 @@ struct DistributedPlanBindData : public TableFunctionData {
 	}
 };
 
-struct DistributedPlanGlobalState : public GlobalTableFunctionState {
-	vector<unique_ptr<DataChunk>> chunks;
-	idx_t cursor = 0;
-
-	idx_t MaxThreads() const override {
-		return 1;
-	}
-};
+unique_ptr<GlobalTableFunctionState> DistributedPlanInitGlobal(ClientContext &context, TableFunctionInitInput &input);
+void DistributedPlanScan(ClientContext &context, TableFunctionInput &data, DataChunk &output);
 
 unique_ptr<FunctionData> DistributedPlanBind(ClientContext &, TableFunctionBindInput &, vector<LogicalType> &,
                                              vector<Identifier> &) {
@@ -3391,47 +3677,6 @@ QueryRegistryEntry BuildDistributedQueryRegistryEntry(ClientContext &context, co
 		}
 	};
 	return reg;
-}
-
-unique_ptr<GlobalTableFunctionState> DistributedPlanInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
-	if (!input.bind_data) {
-		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "MISSING_DISTRIBUTED_PLAN",
-		                    "duckskein_distributed_plan initialized without bind_data");
-	}
-	const auto &bind_data = input.bind_data->Cast<DistributedPlanBindData>();
-	if (!bind_data.plan) {
-		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "NULL_DISTRIBUTED_PLAN",
-		                    "duckskein_distributed_plan has null DistributedQueryPlan");
-	}
-
-	const auto &plan = *bind_data.plan;
-	auto db_state = GetDatabaseState(*context.db);
-
-	db_state->RegisterQuery(BuildDistributedQueryRegistryEntry(context, plan));
-	ScopeExit unregister_guard([&]() { db_state->UnregisterQuery(plan.query_id); });
-
-	uint64_t bytes_exchanged = 0;
-	uint64_t worker_opt_invocations = 0;
-	auto state = make_uniq<DistributedPlanGlobalState>();
-	state->chunks = DistributedQueryCoordinator::ExecuteDistributedPlan(context, plan, "", &bytes_exchanged,
-	                                                                    &worker_opt_invocations);
-	db_state->UpdateQuery(plan.query_id, bytes_exchanged, 0, "FINISHED");
-	return std::move(state);
-}
-
-void DistributedPlanScan(ClientContext &, TableFunctionInput &data, DataChunk &output) {
-	auto &state = data.global_state->Cast<DistributedPlanGlobalState>();
-	while (state.cursor < state.chunks.size()) {
-		auto chunk = std::move(state.chunks[state.cursor++]);
-		if (!chunk || chunk->size() == 0) {
-			continue;
-		}
-		output.Move(*chunk);
-		data.async_result = AsyncResultType::HAVE_MORE_OUTPUT;
-		return;
-	}
-	output.Reset();
-	data.async_result = AsyncResultType::FINISHED;
 }
 
 TableFunction CreateDistributedPlanTableFunction() {
@@ -3553,12 +3798,51 @@ bool IsReadOnlyLogicalNode(const LogicalOperator &op) {
 	default:
 		break;
 	}
+	bool has_state_mutating_expr = false;
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](const unique_ptr<Expression> *expr_ptr) {
+		if (!has_state_mutating_expr && expr_ptr && *expr_ptr && ExpressionHasStateMutatingFunction(**expr_ptr)) {
+			has_state_mutating_expr = true;
+		}
+	});
+	if (has_state_mutating_expr) {
+		return false;
+	}
+	if (op.type == LogicalOperatorType::LOGICAL_GET) {
+		const auto &get = op.Cast<LogicalGet>();
+		if (get.table_filters.HasFilters() &&
+		    TableFilterSetMatchesExpr(get.table_filters, ExpressionHasStateMutatingFunction)) {
+			return false;
+		}
+	}
 	for (const auto &child : op.children) {
 		if (child && !IsReadOnlyLogicalNode(*child)) {
 			return false;
 		}
 	}
 	return true;
+}
+
+bool LogicalPlanHasTempTableScan(const LogicalOperator &op) {
+	if (op.type == LogicalOperatorType::LOGICAL_GET) {
+		if (auto table = op.Cast<LogicalGet>().GetTable()) {
+			if (table->catalog.IsTemporaryCatalog()) {
+				return true;
+			}
+		}
+	}
+	for (const auto &child : op.children) {
+		if (child && LogicalPlanHasTempTableScan(*child)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool HasExplicitTransactionOrTempTable(ClientContext &context, const LogicalOperator &op) {
+	if (!context.transaction.IsAutoCommit()) {
+		return true;
+	}
+	return LogicalPlanHasTempTableScan(op);
 }
 
 bool LogicalPlanHasDistributableMultiFileGet(const LogicalOperator &op) {
@@ -3695,6 +3979,7 @@ void DuckSkeinOptimizeFunction(OptimizerExtensionInput &input, unique_ptr<Logica
 			return;
 		}
 		if (explain.children.empty() || !explain.children[0] ||
+		    HasExplicitTransactionOrTempTable(context, *explain.children[0]) ||
 		    !IsDistributableReadOnlyLogicalPlan(*explain.children[0])) {
 			return;
 		}
@@ -3777,7 +4062,8 @@ void DuckSkeinOptimizeFunction(OptimizerExtensionInput &input, unique_ptr<Logica
 		                                            copy.per_thread_output, copy.partition_output, fs)) {
 			return;
 		}
-		if (!IsDistributableReadOnlyLogicalPlan(*copy.children[0])) {
+		if (HasExplicitTransactionOrTempTable(context, *copy.children[0]) ||
+		    !IsDistributableReadOnlyLogicalPlan(*copy.children[0])) {
 			return;
 		}
 		auto selection =
@@ -3849,7 +4135,7 @@ void DuckSkeinOptimizeFunction(OptimizerExtensionInput &input, unique_ptr<Logica
 	}
 
 	// Normal read-only SELECT plan path.
-	if (!IsDistributableReadOnlyLogicalPlan(*plan)) {
+	if (HasExplicitTransactionOrTempTable(context, *plan) || !IsDistributableReadOnlyLogicalPlan(*plan)) {
 		return;
 	}
 
@@ -3891,72 +4177,6 @@ void DuckSkeinOptimizeFunction(OptimizerExtensionInput &input, unique_ptr<Logica
 	plan = MakeDistributedPlanLogicalGet(input.optimizer.binder, std::move(shared_plan), output_types);
 }
 
-WorkerRpcHandlers BuildWorkerRpcHandlers(DatabaseInstance &db, const GlobalWorkerSettings &worker_settings,
-                                         const string &advertised_endpoint, const string &session_id) {
-	// Capture weak_ptr to DuckSkeinDatabaseState to avoid a reference cycle between
-	// DuckSkeinDatabaseState -> LocalClusterManager hooks -> WorkerRpcRuntimeState -> WorkerRpcServer -> handlers.
-	weak_ptr<DuckSkeinDatabaseState> db_state_weak = GetDatabaseState(db);
-	auto hub = QueryExchangeHub::Get(db);
-	DatabaseInstance *db_ptr = &db;
-
-	WorkerRpcHandlers handlers;
-	handlers.on_hello = [db_state_weak, advertised_endpoint, session_id](const HelloRequest &) -> WorkerProbeResult {
-		auto db_state = db_state_weak.lock();
-		if (!db_state) {
-			WorkerProbeResult down;
-			down.reachable = false;
-			down.detail = "Worker shutting down";
-			return down;
-		}
-		const auto status = db_state->GetClusterManager().GetWorkerStatus();
-		WorkerProbeResult resp;
-		resp.reachable = true;
-		resp.advertised_endpoint = advertised_endpoint;
-		resp.worker_session_id = session_id;
-		resp.protocol_version = "1";
-		resp.core_build_id = db_state->GetClusterManager().GetCoreBuildId();
-		resp.execution_profile_id = db_state->GetClusterManager().GetExecutionProfileId();
-		resp.active_query_count = status.active_query_count;
-		resp.catalog_parity = true;
-		resp.detail = "Ready";
-		return resp;
-	};
-	handlers.on_prepare_exchange = [hub, db_ptr](const PrepareExchangeRequest &req) {
-		hub->PrepareChannel(req.query_id, req.exchange_id, req.partition_id, req.expected_producers,
-		                    req.credit_limit_bytes, &BufferManager::GetBufferManager(*db_ptr));
-	};
-	handlers.on_start_stage = [db_ptr, worker_settings](const StartStageRequest &req) -> StartStageResponse {
-		return DistributedQueryCoordinator::ExecuteStageTaskOnWorker(*db_ptr, worker_settings, req);
-	};
-	handlers.on_exchange_data = [hub](const ExchangeDataRequest &req) {
-		hub->PushFrame(req.query_id, req.exchange_id, req.partition_id, req.producer_partition, req.chunk_frame_bytes);
-	};
-	handlers.on_exchange_eos = [hub](const ExchangeEosRequest &req) {
-		hub->MarkProducerEos(req.query_id, req.exchange_id, req.partition_id, req.producer_partition);
-	};
-	handlers.on_exchange_error = [hub](const ExchangeErrorRequest &req) {
-		hub->FailChannel(req.query_id, req.exchange_id, req.partition_id, req.reason);
-	};
-	handlers.on_cancel_query = [hub](const CancelQueryRequest &req) {
-		hub->CancelQuery(req.query_id, req.reason);
-	};
-	handlers.on_heartbeat = [db_state_weak](const HeartbeatRequest &) -> HeartbeatResponse {
-		auto db_state = db_state_weak.lock();
-		HeartbeatResponse resp;
-		resp.ok = db_state != nullptr;
-		resp.worker_active_queries = db_state ? db_state->GetClusterManager().GetWorkerStatus().active_query_count : 0;
-		return resp;
-	};
-	handlers.on_publish_runtime_filter = [hub](const PublishRuntimeFilterRequest &req) {
-		hub->PublishRuntimeFilter(req);
-	};
-	handlers.on_cleanup_query = [hub](const CleanupQueryRequest &req) -> CleanupQueryResponse {
-		hub->CleanupQuery(req.query_id);
-		return CleanupQueryResponse {true};
-	};
-	return handlers;
-}
-
 NormalizedEndpoint MakeEphemeralLoopbackEndpoint() {
 	NormalizedEndpoint ep;
 	ep.host = "127.0.0.1";
@@ -3967,7 +4187,7 @@ NormalizedEndpoint MakeEphemeralLoopbackEndpoint() {
 	return ep;
 }
 
-// Coordinates Worker stage dispatch, upstream exchange preparation, OceanBase Runtime Filter merging & publication,
+// Coordinates Worker stage dispatch, upstream exchange preparation, adaptive Runtime Filter merging & publication,
 // cancellation propagation, and execution telemetry for both SELECT and parallel-write distributed plans.
 class DistributedStageRunner {
 public:
@@ -4159,7 +4379,7 @@ public:
 				const DistributedStageDescriptor *stage_ptr = &plan.stages[stage_idx];
 				{
 					vector<std::thread> wave_threads;
-					std::atomic<idx_t> wave_remaining {stage_ptr->worker_count};
+					std::atomic<idx_t> wave_remaining {0};
 					std::mutex wave_done_mu;
 					std::condition_variable wave_done_cv;
 					ScopeExit join_wave_guard([&]() {
@@ -4171,17 +4391,8 @@ public:
 					});
 					wave_threads.reserve(stage_ptr->worker_count);
 					for (uint32_t p = 0; p < stage_ptr->worker_count; p++) {
-						wave_threads.emplace_back(
-						    [this, stage_ptr, p, &wave_remaining, &wave_done_mu, &wave_done_cv]() {
-							    ScopeExit notify_done([&]() {
-								    {
-									    std::lock_guard<std::mutex> lk(wave_done_mu);
-									    wave_remaining.fetch_sub(1, std::memory_order_acq_rel);
-								    }
-								    wave_done_cv.notify_all();
-							    });
-							    RunWorkerTask(*stage_ptr, p, /*cancel_on_fail=*/true);
-						    });
+						SpawnTrackedWorkerThread(wave_threads, wave_remaining, wave_done_mu, wave_done_cv, stage_ptr,
+						                         p);
 					}
 					JoinThreadsWithInterruptWatch(wave_threads, wave_remaining, wave_done_mu, wave_done_cv,
 					                              "Query cancelled during SHARED_SPOOL wave");
@@ -4208,7 +4419,7 @@ public:
 					total_tasks += stage.worker_count;
 				}
 			}
-			active_worker_threads.store(total_tasks, std::memory_order_release);
+			active_worker_threads.store(0, std::memory_order_release);
 			worker_threads.reserve(total_tasks);
 			for (const auto &stage : plan.stages) {
 				if (stage.is_coordinator_root) {
@@ -4216,16 +4427,8 @@ public:
 				}
 				const DistributedStageDescriptor *stage_ptr = &stage;
 				for (uint32_t p = 0; p < stage.worker_count; p++) {
-					worker_threads.emplace_back([this, stage_ptr, p]() {
-						ScopeExit notify_done([&]() {
-							{
-								std::lock_guard<std::mutex> lk(active_done_mu);
-								active_worker_threads.fetch_sub(1, std::memory_order_acq_rel);
-							}
-							active_done_cv.notify_all();
-						});
-						RunWorkerTask(*stage_ptr, p, /*cancel_on_fail=*/true);
-					});
+					SpawnTrackedWorkerThread(worker_threads, active_worker_threads, active_done_mu, active_done_cv,
+					                         stage_ptr, p);
 				}
 			}
 		}
@@ -4352,6 +4555,29 @@ public:
 	}
 
 private:
+	// Increments `counter` right before spawning so any mid-spawn std::thread failure keeps JoinThreads exact.
+	void SpawnTrackedWorkerThread(vector<std::thread> &threads, std::atomic<idx_t> &counter, std::mutex &done_mu,
+	                              std::condition_variable &done_cv, const DistributedStageDescriptor *stage_ptr,
+	                              uint32_t worker_pos) {
+		auto decrement_and_notify = [&counter, &done_mu, &done_cv]() {
+			{
+				std::lock_guard<std::mutex> lk(done_mu);
+				counter.fetch_sub(1, std::memory_order_acq_rel);
+			}
+			done_cv.notify_all();
+		};
+		counter.fetch_add(1, std::memory_order_acq_rel);
+		try {
+			threads.emplace_back([this, stage_ptr, worker_pos, decrement_and_notify]() {
+				ScopeExit notify_done(decrement_and_notify);
+				RunWorkerTask(*stage_ptr, worker_pos, /*cancel_on_fail=*/true);
+			});
+		} catch (...) {
+			decrement_and_notify();
+			throw;
+		}
+	}
+
 	struct LiveRuntimeFilter {
 		DistributedRuntimeFilterDescriptor desc;
 		unique_ptr<AdaptiveRuntimeFilterMerger> merger;
@@ -4453,9 +4679,13 @@ private:
 		bool first = false;
 		{
 			std::lock_guard<std::mutex> guard(error_mutex);
+			const bool is_cancel_err = msg.find("QUERY_CANCELLED") != string::npos;
 			if (first_worker_error.empty()) {
 				first_worker_error = msg;
 				first = true;
+			} else if (first_worker_error.find("QUERY_CANCELLED") != string::npos && !is_cancel_err) {
+				// Prefer a real worker execution error over a secondary peer cancellation message.
+				first_worker_error = msg;
 			}
 		}
 		any_worker_failed.store(true, std::memory_order_release);
@@ -4624,6 +4854,549 @@ private:
 	string first_worker_error;
 };
 
+enum class StreamChunkStatus : uint8_t { CHUNK = 0, BLOCKED = 1, FINISHED = 2 };
+
+// Streaming distributed query execution session shared by DistributedPlanScan (yielding one chunk per scan call)
+// and DistributedQueryCoordinator::ExecuteDistributedPlan, with idempotent RAII cleanup on EOF, error, or early LIMIT.
+class DistributedExecutionSession {
+public:
+	DistributedExecutionSession(ClientContext &context_p, shared_ptr<const DistributedQueryPlan> owned_plan_p,
+	                            const DistributedQueryPlan *raw_plan_p, string coordinator_endpoint_p,
+	                            bool register_in_db_state_p)
+	    : context(context_p), owned_plan(std::move(owned_plan_p)), plan(owned_plan ? *owned_plan : *raw_plan_p),
+	      coordinator_endpoint(std::move(coordinator_endpoint_p)), register_in_db_state(register_in_db_state_p),
+	      db(*context_p.db), hub(QueryExchangeHub::Get(db)), runtime_state(WorkerRpcRuntimeState::Get(db)),
+	      db_state(GetDatabaseState(db)), fs(FileSystem::GetFileSystem(context_p)) {
+	}
+
+	~DistributedExecutionSession() {
+		// Idempotent fallback teardown for early LIMIT, exceptions, or aborted streaming reads.
+		FinishAndCleanupNoThrow(/*finished_cleanly=*/false);
+	}
+
+	DistributedExecutionSession(const DistributedExecutionSession &) = delete;
+	DistributedExecutionSession &operator=(const DistributedExecutionSession &) = delete;
+
+	void Start() {
+		if (plan.workers.empty() || plan.stages.empty()) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "EMPTY_DISTRIBUTED_PLAN",
+			                    "DistributedQueryPlan must contain at least one worker and one stage");
+		}
+		started = true;
+
+		try {
+			runtime_state->TryGetBoundEndpoint(local_endpoint);
+
+			if (register_in_db_state) {
+				db_state->RegisterQuery(BuildDistributedQueryRegistryEntry(context, plan));
+				query_registered = true;
+			}
+
+			if (plan.use_shared_spool) {
+				const string query_dir = SharedSpoolExchange::BuildQueryDirectoryPath(plan.spool_uri, plan.query_id);
+				fs.CreateDirectoriesRecursive(query_dir);
+			}
+
+			// Reuse the DatabaseInstance's active WorkerRpcServer when present; otherwise bind an ephemeral loopback
+			// receiver.
+			string actual_coord_endpoint = coordinator_endpoint;
+			if (!plan.use_shared_spool) {
+				if (actual_coord_endpoint.empty() && !local_endpoint.empty()) {
+					actual_coord_endpoint = local_endpoint;
+				}
+				if (actual_coord_endpoint.empty()) {
+					TlsMode actual_tls = TlsMode::PLAINTEXT_LOOPBACK;
+					auto listener =
+					    TcpListener::Bind(MakeEphemeralLoopbackEndpoint(), plan.worker_settings, actual_tls);
+					auto handlers = DistributedQueryCoordinator::BuildWorkerRpcHandlers(
+					    db, plan.worker_settings, listener->BoundEndpoint().canonical, "coord-" + plan.query_id);
+					ephemeral_coord_server = make_uniq<WorkerRpcServer>(std::move(listener), std::move(handlers));
+					ephemeral_coord_server->Start();
+					actual_coord_endpoint = ephemeral_coord_server->BoundEndpoint().canonical;
+				}
+			}
+
+			runner = make_shared_ptr<DistributedStageRunner>(context, hub, plan, actual_coord_endpoint);
+			weak_ptr<DistributedStageRunner> weak_runner = runner;
+			runner_cancel_handle = hub->RegisterCancelCallback(plan.query_id, [weak_runner]() {
+				if (auto r = weak_runner.lock()) {
+					r->MarkExternallyCancelledIfNoFailure();
+					r->CancelAllWorkers("Query cancelled via QueryExchangeHub");
+				}
+			});
+			has_runner_cancel_handle = true;
+
+			runner->PrepareExchanges(db, &coordinator_gather_exchanges);
+			runner->LaunchWorkerStages(worker_threads);
+
+			if (plan.has_coordinator_root_plan) {
+				coord_con = make_uniq<Connection>(Connection::CreateInternal(context));
+				auto &coord_ctx = *coord_con->context;
+				runner->SessionSemantics().ApplyAndVerifyOnWorker(coord_ctx);
+				weak_ptr<ClientContext> weak_coord_ctx = coord_con->context;
+				coord_cancel_handle = hub->RegisterCancelCallback(plan.query_id, [weak_coord_ctx]() {
+					if (auto ctx = weak_coord_ctx.lock()) {
+						ctx->Interrupt();
+					}
+				});
+				has_coord_cancel_handle = true;
+				if (hub->IsQueryCancelled(plan.query_id) || context.IsInterrupted()) {
+					coord_ctx.Interrupt();
+				}
+
+				PhysicalPlanStartRequest start_req;
+				start_req.metadata = plan.coordinator_root_metadata;
+				start_req.retain_result = false;
+				const auto *plan_ptr = &plan;
+				start_req.plan_factory = [plan_ptr](ClientContext &ctx) {
+					BytesReadStream stream(plan_ptr->coordinator_root_plan_bytes.data(),
+					                       plan_ptr->coordinator_root_plan_bytes.size());
+					bound_parameter_map_t params;
+					return PhysicalPlanCodec::Deserialize(ctx, stream, params);
+				};
+
+				auto query_result = coord_ctx.SubmitPhysicalPlan(std::move(start_req));
+				if (query_result->HasError()) {
+					query_result->ThrowError();
+				}
+				coord_result_stream = make_uniq<QueryResultStream<ChunkFormat>>(std::move(query_result));
+			} else if (plan.use_shared_spool) {
+				if (plan.root_gather_exchange_id >= plan.exchanges.size()) {
+					ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "MISSING_ROOT_GATHER_EXCHANGE",
+					                    "Coordinator root gather exchange descriptor is out of range");
+				}
+				const auto &ex = plan.exchanges[plan.root_gather_exchange_id];
+				spool_exchange_id = ex.exchange_id;
+				spool_segments.reserve(ex.producer_count);
+				for (uint32_t prod = 0; prod < ex.producer_count; prod++) {
+					const uint32_t seg_key = MakeSpoolSegmentPartitionKey(0, prod);
+					SpoolTarget target;
+					target.segment_key = seg_key;
+					target.segment_path =
+					    SharedSpoolExchange::BuildSegmentPath(plan.spool_uri, plan.query_id, ex.exchange_id, seg_key);
+					spool_segments.push_back(std::move(target));
+				}
+			} else {
+				root_gather_channel = hub->GetChannel(plan.query_id, plan.root_gather_exchange_id, 0);
+				if (!root_gather_channel) {
+					ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "MISSING_ROOT_GATHER_CHANNEL",
+					                    "Coordinator root gather channel was not prepared");
+				}
+			}
+		} catch (...) {
+			HandleConsumerFailureAndRethrow();
+		}
+	}
+
+	StreamChunkStatus NextChunk(DataChunk &output, const InterruptState *interrupt_state, bool can_park_async) {
+		if (finalized) {
+			return StreamChunkStatus::FINISHED;
+		}
+		try {
+			if (context.IsInterrupted()) {
+				if (coord_con && coord_con->context) {
+					coord_con->context->Interrupt();
+				}
+				throw InterruptException();
+			}
+			if (plan.has_coordinator_root_plan) {
+				while (true) {
+					auto chunk = coord_result_stream->Fetch();
+					if (!chunk) {
+						if (coord_result_stream->HasError()) {
+							coord_result_stream->GetErrorObject().Throw();
+						}
+						// Detect early-stop roots (e.g. LIMIT) where Coordinator finished before all upstream gather
+						// EOS arrived.
+						if (!plan.use_shared_spool && runner && !runner->HasWorkerFailure()) {
+							auto &allocator = Allocator::Get(context);
+							for (uint32_t ex_id : coordinator_gather_exchanges) {
+								auto ch = hub->GetChannel(plan.query_id, ex_id, 0);
+								if (!ch) {
+									continue;
+								}
+								DataChunk probe_chunk;
+								DataChunkFrameHeader probe_hdr;
+								if (ch->PopChunkAsync(allocator, probe_chunk, probe_hdr, InterruptState()) !=
+								    PopStatus::FINISHED) {
+									early_stop_cancelled = true;
+									break;
+								}
+							}
+							if (early_stop_cancelled) {
+								if (has_runner_cancel_handle) {
+									hub->UnregisterCancelCallback(plan.query_id, runner_cancel_handle);
+									has_runner_cancel_handle = false;
+								}
+								runner->CancelAllWorkers("Coordinator root completed early (LIMIT/early-stop)");
+								hub->CancelQuery(plan.query_id, "early_stop");
+							}
+						}
+						FinishAndCleanup(/*finished_cleanly=*/true);
+						return StreamChunkStatus::FINISHED;
+					}
+					if (chunk->size() > 0) {
+						coord_output_rows += static_cast<uint64_t>(chunk->size());
+						output.Move(*chunk);
+						return StreamChunkStatus::CHUNK;
+					}
+				}
+			}
+
+			auto &allocator = Allocator::Get(context);
+			if (plan.use_shared_spool) {
+				while (true) {
+					if (!spool_reader) {
+						if (spool_segment_idx >= spool_segments.size()) {
+							FinishAndCleanup(/*finished_cleanly=*/true);
+							return StreamChunkStatus::FINISHED;
+						}
+						const auto &seg = spool_segments[spool_segment_idx];
+						spool_reader = make_uniq<SharedSpoolSegmentReader>(fs, seg.segment_path, spool_exchange_id,
+						                                                   seg.segment_key);
+					}
+					DataChunk decoded;
+					if (!spool_reader->NextChunk(allocator, decoded)) {
+						spool_reader.reset();
+						spool_segment_idx++;
+						continue;
+					}
+					if (decoded.size() > 0) {
+						coord_output_rows += static_cast<uint64_t>(decoded.size());
+						output.Move(decoded);
+						return StreamChunkStatus::CHUNK;
+					}
+				}
+			}
+
+			while (true) {
+				DataChunk decoded;
+				DataChunkFrameHeader hdr;
+				const PopStatus status =
+				    (can_park_async && interrupt_state != nullptr)
+				        ? root_gather_channel->PopChunkAsync(allocator, decoded, hdr, *interrupt_state)
+				        : root_gather_channel->PopChunkBlocking(allocator, decoded, hdr, context);
+				if (status == PopStatus::CHUNK) {
+					if (decoded.size() > 0) {
+						coord_output_rows += static_cast<uint64_t>(decoded.size());
+						output.Move(decoded);
+						return StreamChunkStatus::CHUNK;
+					}
+					continue;
+				}
+				if (status == PopStatus::BLOCKED) {
+					return StreamChunkStatus::BLOCKED;
+				}
+				FinishAndCleanup(/*finished_cleanly=*/true);
+				return StreamChunkStatus::FINISHED;
+			}
+		} catch (...) {
+			HandleConsumerFailureAndRethrow();
+		}
+	}
+
+	uint64_t TotalBytesExchanged() const {
+		return final_bytes_exchanged;
+	}
+
+	uint64_t TotalWorkerOptInvocations() const {
+		return final_worker_opt_invocations;
+	}
+
+private:
+	struct SpoolTarget {
+		string segment_path;
+		uint32_t segment_key = 0;
+	};
+
+	void PopulateExplainAnalyzeOverlayIfApplicable(const DistributedQueryExecutionSummary &summary) {
+		auto explain_state = context.registered_state->Get<DuckSkeinExplainState>(DuckSkeinExplainState::STATE_KEY);
+		if (!explain_state || explain_state->last_finalized_kind != PhysicalPlanFinalizationKind::EXPLAIN_ANALYZE ||
+		    !explain_state->sealed_snapshot ||
+		    (!StringUtil::CIEquals(explain_state->last_explain_format, "duckskein") &&
+		     !StringUtil::CIEquals(explain_state->last_explain_format, "duckskein_json"))) {
+			return;
+		}
+
+		DuckSkeinRuntimeProfileOverlay overlay;
+		overlay.overlay_kind = "ANALYZE_SUCCESS";
+		overlay.runtime_replan = false;
+		overlay.terminal_class = "SUCCEEDED";
+
+		for (const auto &ws : summary.per_worker) {
+			WorkerTargetActual wta;
+			wta.position = ws.worker_position;
+			wta.endpoint = ws.endpoint;
+			wta.start_state = (ws.stages_executed > 0) ? "STARTED" : "UNUSED";
+			overlay.worker_targets.push_back(std::move(wta));
+		}
+
+		const auto &stage_rows = runner->StageRows();
+		const auto &stage_bytes = runner->StageBytes();
+		for (const auto &stage : plan.stages) {
+			FragmentActual fa;
+			fa.fragment_id = StringUtil::Format("F%u", stage.stage_id);
+			if (stage.is_coordinator_root) {
+				fa.actual_rows = coord_output_rows;
+				fa.actual_bytes = coord_output_rows * 64ULL;
+			} else if (stage.stage_id < stage_rows.size()) {
+				fa.actual_rows = stage_rows[stage.stage_id];
+				fa.actual_bytes = stage_bytes[stage.stage_id];
+			}
+			overlay.fragments_actual.push_back(std::move(fa));
+		}
+		if (!plan.has_coordinator_root_plan) {
+			FragmentActual gather_fa;
+			gather_fa.fragment_id = StringUtil::Format("F%u", static_cast<uint32_t>(plan.stages.size()));
+			gather_fa.actual_rows = coord_output_rows;
+			gather_fa.actual_bytes = coord_output_rows * 64ULL;
+			overlay.fragments_actual.push_back(std::move(gather_fa));
+		}
+
+		for (const auto &ex : plan.exchanges) {
+			ExchangeActual ea;
+			ea.exchange_id = StringUtil::Format("E%u", ex.exchange_id);
+			uint64_t ex_bytes = 0;
+			uint64_t ex_max_bytes = 0;
+			if (runner->TryGetExchangeTelemetry(ex.exchange_id, ex_bytes, ex_max_bytes)) {
+				ea.bytes = ex_bytes;
+				ea.max_partition_bytes = ex_max_bytes;
+			}
+			ea.credit_stall_ms = 0.0;
+			overlay.exchanges_actual.push_back(std::move(ea));
+		}
+
+		for (idx_t i = 0; i < summary.per_filter.size(); i++) {
+			const auto &rfs = summary.per_filter[i];
+			FilterActual fa;
+			fa.filter_id = StringUtil::Format("RF%u", rfs.filter_id);
+			fa.state = rfs.state;
+			fa.consumer_states.push_back(runner->FilterAnyApplied(i) ? "APPLIED" : "PASS_ALL");
+			fa.rows_before = rfs.rows_before;
+			fa.rows_after = rfs.rows_after;
+			overlay.filters_actual.push_back(std::move(fa));
+		}
+
+		overlay.profile_completeness.push_back({"COORDINATOR", "COMPLETE"});
+		for (const auto &ws : summary.per_worker) {
+			overlay.profile_completeness.push_back({StringUtil::Format("WORKER_%u", ws.worker_position), "COMPLETE"});
+		}
+		SealRuntimeOverlay(overlay, explain_state->sealed_snapshot->snapshot_digest);
+		explain_state->pending_custom_overlay =
+		    make_shared_ptr<const DuckSkeinRuntimeProfileOverlay>(std::move(overlay));
+	}
+
+	void TeardownResources(bool finished_cleanly, const char *cancel_reason, bool *out_worker_failed,
+	                       string *out_first_worker_error, bool *out_externally_cancelled) {
+		if (!started || finalized) {
+			return;
+		}
+		finalized = true;
+
+		// Cancel workers and interrupt internal coordinator connection first when terminating early so any blocked
+		// exchange pops wake immediately before joining worker threads and closing local handles. Unregister the
+		// runner cancel callback before CancelAllWorkers so internal teardown never falsely marks externally_cancelled.
+		if (!finished_cleanly) {
+			if (has_runner_cancel_handle) {
+				hub->UnregisterCancelCallback(plan.query_id, runner_cancel_handle);
+				has_runner_cancel_handle = false;
+			}
+			if (coord_con && coord_con->context) {
+				coord_con->context->Interrupt();
+			}
+			if (runner) {
+				if (context.IsInterrupted()) {
+					runner->MarkExternallyCancelledIfNoFailure();
+				}
+				runner->CancelAllWorkers(cancel_reason);
+			}
+		}
+
+		if (has_coord_cancel_handle) {
+			hub->UnregisterCancelCallback(plan.query_id, coord_cancel_handle);
+			has_coord_cancel_handle = false;
+		}
+		coord_result_stream.reset();
+		coord_con.reset();
+		spool_reader.reset();
+		root_gather_channel.reset();
+
+		if (runner) {
+			runner->JoinLaunchedWorkersWithInterruptWatch(worker_threads, cancel_reason);
+		}
+
+		if (has_runner_cancel_handle) {
+			hub->UnregisterCancelCallback(plan.query_id, runner_cancel_handle);
+			has_runner_cancel_handle = false;
+		}
+		if (runner) {
+			runner->FinalizeCancellation();
+		}
+
+		if (ephemeral_coord_server) {
+			ephemeral_coord_server->Stop();
+			ephemeral_coord_server.reset();
+		}
+
+		const bool worker_failed = runner && runner->HasWorkerFailure();
+		const string first_err = worker_failed ? runner->FirstWorkerError() : string();
+		const bool ext_cancelled = runner && runner->WasExternallyCancelled();
+		if (out_worker_failed) {
+			*out_worker_failed = worker_failed;
+		}
+		if (out_first_worker_error) {
+			*out_first_worker_error = first_err;
+		}
+		if (out_externally_cancelled) {
+			*out_externally_cancelled = ext_cancelled;
+		}
+
+		if (runner) {
+			final_bytes_exchanged = runner->TotalBytesSent();
+			final_worker_opt_invocations = runner->TotalWorkerOptInvocations();
+		}
+
+		if (finished_cleanly && runner && !(worker_failed && !early_stop_cancelled)) {
+			const auto summary = runner->BuildExecutionSummary();
+			runtime_state->RecordExecutionSummary(summary);
+			PopulateExplainAnalyzeOverlayIfApplicable(summary);
+			if (query_registered) {
+				db_state->UpdateQuery(plan.query_id, final_bytes_exchanged, 0, "FINISHED");
+			}
+		}
+
+		CleanupQueryOnRemoteWorkers(plan, local_endpoint);
+		hub->CleanupQuery(plan.query_id);
+		if (plan.use_shared_spool && !plan.spool_uri.empty()) {
+			try {
+				SharedSpoolExchange::CleanupQuerySpool(fs, plan.spool_uri, plan.query_id);
+			} catch (...) {
+				// Best-effort cleanup on unwind.
+			}
+		}
+		if (query_registered) {
+			db_state->UnregisterQuery(plan.query_id);
+			query_registered = false;
+		}
+	}
+
+	void FinishAndCleanup(bool finished_cleanly) {
+		bool worker_failed = false;
+		string first_err;
+		TeardownResources(finished_cleanly,
+		                  finished_cleanly ? "Distributed query cancelled" : "Distributed query terminated early",
+		                  &worker_failed, &first_err, nullptr);
+		if (finished_cleanly && worker_failed && !early_stop_cancelled) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "WORKER_STAGE_FAILED", first_err);
+		}
+	}
+
+	void FinishAndCleanupNoThrow(bool finished_cleanly) noexcept {
+		try {
+			TeardownResources(finished_cleanly, "Distributed query terminated early", nullptr, nullptr, nullptr);
+		} catch (...) {
+			// Destructor teardown must never throw.
+		}
+	}
+
+	[[noreturn]] void HandleConsumerFailureAndRethrow() {
+		bool worker_failed = false;
+		string first_err;
+		bool ext_cancelled = false;
+		TeardownResources(/*finished_cleanly=*/false, "Coordinator root execution failed", &worker_failed, &first_err,
+		                  &ext_cancelled);
+		if (worker_failed && !first_err.empty() && !context.IsInterrupted() && !ext_cancelled) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "WORKER_STAGE_FAILED", first_err);
+		}
+		throw;
+	}
+
+	ClientContext &context;
+	shared_ptr<const DistributedQueryPlan> owned_plan;
+	const DistributedQueryPlan &plan;
+	string coordinator_endpoint;
+	bool register_in_db_state = false;
+	DatabaseInstance &db;
+	shared_ptr<QueryExchangeHub> hub;
+	shared_ptr<WorkerRpcRuntimeState> runtime_state;
+	shared_ptr<DuckSkeinDatabaseState> db_state;
+	FileSystem &fs;
+
+	bool started = false;
+	bool finalized = false;
+	bool query_registered = false;
+	bool early_stop_cancelled = false;
+	string local_endpoint;
+	unique_ptr<WorkerRpcServer> ephemeral_coord_server;
+	vector<uint32_t> coordinator_gather_exchanges;
+	shared_ptr<DistributedStageRunner> runner;
+	uint64_t runner_cancel_handle = 0;
+	bool has_runner_cancel_handle = false;
+	vector<std::thread> worker_threads;
+
+	unique_ptr<Connection> coord_con;
+	uint64_t coord_cancel_handle = 0;
+	bool has_coord_cancel_handle = false;
+	unique_ptr<QueryResultStream<ChunkFormat>> coord_result_stream;
+
+	uint32_t spool_exchange_id = 0;
+	vector<SpoolTarget> spool_segments;
+	idx_t spool_segment_idx = 0;
+	unique_ptr<SharedSpoolSegmentReader> spool_reader;
+
+	shared_ptr<MultiProducerExchangeChannel> root_gather_channel;
+
+	uint64_t coord_output_rows = 0;
+	uint64_t final_bytes_exchanged = 0;
+	uint64_t final_worker_opt_invocations = 0;
+};
+
+struct DistributedPlanGlobalState : public GlobalTableFunctionState {
+	unique_ptr<DistributedExecutionSession> session;
+
+	idx_t MaxThreads() const override {
+		return 1;
+	}
+};
+
+unique_ptr<GlobalTableFunctionState> DistributedPlanInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
+	if (!input.bind_data) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "MISSING_DISTRIBUTED_PLAN",
+		                    "duckskein_distributed_plan initialized without bind_data");
+	}
+	const auto &bind_data = input.bind_data->Cast<DistributedPlanBindData>();
+	if (!bind_data.plan) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "NULL_DISTRIBUTED_PLAN",
+		                    "duckskein_distributed_plan has null DistributedQueryPlan");
+	}
+
+	auto state = make_uniq<DistributedPlanGlobalState>();
+	state->session = make_uniq<DistributedExecutionSession>(context, bind_data.plan, nullptr, string(),
+	                                                        /*register_in_db_state=*/true);
+	state->session->Start();
+	return std::move(state);
+}
+
+void DistributedPlanScan(ClientContext &, TableFunctionInput &data, DataChunk &output) {
+	auto &state = data.global_state->Cast<DistributedPlanGlobalState>();
+	const bool can_park_async =
+	    (data.interrupt_state != nullptr && data.results_execution_mode != AsyncResultsExecutionMode::SYNCHRONOUS);
+	const StreamChunkStatus status = state.session->NextChunk(output, data.interrupt_state.get(), can_park_async);
+	switch (status) {
+	case StreamChunkStatus::CHUNK:
+		data.async_result = AsyncResultType::HAVE_MORE_OUTPUT;
+		return;
+	case StreamChunkStatus::BLOCKED:
+		output.Reset();
+		data.async_result = AsyncResultType::BLOCKED;
+		return;
+	case StreamChunkStatus::FINISHED:
+		output.Reset();
+		data.async_result = AsyncResultType::FINISHED;
+		return;
+	}
+}
+
 } // namespace
 
 //===--------------------------------------------------------------------===//
@@ -4790,298 +5563,30 @@ unique_ptr<DistributedQueryPlan> PhysicalPlanFragmenter::FragmentForParallelWrit
 vector<unique_ptr<DataChunk>> DistributedQueryCoordinator::ExecuteDistributedPlan(
     ClientContext &context, const DistributedQueryPlan &plan, const string &coordinator_endpoint,
     uint64_t *out_total_bytes_exchanged, uint64_t *out_worker_optimizer_invocations) {
-	if (plan.workers.empty() || plan.stages.empty()) {
-		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "EMPTY_DISTRIBUTED_PLAN",
-		                    "DistributedQueryPlan must contain at least one worker and one stage");
-	}
+	DistributedExecutionSession session(context, nullptr, &plan, coordinator_endpoint,
+	                                    /*register_in_db_state=*/false);
+	session.Start();
 
-	auto &db = *context.db;
-	auto hub = QueryExchangeHub::Get(db);
-	auto runtime_state = WorkerRpcRuntimeState::Get(db);
-	auto &fs = FileSystem::GetFileSystem(context);
-
-	string local_endpoint;
-	runtime_state->TryGetBoundEndpoint(local_endpoint);
-
-	// Always clean up remote Worker hubs, Coordinator exchange channels, and temporary spool segments on scope exit
-	// (runs after join_workers_guard and cleanup_runner_cancel so every Worker stage task and cancel RPC has finished).
-	ScopeExit cleanup_guard([&]() {
-		CleanupQueryOnRemoteWorkers(plan, local_endpoint);
-		hub->CleanupQuery(plan.query_id);
-		if (plan.use_shared_spool && !plan.spool_uri.empty()) {
-			try {
-				SharedSpoolExchange::CleanupQuerySpool(fs, plan.spool_uri, plan.query_id);
-			} catch (...) {
-				// Best-effort cleanup on unwind.
-			}
-		}
-	});
-
-	if (plan.use_shared_spool) {
-		const string query_dir = SharedSpoolExchange::BuildQueryDirectoryPath(plan.spool_uri, plan.query_id);
-		fs.CreateDirectoriesRecursive(query_dir);
-	}
-
-	// Reuse the DatabaseInstance's active WorkerRpcServer when present; otherwise bind an ephemeral loopback receiver.
-	unique_ptr<WorkerRpcServer> ephemeral_coord_server;
-	string actual_coord_endpoint = coordinator_endpoint;
-	if (!plan.use_shared_spool) {
-		if (actual_coord_endpoint.empty() && !local_endpoint.empty()) {
-			actual_coord_endpoint = local_endpoint;
-		}
-		if (actual_coord_endpoint.empty()) {
-			TlsMode actual_tls = TlsMode::PLAINTEXT_LOOPBACK;
-			auto listener = TcpListener::Bind(MakeEphemeralLoopbackEndpoint(), plan.worker_settings, actual_tls);
-			auto handlers = BuildWorkerRpcHandlers(db, plan.worker_settings, listener->BoundEndpoint().canonical,
-			                                       "coord-" + plan.query_id);
-			ephemeral_coord_server = make_uniq<WorkerRpcServer>(std::move(listener), std::move(handlers));
-			ephemeral_coord_server->Start();
-			actual_coord_endpoint = ephemeral_coord_server->BoundEndpoint().canonical;
-		}
-	}
-	ScopeExit stop_ephemeral_server([&]() {
-		if (ephemeral_coord_server) {
-			ephemeral_coord_server->Stop();
-		}
-	});
-
-	// Collect Coordinator-bound gather exchange IDs for PrepareExchange and early-stop detection.
-	vector<uint32_t> coordinator_gather_exchanges;
-	auto runner = make_shared_ptr<DistributedStageRunner>(context, hub, plan, actual_coord_endpoint);
-	weak_ptr<DistributedStageRunner> weak_runner = runner;
-	const uint64_t runner_cancel_handle = hub->RegisterCancelCallback(plan.query_id, [weak_runner]() {
-		if (auto r = weak_runner.lock()) {
-			r->MarkExternallyCancelledIfNoFailure();
-			r->CancelAllWorkers("Query cancelled via QueryExchangeHub");
-		}
-	});
-	ScopeExit cleanup_runner_cancel([&]() {
-		hub->UnregisterCancelCallback(plan.query_id, runner_cancel_handle);
-		runner->FinalizeCancellation();
-	});
-
-	runner->PrepareExchanges(db, &coordinator_gather_exchanges);
-
-	vector<std::thread> worker_threads;
-	ScopeExit join_workers_guard([&]() {
-		for (auto &t : worker_threads) {
-			if (t.joinable()) {
-				t.join();
-			}
-		}
-	});
-	runner->LaunchWorkerStages(worker_threads);
-
-	// Step 3: Execute Coordinator root fragment (or drain final gather exchange).
 	vector<unique_ptr<DataChunk>> result_chunks;
-	bool early_stop_cancelled = false;
-	try {
-		if (plan.has_coordinator_root_plan) {
-			auto coord_con = Connection::CreateInternal(context);
-			auto &coord_ctx = *coord_con.context;
-			runner->SessionSemantics().ApplyAndVerifyOnWorker(coord_ctx);
-			weak_ptr<ClientContext> weak_coord_ctx = coord_con.context;
-			const uint64_t cancel_handle = hub->RegisterCancelCallback(plan.query_id, [weak_coord_ctx]() {
-				if (auto ctx = weak_coord_ctx.lock()) {
-					ctx->Interrupt();
-				}
-			});
-			ScopeExit unreg_cancel([&]() { hub->UnregisterCancelCallback(plan.query_id, cancel_handle); });
-			if (hub->IsQueryCancelled(plan.query_id) || context.IsInterrupted()) {
-				coord_ctx.Interrupt();
+	while (true) {
+		auto chunk = make_uniq<DataChunk>();
+		const StreamChunkStatus status = session.NextChunk(*chunk, nullptr, /*can_park_async=*/false);
+		if (status == StreamChunkStatus::CHUNK) {
+			if (chunk->size() > 0) {
+				result_chunks.push_back(std::move(chunk));
 			}
-
-			PhysicalPlanStartRequest start_req;
-			start_req.metadata = plan.coordinator_root_metadata;
-			start_req.retain_result = false;
-			start_req.plan_factory = [&plan](ClientContext &ctx) {
-				BytesReadStream stream(plan.coordinator_root_plan_bytes.data(),
-				                       plan.coordinator_root_plan_bytes.size());
-				bound_parameter_map_t params;
-				return PhysicalPlanCodec::Deserialize(ctx, stream, params);
-			};
-
-			auto query_result = coord_ctx.SubmitPhysicalPlan(std::move(start_req));
-			if (query_result->HasError()) {
-				query_result->ThrowError();
-			}
-			QueryResultStream<ChunkFormat> result_stream(std::move(query_result));
-			while (auto chunk = result_stream.Fetch()) {
-				if (chunk->size() > 0) {
-					result_chunks.push_back(std::move(chunk));
-				}
-			}
-			if (result_stream.HasError()) {
-				result_stream.GetErrorObject().Throw();
-			}
-
-			// Detect early-stop roots (e.g. LIMIT) where Coordinator finished before all upstream gather EOS arrived.
-			if (!plan.use_shared_spool && !runner->HasWorkerFailure()) {
-				for (uint32_t ex_id : coordinator_gather_exchanges) {
-					auto ch = hub->GetChannel(plan.query_id, ex_id, 0);
-					if (!ch) {
-						continue;
-					}
-					DataChunk probe_chunk;
-					DataChunkFrameHeader probe_hdr;
-					const PopStatus probe_status =
-					    ch->PopChunkAsync(Allocator::DefaultAllocator(), probe_chunk, probe_hdr, InterruptState());
-					if (probe_status != PopStatus::FINISHED) {
-						early_stop_cancelled = true;
-						break;
-					}
-				}
-				if (early_stop_cancelled) {
-					runner->CancelAllWorkers("Coordinator root completed early (LIMIT/early-stop)");
-					hub->CancelQuery(plan.query_id, "early_stop");
-				}
-			}
-		} else if (plan.use_shared_spool) {
-			const auto &ex = plan.exchanges[plan.root_gather_exchange_id];
-			auto &allocator = Allocator::Get(context);
-			for (uint32_t prod = 0; prod < ex.producer_count; prod++) {
-				const uint32_t seg_key = MakeSpoolSegmentPartitionKey(0, prod);
-				const string seg_path =
-				    SharedSpoolExchange::BuildSegmentPath(plan.spool_uri, plan.query_id, ex.exchange_id, seg_key);
-				auto chunks = SharedSpoolExchange::ReadSegment(fs, seg_path, allocator, ex.exchange_id, seg_key);
-				for (auto &chunk : chunks) {
-					if (chunk && chunk->size() > 0) {
-						result_chunks.push_back(std::move(chunk));
-					}
-				}
-			}
-		} else {
-			auto ch = hub->GetChannel(plan.query_id, plan.root_gather_exchange_id, 0);
-			if (!ch) {
-				ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "MISSING_ROOT_GATHER_CHANNEL",
-				                    "Coordinator root gather channel was not prepared");
-			}
-			auto &allocator = Allocator::Get(context);
-			while (true) {
-				auto chunk = make_uniq<DataChunk>();
-				DataChunkFrameHeader hdr;
-				const PopStatus status = ch->PopChunkBlocking(allocator, *chunk, hdr, context);
-				if (status == PopStatus::CHUNK) {
-					if (chunk->size() > 0) {
-						result_chunks.push_back(std::move(chunk));
-					}
-				} else if (status == PopStatus::FINISHED) {
-					break;
-				} else {
-					ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "ROOT_GATHER_FAILED",
-					                    "Coordinator root gather exchange channel failed");
-				}
-			}
+			continue;
 		}
-	} catch (...) {
-		if (context.IsInterrupted()) {
-			runner->MarkExternallyCancelledIfNoFailure();
-		}
-		runner->CancelAllWorkers("Coordinator root execution failed");
-		runner->JoinLaunchedWorkersWithInterruptWatch(worker_threads, "Coordinator root execution failed");
-		const string first_err = runner->FirstWorkerError();
-		if (runner->HasWorkerFailure() && !first_err.empty() && !context.IsInterrupted() &&
-		    !runner->WasExternallyCancelled()) {
-			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "WORKER_STAGE_FAILED", first_err);
-		}
-		throw;
-	}
-
-	runner->JoinLaunchedWorkersWithInterruptWatch(worker_threads, "Distributed query cancelled");
-
-	if (runner->HasWorkerFailure() && !early_stop_cancelled) {
-		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "WORKER_STAGE_FAILED", runner->FirstWorkerError());
-	}
-
-	uint64_t coord_output_rows = 0;
-	for (const auto &chunk : result_chunks) {
-		if (chunk) {
-			coord_output_rows += static_cast<uint64_t>(chunk->size());
-		}
-	}
-
-	const auto summary = runner->BuildExecutionSummary();
-	runtime_state->RecordExecutionSummary(summary);
-
-	// Attach a sealed runtime profile overlay when running under EXPLAIN ANALYZE (FORMAT duckskein | duckskein_json).
-	if (auto explain_state = context.registered_state->Get<DuckSkeinExplainState>(DuckSkeinExplainState::STATE_KEY)) {
-		if (explain_state->last_finalized_kind == PhysicalPlanFinalizationKind::EXPLAIN_ANALYZE &&
-		    explain_state->sealed_snapshot) {
-			DuckSkeinRuntimeProfileOverlay overlay;
-			overlay.overlay_kind = "ANALYZE_SUCCESS";
-			overlay.runtime_replan = false;
-			overlay.terminal_class = "SUCCEEDED";
-
-			for (const auto &ws : summary.per_worker) {
-				WorkerTargetActual wta;
-				wta.position = ws.worker_position;
-				wta.endpoint = ws.endpoint;
-				wta.start_state = (ws.stages_executed > 0) ? "STARTED" : "UNUSED";
-				overlay.worker_targets.push_back(std::move(wta));
-			}
-
-			const auto &stage_rows = runner->StageRows();
-			const auto &stage_bytes = runner->StageBytes();
-			for (const auto &stage : plan.stages) {
-				FragmentActual fa;
-				fa.fragment_id = StringUtil::Format("F%u", stage.stage_id);
-				if (stage.is_coordinator_root) {
-					fa.actual_rows = coord_output_rows;
-					fa.actual_bytes = coord_output_rows * 64ULL;
-				} else if (stage.stage_id < stage_rows.size()) {
-					fa.actual_rows = stage_rows[stage.stage_id];
-					fa.actual_bytes = stage_bytes[stage.stage_id];
-				}
-				overlay.fragments_actual.push_back(std::move(fa));
-			}
-			if (!plan.has_coordinator_root_plan) {
-				FragmentActual gather_fa;
-				gather_fa.fragment_id = StringUtil::Format("F%u", static_cast<uint32_t>(plan.stages.size()));
-				gather_fa.actual_rows = coord_output_rows;
-				gather_fa.actual_bytes = coord_output_rows * 64ULL;
-				overlay.fragments_actual.push_back(std::move(gather_fa));
-			}
-
-			for (const auto &ex : plan.exchanges) {
-				ExchangeActual ea;
-				ea.exchange_id = StringUtil::Format("E%u", ex.exchange_id);
-				uint64_t ex_bytes = 0;
-				uint64_t ex_max_bytes = 0;
-				if (runner->TryGetExchangeTelemetry(ex.exchange_id, ex_bytes, ex_max_bytes)) {
-					ea.bytes = ex_bytes;
-					ea.max_partition_bytes = ex_max_bytes;
-				}
-				ea.credit_stall_ms = 0.0;
-				overlay.exchanges_actual.push_back(std::move(ea));
-			}
-
-			for (idx_t i = 0; i < summary.per_filter.size(); i++) {
-				const auto &rfs = summary.per_filter[i];
-				FilterActual fa;
-				fa.filter_id = StringUtil::Format("RF%u", rfs.filter_id);
-				fa.state = rfs.state;
-				fa.consumer_states.push_back(runner->FilterAnyApplied(i) ? "APPLIED" : "PASS_ALL");
-				fa.rows_before = rfs.rows_before;
-				fa.rows_after = rfs.rows_after;
-				overlay.filters_actual.push_back(std::move(fa));
-			}
-
-			overlay.profile_completeness.push_back({"COORDINATOR", "COMPLETE"});
-			for (const auto &ws : summary.per_worker) {
-				overlay.profile_completeness.push_back(
-				    {StringUtil::Format("WORKER_%u", ws.worker_position), "COMPLETE"});
-			}
-			SealRuntimeOverlay(overlay, explain_state->sealed_snapshot->snapshot_digest);
-			explain_state->pending_custom_overlay =
-			    make_shared_ptr<const DuckSkeinRuntimeProfileOverlay>(std::move(overlay));
+		if (status == StreamChunkStatus::FINISHED) {
+			break;
 		}
 	}
 
 	if (out_total_bytes_exchanged) {
-		*out_total_bytes_exchanged = runner->TotalBytesSent();
+		*out_total_bytes_exchanged = session.TotalBytesExchanged();
 	}
 	if (out_worker_optimizer_invocations) {
-		*out_worker_optimizer_invocations = runner->TotalWorkerOptInvocations();
+		*out_worker_optimizer_invocations = session.TotalWorkerOptInvocations();
 	}
 	return result_chunks;
 }
@@ -5250,10 +5755,15 @@ ParallelWriteCommitResult DistributedQueryCoordinator::ExecuteParallelWritePlan(
 
 	// Register authoritative read-only receipt resolver before commit dispatch so UNKNOWN outcomes remain resolvable
 	// across connections without dangling references.
-	DatabaseInstance *db_ptr = context.db.get();
+	weak_ptr<DatabaseInstance> db_weak = db.shared_from_this();
 	const string target_copy = plan.write_target_dir;
-	write_coord->RegisterResolver(target_copy, [adapter, target_copy, db_ptr](const string &req_id) {
-		auto &resolve_fs = FileSystem::GetFileSystem(*db_ptr);
+	write_coord->RegisterResolver(target_copy, [adapter, target_copy, db_weak](const string &req_id) {
+		auto db_strong = db_weak.lock();
+		if (!db_strong) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::WORKER_UNAVAILABLE, "WORKER_SHUTTING_DOWN",
+			                    "DatabaseInstance is shutting down");
+		}
+		auto &resolve_fs = FileSystem::GetFileSystem(*db_strong);
 		return adapter->LookupOutcome(resolve_fs, req_id, target_copy);
 	});
 
@@ -5312,9 +5822,6 @@ StartStageResponse DistributedQueryCoordinator::ExecuteStageTaskOnWorker(Databas
 	auto &cluster_mgr = db_state->GetClusterManager();
 	auto hub = QueryExchangeHub::Get(db);
 
-	cluster_mgr.AcquireActiveWorkerQuery();
-	ScopeExit release_active_guard([&]() { cluster_mgr.ReleaseActiveWorkerQuery(); });
-
 	const auto &routing = request.output_routing;
 	const bool is_parallel_write = (routing.kind == StageOutputRoutingKind::PARALLEL_PARQUET_WRITE);
 	const bool use_spool =
@@ -5345,16 +5852,29 @@ StartStageResponse DistributedQueryCoordinator::ExecuteStageTaskOnWorker(Databas
 	};
 
 	try {
+		const auto local_status = cluster_mgr.GetWorkerStatus();
+		const uint64_t worker_gen =
+		    (local_status.worker_state == WorkerServiceState::READY) ? cluster_mgr.TryAcquireActiveWorkerQuery() : 0;
+		if (local_status.worker_state != WorkerServiceState::STOPPED && worker_gen == 0) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::WORKER_UNAVAILABLE, "WORKER_DRAINING",
+			                    "Worker is draining and not accepting new stage tasks");
+		}
+		ScopeExit release_active_guard([&]() {
+			if (worker_gen != 0) {
+				cluster_mgr.ReleaseActiveWorkerQuery(worker_gen);
+			}
+		});
+
 		if (request.query_id.empty() || request.plan_envelope_bytes.empty()) {
 			ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "INVALID_START_STAGE_REQUEST",
 			                    "StartStageRequest requires non-empty query_id and plan_envelope_bytes");
 		}
 
-		const auto local_status = cluster_mgr.GetWorkerStatus();
+		// Enforce the Worker's live session ID whenever present; only allow empty local session ID when STOPPED
+		// for direct in-process unit tests that do not start a Worker service.
+		const auto admitted_status = (worker_gen != 0) ? cluster_mgr.GetWorkerStatus() : local_status;
 		const string expected_session_id =
-		    (local_status.worker_state == WorkerServiceState::READY && !local_status.worker_session_id.empty())
-		        ? local_status.worker_session_id
-		        : request.worker_session_id;
+		    !admitted_status.worker_session_id.empty() ? admitted_status.worker_session_id : request.worker_session_id;
 
 		const auto local_profile = ExecutionProfile::CurrentLocal();
 		const auto envelope =
@@ -5393,11 +5913,25 @@ StartStageResponse DistributedQueryCoordinator::ExecuteStageTaskOnWorker(Databas
 		};
 		vector<ActiveProbeFilter> active_probe_filters;
 		active_probe_filters.reserve(request.probe_filters.size());
+		// Share a single pre-start wait budget across all probe filters so k unpublished filters wait at most
+		// once rather than k * wait_timeout_ms sequentially.
+		uint32_t shared_budget_ms = 0;
+		for (const auto &pf : request.probe_filters) {
+			shared_budget_ms = MaxValue<uint32_t>(shared_budget_ms, pf.wait_timeout_ms);
+		}
+		const auto shared_rf_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(shared_budget_ms);
 		for (const auto &pf : request.probe_filters) {
 			ActiveProbeFilter apf;
 			apf.spec = pf;
 			apf.stats.filter_id = pf.filter_id;
-			apf.published = hub->WaitForRuntimeFilter(request.query_id, pf.filter_id, pf.wait_timeout_ms);
+			uint32_t remaining_ms = 0;
+			const auto now = std::chrono::steady_clock::now();
+			if (now < shared_rf_deadline) {
+				const auto rem =
+				    std::chrono::duration_cast<std::chrono::milliseconds>(shared_rf_deadline - now).count();
+				remaining_ms = static_cast<uint32_t>(MinValue<int64_t>(rem, static_cast<int64_t>(pf.wait_timeout_ms)));
+			}
+			apf.published = hub->WaitForRuntimeFilter(request.query_id, pf.filter_id, remaining_ms);
 			if (apf.published && apf.published->state == FilterPublishState::PUBLISHED &&
 			    pf.key_column_idx != NumericLimits<uint32_t>::Maximum()) {
 				apf.stats.applied = true;
@@ -5487,11 +6021,11 @@ StartStageResponse DistributedQueryCoordinator::ExecuteStageTaskOnWorker(Databas
 					continue;
 				}
 				auto filtered = make_uniq<DataChunk>();
-				const idx_t surviving =
-				    ApplyRuntimeFilterToChunk(*chunk, apf.spec.key_column_idx, *apf.published, *filtered);
+				const idx_t surviving = ApplyRuntimeFilterToChunk(*chunk, apf.spec.key_column_idx, *apf.published,
+				                                                  *filtered, Allocator::Get(worker_ctx));
 				apf.stats.rows_after += static_cast<uint64_t>(surviving);
 
-				// OceanBase adaptive low-selectivity bypass: disable Layer-2 SplitBlockBloomFilter probing when
+				// Adaptive low-selectivity bypass: disable Layer-2 SplitBlockBloomFilter probing when
 				// cumulative pruning falls below 5% after ADAPTIVE_BYPASS_MIN_ROWS rows.
 				if (apf.spec.enable_adaptive_bypass &&
 				    apf.published->ResolveEffectiveMode() == AdaptiveFilterMode::SPLIT_BLOCK_BLOOM &&
@@ -5580,7 +6114,8 @@ StartStageResponse DistributedQueryCoordinator::ExecuteStageTaskOnWorker(Databas
 				}
 				rows_produced += chunk->size();
 				if (hash_route) {
-					auto parts = HashPartitionChunk(*chunk, routing.hash_key_columns, num_targets);
+					auto parts =
+					    HashPartitionChunk(*chunk, routing.hash_key_columns, num_targets, Allocator::Get(worker_ctx));
 					for (uint32_t p = 0; p < num_targets; p++) {
 						if (parts[p] && parts[p]->size() > 0) {
 							writers[p]->AppendChunk(*parts[p]);
@@ -5640,7 +6175,8 @@ StartStageResponse DistributedQueryCoordinator::ExecuteStageTaskOnWorker(Databas
 						sender.SendData(routing.target_endpoints[p], data_req);
 					}
 				} else if (routing.kind == StageOutputRoutingKind::HASH_REPARTITION) {
-					auto parts = HashPartitionChunk(*chunk, routing.hash_key_columns, num_targets);
+					auto parts =
+					    HashPartitionChunk(*chunk, routing.hash_key_columns, num_targets, Allocator::Get(worker_ctx));
 					for (uint32_t p = 0; p < num_targets; p++) {
 						if (!parts[p] || parts[p]->size() == 0) {
 							continue;
@@ -5828,6 +6364,93 @@ bool DistributedQueryCoordinator::GetLastExecutionSummary(DatabaseInstance &db,
 	return runtime_state->TryGetLastExecutionSummary(out_summary);
 }
 
+WorkerRpcHandlers DistributedQueryCoordinator::BuildWorkerRpcHandlers(DatabaseInstance &db,
+                                                                      const GlobalWorkerSettings &worker_settings,
+                                                                      const string &advertised_endpoint,
+                                                                      const string &session_id) {
+	// Capture weak_ptr<DatabaseInstance> rather than raw pointers so every RPC callback fails cleanly with
+	// WORKER_SHUTTING_DOWN if invoked during or after DatabaseInstance destruction (zero shutdown UAF or cycle).
+	weak_ptr<DatabaseInstance> db_weak = db.shared_from_this();
+	auto lock_live_db = [db_weak]() -> shared_ptr<DatabaseInstance> {
+		auto db_strong = db_weak.lock();
+		if (!db_strong) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::WORKER_UNAVAILABLE, "WORKER_SHUTTING_DOWN",
+			                    "Worker DatabaseInstance is shutting down");
+		}
+		return db_strong;
+	};
+
+	WorkerRpcHandlers handlers;
+	handlers.on_hello = [lock_live_db, advertised_endpoint, session_id](const HelloRequest &) -> WorkerProbeResult {
+		auto db_strong = lock_live_db();
+		auto db_state = GetDatabaseState(*db_strong);
+		const auto status = db_state->GetClusterManager().GetWorkerStatus();
+		const bool is_ready = (status.worker_state == WorkerServiceState::READY);
+		WorkerProbeResult resp;
+		resp.reachable = is_ready;
+		resp.advertised_endpoint = advertised_endpoint;
+		resp.worker_session_id = session_id;
+		resp.protocol_version = "1";
+		resp.core_build_id = db_state->GetClusterManager().GetCoreBuildId();
+		resp.execution_profile_id = db_state->GetClusterManager().GetExecutionProfileId();
+		resp.active_query_count = status.active_query_count;
+		resp.catalog_parity = true;
+		resp.detail =
+		    is_ready ? "Ready" : (status.worker_state == WorkerServiceState::DRAINING ? "Draining" : "Stopped");
+		return resp;
+	};
+	handlers.on_prepare_exchange = [lock_live_db](const PrepareExchangeRequest &req) {
+		auto db_strong = lock_live_db();
+		auto hub = QueryExchangeHub::Get(*db_strong);
+		hub->PrepareChannel(req.query_id, req.exchange_id, req.partition_id, req.expected_producers,
+		                    req.credit_limit_bytes, &BufferManager::GetBufferManager(*db_strong));
+	};
+	handlers.on_start_stage = [lock_live_db, worker_settings](const StartStageRequest &req) -> StartStageResponse {
+		auto db_strong = lock_live_db();
+		return DistributedQueryCoordinator::ExecuteStageTaskOnWorker(*db_strong, worker_settings, req);
+	};
+	handlers.on_exchange_data = [lock_live_db](const ExchangeDataRequest &req) {
+		auto db_strong = lock_live_db();
+		auto hub = QueryExchangeHub::Get(*db_strong);
+		hub->PushFrame(req.query_id, req.exchange_id, req.partition_id, req.producer_partition, req.chunk_frame_bytes);
+	};
+	handlers.on_exchange_eos = [lock_live_db](const ExchangeEosRequest &req) {
+		auto db_strong = lock_live_db();
+		auto hub = QueryExchangeHub::Get(*db_strong);
+		hub->MarkProducerEos(req.query_id, req.exchange_id, req.partition_id, req.producer_partition);
+	};
+	handlers.on_exchange_error = [lock_live_db](const ExchangeErrorRequest &req) {
+		auto db_strong = lock_live_db();
+		auto hub = QueryExchangeHub::Get(*db_strong);
+		hub->FailChannel(req.query_id, req.exchange_id, req.partition_id, req.reason);
+	};
+	handlers.on_cancel_query = [lock_live_db](const CancelQueryRequest &req) {
+		auto db_strong = lock_live_db();
+		auto hub = QueryExchangeHub::Get(*db_strong);
+		hub->CancelQuery(req.query_id, req.reason);
+	};
+	handlers.on_heartbeat = [lock_live_db](const HeartbeatRequest &) -> HeartbeatResponse {
+		auto db_strong = lock_live_db();
+		auto db_state = GetDatabaseState(*db_strong);
+		HeartbeatResponse resp;
+		resp.ok = true;
+		resp.worker_active_queries = db_state->GetClusterManager().GetWorkerStatus().active_query_count;
+		return resp;
+	};
+	handlers.on_publish_runtime_filter = [lock_live_db](const PublishRuntimeFilterRequest &req) {
+		auto db_strong = lock_live_db();
+		auto hub = QueryExchangeHub::Get(*db_strong);
+		hub->PublishRuntimeFilter(req);
+	};
+	handlers.on_cleanup_query = [lock_live_db](const CleanupQueryRequest &req) -> CleanupQueryResponse {
+		auto db_strong = lock_live_db();
+		auto hub = QueryExchangeHub::Get(*db_strong);
+		hub->CleanupQuery(req.query_id);
+		return CleanupQueryResponse {true};
+	};
+	return handlers;
+}
+
 //===--------------------------------------------------------------------===//
 // Registration & Lifecycle Wiring
 //===--------------------------------------------------------------------===//
@@ -5873,20 +6496,22 @@ void RegisterDistributedExecution(ExtensionLoader &loader) {
 
 	auto db_state = GetDatabaseState(db);
 	auto &cluster_mgr = db_state->GetClusterManager();
-	DatabaseInstance *db_ptr = &db;
+	weak_ptr<DatabaseInstance> db_weak = db.shared_from_this();
 
 	weak_ptr<WorkerRpcRuntimeState> runtime_weak = runtime_state;
 	cluster_mgr.SetServiceLifecycleHooks(
-	    [db_ptr, runtime_weak](const NormalizedEndpoint &endpoint, const GlobalWorkerSettings &settings,
-	                           TlsMode /*tls_mode*/, const string &session_id) {
+	    [db_weak, runtime_weak](const NormalizedEndpoint &endpoint, const GlobalWorkerSettings &settings,
+	                            TlsMode /*tls_mode*/, const string &session_id) {
+		    auto db_strong = db_weak.lock();
 		    auto runtime = runtime_weak.lock();
-		    if (!runtime) {
+		    if (!db_strong || !runtime) {
 			    return;
 		    }
 		    runtime->JoinRetiredStoppers();
 		    TlsMode bound_tls = TlsMode::PLAINTEXT_LOOPBACK;
 		    auto listener = TcpListener::Bind(endpoint, settings, bound_tls);
-		    auto handlers = BuildWorkerRpcHandlers(*db_ptr, settings, endpoint.canonical, session_id);
+		    auto handlers = DistributedQueryCoordinator::BuildWorkerRpcHandlers(*db_strong, settings,
+		                                                                        endpoint.canonical, session_id);
 		    auto server = make_uniq<WorkerRpcServer>(std::move(listener), std::move(handlers));
 		    runtime->StartServer(std::move(server));
 	    },

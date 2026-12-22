@@ -61,6 +61,8 @@ struct GlobalWorkerSettings {
 
 // Legal bounds defined in design doc 12 section 9.2.
 static constexpr uint64_t MIN_OWNER_LOSS_TIMEOUT_MS = 3000ULL;
+// Upper bound (~31.7 years) preventing signed overflow in chrono/deadline arithmetic.
+static constexpr uint64_t MAX_SAFE_DURATION_MS = 1000000000000ULL;
 static constexpr uint64_t MIN_RECURSIVE_ASSUMED_ROUNDS = 1ULL;
 static constexpr uint64_t MAX_RECURSIVE_ASSUMED_ROUNDS = 10000ULL;
 static constexpr uint64_t MIN_EXCHANGE_CREDIT_BYTES = 1ULL * 1024ULL * 1024ULL;

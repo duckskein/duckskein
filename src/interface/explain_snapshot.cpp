@@ -2,17 +2,21 @@
 
 #include "duckdb/common/enums/optimizer_type.hpp"
 #include "duckdb/common/enums/physical_operator_type.hpp"
+#include "duckdb/common/limits.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/execution/operator/helper/physical_set.hpp"
 #include "duckdb/execution/physical_operator.hpp"
 #include "duckdb/execution/physical_plan_codec.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/profiler/profiling_node.hpp"
 #include "duckdb/main/query_profiler.hpp"
+#include "duckdb/transaction/meta_transaction.hpp"
 #include "duckskein/core_seam_manifest.hpp"
 
 #include <cmath>
 #include <iomanip>
+#include <locale>
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
@@ -67,6 +71,7 @@ string FormatJsonDouble(double val) {
 		return "0.0";
 	}
 	std::ostringstream oss;
+	oss.imbue(std::locale::classic());
 	oss << std::setprecision(6) << val;
 	string s = oss.str();
 	if (s.find('.') == string::npos && s.find('e') == string::npos && s.find('E') == string::npos) {
@@ -555,17 +560,31 @@ FrozenQuerySettings ReadQuerySettingsSafe(const ClientContext &context) {
 	return settings;
 }
 
-void AccumulateProfilerMetrics(const ProfilingNode &node, double &cpu_seconds, uint64_t &spill_bytes) {
+void AccumulateProfilerMetrics(const ProfilingNode &node, double &cpu_seconds, uint64_t &spill_bytes,
+                               uint64_t &bytes_scanned) {
 	const auto &m = node.GetOperatorMetrics();
 	cpu_seconds += m.time;
 	if (m.system_peak_temp_directory_size > spill_bytes) {
 		spill_bytes = static_cast<uint64_t>(m.system_peak_temp_directory_size);
 	}
+	if (m.operator_type == PhysicalOperatorType::SECURE_VIEW) {
+		// Mirror Core CollapseSecureViews boundary: never expose internal scan bytes or child operators.
+		return;
+	}
+	bytes_scanned += static_cast<uint64_t>(m.bytes_scanned);
 	for (const auto &child : node.children) {
 		if (child) {
-			AccumulateProfilerMetrics(*child, cpu_seconds, spill_bytes);
+			AccumulateProfilerMetrics(*child, cpu_seconds, spill_bytes, bytes_scanned);
 		}
 	}
+}
+
+bool IsExplainFinalizationKind(PhysicalPlanFinalizationKind kind) {
+	return kind == PhysicalPlanFinalizationKind::EXPLAIN || kind == PhysicalPlanFinalizationKind::EXPLAIN_ANALYZE;
+}
+
+bool IsDuckSkeinExplainFormatName(const string &format_name) {
+	return StringUtil::CIEquals(format_name, "duckskein") || StringUtil::CIEquals(format_name, "duckskein_json");
 }
 
 vector<vector<string>> ComputeStreamingGroups(const DuckSkeinExplainSnapshot &snap) {
@@ -629,7 +648,7 @@ DuckSkeinExplainSnapshot BuildDefaultLocalSnapshot(ClientContext &context, const
 	string raw_plan_fingerprint;
 	try {
 		raw_plan_fingerprint = BytesToLowerHex(PhysicalPlanCodec::Digest(context, info.root));
-	} catch (const NotImplementedException &) {
+	} catch (const Exception &) {
 		raw_plan_fingerprint = info.root.ToString();
 	}
 	snap.query_semantic_fingerprint = ComputeSha256Hex("DUCKSKEIN_QUERY_SEMANTIC", raw_plan_fingerprint);
@@ -707,6 +726,7 @@ string RenderDuckSkeinJson(const DuckSkeinExplainSnapshot &snap, const DuckSkein
 
 string RenderDuckSkeinText(const DuckSkeinExplainSnapshot &snap, const DuckSkeinRuntimeProfileOverlay *overlay) {
 	std::ostringstream out;
+	out.imbue(std::locale::classic());
 	out << "DuckSkein Plan (schema_version=" << snap.schema_version << ", decision=" << snap.decision
 	    << ", decision_reason=" << snap.decision_reason << ", provisional=" << JsonBool(snap.provisional) << ")\n";
 	out << "  snapshot_digest: " << snap.snapshot_digest << "\n";
@@ -857,7 +877,7 @@ void DuckSkeinExplainRenderer::ToStreamInternal(RenderTree &, BaseTreeRenderer &
 	}
 }
 
-void DuckSkeinExplainRenderer::RenderProfiler(const QueryProfiler &profiler, BaseTreeRenderer &ss) {
+void DuckSkeinExplainRenderer::RenderProfiler(const QueryProfiler &, BaseTreeRenderer &ss) {
 	auto state = context.registered_state->Get<DuckSkeinExplainState>(DuckSkeinExplainState::STATE_KEY);
 	if (!state || state->last_finalized_kind != PhysicalPlanFinalizationKind::EXPLAIN_ANALYZE ||
 	    !state->sealed_snapshot) {
@@ -879,6 +899,9 @@ void DuckSkeinExplainRenderer::RenderProfiler(const QueryProfiler &profiler, Bas
 		uint64_t actual_rows = 0;
 		double cpu_seconds = 0.0;
 		uint64_t spill_bytes = 0;
+		uint64_t scanned_bytes = 0;
+		// Read bytes_scanned from the collapsed ProfilingNode tree (after Core's CollapseSecureViews) rather than
+		// uncollapsed profiler.GetBytesScanned() so SECURE VIEW internals are never leaked (M2-22).
 		QueryProfiler::Get(context).GetRootUnderLock([&](optional_ptr<ProfilingNode> root) {
 			if (!root) {
 				return;
@@ -889,10 +912,9 @@ void DuckSkeinExplainRenderer::RenderProfiler(const QueryProfiler &profiler, Bas
 				target_node = target_node->children[0].get();
 			}
 			actual_rows = static_cast<uint64_t>(target_node->GetOperatorMetrics().elements_returned);
-			AccumulateProfilerMetrics(*target_node, cpu_seconds, spill_bytes);
+			AccumulateProfilerMetrics(*target_node, cpu_seconds, spill_bytes, scanned_bytes);
 		});
 
-		const uint64_t scanned_bytes = static_cast<uint64_t>(profiler.GetBytesScanned());
 		for (const auto &frag : snap.fragments) {
 			FragmentActual fa;
 			fa.fragment_id = frag.fragment_id;
@@ -916,13 +938,29 @@ void DuckSkeinExplainRenderer::RenderProfiler(const QueryProfiler &profiler, Bas
 
 void RegisterExplainRenderers(DBConfig &config, explain_snapshot_enrich_fn_t enrich_fn) {
 	auto make_guarded_renderer = [](ClientContext &context, DuckSkeinExplainFormat format) -> unique_ptr<TreeRenderer> {
-		// Reject SET/PRAGMA/CALL enable_profiling = 'duckskein' / 'duckskein_json' per design doc 12 section 8.3.
-		// During those statements, the SET/PRAGMA/CALL physical plan was already finalized with kind == QUERY.
-		auto state = context.registered_state->Get<DuckSkeinExplainState>(DuckSkeinExplainState::STATE_KEY);
-		if (state && state->has_finalized_plan && state->last_finalized_kind == PhysicalPlanFinalizationKind::QUERY) {
+		// Reject continuous profiling (SET/PRAGMA enable_profiling, EXPLAIN ANALYZE SET enable_profiling,
+		// and direct C++ EnableProfilingSetting::SetLocal outside an EXPLAIN statement) per design doc 12 §8.3.
+		// Legitimate EXPLAIN / EXPLAIN ANALYZE invocations call CreateRenderer during Bind/Plan (while an active
+		// query runs before physical plan finalization) and again post-finalization with matching EXPLAIN format.
+		const char *expected_format = (format == DuckSkeinExplainFormat::JSON) ? "duckskein_json" : "duckskein";
+		const bool has_active_query =
+		    context.transaction.HasActiveTransaction() &&
+		    context.transaction.ActiveTransaction().active_query.load() != NumericLimits<transaction_t>::Maximum();
+		if (!has_active_query) {
 			ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "CONTINUOUS_PROFILING_UNSUPPORTED",
 			                    "DuckSkein EXPLAIN formats ('duckskein', 'duckskein_json') are only valid for EXPLAIN "
 			                    "and EXPLAIN ANALYZE, not continuous profiling");
+		}
+		auto state = context.registered_state->Get<DuckSkeinExplainState>(DuckSkeinExplainState::STATE_KEY);
+		if (state && state->has_finalized_plan) {
+			const bool valid_explain = IsExplainFinalizationKind(state->last_finalized_kind) &&
+			                           StringUtil::CIEquals(state->last_explain_format, expected_format) &&
+			                           !state->explaining_profiling_setting;
+			if (!valid_explain) {
+				ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "CONTINUOUS_PROFILING_UNSUPPORTED",
+				                    "DuckSkein EXPLAIN formats ('duckskein', 'duckskein_json') are only valid for "
+				                    "EXPLAIN and EXPLAIN ANALYZE, not continuous profiling");
+			}
 		}
 		return make_uniq<DuckSkeinExplainRenderer>(context, format);
 	};
@@ -936,6 +974,19 @@ void RegisterExplainRenderers(DBConfig &config, explain_snapshot_enrich_fn_t enr
 		state->has_finalized_plan = true;
 		state->last_finalized_kind = info.kind;
 		state->last_explain_format = info.explain_format;
+		state->explaining_profiling_setting = false;
+		if (info.kind == PhysicalPlanFinalizationKind::EXPLAIN_ANALYZE && info.root.type == PhysicalOperatorType::SET) {
+			const string set_name = info.root.Cast<PhysicalSet>().name.ToStdString();
+			state->explaining_profiling_setting = StringUtil::CIEquals(set_name, "enable_profiling") ||
+			                                      StringUtil::CIEquals(set_name, "profiling_output");
+		}
+
+		// Skip snapshot construction, codec digesting, and enrichment on ordinary SQL queries and built-in EXPLAIN
+		// formats so regular queries incur zero EXPLAIN snapshot overhead (M2-20).
+		if (!IsExplainFinalizationKind(info.kind) || !IsDuckSkeinExplainFormatName(info.explain_format)) {
+			state->sealed_snapshot.reset();
+			return;
+		}
 
 		DuckSkeinExplainSnapshot snap;
 		if (state->pending_custom_snapshot) {

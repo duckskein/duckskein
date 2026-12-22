@@ -5,6 +5,7 @@
 #include "duckskein_extension.hpp"
 
 #include "duckdb/common/exception.hpp"
+#include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/connection.hpp"
@@ -14,8 +15,11 @@
 #include "duckdb/optimizer/optimizer_extension.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
+#include "duckdb/planner/operator/logical_cteref.hpp"
+#include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/operator/logical_set_operation.hpp"
 #include "duckdb/planner/planner.hpp"
 
@@ -2155,6 +2159,389 @@ TEST_CASE("DPhyp adversarial hardening regressions (C-2-1 through C-2-6)",
 			cfg.broadcast_threshold_bytes = 1024;
 			auto plan = DistributedHypergraphJoinOptimizer::Solve(g, cfg);
 			REQUIRE(plan.root->strategy == DistributedJoinStrategy::COORDINATOR_GATHER);
+		}
+	}
+}
+
+TEST_CASE("DPhyp deep review hardening regressions (M3-3 through M3-7)",
+          "[duckskein][optimizer][hypergraph][hardening]") {
+	SECTION("M3-3: EmitOrientation binds frontier references safely across dp_table rehashes on dense cliques") {
+		// K6 and K7 cliques with distinct join keys trigger many unordered_map rehashes inside EmitOrientation.
+		for (uint32_t n : {6U, 7U}) {
+			DistributedJoinHypergraph clique;
+			for (uint32_t i = 0; i < n; i++) {
+				clique.AddRelation(MakeRel(10000.0 * static_cast<double>(i + 1), 32.0 + static_cast<double>(i * 8)));
+			}
+			uint32_t key_id = 1;
+			for (uint32_t i = 0; i < n; i++) {
+				for (uint32_t j = i + 1; j < n; j++) {
+					clique.AddHyperedge(MakeEdge(Bit(i), Bit(j), JoinType::INNER, key_id, key_id, 0.05));
+					key_id++;
+				}
+			}
+			DistributedJoinOrderConfig cfg;
+			cfg.worker_count = 4;
+			cfg.max_csg_cmp_pairs = 50000;
+			cfg.max_dp_pairs = 500000;
+			auto res = DistributedHypergraphJoinOptimizer::Solve(clique, cfg);
+			REQUIRE(res.search_mode == "EXACT_DPHYP");
+			REQUIRE_FALSE(res.used_greedy_fallback);
+			RequireValidFullPlan(*res.root, n);
+			REQUIRE(std::isfinite(res.total_cost));
+			if (n == 6U) {
+				// Closed-form K6 csg-cmp count: (3^6 - 2^7 + 1) / 2 = 301.
+				REQUIRE(res.csg_cmp_pairs_evaluated == 301ULL);
+			}
+		}
+	}
+
+	SECTION("M3-4: CrossProductPreservesConstraints prevents trapping distinct edges onto one split") {
+		auto verify_all_solvers = [](const DistributedJoinHypergraph &g, uint32_t n) {
+			auto exact = DistributedHypergraphJoinOptimizer::Solve(g);
+			REQUIRE(exact.search_mode == "EXACT_DPHYP");
+			RequireValidFullPlan(*exact.root, n);
+
+			DistributedJoinOrderConfig greedy_cfg;
+			greedy_cfg.max_dp_relations = 2;
+			auto greedy = DistributedHypergraphJoinOptimizer::Solve(g, greedy_cfg);
+			REQUIRE(greedy.search_mode == "GREEDY_FALLBACK");
+			RequireValidFullPlan(*greedy.root, n);
+
+			auto cmp = DistributedHypergraphJoinOptimizer::CompareWithSingleNodeOrder(g);
+			RequireValidFullPlan(*cmp.single_node_plan, n);
+		};
+
+		// Case 1: {0,1} LEFT {2} and {0,1} LEFT {3} where {2} and {3} are tiny and {0}, {1} are large.
+		// Merging {2} x {3} first would trap both LEFT edges into FindConnectingEdges({0,1}, {2,3}).
+		{
+			DistributedJoinHypergraph g;
+			g.AddRelation(MakeRel(10000.0, 64.0)); // 0 (large)
+			g.AddRelation(MakeRel(10000.0, 64.0)); // 1 (large)
+			g.AddRelation(MakeRel(2.0, 16.0));     // 2 (tiny)
+			g.AddRelation(MakeRel(2.0, 16.0));     // 3 (tiny)
+			g.AddHyperedge(MakeEdge(Bit(0) | Bit(1), Bit(2), JoinType::LEFT, 1, 1, 0.1));
+			g.AddHyperedge(MakeEdge(Bit(0) | Bit(1), Bit(3), JoinType::LEFT, 2, 2, 0.1));
+			verify_all_solvers(g, 4);
+		}
+
+		// Case 2: Mixed non-INNER + INNER sharing {0,1}: {0,1} LEFT {2} and {0,1} INNER {3}.
+		{
+			DistributedJoinHypergraph g;
+			g.AddRelation(MakeRel(10000.0, 64.0)); // 0
+			g.AddRelation(MakeRel(10000.0, 64.0)); // 1
+			g.AddRelation(MakeRel(2.0, 16.0));     // 2
+			g.AddRelation(MakeRel(2.0, 16.0));     // 3
+			g.AddHyperedge(MakeEdge(Bit(0) | Bit(1), Bit(2), JoinType::LEFT, 1, 1, 0.1));
+			g.AddHyperedge(MakeEdge(Bit(0) | Bit(1), Bit(3), JoinType::INNER, 2, 2, 0.1));
+			verify_all_solvers(g, 4);
+		}
+
+		// Case 3: Disjoint opposite sides connected via an existing component {0,1}:
+		// {0} INNER {1}, {0,4} LEFT {2}, {1,5} LEFT {3} with tiny {2} and {3}.
+		{
+			DistributedJoinHypergraph g;
+			g.AddRelation(MakeRel(5000.0, 32.0)); // 0
+			g.AddRelation(MakeRel(5000.0, 32.0)); // 1
+			g.AddRelation(MakeRel(2.0, 16.0));    // 2 (tiny)
+			g.AddRelation(MakeRel(2.0, 16.0));    // 3 (tiny)
+			g.AddRelation(MakeRel(5000.0, 32.0)); // 4
+			g.AddRelation(MakeRel(5000.0, 32.0)); // 5
+			g.AddHyperedge(MakeEdge(Bit(0), Bit(1), JoinType::INNER, 1, 1, 0.1));
+			g.AddHyperedge(MakeEdge(Bit(0) | Bit(4), Bit(2), JoinType::LEFT, 2, 2, 0.1));
+			g.AddHyperedge(MakeEdge(Bit(1) | Bit(5), Bit(3), JoinType::LEFT, 3, 3, 0.1));
+			verify_all_solvers(g, 6);
+		}
+	}
+
+	SECTION("M3-5: Declined sibling and parent regions receive native JoinOrderOptimizer when Seam #8 accepts") {
+		DuckDB base_db(nullptr);
+		Connection base_con(base_db);
+		SetupMultiWayTestTables(base_con);
+
+		DuckDB hooked_db(nullptr);
+		Connection hooked_con(hooked_db);
+		{
+			ExtensionLoader loader(*hooked_db.instance, "duckskein");
+			DuckskeinExtension ext;
+			ext.Load(loader);
+		}
+		SetupMultiWayTestTables(hooked_con);
+
+		auto accepts = make_shared_ptr<std::atomic<idx_t>>(0);
+		CoreSeam8HookOptions opts;
+		opts.available_workers = 4;
+		opts.min_relations_to_reorder = 3;
+		opts.execution_mode_override = ExecutionMode::FORCE;
+		opts.on_plan_accepted = [accepts](const DPhypPlanResult &) {
+			accepts->fetch_add(1);
+		};
+		DistributedOptimizer::InstallJoinOrderHook(DBConfig::GetConfig(*hooked_db.instance),
+		                                           BuildCoreSeam8JoinOrderHook(opts));
+
+		auto has_phys_op = [](const PhysicalOperator &root, PhysicalOperatorType target) {
+			std::function<bool(const PhysicalOperator &)> walk = [&](const PhysicalOperator &op) {
+				if (op.type == target) {
+					return true;
+				}
+				for (const auto &ch : op.children) {
+					if (walk(ch.get())) {
+						return true;
+					}
+				}
+				return false;
+			};
+			return walk(root);
+		};
+
+		auto verify_query = [&](const string &sql, bool require_no_cross_product) {
+			INFO("M3-5 SQL: " << sql);
+			auto expected = QueryOk(base_con, sql);
+			accepts->store(0);
+			auto actual = QueryOk(hooked_con, sql);
+			REQUIRE(accepts->load() >= 1);
+			REQUIRE(actual->Equals(*expected, true));
+
+			if (require_no_cross_product) {
+				hooked_con.context->RunFunctionInTransaction([&]() {
+					Parser parser(*hooked_con.context);
+					parser.ParseQuery(sql);
+					REQUIRE(parser.statements.size() == 1);
+					Planner planner(*hooked_con.context);
+					planner.CreatePlan(std::move(parser.statements[0]));
+					Optimizer optimizer(*planner.binder, *hooked_con.context);
+					auto logical = optimizer.Optimize(std::move(planner.plan));
+					PhysicalPlanGenerator generator(*hooked_con.context);
+					auto phys = generator.Plan(std::move(logical));
+					REQUIRE(phys != nullptr);
+					REQUIRE(has_phys_op(phys->Root(), PhysicalOperatorType::HASH_JOIN));
+					REQUIRE_FALSE(has_phys_op(phys->Root(), PhysicalOperatorType::CROSS_PRODUCT));
+				});
+			}
+		};
+
+		// 1. Sibling 2-table simplified FULL OUTER JOIN (Filter over CrossProduct) in UNION ALL with a 3-way join:
+		//    must be optimized into PhysicalHashJoin (ZERO PhysicalCrossProduct!).
+		verify_query("SELECT fact.id, tiny_dim.z FROM fact "
+		             "JOIN big_dim ON fact.b_id = big_dim.id "
+		             "JOIN tiny_dim ON fact.t_id = tiny_dim.id "
+		             "UNION ALL "
+		             "SELECT small_dim.id, tiny_dim.z FROM small_dim "
+		             "FULL OUTER JOIN tiny_dim ON true "
+		             "WHERE small_dim.t_id = tiny_dim.id "
+		             "ORDER BY ALL",
+		             /*require_no_cross_product=*/true);
+
+		// 2. Parent 2-table simplified FULL OUTER JOIN wrapping a subquery containing a 3-way DPhyp join:
+		//    both the inner 3-way DPhyp region AND the outer 2-table simplified join become PhysicalHashJoin.
+		verify_query("SELECT sub.s_id, small_dim.s_val, sub.total_v FROM ("
+		             "  SELECT fact.s_id, sum(fact.v + big_dim.w + tiny_dim.z) AS total_v "
+		             "  FROM fact JOIN big_dim ON fact.b_id = big_dim.id "
+		             "  JOIN tiny_dim ON fact.t_id = tiny_dim.id GROUP BY fact.s_id"
+		             ") sub "
+		             "FULL OUTER JOIN small_dim ON true "
+		             "WHERE sub.s_id = small_dim.id "
+		             "ORDER BY ALL",
+		             /*require_no_cross_product=*/true);
+
+		// 3. Materialized CTE with 3-way DPhyp join consumed by declined 2-table simplified FULL OUTER JOIN.
+		verify_query("WITH cte AS MATERIALIZED ("
+		             "  SELECT fact.id, fact.s_id, big_dim.w + tiny_dim.z AS score "
+		             "  FROM fact JOIN big_dim ON fact.b_id = big_dim.id "
+		             "  JOIN tiny_dim ON fact.t_id = tiny_dim.id"
+		             ") "
+		             "SELECT cte.id, small_dim.s_val, cte.score FROM cte "
+		             "FULL OUTER JOIN small_dim ON true "
+		             "WHERE cte.s_id = small_dim.id "
+		             "ORDER BY ALL",
+		             /*require_no_cross_product=*/true);
+
+		// 4. Materialized CTE with declined 2-table simplified FULL OUTER JOIN consumed by 3-way DPhyp join.
+		verify_query("WITH cte AS MATERIALIZED ("
+		             "  SELECT small_dim.id, small_dim.s_val, tiny_dim.z "
+		             "  FROM small_dim FULL OUTER JOIN tiny_dim ON true "
+		             "  WHERE small_dim.t_id = tiny_dim.id"
+		             ") "
+		             "SELECT fact.id, big_dim.w, cte.s_val FROM fact "
+		             "JOIN big_dim ON fact.b_id = big_dim.id "
+		             "JOIN cte ON fact.s_id = cte.id "
+		             "ORDER BY ALL",
+		             /*require_no_cross_product=*/true);
+
+		// 5. Correlated subquery (LOGICAL_DELIM_JOIN) combined with a 3-way DPhyp join and 2-table inner join.
+		verify_query("SELECT fact.id, big_dim.w, tiny_dim.z FROM fact "
+		             "JOIN big_dim ON fact.b_id = big_dim.id "
+		             "JOIN tiny_dim ON fact.t_id = tiny_dim.id "
+		             "WHERE fact.v > ("
+		             "  SELECT coalesce(min(small_dim.s_val), -1) FROM small_dim "
+		             "  FULL OUTER JOIN mid_dim ON true "
+		             "  WHERE small_dim.id = mid_dim.s_id AND small_dim.t_id = fact.t_id"
+		             ") "
+		             "ORDER BY ALL",
+		             /*require_no_cross_product=*/true);
+
+		// 6. Declined sibling MARK join (OR EXISTS) in UNION ALL with a 3-way DPhyp join.
+		verify_query("SELECT fact.id FROM fact "
+		             "JOIN big_dim ON fact.b_id = big_dim.id "
+		             "JOIN tiny_dim ON fact.t_id = tiny_dim.id "
+		             "UNION ALL "
+		             "SELECT mid_dim.id FROM mid_dim "
+		             "WHERE mid_dim.id < 10 OR EXISTS (SELECT 1 FROM small_dim WHERE small_dim.id = mid_dim.s_id) "
+		             "ORDER BY ALL",
+		             /*require_no_cross_product=*/false);
+	}
+
+	SECTION("M3-6: Recurring CTE references are rejected under RIGHT and FULL OUTER joins on both sides") {
+		DuckDB base_db(nullptr);
+		Connection base_con(base_db);
+		SetupMultiWayTestTables(base_con);
+
+		DuckDB hooked_db(nullptr);
+		Connection hooked_con(hooked_db);
+		{
+			ExtensionLoader loader(*hooked_db.instance, "duckskein");
+			DuckskeinExtension ext;
+			ext.Load(loader);
+		}
+		SetupMultiWayTestTables(hooked_con);
+
+		auto accepts = make_shared_ptr<std::atomic<idx_t>>(0);
+		CoreSeam8HookOptions opts;
+		opts.available_workers = 4;
+		opts.min_relations_to_reorder = 3;
+		opts.execution_mode_override = ExecutionMode::FORCE;
+		opts.on_plan_accepted = [accepts](const DPhypPlanResult &) {
+			accepts->fetch_add(1);
+		};
+		DistributedOptimizer::InstallJoinOrderHook(DBConfig::GetConfig(*hooked_db.instance),
+		                                           BuildCoreSeam8JoinOrderHook(opts));
+
+		// Live SQL with WITH RECURSIVE ... USING KEY (which creates is_recurring = true LogicalCTERef) joined via
+		// RIGHT JOIN and FULL OUTER JOIN.
+		const vector<string> recurring_queries = {
+		    "WITH RECURSIVE r(k, v) USING KEY (k) AS ("
+		    "  SELECT 0::BIGINT, 1::BIGINT "
+		    "  UNION "
+		    "  SELECT r.k + 1, coalesce(rec.v, 0) + 1 FROM r "
+		    "  RIGHT JOIN recurring.r AS rec ON r.k = rec.k "
+		    "  WHERE r.k < 3"
+		    ") SELECT k, v FROM r ORDER BY k",
+		    "WITH RECURSIVE r(k, v) USING KEY (k) AS ("
+		    "  SELECT 0::BIGINT, 1::BIGINT "
+		    "  UNION "
+		    "  SELECT coalesce(r.k, rec.k) + 1, coalesce(rec.v, 0) + 1 FROM r "
+		    "  FULL OUTER JOIN recurring.r AS rec ON r.k = rec.k "
+		    "  WHERE coalesce(r.k, rec.k) < 3"
+		    ") SELECT k, v FROM r ORDER BY k",
+		};
+		for (const auto &sql : recurring_queries) {
+			INFO("M3-6 SQL: " << sql);
+			auto expected = QueryOk(base_con, sql);
+			auto actual = QueryOk(hooked_con, sql);
+			REQUIRE(actual->Equals(*expected, true));
+		}
+
+		// Direct Core Seam #8 test verifying RIGHT and OUTER joins with is_recurring = true on children[0] OR
+		// children[1] are never extracted/reordered by DPhyp.
+		hooked_con.context->RunFunctionInTransaction([&]() {
+			auto hook = BuildCoreSeam8JoinOrderHook(opts);
+			auto binder = Binder::CreateBinder(*hooked_con.context);
+			Optimizer opt(*binder, *hooked_con.context);
+
+			for (JoinType jt : {JoinType::RIGHT, JoinType::OUTER}) {
+				for (bool recurring_on_left : {true, false}) {
+					Parser parser(*hooked_con.context);
+					parser.ParseQuery("SELECT small_dim.id, tiny_dim.id FROM small_dim "
+					                  "JOIN tiny_dim ON small_dim.t_id = tiny_dim.id");
+					Planner planner(*hooked_con.context);
+					planner.CreatePlan(std::move(parser.statements[0]));
+					auto inner_join = std::move(planner.plan->children[0]);
+					auto inner_bindings = inner_join->GetColumnBindings();
+					REQUIRE(!inner_bindings.empty());
+
+					auto cte_ref = make_uniq<LogicalCTERef>(TableIndex(777), TableIndex(778),
+					                                        vector<LogicalType> {LogicalType::BIGINT},
+					                                        vector<Identifier> {Identifier("k")},
+					                                        /*is_recurring=*/true);
+					auto top_join = make_uniq<LogicalComparisonJoin>(jt);
+					auto lhs_expr = make_uniq<BoundColumnRefExpression>(
+					    LogicalType::BIGINT,
+					    recurring_on_left ? ColumnBinding(TableIndex(777), ProjectionIndex(0)) : inner_bindings[0]);
+					auto rhs_expr = make_uniq<BoundColumnRefExpression>(
+					    LogicalType::BIGINT,
+					    recurring_on_left ? inner_bindings[0] : ColumnBinding(TableIndex(777), ProjectionIndex(0)));
+					top_join->conditions.emplace_back(std::move(lhs_expr), std::move(rhs_expr),
+					                                  ExpressionType::COMPARE_EQUAL);
+					if (recurring_on_left) {
+						top_join->children.push_back(std::move(cte_ref));
+						top_join->children.push_back(std::move(inner_join));
+					} else {
+						top_join->children.push_back(std::move(inner_join));
+						top_join->children.push_back(std::move(cte_ref));
+					}
+
+					vector<unique_ptr<Expression>> proj_exprs;
+					proj_exprs.push_back(make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, inner_bindings[0]));
+					auto proj = make_uniq<LogicalProjection>(TableIndex(779), std::move(proj_exprs));
+					proj->children.push_back(std::move(top_join));
+
+					NativeJoinPlanningView view;
+					view.root = proj.get();
+					NativeReorderableRegion dummy_region;
+					dummy_region.is_reorderable = true;
+					dummy_region.relations.resize(3);
+					view.regions.push_back(std::move(dummy_region));
+
+					accepts->store(0);
+					auto res = hook(*hooked_con.context, opt, view);
+					REQUIRE_FALSE(res.accepted);
+					REQUIRE(accepts->load() == 0);
+				}
+			}
+		});
+	}
+
+	SECTION("M3-7: IsConnectedSubset matches CanReorderEdge for unconstrained pure-INNER multi-relation hyperedges") {
+		// 3-relation unconstrained pure-INNER hyperedge {0,1}-{2} + binary edge {0}-{2}:
+		// {0,2} and {1} satisfy CanReorderEdge -> {0,1,2} is connected.
+		{
+			DistributedJoinHypergraph g;
+			for (uint32_t i = 0; i < 3; i++) {
+				g.AddRelation(MakeRel(100.0));
+			}
+			g.AddHyperedge(MakeEdge(Bit(0), Bit(2), JoinType::INNER, 1, 1, 0.1));
+			g.AddHyperedge(MakeEdge(Bit(0) | Bit(1), Bit(2), JoinType::INNER, 0, 0, 0.1, false));
+
+			REQUIRE(g.IsConnectedSubset(Bit(0) | Bit(2)));
+			REQUIRE_FALSE(g.IsConnectedSubset(Bit(0) | Bit(1)));
+			REQUIRE_FALSE(g.IsConnectedSubset(Bit(1) | Bit(2)));
+			REQUIRE(g.IsConnectedSubset(Bit(0) | Bit(1) | Bit(2)));
+		}
+
+		// 4-relation unconstrained pure-INNER hyperedge {0,1}-{2,3} + {0}-{2} + {1}-{3}:
+		// components {0,2} and {1,3} together cover {0,1,2,3} -> connected!
+		{
+			DistributedJoinHypergraph g4;
+			for (uint32_t i = 0; i < 4; i++) {
+				g4.AddRelation(MakeRel(100.0));
+			}
+			g4.AddHyperedge(MakeEdge(Bit(0), Bit(2), JoinType::INNER, 1, 1, 0.1));
+			g4.AddHyperedge(MakeEdge(Bit(1), Bit(3), JoinType::INNER, 2, 2, 0.1));
+			g4.AddHyperedge(MakeEdge(Bit(0) | Bit(1), Bit(2) | Bit(3), JoinType::INNER, 0, 0, 0.1, false));
+
+			REQUIRE(g4.IsConnectedSubset(Bit(0) | Bit(1) | Bit(2) | Bit(3)));
+			REQUIRE_FALSE(g4.IsConnectedSubset(Bit(0) | Bit(1) | Bit(2)));
+		}
+
+		// Constrained non-INNER hyperedge LEFT {0,1}-{2} + {0}-{2} must remain disconnected (tes_left {0,1} not in
+		// one component).
+		{
+			DistributedJoinHypergraph g_left;
+			for (uint32_t i = 0; i < 3; i++) {
+				g_left.AddRelation(MakeRel(100.0));
+			}
+			g_left.AddHyperedge(MakeEdge(Bit(0), Bit(2), JoinType::INNER, 1, 1, 0.1));
+			g_left.AddHyperedge(MakeEdge(Bit(0) | Bit(1), Bit(2), JoinType::LEFT, 0, 0, 0.1, false));
+			REQUIRE_FALSE(g_left.IsConnectedSubset(Bit(0) | Bit(1) | Bit(2)));
 		}
 	}
 }

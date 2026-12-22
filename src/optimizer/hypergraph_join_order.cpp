@@ -8,6 +8,7 @@
 #include "duckdb/common/unordered_set.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/optimizer/column_binding_replacer.hpp"
+#include "duckdb/optimizer/join_order/join_order_optimizer.hpp"
 #include "duckdb/optimizer/relation_statistics/relation_statistics_helper.hpp"
 #include "duckdb/planner/column_binding_map.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
@@ -15,8 +16,10 @@
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/joinside.hpp"
 #include "duckdb/planner/logical_operator.hpp"
+#include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
 #include "duckdb/planner/operator/logical_cross_product.hpp"
+#include "duckdb/planner/operator/logical_cte.hpp"
 #include "duckdb/planner/operator/logical_cteref.hpp"
 #include "duckdb/planner/operator/logical_explain.hpp"
 #include "duckdb/planner/operator/logical_filter.hpp"
@@ -616,18 +619,59 @@ unique_ptr<DistributedJoinPlanNode> MaterializeFromTable(const unordered_map<uin
 	return node;
 }
 
-bool CrossProductPreservesConstraints(const DistributedJoinHypergraph &graph, uint64_t s1, uint64_t s2) {
+bool CrossProductPreservesConstraints(const DistributedJoinHypergraph &graph, uint64_t s1, uint64_t s2,
+                                      const vector<uint64_t> &active_components) {
 	const uint64_t combined = s1 | s2;
+
+	// Track pending edges touched on exactly one side by `combined` so we do not merge separate edges'
+	// endpoints into one component when their opposite sides overlap or share a component (which would later
+	// trap two edges, at least one non-INNER, onto the exact same split in FindConnectingEdges).
+	struct TouchedPendingEdge {
+		bool is_non_inner = false;
+		uint64_t touched_side = 0;
+		uint64_t other_side = 0;
+	};
+	vector<TouchedPendingEdge> touched_pending;
+
 	for (const auto &edge : graph.Hyperedges()) {
-		if (!IsOperatorConstrained(edge)) {
-			continue;
-		}
 		const uint64_t full_tes = edge.tes_left | edge.tes_right;
 		if ((s1 & full_tes) == full_tes || (s2 & full_tes) == full_tes) {
 			continue;
 		}
-		if ((combined & edge.tes_left) != 0 && (combined & edge.tes_right) != 0) {
+		const bool touches_left = (combined & edge.tes_left) != 0ULL;
+		const bool touches_right = (combined & edge.tes_right) != 0ULL;
+		if (IsOperatorConstrained(edge) && touches_left && touches_right) {
 			return false;
+		}
+		if (touches_left != touches_right) {
+			touched_pending.push_back({edge.join_type != JoinType::INNER, touches_left ? edge.tes_left : edge.tes_right,
+			                           touches_left ? edge.tes_right : edge.tes_left});
+		}
+	}
+
+	for (idx_t a = 0; a < touched_pending.size(); a++) {
+		for (idx_t b = a + 1; b < touched_pending.size(); b++) {
+			if (!touched_pending[a].is_non_inner && !touched_pending[b].is_non_inner) {
+				continue;
+			}
+			const uint64_t side_a = touched_pending[a].touched_side;
+			const uint64_t side_b = touched_pending[b].touched_side;
+			const bool cross_sides =
+			    ((s1 & side_a) != 0ULL && (s2 & side_b) != 0ULL && (s2 & side_a) == 0ULL && (s1 & side_b) == 0ULL) ||
+			    ((s2 & side_a) != 0ULL && (s1 & side_b) != 0ULL && (s1 & side_a) == 0ULL && (s2 & side_b) == 0ULL);
+			if (!cross_sides) {
+				continue;
+			}
+			const uint64_t other_a = touched_pending[a].other_side;
+			const uint64_t other_b = touched_pending[b].other_side;
+			if ((other_a & other_b) != 0ULL) {
+				return false;
+			}
+			for (uint64_t comp : active_components) {
+				if ((comp & other_a) != 0ULL && (comp & other_b) != 0ULL) {
+					return false;
+				}
+			}
 		}
 	}
 	return true;
@@ -734,7 +778,7 @@ DPhypPlanResult SolveGreedy(const DistributedJoinHypergraph &graph, const Distri
 				for (idx_t j = i + 1; j < active_components.size(); j++) {
 					const uint64_t m1 = active_components[i];
 					const uint64_t m2 = active_components[j];
-					if (CrossProductPreservesConstraints(graph, m1, m2)) {
+					if (CrossProductPreservesConstraints(graph, m1, m2, active_components)) {
 						try_pair(i, j, m1, m2, no_edges);
 					}
 				}
@@ -926,11 +970,15 @@ private:
 		if (l_it == dp_table.end() || r_it == dp_table.end()) {
 			return true;
 		}
+		// Bind references before dp_table[combined], which may rehash and invalidate iterators while preserving
+		// std::unordered_map element references.
+		const auto &left_frontier = l_it->second;
+		const auto &right_frontier = r_it->second;
 		const uint64_t combined = left_mask | right_mask;
 		auto &target_frontier = dp_table[combined];
 
-		for (const auto &le : l_it->second) {
-			for (const auto &re : r_it->second) {
+		for (const auto &le : left_frontier) {
+			for (const auto &re : right_frontier) {
 				if (dp_state_transitions >= config.max_dp_pairs) {
 					return false;
 				}
@@ -1175,7 +1223,7 @@ private:
 					for (idx_t j = i + 1; j < components.size(); j++) {
 						const uint64_t m1 = components[i];
 						const uint64_t m2 = components[j];
-						if (CrossProductPreservesConstraints(graph, m1, m2)) {
+						if (CrossProductPreservesConstraints(graph, m1, m2, components)) {
 							consider_pair(i, j, m1, m2, no_edges);
 						}
 					}
@@ -1276,9 +1324,14 @@ unique_ptr<DistributedJoinPlanNode> BuildAndCostSingleNodeOrder(const Distribute
 
 		if (!found) {
 			const vector<uint32_t> no_edges;
+			vector<uint64_t> comp_masks;
+			comp_masks.reserve(comps.size());
+			for (const auto &comp : comps) {
+				comp_masks.push_back(comp.mask);
+			}
 			for (idx_t i = 0; i < comps.size(); i++) {
 				for (idx_t j = i + 1; j < comps.size(); j++) {
-					if (CrossProductPreservesConstraints(graph, comps[i].mask, comps[j].mask)) {
+					if (CrossProductPreservesConstraints(graph, comps[i].mask, comps[j].mask, comp_masks)) {
 						consider(i, j, comps[i].mask, comps[i].rows, comps[j].mask, comps[j].rows, no_edges);
 					}
 				}
@@ -1339,6 +1392,10 @@ bool IsExtractableComparisonJoin(const LogicalOperator &op) {
 	}
 	if ((join.join_type == JoinType::LEFT || join.join_type == JoinType::SEMI || join.join_type == JoinType::ANTI) &&
 	    ContainsRecurringCTERef(*join.children[1])) {
+		return false;
+	}
+	if ((join.join_type == JoinType::RIGHT || join.join_type == JoinType::OUTER) &&
+	    (ContainsRecurringCTERef(*join.children[0]) || ContainsRecurringCTERef(*join.children[1]))) {
 		return false;
 	}
 	switch (join.join_type) {
@@ -1898,27 +1955,32 @@ double DiscountFilteredLeafCardinality(const LogicalOperator &op, double base_ca
 	return base_card;
 }
 
+using ReorderedRegionsMap = unordered_map<const LogicalOperator *, unordered_set<const LogicalOperator *>>;
+
 bool TryReorderRegionSlot(ClientContext &context, unique_ptr<LogicalOperator> &slot,
                           optional_ptr<unique_ptr<LogicalOperator>> parent_slot, idx_t child_idx,
                           const unordered_map<TableIndex, const RelationStats *> &stats_by_table,
-                          const CoreSeam8HookOptions &options, bool &any_reordered);
+                          const CoreSeam8HookOptions &options, bool &any_reordered,
+                          ReorderedRegionsMap &reordered_regions);
 
 void RecurseIntoRebuiltLeaves(ClientContext &context, unique_ptr<LogicalOperator> &cur_slot,
                               const unordered_set<const LogicalOperator *> &leaf_set,
                               const unordered_map<TableIndex, const RelationStats *> &stats_by_table,
-                              const CoreSeam8HookOptions &options, bool &any_reordered) {
+                              const CoreSeam8HookOptions &options, bool &any_reordered,
+                              ReorderedRegionsMap &reordered_regions) {
 	if (leaf_set.find(cur_slot.get()) != leaf_set.end()) {
 		for (idx_t c = 0; c < cur_slot->children.size(); c++) {
 			if (cur_slot->children[c]) {
 				TryReorderRegionSlot(context, cur_slot->children[c], &cur_slot, c, stats_by_table, options,
-				                     any_reordered);
+				                     any_reordered, reordered_regions);
 			}
 		}
 		return;
 	}
 	for (auto &child : cur_slot->children) {
 		if (child) {
-			RecurseIntoRebuiltLeaves(context, child, leaf_set, stats_by_table, options, any_reordered);
+			RecurseIntoRebuiltLeaves(context, child, leaf_set, stats_by_table, options, any_reordered,
+			                         reordered_regions);
 		}
 	}
 }
@@ -1926,11 +1988,13 @@ void RecurseIntoRebuiltLeaves(ClientContext &context, unique_ptr<LogicalOperator
 bool TryReorderRegionSlot(ClientContext &context, unique_ptr<LogicalOperator> &slot,
                           optional_ptr<unique_ptr<LogicalOperator>> parent_slot, idx_t child_idx,
                           const unordered_map<TableIndex, const RelationStats *> &stats_by_table,
-                          const CoreSeam8HookOptions &options, bool &any_reordered) {
+                          const CoreSeam8HookOptions &options, bool &any_reordered,
+                          ReorderedRegionsMap &reordered_regions) {
 	auto recurse_children = [&]() {
 		for (idx_t i = 0; i < slot->children.size(); i++) {
 			if (slot->children[i]) {
-				TryReorderRegionSlot(context, slot->children[i], &slot, i, stats_by_table, options, any_reordered);
+				TryReorderRegionSlot(context, slot->children[i], &slot, i, stats_by_table, options, any_reordered,
+				                     reordered_regions);
 			}
 		}
 	};
@@ -2229,11 +2293,302 @@ bool TryReorderRegionSlot(ClientContext &context, unique_ptr<LogicalOperator> &s
 		ColumnBindingRewrite::ApplyToChild(*parent_slot, child_idx, std::move(old_bindings), BindingReplacementGraph());
 	}
 	any_reordered = true;
+	reordered_regions[slot.get()] = leaf_ptr_set;
 	if (options.on_plan_accepted) {
 		options.on_plan_accepted(dphyp_result);
 	}
-	RecurseIntoRebuiltLeaves(context, slot, leaf_ptr_set, stats_by_table, options, any_reordered);
+	RecurseIntoRebuiltLeaves(context, slot, leaf_ptr_set, stats_by_table, options, any_reordered, reordered_regions);
 	return true;
+}
+
+// Context propagated to DuckDB's native JoinOrderOptimizer when optimizing declined sibling/parent regions so
+// nested CTE references and DelimGets retain valid statistics.
+struct NativeFallbackEnv {
+	unordered_map<TableIndex, RelationStats> materialized_cte_stats;
+	unordered_set<TableIndex> recursive_cte_indexes;
+	optional<RelationStats> delim_scan_stats;
+};
+
+bool SubtreeContainsReorderedRegion(const LogicalOperator &op, const ReorderedRegionsMap &reordered_regions) {
+	if (reordered_regions.find(&op) != reordered_regions.end()) {
+		return true;
+	}
+	for (const auto &child : op.children) {
+		if (child && SubtreeContainsReorderedRegion(*child, reordered_regions)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool SubtreeHasJoinOrCrossProduct(const LogicalOperator &op) {
+	switch (op.type) {
+	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+	case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
+	case LogicalOperatorType::LOGICAL_DELIM_JOIN:
+	case LogicalOperatorType::LOGICAL_ANY_JOIN:
+	case LogicalOperatorType::LOGICAL_ASOF_JOIN:
+		return true;
+	default:
+		break;
+	}
+	for (const auto &child : op.children) {
+		if (child && SubtreeHasJoinOrCrossProduct(*child)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool IsNativeReorderableSkeletonOp(const LogicalOperator &op) {
+	if (op.type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT) {
+		return true;
+	}
+	if (op.type == LogicalOperatorType::LOGICAL_FILTER) {
+		for (const auto &expr : op.expressions) {
+			if (expr && expr->IsVolatile()) {
+				return false;
+			}
+		}
+		return true;
+	}
+	if (op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+		const auto &join = op.Cast<LogicalComparisonJoin>();
+		if (join.HasProjectionMap()) {
+			return false;
+		}
+		return join.join_type == JoinType::INNER || join.join_type == JoinType::LEFT ||
+		       join.join_type == JoinType::SEMI || join.join_type == JoinType::ANTI;
+	}
+	return false;
+}
+
+void RestoreSavedBoundaries(unique_ptr<LogicalOperator> &cur_slot,
+                            unordered_map<const LogicalOperator *, unique_ptr<LogicalOperator>> &saved,
+                            idx_t &restored_count) {
+	if (!cur_slot) {
+		return;
+	}
+	auto it = saved.find(cur_slot.get());
+	if (it != saved.end() && it->second) {
+		if (cur_slot->has_estimated_cardinality) {
+			it->second->SetEstimatedCardinality(cur_slot->estimated_cardinality);
+		}
+		cur_slot = std::move(it->second);
+		restored_count++;
+		return;
+	}
+	for (auto &child : cur_slot->children) {
+		if (child) {
+			RestoreSavedBoundaries(child, saved, restored_count);
+		}
+	}
+}
+
+void RunNativeJoinOrderOnSlot(
+    ClientContext &context, unique_ptr<LogicalOperator> &slot, optional_ptr<unique_ptr<LogicalOperator>> parent_slot,
+    idx_t child_idx, const NativeFallbackEnv &env,
+    unordered_map<const LogicalOperator *, unique_ptr<LogicalOperator>> *saved_boundaries = nullptr) {
+	auto old_bindings = slot->GetColumnBindings();
+	auto backup = slot->Copy(context);
+	try {
+		JoinOrderOptimizer native_opt(context);
+		for (const auto &kv : env.materialized_cte_stats) {
+			native_opt.AddMaterializedCTEStats(kv.first, RelationStats(kv.second));
+		}
+		native_opt.recursive_cte_indexes = env.recursive_cte_indexes;
+		RelationStats local_delim_stats;
+		if (env.delim_scan_stats.has_value()) {
+			local_delim_stats = *env.delim_scan_stats;
+			native_opt.AddDelimScanStats(local_delim_stats);
+		}
+		auto optimized = native_opt.Optimize(std::move(slot));
+		if (!optimized || (!parent_slot && optimized->GetColumnBindings() != old_bindings)) {
+			slot = std::move(backup);
+			return;
+		}
+		if (saved_boundaries && !saved_boundaries->empty()) {
+			idx_t restored_count = 0;
+			RestoreSavedBoundaries(optimized, *saved_boundaries, restored_count);
+			if (restored_count != saved_boundaries->size()) {
+				slot = std::move(backup);
+				return;
+			}
+		}
+		slot = std::move(optimized);
+		if (parent_slot) {
+			ColumnBindingRewrite::ApplyToChild(*parent_slot, child_idx, std::move(old_bindings),
+			                                   BindingReplacementGraph());
+		}
+	} catch (const std::exception &) {
+		slot = std::move(backup);
+	}
+}
+
+void ComputeReadOnlySubtreeStats(ClientContext &context, LogicalOperator &op, const NativeFallbackEnv &env,
+                                 RelationStats &out_stats) {
+	try {
+		auto copy = op.Copy(context);
+		JoinOrderOptimizer stats_opt(context);
+		for (const auto &kv : env.materialized_cte_stats) {
+			stats_opt.AddMaterializedCTEStats(kv.first, RelationStats(kv.second));
+		}
+		stats_opt.recursive_cte_indexes = env.recursive_cte_indexes;
+		RelationStats local_delim_stats;
+		if (env.delim_scan_stats.has_value()) {
+			local_delim_stats = *env.delim_scan_stats;
+			stats_opt.AddDelimScanStats(local_delim_stats);
+		}
+		(void)stats_opt.Optimize(std::move(copy), &out_stats);
+	} catch (const std::exception &) {
+		out_stats = RelationStats();
+	}
+}
+
+void OptimizeDeclinedSubtreesWithNativeJoinOrder(ClientContext &context, unique_ptr<LogicalOperator> &slot,
+                                                 optional_ptr<unique_ptr<LogicalOperator>> parent_slot, idx_t child_idx,
+                                                 const ReorderedRegionsMap &reordered_regions,
+                                                 const NativeFallbackEnv &env);
+
+void WalkReorderedBackboneToLeaves(ClientContext &context, unique_ptr<LogicalOperator> &cur_slot,
+                                   optional_ptr<unique_ptr<LogicalOperator>> parent_slot, idx_t child_idx,
+                                   const unordered_set<const LogicalOperator *> &leaf_set,
+                                   const ReorderedRegionsMap &reordered_regions, const NativeFallbackEnv &env) {
+	if (!cur_slot) {
+		return;
+	}
+	if (leaf_set.find(cur_slot.get()) != leaf_set.end()) {
+		OptimizeDeclinedSubtreesWithNativeJoinOrder(context, cur_slot, parent_slot, child_idx, reordered_regions, env);
+		return;
+	}
+	for (idx_t c = 0; c < cur_slot->children.size(); c++) {
+		if (cur_slot->children[c]) {
+			WalkReorderedBackboneToLeaves(context, cur_slot->children[c], &cur_slot, c, leaf_set, reordered_regions,
+			                              env);
+		}
+	}
+}
+
+void InspectDeclinedRegionSkeleton(const LogicalOperator &op, const ReorderedRegionsMap &reordered_regions,
+                                   bool &saw_join, bool &hit_direct_reordered) {
+	if (reordered_regions.find(&op) != reordered_regions.end()) {
+		hit_direct_reordered = true;
+		return;
+	}
+	if (!IsNativeReorderableSkeletonOp(op)) {
+		return;
+	}
+	if (op.type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT ||
+	    op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+		saw_join = true;
+	}
+	for (const auto &child : op.children) {
+		if (child) {
+			InspectDeclinedRegionSkeleton(*child, reordered_regions, saw_join, hit_direct_reordered);
+		}
+	}
+}
+
+void OptimizeAndSaveSkeletonBoundaries(ClientContext &context, unique_ptr<LogicalOperator> &cur_slot,
+                                       optional_ptr<unique_ptr<LogicalOperator>> parent_slot, idx_t child_idx,
+                                       const ReorderedRegionsMap &reordered_regions, const NativeFallbackEnv &env,
+                                       unordered_map<const LogicalOperator *, unique_ptr<LogicalOperator>> &saved) {
+	if (!cur_slot) {
+		return;
+	}
+	if (!IsNativeReorderableSkeletonOp(*cur_slot)) {
+		OptimizeDeclinedSubtreesWithNativeJoinOrder(context, cur_slot, parent_slot, child_idx, reordered_regions, env);
+		if (cur_slot && SubtreeContainsReorderedRegion(*cur_slot, reordered_regions)) {
+			saved[cur_slot.get()] = cur_slot->Copy(context);
+		}
+		return;
+	}
+	for (idx_t c = 0; c < cur_slot->children.size(); c++) {
+		if (cur_slot->children[c]) {
+			OptimizeAndSaveSkeletonBoundaries(context, cur_slot->children[c], &cur_slot, c, reordered_regions, env,
+			                                  saved);
+		}
+	}
+}
+
+void OptimizeDeclinedSubtreesWithNativeJoinOrder(ClientContext &context, unique_ptr<LogicalOperator> &slot,
+                                                 optional_ptr<unique_ptr<LogicalOperator>> parent_slot, idx_t child_idx,
+                                                 const ReorderedRegionsMap &reordered_regions,
+                                                 const NativeFallbackEnv &env) {
+	if (!slot) {
+		return;
+	}
+	if (!SubtreeContainsReorderedRegion(*slot, reordered_regions)) {
+		if (SubtreeHasJoinOrCrossProduct(*slot)) {
+			RunNativeJoinOrderOnSlot(context, slot, parent_slot, child_idx, env);
+		}
+		return;
+	}
+
+	const auto reg_it = reordered_regions.find(slot.get());
+	if (reg_it != reordered_regions.end()) {
+		// Preserve DPhyp's reordered join tree; recurse only into its opaque leaf subtrees.
+		WalkReorderedBackboneToLeaves(context, slot, parent_slot, child_idx, reg_it->second, reordered_regions, env);
+		return;
+	}
+
+	if ((slot->type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE ||
+	     slot->type == LogicalOperatorType::LOGICAL_RECURSIVE_CTE) &&
+	    slot->children.size() >= 2) {
+		OptimizeDeclinedSubtreesWithNativeJoinOrder(context, slot->children[0], &slot, 0, reordered_regions, env);
+		RelationStats lhs_stats;
+		ComputeReadOnlySubtreeStats(context, *slot->children[0], env, lhs_stats);
+		NativeFallbackEnv rhs_env = env;
+		const auto cte_index = slot->Cast<LogicalCTE>().table_index;
+		rhs_env.materialized_cte_stats[cte_index] = std::move(lhs_stats);
+		if (slot->type == LogicalOperatorType::LOGICAL_RECURSIVE_CTE) {
+			rhs_env.recursive_cte_indexes.insert(cte_index);
+		}
+		OptimizeDeclinedSubtreesWithNativeJoinOrder(context, slot->children[1], &slot, 1, reordered_regions, rhs_env);
+		return;
+	}
+
+	if (slot->type == LogicalOperatorType::LOGICAL_DELIM_JOIN && slot->children.size() >= 2) {
+		OptimizeDeclinedSubtreesWithNativeJoinOrder(context, slot->children[0], &slot, 0, reordered_regions, env);
+		RelationStats lhs_stats;
+		ComputeReadOnlySubtreeStats(context, *slot->children[0], env, lhs_stats);
+		NativeFallbackEnv rhs_env = env;
+		if (lhs_stats.stats_initialized) {
+			const auto &delim_join = slot->Cast<LogicalComparisonJoin>();
+			auto dummy_aggr = make_uniq<LogicalAggregate>(TableIndex(DConstants::INVALID_INDEX - 1), TableIndex(),
+			                                              vector<unique_ptr<Expression>>());
+			dummy_aggr->grouping_sets.emplace_back();
+			for (const auto &delim_col : delim_join.duplicate_eliminated_columns) {
+				dummy_aggr->grouping_sets.back().insert(ProjectionIndex(dummy_aggr->groups.size()));
+				dummy_aggr->groups.push_back(delim_col->Copy());
+			}
+			auto lhs_delim_stats = RelationStatisticsHelper::ExtractAggregationStats(*dummy_aggr, lhs_stats, context);
+			if (lhs_delim_stats) {
+				rhs_env.delim_scan_stats = std::move(*lhs_delim_stats);
+			}
+		}
+		OptimizeDeclinedSubtreesWithNativeJoinOrder(context, slot->children[1], &slot, 1, reordered_regions, rhs_env);
+		return;
+	}
+
+	if (IsNativeReorderableSkeletonOp(*slot)) {
+		bool saw_join = false;
+		bool hit_direct_reordered = false;
+		InspectDeclinedRegionSkeleton(*slot, reordered_regions, saw_join, hit_direct_reordered);
+		if (saw_join && !hit_direct_reordered) {
+			unordered_map<const LogicalOperator *, unique_ptr<LogicalOperator>> saved_boundaries;
+			OptimizeAndSaveSkeletonBoundaries(context, slot, parent_slot, child_idx, reordered_regions, env,
+			                                  saved_boundaries);
+			RunNativeJoinOrderOnSlot(context, slot, parent_slot, child_idx, env, &saved_boundaries);
+			return;
+		}
+	}
+
+	for (idx_t c = 0; c < slot->children.size(); c++) {
+		if (slot->children[c]) {
+			OptimizeDeclinedSubtreesWithNativeJoinOrder(context, slot->children[c], &slot, c, reordered_regions, env);
+		}
+	}
 }
 
 } // namespace
@@ -2452,6 +2807,32 @@ bool DistributedJoinHypergraph::IsConnectedSubset(uint64_t mask) const {
 		for (const auto &edge : hyperedges) {
 			const uint64_t full = edge.tes_left | edge.tes_right;
 			if ((full & mask) != full) {
+				continue;
+			}
+			if (IsUnconstrainedInnerHyperedge(edge)) {
+				// Pure-INNER multi-relation hyperedge connects two components iff together they cover all referenced
+				// relations (matching CanReorderEdge and binary-join DPhyp connectivity).
+				uint32_t first_comp = num_components;
+				uint32_t second_comp = num_components;
+				uint32_t intersecting_count = 0;
+				for (uint32_t c = 0; c < num_components; c++) {
+					if ((components[c] & full) != 0ULL) {
+						intersecting_count++;
+						if (intersecting_count == 1) {
+							first_comp = c;
+						} else if (intersecting_count == 2) {
+							second_comp = c;
+						} else {
+							break;
+						}
+					}
+				}
+				if (intersecting_count == 2) {
+					components[first_comp] |= components[second_comp];
+					components[second_comp] = components[--num_components];
+					merged = true;
+					break;
+				}
 				continue;
 			}
 			uint32_t left_comp = num_components;
@@ -2723,10 +3104,17 @@ join_order_replacement_hook_t BuildCoreSeam8JoinOrderHook(CoreSeam8HookOptions o
 				dst_ex.allow_unsupported_sql = src_ex.allow_unsupported_sql;
 			}
 			bool any_reordered = false;
-			TryReorderRegionSlot(context, plan_copy, nullptr, 0, stats_by_table, effective_options, any_reordered);
+			ReorderedRegionsMap reordered_regions;
+			TryReorderRegionSlot(context, plan_copy, nullptr, 0, stats_by_table, effective_options, any_reordered,
+			                     reordered_regions);
 			if (!any_reordered) {
 				return JoinOrderReplacementResult::Decline();
 			}
+
+			// Returning Accept() causes DuckDB Core to skip native JoinOrderOptimizer for the entire query;
+			// optimize every declined sibling/parent region natively while preserving all DPhyp-reordered regions.
+			OptimizeDeclinedSubtreesWithNativeJoinOrder(context, plan_copy, nullptr, 0, reordered_regions,
+			                                            NativeFallbackEnv {});
 
 			plan_copy->ResolveOperatorTypes();
 			return JoinOrderReplacementResult::Accept(std::move(plan_copy));

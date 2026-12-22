@@ -2,12 +2,14 @@
 
 #include "duckdb/common/atomic.hpp"
 #include "duckdb/common/enums/pipeline_dependency_mode.hpp"
+#include "duckdb/common/pair.hpp"
 #include "duckdb/common/shared_ptr.hpp"
 #include "duckdb/common/string.hpp"
 #include "duckdb/common/typedefs.hpp"
 #include "duckdb/common/types.hpp"
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/common/unordered_map.hpp"
+#include "duckdb/common/unordered_set.hpp"
 #include "duckdb/common/vector.hpp"
 #include "duckdb/execution/executor.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -15,6 +17,7 @@
 #include "duckdb/parallel/pipeline_graph_view.hpp"
 
 #include <condition_variable>
+#include <deque>
 #include <functional>
 #include <mutex>
 
@@ -46,8 +49,17 @@ struct QueryRuntimeRecord {
 // Thread-safe registry tracking active Coordinator and Worker queries within a DatabaseInstance.
 class QueryRegistry {
 public:
+	static constexpr idx_t DEFAULT_MAX_TERMINAL_RECORDS = 1024;
+
+	explicit QueryRegistry(idx_t max_terminal_records = DEFAULT_MAX_TERMINAL_RECORDS);
+
 	void RegisterQuery(QueryRuntimeRecord record);
+
+	// Mutates the record for `query_id` under the registry lock.
+	// Non-reentrancy contract: `updater` runs while holding the internal mutex and MUST NOT call back into
+	// `QueryRegistry` methods. Attempting to mutate `record.query_id` is rejected to preserve key immutability.
 	void UpdateQuery(const string &query_id, const std::function<void(QueryRuntimeRecord &)> &updater);
+
 	void FinishQuery(const string &query_id, const string &terminal_state, const string &primary_error = "");
 
 	// Idempotent cancellation for active queries: returns true on the first transition to CANCELLING
@@ -55,8 +67,16 @@ public:
 	// Throws INVALID_ARGUMENT if `query_id` is unknown or already finished (Design Doc 12 section 8.2).
 	bool CancelQuery(const string &query_id);
 
+	// Atomically transitions a non-terminal, non-cancelling query to CANCELLING with `error_message` and
+	// invokes its `cancel_callback` once outside the lock. Returns false without mutating `primary_error`
+	// or throwing if `query_id` is already CANCELLING, terminal (FINISHED/FAILED), or unknown.
+	bool TryMarkOwnerLossAndCancel(const string &query_id, const string &error_message);
+
 	// Returns a deterministic snapshot of all non-terminal queries sorted by (started_at_ms, query_id).
 	vector<QueryRuntimeRecord> SnapshotActiveQueries() const;
+
+	// Total records currently retained (active + bounded terminal history).
+	idx_t TotalRecordCount() const;
 
 	// Merges DuckDB max_execution_time_ms (0 = unlimited) with duckskein_max_query_duration_ms (> 0),
 	// returning the earlier finite deadline in milliseconds using saturating arithmetic (Design Doc 09 section 7.2).
@@ -64,8 +84,14 @@ public:
 	                                           uint64_t duckskein_max_query_duration_ms);
 
 private:
+	void EvictTerminalRecordsLocked();
+
+private:
+	const idx_t max_terminal_records;
 	mutable std::mutex mutex;
 	unordered_map<string, QueryRuntimeRecord> records;
+	unordered_set<string> active_ids;
+	std::deque<string> terminal_order;
 };
 
 //===--------------------------------------------------------------------===//
@@ -102,7 +128,10 @@ struct WorkerPlanExecutionResult {
 // `QueryScopeSet`, and executes via Core Seams #1, #2, #4, and #5 with zero re-planning (DSK-START-001/004).
 class WorkerQueryDriverPool {
 public:
-	explicit WorkerQueryDriverPool(uint64_t max_active_queries, uint64_t admission_wait_ms = 0);
+	static constexpr idx_t DEFAULT_MAX_CACHED_COMPLETED = 256;
+
+	explicit WorkerQueryDriverPool(uint64_t max_active_queries, uint64_t admission_wait_ms = 0,
+	                               idx_t max_cached_completed = DEFAULT_MAX_CACHED_COMPLETED);
 
 	// Coordinator/validation helper: restores the serialized plan and stops at OnPipelinesBuilt
 	// (zero scheduled tasks) to compute the canonical 64-hex PipelineGraphView digest.
@@ -115,27 +144,37 @@ public:
 	                  const vector<data_t> &physical_plan_bytes, const PhysicalPlanStartMetadata &metadata,
 	                  const string &expected_pipeline_graph_digest, bool force_saturation = true);
 
+	// Removes a completed deduplication entry for `(query_id, worker_session_id)`. Returns false if missing or active.
+	bool EvictExecution(const string &query_id, const string &worker_session_id);
+
 	uint64_t MaxActiveQueries() const;
 	uint64_t ActiveQueries() const;
 	uint64_t QueuedWaiters() const;
+	uint64_t DuplicateWaiters() const;
 	uint64_t TotalExecutorsCreated() const;
+	idx_t CachedExecutionCount() const;
 	bool HasPublishedScope(const string &query_id, const string &worker_session_id) const;
 
 private:
 	struct ExecutionEntry;
 
 	static string MakeExecutionKey(const string &query_id, const string &worker_session_id);
+	void RecordCompletedEntryLocked(const string &exec_key, const shared_ptr<ExecutionEntry> &entry);
 
 private:
 	const uint64_t max_active_queries;
 	const uint64_t admission_wait_ms;
+	const idx_t max_cached_completed;
 
 	mutable std::mutex pool_mutex;
 	std::condition_variable admission_cv;
 	uint64_t active_queries = 0;
 	uint64_t queued_waiters = 0;
+	atomic<uint64_t> duplicate_waiters {0};
 	atomic<uint64_t> total_executors_created {0};
 	unordered_map<string, shared_ptr<ExecutionEntry>> executions;
+	std::deque<pair<string, weak_ptr<ExecutionEntry>>> completed_order;
+	idx_t completed_cached_count = 0;
 	unordered_map<string, QueryScopeSet> active_scopes;
 };
 
@@ -153,6 +192,10 @@ class QueryCompletionLatch {
 public:
 	void SetCancelCallback(RaceBranch branch, std::function<void()> callback);
 	void SetStateChangeCallback(std::function<void()> callback);
+
+	// Atomically checks that state is PENDING under `callback_mutex` and registers `cancel_cb` for the
+	// distributed branch. Returns false without invoking `cancel_cb` if a winner or cancellation was already decided.
+	bool TryArmDistributedBranch(std::function<void()> cancel_cb);
 
 	// Atomically claims PENDING -> LOCAL_WON or DISTRIBUTED_WON; triggers loser cancellation outside the lock.
 	bool TryClaimWinner(RaceBranch branch);

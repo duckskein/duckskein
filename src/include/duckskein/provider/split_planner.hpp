@@ -15,6 +15,8 @@ namespace duckskein {
 // File-count threshold above which SplitPlanner emits O(W) byte-ordered FilenameRangeSlice descriptors (design doc 10
 // section 6.3).
 static constexpr idx_t FILENAME_RANGE_THRESHOLD = 1024ULL;
+// Upper bound on per-file row groups accepted during deterministic split enumeration (prevents OOM & INVALID_INDEX).
+static constexpr uint64_t MAX_SPLIT_ROW_GROUPS_PER_FILE = 1000000ULL;
 
 // Immutable snapshot binding frozen on the Coordinator for a distributed scan (design doc 10 section 5).
 struct ReadViewToken {

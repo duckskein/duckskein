@@ -162,8 +162,12 @@ public:
 	static string BuildStagingDirectory(const string &normalized_target, const string &write_request_id);
 	static string BuildReceiptPath(const string &normalized_target, const string &write_request_id);
 
+	// Configures the bounded timeout (in milliseconds) for acquiring the cross-process directory commit lockfile.
+	void SetCommitLockTimeoutMs(uint64_t timeout_ms);
+
 private:
 	CopyOverwriteMode overwrite_mode;
+	uint64_t commit_lock_timeout_ms = 10000ULL;
 };
 
 // Immutable storage coordinates for a LakehouseManifestCommitAdapter table.
@@ -215,6 +219,9 @@ public:
 	// Injects a one-shot commit fault mode for tri-state commit and UNKNOWN resolution verification.
 	void SetNextCommitFaultMode(LakehouseCommitFaultMode mode);
 
+	// Configures the bounded timeout (in milliseconds) for acquiring the cross-process manifest commit lockfile.
+	void SetCommitLockTimeoutMs(uint64_t timeout_ms);
+
 	// Translates a ParallelWriteCommitResult into Core Seam #13 CommitOutcome (COMMITTED / NOT_COMMITTED / UNKNOWN).
 	static CommitOutcome ToCoreSeam13Outcome(const ParallelWriteCommitResult &result);
 
@@ -231,6 +238,7 @@ private:
 		mutable mutex lock;
 		uint64_t current_version = 0;
 		uint64_t expected_base_version = NumericLimits<uint64_t>::Maximum();
+		uint64_t commit_lock_timeout_ms = 10000ULL;
 		LakehouseCommitFaultMode next_fault_mode = LakehouseCommitFaultMode::NONE;
 		vector<LakehouseSnapshot> snapshots;
 		unordered_map<string, LakehouseSnapshot> receipts_by_request_id;

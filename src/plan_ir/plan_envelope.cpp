@@ -1,12 +1,15 @@
 #include "duckskein/plan_ir/plan_envelope.hpp"
 
 #include "duckdb/common/enum_util.hpp"
+#include "duckdb/common/enums/database_modification_type.hpp"
 #include "duckdb/common/enums/order_type.hpp"
 #include "duckdb/common/enums/pipeline_dependency_mode.hpp"
 #include "duckdb/common/enums/set_scope.hpp"
+#include "duckdb/common/identifier.hpp"
 #include "duckdb/common/serializer/binary_deserializer.hpp"
 #include "duckdb/common/serializer/binary_serializer.hpp"
 #include "duckdb/common/serializer/memory_stream.hpp"
+#include "duckdb/common/serializer/read_stream.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/unordered_set.hpp"
 #include "duckdb/execution/physical_operator.hpp"
@@ -14,6 +17,7 @@
 #include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/client_context_state.hpp"
+#include "duckdb/main/config.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/settings.hpp"
 #include "duckdb/parallel/pipeline_graph_view.hpp"
@@ -36,9 +40,49 @@ static constexpr const char *VALIDATION_CHECKPOINT_KEY = "duckskein_validation_c
 // Hard decode guards preventing untrusted lengths from causing runaway allocations.
 static constexpr idx_t MAX_DECODE_VECTOR_ENTRIES = 1ULL << 16;
 
+static constexpr uint64_t VALID_MODIFICATION_TYPE_MASK =
+    DatabaseModificationType::INSERT_DATA | DatabaseModificationType::DELETE_DATA |
+    DatabaseModificationType::UPDATE_DATA | DatabaseModificationType::ALTER_TABLE |
+    DatabaseModificationType::CREATE_CATALOG_ENTRY | DatabaseModificationType::DROP_CATALOG_ENTRY |
+    DatabaseModificationType::SEQUENCE | DatabaseModificationType::CREATE_INDEX;
+
+// Zero-copy read-only ReadStream over an existing immutable byte buffer.
+class ConstBytesReadStream final : public ReadStream {
+public:
+	ConstBytesReadStream(const_data_ptr_t data_p, idx_t size_p) : data(data_p), size(size_p), position(0) {
+	}
+
+	void ReadData(data_ptr_t buffer, idx_t read_size) override {
+		ReadData(QueryContext(), buffer, read_size);
+	}
+
+	void ReadData(QueryContext, data_ptr_t buffer, idx_t read_size) override {
+		if (read_size > size - position) {
+			throw SerializationException("Failed to deserialize: not enough data in buffer to fulfill read request");
+		}
+		if (read_size > 0) {
+			std::memcpy(buffer, data + position, read_size);
+			position += read_size;
+		}
+	}
+
+	idx_t GetPosition() const {
+		return position;
+	}
+
+private:
+	const_data_ptr_t data;
+	idx_t size;
+	idx_t position;
+};
+
 // Bounded little-endian binary writer shared by canonical digest generation and wire encoding.
 class ByteWriter {
 public:
+	void Reserve(idx_t capacity) {
+		buffer.reserve(capacity);
+	}
+
 	void WriteU8(uint8_t value) {
 		buffer.push_back(static_cast<data_t>(value));
 	}
@@ -99,6 +143,54 @@ private:
 	vector<data_t> buffer;
 };
 
+// Zero-allocation wire-size counter sharing exact framing logic with ByteWriter.
+class ByteSizeCounter {
+public:
+	void WriteU8(uint8_t) {
+		total_size += 1;
+	}
+
+	void WriteBool(bool) {
+		total_size += 1;
+	}
+
+	void WriteU32(uint32_t) {
+		total_size += 4;
+	}
+
+	void WriteU64(uint64_t) {
+		total_size += 8;
+	}
+
+	void WriteRaw(const void *, idx_t len) {
+		total_size += len;
+	}
+
+	void WriteBytes(const vector<data_t> &bytes) {
+		total_size += sizeof(uint64_t) + bytes.size();
+	}
+
+	void WriteString(const string &value) {
+		total_size += sizeof(uint64_t) + value.size();
+	}
+
+	void WriteLogicalType(const LogicalType &type) {
+		MemoryStream stream;
+		BinarySerializer serializer(stream);
+		serializer.Begin();
+		type.Serialize(serializer);
+		serializer.End();
+		total_size += sizeof(uint64_t) + stream.GetPosition();
+	}
+
+	idx_t Size() const {
+		return total_size;
+	}
+
+private:
+	idx_t total_size = 0;
+};
+
 // Bounds-checked little-endian binary reader for PlanEnvelope wire frames.
 class ByteReader {
 public:
@@ -143,13 +235,16 @@ public:
 		return value;
 	}
 
-	idx_t ReadCount(const char *field_name) {
+	idx_t ReadCount(const char *field_name, idx_t min_bytes_per_entry = 1) {
 		const uint64_t count = ReadU64(field_name);
 		if (count > MAX_DECODE_VECTOR_ENTRIES) {
 			ThrowDuckSkeinError(
 			    DuckSkeinErrorClass::STRICT_DESERIALIZATION_REJECTED, "CORRUPT_ENVELOPE",
 			    StringUtil::Format("entry count %llu exceeds decode limit for field '%s'", count, field_name));
 		}
+		const uint64_t effective_min = min_bytes_per_entry == 0 ? 1ULL : static_cast<uint64_t>(min_bytes_per_entry);
+		// Verify wire bytes can hold `count` entries before callers reserve vector storage.
+		RequireBytes(count * effective_min, field_name);
 		return static_cast<idx_t>(count);
 	}
 
@@ -171,12 +266,14 @@ public:
 	}
 
 	LogicalType ReadLogicalType(const char *field_name) {
-		auto encoded = ReadBytes(field_name);
-		if (encoded.empty()) {
+		const uint64_t len = ReadU64(field_name);
+		RequireBytes(len, field_name);
+		if (len == 0) {
 			ThrowDuckSkeinError(DuckSkeinErrorClass::STRICT_DESERIALIZATION_REJECTED, "CORRUPT_ENVELOPE",
 			                    StringUtil::Format("empty LogicalType payload for field '%s'", field_name));
 		}
-		MemoryStream stream(encoded.data(), encoded.size());
+		ConstBytesReadStream stream(data.data() + offset, static_cast<idx_t>(len));
+		offset += static_cast<idx_t>(len);
 		LogicalType result;
 		try {
 			BinaryDeserializer deserializer(stream);
@@ -188,7 +285,7 @@ public:
 			    DuckSkeinErrorClass::STRICT_DESERIALIZATION_REJECTED, "CORRUPT_ENVELOPE",
 			    StringUtil::Format("failed to decode LogicalType field '%s': %s", field_name, ex.what()));
 		}
-		if (stream.GetPosition() != encoded.size()) {
+		if (stream.GetPosition() != static_cast<idx_t>(len)) {
 			ThrowDuckSkeinError(DuckSkeinErrorClass::STRICT_DESERIALIZATION_REJECTED, "CORRUPT_ENVELOPE",
 			                    StringUtil::Format("trailing bytes in LogicalType field '%s'", field_name));
 		}
@@ -224,7 +321,47 @@ static vector<string> NormalizeCapabilities(const vector<string> &caps) {
 	return normalized;
 }
 
-static void WritePlanMetadataCanonical(ByteWriter &writer, const PhysicalPlanStartMetadata &metadata) {
+static uint64_t EncodeModificationType(DatabaseModificationType mods) {
+	uint64_t mask = 0;
+	if (mods.InsertData()) {
+		mask |= DatabaseModificationType::INSERT_DATA;
+	}
+	if (mods.DeleteData()) {
+		mask |= DatabaseModificationType::DELETE_DATA;
+	}
+	if (mods.UpdateData()) {
+		mask |= DatabaseModificationType::UPDATE_DATA;
+	}
+	if (mods.AlterTable()) {
+		mask |= DatabaseModificationType::ALTER_TABLE;
+	}
+	if (mods.CreateCatalogEntry()) {
+		mask |= DatabaseModificationType::CREATE_CATALOG_ENTRY;
+	}
+	if (mods.DropCatalogEntry()) {
+		mask |= DatabaseModificationType::DROP_CATALOG_ENTRY;
+	}
+	if (mods.Sequence()) {
+		mask |= DatabaseModificationType::SEQUENCE;
+	}
+	if (mods.CreateIndex()) {
+		mask |= DatabaseModificationType::CREATE_INDEX;
+	}
+	return mask;
+}
+
+template <class WRITER>
+static void WriteCatalogIdentity(WRITER &writer, const StatementProperties::CatalogIdentity &identity) {
+	writer.WriteU64(static_cast<uint64_t>(identity.catalog_oid));
+	const bool has_version = identity.catalog_version.IsValid();
+	writer.WriteBool(has_version);
+	if (has_version) {
+		writer.WriteU64(static_cast<uint64_t>(identity.catalog_version.GetIndex()));
+	}
+}
+
+template <class WRITER>
+static void WritePlanMetadataCanonical(WRITER &writer, const PhysicalPlanStartMetadata &metadata) {
 	writer.WriteString(metadata.query_label);
 	writer.WriteU8(static_cast<uint8_t>(metadata.statement_type));
 	writer.WriteBool(metadata.properties.requires_valid_transaction);
@@ -232,6 +369,47 @@ static void WritePlanMetadataCanonical(ByteWriter &writer, const PhysicalPlanSta
 	writer.WriteU8(static_cast<uint8_t>(metadata.properties.return_type));
 	writer.WriteU64(static_cast<uint64_t>(metadata.properties.parameter_count));
 	writer.WriteBool(metadata.properties.always_require_rebind);
+
+	// Sort database maps deterministically so checksums and wire frames are canonical across hash-table orderings.
+	vector<pair<string, StatementProperties::CatalogIdentity>> sorted_reads;
+	sorted_reads.reserve(metadata.properties.read_databases.size());
+	for (const auto &entry : metadata.properties.read_databases) {
+		sorted_reads.emplace_back(entry.first.GetIdentifierName(), entry.second);
+	}
+	std::sort(sorted_reads.begin(), sorted_reads.end(), [](const auto &lhs, const auto &rhs) {
+		const auto lhs_lower = StringUtil::Lower(lhs.first);
+		const auto rhs_lower = StringUtil::Lower(rhs.first);
+		if (lhs_lower != rhs_lower) {
+			return lhs_lower < rhs_lower;
+		}
+		return lhs.first < rhs.first;
+	});
+	writer.WriteU64(static_cast<uint64_t>(sorted_reads.size()));
+	for (const auto &entry : sorted_reads) {
+		writer.WriteString(entry.first);
+		WriteCatalogIdentity(writer, entry.second);
+	}
+
+	vector<pair<string, StatementProperties::ModificationInfo>> sorted_mods;
+	sorted_mods.reserve(metadata.properties.modified_databases.size());
+	for (const auto &entry : metadata.properties.modified_databases) {
+		sorted_mods.emplace_back(entry.first.GetIdentifierName(), entry.second);
+	}
+	std::sort(sorted_mods.begin(), sorted_mods.end(), [](const auto &lhs, const auto &rhs) {
+		const auto lhs_lower = StringUtil::Lower(lhs.first);
+		const auto rhs_lower = StringUtil::Lower(rhs.first);
+		if (lhs_lower != rhs_lower) {
+			return lhs_lower < rhs_lower;
+		}
+		return lhs.first < rhs.first;
+	});
+	writer.WriteU64(static_cast<uint64_t>(sorted_mods.size()));
+	for (const auto &entry : sorted_mods) {
+		writer.WriteString(entry.first);
+		WriteCatalogIdentity(writer, entry.second.identity);
+		writer.WriteU64(EncodeModificationType(entry.second.modifications));
+	}
+
 	writer.WriteU64(static_cast<uint64_t>(metadata.names.size()));
 	for (const auto &name : metadata.names) {
 		writer.WriteString(name);
@@ -241,6 +419,72 @@ static void WritePlanMetadataCanonical(ByteWriter &writer, const PhysicalPlanSta
 		writer.WriteLogicalType(type);
 	}
 	writer.WriteU8(static_cast<uint8_t>(metadata.collector_mode));
+}
+
+template <class WRITER>
+static void WritePlanEnvelope(WRITER &writer, const PlanEnvelope &envelope) {
+	writer.WriteRaw(ENVELOPE_WIRE_MAGIC, sizeof(ENVELOPE_WIRE_MAGIC));
+	writer.WriteU32(ENVELOPE_WIRE_VERSION);
+	writer.WriteU32(envelope.ir_version);
+	writer.WriteString(envelope.query_id);
+	writer.WriteString(envelope.worker_session_id);
+	writer.WriteU32(envelope.worker_position);
+
+	// ExecutionProfile
+	writer.WriteU32(envelope.execution_profile.ir_version);
+	writer.WriteString(envelope.execution_profile.duckdb_source_id);
+	writer.WriteString(envelope.execution_profile.core_patch_set_id);
+	writer.WriteU64(envelope.execution_profile.max_start_payload_bytes);
+	writer.WriteU64(static_cast<uint64_t>(envelope.execution_profile.required_capabilities.size()));
+	for (const auto &cap : envelope.execution_profile.required_capabilities) {
+		writer.WriteString(cap);
+	}
+
+	// SessionSemanticsManifest
+	writer.WriteString(envelope.session_semantics.duckdb_build_compatibility_id);
+	writer.WriteU64(static_cast<uint64_t>(envelope.session_semantics.entries.size()));
+	for (const auto &entry : envelope.session_semantics.entries) {
+		writer.WriteString(entry.semantic_id);
+		writer.WriteU8(static_cast<uint8_t>(entry.source_kind));
+		writer.WriteString(entry.canonical_type);
+		writer.WriteString(entry.canonical_value);
+		writer.WriteU8(entry.phase_mask);
+		writer.WriteU8(static_cast<uint8_t>(entry.worker_action));
+	}
+
+	// FrozenQuerySettings (all 17 connection-scoped fields)
+	const auto &s = envelope.query_settings;
+	writer.WriteU8(static_cast<uint8_t>(s.execution));
+	writer.WriteString(s.cluster);
+	writer.WriteU64(s.max_query_duration_ms);
+	writer.WriteU64(s.owner_loss_timeout_ms);
+	writer.WriteU64(s.planning_sample_rows);
+	writer.WriteU64(s.planning_sample_budget_ms);
+	writer.WriteU64(s.partitions_per_worker);
+	writer.WriteU8(static_cast<uint8_t>(s.recursive_cte_mode));
+	writer.WriteU64(s.recursive_assumed_rounds);
+	writer.WriteU64(s.exchange_credit_bytes);
+	writer.WriteU8(static_cast<uint8_t>(s.exchange_mode));
+	writer.WriteString(s.exchange_spool_uri);
+	writer.WriteU64(s.race_delay_ms);
+	writer.WriteU64(s.race_min_rows);
+	writer.WriteU64(s.race_max_rows);
+	writer.WriteU64(s.query_retries);
+	writer.WriteBool(s.background_ndv_sketch);
+
+	writer.WriteString(envelope.frozen_environment_digest);
+	WritePlanMetadataCanonical(writer, envelope.plan_metadata);
+	writer.WriteBytes(envelope.physical_plan_bytes);
+	writer.WriteString(envelope.physical_plan_digest);
+	writer.WriteString(envelope.expected_pipeline_graph_digest);
+	writer.WriteU64(envelope.remaining_budget_ms);
+	writer.WriteString(envelope.envelope_checksum);
+}
+
+static idx_t EncodedWireSize(const PlanEnvelope &envelope) {
+	ByteSizeCounter counter;
+	WritePlanEnvelope(counter, envelope);
+	return counter.Size();
 }
 
 static bool ParseStrictBoolSetting(const SessionSemanticsEntry &entry) {
@@ -295,12 +539,55 @@ static const vector<string> &RequiredCoreSemanticIds() {
 	    "default_collation",
 	    "default_null_order",
 	    "default_order",
+	    "disable_timestamptz_casts",
 	    "ieee_floating_point_ops",
 	    "integer_division",
 	    "preserve_insertion_order",
 	    "scalar_subquery_error_on_multiple_rows",
 	};
 	return REQUIRED_IDS;
+}
+
+static bool IsExecutionAppliedCoreSemantic(const string &semantic_id) {
+	return semantic_id == "default_null_order" || semantic_id == "default_order" ||
+	       semantic_id == "disable_timestamptz_casts" || semantic_id == "ieee_floating_point_ops" ||
+	       semantic_id == "integer_division" || semantic_id == "preserve_insertion_order" ||
+	       semantic_id == "scalar_subquery_error_on_multiple_rows";
+}
+
+static bool IsSupportedTemporalExtensionSemantic(const string &semantic_id) {
+	return semantic_id == "calendar" || semantic_id == "timezone";
+}
+
+static void ApplyAndVerifyExtensionVarcharSetting(ClientContext &context, const SessionSemanticsEntry &entry,
+                                                  const char *option_name) {
+	RequireVarcharSettingType(entry);
+	ExtensionOption ext_opt;
+	if (!DBConfig::GetConfig(context).TryGetExtensionOption(option_name, ext_opt) || !ext_opt.setting_index.IsValid()) {
+		ThrowDuckSkeinError(
+		    DuckSkeinErrorClass::STRICT_DESERIALIZATION_REJECTED, "SESSION_SEMANTICS_UNAVAILABLE",
+		    StringUtil::Format("worker does not provide required extension setting '%s'", entry.semantic_id));
+	}
+	Value target_value(entry.canonical_value);
+	try {
+		if (ext_opt.set_function) {
+			ext_opt.set_function(context, SetScope::SESSION, target_value);
+		}
+		if (ext_opt.info) {
+			ext_opt.info->OnSet(context, SetScope::SESSION, target_value, false);
+		}
+	} catch (const std::exception &ex) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::STRICT_DESERIALIZATION_REJECTED, "SESSION_SEMANTICS_INVALID_VALUE",
+		                    StringUtil::Format("invalid value '%s' for setting '%s': %s", entry.canonical_value,
+		                                       entry.semantic_id, ex.what()));
+	}
+	Settings::Set(context, ext_opt.setting_index.GetIndex(), SetScope::SESSION, std::move(target_value));
+	Value actual_val;
+	if (!context.TryGetCurrentSetting(option_name, actual_val) || actual_val.IsNull()) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::STRICT_DESERIALIZATION_REJECTED, "SESSION_SEMANTICS_READBACK_MISMATCH",
+		                    StringUtil::Format("failed to read back setting '%s' after apply", entry.semantic_id));
+	}
+	VerifyReadbackMatches(entry.semantic_id, entry.canonical_value, actual_val.ToString());
 }
 
 } // namespace
@@ -415,6 +702,8 @@ SessionSemanticsManifest SessionSemanticsManifest::CaptureFromContext(ClientCont
 	const auto default_collation = Settings::Get<DefaultCollationSetting>(context);
 	const auto default_null_order = EnumUtil::ToChars(Settings::Get<DefaultNullOrderSetting>(context));
 	const auto default_order = EnumUtil::ToChars(Settings::Get<DefaultOrderSetting>(context));
+	const auto disable_tz_casts =
+	    Settings::Get<DisableTimestamptzCastsSetting>(context) ? string("true") : string("false");
 	const auto ieee_fp = Settings::Get<IeeeFloatingPointOpsSetting>(context) ? string("true") : string("false");
 	const auto integer_div = Settings::Get<IntegerDivisionSetting>(context) ? string("true") : string("false");
 	const auto preserve_order =
@@ -422,7 +711,6 @@ SessionSemanticsManifest SessionSemanticsManifest::CaptureFromContext(ClientCont
 	const auto scalar_subquery_err =
 	    Settings::Get<ScalarSubqueryErrorOnMultipleRowsSetting>(context) ? string("true") : string("false");
 
-	// Entries are emitted strictly sorted by semantic_id (design doc 12 §9.3).
 	manifest.entries = {
 	    {"default_collation", SemanticSourceKind::CORE_SETTING, "VARCHAR", default_collation,
 	     static_cast<uint8_t>(SemanticPhaseMask::BIND | SemanticPhaseMask::EXECUTE),
@@ -431,6 +719,9 @@ SessionSemanticsManifest SessionSemanticsManifest::CaptureFromContext(ClientCont
 	     static_cast<uint8_t>(SemanticPhaseMask::BIND | SemanticPhaseMask::EXECUTE),
 	     SemanticWorkerAction::APPLY_AND_VERIFY},
 	    {"default_order", SemanticSourceKind::CORE_SETTING, "VARCHAR", default_order,
+	     static_cast<uint8_t>(SemanticPhaseMask::BIND | SemanticPhaseMask::EXECUTE),
+	     SemanticWorkerAction::APPLY_AND_VERIFY},
+	    {"disable_timestamptz_casts", SemanticSourceKind::CORE_SETTING, "BOOLEAN", disable_tz_casts,
 	     static_cast<uint8_t>(SemanticPhaseMask::BIND | SemanticPhaseMask::EXECUTE),
 	     SemanticWorkerAction::APPLY_AND_VERIFY},
 	    {"ieee_floating_point_ops", SemanticSourceKind::CORE_SETTING, "BOOLEAN", ieee_fp,
@@ -445,6 +736,29 @@ SessionSemanticsManifest SessionSemanticsManifest::CaptureFromContext(ClientCont
 	    {"scalar_subquery_error_on_multiple_rows", SemanticSourceKind::CORE_SETTING, "BOOLEAN", scalar_subquery_err,
 	     SemanticPhaseMask::EXECUTE, SemanticWorkerAction::APPLY_AND_VERIFY},
 	};
+
+	// Capture ICU temporal extension settings whenever registered on this DatabaseInstance.
+	const auto &db_config = DBConfig::GetConfig(context);
+	Value cal_val;
+	if (db_config.HasExtensionOption("Calendar") && context.TryGetCurrentSetting("Calendar", cal_val) &&
+	    !cal_val.IsNull()) {
+		manifest.entries.push_back({"calendar", SemanticSourceKind::EXTENSION_SETTING, "VARCHAR", cal_val.ToString(),
+		                            static_cast<uint8_t>(SemanticPhaseMask::BIND | SemanticPhaseMask::EXECUTE),
+		                            SemanticWorkerAction::APPLY_AND_VERIFY});
+	}
+	Value tz_val;
+	if (db_config.HasExtensionOption("TimeZone") && context.TryGetCurrentSetting("TimeZone", tz_val) &&
+	    !tz_val.IsNull()) {
+		manifest.entries.push_back({"timezone", SemanticSourceKind::EXTENSION_SETTING, "VARCHAR", tz_val.ToString(),
+		                            static_cast<uint8_t>(SemanticPhaseMask::BIND | SemanticPhaseMask::EXECUTE),
+		                            SemanticWorkerAction::APPLY_AND_VERIFY});
+	}
+
+	// Entries are emitted strictly sorted by semantic_id (design doc 12 §9.3).
+	std::sort(manifest.entries.begin(), manifest.entries.end(),
+	          [](const SessionSemanticsEntry &lhs, const SessionSemanticsEntry &rhs) {
+		          return lhs.semantic_id < rhs.semantic_id;
+	          });
 	return manifest;
 }
 
@@ -482,6 +796,28 @@ void SessionSemanticsManifest::ApplyAndVerifyOnWorker(ClientContext &context) co
 			ThrowDuckSkeinError(
 			    DuckSkeinErrorClass::STRICT_DESERIALIZATION_REJECTED, "SESSION_SEMANTICS_MALFORMED",
 			    StringUtil::Format("invalid source_kind or worker_action on setting '%s'", entry.semantic_id));
+		}
+
+		// Prevent forged manifests from downgrading execution-applied settings to COORDINATOR_ONLY/ALREADY_BOUND.
+		if (IsExecutionAppliedCoreSemantic(entry.semantic_id)) {
+			if (entry.worker_action != SemanticWorkerAction::APPLY_AND_VERIFY ||
+			    entry.source_kind != SemanticSourceKind::CORE_SETTING) {
+				ThrowDuckSkeinError(
+				    DuckSkeinErrorClass::STRICT_DESERIALIZATION_REJECTED, "INVALID_SESSION_SEMANTIC_ACTION",
+				    StringUtil::Format("core execution setting '%s' requires CORE_SETTING + APPLY_AND_VERIFY",
+				                       entry.semantic_id));
+			}
+		} else if (IsSupportedTemporalExtensionSemantic(entry.semantic_id)) {
+			if (entry.worker_action != SemanticWorkerAction::APPLY_AND_VERIFY ||
+			    entry.source_kind != SemanticSourceKind::EXTENSION_SETTING) {
+				ThrowDuckSkeinError(
+				    DuckSkeinErrorClass::STRICT_DESERIALIZATION_REJECTED, "INVALID_SESSION_SEMANTIC_ACTION",
+				    StringUtil::Format("temporal extension setting '%s' requires EXTENSION_SETTING + APPLY_AND_VERIFY",
+				                       entry.semantic_id));
+			}
+			const char *option_name = (entry.semantic_id == "timezone") ? "TimeZone" : "Calendar";
+			ApplyAndVerifyExtensionVarcharSetting(context, entry, option_name);
+			continue;
 		}
 
 		if (entry.worker_action == SemanticWorkerAction::COORDINATOR_ONLY) {
@@ -522,6 +858,11 @@ void SessionSemanticsManifest::ApplyAndVerifyOnWorker(ClientContext &context) co
 			Settings::Set<DefaultNullOrderSetting>(context, SetScope::SESSION, Value(entry.canonical_value));
 			const string actual = EnumUtil::ToChars(Settings::Get<DefaultNullOrderSetting>(context));
 			VerifyReadbackMatches(entry.semantic_id, entry.canonical_value, actual);
+		} else if (entry.semantic_id == "disable_timestamptz_casts") {
+			const bool parsed = ParseStrictBoolSetting(entry);
+			Settings::Set<DisableTimestamptzCastsSetting>(context, SetScope::SESSION, Value::BOOLEAN(parsed));
+			const string actual = Settings::Get<DisableTimestamptzCastsSetting>(context) ? "true" : "false";
+			VerifyReadbackMatches(entry.semantic_id, entry.canonical_value, actual);
 		} else if (entry.semantic_id == "preserve_insertion_order") {
 			const bool parsed = ParseStrictBoolSetting(entry);
 			Settings::Set<PreserveInsertionOrderSetting>(context, SetScope::SESSION, Value::BOOLEAN(parsed));
@@ -554,6 +895,13 @@ void SessionSemanticsManifest::ApplyAndVerifyOnWorker(ClientContext &context) co
 		if (seen_ids.find(required_id) == seen_ids.end()) {
 			missing_required.push_back(required_id);
 		}
+	}
+	const auto &db_config = DBConfig::GetConfig(context);
+	if (db_config.HasExtensionOption("Calendar") && seen_ids.find("calendar") == seen_ids.end()) {
+		missing_required.push_back("calendar");
+	}
+	if (db_config.HasExtensionOption("TimeZone") && seen_ids.find("timezone") == seen_ids.end()) {
+		missing_required.push_back("timezone");
 	}
 	if (!missing_required.empty()) {
 		ThrowDuckSkeinError(DuckSkeinErrorClass::STRICT_DESERIALIZATION_REJECTED, "SESSION_SEMANTICS_INCOMPLETE",
@@ -676,8 +1024,10 @@ PlanEnvelope PlanEnvelopeCodec::SealFromPhysicalPlan(ClientContext &coordinator_
 	envelope.query_id = query_id;
 	envelope.worker_session_id = worker_session_id;
 	envelope.worker_position = position;
+	// Preserve the node-local ExecutionProfile intact so stricter per-call payload caps remain compatible with Workers.
 	envelope.execution_profile = ExecutionProfile::CurrentLocal();
-	envelope.execution_profile.max_start_payload_bytes = max_start_payload_bytes;
+	const uint64_t effective_max_payload_bytes =
+	    std::min(max_start_payload_bytes, envelope.execution_profile.max_start_payload_bytes);
 	envelope.session_semantics = SessionSemanticsManifest::CaptureFromContext(coordinator_ctx);
 	envelope.query_settings = settings;
 	envelope.frozen_environment_digest = envelope.ComputeFrozenEnvironmentDigest();
@@ -688,6 +1038,12 @@ PlanEnvelope PlanEnvelopeCodec::SealFromPhysicalPlan(ClientContext &coordinator_
 	// hex.
 	MemoryStream plan_stream;
 	PhysicalPlanCodec::Serialize(coordinator_ctx, root, plan_stream);
+	if (plan_stream.GetPosition() > effective_max_payload_bytes) {
+		ThrowDuckSkeinError(
+		    DuckSkeinErrorClass::PLAN_START_PAYLOAD_TOO_LARGE, "PLAN_START_PAYLOAD_TOO_LARGE",
+		    StringUtil::Format("encoded physical plan size (%llu bytes) exceeds max_start_payload_bytes (%llu bytes)",
+		                       static_cast<uint64_t>(plan_stream.GetPosition()), effective_max_payload_bytes));
+	}
 	envelope.physical_plan_bytes.assign(plan_stream.GetData(), plan_stream.GetData() + plan_stream.GetPosition());
 	const auto raw_plan_digest = PhysicalPlanCodec::Digest(coordinator_ctx, root);
 	static constexpr char HEX_DIGITS[] = "0123456789abcdef";
@@ -696,13 +1052,6 @@ PlanEnvelope PlanEnvelopeCodec::SealFromPhysicalPlan(ClientContext &coordinator_
 	for (unsigned char ch : raw_plan_digest) {
 		envelope.physical_plan_digest.push_back(HEX_DIGITS[ch >> 4]);
 		envelope.physical_plan_digest.push_back(HEX_DIGITS[ch & 0x0F]);
-	}
-
-	if (envelope.physical_plan_bytes.size() > max_start_payload_bytes) {
-		ThrowDuckSkeinError(
-		    DuckSkeinErrorClass::PLAN_START_PAYLOAD_TOO_LARGE, "PLAN_START_PAYLOAD_TOO_LARGE",
-		    StringUtil::Format("encoded physical plan size (%llu bytes) exceeds max_start_payload_bytes (%llu bytes)",
-		                       static_cast<uint64_t>(envelope.physical_plan_bytes.size()), max_start_payload_bytes));
 	}
 
 	// Core Seams #1, #2, #5: validate restoration on an isolated ClientContext with FORCE_SATURATION and
@@ -737,75 +1086,20 @@ PlanEnvelope PlanEnvelopeCodec::SealFromPhysicalPlan(ClientContext &coordinator_
 	envelope.expected_pipeline_graph_digest = checkpoint->captured_digest;
 	envelope.envelope_checksum = envelope.ComputeEnvelopeChecksum();
 
-	const auto wire_bytes = Encode(envelope);
-	if (wire_bytes.size() > max_start_payload_bytes) {
+	const idx_t wire_size = EncodedWireSize(envelope);
+	if (wire_size > effective_max_payload_bytes) {
 		ThrowDuckSkeinError(
 		    DuckSkeinErrorClass::PLAN_START_PAYLOAD_TOO_LARGE, "PLAN_START_PAYLOAD_TOO_LARGE",
 		    StringUtil::Format("encoded PlanEnvelope size (%llu bytes) exceeds max_start_payload_bytes (%llu bytes)",
-		                       static_cast<uint64_t>(wire_bytes.size()), max_start_payload_bytes));
+		                       static_cast<uint64_t>(wire_size), effective_max_payload_bytes));
 	}
 	return envelope;
 }
 
 vector<data_t> PlanEnvelopeCodec::Encode(const PlanEnvelope &envelope) {
 	ByteWriter writer;
-	writer.WriteRaw(ENVELOPE_WIRE_MAGIC, sizeof(ENVELOPE_WIRE_MAGIC));
-	writer.WriteU32(ENVELOPE_WIRE_VERSION);
-	writer.WriteU32(envelope.ir_version);
-	writer.WriteString(envelope.query_id);
-	writer.WriteString(envelope.worker_session_id);
-	writer.WriteU32(envelope.worker_position);
-
-	// ExecutionProfile
-	writer.WriteU32(envelope.execution_profile.ir_version);
-	writer.WriteString(envelope.execution_profile.duckdb_source_id);
-	writer.WriteString(envelope.execution_profile.core_patch_set_id);
-	writer.WriteU64(envelope.execution_profile.max_start_payload_bytes);
-	writer.WriteU64(static_cast<uint64_t>(envelope.execution_profile.required_capabilities.size()));
-	for (const auto &cap : envelope.execution_profile.required_capabilities) {
-		writer.WriteString(cap);
-	}
-
-	// SessionSemanticsManifest
-	writer.WriteString(envelope.session_semantics.duckdb_build_compatibility_id);
-	writer.WriteU64(static_cast<uint64_t>(envelope.session_semantics.entries.size()));
-	for (const auto &entry : envelope.session_semantics.entries) {
-		writer.WriteString(entry.semantic_id);
-		writer.WriteU8(static_cast<uint8_t>(entry.source_kind));
-		writer.WriteString(entry.canonical_type);
-		writer.WriteString(entry.canonical_value);
-		writer.WriteU8(entry.phase_mask);
-		writer.WriteU8(static_cast<uint8_t>(entry.worker_action));
-	}
-
-	// FrozenQuerySettings (all 17 connection-scoped fields)
-	const auto &s = envelope.query_settings;
-	writer.WriteU8(static_cast<uint8_t>(s.execution));
-	writer.WriteString(s.cluster);
-	writer.WriteU64(s.max_query_duration_ms);
-	writer.WriteU64(s.owner_loss_timeout_ms);
-	writer.WriteU64(s.planning_sample_rows);
-	writer.WriteU64(s.planning_sample_budget_ms);
-	writer.WriteU64(s.partitions_per_worker);
-	writer.WriteU8(static_cast<uint8_t>(s.recursive_cte_mode));
-	writer.WriteU64(s.recursive_assumed_rounds);
-	writer.WriteU64(s.exchange_credit_bytes);
-	writer.WriteU8(static_cast<uint8_t>(s.exchange_mode));
-	writer.WriteString(s.exchange_spool_uri);
-	writer.WriteU64(s.race_delay_ms);
-	writer.WriteU64(s.race_min_rows);
-	writer.WriteU64(s.race_max_rows);
-	writer.WriteU64(s.query_retries);
-	writer.WriteBool(s.background_ndv_sketch);
-
-	writer.WriteString(envelope.frozen_environment_digest);
-	WritePlanMetadataCanonical(writer, envelope.plan_metadata);
-	writer.WriteBytes(envelope.physical_plan_bytes);
-	writer.WriteString(envelope.physical_plan_digest);
-	writer.WriteString(envelope.expected_pipeline_graph_digest);
-	writer.WriteU64(envelope.remaining_budget_ms);
-	writer.WriteString(envelope.envelope_checksum);
-
+	writer.Reserve(EncodedWireSize(envelope));
+	WritePlanEnvelope(writer, envelope);
 	return writer.TakeBytes();
 }
 
@@ -851,7 +1145,7 @@ PlanEnvelope PlanEnvelopeCodec::DecodeAndValidate(const vector<data_t> &wire_byt
 	envelope.execution_profile.duckdb_source_id = reader.ReadString("execution_profile.duckdb_source_id");
 	envelope.execution_profile.core_patch_set_id = reader.ReadString("execution_profile.core_patch_set_id");
 	envelope.execution_profile.max_start_payload_bytes = reader.ReadU64("execution_profile.max_start_payload_bytes");
-	const idx_t cap_count = reader.ReadCount("execution_profile.required_capabilities");
+	const idx_t cap_count = reader.ReadCount("execution_profile.required_capabilities", sizeof(uint64_t));
 	envelope.execution_profile.required_capabilities.reserve(cap_count);
 	for (idx_t i = 0; i < cap_count; i++) {
 		envelope.execution_profile.required_capabilities.push_back(reader.ReadString("required_capability"));
@@ -860,7 +1154,7 @@ PlanEnvelope PlanEnvelopeCodec::DecodeAndValidate(const vector<data_t> &wire_byt
 	// SessionSemanticsManifest
 	envelope.session_semantics.duckdb_build_compatibility_id =
 	    reader.ReadString("session_semantics.duckdb_build_compatibility_id");
-	const idx_t sem_count = reader.ReadCount("session_semantics.entries");
+	const idx_t sem_count = reader.ReadCount("session_semantics.entries", 3 * sizeof(uint64_t) + 3);
 	envelope.session_semantics.entries.reserve(sem_count);
 	for (idx_t i = 0; i < sem_count; i++) {
 		SessionSemanticsEntry entry;
@@ -940,12 +1234,44 @@ PlanEnvelope PlanEnvelopeCodec::DecodeAndValidate(const vector<data_t> &wire_byt
 	envelope.plan_metadata.properties.parameter_count = reader.ReadU64("plan_metadata.parameter_count");
 	envelope.plan_metadata.properties.always_require_rebind = reader.ReadBool("plan_metadata.always_require_rebind");
 
-	const idx_t name_count = reader.ReadCount("plan_metadata.names");
+	const idx_t read_db_count =
+	    reader.ReadCount("plan_metadata.read_databases", sizeof(uint64_t) + sizeof(uint64_t) + 1);
+	for (idx_t i = 0; i < read_db_count; i++) {
+		string db_name = reader.ReadString("plan_metadata.read_database");
+		StatementProperties::CatalogIdentity identity;
+		identity.catalog_oid = static_cast<idx_t>(reader.ReadU64("plan_metadata.read_database.oid"));
+		if (reader.ReadBool("plan_metadata.read_database.has_version")) {
+			identity.catalog_version = static_cast<idx_t>(reader.ReadU64("plan_metadata.read_database.version"));
+		}
+		envelope.plan_metadata.properties.read_databases.emplace(Identifier(std::move(db_name)), identity);
+	}
+
+	const idx_t mod_db_count = reader.ReadCount("plan_metadata.modified_databases",
+	                                            sizeof(uint64_t) + sizeof(uint64_t) + 1 + sizeof(uint64_t));
+	for (idx_t i = 0; i < mod_db_count; i++) {
+		string db_name = reader.ReadString("plan_metadata.modified_database");
+		StatementProperties::ModificationInfo info;
+		info.identity.catalog_oid = static_cast<idx_t>(reader.ReadU64("plan_metadata.modified_database.oid"));
+		if (reader.ReadBool("plan_metadata.modified_database.has_version")) {
+			info.identity.catalog_version =
+			    static_cast<idx_t>(reader.ReadU64("plan_metadata.modified_database.version"));
+		}
+		const uint64_t mod_mask = reader.ReadU64("plan_metadata.modified_database.modifications");
+		if ((mod_mask & ~VALID_MODIFICATION_TYPE_MASK) != 0) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::STRICT_DESERIALIZATION_REJECTED, "CORRUPT_ENVELOPE",
+			                    StringUtil::Format("invalid DatabaseModificationType bitmask 0x%llx",
+			                                       static_cast<unsigned long long>(mod_mask)));
+		}
+		info.modifications = DatabaseModificationType(static_cast<idx_t>(mod_mask));
+		envelope.plan_metadata.properties.modified_databases.emplace(Identifier(std::move(db_name)), info);
+	}
+
+	const idx_t name_count = reader.ReadCount("plan_metadata.names", sizeof(uint64_t));
 	envelope.plan_metadata.names.reserve(name_count);
 	for (idx_t i = 0; i < name_count; i++) {
 		envelope.plan_metadata.names.push_back(reader.ReadString("plan_metadata.name"));
 	}
-	const idx_t type_count = reader.ReadCount("plan_metadata.types");
+	const idx_t type_count = reader.ReadCount("plan_metadata.types", sizeof(uint64_t) + 1);
 	envelope.plan_metadata.types.reserve(type_count);
 	for (idx_t i = 0; i < type_count; i++) {
 		envelope.plan_metadata.types.push_back(reader.ReadLogicalType("plan_metadata.type"));
@@ -1020,9 +1346,7 @@ unique_ptr<PhysicalPlan> PlanEnvelopeCodec::RestoreAndVerifyPhysicalPlan(ClientC
 		                    "cannot restore physical plan from empty physical_plan_bytes");
 	}
 
-	// Copy into a mutable buffer so MemoryStream never requires const_cast.
-	vector<data_t> mutable_plan_bytes = envelope.physical_plan_bytes;
-	MemoryStream stream(mutable_plan_bytes.data(), mutable_plan_bytes.size());
+	ConstBytesReadStream stream(envelope.physical_plan_bytes.data(), envelope.physical_plan_bytes.size());
 	unique_ptr<PhysicalPlan> restored;
 	try {
 		bound_parameter_map_t parameters;
@@ -1031,7 +1355,7 @@ unique_ptr<PhysicalPlan> PlanEnvelopeCodec::RestoreAndVerifyPhysicalPlan(ClientC
 		ThrowDuckSkeinError(DuckSkeinErrorClass::STRICT_DESERIALIZATION_REJECTED, "PHYSICAL_PLAN_DECODE_FAILED",
 		                    StringUtil::Format("PhysicalPlanCodec::Deserialize failed: %s", ex.what()));
 	}
-	if (stream.GetPosition() != mutable_plan_bytes.size()) {
+	if (stream.GetPosition() != envelope.physical_plan_bytes.size()) {
 		ThrowDuckSkeinError(DuckSkeinErrorClass::STRICT_DESERIALIZATION_REJECTED, "PHYSICAL_PLAN_DECODE_FAILED",
 		                    "trailing unconsumed bytes in physical_plan_bytes");
 	}

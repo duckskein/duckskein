@@ -142,17 +142,26 @@ unique_ptr<FunctionData> DeserializeExchangeSourceBindData(Deserializer &deseria
 	if (result->column_names.size() != result->column_types.size()) {
 		throw SerializationException("duckskein_exchange_source column_names and column_types size mismatch");
 	}
-	if (result->use_shared_spool && result->spool_uri.empty()) {
-		throw SerializationException("duckskein_exchange_source shared spool mode requires non-empty spool_uri");
+	if (result->use_shared_spool) {
+		if (result->spool_uri.empty()) {
+			throw SerializationException("duckskein_exchange_source shared spool mode requires non-empty spool_uri");
+		}
+		SharedSpoolExchange::ValidateQueryId(result->query_id);
 	}
 	return std::move(result);
 }
 
+struct SpoolSegmentTarget {
+	string segment_path;
+	uint32_t segment_key = 0;
+};
+
 struct ExchangeSourceGlobalState : public GlobalTableFunctionState {
 	bool use_shared_spool = false;
 	shared_ptr<MultiProducerExchangeChannel> channel;
-	vector<unique_ptr<DataChunk>> spool_chunks;
-	idx_t spool_cursor = 0;
+	vector<SpoolSegmentTarget> spool_segments;
+	idx_t current_segment_idx = 0;
+	unique_ptr<SharedSpoolSegmentReader> current_reader;
 	atomic<idx_t> emitted_batches {0};
 
 	idx_t MaxThreads() const override {
@@ -179,19 +188,19 @@ unique_ptr<GlobalTableFunctionState> ExchangeSourceInitGlobal(ClientContext &con
 	state->use_shared_spool = bind_data.use_shared_spool;
 
 	if (bind_data.use_shared_spool) {
-		auto &fs = FileSystem::GetFileSystem(context);
-		auto &allocator = Allocator::Get(context);
+		if (bind_data.spool_uri.empty()) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "MISSING_EXCHANGE_SPOOL_URI",
+			                    "duckskein_exchange_source shared spool mode requires non-empty spool_uri");
+		}
+		SharedSpoolExchange::ValidateQueryId(bind_data.query_id);
+		state->spool_segments.reserve(bind_data.producer_count);
 		for (uint32_t producer = 0; producer < bind_data.producer_count; producer++) {
 			const uint32_t segment_key = MakeSpoolSegmentPartitionKey(bind_data.partition_id, producer);
-			const string seg_path = SharedSpoolExchange::BuildSegmentPath(bind_data.spool_uri, bind_data.query_id,
-			                                                              bind_data.exchange_id, segment_key);
-			auto chunks = SharedSpoolExchange::ReadSegment(fs, seg_path, allocator, bind_data.exchange_id, segment_key);
-			for (auto &chunk : chunks) {
-				if (chunk && chunk->size() > 0) {
-					ValidateChunkSchema(*chunk, bind_data.column_types, bind_data.exchange_id, bind_data.partition_id);
-					state->spool_chunks.push_back(std::move(chunk));
-				}
-			}
+			SpoolSegmentTarget target;
+			target.segment_key = segment_key;
+			target.segment_path = SharedSpoolExchange::BuildSegmentPath(bind_data.spool_uri, bind_data.query_id,
+			                                                            bind_data.exchange_id, segment_key);
+			state->spool_segments.push_back(std::move(target));
 		}
 		return std::move(state);
 	}
@@ -211,19 +220,37 @@ void ExchangeSourceScan(ClientContext &context, TableFunctionInput &data, DataCh
 	auto &state = data.global_state->Cast<ExchangeSourceGlobalState>();
 
 	if (state.use_shared_spool) {
-		while (state.spool_cursor < state.spool_chunks.size()) {
-			auto chunk = std::move(state.spool_chunks[state.spool_cursor++]);
-			if (!chunk || chunk->size() == 0) {
+		auto &fs = FileSystem::GetFileSystem(context);
+		auto &allocator = Allocator::Get(context);
+		while (true) {
+			if (context.IsInterrupted()) {
+				throw InterruptException();
+			}
+			if (!state.current_reader) {
+				if (state.current_segment_idx >= state.spool_segments.size()) {
+					output.Reset();
+					data.async_result = AsyncResultType::FINISHED;
+					return;
+				}
+				const auto &seg = state.spool_segments[state.current_segment_idx];
+				state.current_reader =
+				    make_uniq<SharedSpoolSegmentReader>(fs, seg.segment_path, bind_data.exchange_id, seg.segment_key);
+			}
+			DataChunk decoded;
+			if (!state.current_reader->NextChunk(allocator, decoded)) {
+				state.current_reader.reset();
+				state.current_segment_idx++;
 				continue;
 			}
-			output.Move(*chunk);
+			if (decoded.size() == 0) {
+				continue;
+			}
+			ValidateChunkSchema(decoded, bind_data.column_types, bind_data.exchange_id, bind_data.partition_id);
+			output.Move(decoded);
 			state.emitted_batches.fetch_add(1, std::memory_order_acq_rel);
 			data.async_result = AsyncResultType::HAVE_MORE_OUTPUT;
 			return;
 		}
-		output.Reset();
-		data.async_result = AsyncResultType::FINISHED;
-		return;
 	}
 
 	auto &allocator = Allocator::Get(context);
@@ -735,20 +762,12 @@ bool TryMakeTypedNumericValue(const LogicalType &col_type, int64_t raw_val, Valu
 	}
 }
 
-void PrepareOutputChunk(const DataChunk &src, DataChunk &dst, idx_t min_capacity) {
+// Unconditionally destroys and re-initializes `dst` on `allocator` so aliased buffers from
+// InitializeEmpty()+Reference() chunks are never overwritten in-place.
+void PrepareOutputChunk(const DataChunk &src, DataChunk &dst, idx_t min_capacity, Allocator &allocator) {
 	const auto types = src.GetTypes();
-	bool reusable = (dst.ColumnCount() == types.size()) && (dst.GetCapacity() >= min_capacity);
-	for (idx_t c = 0; reusable && c < types.size(); c++) {
-		if (dst.data[c].GetType() != types[c] || !dst.data[c].GetBufferRef()) {
-			reusable = false;
-		}
-	}
-	if (reusable) {
-		dst.Reset();
-	} else {
-		dst.Destroy();
-		dst.Initialize(Allocator::DefaultAllocator(), types, std::max<idx_t>(min_capacity, STANDARD_VECTOR_SIZE));
-	}
+	dst.Destroy();
+	dst.Initialize(allocator, types, MaxValue<idx_t>(min_capacity, STANDARD_VECTOR_SIZE));
 }
 
 } // namespace
@@ -780,9 +799,10 @@ MultiProducerExchangeChannel::MultiProducerExchangeChannel(uint32_t expected_pro
 }
 
 bool MultiProducerExchangeChannel::PushFrameBlocking(uint32_t /*producer_partition*/, vector<data_t> frame_bytes,
-                                                     uint32_t timeout_ms) {
+                                                     uint32_t timeout_ms, std::function<void()> on_backpressure) {
 	// Lock ordering invariant: `state_mutex` is strictly outer to `channel.mutex` and is NEVER held while calling
-	// `channel.PushFrame`, because `channel.PushFrame` wakes consumer InterruptState callbacks outside `channel.mutex`.
+	// `channel.PushFrame` or `on_backpressure`, preventing lock-order inversions with TaskScheduler or
+	// QueryExchangeHub.
 	const uint64_t frame_size = static_cast<uint64_t>(frame_bytes.size());
 	const uint64_t credit_limit = channel.CreditLimitBytes();
 	if (frame_size > credit_limit) {
@@ -791,17 +811,24 @@ bool MultiProducerExchangeChannel::PushFrameBlocking(uint32_t /*producer_partiti
 		return status == PushStatus::ACCEPTED;
 	}
 
+	const auto has_credit_or_terminal = [&]() {
+		if (channel.IsFailed() || channel.IsClosed() || channel.IsProducerFinished()) {
+			return true;
+		}
+		const uint64_t committed = channel.InFlightBytes() + pending_push_bytes;
+		return committed == 0 || (committed <= credit_limit && frame_size <= credit_limit - committed);
+	};
+
 	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
 	{
 		std::unique_lock<std::mutex> lock(state_mutex);
-		const bool ready = producer_cv.wait_until(lock, deadline, [&]() {
-			if (channel.IsFailed() || channel.IsClosed()) {
-				return true;
-			}
-			const uint64_t committed = channel.InFlightBytes() + pending_push_bytes;
-			return committed == 0 || (committed <= credit_limit && frame_size <= credit_limit - committed);
-		});
-		if (!ready || channel.IsFailed() || channel.IsClosed()) {
+		if (!has_credit_or_terminal() && on_backpressure) {
+			lock.unlock();
+			on_backpressure();
+			lock.lock();
+		}
+		const bool ready = producer_cv.wait_until(lock, deadline, has_credit_or_terminal);
+		if (!ready || channel.IsFailed() || channel.IsClosed() || channel.IsProducerFinished()) {
 			return false;
 		}
 		// Reserve credit across the unlocked PushFrame call so concurrent producers cannot oversubscribe credit.
@@ -834,6 +861,11 @@ bool MultiProducerExchangeChannel::PushFrameBlocking(uint32_t /*producer_partiti
 }
 
 void MultiProducerExchangeChannel::MarkProducerEos(uint32_t producer_partition) {
+	if (producer_partition >= expected_producers) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "INVALID_PRODUCER_PARTITION",
+		                    StringUtil::Format("Producer partition %u is out of range for expected_producers=%u",
+		                                       producer_partition, expected_producers));
+	}
 	bool all_finished = false;
 	{
 		std::lock_guard<std::mutex> lock(state_mutex);
@@ -1089,10 +1121,12 @@ void QueryExchangeHub::PushFrame(const string &query_id, uint32_t exchange_id, u
 		    StringUtil::Format("Exchange channel (%s, ex=%u, part=%u) was not prepared or was cleaned up", query_id,
 		                       exchange_id, partition_id));
 	}
-	const bool accepted = channel->PushFrameBlocking(producer_partition, std::move(frame_bytes));
+	const bool accepted = channel->PushFrameBlocking(producer_partition, std::move(frame_bytes), 30000,
+	                                                 [this, &query_id]() { NotifyExchangeBackpressure(query_id); });
 	if (!accepted) {
-		const char *sub_code =
-		    (channel->IsFailed() || channel->IsClosed()) ? "CHANNEL_CLOSED_OR_FAILED" : "CREDIT_BACKPRESSURE_TIMEOUT";
+		const char *sub_code = (channel->IsFailed() || channel->IsClosed() || channel->IsProducerFinished())
+		                           ? "CHANNEL_CLOSED_OR_FAILED"
+		                           : "CREDIT_BACKPRESSURE_TIMEOUT";
 		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, sub_code,
 		                    StringUtil::Format("Failed to push frame into exchange channel (%s, ex=%u, part=%u)",
 		                                       query_id, exchange_id, partition_id));
@@ -1200,25 +1234,47 @@ void QueryExchangeHub::PublishRuntimeFilter(const PublishRuntimeFilterRequest &r
 	filter_cv.notify_all();
 }
 
+void QueryExchangeHub::NotifyExchangeBackpressure(const string &query_id) {
+	if (query_id.empty()) {
+		return;
+	}
+	bool newly_marked = false;
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		newly_marked = backpressure_bypassed_queries.insert(query_id).second;
+	}
+	if (newly_marked) {
+		filter_cv.notify_all();
+	}
+}
+
+bool QueryExchangeHub::IsQueryBackpressureBypassed(const string &query_id) const {
+	std::lock_guard<std::mutex> guard(lock);
+	return backpressure_bypassed_queries.find(query_id) != backpressure_bypassed_queries.end();
+}
+
 shared_ptr<const PublishedRuntimeFilter>
 QueryExchangeHub::WaitForRuntimeFilter(const string &query_id, uint32_t filter_id, uint32_t timeout_ms) {
 	const RuntimeFilterKey key {query_id, filter_id};
 	std::unique_lock<std::mutex> guard(lock);
 
-	auto is_ready_or_cancelled = [&]() {
+	auto is_ready_or_woken = [&]() {
 		if (cancelled_queries.find(query_id) != cancelled_queries.end()) {
 			return true;
 		}
 		auto it = runtime_filters.find(key);
-		return it != runtime_filters.end() && it->second && it->second->state != FilterPublishState::NOT_READY;
+		if (it != runtime_filters.end() && it->second && it->second->state != FilterPublishState::NOT_READY) {
+			return true;
+		}
+		return backpressure_bypassed_queries.find(query_id) != backpressure_bypassed_queries.end();
 	};
 
-	if (!is_ready_or_cancelled()) {
+	if (!is_ready_or_woken()) {
 		if (timeout_ms == 0) {
 			return nullptr;
 		}
 		const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-		filter_cv.wait_until(guard, deadline, is_ready_or_cancelled);
+		filter_cv.wait_until(guard, deadline, is_ready_or_woken);
 	}
 
 	if (cancelled_queries.find(query_id) != cancelled_queries.end()) {
@@ -1329,6 +1385,7 @@ void QueryExchangeHub::CleanupQuery(const string &query_id) {
 			}
 		}
 		cancelled_queries.erase(query_id);
+		backpressure_bypassed_queries.erase(query_id);
 		cancel_callbacks.erase(query_id);
 	}
 	for (auto &ch : removed_channels) {
@@ -1414,7 +1471,7 @@ void RegisterExchangeSourceFunction(ExtensionLoader &loader) {
 //===--------------------------------------------------------------------===//
 
 vector<unique_ptr<DataChunk>> HashPartitionChunk(const DataChunk &input, const vector<uint32_t> &hash_key_columns,
-                                                 uint32_t num_partitions) {
+                                                 uint32_t num_partitions, Allocator &allocator) {
 	if (num_partitions == 0) {
 		return {};
 	}
@@ -1440,7 +1497,7 @@ vector<unique_ptr<DataChunk>> HashPartitionChunk(const DataChunk &input, const v
 	const auto types = input.GetTypes();
 	if (num_partitions == 1) {
 		auto out = make_uniq<DataChunk>();
-		out->Initialize(Allocator::DefaultAllocator(), types, row_count);
+		out->Initialize(allocator, types, row_count);
 		input.Copy(*out);
 		result[0] = std::move(out);
 		return result;
@@ -1461,7 +1518,7 @@ vector<unique_ptr<DataChunk>> HashPartitionChunk(const DataChunk &input, const v
 		const hash_t h = ConstantVector::GetData<hash_t>(hashes)[0];
 		const uint32_t bucket = static_cast<uint32_t>(h % static_cast<hash_t>(num_partitions));
 		auto out = make_uniq<DataChunk>();
-		out->Initialize(Allocator::DefaultAllocator(), types, row_count);
+		out->Initialize(allocator, types, row_count);
 		input.Copy(*out);
 		result[bucket] = std::move(out);
 		return result;
@@ -1496,7 +1553,7 @@ vector<unique_ptr<DataChunk>> HashPartitionChunk(const DataChunk &input, const v
 			continue;
 		}
 		auto out = make_uniq<DataChunk>();
-		out->Initialize(Allocator::DefaultAllocator(), types, bucket_counts[p]);
+		out->Initialize(allocator, types, bucket_counts[p]);
 		input.Copy(*out, bucket_sels[p], bucket_counts[p], 0);
 		result[p] = std::move(out);
 	}
@@ -1757,7 +1814,7 @@ void ExtractRuntimeFilterContribution(const DataChunk &chunk, uint32_t key_colum
 }
 
 idx_t ApplyRuntimeFilterToChunk(const DataChunk &chunk, uint32_t key_column_idx, const PublishedRuntimeFilter &filter,
-                                DataChunk &out_chunk) {
+                                DataChunk &out_chunk, Allocator &allocator) {
 	if (static_cast<idx_t>(key_column_idx) >= chunk.ColumnCount()) {
 		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "FILTER_KEY_OUT_OF_RANGE",
 		                    StringUtil::Format("Runtime filter key column %u exceeds chunk column count %llu",
@@ -1772,7 +1829,7 @@ idx_t ApplyRuntimeFilterToChunk(const DataChunk &chunk, uint32_t key_column_idx,
 
 	const auto mode = filter.ResolveEffectiveMode();
 	if (mode == AdaptiveFilterMode::DISABLED) {
-		PrepareOutputChunk(chunk, out_chunk, row_count);
+		PrepareOutputChunk(chunk, out_chunk, row_count, allocator);
 		chunk.Copy(out_chunk);
 		return row_count;
 	}
@@ -1786,7 +1843,7 @@ idx_t ApplyRuntimeFilterToChunk(const DataChunk &chunk, uint32_t key_column_idx,
 	const LogicalType &col_type = key_vec.GetType();
 	if (!IsRuntimeFilterTypeSupported(col_type)) {
 		// Fail open (PASS_ALL) on unsupported or non-binary-collated key types.
-		PrepareOutputChunk(chunk, out_chunk, row_count);
+		PrepareOutputChunk(chunk, out_chunk, row_count, allocator);
 		chunk.Copy(out_chunk);
 		return row_count;
 	}
@@ -1794,7 +1851,7 @@ idx_t ApplyRuntimeFilterToChunk(const DataChunk &chunk, uint32_t key_column_idx,
 	// MIN_MAX carries int64_t bounds only; fail open for types without int64_t bounds (VARCHAR, UBIGINT, HUGEINT,
 	// INT128 DECIMAL).
 	if (mode == AdaptiveFilterMode::MIN_MAX && !RuntimeFilterTypeSupportsMinMax(col_type)) {
-		PrepareOutputChunk(chunk, out_chunk, row_count);
+		PrepareOutputChunk(chunk, out_chunk, row_count, allocator);
 		chunk.Copy(out_chunk);
 		return row_count;
 	}
@@ -1802,12 +1859,12 @@ idx_t ApplyRuntimeFilterToChunk(const DataChunk &chunk, uint32_t key_column_idx,
 	if (mode == AdaptiveFilterMode::EXACT_IN_SET) {
 		const bool col_is_varchar = (col_type.id() == LogicalTypeId::VARCHAR);
 		if (col_is_varchar && filter.string_keys.empty() && !filter.bloom_keys.empty()) {
-			PrepareOutputChunk(chunk, out_chunk, row_count);
+			PrepareOutputChunk(chunk, out_chunk, row_count, allocator);
 			chunk.Copy(out_chunk);
 			return row_count;
 		}
 		if (!col_is_varchar && filter.bloom_keys.empty() && !filter.string_keys.empty()) {
-			PrepareOutputChunk(chunk, out_chunk, row_count);
+			PrepareOutputChunk(chunk, out_chunk, row_count, allocator);
 			chunk.Copy(out_chunk);
 			return row_count;
 		}
@@ -1880,7 +1937,7 @@ idx_t ApplyRuntimeFilterToChunk(const DataChunk &chunk, uint32_t key_column_idx,
 			surviving = BuildHugeintFilterSelection(key_vec, row_count, filter, sel);
 			break;
 		default:
-			PrepareOutputChunk(chunk, out_chunk, row_count);
+			PrepareOutputChunk(chunk, out_chunk, row_count, allocator);
 			chunk.Copy(out_chunk);
 			return row_count;
 		}
@@ -1889,7 +1946,7 @@ idx_t ApplyRuntimeFilterToChunk(const DataChunk &chunk, uint32_t key_column_idx,
 		surviving = BuildStringFilterSelection(key_vec, row_count, filter, sel);
 		break;
 	default:
-		PrepareOutputChunk(chunk, out_chunk, row_count);
+		PrepareOutputChunk(chunk, out_chunk, row_count, allocator);
 		chunk.Copy(out_chunk);
 		return row_count;
 	}
@@ -1899,7 +1956,7 @@ idx_t ApplyRuntimeFilterToChunk(const DataChunk &chunk, uint32_t key_column_idx,
 		return 0;
 	}
 
-	PrepareOutputChunk(chunk, out_chunk, surviving);
+	PrepareOutputChunk(chunk, out_chunk, surviving, allocator);
 	if (surviving == row_count) {
 		chunk.Copy(out_chunk);
 		return surviving;

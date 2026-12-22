@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace duckdb {
 namespace duckskein {
@@ -33,6 +34,16 @@ constexpr double START_PER_WORKER_OVERHEAD_SECONDS = 0.0005;
 bool IsNonHybridizableCoordinatorReason(const string &reason) {
 	return reason == "NON_PINNABLE_SOURCE" || reason == "STRICT_WRITER_CAPABILITY_ABSENT" ||
 	       reason == "CAPTURE_HARD_LIMIT_REQUIRED" || reason == "UNSUPPORTED_OPERATOR";
+}
+
+uint64_t SaturatingMulU64(uint64_t a, uint64_t b) {
+	if (a == 0ULL || b == 0ULL) {
+		return 0ULL;
+	}
+	if (a > std::numeric_limits<uint64_t>::max() / b) {
+		return std::numeric_limits<uint64_t>::max();
+	}
+	return a * b;
 }
 
 CostEstimate EstimateLocalCost(uint64_t estimated_rows, uint64_t effective_bytes, uint64_t threads_per_worker) {
@@ -122,8 +133,8 @@ uint64_t DistributedOptimizer::SelectCohortWidth(uint64_t available_workers, uin
 		return 1;
 	}
 
-	const uint64_t w_quarter = (available_workers + 3ULL) / 4ULL;
-	const uint64_t w_half = (available_workers + 1ULL) / 2ULL;
+	const uint64_t w_quarter = available_workers / 4ULL + (available_workers % 4ULL != 0ULL ? 1ULL : 0ULL);
+	const uint64_t w_half = available_workers / 2ULL + (available_workers % 2ULL != 0ULL ? 1ULL : 0ULL);
 	const uint64_t needed_workers =
 	    estimated_rows == 0 ? 1ULL : (1ULL + (estimated_rows - 1ULL) / ROWS_PER_WORKER_LADDER_UNIT);
 
@@ -153,10 +164,11 @@ AggregateStrategy DistributedOptimizer::ChooseAggregateStrategy(bool has_value_d
 	const double n_per_worker = n / w;
 
 	// Expected distinct groups observed per worker before shuffle via balls-into-bins occupancy.
-	double g_local = 1.0;
-	if (g > 1.0) {
+	const double max_local_groups = std::min(g, n_per_worker);
+	double g_local = max_local_groups;
+	if (g > 1.0 && max_local_groups > 1.0) {
 		const double ratio = n_per_worker / g;
-		g_local = std::clamp(g * (1.0 - std::exp(-ratio)), 1.0, std::min(g, n_per_worker));
+		g_local = std::clamp(g * (1.0 - std::exp(-ratio)), 1.0, max_local_groups);
 	}
 	const double total_partial_rows = w * g_local;
 	const double net_factor = (w - 1.0) / (w * w);
@@ -237,8 +249,9 @@ ResolvedExchangeMode DistributedOptimizer::SelectExchangeMode(const FrozenQueryS
 }
 
 DistributedPlanDecision DistributedOptimizer::Plan(const DistributedPlanRequest &request) {
-	const uint64_t effective_bytes =
-	    request.estimated_input_bytes > 0 ? request.estimated_input_bytes : request.estimated_input_rows * 32ULL;
+	const uint64_t effective_bytes = request.estimated_input_bytes > 0
+	                                     ? request.estimated_input_bytes
+	                                     : SaturatingMulU64(request.estimated_input_rows, 32ULL);
 	const CostEstimate local_cost =
 	    EstimateLocalCost(request.estimated_input_rows, effective_bytes, request.threads_per_worker);
 
@@ -294,7 +307,7 @@ DistributedPlanDecision DistributedOptimizer::Plan(const DistributedPlanRequest 
 	const uint64_t effective_ppw = request.settings.partitions_per_worker > 0
 	                                   ? request.settings.partitions_per_worker
 	                                   : std::max<uint64_t>(1ULL, request.threads_per_worker);
-	const uint64_t partition_count = cohort_width * effective_ppw;
+	const uint64_t partition_count = SaturatingMulU64(cohort_width, effective_ppw);
 
 	string mat_reason;
 	const ResolvedExchangeMode exchange_mode = SelectExchangeMode(

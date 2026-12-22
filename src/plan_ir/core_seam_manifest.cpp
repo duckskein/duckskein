@@ -1,8 +1,8 @@
 #include "duckskein/core_seam_manifest.hpp"
 
-#include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckskein/core_seam_manifest_generated.hpp"
+#include "duckskein/error.hpp"
 
 #include <cctype>
 
@@ -69,14 +69,15 @@ void ValidateCoreBuild(const CorePatchSet &core, const char *running_source_id,
 	const bool valid_running =
 	    IsValidHexId(running_lower, MIN_SOURCE_ID_HEX_LENGTH) && running_lower.size() <= expected_lower.size();
 	if (!valid_expected || !valid_running || !StringUtil::StartsWith(expected_lower, running_lower)) {
-		throw InvalidInputException("UNSUPPORTED_DUCKDB_BUILD: duckskein was compiled against DuckDB %s but the "
-		                            "running library is %s (LOCAL_BINARY_ABI_MISMATCH)",
-		                            core.source_id, running.empty() ? "<unknown>" : running);
+		ThrowDuckSkeinError(DuckSkeinErrorClass::UNSUPPORTED_DUCKDB_BUILD, "LOCAL_BINARY_ABI_MISMATCH",
+		                    StringUtil::Format("duckskein was compiled against DuckDB %s but the running library is %s",
+		                                       core.source_id, running.empty() ? "<unknown>" : running));
 	}
 	if (!missing_required_seams.empty()) {
-		throw InvalidInputException("UNSUPPORTED_DUCKDB_BUILD: DuckDB %s lacks %llu required Core seam(s): %s",
-		                            core.source_id, missing_required_seams.size(),
-		                            StringUtil::Join(missing_required_seams, ", "));
+		ThrowDuckSkeinError(DuckSkeinErrorClass::UNSUPPORTED_DUCKDB_BUILD, "MISSING_REQUIRED_CORE_SEAMS",
+		                    StringUtil::Format("DuckDB %s lacks %llu required Core seam(s): %s", core.source_id,
+		                                       static_cast<uint64_t>(missing_required_seams.size()),
+		                                       StringUtil::Join(missing_required_seams, ", ")));
 	}
 }
 

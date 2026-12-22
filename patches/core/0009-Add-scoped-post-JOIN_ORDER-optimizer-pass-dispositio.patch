@@ -58,10 +58,10 @@ index f56620b3b29..6e7821b0d96 100644
  	unique_ptr<Expression> BindScalarFunction(const Identifier &name, vector<unique_ptr<Expression>> children);
 diff --git a/src/include/duckdb/optimizer/optimizer_pass_disposition.hpp b/src/include/duckdb/optimizer/optimizer_pass_disposition.hpp
 new file mode 100644
-index 00000000000..a9030af516f
+index 00000000000..7e7a4f21bb2
 --- /dev/null
 +++ b/src/include/duckdb/optimizer/optimizer_pass_disposition.hpp
-@@ -0,0 +1,78 @@
+@@ -0,0 +1,82 @@
 +//===----------------------------------------------------------------------===//
 +//                         DuckDB
 +//
@@ -135,9 +135,13 @@ index 00000000000..a9030af516f
 +
 +//! Variant providing preserve_root_bindings == true for subtrees directly below an opaque boundary
 +//! whose root output bindings are pinned by that boundary.
++//! When allow_boundary_pruning == true, passes that prove a subtree dead/unreachable (e.g.
++//! STATISTICS_PROPAGATION or JOIN_ELIMINATION) may prune a boundary placeholder (seen count 0),
++//! while boundary duplication (seen count > 1) is still rejected.
 +void ApplyScopedPassAcrossBoundaries(
 +    unique_ptr<LogicalOperator> &root, const boundary_predicate_t &is_boundary,
-+    const std::function<unique_ptr<LogicalOperator>(unique_ptr<LogicalOperator>, bool)> &run_pass);
++    const std::function<unique_ptr<LogicalOperator>(unique_ptr<LogicalOperator>, bool)> &run_pass,
++    bool allow_boundary_pruning = false);
 +
 +} // namespace duckdb
 diff --git a/src/include/duckdb/optimizer/statistics_propagator.hpp b/src/include/duckdb/optimizer/statistics_propagator.hpp
@@ -177,7 +181,7 @@ index d4be055e086..b8079279c21 100644
    partial_aggregate_pushdown.cpp
    partitioned_execution.cpp
 diff --git a/src/optimizer/optimizer.cpp b/src/optimizer/optimizer.cpp
-index a978edf5cf9..9d572f10722 100644
+index a978edf5cf9..9506d094e72 100644
 --- a/src/optimizer/optimizer.cpp
 +++ b/src/optimizer/optimizer.cpp
 @@ -54,6 +54,7 @@
@@ -199,7 +203,7 @@ index a978edf5cf9..9d572f10722 100644
  
  	// Reuse exact aggregate payloads exposed by filtering SEMI joins.
  	RunOptimizer(OptimizerType::AGGREGATE_REUSE, [&]() {
-@@ -677,4 +682,522 @@ unique_ptr<Expression> Optimizer::BindScalarFunction(const Identifier &name, vec
+@@ -677,4 +682,608 @@ unique_ptr<Expression> Optimizer::BindScalarFunction(const Identifier &name, vec
  	return expr;
  }
  
@@ -458,15 +462,79 @@ index a978edf5cf9..9d572f10722 100644
 +	return subtree;
 +}
 +
++namespace {
++
++//! Returns true if `op`'s GetColumnBindings() exposes column bindings from its child(ren)
++//! rather than introducing a self-contained TableIndex insulation layer (e.g. LogicalProjection).
++bool ExposesChildBindingsInOutput(const LogicalOperator &op) {
++	switch (op.type) {
++	case LogicalOperatorType::LOGICAL_FILTER:
++	case LogicalOperatorType::LOGICAL_LIMIT:
++	case LogicalOperatorType::LOGICAL_ORDER_BY:
++	case LogicalOperatorType::LOGICAL_TOP_N:
++	case LogicalOperatorType::LOGICAL_DISTINCT:
++	case LogicalOperatorType::LOGICAL_SAMPLE:
++	case LogicalOperatorType::LOGICAL_WINDOW:
++	case LogicalOperatorType::LOGICAL_UNNEST:
++	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
++	case LogicalOperatorType::LOGICAL_ANY_JOIN:
++	case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
++	case LogicalOperatorType::LOGICAL_DELIM_JOIN:
++	case LogicalOperatorType::LOGICAL_ASOF_JOIN:
++	case LogicalOperatorType::LOGICAL_POSITIONAL_JOIN:
++	case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
++		return true;
++	default:
++		return false;
++	}
++}
++
++bool HasRootBindingPassthroughTo(const LogicalOperator &op,
++                                 const std::function<bool(const LogicalOperator &)> &is_target) {
++	if (is_target(op)) {
++		return true;
++	}
++	if (!ExposesChildBindingsInOutput(op)) {
++		return false;
++	}
++	for (const auto &child : op.children) {
++		if (child && HasRootBindingPassthroughTo(*child, is_target)) {
++			return true;
++		}
++	}
++	return false;
++}
++
++//! Runs `run_safe` on the maximal subtrees below `slot` whose root output bindings do not expose
++//! any operator matching `is_target`, keeping `slot`'s root output bindings unchanged.
++void RunPreservingRootBindings(unique_ptr<LogicalOperator> &slot,
++                               const std::function<bool(const LogicalOperator &)> &is_target,
++                               const std::function<void(unique_ptr<LogicalOperator> &)> &run_safe) {
++	if (!slot) {
++		return;
++	}
++	if (!HasRootBindingPassthroughTo(*slot, is_target)) {
++		run_safe(slot);
++		return;
++	}
++	for (auto &child : slot->children) {
++		RunPreservingRootBindings(child, is_target, run_safe);
++	}
++}
++
++} // namespace
++
 +void Optimizer::RunPostJoinOrderOptimizersWithPolicy() {
 +	auto run_local_pass =
 +	    [&](OptimizerType type,
-+	        const std::function<unique_ptr<LogicalOperator>(unique_ptr<LogicalOperator>, bool)> &pass_fn) {
++	        const std::function<unique_ptr<LogicalOperator>(unique_ptr<LogicalOperator>, bool)> &pass_fn,
++	        bool allow_boundary_pruning = false) {
 +		    if (pass_disposition_policy.GetEffectiveScope(type) != OptimizerPassScopeClass::NATIVE_LOCAL) {
 +			    return;
 +		    }
 +		    RunOptimizer(type, [&]() {
-+			    ApplyScopedPassAcrossBoundaries(plan, pass_disposition_policy.is_boundary_operator, pass_fn);
++			    ApplyScopedPassAcrossBoundaries(plan, pass_disposition_policy.is_boundary_operator, pass_fn,
++			                                    allow_boundary_pruning);
 +		    });
 +	    };
 +
@@ -484,10 +552,13 @@ index a978edf5cf9..9d572f10722 100644
 +		return region;
 +	});
 +
-+	run_local_pass(OptimizerType::JOIN_ELIMINATION, [&](unique_ptr<LogicalOperator> region, bool) {
-+		JoinElimination join_elimination;
-+		return join_elimination.Optimize(std::move(region));
-+	});
++	run_local_pass(
++	    OptimizerType::JOIN_ELIMINATION,
++	    [&](unique_ptr<LogicalOperator> region, bool) {
++		    JoinElimination join_elimination;
++		    return join_elimination.Optimize(std::move(region));
++	    },
++	    true);
 +
 +	run_local_pass(OptimizerType::REDUNDANT_ORDER_KEYS, [&](unique_ptr<LogicalOperator> region, bool) {
 +		RemoveRedundantOrderKeys remove_redundant_order_keys;
@@ -506,18 +577,22 @@ index a978edf5cf9..9d572f10722 100644
 +		return region;
 +	});
 +
-+	run_local_pass(
-+	    OptimizerType::DUPLICATE_GROUPS, [&](unique_ptr<LogicalOperator> region, bool preserve_root_bindings) {
-+		    RemoveDuplicateGroups remove(*this);
-+		    if (preserve_root_bindings && region->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
-+			    for (auto &child : region->children) {
-+				    remove.VisitOperator(*child);
-+			    }
-+		    } else {
-+			    remove.VisitOperator(*region);
-+		    }
-+		    return region;
-+	    });
++	run_local_pass(OptimizerType::DUPLICATE_GROUPS,
++	               [&](unique_ptr<LogicalOperator> region, bool preserve_root_bindings) {
++		               auto is_aggregate = [](const LogicalOperator &op) {
++			               return op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY;
++		               };
++		               if (preserve_root_bindings) {
++			               RunPreservingRootBindings(region, is_aggregate, [&](unique_ptr<LogicalOperator> &sub) {
++				               RemoveDuplicateGroups remove(*this);
++				               remove.VisitOperator(*sub);
++			               });
++		               } else {
++			               RemoveDuplicateGroups remove(*this);
++			               remove.VisitOperator(*region);
++		               }
++		               return region;
++	               });
 +
 +	run_local_pass(OptimizerType::COMMON_SUBEXPRESSIONS, [&](unique_ptr<LogicalOperator> region, bool) {
 +		CommonSubExpressionOptimizer cse_optimizer(binder);
@@ -582,41 +657,43 @@ index a978edf5cf9..9d572f10722 100644
 +	if (!CTEContainsDML(*plan) && pass_disposition_policy.GetEffectiveScope(OptimizerType::STATISTICS_PROPAGATION) ==
 +	                                  OptimizerPassScopeClass::NATIVE_LOCAL) {
 +		RunOptimizer(OptimizerType::STATISTICS_PROPAGATION, [&]() {
-+			ApplyScopedPassAcrossBoundaries(plan, pass_disposition_policy.is_boundary_operator,
-+			                                [&](unique_ptr<LogicalOperator> region, bool preserve_root_bindings) {
-+				                                StatisticsPropagator propagator(*this, region, stats_mode,
-+				                                                                preserve_root_bindings);
-+				                                propagator.PropagateStatistics(region);
-+				                                auto region_stats = propagator.GetStatisticsMap();
-+				                                for (auto &entry : region_stats) {
-+					                                statistics_map[entry.first] = std::move(entry.second);
-+				                                }
-+				                                removed_expressions |= propagator.HasRemovedExpressions();
-+				                                return region;
-+			                                });
++			ApplyScopedPassAcrossBoundaries(
++			    plan, pass_disposition_policy.is_boundary_operator,
++			    [&](unique_ptr<LogicalOperator> region, bool preserve_root_bindings) {
++				    StatisticsPropagator propagator(*this, region, stats_mode, preserve_root_bindings);
++				    propagator.PropagateStatistics(region);
++				    auto region_stats = propagator.GetStatisticsMap();
++				    for (auto &entry : region_stats) {
++					    statistics_map[entry.first] = std::move(entry.second);
++				    }
++				    removed_expressions |= propagator.HasRemovedExpressions();
++				    return region;
++			    },
++			    true);
 +			propagated_statistics = true;
 +		});
 +	}
 +	if (propagated_statistics) {
 +		if (pass_disposition_policy.GetEffectiveInlinedScope(InlinedOptimizerSite::MULTI_STAGE_AGGREGATE_COST_BASED) ==
 +		    OptimizerPassScopeClass::NATIVE_LOCAL) {
-+			ApplyScopedPassAcrossBoundaries(plan, pass_disposition_policy.is_boundary_operator,
-+			                                [&](unique_ptr<LogicalOperator> region, bool preserve_root_bindings) {
-+				                                MultiStageAggregateRewriter costed_rewriter(
-+				                                    *this, AggregateRewritePolicy::COST_BASED, false, statistics_map);
-+				                                costed_rewriter.VisitOperator(region);
-+				                                if (costed_rewriter.WasChanged()) {
-+					                                StatisticsPropagator propagator(*this, region, stats_mode,
-+					                                                                preserve_root_bindings);
-+					                                propagator.PropagateStatistics(region);
-+					                                auto region_stats = propagator.GetStatisticsMap();
-+					                                for (auto &entry : region_stats) {
-+						                                statistics_map[entry.first] = std::move(entry.second);
-+					                                }
-+					                                removed_expressions |= propagator.HasRemovedExpressions();
-+				                                }
-+				                                return region;
-+			                                });
++			ApplyScopedPassAcrossBoundaries(
++			    plan, pass_disposition_policy.is_boundary_operator,
++			    [&](unique_ptr<LogicalOperator> region, bool preserve_root_bindings) {
++				    MultiStageAggregateRewriter costed_rewriter(*this, AggregateRewritePolicy::COST_BASED, false,
++				                                                statistics_map);
++				    costed_rewriter.VisitOperator(region);
++				    if (costed_rewriter.WasChanged()) {
++					    StatisticsPropagator propagator(*this, region, stats_mode, preserve_root_bindings);
++					    propagator.PropagateStatistics(region);
++					    auto region_stats = propagator.GetStatisticsMap();
++					    for (auto &entry : region_stats) {
++						    statistics_map[entry.first] = std::move(entry.second);
++					    }
++					    removed_expressions |= propagator.HasRemovedExpressions();
++				    }
++				    return region;
++			    },
++			    true);
 +		}
 +		run_local_pass(OptimizerType::PROJECTION_PLACEMENT, [&](unique_ptr<LogicalOperator> region, bool) {
 +			ProjectionPlacementOptimizer projection_placement(*this, statistics_map);
@@ -628,13 +705,16 @@ index a978edf5cf9..9d572f10722 100644
 +	bool topn_used_late_materialization = false;
 +	run_local_pass(
 +	    OptimizerType::TOP_N_WINDOW_ELIMINATION, [&](unique_ptr<LogicalOperator> region, bool preserve_root_bindings) {
-+		    if (preserve_root_bindings && region->type == LogicalOperatorType::LOGICAL_FILTER &&
-+		        !region->children.empty() && region->children[0]->type == LogicalOperatorType::LOGICAL_WINDOW) {
-+			    for (auto &child : region->children[0]->children) {
++		    auto is_filter_over_window = [](const LogicalOperator &op) {
++			    return op.type == LogicalOperatorType::LOGICAL_FILTER && !op.children.empty() && op.children[0] &&
++			           op.children[0]->type == LogicalOperatorType::LOGICAL_WINDOW;
++		    };
++		    if (preserve_root_bindings) {
++			    RunPreservingRootBindings(region, is_filter_over_window, [&](unique_ptr<LogicalOperator> &sub) {
 +				    TopNWindowElimination topn_window_elimination(context, *this, &statistics_map);
-+				    child = topn_window_elimination.Optimize(std::move(child));
++				    sub = topn_window_elimination.Optimize(std::move(sub));
 +				    topn_used_late_materialization |= topn_window_elimination.UsedLateMaterialization();
-+			    }
++			    });
 +			    return region;
 +		    }
 +		    TopNWindowElimination topn_window_elimination(context, *this, &statistics_map);
@@ -643,18 +723,22 @@ index a978edf5cf9..9d572f10722 100644
 +		    return region;
 +	    });
 +
-+	run_local_pass(
-+	    OptimizerType::COMMON_AGGREGATE, [&](unique_ptr<LogicalOperator> region, bool preserve_root_bindings) {
-+		    CommonAggregateOptimizer common_aggregate;
-+		    if (preserve_root_bindings && region->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
-+			    for (auto &child : region->children) {
-+				    common_aggregate.VisitOperator(*child);
-+			    }
-+		    } else {
-+			    common_aggregate.VisitOperator(*region);
-+		    }
-+		    return region;
-+	    });
++	run_local_pass(OptimizerType::COMMON_AGGREGATE,
++	               [&](unique_ptr<LogicalOperator> region, bool preserve_root_bindings) {
++		               auto is_aggregate = [](const LogicalOperator &op) {
++			               return op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY;
++		               };
++		               if (preserve_root_bindings) {
++			               RunPreservingRootBindings(region, is_aggregate, [&](unique_ptr<LogicalOperator> &sub) {
++				               CommonAggregateOptimizer common_aggregate;
++				               common_aggregate.VisitOperator(*sub);
++			               });
++		               } else {
++			               CommonAggregateOptimizer common_aggregate;
++			               common_aggregate.VisitOperator(*region);
++		               }
++		               return region;
++	               });
 +
 +	if (removed_expressions || topn_used_late_materialization) {
 +		run_local_pass(OptimizerType::UNUSED_COLUMNS, [&](unique_ptr<LogicalOperator> region, bool) {
@@ -676,20 +760,23 @@ index a978edf5cf9..9d572f10722 100644
 +		return expression_heuristics.Rewrite(std::move(region));
 +	});
 +
-+	run_local_pass(
-+	    OptimizerType::PARTITIONED_EXECUTION, [&](unique_ptr<LogicalOperator> region, bool preserve_root_bindings) {
-+		    PartitionedExecution partitioned_execution(*this, region);
-+		    if (preserve_root_bindings && (region->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY ||
-+		                                   region->type == LogicalOperatorType::LOGICAL_ORDER_BY ||
-+		                                   region->type == LogicalOperatorType::LOGICAL_WINDOW)) {
-+			    for (auto &child : region->children) {
-+				    partitioned_execution.Optimize(child);
-+			    }
-+		    } else {
-+			    partitioned_execution.Optimize(region);
-+		    }
-+		    return region;
-+	    });
++	run_local_pass(OptimizerType::PARTITIONED_EXECUTION, [&](unique_ptr<LogicalOperator> region,
++	                                                         bool preserve_root_bindings) {
++		auto is_partitioned_target = [](const LogicalOperator &op) {
++			return op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY ||
++			       op.type == LogicalOperatorType::LOGICAL_ORDER_BY || op.type == LogicalOperatorType::LOGICAL_WINDOW;
++		};
++		if (preserve_root_bindings) {
++			RunPreservingRootBindings(region, is_partitioned_target, [&](unique_ptr<LogicalOperator> &sub) {
++				PartitionedExecution partitioned_execution(*this, sub);
++				partitioned_execution.Optimize(sub);
++			});
++		} else {
++			PartitionedExecution partitioned_execution(*this, region);
++			partitioned_execution.Optimize(region);
++		}
++		return region;
++	});
 +
 +	run_local_pass(OptimizerType::JOIN_FILTER_PUSHDOWN, [&](unique_ptr<LogicalOperator> region, bool) {
 +		JoinFilterPushdownOptimizer join_filter_pushdown(*this);
@@ -699,11 +786,14 @@ index a978edf5cf9..9d572f10722 100644
 +
 +	run_local_pass(OptimizerType::ROW_NUMBER_REWRITER,
 +	               [&](unique_ptr<LogicalOperator> region, bool preserve_root_bindings) {
-+		               if (preserve_root_bindings && region->type == LogicalOperatorType::LOGICAL_WINDOW) {
-+			               for (auto &child : region->children) {
++		               auto is_window = [](const LogicalOperator &op) {
++			               return op.type == LogicalOperatorType::LOGICAL_WINDOW;
++		               };
++		               if (preserve_root_bindings) {
++			               RunPreservingRootBindings(region, is_window, [&](unique_ptr<LogicalOperator> &sub) {
 +				               RowNumberRewriter window_rewriter;
-+				               child = window_rewriter.Optimize(std::move(child));
-+			               }
++				               sub = window_rewriter.Optimize(std::move(sub));
++			               });
 +			               return region;
 +		               }
 +		               RowNumberRewriter window_rewriter;
@@ -724,10 +814,10 @@ index a978edf5cf9..9d572f10722 100644
  } // namespace duckdb
 diff --git a/src/optimizer/optimizer_pass_disposition.cpp b/src/optimizer/optimizer_pass_disposition.cpp
 new file mode 100644
-index 00000000000..7eafab2a093
+index 00000000000..d83d8472876
 --- /dev/null
 +++ b/src/optimizer/optimizer_pass_disposition.cpp
-@@ -0,0 +1,474 @@
+@@ -0,0 +1,475 @@
 +#include "duckdb/optimizer/optimizer_pass_disposition.hpp"
 +
 +#include "duckdb/common/exception.hpp"
@@ -866,7 +956,7 @@ index 00000000000..7eafab2a093
 +void ApplyPassAcrossBoundariesInternal(
 +    unique_ptr<LogicalOperator> &root, const boundary_predicate_t &is_boundary,
 +    const std::function<unique_ptr<LogicalOperator>(unique_ptr<LogicalOperator>, bool)> &run_pass,
-+    bool preserve_root_bindings) {
++    bool preserve_root_bindings, bool allow_boundary_pruning) {
 +	if (!root) {
 +		return;
 +	}
@@ -881,7 +971,7 @@ index 00000000000..7eafab2a093
 +				continue;
 +			}
 +			auto expected_bindings = child->GetColumnBindings();
-+			ApplyPassAcrossBoundariesInternal(child, is_boundary, run_pass, true);
++			ApplyPassAcrossBoundariesInternal(child, is_boundary, run_pass, true, allow_boundary_pruning);
 +			if (!child || child->GetColumnBindings() != expected_bindings) {
 +				throw InternalException("Local optimizer pass altered column bindings below an opaque boundary");
 +			}
@@ -905,10 +995,10 @@ index 00000000000..7eafab2a093
 +	vector<idx_t> seen_counts(detached.size(), 0);
 +	CountPlaceholders(*root, placeholder_index, seen_counts);
 +	for (idx_t i = 0; i < seen_counts.size(); i++) {
-+		if (seen_counts[i] != 1) {
++		if (seen_counts[i] > 1 || (!allow_boundary_pruning && seen_counts[i] != 1)) {
 +			throw InternalException(
-+			    "Local optimizer pass altered opaque boundary evaluation count (expected 1, found %llu)",
-+			    seen_counts[i]);
++			    "Local optimizer pass altered opaque boundary evaluation count (expected %s, found %llu)",
++			    allow_boundary_pruning ? "at most 1" : "1", seen_counts[i]);
 +		}
 +	}
 +
@@ -922,7 +1012,7 @@ index 00000000000..7eafab2a093
 +				continue;
 +			}
 +			auto expected_bindings = child->GetColumnBindings();
-+			ApplyPassAcrossBoundariesInternal(child, is_boundary, run_pass, true);
++			ApplyPassAcrossBoundariesInternal(child, is_boundary, run_pass, true, allow_boundary_pruning);
 +			if (!child || child->GetColumnBindings() != expected_bindings) {
 +				throw InternalException("Local optimizer pass altered column bindings below an opaque boundary");
 +			}
@@ -1191,14 +1281,15 @@ index 00000000000..7eafab2a093
 +    unique_ptr<LogicalOperator> &root, const boundary_predicate_t &is_boundary,
 +    const std::function<unique_ptr<LogicalOperator>(unique_ptr<LogicalOperator>)> &run_pass) {
 +	ApplyPassAcrossBoundariesInternal(
-+	    root, is_boundary, [&](unique_ptr<LogicalOperator> region, bool) { return run_pass(std::move(region)); },
++	    root, is_boundary, [&](unique_ptr<LogicalOperator> region, bool) { return run_pass(std::move(region)); }, false,
 +	    false);
 +}
 +
 +void ApplyScopedPassAcrossBoundaries(
 +    unique_ptr<LogicalOperator> &root, const boundary_predicate_t &is_boundary,
-+    const std::function<unique_ptr<LogicalOperator>(unique_ptr<LogicalOperator>, bool)> &run_pass) {
-+	ApplyPassAcrossBoundariesInternal(root, is_boundary, run_pass, false);
++    const std::function<unique_ptr<LogicalOperator>(unique_ptr<LogicalOperator>, bool)> &run_pass,
++    bool allow_boundary_pruning) {
++	ApplyPassAcrossBoundariesInternal(root, is_boundary, run_pass, false, allow_boundary_pruning);
 +}
 +
 +} // namespace duckdb
@@ -1282,10 +1373,10 @@ index 9c87ea5998d..0aaea251c90 100644
      test_lifecycle_hooks.cpp
 diff --git a/test/api/test_optimizer_pass_disposition.cpp b/test/api/test_optimizer_pass_disposition.cpp
 new file mode 100644
-index 00000000000..9fee6c033d2
+index 00000000000..4ef9618a9c1
 --- /dev/null
 +++ b/test/api/test_optimizer_pass_disposition.cpp
-@@ -0,0 +1,688 @@
+@@ -0,0 +1,831 @@
 +#include "catch.hpp"
 +#include "test_helpers.hpp"
 +
@@ -1863,6 +1954,98 @@ index 00000000000..9fee6c033d2
 +			    REQUIRE(CountOperatorType(plan, LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) >= 1);
 +		    });
 +	}
++
++	SECTION("M6-15: preserve_root_bindings walks through Filter/Limit/Order passthrough chains") {
++		// 1. Boundary -> Filter -> Aggregate (pins COMMON_AGGREGATE and DUPLICATE_GROUPS through Filter).
++		run_scenario(
++		    "SELECT a, avg(v) AS a1, sum(v) AS s2 FROM t GROUP BY a, a HAVING sum(v) > 0 ORDER BY a",
++		    [](ClientContext &ctx, Optimizer &opt, const NativeJoinPlanningView &view) {
++			    opt.SetPassDispositionPolicy(MakeOpaqueBoundaryPolicy());
++			    auto copy = view.root->Copy(ctx);
++			    REQUIRE(WrapFirstByTypeWithBoundary(copy, LogicalOperatorType::LOGICAL_FILTER));
++			    return copy;
++		    },
++		    [](LogicalOperator &plan) {
++			    auto aggr = FindFirstByType(plan, LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY);
++			    REQUIRE(aggr != nullptr);
++			    REQUIRE(aggr->Cast<LogicalAggregate>().expressions.size() == 3);
++		    });
++
++		// 2. Boundary -> Limit -> Filter -> Window (pins TOP_N_WINDOW_ELIMINATION through Limit).
++		run_scenario(
++		    "SELECT count(*), sum(rn), sum(id) FROM ("
++		    "SELECT id, a, rn FROM (SELECT id, a, row_number() OVER (PARTITION BY a ORDER BY v, id) AS rn FROM t) "
++		    "WHERE rn <= 2 LIMIT 100)",
++		    [](ClientContext &ctx, Optimizer &opt, const NativeJoinPlanningView &view) {
++			    opt.SetPassDispositionPolicy(MakeOpaqueBoundaryPolicy());
++			    auto copy = view.root->Copy(ctx);
++			    REQUIRE(WrapFirstByTypeWithBoundary(copy, LogicalOperatorType::LOGICAL_LIMIT));
++			    return copy;
++		    },
++		    [](LogicalOperator &plan) { REQUIRE(CountOperatorType(plan, LogicalOperatorType::LOGICAL_WINDOW) == 1); });
++
++		// 3. Boundary -> TopN (Limit over OrderBy) -> Filter -> Window (pins TOP_N_WINDOW_ELIMINATION through TopN).
++		run_scenario(
++		    "SELECT id, a, rn FROM (SELECT id, a, row_number() OVER (PARTITION BY a ORDER BY v, id) AS rn FROM t) "
++		    "WHERE rn <= 2 ORDER BY a, rn LIMIT 10",
++		    [](ClientContext &ctx, Optimizer &opt, const NativeJoinPlanningView &view) {
++			    opt.SetPassDispositionPolicy(MakeOpaqueBoundaryPolicy());
++			    auto copy = view.root->Copy(ctx);
++			    REQUIRE(WrapFirstByTypeWithBoundary(copy, LogicalOperatorType::LOGICAL_LIMIT));
++			    return copy;
++		    },
++		    [](LogicalOperator &plan) { REQUIRE(CountOperatorType(plan, LogicalOperatorType::LOGICAL_WINDOW) == 1); });
++
++		// 4. Boundary -> Filter -> Window (pins ROW_NUMBER_REWRITER through Filter; rn % 2 = 0 does not match
++		//    TOP_N_WINDOW_ELIMINATION).
++		run_scenario(
++		    "SELECT count(*), sum(rn) FROM (SELECT id, row_number() OVER () AS rn FROM t) WHERE rn % 2 = 0",
++		    [](ClientContext &ctx, Optimizer &opt, const NativeJoinPlanningView &view) {
++			    opt.SetPassDispositionPolicy(MakeOpaqueBoundaryPolicy());
++			    auto copy = view.root->Copy(ctx);
++			    REQUIRE(WrapFirstByTypeWithBoundary(copy, LogicalOperatorType::LOGICAL_FILTER));
++			    return copy;
++		    },
++		    [](LogicalOperator &plan) { REQUIRE(CountOperatorType(plan, LogicalOperatorType::LOGICAL_WINDOW) == 1); });
++	}
++
++	SECTION("M6-16: Dead-subtree pruning passes may prune unreachable boundaries while still rejecting duplication") {
++		// 1. JOIN_ELIMINATION pruning an unused LEFT JOIN RHS wrapped in an opaque boundary.
++		run_scenario(
++		    "SELECT DISTINCT p.k FROM probe p LEFT JOIN (SELECT DISTINCT k FROM build) b ON p.k = b.k ORDER BY p.k "
++		    "LIMIT 20",
++		    [](ClientContext &ctx, Optimizer &opt, const NativeJoinPlanningView &view) {
++			    opt.SetPassDispositionPolicy(MakeOpaqueBoundaryPolicy());
++			    auto copy = view.root->Copy(ctx);
++			    auto join = FindFirstByType(*copy, LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
++			    REQUIRE(join != nullptr);
++			    join->children[1] = make_uniq<TestOpaqueBoundaryOperator>(std::move(join->children[1]));
++			    return copy;
++		    },
++		    [](LogicalOperator &plan) {
++			    // Unused LEFT JOIN RHS was cleanly pruned without throwing on seen_counts == 0.
++			    REQUIRE(CountOperatorType(plan, LogicalOperatorType::LOGICAL_COMPARISON_JOIN) == 0);
++		    });
++
++		// 2. STATISTICS_PROPAGATION pruning an empty join whose other side is wrapped in an opaque boundary.
++		run_scenario(
++		    "SELECT p.k, b.b FROM probe p JOIN build b ON p.k = b.k WHERE p.k < 0",
++		    [](ClientContext &ctx, Optimizer &opt, const NativeJoinPlanningView &view) {
++			    opt.SetPassDispositionPolicy(MakeOpaqueBoundaryPolicy());
++			    auto copy = view.root->Copy(ctx);
++			    auto join = FindFirstByType(*copy, LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
++			    if (join) {
++				    // Wrap the build side in an opaque boundary; probe side stats (min k = 0) prove p.k < 0 empty.
++				    idx_t build_idx = FindGetByTableName(*join->children[1], "build") ? 1 : 0;
++				    join->children[build_idx] =
++				        make_uniq<TestOpaqueBoundaryOperator>(std::move(join->children[build_idx]));
++			    }
++			    return copy;
++		    },
++		    [](LogicalOperator &plan) {
++			    REQUIRE(CountOperatorType(plan, LogicalOperatorType::LOGICAL_EMPTY_RESULT) >= 1);
++		    });
++	}
 +}
 +
 +TEST_CASE("ApplyPassAcrossBoundaries enforces evaluation count and column binding invariants",
@@ -1898,6 +2081,57 @@ index 00000000000..9fee6c033d2
 +				                              return region;
 +			                              }),
 +			    InternalException);
++		}
++
++		// 3. M6-16: allow_boundary_pruning permits dropping an unreachable boundary (count 0)
++		//    while still rejecting boundary duplication (count > 1).
++		{
++			unique_ptr<Planner> planner;
++			auto plan = BuildUnoptimizedPlan(*con.context, "SELECT id FROM t LIMIT 5", planner);
++			REQUIRE(WrapFirstByTypeWithBoundary(plan, LogicalOperatorType::LOGICAL_PROJECTION));
++			REQUIRE_NOTHROW(ApplyScopedPassAcrossBoundaries(
++			    plan, IsTestOpaqueBoundary,
++			    [](unique_ptr<LogicalOperator> region, bool) -> unique_ptr<LogicalOperator> {
++				    return make_uniq<LogicalEmptyResult>(std::move(region));
++			    },
++			    true));
++			REQUIRE(plan->type == LogicalOperatorType::LOGICAL_EMPTY_RESULT);
++		}
++		{
++			struct DuplicatePlaceholderParent final : public LogicalExtensionOperator {
++				explicit DuplicatePlaceholderParent(unique_ptr<LogicalOperator> child) {
++					auto *raw = child.get();
++					children.push_back(std::move(child));
++					children.push_back(unique_ptr<LogicalOperator>(raw));
++				}
++				~DuplicatePlaceholderParent() override {
++					if (children.size() == 2) {
++						(void)children[1].release();
++					}
++				}
++				PhysicalOperator &CreatePlan(ClientContext &, PhysicalPlanGenerator &) override {
++					throw InternalException("not materialized");
++				}
++				string GetExtensionName() const override {
++					return "test_dup_parent";
++				}
++				bool SupportSerialization() const override {
++					return false;
++				}
++				void ResolveTypes() override {
++				}
++			};
++			unique_ptr<Planner> planner;
++			auto plan = BuildUnoptimizedPlan(*con.context, "SELECT id FROM t LIMIT 5", planner);
++			REQUIRE(WrapFirstByTypeWithBoundary(plan, LogicalOperatorType::LOGICAL_PROJECTION));
++			REQUIRE_THROWS_AS(ApplyScopedPassAcrossBoundaries(
++			                      plan, IsTestOpaqueBoundary,
++			                      [](unique_ptr<LogicalOperator> region, bool) -> unique_ptr<LogicalOperator> {
++				                      auto &limit = region->Cast<LogicalLimit>();
++				                      return make_uniq<DuplicatePlaceholderParent>(std::move(limit.children[0]));
++			                      },
++			                      true),
++			                  InternalException);
 +		}
 +	});
 +}

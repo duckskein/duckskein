@@ -913,7 +913,7 @@ index a28d540a967..7874fee011c 100644
  	auto &top_n =
  	    Make<PhysicalTopN>(op.types, std::move(op.orders), NumericCast<idx_t>(op.limit), NumericCast<idx_t>(op.offset),
 diff --git a/src/include/duckdb/execution/physical_plan_generator.hpp b/src/include/duckdb/execution/physical_plan_generator.hpp
-index a87a9e31677..16d1d51bcc3 100644
+index 8fa42b14cb7..72838c636ae 100644
 --- a/src/include/duckdb/execution/physical_plan_generator.hpp
 +++ b/src/include/duckdb/execution/physical_plan_generator.hpp
 @@ -10,6 +10,7 @@
@@ -933,7 +933,7 @@ index a87a9e31677..16d1d51bcc3 100644
  		static_assert(std::is_base_of<PhysicalOperator, T>::value, "T must be a physical operator");
  		auto ptr = arena.Make<T>(*this, std::forward<ARGS>(args)...);
  		ops.push_back(*ptr);
-@@ -118,7 +119,7 @@ public:
+@@ -121,7 +122,7 @@ public:
  	                                     PhysicalOperator &child, vector<column_t> &partition_columns);
  	//! Make a physical operator in the physical plan.
  	template <class T, class... ARGS>
@@ -942,7 +942,7 @@ index a87a9e31677..16d1d51bcc3 100644
  		return physical_plan->Make<T>(std::forward<ARGS>(args)...);
  	}
  
-@@ -126,6 +127,15 @@ public:
+@@ -129,6 +130,15 @@ public:
  	//! Creates a new (empty) physical plan if none exists yet.
  	ArenaAllocator &ArenaRef();
  
@@ -958,7 +958,7 @@ index a87a9e31677..16d1d51bcc3 100644
  public:
  	PhysicalOperator &ResolveDefaultsProjection(LogicalInsert &op, PhysicalOperator &child);
  	//! Plans the copy without expanding op.file_path
-@@ -199,6 +209,7 @@ private:
+@@ -202,6 +212,7 @@ private:
  	ClientContext &context;
  	unique_ptr<PhysicalPlan> physical_plan;
  	reference_set_t<const PhysicalOperator> non_repeatable_operators;

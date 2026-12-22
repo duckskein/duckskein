@@ -10,18 +10,26 @@
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/main/query_profiler.hpp"
+#include "duckdb/main/settings.hpp"
 #include "duckskein/cluster/cluster_manager.hpp"
 #include "duckskein/interface/explain_snapshot.hpp"
 #include "duckskein/interface/sql_interface.hpp"
+#include "duckskein/plan_ir/plan_envelope.hpp"
+#include "duckskein/provider/write_coordinator.hpp"
 #include "duckskein_extension.hpp"
 
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <limits>
+#include <locale>
 #include <map>
+#include <mutex>
 #include <set>
+#include <thread>
 
 using namespace duckdb;
 using namespace duckdb::duckskein;
@@ -448,6 +456,7 @@ TEST_CASE("DuckSkein LocalClusterManager lifecycle, selection truth table, and c
 		fake_peers["10.0.0.4:7400"] = make_healthy("10.0.0.4:7400");
 		fake_peers["10.0.0.5:7400"] = make_healthy("10.0.0.5:7400");
 		fake_peers["10.0.0.6:7400"] = make_healthy("10.0.0.6:7400");
+		fake_peers["10.0.0.7:7400"] = make_healthy("10.0.0.7:7400");
 
 		mgr.SetProbeFunction([&](const NormalizedEndpoint &ep, const GlobalWorkerSettings &) {
 			auto it = fake_peers.find(ep.canonical);
@@ -460,7 +469,8 @@ TEST_CASE("DuckSkein LocalClusterManager lifecycle, selection truth table, and c
 			return missing;
 		});
 
-		for (const auto &ep : {"10.0.0.2:7400", "10.0.0.3:7400", "10.0.0.4:7400", "10.0.0.5:7400", "10.0.0.6:7400"}) {
+		for (const auto &ep :
+		     {"10.0.0.2:7400", "10.0.0.3:7400", "10.0.0.4:7400", "10.0.0.5:7400", "10.0.0.6:7400", "10.0.0.7:7400"}) {
 			(void)mgr.AddWorker("prod", ep, tls_settings, false);
 		}
 
@@ -470,10 +480,11 @@ TEST_CASE("DuckSkein LocalClusterManager lifecycle, selection truth table, and c
 		fake_peers["10.0.0.4:7400"].advertised_endpoint = "bad-endpoint";
 		fake_peers["10.0.0.5:7400"].core_build_id = "deadbeef00:other-patch";
 		fake_peers["10.0.0.6:7400"].execution_profile_id = "other-profile";
+		fake_peers["10.0.0.7:7400"].protocol_version = "2";
 
 		// Check with valid mTLS.
 		auto check_rows = mgr.RunClusterCheck("prod", tls_settings);
-		REQUIRE(check_rows.size() == 6);
+		REQUIRE(check_rows.size() == 7);
 		REQUIRE(check_rows[0].status == "OK");
 		REQUIRE(check_rows[0].tls_mode == "MTLS");
 		REQUIRE(check_rows[1].status == "OK");
@@ -482,6 +493,7 @@ TEST_CASE("DuckSkein LocalClusterManager lifecycle, selection truth table, and c
 		REQUIRE(check_rows[3].status == "ENDPOINT_MISMATCH");
 		REQUIRE(check_rows[4].status == "BUILD_MISMATCH");
 		REQUIRE(check_rows[5].status == "PROFILE_MISMATCH");
+		REQUIRE(check_rows[6].status == "PROTOCOL_MISMATCH");
 
 		// Also test CATALOG_MISMATCH.
 		fake_peers["10.0.0.2:7400"].catalog_parity = false;
@@ -497,17 +509,29 @@ TEST_CASE("DuckSkein LocalClusterManager lifecycle, selection truth table, and c
 		REQUIRE(tls_err_rows[1].status == "TLS_ERROR");
 		REQUIRE(tls_err_rows[1].detail.find("MTLS_REQUIRED_FOR_NON_LOOPBACK") != string::npos);
 
-		// Verify SelectCluster excludes unhealthy peers without mutating configured cluster size.
+		// Verify SelectCluster excludes ALL unhealthy/incompatible peers (including BUILD_MISMATCH,
+		// PROTOCOL_MISMATCH, and CATALOG_MISMATCH) without mutating configured cluster size (M2-19).
 		auto sel = mgr.SelectCluster(ExecutionMode::AUTO, "prod", tls_settings, true);
-		REQUIRE(sel.configured_endpoints.size() == 6);
-		REQUIRE(sel.available_workers.size() == 3);
-		REQUIRE(sel.excluded_workers.size() == 3);
-		REQUIRE(mgr.ListClusters()[0].worker_count == 6);
+		REQUIRE(sel.configured_endpoints.size() == 7);
+		REQUIRE(sel.available_workers.size() == 1);
+		REQUIRE(sel.available_workers[0].endpoint == "127.0.0.1:7400");
+		REQUIRE(sel.excluded_workers.size() == 6);
+		std::map<string, string> excluded_reasons;
+		for (const auto &ex : sel.excluded_workers) {
+			excluded_reasons[ex.endpoint] = ex.reason;
+		}
+		REQUIRE(excluded_reasons["10.0.0.2:7400"] == "CATALOG_MISMATCH");
+		REQUIRE(excluded_reasons["10.0.0.3:7400"] == "Timed out");
+		REQUIRE(excluded_reasons["10.0.0.4:7400"].find("ENDPOINT_MISMATCH") != string::npos);
+		REQUIRE(excluded_reasons["10.0.0.5:7400"] == "BUILD_MISMATCH");
+		REQUIRE(excluded_reasons["10.0.0.6:7400"] == "EXECUTION_PROFILE_MISMATCH");
+		REQUIRE(excluded_reasons["10.0.0.7:7400"] == "PROTOCOL_MISMATCH");
+		REQUIRE(mgr.ListClusters()[0].worker_count == 7);
 
 		// Also verify SelectCluster excludes non-loopback peers when mTLS is unconfigured.
 		auto sel_no_tls = mgr.SelectCluster(ExecutionMode::AUTO, "prod", settings, true);
 		REQUIRE(sel_no_tls.available_workers.size() == 1);
-		REQUIRE(sel_no_tls.excluded_workers.size() == 5);
+		REQUIRE(sel_no_tls.excluded_workers.size() == 6);
 	}
 }
 
@@ -1267,5 +1291,820 @@ TEST_CASE("DuckSkein EXPLAIN formats, EXPLAIN ANALYZE overlay, and built-in EXPL
 		REQUIRE(!err.HasError());
 		REQUIRE(custom_doc->GetRoot().GetMember("decision").GetString() == "HYBRID");
 		REQUIRE(custom_doc->GetRoot().GetMember("overlay_digest").GetString() == overlay.overlay_digest);
+	}
+}
+
+namespace {
+
+// Portable custom numpunct facet simulating European locales (comma decimal point, dot thousands separator).
+struct CommaDecimalNumpunct : public std::numpunct<char> {
+	char do_decimal_point() const override {
+		return ',';
+	}
+	char do_thousands_sep() const override {
+		return '.';
+	}
+	std::string do_grouping() const override {
+		return "\3";
+	}
+};
+
+struct ScopedGlobalLocale {
+	std::locale previous;
+	explicit ScopedGlobalLocale(const std::locale &next) : previous(std::locale::global(next)) {
+	}
+	~ScopedGlobalLocale() {
+		std::locale::global(previous);
+	}
+};
+
+// Reusable 2-party latch without sleep for deterministic mutual concurrency tests.
+class TwoPartyBarrier {
+public:
+	void ArriveAndWait() {
+		std::unique_lock<std::mutex> guard(mu);
+		const uint64_t my_gen = gen;
+		if (++arrived == 2) {
+			arrived = 0;
+			gen++;
+			cv.notify_all();
+		} else {
+			cv.wait(guard, [&]() { return gen != my_gen; });
+		}
+	}
+
+private:
+	std::mutex mu;
+	std::condition_variable cv;
+	uint64_t arrived = 0;
+	uint64_t gen = 0;
+};
+
+} // namespace
+
+TEST_CASE("DuckSkein cluster manager hardening: profile parity, deadlock freedom, drain generations, and cache safety",
+          "[duckskein][cluster]") {
+	// Validates M1-10, M2-11, M2-16, M2-17, M2-18, M2-19, M2-21, DSK-CLUSTER-012, DSK-CLUSTER-013, DSK-CLUSTER-017.
+	SECTION("M1-10: LocalClusterManager uses canonical ExecutionProfile::CurrentLocal().ComputeProfileId()") {
+		LocalClusterManager mgr;
+		const string expected_profile = ExecutionProfile::CurrentLocal().ComputeProfileId();
+		REQUIRE(IsLowerHex64(expected_profile));
+		REQUIRE(mgr.GetExecutionProfileId() == expected_profile);
+
+		GlobalWorkerSettings settings;
+		(void)mgr.CreateCluster("canon", settings, false);
+		auto workers = mgr.ListWorkers("canon", settings, /*probe_if_missing=*/true);
+		REQUIRE(workers.size() == 1);
+		REQUIRE(workers[0].execution_profile_id == expected_profile);
+	}
+
+	SECTION("M2-16: StartWorker and CreateCluster invoke start hook outside lock and handle concurrent start/stop") {
+		LocalClusterManager mgr;
+		GlobalWorkerSettings settings;
+
+		// 1. StartWorker hook can call GetWorkerStatus() without deadlocking and observes STARTING.
+		WorkerServiceState observed_in_hook = WorkerServiceState::STOPPED;
+		std::promise<void> hook_entered;
+		auto hook_entered_fut = hook_entered.get_future();
+		std::promise<void> release_hook;
+		auto release_hook_fut = release_hook.get_future().share();
+		std::atomic<uint64_t> stop_hook_calls {0};
+
+		mgr.SetServiceLifecycleHooks(
+		    [&](const NormalizedEndpoint &, const GlobalWorkerSettings &, TlsMode, const string &) {
+			    observed_in_hook = mgr.GetWorkerStatus().worker_state;
+			    hook_entered.set_value();
+			    release_hook_fut.wait();
+		    },
+		    [&]() { stop_hook_calls.fetch_add(1, std::memory_order_acq_rel); });
+
+		auto start_fut = std::async(std::launch::async, [&]() { return mgr.StartWorker("127.0.0.1:7411", settings); });
+		hook_entered_fut.wait();
+		REQUIRE(observed_in_hook == WorkerServiceState::STARTING);
+
+		// Concurrent StartWorker while STARTING throws ROLE_BUSY deterministically.
+		ExpectThrowsContaining([&]() { (void)mgr.StartWorker("127.0.0.1:7411", settings); },
+		                       "DuckSkein ROLE_ACTIVATION_FAILED: [ROLE_BUSY]");
+
+		// Concurrent StopWorker while STARTING cancels startup and triggers stop_hook rollback.
+		auto stop_fut = std::async(std::launch::async, [&]() { return mgr.StopWorker(/*drain=*/false, 0); });
+		while (mgr.GetWorkerStatus().message != "Local Worker service stopping after startup") {
+			std::this_thread::yield();
+		}
+		release_hook.set_value();
+
+		ExpectThrowsContaining([&]() { (void)start_fut.get(); }, "DuckSkein ROLE_ACTIVATION_FAILED: [START_CANCELLED]");
+		const auto stopped = stop_fut.get();
+		REQUIRE(stopped.worker_state == WorkerServiceState::STOPPED);
+		REQUIRE(stop_hook_calls.load(std::memory_order_acquire) == 1);
+		REQUIRE(mgr.GetWorkerStatus().worker_state == WorkerServiceState::STOPPED);
+
+		// 2. Start hook throwing rolls back cleanly to STOPPED.
+		mgr.SetServiceLifecycleHooks([](const NormalizedEndpoint &, const GlobalWorkerSettings &, TlsMode,
+		                                const string &) { throw IOException("simulated bind failure"); },
+		                             nullptr);
+		ExpectThrowsContaining([&]() { (void)mgr.StartWorker("127.0.0.1:7411", settings); }, "simulated bind failure");
+		REQUIRE(mgr.GetWorkerStatus().worker_state == WorkerServiceState::STOPPED);
+
+		// 3. CreateCluster starts Worker outside lock (start hook can query GetWorkerStatus without deadlocking).
+		WorkerServiceState create_hook_state = WorkerServiceState::STOPPED;
+		mgr.SetServiceLifecycleHooks([&](const NormalizedEndpoint &, const GlobalWorkerSettings &, TlsMode,
+		                                 const string &) { create_hook_state = mgr.GetWorkerStatus().worker_state; },
+		                             nullptr);
+		auto created = mgr.CreateCluster("unlocked_create", settings, false);
+		REQUIRE(created.worker_count == 1);
+		REQUIRE(create_hook_state == WorkerServiceState::STARTING);
+		REQUIRE(mgr.GetWorkerStatus().worker_state == WorkerServiceState::READY);
+	}
+
+	SECTION("M2-16: 2-node mutual probes across AddWorker, SelectCluster, ListWorkers, and RunClusterCheck never "
+	        "deadlock") {
+		LocalClusterManager mgr_a;
+		LocalClusterManager mgr_b;
+		GlobalWorkerSettings settings;
+		REQUIRE(mgr_a.StartWorker("127.0.0.1:7421", settings).worker_state == WorkerServiceState::READY);
+		REQUIRE(mgr_b.StartWorker("127.0.0.1:7422", settings).worker_state == WorkerServiceState::READY);
+		(void)mgr_a.CreateCluster("ca", settings, false);
+		(void)mgr_b.CreateCluster("cb", settings, false);
+
+		TwoPartyBarrier barrier;
+		auto make_mutual_probe = [&](LocalClusterManager &peer) {
+			return [&peer, &barrier](const NormalizedEndpoint &ep, const GlobalWorkerSettings &) -> WorkerProbeResult {
+				// Synchronize so both nodes are guaranteed to be inside custom_probe_fn simultaneously, then
+				// acquire the peer's LocalClusterManager::lock via GetWorkerStatus() (would AB-BA deadlock if locked).
+				barrier.ArriveAndWait();
+				const auto peer_status = peer.GetWorkerStatus();
+				WorkerProbeResult res;
+				res.reachable = (peer_status.worker_state == WorkerServiceState::READY);
+				res.advertised_endpoint = ep.canonical;
+				res.worker_session_id = peer_status.worker_session_id;
+				res.protocol_version = "1";
+				res.core_build_id = peer.GetCoreBuildId();
+				res.execution_profile_id = peer.GetExecutionProfileId();
+				res.active_query_count = peer_status.active_query_count;
+				res.rtt_ms = 0.2;
+				res.catalog_parity = true;
+				res.detail = "Mutual peer ready";
+				return res;
+			};
+		};
+		mgr_a.SetProbeFunction(make_mutual_probe(mgr_b));
+		mgr_b.SetProbeFunction(make_mutual_probe(mgr_a));
+
+		// Mutual AddWorker.
+		auto add_a =
+		    std::async(std::launch::async, [&]() { return mgr_a.AddWorker("ca", "127.0.0.1:7422", settings, false); });
+		auto add_b =
+		    std::async(std::launch::async, [&]() { return mgr_b.AddWorker("cb", "127.0.0.1:7421", settings, false); });
+		REQUIRE(add_a.get().worker_count == 2);
+		REQUIRE(add_b.get().worker_count == 2);
+
+		// Mutual SelectCluster (with refresh_probes = true).
+		auto sel_a = std::async(std::launch::async,
+		                        [&]() { return mgr_a.SelectCluster(ExecutionMode::FORCE, "ca", settings, true); });
+		auto sel_b = std::async(std::launch::async,
+		                        [&]() { return mgr_b.SelectCluster(ExecutionMode::FORCE, "cb", settings, true); });
+		REQUIRE(sel_a.get().available_workers.size() == 2);
+		REQUIRE(sel_b.get().available_workers.size() == 2);
+
+		// Mutual ListWorkers (after clearing health cache so remote probes execute).
+		mgr_a.ClearHealthCache();
+		mgr_b.ClearHealthCache();
+		auto list_a = std::async(std::launch::async, [&]() { return mgr_a.ListWorkers("ca", settings, true); });
+		auto list_b = std::async(std::launch::async, [&]() { return mgr_b.ListWorkers("cb", settings, true); });
+		REQUIRE(list_a.get().size() == 2);
+		REQUIRE(list_b.get().size() == 2);
+
+		// Mutual RunClusterCheck.
+		auto chk_a = std::async(std::launch::async, [&]() { return mgr_a.RunClusterCheck("ca", settings); });
+		auto chk_b = std::async(std::launch::async, [&]() { return mgr_b.RunClusterCheck("cb", settings); });
+		auto rows_a = chk_a.get();
+		auto rows_b = chk_b.get();
+		REQUIRE(rows_a.size() == 2);
+		REQUIRE(rows_b.size() == 2);
+		REQUIRE(rows_a[1].status == "OK");
+		REQUIRE(rows_b[1].status == "OK");
+
+		// AddWorker detects concurrent DropCluster and concurrent duplicate AddWorker during unlocked probe.
+		LocalClusterManager mgr_race;
+		(void)mgr_race.CreateCluster("race_c", settings, false);
+		std::promise<void> probe_started;
+		auto probe_started_fut = probe_started.get_future();
+		std::promise<void> probe_resume;
+		auto probe_resume_fut = probe_resume.get_future().share();
+		mgr_race.SetProbeFunction([&](const NormalizedEndpoint &ep, const GlobalWorkerSettings &) {
+			probe_started.set_value();
+			probe_resume_fut.wait();
+			WorkerProbeResult r;
+			r.reachable = true;
+			r.advertised_endpoint = ep.canonical;
+			r.worker_session_id = "ws-r";
+			r.protocol_version = "1";
+			r.core_build_id = mgr_race.GetCoreBuildId();
+			r.execution_profile_id = mgr_race.GetExecutionProfileId();
+			r.catalog_parity = true;
+			return r;
+		});
+		auto drop_race_fut = std::async(
+		    std::launch::async, [&]() { return mgr_race.AddWorker("race_c", "127.0.0.1:7425", settings, false); });
+		probe_started_fut.wait();
+		(void)mgr_race.DropCluster("race_c", false);
+		probe_resume.set_value();
+		ExpectThrowsContaining([&]() { (void)drop_race_fut.get(); }, "DuckSkein CLUSTER_NOT_FOUND:");
+
+		// Concurrent duplicate AddWorker racing during unlocked probe: at most one succeeds.
+		(void)mgr_race.CreateCluster("dup_race_c", settings, false);
+		TwoPartyBarrier dup_barrier;
+		mgr_race.SetProbeFunction([&](const NormalizedEndpoint &ep, const GlobalWorkerSettings &) {
+			dup_barrier.ArriveAndWait();
+			WorkerProbeResult r;
+			r.reachable = true;
+			r.advertised_endpoint = ep.canonical;
+			r.worker_session_id = "ws-dup";
+			r.protocol_version = "1";
+			r.core_build_id = mgr_race.GetCoreBuildId();
+			r.execution_profile_id = mgr_race.GetExecutionProfileId();
+			r.catalog_parity = true;
+			return r;
+		});
+		auto dup1 = std::async(std::launch::async,
+		                       [&]() { return mgr_race.AddWorker("dup_race_c", "127.0.0.1:7426", settings, false); });
+		auto dup2 = std::async(std::launch::async,
+		                       [&]() { return mgr_race.AddWorker("dup_race_c", "127.0.0.1:7426", settings, false); });
+		idx_t successes = 0;
+		idx_t already_exists = 0;
+		for (auto *fut : {&dup1, &dup2}) {
+			try {
+				(void)fut->get();
+				successes++;
+			} catch (const std::exception &ex) {
+				REQUIRE(string(ex.what()).find("DuckSkein WORKER_ALREADY_EXISTS:") != string::npos);
+				already_exists++;
+			}
+		}
+		REQUIRE(successes == 1);
+		REQUIRE(already_exists == 1);
+	}
+
+	SECTION("M2-18 & M2-11: Generation-guarded active queries, stale drain waiter safety, and wait_ms clamping") {
+		LocalClusterManager mgr;
+		GlobalWorkerSettings settings;
+		std::atomic<uint64_t> stop_hook_calls {0};
+		mgr.SetServiceLifecycleHooks(nullptr, [&]() { stop_hook_calls.fetch_add(1, std::memory_order_acq_rel); });
+
+		// Stopped worker rejects TryAcquireActiveWorkerQuery; ReleaseActiveWorkerQuery(0) is a safe no-op.
+		REQUIRE(mgr.TryAcquireActiveWorkerQuery() == 0);
+		mgr.ReleaseActiveWorkerQuery(0);
+
+		REQUIRE(mgr.StartWorker("127.0.0.1:7430", settings).worker_state == WorkerServiceState::READY);
+		const uint64_t gen1 = mgr.TryAcquireActiveWorkerQuery();
+		REQUIRE(gen1 > 0);
+		REQUIRE(mgr.GetWorkerStatus().active_query_count == 1);
+
+		// M2-18(1): Stale drain waiter wakes up after force-stop + restart and MUST NOT kill gen2.
+		auto stale_waiter =
+		    std::async(std::launch::async, [&]() { return mgr.StopWorker(/*drain=*/true, /*wait_ms=*/10000); });
+		while (mgr.GetWorkerStatus().worker_state != WorkerServiceState::DRAINING) {
+			std::this_thread::yield();
+		}
+		// While DRAINING, new queries cannot be admitted.
+		REQUIRE(mgr.TryAcquireActiveWorkerQuery() == 0);
+		REQUIRE(mgr.GetWorkerStatus().active_query_count == 1);
+
+		// Force-stop gen1 and immediately restart gen2 while stale_waiter was draining gen1.
+		const auto forced = mgr.StopWorker(/*drain=*/false, 0);
+		REQUIRE(forced.worker_state == WorkerServiceState::STOPPED);
+		REQUIRE(stop_hook_calls.load(std::memory_order_acquire) == 1);
+
+		const auto restarted = mgr.StartWorker("127.0.0.1:7430", settings);
+		REQUIRE(restarted.worker_state == WorkerServiceState::READY);
+		const uint64_t gen2 = mgr.TryAcquireActiveWorkerQuery();
+		REQUIRE(gen2 > gen1);
+
+		const auto waiter_res = stale_waiter.get();
+		REQUIRE(waiter_res.worker_state == WorkerServiceState::STOPPED);
+		// Newly restarted gen2 MUST still be READY with stop_hook still invoked only once!
+		REQUIRE(mgr.GetWorkerStatus().worker_state == WorkerServiceState::READY);
+		REQUIRE(mgr.GetWorkerStatus().active_query_count == 1);
+		REQUIRE(stop_hook_calls.load(std::memory_order_acquire) == 1);
+
+		// M2-18(3): Stale ReleaseActiveWorkerQuery(gen1) from force-stopped session is ignored!
+		mgr.ReleaseActiveWorkerQuery(gen1);
+		REQUIRE(mgr.GetWorkerStatus().active_query_count == 1);
+
+		// M2-11: UINT64_MAX wait_ms is clamped safely without signed chrono overflow.
+		auto max_wait_fut = std::async(std::launch::async, [&]() {
+			return mgr.StopWorker(/*drain=*/true, /*wait_ms=*/std::numeric_limits<uint64_t>::max());
+		});
+		while (mgr.GetWorkerStatus().worker_state != WorkerServiceState::DRAINING) {
+			std::this_thread::yield();
+		}
+		REQUIRE(max_wait_fut.wait_for(std::chrono::milliseconds(0)) == std::future_status::timeout);
+		mgr.ReleaseActiveWorkerQuery(gen2);
+		const auto drained = max_wait_fut.get();
+		REQUIRE(drained.worker_state == WorkerServiceState::STOPPED);
+		REQUIRE(drained.active_query_count == 0);
+		REQUIRE(stop_hook_calls.load(std::memory_order_acquire) == 2);
+	}
+
+	SECTION("M2-17 & M2-19: Security-fingerprinted health cache and strict AddWorker compatibility checks") {
+		LocalClusterManager mgr;
+		ScopedTempDir tmp("duckskein_sec_fp");
+		GlobalWorkerSettings tls_settings;
+		tls_settings.tls_cert_path = tmp.WriteFile("c.pem", "CERT");
+		tls_settings.tls_key_path = tmp.WriteFile("k.pem", "KEY");
+		tls_settings.tls_ca_path = tmp.WriteFile("ca.pem", "CA");
+		GlobalWorkerSettings plain_settings;
+
+		(void)mgr.CreateCluster("sec", tls_settings, false);
+		const string local_build = mgr.GetCoreBuildId();
+		const string local_profile = mgr.GetExecutionProfileId();
+
+		WorkerProbeResult peer_resp;
+		peer_resp.reachable = true;
+		peer_resp.advertised_endpoint = "10.0.0.10:7400";
+		peer_resp.worker_session_id = "ws-10";
+		peer_resp.protocol_version = "1";
+		peer_resp.core_build_id = local_build;
+		peer_resp.execution_profile_id = local_profile;
+		peer_resp.catalog_parity = true;
+
+		mgr.SetProbeFunction([&](const NormalizedEndpoint &, const GlobalWorkerSettings &) { return peer_resp; });
+
+		// AddWorker rejects protocol, build, profile, and catalog mismatches uniformly (M2-19).
+		peer_resp.protocol_version = "99";
+		ExpectThrowsContaining([&]() { (void)mgr.AddWorker("sec", "10.0.0.10:7400", tls_settings, false); },
+		                       "DuckSkein EXECUTION_PROFILE_MISMATCH: [PROTOCOL_MISMATCH]");
+		peer_resp.protocol_version = "1";
+
+		peer_resp.core_build_id = "wrong:build";
+		ExpectThrowsContaining([&]() { (void)mgr.AddWorker("sec", "10.0.0.10:7400", tls_settings, false); },
+		                       "DuckSkein EXECUTION_PROFILE_MISMATCH: [BUILD_MISMATCH]");
+		peer_resp.core_build_id = local_build;
+
+		peer_resp.catalog_parity = false;
+		ExpectThrowsContaining([&]() { (void)mgr.AddWorker("sec", "10.0.0.10:7400", tls_settings, false); },
+		                       "DuckSkein EXECUTION_PROFILE_MISMATCH: [CATALOG_MISMATCH]");
+		peer_resp.catalog_parity = true;
+
+		// Add healthy peer under mTLS and keep long cache TTL.
+		mgr.SetProbeCacheTtlMs(60000ULL);
+		REQUIRE(mgr.AddWorker("sec", "10.0.0.10:7400", tls_settings, false).worker_count == 2);
+
+		// Cache hit under same mTLS settings.
+		auto sel_tls = mgr.SelectCluster(ExecutionMode::AUTO, "sec", tls_settings, /*refresh_probes=*/false);
+		REQUIRE(sel_tls.available_workers.size() == 2);
+
+		// M2-17: Switching to non-mTLS settings MUST miss the cached entry even with refresh_probes = false!
+		auto workers_no_probe = mgr.ListWorkers("sec", plain_settings, /*probe_if_missing=*/false);
+		REQUIRE(workers_no_probe.size() == 2);
+		REQUIRE(workers_no_probe[1].status == WorkerAvailability::UNKNOWN);
+
+		auto sel_plain = mgr.SelectCluster(ExecutionMode::AUTO, "sec", plain_settings, /*refresh_probes=*/false);
+		REQUIRE(sel_plain.available_workers.size() == 1);
+		REQUIRE(sel_plain.excluded_workers.size() == 1);
+		REQUIRE(sel_plain.excluded_workers[0].reason.find("MTLS_REQUIRED_FOR_NON_LOOPBACK") != string::npos);
+
+		// M2-21: SnapshotClusterForExplain captures atomic metadata + cached status without throwing on missing
+		// cluster.
+		const auto snap_ok = mgr.SnapshotClusterForExplain("sec", tls_settings);
+		REQUIRE(snap_ok.has_any_clusters);
+		REQUIRE(snap_ok.resolved_cluster);
+		REQUIRE(snap_ok.summary.worker_count == snap_ok.workers.size());
+
+		const auto snap_missing = mgr.SnapshotClusterForExplain("dropped_cluster", tls_settings);
+		REQUIRE(snap_missing.has_any_clusters);
+		REQUIRE(!snap_missing.resolved_cluster);
+
+		const auto snap_blank = mgr.SnapshotClusterForExplain("   ", tls_settings);
+		REQUIRE(!snap_blank.resolved_cluster);
+
+		(void)mgr.CreateCluster("sec2", tls_settings, false);
+		const auto snap_ambig = mgr.SnapshotClusterForExplain("", tls_settings);
+		REQUIRE(snap_ambig.has_any_clusters);
+		REQUIRE(!snap_ambig.resolved_cluster);
+	}
+}
+
+TEST_CASE("DuckSkein EXPLAIN hardening: zero ordinary-query overhead, SECURE VIEW redaction, locale safety, and guards",
+          "[duckskein][interface][explain]") {
+	// Validates M2-20, M2-21, M2-22, M2-23, M2-24, M2-25.
+	SECTION("M2-20 & M2-25: Zero snapshot overhead on regular queries and airtight continuous-profiling guards") {
+		DuckSkeinTestDb dsk;
+		auto &con = dsk.con;
+
+		// Direct C++ EnableProfilingSetting::SetLocal before ANY query MUST be rejected (M2-25).
+		Connection fresh_con(dsk.db);
+		ExpectThrowsContaining([&]() { EnableProfilingSetting::SetLocal(*fresh_con.context, Value("duckskein")); },
+		                       "DuckSkein INVALID_ARGUMENT: [CONTINUOUS_PROFILING_UNSUPPORTED]");
+		ExpectThrowsContaining([&]() { EnableProfilingSetting::SetLocal(*fresh_con.context, Value("duckskein_json")); },
+		                       "DuckSkein INVALID_ARGUMENT: [CONTINUOUS_PROFILING_UNSUPPORTED]");
+
+		// Fresh connection can immediately run EXPLAIN and EXPLAIN ANALYZE in DuckSkein formats.
+		auto fresh_ex = QueryOk(fresh_con, "EXPLAIN (FORMAT duckskein_json) SELECT 1");
+		REQUIRE(fresh_ex->RowCount() == 1);
+		auto fresh_an = QueryOk(fresh_con, "EXPLAIN (ANALYZE, FORMAT duckskein) SELECT 1");
+		REQUIRE(fresh_an->RowCount() == 1);
+
+		// Direct C++ EnableProfilingSetting::SetLocal after QueryEnd (both autocommit and inside explicit tx) MUST
+		// fail.
+		ExpectThrowsContaining([&]() { EnableProfilingSetting::SetLocal(*fresh_con.context, Value("duckskein")); },
+		                       "DuckSkein INVALID_ARGUMENT: [CONTINUOUS_PROFILING_UNSUPPORTED]");
+		QueryOk(fresh_con, "BEGIN TRANSACTION");
+		ExpectThrowsContaining([&]() { EnableProfilingSetting::SetLocal(*fresh_con.context, Value("duckskein_json")); },
+		                       "DuckSkein INVALID_ARGUMENT: [CONTINUOUS_PROFILING_UNSUPPORTED]");
+		// Legitimate EXPLAIN inside explicit transaction still works.
+		REQUIRE(QueryOk(fresh_con, "EXPLAIN (FORMAT duckskein) SELECT 2")->RowCount() == 1);
+		QueryOk(fresh_con, "ROLLBACK");
+
+		// SQL continuous profiling bypasses via SET, PRAGMA, and EXPLAIN ANALYZE SET MUST ALL be rejected (M2-25).
+		QueryExpectError(con, "PRAGMA enable_profiling = 'duckskein'",
+		                 "DuckSkein INVALID_ARGUMENT: [CONTINUOUS_PROFILING_UNSUPPORTED]");
+		QueryExpectError(con, "EXPLAIN (ANALYZE, FORMAT text) SET enable_profiling = 'duckskein'",
+		                 "DuckSkein INVALID_ARGUMENT: [CONTINUOUS_PROFILING_UNSUPPORTED]");
+		QueryExpectError(con, "EXPLAIN (ANALYZE, FORMAT text) SET enable_profiling = 'duckskein_json'",
+		                 "DuckSkein INVALID_ARGUMENT: [CONTINUOUS_PROFILING_UNSUPPORTED]");
+		QueryExpectError(con, "EXPLAIN (ANALYZE, FORMAT duckskein) SET enable_profiling = 'duckskein'",
+		                 "DuckSkein INVALID_ARGUMENT: [CONTINUOUS_PROFILING_UNSUPPORTED]");
+
+		// M2-20: Ordinary SQL queries and built-in EXPLAIN formats MUST NOT build snapshots or call enrich hook.
+		std::atomic<uint64_t> enrich_calls {0};
+		dsk.State()->SetExplainSnapshotHook(
+		    [&](ClientContext &, const PhysicalPlanFinalizedInfo &, DuckSkeinExplainSnapshot &) {
+			    enrich_calls.fetch_add(1, std::memory_order_acq_rel);
+		    });
+		QueryOk(con, "SELECT sum(i) FROM range(100) t(i)");
+		QueryOk(con, "EXPLAIN (FORMAT text) SELECT sum(i) FROM range(100) t(i)");
+		QueryOk(con, "EXPLAIN (FORMAT json) SELECT sum(i) FROM range(100) t(i)");
+		REQUIRE(enrich_calls.load(std::memory_order_acquire) == 0);
+		auto state = con.context->registered_state->Get<DuckSkeinExplainState>(DuckSkeinExplainState::STATE_KEY);
+		REQUIRE(state != nullptr);
+		REQUIRE(state->sealed_snapshot == nullptr);
+
+		// DuckSkein EXPLAIN format DOES invoke enrich hook and seal snapshot.
+		QueryOk(con, "EXPLAIN (FORMAT duckskein_json) SELECT sum(i) FROM range(100) t(i)");
+		REQUIRE(enrich_calls.load(std::memory_order_acquire) == 1);
+		REQUIRE(state->sealed_snapshot != nullptr);
+	}
+
+	SECTION(
+	    "M2-22: EXPLAIN ANALYZE reads collapsed ProfilingNode bytes_scanned so SECURE VIEW reports actual_bytes == 0") {
+		DuckSkeinTestDb dsk;
+		auto &con = dsk.con;
+		ScopedTempDir tmp("duckskein_secure_view");
+		string csv_content = "id,payload\n";
+		for (int i = 0; i < 400; i++) {
+			csv_content += std::to_string(i) + ",secret_payload_row_" + std::to_string(i) + "_padding_data\n";
+		}
+		const string csv_path = tmp.WriteFile("secret.csv", csv_content);
+		QueryOk(con, "CREATE VIEW regular_v AS SELECT id, payload FROM read_csv('" + csv_path + "')");
+		QueryOk(con, "CREATE SECURE VIEW secure_v AS SELECT id, payload FROM read_csv('" + csv_path + "')");
+
+		// Regular view reports positive actual_bytes from the CSV scan.
+		auto reg_res =
+		    QueryOk(con, "EXPLAIN (ANALYZE, FORMAT duckskein_json) SELECT sum(id), max(payload) FROM regular_v");
+		JSONParseError err;
+		const string reg_json = Cell(*reg_res, 1, 0).ToString();
+		auto reg_doc = JSONDocument::TryParse(reg_json.data(), reg_json.size(), err);
+		REQUIRE(!err.HasError());
+		auto reg_frags = reg_doc->GetRoot().GetMember("fragments_actual");
+		REQUIRE(reg_frags.IsArray());
+		idx_t reg_frag_count = 0;
+		uint64_t reg_actual_bytes = 0;
+		reg_frags.IterateArray([&](JSONValue elem) {
+			if (reg_frag_count == 0) {
+				reg_actual_bytes = elem.GetMember("actual_bytes").GetUnsignedInteger();
+			}
+			reg_frag_count++;
+		});
+		REQUIRE(reg_frag_count >= 1);
+		REQUIRE(reg_actual_bytes > 0);
+
+		// SECURE VIEW MUST report actual_bytes == 0 matching Core CollapseSecureViews!
+		auto sec_res =
+		    QueryOk(con, "EXPLAIN (ANALYZE, FORMAT duckskein_json) SELECT sum(id), max(payload) FROM secure_v");
+		const string sec_json = Cell(*sec_res, 1, 0).ToString();
+		auto sec_doc = JSONDocument::TryParse(sec_json.data(), sec_json.size(), err);
+		REQUIRE(!err.HasError());
+		auto sec_frags = sec_doc->GetRoot().GetMember("fragments_actual");
+		REQUIRE(sec_frags.IsArray());
+		idx_t sec_frag_count = 0;
+		uint64_t sec_actual_bytes = 1;
+		sec_frags.IterateArray([&](JSONValue elem) {
+			if (sec_frag_count == 0) {
+				sec_actual_bytes = elem.GetMember("actual_bytes").GetUnsignedInteger();
+			}
+			sec_frag_count++;
+		});
+		REQUIRE(sec_frag_count >= 1);
+		REQUIRE(sec_actual_bytes == 0);
+
+		// Static EXPLAIN on SECURE VIEW stops outline at SECURE_VIEW without leaking internal TABLE_SCAN.
+		auto sec_static = QueryOk(con, "EXPLAIN (FORMAT duckskein_json) SELECT * FROM secure_v");
+		const string sec_static_json = Cell(*sec_static, 1, 0).ToString();
+		REQUIRE(sec_static_json.find("SECURE_VIEW") != string::npos);
+		REQUIRE(sec_static_json.find("TABLE_SCAN") == string::npos);
+	}
+
+	SECTION("M2-23: EXPLAIN JSON and text rendering remain classic-locale invariant under comma-decimal locales") {
+		DuckSkeinExplainSnapshot snap;
+		snap.schema_version = 1;
+		snap.query_semantic_fingerprint = ComputeSha256Hex("LOCALE", "sem");
+		snap.decision = "REMOTE";
+		snap.decision_reason = "COST_WINNER";
+		snap.compute_build = {"commit1", "patch1"};
+		snap.frozen_environment_digest = ComputeSha256Hex("LOCALE", "env");
+		snap.plan = {"DP", 1, 1, 100000, 1234};
+		snap.exchanges.push_back({"x0", "f0", "f1", "HASH", 8, "DIRECT_STREAM", "", false, 4096000, {0.25, false}});
+		snap.candidates.push_back({"REMOTE", 1234.5, 0.125, ""});
+		SealExplainSnapshot(snap);
+
+		DuckSkeinRuntimeProfileOverlay overlay;
+		overlay.overlay_kind = "ANALYZE_SUCCESS";
+		overlay.fragments_actual = {{"f0", 100000, 4096000, 1.45, 2048, 0.05}};
+		overlay.exchanges_actual = {{"x0", 4096000, 3.5, 600000}};
+		overlay.terminal_class = "SUCCEEDED";
+		SealRuntimeOverlay(overlay, snap.snapshot_digest);
+
+		ScopedGlobalLocale guard(std::locale(std::locale::classic(), new CommaDecimalNumpunct()));
+		const string json = RenderDuckSkeinJson(snap, &overlay);
+		JSONParseError err;
+		auto doc = JSONDocument::TryParse(json.data(), json.size(), err);
+		INFO("Locale JSON error: " << err.message << "\nJSON: " << json);
+		REQUIRE(!err.HasError());
+		REQUIRE(json.find("1234.5") != string::npos);
+		REQUIRE(json.find("0.25") != string::npos);
+		REQUIRE(json.find("1.45") != string::npos);
+
+		const string text = RenderDuckSkeinText(snap, &overlay);
+		REQUIRE(text.find("sample_rows=100000") != string::npos);
+		REQUIRE(text.find("cpu_s=1.45") != string::npos);
+		REQUIRE(text.find("1,45") == string::npos);
+	}
+
+	SECTION("M2-24: QueryEnd clears unconsumed pending_custom_snapshot and pending_custom_overlay") {
+		DuckSkeinTestDb dsk;
+		auto &con = dsk.con;
+		auto explain_state =
+		    con.context->registered_state->GetOrCreate<DuckSkeinExplainState>(DuckSkeinExplainState::STATE_KEY);
+
+		DuckSkeinExplainSnapshot stale_snap;
+		stale_snap.decision = "HYBRID";
+		SealExplainSnapshot(stale_snap);
+		DuckSkeinRuntimeProfileOverlay stale_overlay;
+		SealRuntimeOverlay(stale_overlay, stale_snap.snapshot_digest);
+
+		explain_state->pending_custom_snapshot = make_shared_ptr<const DuckSkeinExplainSnapshot>(stale_snap);
+		explain_state->pending_custom_overlay = make_shared_ptr<const DuckSkeinRuntimeProfileOverlay>(stale_overlay);
+
+		// A regular query ends without consuming pending_custom_*, and QueryEnd MUST clear both.
+		QueryOk(con, "SELECT 1");
+		REQUIRE(explain_state->pending_custom_snapshot == nullptr);
+		REQUIRE(explain_state->pending_custom_overlay == nullptr);
+
+		auto next_ex = QueryOk(con, "EXPLAIN (FORMAT duckskein_json) SELECT 1");
+		JSONParseError err;
+		const string next_json = Cell(*next_ex, 1, 0).ToString();
+		auto doc = JSONDocument::TryParse(next_json.data(), next_json.size(), err);
+		REQUIRE(!err.HasError());
+		REQUIRE(doc->GetRoot().GetMember("decision").GetString() == "LOCAL");
+	}
+}
+
+TEST_CASE(
+    "DuckSkein SQL interface hardening: global-only settings, cross-setting scopes, cancel idempotency, and write "
+    "monotonicity",
+    "[duckskein][interface]") {
+	// Validates M2-17, M2-26, M2-27, M2-28, and M3-2 SQL bounds.
+	SECTION("M2-27 & M2-17: Global-only worker settings, cross-setting scope isolation, blank URI, and range bounds") {
+		DuckSkeinTestDb env;
+		auto &con = env.con;
+		Connection con2(env.db);
+
+		// SET SESSION is rejected by DuckDB Core on all 6 GLOBAL/WORKER_START settings (M2-27).
+		QueryExpectError(con, "SET SESSION duckskein_insecure_plaintext = true", "cannot be set as a session variable");
+		QueryExpectError(con, "SET SESSION duckskein_worker_max_active_queries = 4",
+		                 "cannot be set as a session variable");
+		QueryExpectError(con, "SET SESSION duckskein_spool_directory = '/tmp/s'",
+		                 "cannot be set as a session variable");
+		QueryExpectError(con, "SET SESSION duckskein_tls_cert_path = '/tmp/c.pem'",
+		                 "cannot be set as a session variable");
+		QueryExpectError(con, "SET SESSION duckskein_tls_key_path = '/tmp/k.pem'",
+		                 "cannot be set as a session variable");
+		QueryExpectError(con, "SET SESSION duckskein_tls_ca_path = '/tmp/ca.pem'",
+		                 "cannot be set as a session variable");
+
+		// SET GLOBAL works and is visible to ReadGlobalWorkerSettings across connections.
+		QueryOk(con, "SET GLOBAL duckskein_insecure_plaintext = true");
+		REQUIRE(ReadGlobalWorkerSettings(*con2.context).insecure_plaintext);
+		QueryOk(con, "SET GLOBAL duckskein_insecure_plaintext = false");
+		REQUIRE(!ReadGlobalWorkerSettings(*con2.context).insecure_plaintext);
+
+		// Cross-setting GLOBAL validation MUST NOT read session overrides (M2-27).
+		QueryOk(con, "SET SESSION duckskein_exchange_spool_uri = 's3://session-only/prefix'");
+		QueryExpectError(con, "SET GLOBAL duckskein_exchange_mode = 'object_store'",
+		                 "DuckSkein INVALID_ARGUMENT: [MISSING_EXCHANGE_SPOOL_URI]");
+		QueryOk(con, "SET GLOBAL duckskein_exchange_spool_uri = 's3://global/prefix'");
+		QueryOk(con, "SET GLOBAL duckskein_exchange_mode = 'object_store'");
+		QueryOk(con, "SET SESSION duckskein_exchange_mode = 'direct'");
+		QueryExpectError(con, "SET GLOBAL duckskein_exchange_spool_uri = ''",
+		                 "DuckSkein INVALID_ARGUMENT: [MISSING_EXCHANGE_SPOOL_URI]");
+		QueryOk(con, "SET GLOBAL duckskein_exchange_mode = 'direct'");
+		QueryOk(con, "SET GLOBAL duckskein_exchange_spool_uri = ''");
+
+		QueryOk(con, "SET SESSION duckskein_race_max_rows = 200000000");
+		QueryExpectError(con, "SET GLOBAL duckskein_race_min_rows = 100000000",
+		                 "DuckSkein INVALID_ARGUMENT: [INVALID_RACE_BOUNDS]");
+		QueryOk(con, "SET SESSION duckskein_race_min_rows = 10");
+		QueryExpectError(con, "SET GLOBAL duckskein_race_max_rows = 50000",
+		                 "DuckSkein INVALID_ARGUMENT: [INVALID_RACE_BOUNDS]");
+
+		// Whitespace-only spool URI is rejected.
+		QueryExpectError(con, "SET duckskein_exchange_spool_uri = '   \t '",
+		                 "DuckSkein INVALID_ARGUMENT: [INVALID_EXCHANGE_SPOOL_URI]");
+
+		// Upper bounds on duration settings and partitions_per_worker (M2-27 / M3-2).
+		QueryExpectError(con, "SET duckskein_max_query_duration = 1000000000001",
+		                 "DuckSkein INVALID_ARGUMENT: [INVALID_SETTING_RANGE]");
+		QueryExpectError(con, "SET duckskein_owner_loss_timeout = 1000000000001",
+		                 "DuckSkein INVALID_ARGUMENT: [INVALID_SETTING_RANGE]");
+		QueryExpectError(con, "SET duckskein_planning_sample_budget_ms = 1000000000001",
+		                 "DuckSkein INVALID_ARGUMENT: [INVALID_SETTING_RANGE]");
+		QueryExpectError(con, "SET duckskein_race_delay_ms = 1000000000001",
+		                 "DuckSkein INVALID_ARGUMENT: [INVALID_SETTING_RANGE]");
+		QueryExpectError(con, "SET duckskein_partitions_per_worker = 65537",
+		                 "DuckSkein INVALID_ARGUMENT: [INVALID_SETTING_RANGE]");
+		QueryOk(con, "SET duckskein_partitions_per_worker = 65536");
+
+		// M2-17: Changing TLS or insecure_plaintext settings clears LocalClusterManager health cache.
+		auto state = env.State();
+		QueryOk(con, "CALL duckskein_create_cluster('tls_cache_c')");
+		REQUIRE(state->GetClusterManager()
+		            .ListWorkers("tls_cache_c", ReadGlobalWorkerSettings(*con.context), false)[0]
+		            .status == WorkerAvailability::AVAILABLE);
+		QueryOk(con, "SET duckskein_insecure_plaintext = true");
+		REQUIRE(state->GetClusterManager()
+		            .ListWorkers("tls_cache_c", ReadGlobalWorkerSettings(*con.context), false)[0]
+		            .status == WorkerAvailability::UNKNOWN);
+		QueryOk(con, "CALL duckskein_stop_worker()");
+	}
+
+	SECTION("M2-26: Duplicate query rejection, ListQueries callback scrubbing, and idempotent/finished CancelQuery") {
+		DuckSkeinTestDb env;
+		auto &con = env.con;
+		auto state = env.State();
+
+		std::atomic<uint64_t> cancel_calls {0};
+		QueryRegistryEntry q1;
+		q1.query_id = "q-idem-1";
+		q1.role = "COORDINATOR";
+		q1.decision = "REMOTE";
+		q1.state = "RUNNING";
+		q1.cancel_callback = [&]() {
+			cancel_calls.fetch_add(1, std::memory_order_acq_rel);
+		};
+		state->RegisterQuery(q1);
+
+		// Duplicate active query_id is rejected.
+		ExpectThrowsContaining([&]() { state->RegisterQuery(q1); }, "DuckSkein INVALID_ARGUMENT: [DUPLICATE_QUERY_ID]");
+
+		// ListQueries scrubs cancel_callback on returned copies.
+		auto listed = state->ListQueries();
+		REQUIRE(listed.size() == 1);
+		REQUIRE(!listed[0].cancel_callback);
+
+		// First cancel fires callback and returns true; repeated cancel returns false without firing callback again.
+		auto c1 = QueryOk(con, "CALL duckskein_cancel_query('q-idem-1')");
+		REQUIRE(Cell(*c1, 1, 0).GetValue<bool>());
+		REQUIRE(cancel_calls.load(std::memory_order_acquire) == 1);
+
+		auto c2 = QueryOk(con, "CALL duckskein_cancel_query('q-idem-1')");
+		REQUIRE(!Cell(*c2, 1, 0).GetValue<bool>());
+		REQUIRE(Cell(*c2, 2, 0).ToString().find("already cancelling") != string::npos);
+		REQUIRE(cancel_calls.load(std::memory_order_acquire) == 1);
+
+		// Cancelling a FINISHED or FAILED query throws INVALID_ARGUMENT [QUERY_ALREADY_FINISHED].
+		QueryRegistryEntry q_fin;
+		q_fin.query_id = "q-fin-1";
+		q_fin.role = "COORDINATOR";
+		q_fin.decision = "REMOTE";
+		q_fin.state = "RUNNING";
+		q_fin.cancel_callback = [&]() {
+			cancel_calls.fetch_add(1, std::memory_order_acq_rel);
+		};
+		state->RegisterQuery(q_fin);
+		state->UpdateQuery("q-fin-1", 100, 0, "FINISHED");
+		QueryExpectError(con, "CALL duckskein_cancel_query('q-fin-1')",
+		                 "DuckSkein INVALID_ARGUMENT: [QUERY_ALREADY_FINISHED]");
+
+		state->UpdateQuery("q-fin-1", 100, 0, "FAILED", "boom");
+		QueryExpectError(con, "CALL duckskein_cancel_query('q-fin-1')",
+		                 "DuckSkein INVALID_ARGUMENT: [QUERY_ALREADY_FINISHED]");
+	}
+
+	SECTION("M2-28: Terminal write-outcome monotonicity, caching, connection refresh, and bounded eviction") {
+		DuckSkeinTestDb env;
+		auto &con = env.con;
+		Connection con2(env.db);
+		auto state = env.State();
+
+		// 1. Terminal outcome in write_outcomes cannot regress via RecordWriteOutcome or external write_resolver.
+		state->RecordWriteOutcome(*con.context, {"wr-term-1", "lake.orders", "COMMITTED", true, ""});
+		state->RecordWriteOutcome(*con.context, {"wr-term-1", "lake.orders", "UNKNOWN", false, "stale retry"});
+		std::atomic<uint64_t> resolver_calls {0};
+		state->SetWriteResolver([&](const string &id, WriteOutcomeRow &out) {
+			resolver_calls.fetch_add(1, std::memory_order_acq_rel);
+			if (id == "wr-term-1") {
+				out = {id, "lake.orders", "UNKNOWN", false, "provider hiccup"};
+				return true;
+			}
+			if (id == "wr-upgrade-1") {
+				if (resolver_calls.load(std::memory_order_acquire) == 1) {
+					out = {id, "lake.orders", "COMMITTED", true, ""};
+				} else {
+					out = {id, "lake.orders", "UNKNOWN", false, "later outage"};
+				}
+				return true;
+			}
+			return false;
+		});
+
+		auto res_term = QueryOk(con, "SELECT * FROM duckskein_resolve_write('wr-term-1')");
+		REQUIRE(Cell(*res_term, 2, 0).ToString() == "COMMITTED");
+		REQUIRE(Cell(*res_term, 3, 0).GetValue<bool>());
+		REQUIRE(resolver_calls.load(std::memory_order_acquire) == 0);
+
+		// 2. UNKNOWN write resolved to terminal COMMITTED is cached AND refreshes connection's last_write_outcome.
+		state->RecordWriteOutcome(*con.context, {"wr-upgrade-1", "lake.orders", "UNKNOWN", false, "commit timed out"});
+		auto before_upgrade = QueryOk(con, "SELECT * FROM duckskein_last_write_outcome()");
+		REQUIRE(Cell(*before_upgrade, 2, 0).ToString() == "UNKNOWN");
+		REQUIRE(!Cell(*before_upgrade, 3, 0).GetValue<bool>());
+
+		auto upgraded = QueryOk(con, "SELECT * FROM duckskein_resolve_write('wr-upgrade-1')");
+		REQUIRE(Cell(*upgraded, 2, 0).ToString() == "COMMITTED");
+		REQUIRE(Cell(*upgraded, 3, 0).GetValue<bool>());
+		REQUIRE(resolver_calls.load(std::memory_order_acquire) == 1);
+
+		// Connection's duckskein_last_write_outcome() now reflects COMMITTED (terminal = true).
+		auto after_upgrade = QueryOk(con, "SELECT * FROM duckskein_last_write_outcome()");
+		REQUIRE(Cell(*after_upgrade, 0, 0).ToString() == "wr-upgrade-1");
+		REQUIRE(Cell(*after_upgrade, 2, 0).ToString() == "COMMITTED");
+		REQUIRE(Cell(*after_upgrade, 3, 0).GetValue<bool>());
+
+		// Second resolve hits cached terminal outcome (never regresses to UNKNOWN and does not call resolver again).
+		auto second_resolve = QueryOk(con2, "SELECT * FROM duckskein_resolve_write('wr-upgrade-1')");
+		REQUIRE(Cell(*second_resolve, 2, 0).ToString() == "COMMITTED");
+		REQUIRE(Cell(*second_resolve, 3, 0).GetValue<bool>());
+		REQUIRE(resolver_calls.load(std::memory_order_acquire) == 1);
+		// con2 never wrote, so con2's last_write_outcome stays empty.
+		REQUIRE(QueryOk(con2, "SELECT * FROM duckskein_last_write_outcome()")->RowCount() == 0);
+
+		// 3. WriteCoordinator terminal resolution is also cached and cross-connection GetLastWriteOutcome upgrades.
+		std::atomic<uint64_t> wc_resolver_calls {0};
+		WriteCoordinator::Get(*env.db.instance)->RegisterResolver("lake.wc.", [&](const string &id) {
+			wc_resolver_calls.fetch_add(1, std::memory_order_acq_rel);
+			WriteOutcomeRecord rec;
+			rec.write_request_id = id;
+			rec.target = "lake.wc.events";
+			rec.outcome = WriteOutcomeState::NOT_COMMITTED;
+			rec.terminal = true;
+			return rec;
+		});
+		state->RecordWriteOutcome(*con.context, {"wr-wc-1", "lake.wc.events", "UNKNOWN", false, "ambiguous"});
+		auto wc_res1 = QueryOk(con2, "SELECT * FROM duckskein_resolve_write('wr-wc-1')");
+		REQUIRE(Cell(*wc_res1, 2, 0).ToString() == "NOT_COMMITTED");
+		REQUIRE(Cell(*wc_res1, 3, 0).GetValue<bool>());
+		REQUIRE(wc_resolver_calls.load(std::memory_order_acquire) == 1);
+		// con1's GetLastWriteOutcome now reflects the terminal NOT_COMMITTED cached by con2's resolve!
+		auto con1_upgraded = QueryOk(con, "SELECT * FROM duckskein_last_write_outcome()");
+		REQUIRE(Cell(*con1_upgraded, 2, 0).ToString() == "NOT_COMMITTED");
+		REQUIRE(Cell(*con1_upgraded, 3, 0).GetValue<bool>());
+		// Repeated resolve hits terminal cache without re-invoking WriteCoordinator resolver.
+		auto wc_res2 = QueryOk(con2, "SELECT * FROM duckskein_resolve_write('wr-wc-1')");
+		REQUIRE(Cell(*wc_res2, 2, 0).ToString() == "NOT_COMMITTED");
+		REQUIRE(wc_resolver_calls.load(std::memory_order_acquire) == 1);
+
+		// 4. Bounded write_outcomes FIFO eviction above MAX_WRITE_OUTCOMES.
+		DuckSkeinTestDb evict_env;
+		auto evict_state = evict_env.State();
+		const idx_t total_records = DuckSkeinDatabaseState::MAX_WRITE_OUTCOMES + 8ULL;
+		for (idx_t i = 0; i < total_records; i++) {
+			evict_state->RecordWriteOutcome(*evict_env.con.context,
+			                                {"wr-cap-" + std::to_string(i), "t", "COMMITTED", true, ""});
+		}
+		std::atomic<uint64_t> evict_resolver_hits {0};
+		evict_state->SetWriteResolver([&](const string &id, WriteOutcomeRow &out) {
+			evict_resolver_hits.fetch_add(1, std::memory_order_acq_rel);
+			out = {id, "t", "NOT_COMMITTED", true, ""};
+			return true;
+		});
+		// Newest entry is still in bounded write_outcomes cache -> does NOT invoke external write_resolver.
+		const auto newest = evict_state->ResolveWrite("wr-cap-" + std::to_string(total_records - 1));
+		REQUIRE(newest.outcome == "COMMITTED");
+		REQUIRE(evict_resolver_hits.load(std::memory_order_acquire) == 0);
+		// Oldest entry was evicted from write_outcomes -> falls through to external write_resolver!
+		const auto oldest = evict_state->ResolveWrite("wr-cap-0");
+		REQUIRE(oldest.outcome == "NOT_COMMITTED");
+		REQUIRE(evict_resolver_hits.load(std::memory_order_acquire) == 1);
 	}
 }

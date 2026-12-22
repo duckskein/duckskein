@@ -49,7 +49,7 @@ index d3bee58b1c7..a493df6b4c4 100644
  		auto lookup = registered_state.find(key);
  		if (lookup != registered_state.end()) {
 diff --git a/src/include/duckdb/transaction/meta_transaction.hpp b/src/include/duckdb/transaction/meta_transaction.hpp
-index d3a9116f480..5ae9c5fcd7d 100644
+index d3a9116f480..801c55a57de 100644
 --- a/src/include/duckdb/transaction/meta_transaction.hpp
 +++ b/src/include/duckdb/transaction/meta_transaction.hpp
 @@ -25,7 +25,7 @@ class SecretStorage;
@@ -61,6 +61,25 @@ index d3a9116f480..5ae9c5fcd7d 100644
  
  struct TransactionReference {
  	explicit TransactionReference(Transaction &transaction_p)
+@@ -73,6 +73,9 @@ public:
+ 
+ 	void SetReadOnly();
+ 	bool IsReadOnly() const;
++	bool HasUnknownOutcome() const {
++		return has_unknown_outcome;
++	}
+ 	void ModifyDatabase(AttachedDatabase &db, DatabaseModificationType modification);
+ 	optional_ptr<AttachedDatabase> ModifiedDatabase() {
+ 		return modified_database;
+@@ -98,6 +101,8 @@ private:
+ 	optional_ptr<AttachedDatabase> modified_database;
+ 	//! Whether the meta transaction is marked as read only.
+ 	bool is_read_only;
++	//! Whether Commit() encountered CommitOutcomeState::UNKNOWN for any database.
++	bool has_unknown_outcome;
+ 	//! Lock for referenced_databases.
+ 	mutex referenced_database_lock;
+ 	//! The set of used (referenced) databases.
 diff --git a/src/include/duckdb/transaction/transaction_manager.hpp b/src/include/duckdb/transaction/transaction_manager.hpp
 index c9bef2daf30..022be6a5983 100644
 --- a/src/include/duckdb/transaction/transaction_manager.hpp
@@ -95,11 +114,81 @@ index c9bef2daf30..022be6a5983 100644
  	//! Rollback the given transaction
  	virtual void RollbackTransaction(Transaction &transaction) = 0;
  
+diff --git a/src/main/client_context.cpp b/src/main/client_context.cpp
+index ebee18ef494..b43afd242d6 100644
+--- a/src/main/client_context.cpp
++++ b/src/main/client_context.cpp
+@@ -86,6 +86,7 @@ struct DebugClientContextState : public ClientContextState {
+ 	}
+ 
+ 	bool active_transaction = false;
++	bool outcome_unknown = false;
+ 	bool active_query = false;
+ 
+ 	void QueryBegin(ClientContext &context) override {
+@@ -106,19 +107,31 @@ struct DebugClientContextState : public ClientContextState {
+ 			    "DebugClientContextState::TransactionBegin called when a transaction is already active");
+ 		}
+ 		active_transaction = true;
++		outcome_unknown = false;
+ 	}
+ 	void TransactionCommit(MetaTransaction &transaction, ClientContext &context) override {
+ 		if (!active_transaction) {
+ 			throw InternalException("DebugClientContextState::TransactionCommit called when no transaction is active");
+ 		}
+ 		active_transaction = false;
++		outcome_unknown = false;
+ 	}
+ 	void TransactionRollback(MetaTransaction &transaction, ClientContext &context) override {
+-		if (!active_transaction) {
++		if (!active_transaction && !outcome_unknown) {
+ 			throw InternalException(
+ 			    "DebugClientContextState::TransactionRollback called when no transaction is active");
+ 		}
+ 		active_transaction = false;
++		outcome_unknown = false;
++	}
++	void TransactionOutcomeUnknown(MetaTransaction &transaction, ClientContext &context, AttachedDatabase &db,
++	                               const string &write_request_id, const ErrorData &error) override {
++		if (!active_transaction && !outcome_unknown) {
++			throw InternalException(
++			    "DebugClientContextState::TransactionOutcomeUnknown called when no transaction is active");
++		}
++		active_transaction = false;
++		outcome_unknown = true;
+ 	}
+ #ifdef DUCKDB_DEBUG_REBIND
+ 	RebindQueryInfo OnPlanningError(ClientContext &context, SQLStatement &statement, ErrorData &error) override {
+diff --git a/src/main/secret/secret_storage.cpp b/src/main/secret/secret_storage.cpp
+index 924de1d7cd2..474f7633934 100644
+--- a/src/main/secret/secret_storage.cpp
++++ b/src/main/secret/secret_storage.cpp
+@@ -506,6 +506,11 @@ struct ConnectionSecretState : public ClientContextState {
+ 		undo_log.clear();
+ 	}
+ 
++	void TransactionOutcomeUnknown(MetaTransaction &transaction, ClientContext &context, AttachedDatabase &,
++	                               const string &, const ErrorData &) override {
++		TransactionRollback(transaction, context);
++	}
++
+ private:
+ 	//! Pre-images of the secrets modified by the active transaction, a null entry meaning "did not exist"
+ 	identifier_map_t<unique_ptr<SecretEntry>> undo_log;
 diff --git a/src/transaction/meta_transaction.cpp b/src/transaction/meta_transaction.cpp
-index c66efde63e0..2bf0ca1b2d3 100644
+index c66efde63e0..b063d66d866 100644
 --- a/src/transaction/meta_transaction.cpp
 +++ b/src/transaction/meta_transaction.cpp
-@@ -148,9 +148,40 @@ ErrorData MetaTransaction::Commit() {
+@@ -14,7 +14,7 @@ MetaTransaction::MetaTransaction(ClientContext &context_p, timestamp_t start_tim
+                                  transaction_t transaction_id_p)
+     : context(context_p), start_timestamp(start_timestamp_p), global_transaction_id(transaction_id_p),
+       transaction_validity(*context_p.db), active_query(MAXIMUM_QUERY_ID), modified_database(nullptr),
+-      is_read_only(false) {
++      is_read_only(false), has_unknown_outcome(false) {
+ }
+ 
+ MetaTransaction::~MetaTransaction() = default;
+@@ -148,9 +148,41 @@ ErrorData MetaTransaction::Commit() {
  		auto &transaction = transaction_ref.transaction;
  		try {
  			if (!error.HasError()) {
@@ -120,6 +209,7 @@ index c66efde63e0..2bf0ca1b2d3 100644
 +					break;
 +				case CommitOutcomeState::UNKNOWN: {
 +					transaction_ref.state = TransactionState::OUTCOME_UNKNOWN;
++					has_unknown_outcome = true;
 +					const auto unknown_error = outcome.error.HasError()
 +					                               ? std::move(outcome.error)
 +					                               : ErrorData(TransactionException(
@@ -143,7 +233,7 @@ index c66efde63e0..2bf0ca1b2d3 100644
  			} else {
  				// Rollback due to previous error.
  				transaction_manager.RollbackTransaction(transaction);
-@@ -158,7 +189,9 @@ ErrorData MetaTransaction::Commit() {
+@@ -158,7 +190,9 @@ ErrorData MetaTransaction::Commit() {
  			}
  		} catch (std::exception &ex) {
  			error.Merge(ErrorData(ex));
@@ -154,6 +244,27 @@ index c66efde63e0..2bf0ca1b2d3 100644
  		}
  	}
  	return error;
+diff --git a/src/transaction/transaction_context.cpp b/src/transaction/transaction_context.cpp
+index 0bd92b4ea3e..cd59d23aa1d 100644
+--- a/src/transaction/transaction_context.cpp
++++ b/src/transaction/transaction_context.cpp
+@@ -69,8 +69,14 @@ void TransactionContext::Commit() {
+ 	auto error = transaction->Commit();
+ 	// Notify any registered state of transaction commit
+ 	if (error.HasError()) {
+-		for (auto const &s : context.registered_state->States()) {
+-			s->TransactionRollback(*transaction, context, error);
++		if (transaction->HasUnknownOutcome()) {
++			// Observers were already notified via TransactionOutcomeUnknown during MetaTransaction::Commit;
++			// skip contradictory TransactionRollback notifications and finalize detached database references.
++			transaction->Finalize();
++		} else {
++			for (auto const &s : context.registered_state->States()) {
++				s->TransactionRollback(*transaction, context, error);
++			}
+ 		}
+ 		if (Exception::InvalidatesDatabase(error.Type()) || error.Type() == ExceptionType::INTERNAL) {
+ 			// throw fatal / internal exceptions directly
 diff --git a/src/transaction/transaction_manager.cpp b/src/transaction/transaction_manager.cpp
 index 90ec3a42540..58d405ed405 100644
 --- a/src/transaction/transaction_manager.cpp
@@ -221,16 +332,17 @@ index c391ffbb52a..75c33430303 100644
      test_lifecycle_hooks.cpp
 diff --git a/test/api/test_provider_tristate_commit.cpp b/test/api/test_provider_tristate_commit.cpp
 new file mode 100644
-index 00000000000..14421940f54
+index 00000000000..589b783a14a
 --- /dev/null
 +++ b/test/api/test_provider_tristate_commit.cpp
-@@ -0,0 +1,563 @@
+@@ -0,0 +1,669 @@
 +#include "catch.hpp"
 +#include "test_helpers.hpp"
 +
 +#include "duckdb/catalog/duck_catalog.hpp"
 +#include "duckdb/common/case_insensitive_map.hpp"
 +#include "duckdb/common/exception/transaction_exception.hpp"
++#include "duckdb/common/file_system.hpp"
 +#include "duckdb/main/attached_database.hpp"
 +#include "duckdb/main/client_context.hpp"
 +#include "duckdb/main/client_context_state.hpp"
@@ -512,6 +624,8 @@ index 00000000000..14421940f54
 +		REQUIRE(controller->base_commit_calls == 1);
 +		REQUIRE(controller->rollback_calls == 0);
 +		REQUIRE(observer->unknown_records.empty());
++		REQUIRE(observer->commit_notifications == 0);
++		REQUIRE(observer->rollback_notifications == 1);
 +		REQUIRE_FALSE(con.context->HasActiveTransaction());
 +		REQUIRE_FALSE(ValidChecker::IsInvalidated(*attached));
 +	}
@@ -568,6 +682,8 @@ index 00000000000..14421940f54
 +		REQUIRE(controller->commit_calls == 1);
 +		REQUIRE(controller->rollback_calls == 0);
 +		REQUIRE(observer->unknown_records.empty());
++		REQUIRE(observer->commit_notifications == 0);
++		REQUIRE(observer->rollback_notifications == 1);
 +		REQUIRE_FALSE(con.context->HasActiveTransaction());
 +		REQUIRE_FALSE(ValidChecker::IsInvalidated(*attached));
 +
@@ -580,6 +696,8 @@ index 00000000000..14421940f54
 +		REQUIRE(empty_err_res->GetError().find("NOT_COMMITTED") != string::npos);
 +		REQUIRE(controller->rollback_calls == 0);
 +		REQUIRE(observer->unknown_records.empty());
++		REQUIRE(observer->commit_notifications == 0);
++		REQUIRE(observer->rollback_notifications == 1);
 +		REQUIRE_FALSE(con.context->HasActiveTransaction());
 +
 +		// Subsequent normal query succeeds.
@@ -607,6 +725,8 @@ index 00000000000..14421940f54
 +		REQUIRE(controller->rollback_calls == 0);
 +		REQUIRE_FALSE(ValidChecker::IsInvalidated(*attached));
 +		REQUIRE(observer->unknown_records.size() == 1);
++		REQUIRE(observer->commit_notifications == 0);
++		REQUIRE(observer->rollback_notifications == 0);
 +		REQUIRE(observer->unknown_records[0].db == attached.get());
 +		REQUIRE(observer->unknown_records[0].db_name == "prov");
 +		REQUIRE(observer->unknown_records[0].write_request_id == "wr-test-123");
@@ -642,6 +762,8 @@ index 00000000000..14421940f54
 +		REQUIRE(controller->rollback_calls == 0);
 +		REQUIRE_FALSE(ValidChecker::IsInvalidated(*attached));
 +		REQUIRE(observer->unknown_records.size() == 1);
++		REQUIRE(observer->commit_notifications == 0);
++		REQUIRE(observer->rollback_notifications == 0);
 +		REQUIRE(observer->unknown_records[0].write_request_id == "wr-explicit-789");
 +	}
 +
@@ -767,8 +889,11 @@ index 00000000000..14421940f54
 +	REQUIRE(ctrl1->rollback_calls == 1);
 +	REQUIRE_FALSE(ValidChecker::IsInvalidated(*attached_db1));
 +
-+	// TransactionOutcomeUnknown fired strictly for DB2 with the exact write_request_id.
++	// TransactionOutcomeUnknown fired strictly for DB2 with the exact write_request_id,
++	// without emitting a contradictory TransactionRollback notification.
 +	REQUIRE(observer->unknown_records.size() == 1);
++	REQUIRE(observer->commit_notifications == 0);
++	REQUIRE(observer->rollback_notifications == 0);
 +	REQUIRE(observer->unknown_records[0].db == attached_db2.get());
 +	REQUIRE(observer->unknown_records[0].db_name == "db2");
 +	REQUIRE(observer->unknown_records[0].write_request_id == "wr-multi-456");
@@ -787,4 +912,96 @@ index 00000000000..14421940f54
 +	auto db2_check = con.Query("SELECT count(*) FROM db2.t2");
 +	REQUIRE_NO_FAIL(*db2_check);
 +	REQUIRE(CHECK_COLUMN(db2_check, 0, {2}));
++}
++
++TEST_CASE("M6-18: OUTCOME_UNKNOWN skips TransactionRollback, finalizes detached DBs, and cleans connection secrets",
++          "[provider_tristate_commit]") {
++	// Validates DSK-WRITE-004, DSK-WRITE-008.
++	const string db_path = TestCreatePath("tristate_unknown_finalize.db");
++	const string wal_path = db_path + ".wal";
++	TestDeleteFile(db_path);
++	TestDeleteFile(wal_path);
++
++	DBConfig config;
++	auto ext_info = make_shared_ptr<TristateStorageExtensionInfo>();
++	StorageExtension::Register(config, "test_tristate", make_shared_ptr<TristateStorageExtension>(ext_info));
++
++	DuckDB db(nullptr, &config);
++	Connection con1(db);
++	Connection con2(db);
++	auto observer = con1.context->registered_state->GetOrCreate<OutcomeObserverState>("tristate_observer");
++
++	REQUIRE_NO_FAIL(con1.Query("ATTACH '" + db_path + "' AS prov_file (TYPE test_tristate)"));
++	auto controller = ext_info->GetOrCreateController("prov_file");
++	REQUIRE_NO_FAIL(con1.Query("CREATE TABLE prov_file.t (i INT)"));
++	REQUIRE_NO_FAIL(con1.Query("CHECKPOINT prov_file"));
++
++	// Start a transaction on con1 that writes to prov_file, then detach prov_file on con2 so con1's
++	// MetaTransaction holds the sole remaining reference to the AttachedDatabase.
++	controller->mode = InjectedCommitMode::UNKNOWN_AFTER_PERSIST;
++	controller->write_request_id = "wr-finalize-001";
++	controller->error_message = "detached db unknown commit";
++	controller->ResetCounts();
++	observer->Reset();
++
++	REQUIRE_NO_FAIL(con1.Query("BEGIN"));
++	REQUIRE_NO_FAIL(con1.Query("INSERT INTO prov_file.t VALUES (777)"));
++	REQUIRE_NO_FAIL(con2.Query("DETACH prov_file"));
++
++	auto commit_res = con1.Query("COMMIT");
++	REQUIRE(commit_res->HasError());
++	REQUIRE(commit_res->GetErrorType() == ExceptionType::TRANSACTION);
++	REQUIRE(commit_res->GetError().find("detached db unknown commit") != string::npos);
++	REQUIRE(observer->unknown_records.size() == 1);
++	REQUIRE(observer->unknown_records[0].write_request_id == "wr-finalize-001");
++	REQUIRE(observer->commit_notifications == 0);
++	REQUIRE(observer->rollback_notifications == 0);
++	REQUIRE_FALSE(con1.context->HasActiveTransaction());
++
++	// TransactionContext::Commit must have called transaction->Finalize() before throwing, so
++	// InvokeCloseIfLastReference checkpointed the detached database and removed its WAL file.
++	auto &fs = FileSystem::GetFileSystem(*db.instance);
++	REQUIRE_FALSE(fs.FileExists(wal_path));
++
++	// Reattaching verifies the persisted row survived checkpoint cleanly.
++	controller->mode = InjectedCommitMode::DEFAULT_DELEGATE;
++	REQUIRE_NO_FAIL(con2.Query("ATTACH '" + db_path + "' AS prov_reopened (TYPE test_tristate)"));
++	auto verify_res = con2.Query("SELECT i FROM prov_reopened.t");
++	REQUIRE_NO_FAIL(*verify_res);
++	REQUIRE(CHECK_COLUMN(verify_res, 0, {777}));
++	REQUIRE_NO_FAIL(con2.Query("DETACH prov_reopened"));
++
++	// Connection-scoped temporary secrets modified in a transaction ending in OUTCOME_UNKNOWN must be
++	// rolled back cleanly and must not leak undo state into a subsequent transaction.
++	REQUIRE_NO_FAIL(con1.Query("ATTACH ':memory:' AS prov_mem (TYPE test_tristate)"));
++	auto mem_ctrl = ext_info->GetOrCreateController("prov_mem");
++	REQUIRE_NO_FAIL(con1.Query("CREATE TABLE prov_mem.t (i INT)"));
++
++	REQUIRE_NO_FAIL(con1.Query("CREATE SECRET conn_base IN connection (TYPE http, SCOPE 'http://base')"));
++	mem_ctrl->mode = InjectedCommitMode::UNKNOWN_BEFORE_PERSIST;
++	mem_ctrl->write_request_id = "wr-secret-002";
++	mem_ctrl->error_message = "secret tx unknown";
++	observer->Reset();
++
++	REQUIRE_NO_FAIL(con1.Query("BEGIN"));
++	REQUIRE_NO_FAIL(con1.Query("CREATE SECRET conn_temp IN connection (TYPE http, SCOPE 'http://tmp')"));
++	REQUIRE_NO_FAIL(con1.Query("INSERT INTO prov_mem.t VALUES (1)"));
++	auto secret_commit_res = con1.Query("COMMIT");
++	REQUIRE(secret_commit_res->HasError());
++	REQUIRE(observer->unknown_records.size() == 1);
++	REQUIRE(observer->rollback_notifications == 0);
++
++	// conn_temp must have been undone, while conn_base remains intact even after a later ROLLBACK.
++	auto list_res1 = con1.Query("SELECT name FROM duckdb_secrets() WHERE storage = 'connection' ORDER BY name");
++	REQUIRE_NO_FAIL(*list_res1);
++	REQUIRE(CHECK_COLUMN(list_res1, 0, {"conn_base"}));
++
++	REQUIRE_NO_FAIL(con1.Query("BEGIN"));
++	REQUIRE_NO_FAIL(con1.Query("ROLLBACK"));
++	auto list_res2 = con1.Query("SELECT name FROM duckdb_secrets() WHERE storage = 'connection' ORDER BY name");
++	REQUIRE_NO_FAIL(*list_res2);
++	REQUIRE(CHECK_COLUMN(list_res2, 0, {"conn_base"}));
++
++	TestDeleteFile(db_path);
++	TestDeleteFile(wal_path);
 +}

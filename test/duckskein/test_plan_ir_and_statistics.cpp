@@ -4,19 +4,23 @@
 #include "duckdb/common/enums/order_type.hpp"
 #include "duckdb/common/enums/pipeline_dependency_mode.hpp"
 #include "duckdb/common/enums/set_scope.hpp"
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/exception/transaction_exception.hpp"
 #include "duckdb/common/identifier.hpp"
 #include "duckdb/common/serializer/binary_serializer.hpp"
 #include "duckdb/common/serializer/memory_stream.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/types/interval.hpp"
 #include "duckdb/execution/physical_operator.hpp"
 #include "duckdb/execution/physical_plan_codec.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/client_context_state.hpp"
+#include "duckdb/main/config.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/database.hpp"
+#include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/main/physical_plan_start.hpp"
 #include "duckdb/main/query_result.hpp"
 #include "duckdb/main/settings.hpp"
@@ -29,6 +33,7 @@
 #include "duckskein/error.hpp"
 #include "duckskein/plan_ir/plan_envelope.hpp"
 #include "duckskein/statistics/statistics_catalog.hpp"
+#include "duckskein_extension.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -237,40 +242,60 @@ TEST_CASE("CorePatchSet and ValidateCoreBuild enforce exact Core build and seam 
 	REQUIRE_NOTHROW(ValidateCoreBuild(core, upper_prefix10.c_str(), {}));
 	REQUIRE_NOTHROW(ValidateCoreBuild(core, DuckDB::SourceID(), {}));
 
-	// Reject nullptr, empty, short, non-hex, overlong, and mismatched source IDs.
+	// Reject nullptr, empty, short, non-hex, overlong, and mismatched source IDs with mandatory DuckSkein prefix.
 	ExpectThrowsWithSubstrings<InvalidInputException>(
 	    [&]() { ValidateCoreBuild(core, nullptr, {}); },
-	    {"UNSUPPORTED_DUCKDB_BUILD", "<unknown>", "LOCAL_BINARY_ABI_MISMATCH"});
+	    {"DuckSkein UNSUPPORTED_DUCKDB_BUILD:", "<unknown>", "LOCAL_BINARY_ABI_MISMATCH"});
 	ExpectThrowsWithSubstrings<InvalidInputException>(
 	    [&]() { ValidateCoreBuild(core, "", {}); },
-	    {"UNSUPPORTED_DUCKDB_BUILD", "<unknown>", "LOCAL_BINARY_ABI_MISMATCH"});
+	    {"DuckSkein UNSUPPORTED_DUCKDB_BUILD:", "<unknown>", "LOCAL_BINARY_ABI_MISMATCH"});
 	ExpectThrowsWithSubstrings<InvalidInputException>(
 	    [&]() { ValidateCoreBuild(core, "123456789", {}); },
-	    {"UNSUPPORTED_DUCKDB_BUILD", "123456789", "LOCAL_BINARY_ABI_MISMATCH"});
-	ExpectThrowsWithSubstrings<InvalidInputException>([&]() { ValidateCoreBuild(core, "012345678g", {}); },
-	                                                  {"UNSUPPORTED_DUCKDB_BUILD", "LOCAL_BINARY_ABI_MISMATCH"});
+	    {"DuckSkein UNSUPPORTED_DUCKDB_BUILD:", "123456789", "LOCAL_BINARY_ABI_MISMATCH"});
+	ExpectThrowsWithSubstrings<InvalidInputException>(
+	    [&]() { ValidateCoreBuild(core, "012345678g", {}); },
+	    {"DuckSkein UNSUPPORTED_DUCKDB_BUILD:", "LOCAL_BINARY_ABI_MISMATCH"});
 	const string overlong = core.source_id + "00";
-	ExpectThrowsWithSubstrings<InvalidInputException>([&]() { ValidateCoreBuild(core, overlong.c_str(), {}); },
-	                                                  {"UNSUPPORTED_DUCKDB_BUILD", "LOCAL_BINARY_ABI_MISMATCH"});
+	ExpectThrowsWithSubstrings<InvalidInputException>(
+	    [&]() { ValidateCoreBuild(core, overlong.c_str(), {}); },
+	    {"DuckSkein UNSUPPORTED_DUCKDB_BUILD:", "LOCAL_BINARY_ABI_MISMATCH"});
 
 	string mismatched = prefix10;
 	mismatched[0] = (mismatched[0] == 'a' || mismatched[0] == 'A') ? 'b' : 'a';
-	ExpectThrowsWithSubstrings<InvalidInputException>([&]() { ValidateCoreBuild(core, mismatched.c_str(), {}); },
-	                                                  {"UNSUPPORTED_DUCKDB_BUILD", "LOCAL_BINARY_ABI_MISMATCH"});
+	try {
+		ValidateCoreBuild(core, mismatched.c_str(), {});
+		FAIL("Expected ValidateCoreBuild to throw on mismatched source_id");
+	} catch (const InvalidInputException &ex) {
+		const string raw = ErrorData(ex).RawMessage();
+		REQUIRE(StringUtil::StartsWith(raw, "DuckSkein UNSUPPORTED_DUCKDB_BUILD:"));
+		REQUIRE(StringUtil::Contains(raw, "LOCAL_BINARY_ABI_MISMATCH"));
+	}
 
 	// Reject corrupted expected source_id in manifest as well.
 	CorePatchSet invalid_expected = core;
 	invalid_expected.source_id = "short";
 	ExpectThrowsWithSubstrings<InvalidInputException>(
 	    [&]() { ValidateCoreBuild(invalid_expected, prefix10.c_str(), {}); },
-	    {"UNSUPPORTED_DUCKDB_BUILD", "LOCAL_BINARY_ABI_MISMATCH"});
+	    {"DuckSkein UNSUPPORTED_DUCKDB_BUILD:", "LOCAL_BINARY_ABI_MISMATCH"});
 
-	// Reject missing required seams loudly with exact seam names.
-	ExpectThrowsWithSubstrings<InvalidInputException>(
-	    [&]() {
-		    ValidateCoreBuild(core, prefix10.c_str(), {"NATIVE_PHYSICAL_PLAN_CODEC", "NATIVE_PHYSICAL_PLAN_START"});
-	    },
-	    {"UNSUPPORTED_DUCKDB_BUILD", "NATIVE_PHYSICAL_PLAN_CODEC", "NATIVE_PHYSICAL_PLAN_START"});
+	// Reject missing required seams loudly with exact seam names and mandatory prefix.
+	try {
+		ValidateCoreBuild(core, prefix10.c_str(), {"NATIVE_PHYSICAL_PLAN_CODEC", "NATIVE_PHYSICAL_PLAN_START"});
+		FAIL("Expected ValidateCoreBuild to throw on missing required seams");
+	} catch (const InvalidInputException &ex) {
+		const string raw = ErrorData(ex).RawMessage();
+		REQUIRE(StringUtil::StartsWith(raw, "DuckSkein UNSUPPORTED_DUCKDB_BUILD:"));
+		REQUIRE(StringUtil::Contains(raw, "[MISSING_REQUIRED_CORE_SEAMS]"));
+		REQUIRE(StringUtil::Contains(raw, "required Core seam"));
+		REQUIRE(StringUtil::Contains(raw, "NATIVE_PHYSICAL_PLAN_CODEC"));
+		REQUIRE(StringUtil::Contains(raw, "NATIVE_PHYSICAL_PLAN_START"));
+	}
+
+	// Extension load validates against the host DatabaseInstance's pragma_version() source_id.
+	DuckDB host_db(nullptr);
+	ExtensionLoader loader(*host_db.instance, "duckskein");
+	DuckskeinExtension ext;
+	REQUIRE_NOTHROW(ext.Load(loader));
 }
 
 //===--------------------------------------------------------------------===//
@@ -353,7 +378,7 @@ TEST_CASE("DuckSkein error taxonomy, SHA-256 helper, and FrozenQuerySettings cov
 	    []() { ThrowDuckSkeinError(DuckSkeinErrorClass::PHYSICAL_PLAN_MISMATCH, "DIGEST", "mismatch"); },
 	    {"DuckSkein PHYSICAL_PLAN_MISMATCH:"});
 
-	// Domain-separated SHA-256 invariants.
+	// Domain-separated SHA-256 invariants (including portable LE length encoding and null-payload guard).
 	const string h_ab = ComputeSha256Hex("A", "BC");
 	const string h_abc = ComputeSha256Hex("AB", "C");
 	const string h_empty = ComputeSha256Hex("", "");
@@ -362,6 +387,9 @@ TEST_CASE("DuckSkein error taxonomy, SHA-256 helper, and FrozenQuerySettings cov
 	REQUIRE(IsLowercaseHex64(h_empty));
 	REQUIRE(h_ab != h_abc);
 	REQUIRE(h_ab == ComputeSha256Hex("A", "BC"));
+	REQUIRE(ComputeSha256Hex("DOM", nullptr, 0) == ComputeSha256Hex("DOM", ""));
+	ExpectThrowsWithSubstrings<InvalidInputException>([]() { (void)ComputeSha256Hex("DOM", nullptr, 4); },
+	                                                  {"DuckSkein INVALID_ARGUMENT:", "[NULL_HASH_PAYLOAD]"});
 
 	// Enum string conversions and parsers (case-insensitive + invalid values + fallback cast).
 	REQUIRE(string(ExecutionModeToString(ExecutionMode::OFF)) == "off");
@@ -405,18 +433,70 @@ TEST_CASE("DuckSkein error taxonomy, SHA-256 helper, and FrozenQuerySettings cov
 	valid_settings.exchange_mode = ExchangeTransportMode::OBJECT_STORE;
 	valid_settings.exchange_spool_uri = "s3://bucket/spool";
 	REQUIRE_NOTHROW(valid_settings.Validate());
-	REQUIRE(StringUtil::Contains(valid_settings.ToCanonicalString(), "xmode=object_store;xuri=s3://bucket/spool;"));
+	REQUIRE(StringUtil::Contains(valid_settings.ToCanonicalString(), "xmode=object_store;xuri=17:s3://bucket/spool;"));
 	REQUIRE(StringUtil::Contains(valid_settings.ToCanonicalString(), "bgndv=0"));
 
+	// Length-prefixed ToCanonicalString prevents cross-field delimiter collision (including embedded NULs).
+	{
+		FrozenQuerySettings s1;
+		s1.cluster = "a;dur=3600000;olt=10000;srows=65536;sbudget=200;ppw=0;rcte=auto;rrounds=8;"
+		             "credit=67108864;xmode=direct;xuri=b";
+		s1.exchange_spool_uri = "c";
+
+		FrozenQuerySettings s2;
+		s2.cluster = "a";
+		s2.exchange_spool_uri = "b;rdelay=1000;rmin=100000;rmax=50000000;retries=1;bgndv=1;c";
+		REQUIRE(s1.ToCanonicalString() != s2.ToCanonicalString());
+
+		FrozenQuerySettings s3;
+		s3.cluster = string("abc\0def", 7);
+		FrozenQuerySettings s4;
+		s4.cluster = "abc";
+		REQUIRE(s3.ToCanonicalString() != s4.ToCanonicalString());
+
+		PlanEnvelope env1;
+		env1.query_settings = s1;
+		PlanEnvelope env2;
+		env2.query_settings = s2;
+		REQUIRE(env1.ComputeFrozenEnvironmentDigest() != env2.ComputeFrozenEnvironmentDigest());
+		REQUIRE(env1.ComputeEnvelopeChecksum() != env2.ComputeEnvelopeChecksum());
+	}
+
+	{
+		FrozenQuerySettings boundary_ok;
+		boundary_ok.max_query_duration_ms = MAX_SAFE_DURATION_MS;
+		boundary_ok.owner_loss_timeout_ms = MAX_SAFE_DURATION_MS;
+		boundary_ok.planning_sample_budget_ms = MAX_SAFE_DURATION_MS;
+		boundary_ok.race_delay_ms = MAX_SAFE_DURATION_MS;
+		REQUIRE_NOTHROW(boundary_ok.Validate());
+	}
 	{
 		FrozenQuerySettings bad;
 		bad.max_query_duration_ms = 0;
+		ExpectThrowsWithSubstrings<InvalidInputException>([&]() { bad.Validate(); },
+		                                                  {"DuckSkein INVALID_ARGUMENT:", "INVALID_SETTING_RANGE"});
+		bad.max_query_duration_ms = MAX_SAFE_DURATION_MS + 1;
 		ExpectThrowsWithSubstrings<InvalidInputException>([&]() { bad.Validate(); },
 		                                                  {"DuckSkein INVALID_ARGUMENT:", "INVALID_SETTING_RANGE"});
 	}
 	{
 		FrozenQuerySettings bad;
 		bad.owner_loss_timeout_ms = MIN_OWNER_LOSS_TIMEOUT_MS - 1;
+		ExpectThrowsWithSubstrings<InvalidInputException>([&]() { bad.Validate(); },
+		                                                  {"DuckSkein INVALID_ARGUMENT:", "INVALID_SETTING_RANGE"});
+		bad.owner_loss_timeout_ms = MAX_SAFE_DURATION_MS + 1;
+		ExpectThrowsWithSubstrings<InvalidInputException>([&]() { bad.Validate(); },
+		                                                  {"DuckSkein INVALID_ARGUMENT:", "INVALID_SETTING_RANGE"});
+	}
+	{
+		FrozenQuerySettings bad;
+		bad.planning_sample_budget_ms = MAX_SAFE_DURATION_MS + 1;
+		ExpectThrowsWithSubstrings<InvalidInputException>([&]() { bad.Validate(); },
+		                                                  {"DuckSkein INVALID_ARGUMENT:", "INVALID_SETTING_RANGE"});
+	}
+	{
+		FrozenQuerySettings bad;
+		bad.race_delay_ms = MAX_SAFE_DURATION_MS + 1;
 		ExpectThrowsWithSubstrings<InvalidInputException>([&]() { bad.Validate(); },
 		                                                  {"DuckSkein INVALID_ARGUMENT:", "INVALID_SETTING_RANGE"});
 	}
@@ -442,6 +522,9 @@ TEST_CASE("DuckSkein error taxonomy, SHA-256 helper, and FrozenQuerySettings cov
 		FrozenQuerySettings bad;
 		bad.exchange_mode = ExchangeTransportMode::OBJECT_STORE;
 		bad.exchange_spool_uri.clear();
+		ExpectThrowsWithSubstrings<InvalidInputException>(
+		    [&]() { bad.Validate(); }, {"DuckSkein INVALID_ARGUMENT:", "MISSING_EXCHANGE_SPOOL_URI"});
+		bad.exchange_spool_uri = "   \t\n  ";
 		ExpectThrowsWithSubstrings<InvalidInputException>(
 		    [&]() { bad.Validate(); }, {"DuckSkein INVALID_ARGUMENT:", "MISSING_EXCHANGE_SPOOL_URI"});
 	}
@@ -558,20 +641,27 @@ TEST_CASE("SessionSemanticsManifest captures, applies, verifies, and rejects cor
 	Connection coord(db);
 	Connection worker(db);
 
-	// Configure non-default SQL semantic settings on Coordinator.
+	// Configure non-default SQL semantic settings (including temporal settings) on Coordinator.
 	REQUIRE(!coord.Query("SET default_order = 'DESC'")->HasError());
 	REQUIRE(!coord.Query("SET default_null_order = 'NULLS_FIRST'")->HasError());
+	REQUIRE(!coord.Query("SET disable_timestamptz_casts = true")->HasError());
 	REQUIRE(!coord.Query("SET preserve_insertion_order = false")->HasError());
 	REQUIRE(!coord.Query("SET integer_division = true")->HasError());
 	REQUIRE(!coord.Query("SET scalar_subquery_error_on_multiple_rows = false")->HasError());
 	REQUIRE(!coord.Query("SET ieee_floating_point_ops = false")->HasError());
+	REQUIRE(!coord.Query("SET TimeZone = 'America/New_York'")->HasError());
+	REQUIRE(!coord.Query("SET Calendar = 'buddhist'")->HasError());
+
+	REQUIRE(!worker.Query("SET TimeZone = 'Asia/Tokyo'")->HasError());
+	REQUIRE(!worker.Query("SET Calendar = 'gregorian'")->HasError());
+	REQUIRE(!worker.Query("SET disable_timestamptz_casts = false")->HasError());
 
 	const auto coord_manifest = SessionSemanticsManifest::CaptureFromContext(*coord.context);
 	const auto default_worker_manifest = SessionSemanticsManifest::CaptureFromContext(*worker.context);
 
 	REQUIRE(IsLowercaseHex64(coord_manifest.ComputeDigest()));
 	REQUIRE(coord_manifest.ComputeDigest() != default_worker_manifest.ComputeDigest());
-	REQUIRE(coord_manifest.entries.size() == 7);
+	REQUIRE(coord_manifest.entries.size() == 10);
 	REQUIRE(coord_manifest.entries[0] == coord_manifest.entries[0]);
 	REQUIRE(coord_manifest.entries[0] != coord_manifest.entries[1]);
 
@@ -579,13 +669,80 @@ TEST_CASE("SessionSemanticsManifest captures, applies, verifies, and rejects cor
 	REQUIRE_NOTHROW(coord_manifest.ApplyAndVerifyOnWorker(*worker.context));
 	REQUIRE(Settings::Get<DefaultOrderSetting>(*worker.context) == OrderType::DESCENDING);
 	REQUIRE(Settings::Get<DefaultNullOrderSetting>(*worker.context) == DefaultOrderByNullType::NULLS_FIRST);
+	REQUIRE(Settings::Get<DisableTimestamptzCastsSetting>(*worker.context) == true);
 	REQUIRE(Settings::Get<PreserveInsertionOrderSetting>(*worker.context) == false);
 	REQUIRE(Settings::Get<IntegerDivisionSetting>(*worker.context) == true);
 	REQUIRE(Settings::Get<ScalarSubqueryErrorOnMultipleRowsSetting>(*worker.context) == false);
 	REQUIRE(Settings::Get<IeeeFloatingPointOpsSetting>(*worker.context) == false);
+	Value worker_tz;
+	REQUIRE(static_cast<bool>(worker.context->TryGetCurrentSetting("TimeZone", worker_tz)));
+	REQUIRE(worker_tz.ToString() == "America/New_York");
+	Value worker_cal;
+	REQUIRE(static_cast<bool>(worker.context->TryGetCurrentSetting("Calendar", worker_cal)));
+	REQUIRE(worker_cal.ToString() == "buddhist");
+	// With disable_timestamptz_casts = true synchronized, TIMESTAMP -> TIMESTAMPTZ cast fails identically on Worker.
+	REQUIRE(coord.Query("SELECT CAST(TIMESTAMP '2026-01-15 12:00:00' AS TIMESTAMPTZ)")->HasError());
+	REQUIRE(worker.Query("SELECT CAST(TIMESTAMP '2026-01-15 12:00:00' AS TIMESTAMPTZ)")->HasError());
 
 	const auto synced_worker_manifest = SessionSemanticsManifest::CaptureFromContext(*worker.context);
 	REQUIRE(synced_worker_manifest.ComputeDigest() == coord_manifest.ComputeDigest());
+
+	// End-to-end temporal semantics parity: TimeZone + Calendar + disable_timestamptz_casts = false.
+	{
+		Connection coord_tz(db);
+		Connection worker_tz_con(db);
+		REQUIRE(!coord_tz.Query("SET TimeZone = 'America/New_York'")->HasError());
+		REQUIRE(!coord_tz.Query("SET Calendar = 'buddhist'")->HasError());
+		REQUIRE(!coord_tz.Query("SET disable_timestamptz_casts = false")->HasError());
+
+		REQUIRE(!worker_tz_con.Query("SET TimeZone = 'Asia/Tokyo'")->HasError());
+		REQUIRE(!worker_tz_con.Query("SET Calendar = 'gregorian'")->HasError());
+		REQUIRE(!worker_tz_con.Query("SET disable_timestamptz_casts = true")->HasError());
+
+		const string temporal_sql = "SELECT CAST(TIMESTAMP '2026-01-15 12:00:00' AS TIMESTAMPTZ) AS ts_tz, "
+		                            "CAST(TIMESTAMPTZ '2026-01-15 02:00:00+00' AS DATE) AS local_date, "
+		                            "extract('year' FROM TIMESTAMPTZ '2026-01-15 02:00:00+00') AS cal_year";
+		auto coord_oracle = coord_tz.Query(temporal_sql);
+		REQUIRE(!coord_oracle->HasError());
+		const auto expected_rows = CollectResultRows(*coord_oracle, false);
+		REQUIRE(expected_rows.size() == 1);
+		// Confirm Worker produces DIFFERENT temporal output before synchronization.
+		REQUIRE(worker_tz_con.Query(temporal_sql)->HasError());
+		REQUIRE(!worker_tz_con.Query("SET disable_timestamptz_casts = false")->HasError());
+		auto worker_pre_date = worker_tz_con.Query("SELECT CAST(TIMESTAMPTZ '2026-01-15 02:00:00+00' AS DATE)");
+		REQUIRE(!worker_pre_date->HasError());
+		REQUIRE(worker_pre_date->Collection().GetValue(0, 0).ToString() == "2026-01-15");
+		REQUIRE(!worker_tz_con.Query("SET disable_timestamptz_casts = true")->HasError());
+
+		const auto tz_manifest = SessionSemanticsManifest::CaptureFromContext(*coord_tz.context);
+		REQUIRE_NOTHROW(tz_manifest.ApplyAndVerifyOnWorker(*worker_tz_con.context));
+		auto worker_after = worker_tz_con.Query(temporal_sql);
+		REQUIRE(!worker_after->HasError());
+		REQUIRE(CollectResultRows(*worker_after, false) == expected_rows);
+
+		// End-to-end sealed physical plan execution on a divergent Worker restores Coordinator temporal semantics.
+		Connection worker_plan_con(db);
+		REQUIRE(!worker_plan_con.Query("SET TimeZone = 'Asia/Tokyo'")->HasError());
+		REQUIRE(!worker_plan_con.Query("SET Calendar = 'gregorian'")->HasError());
+		REQUIRE(!worker_plan_con.Query("SET disable_timestamptz_casts = true")->HasError());
+		const string tz_session = "worker-sess-tz";
+		const auto tz_sealed = SealTestEnvelope(coord_tz, temporal_sql, "query-tz-01", tz_session);
+		const auto tz_decoded = PlanEnvelopeCodec::DecodeAndValidate(PlanEnvelopeCodec::Encode(tz_sealed),
+		                                                             ExecutionProfile::CurrentLocal(), tz_session);
+		PhysicalPlanStartRequest tz_start;
+		tz_start.metadata = tz_decoded.plan_metadata;
+		tz_start.configure_context = [&tz_decoded](ClientContext &ctx) {
+			tz_decoded.session_semantics.ApplyAndVerifyOnWorker(ctx);
+			Settings::Set<PipelineDependencyModeSetting>(
+			    ctx, SetScope::SESSION, Value(EnumUtil::ToChars(PipelineDependencyMode::FORCE_SATURATION)));
+		};
+		tz_start.plan_factory = [&tz_decoded](ClientContext &ctx) {
+			return PlanEnvelopeCodec::RestoreAndVerifyPhysicalPlan(ctx, tz_decoded);
+		};
+		auto tz_exec_res = worker_plan_con.context->ExecutePhysicalPlan(std::move(tz_start));
+		REQUIRE(!tz_exec_res->HasError());
+		REQUIRE(CollectResultRows(*tz_exec_res, false) == expected_rows);
+	}
 
 	// COORDINATOR_ONLY and custom ALREADY_BOUND_IN_PLAN entries are accepted without mutating worker state.
 	{
@@ -723,13 +880,115 @@ TEST_CASE("SessionSemanticsManifest captures, applies, verifies, and rejects cor
 		    {"DuckSkein STRICT_DESERIALIZATION_REJECTED:", "[SESSION_SEMANTICS_INVALID_VALUE]"});
 	}
 
-	// Reject incomplete manifest missing a required core setting.
+	// Reject downgrading worker_action or spoofing source_kind on execution-applied core and temporal settings.
+	{
+		for (const auto &action :
+		     {SemanticWorkerAction::COORDINATOR_ONLY, SemanticWorkerAction::ALREADY_BOUND_IN_PLAN}) {
+			for (const auto &target_id :
+			     vector<string> {"ieee_floating_point_ops", "disable_timestamptz_casts", "timezone", "calendar"}) {
+				auto bad = coord_manifest;
+				for (auto &e : bad.entries) {
+					if (e.semantic_id == target_id) {
+						e.worker_action = action;
+					}
+				}
+				ExpectThrowsWithSubstrings<SerializationException>(
+				    [&]() { bad.ApplyAndVerifyOnWorker(*worker.context); },
+				    {"DuckSkein STRICT_DESERIALIZATION_REJECTED:", "[INVALID_SESSION_SEMANTIC_ACTION]"});
+			}
+		}
+
+		auto bad_core_src = coord_manifest;
+		for (auto &e : bad_core_src.entries) {
+			if (e.semantic_id == "ieee_floating_point_ops") {
+				e.source_kind = SemanticSourceKind::EXTENSION_SETTING;
+			}
+		}
+		ExpectThrowsWithSubstrings<SerializationException>(
+		    [&]() { bad_core_src.ApplyAndVerifyOnWorker(*worker.context); },
+		    {"DuckSkein STRICT_DESERIALIZATION_REJECTED:", "[INVALID_SESSION_SEMANTIC_ACTION]"});
+
+		auto bad_ext_src = coord_manifest;
+		for (auto &e : bad_ext_src.entries) {
+			if (e.semantic_id == "timezone") {
+				e.source_kind = SemanticSourceKind::CORE_SETTING;
+			}
+		}
+		ExpectThrowsWithSubstrings<SerializationException>(
+		    [&]() { bad_ext_src.ApplyAndVerifyOnWorker(*worker.context); },
+		    {"DuckSkein STRICT_DESERIALIZATION_REJECTED:", "[INVALID_SESSION_SEMANTIC_ACTION]"});
+	}
+
+	// Reject invalid or non-canonical TimeZone / Calendar values and missing ICU options on Worker.
+	{
+		auto bad_tz = coord_manifest;
+		for (auto &e : bad_tz.entries) {
+			if (e.semantic_id == "timezone") {
+				e.canonical_value = "Invalid/NoSuchZone";
+			}
+		}
+		ExpectThrowsWithSubstrings<SerializationException>(
+		    [&]() { bad_tz.ApplyAndVerifyOnWorker(*worker.context); },
+		    {"DuckSkein STRICT_DESERIALIZATION_REJECTED:", "[SESSION_SEMANTICS_INVALID_VALUE]"});
+
+		auto non_canon_tz = coord_manifest;
+		for (auto &e : non_canon_tz.entries) {
+			if (e.semantic_id == "timezone") {
+				e.canonical_value = "america/new_york";
+			}
+		}
+		ExpectThrowsWithSubstrings<SerializationException>(
+		    [&]() { non_canon_tz.ApplyAndVerifyOnWorker(*worker.context); },
+		    {"DuckSkein STRICT_DESERIALIZATION_REJECTED:", "[SESSION_SEMANTICS_READBACK_MISMATCH]"});
+
+		auto bad_cal = coord_manifest;
+		for (auto &e : bad_cal.entries) {
+			if (e.semantic_id == "calendar") {
+				e.canonical_value = "martian";
+			}
+		}
+		ExpectThrowsWithSubstrings<SerializationException>(
+		    [&]() { bad_cal.ApplyAndVerifyOnWorker(*worker.context); },
+		    {"DuckSkein STRICT_DESERIALIZATION_REJECTED:", "[SESSION_SEMANTICS_INVALID_VALUE]"});
+
+		// Minimal DB with load_extensions = false has no ICU extension options:
+		// CaptureFromContext emits the 8 core settings cleanly, while applying a manifest with ICU settings fails
+		// loudly.
+		DBConfig no_ext_cfg;
+		no_ext_cfg.options.load_extensions = false;
+		DuckDB no_ext_db(nullptr, &no_ext_cfg);
+		Connection no_ext_con(no_ext_db);
+		const auto no_ext_manifest = SessionSemanticsManifest::CaptureFromContext(*no_ext_con.context);
+		REQUIRE(no_ext_manifest.entries.size() == 8);
+		REQUIRE_NOTHROW(no_ext_manifest.ApplyAndVerifyOnWorker(*no_ext_con.context));
+		ExpectThrowsWithSubstrings<SerializationException>(
+		    [&]() { coord_manifest.ApplyAndVerifyOnWorker(*no_ext_con.context); },
+		    {"DuckSkein STRICT_DESERIALIZATION_REJECTED:", "[SESSION_SEMANTICS_UNAVAILABLE]"});
+	}
+
+	// Reject incomplete manifest missing a required core or ICU temporal setting.
 	{
 		auto bad = coord_manifest;
-		bad.entries.pop_back();
+		bad.entries.pop_back(); // removes timezone
 		ExpectThrowsWithSubstrings<SerializationException>(
 		    [&]() { bad.ApplyAndVerifyOnWorker(*worker.context); },
-		    {"DuckSkein STRICT_DESERIALIZATION_REJECTED:", "[SESSION_SEMANTICS_INCOMPLETE]"});
+		    {"DuckSkein STRICT_DESERIALIZATION_REJECTED:", "[SESSION_SEMANTICS_INCOMPLETE]", "timezone"});
+
+		auto missing_cal = coord_manifest;
+		missing_cal.entries.erase(missing_cal.entries.begin()); // removes calendar
+		ExpectThrowsWithSubstrings<SerializationException>(
+		    [&]() { missing_cal.ApplyAndVerifyOnWorker(*worker.context); },
+		    {"DuckSkein STRICT_DESERIALIZATION_REJECTED:", "[SESSION_SEMANTICS_INCOMPLETE]", "calendar"});
+
+		auto missing_core = coord_manifest;
+		missing_core.entries.erase(
+		    std::remove_if(missing_core.entries.begin(), missing_core.entries.end(),
+		                   [](const SessionSemanticsEntry &e) { return e.semantic_id == "disable_timestamptz_casts"; }),
+		    missing_core.entries.end());
+		ExpectThrowsWithSubstrings<SerializationException>(
+		    [&]() { missing_core.ApplyAndVerifyOnWorker(*worker.context); },
+		    {"DuckSkein STRICT_DESERIALIZATION_REJECTED:", "[SESSION_SEMANTICS_INCOMPLETE]",
+		     "disable_timestamptz_casts"});
 	}
 }
 
@@ -876,15 +1135,107 @@ TEST_CASE("PlanEnvelopeCodec rejects all malformed, tampered, mismatched, and ov
 		    {"DuckSkein PLAN_START_PAYLOAD_TOO_LARGE:", "[PLAN_START_PAYLOAD_TOO_LARGE]"});
 
 		// Physical plan bytes fit, but full wire PlanEnvelope exceeds max_start_payload_bytes.
-		const uint64_t tight_limit = sealed.physical_plan_bytes.size() + 32ULL;
-		REQUIRE(tight_limit < valid_wire.size());
+		const uint64_t tight_limit = valid_wire.size() - 1;
+		REQUIRE(tight_limit > sealed.physical_plan_bytes.size());
 		ExpectThrowsWithSubstrings<InvalidInputException>(
 		    [&]() {
-			    (void)PlanEnvelopeCodec::SealFromPhysicalPlan(*coord.context, "q", session_id, 0, planned.plan->Root(),
-			                                                  planned.metadata, settings, 10000ULL, tight_limit);
+			    (void)PlanEnvelopeCodec::SealFromPhysicalPlan(*coord.context, "query-002", session_id, 0,
+			                                                  planned.plan->Root(), planned.metadata, settings,
+			                                                  10000ULL, tight_limit);
 		    },
 		    {"DuckSkein PLAN_START_PAYLOAD_TOO_LARGE:", "[PLAN_START_PAYLOAD_TOO_LARGE]"});
+
+		// Stricter per-call max_start_payload_bytes that fits must NOT mutate ExecutionProfile or break Worker decode.
+		const uint64_t exact_fit_limit = valid_wire.size();
+		REQUIRE(exact_fit_limit < DEFAULT_MAX_START_PAYLOAD_BYTES);
+		const auto capped_env =
+		    PlanEnvelopeCodec::SealFromPhysicalPlan(*coord.context, "query-002", session_id, 0, planned.plan->Root(),
+		                                            planned.metadata, settings, 30000ULL, exact_fit_limit);
+		REQUIRE(capped_env.execution_profile.max_start_payload_bytes == DEFAULT_MAX_START_PAYLOAD_BYTES);
+		const auto capped_wire = PlanEnvelopeCodec::Encode(capped_env);
+		REQUIRE(capped_wire.size() <= exact_fit_limit);
+		REQUIRE_NOTHROW(PlanEnvelopeCodec::DecodeAndValidate(capped_wire, local_profile, session_id));
 	});
+
+	// StatementProperties::read_databases and modified_databases round-trip (DML IsReadOnly() == false preserved).
+	{
+		PlanEnvelope dml_sealed;
+		coord.context->RunFunctionInTransaction([&]() {
+			const string insert_sql = "INSERT INTO orders VALUES (99, 1, 'us', 42.0)";
+			Parser parser(*coord.context);
+			parser.ParseQuery(insert_sql);
+			REQUIRE(parser.statements.size() == 1);
+			Planner planner(*coord.context);
+			planner.CreatePlan(std::move(parser.statements[0]));
+			REQUIRE(!planner.properties.IsReadOnly());
+			REQUIRE(!planner.properties.modified_databases.empty());
+
+			auto planned = BuildPhysicalPlanForSQL(*coord.context, sql);
+			PhysicalPlanStartMetadata dml_meta = planned.metadata;
+			dml_meta.query_label = "duckskein_dml_roundtrip";
+			dml_meta.statement_type = StatementType::INSERT_STATEMENT;
+			dml_meta.properties = planner.properties;
+
+			FrozenQuerySettings settings;
+			dml_sealed = PlanEnvelopeCodec::SealFromPhysicalPlan(*coord.context, "q-dml", session_id, 0,
+			                                                     planned.plan->Root(), dml_meta, settings, 30000ULL);
+		});
+		const auto dml_wire = PlanEnvelopeCodec::Encode(dml_sealed);
+		const auto dml_decoded = PlanEnvelopeCodec::DecodeAndValidate(dml_wire, local_profile, session_id);
+		REQUIRE(!dml_decoded.plan_metadata.properties.IsReadOnly());
+		REQUIRE(dml_decoded.plan_metadata.properties.modified_databases.size() ==
+		        dml_sealed.plan_metadata.properties.modified_databases.size());
+		REQUIRE(dml_decoded.plan_metadata.properties.read_databases.size() ==
+		        dml_sealed.plan_metadata.properties.read_databases.size());
+		for (const auto &entry : dml_sealed.plan_metadata.properties.modified_databases) {
+			const auto it = dml_decoded.plan_metadata.properties.modified_databases.find(entry.first);
+			REQUIRE(it != dml_decoded.plan_metadata.properties.modified_databases.end());
+			REQUIRE(it->second.identity == entry.second.identity);
+			REQUIRE(it->second.modifications.InsertData() == entry.second.modifications.InsertData());
+		}
+
+		// Multi-database canonical ordering determinism and full modification bitmask round-trip.
+		PlanEnvelope multi_a = sealed;
+		multi_a.plan_metadata.properties.read_databases.clear();
+		multi_a.plan_metadata.properties.modified_databases.clear();
+		StatementProperties::CatalogIdentity id_with_ver {11, optional_idx(77)};
+		StatementProperties::CatalogIdentity id_no_ver {22, optional_idx()};
+		multi_a.plan_metadata.properties.read_databases.emplace(Identifier("db_z"), id_with_ver);
+		multi_a.plan_metadata.properties.read_databases.emplace(Identifier("db_a"), id_no_ver);
+		const DatabaseModificationType all_mods =
+		    DatabaseModificationType::INSERT_DATA | DatabaseModificationType::DELETE_DATA |
+		    DatabaseModificationType::UPDATE_DATA | DatabaseModificationType::ALTER_TABLE |
+		    DatabaseModificationType::CREATE_CATALOG_ENTRY | DatabaseModificationType::DROP_CATALOG_ENTRY |
+		    DatabaseModificationType::SEQUENCE | DatabaseModificationType::CREATE_INDEX;
+		multi_a.plan_metadata.properties.modified_databases.emplace(
+		    Identifier("db_m2"), StatementProperties::ModificationInfo {id_with_ver, all_mods});
+		multi_a.plan_metadata.properties.modified_databases.emplace(
+		    Identifier("db_m1"),
+		    StatementProperties::ModificationInfo {id_no_ver, DatabaseModificationType::UPDATE_DATA});
+		multi_a.envelope_checksum = multi_a.ComputeEnvelopeChecksum();
+
+		PlanEnvelope multi_b = multi_a;
+		multi_b.plan_metadata.properties.read_databases.clear();
+		multi_b.plan_metadata.properties.read_databases.emplace(Identifier("db_a"), id_no_ver);
+		multi_b.plan_metadata.properties.read_databases.emplace(Identifier("db_z"), id_with_ver);
+		REQUIRE(multi_a.ComputeEnvelopeChecksum() == multi_b.ComputeEnvelopeChecksum());
+
+		const auto multi_decoded =
+		    PlanEnvelopeCodec::DecodeAndValidate(PlanEnvelopeCodec::Encode(multi_a), local_profile, session_id);
+		REQUIRE(!multi_decoded.plan_metadata.properties.IsReadOnly());
+		REQUIRE(multi_decoded.plan_metadata.properties.read_databases.at(Identifier("db_z")) == id_with_ver);
+		REQUIRE(multi_decoded.plan_metadata.properties.read_databases.at(Identifier("db_a")) == id_no_ver);
+		const auto &m2 = multi_decoded.plan_metadata.properties.modified_databases.at(Identifier("db_m2"));
+		REQUIRE(m2.identity == id_with_ver);
+		REQUIRE(m2.modifications.InsertData());
+		REQUIRE(m2.modifications.DeleteData());
+		REQUIRE(m2.modifications.UpdateData());
+		REQUIRE(m2.modifications.AlterTable());
+		REQUIRE(m2.modifications.CreateCatalogEntry());
+		REQUIRE(m2.modifications.DropCatalogEntry());
+		REQUIRE(m2.modifications.Sequence());
+		REQUIRE(m2.modifications.CreateIndex());
+	}
 
 	// Session-local TEMP table fails validation copy on isolated ClientContext.
 	REQUIRE(!coord.Query("CREATE TEMP TABLE session_only_tmp (x INT)")->HasError());
@@ -959,8 +1310,25 @@ TEST_CASE("PlanEnvelopeCodec rejects all malformed, tampered, mismatched, and ov
 		    [&]() { (void)PlanEnvelopeCodec::DecodeAndValidate(huge_count, local_profile, session_id); },
 		    {"DuckSkein STRICT_DESERIALIZATION_REJECTED:", "[CORRUPT_ENVELOPE]"});
 
-		// Corrupted LogicalType bytes (empty, garbage, trailing byte) and corrupted boolean byte.
-		auto make_corrupt_type_wire = [&](const vector<data_t> &raw_type_payload, bool bad_bool) {
+		// Truncated payload claiming count == MAX_DECODE_VECTOR_ENTRIES (65536) is rejected before reserving storage.
+		vector<data_t> truncated_cap_count = {'D', 'S', 'K', 'P'};
+		AppendLE32(truncated_cap_count, 1);
+		AppendLE32(truncated_cap_count, 1);
+		AppendStringField(truncated_cap_count, "q");
+		AppendStringField(truncated_cap_count, session_id);
+		AppendLE32(truncated_cap_count, 0);
+		AppendLE32(truncated_cap_count, 1);
+		AppendStringField(truncated_cap_count, "src");
+		AppendStringField(truncated_cap_count, "patch");
+		AppendLE64(truncated_cap_count, 1024);
+		AppendLE64(truncated_cap_count, 65536ULL); // fits MAX_DECODE_VECTOR_ENTRIES but exceeds remaining wire bytes
+		ExpectThrowsWithSubstrings<SerializationException>(
+		    [&]() { (void)PlanEnvelopeCodec::DecodeAndValidate(truncated_cap_count, local_profile, session_id); },
+		    {"DuckSkein STRICT_DESERIALIZATION_REJECTED:", "[CORRUPT_ENVELOPE]", "truncated envelope"});
+
+		// Corrupted LogicalType bytes (empty, garbage, trailing byte), corrupted boolean byte, and bad mod bitmask.
+		auto make_corrupt_type_wire = [&](const vector<data_t> &raw_type_payload, bool bad_bool,
+		                                  bool bad_mod_mask = false) {
 			vector<data_t> buf = {'D', 'S', 'K', 'P'};
 			AppendLE32(buf, 1); // wire version
 			AppendLE32(buf, 1); // ir_version
@@ -998,7 +1366,17 @@ TEST_CASE("PlanEnvelopeCodec rejects all malformed, tampered, mismatched, and ov
 			buf.push_back(1);
 			buf.push_back(static_cast<data_t>(StatementReturnType::QUERY_RESULT));
 			AppendLE64(buf, 0);
-			buf.push_back(0);
+			buf.push_back(0);   // always_require_rebind
+			AppendLE64(buf, 0); // 0 read_databases
+			if (bad_mod_mask) {
+				AppendLE64(buf, 1);
+				AppendStringField(buf, "main");
+				AppendLE64(buf, 1);
+				buf.push_back(0);            // no catalog_version
+				AppendLE64(buf, 1ULL << 20); // invalid DatabaseModificationType bit
+			} else {
+				AppendLE64(buf, 0); // 0 modified_databases
+			}
 			AppendLE64(buf, 1);
 			AppendStringField(buf, "c0");
 			AppendLE64(buf, 1); // 1 type
@@ -1006,6 +1384,12 @@ TEST_CASE("PlanEnvelopeCodec rejects all malformed, tampered, mismatched, and ov
 			buf.insert(buf.end(), raw_type_payload.begin(), raw_type_payload.end());
 			return buf;
 		};
+		ExpectThrowsWithSubstrings<SerializationException>(
+		    [&]() {
+			    (void)PlanEnvelopeCodec::DecodeAndValidate(make_corrupt_type_wire({}, false, true), local_profile,
+			                                               session_id);
+		    },
+		    {"DuckSkein STRICT_DESERIALIZATION_REJECTED:", "[CORRUPT_ENVELOPE]", "DatabaseModificationType"});
 		ExpectThrowsWithSubstrings<SerializationException>(
 		    [&]() {
 			    (void)PlanEnvelopeCodec::DecodeAndValidate(make_corrupt_type_wire({}, true), local_profile, session_id);
@@ -1217,6 +1601,7 @@ TEST_CASE("StatisticsCatalog CRUD, skew factor, HLL NDV estimation, and bounded 
 	catalog.Put(k2, e1);
 	catalog.Put(k3, e1);
 	REQUIRE(catalog.Size() == 3);
+	REQUIRE(catalog.InvalidateTable("no_such_table") == 0);
 	REQUIRE(catalog.InvalidateTable("orders") == 2);
 	REQUIRE(catalog.Size() == 1);
 	REQUIRE(!catalog.Lookup(k1).has_value());
@@ -1224,6 +1609,57 @@ TEST_CASE("StatisticsCatalog CRUD, skew factor, HLL NDV estimation, and bounded 
 
 	catalog.Clear();
 	REQUIRE(catalog.Size() == 0);
+
+	// Bounded capacity LRU eviction and PutIfAbsentOrProvisional upgrade semantics.
+	{
+		StatisticsCatalog clamped_cat(0);
+		REQUIRE(clamped_cat.MaxEntries() == 1);
+
+		StatisticsCatalog lru_cat(3);
+		const ColumnStatsKey a {"t1", "s1", "a"};
+		const ColumnStatsKey b {"t1", "s1", "b"};
+		const ColumnStatsKey c {"t2", "s1", "c"};
+		const ColumnStatsKey d {"t3", "s1", "d"};
+
+		lru_cat.Put(a, e1);
+		lru_cat.Put(b, e1);
+		lru_cat.Put(c, e1);
+		REQUIRE(lru_cat.Size() == 3);
+		// Touch 'a' so 'b' becomes least recently used and gets evicted on inserting 'd'.
+		REQUIRE(lru_cat.Lookup(a).has_value());
+		lru_cat.Put(d, e1);
+		REQUIRE(lru_cat.Size() == 3);
+		REQUIRE(lru_cat.Lookup(a).has_value());
+		REQUIRE(!lru_cat.Lookup(b).has_value());
+		REQUIRE(lru_cat.Lookup(c).has_value());
+		REQUIRE(lru_cat.Lookup(d).has_value());
+		// Secondary table index must reflect the eviction cleanly.
+		REQUIRE(lru_cat.InvalidateTable("t1") == 1);
+		REQUIRE(lru_cat.Size() == 2);
+
+		// PutIfAbsentOrProvisional upgrades provisional entries but preserves non-provisional entries.
+		ColumnStatisticsEntry prov_entry;
+		prov_entry.is_provisional = true;
+		prov_entry.estimated_ndv = 5;
+		prov_entry.source = "PROVISIONAL";
+		REQUIRE(lru_cat.PutIfAbsentOrProvisional(b, prov_entry));
+		REQUIRE(lru_cat.Lookup(b)->is_provisional);
+		// Another provisional entry must not overwrite it.
+		REQUIRE(!lru_cat.PutIfAbsentOrProvisional(b, prov_entry));
+		// A non-provisional entry upgrades it.
+		ColumnStatisticsEntry final_entry;
+		final_entry.is_provisional = false;
+		final_entry.estimated_ndv = 42;
+		final_entry.source = "BACKGROUND_SKETCH";
+		REQUIRE(lru_cat.PutIfAbsentOrProvisional(b, final_entry));
+		REQUIRE(!lru_cat.Lookup(b)->is_provisional);
+		REQUIRE(lru_cat.Lookup(b)->estimated_ndv == 42);
+		// Once non-provisional, another non-provisional entry does not overwrite it.
+		ColumnStatisticsEntry later_entry = final_entry;
+		later_entry.estimated_ndv = 99;
+		REQUIRE(!lru_cat.PutIfAbsentOrProvisional(b, later_entry));
+		REQUIRE(lru_cat.Lookup(b)->estimated_ndv == 42);
+	}
 
 	// ComputeSkewFactor: absent -> {1/max(1, W), true}; present -> {max(f_max, 1/W), is_provisional}.
 	{
@@ -1320,6 +1756,72 @@ TEST_CASE("StatisticsCatalog CRUD, skew factor, HLL NDV estimation, and bounded 
 		const auto skewed_w8 = StatisticsCatalog::EstimateNdvFromValues(skewed_vals, 8);
 		REQUIRE(skewed_w8.heavy_hitters.size() == 1);
 		REQUIRE(skewed_w8.heavy_hitters[0].key_repr == "hot_a");
+
+		// Canonical heavy-hitter key merging: -0.0/+0.0 (FLOAT & DOUBLE), NaN, and normalized INTERVALs.
+		vector<Value> fp_zeros;
+		for (int i = 0; i < 20; i++) {
+			fp_zeros.push_back(Value::DOUBLE(-0.0));
+			fp_zeros.push_back(Value::DOUBLE(0.0));
+		}
+		for (int i = 0; i < 60; i++) {
+			fp_zeros.push_back(Value::DOUBLE(static_cast<double>(i + 1)));
+		}
+		const auto dbl_zero_stats = StatisticsCatalog::EstimateNdvFromValues(fp_zeros);
+		REQUIRE(dbl_zero_stats.is_skewed);
+		REQUIRE(dbl_zero_stats.heavy_hitters.size() == 1);
+		REQUIRE(dbl_zero_stats.heavy_hitters[0].frequency == Approx(0.40));
+		REQUIRE(dbl_zero_stats.max_frequency == Approx(0.40));
+
+		vector<Value> flt_vals;
+		for (int i = 0; i < 15; i++) {
+			flt_vals.push_back(Value::FLOAT(-0.0f));
+			flt_vals.push_back(Value::FLOAT(0.0f));
+		}
+		for (int i = 0; i < 10; i++) {
+			flt_vals.push_back(Value::FLOAT(std::numeric_limits<float>::quiet_NaN()));
+			flt_vals.push_back(Value::FLOAT(-std::numeric_limits<float>::quiet_NaN()));
+		}
+		for (int i = 0; i < 50; i++) {
+			flt_vals.push_back(Value::FLOAT(static_cast<float>(i + 1)));
+		}
+		const auto flt_stats = StatisticsCatalog::EstimateNdvFromValues(flt_vals);
+		REQUIRE(flt_stats.is_skewed);
+		REQUIRE(flt_stats.heavy_hitters.size() == 2);
+		REQUIRE(flt_stats.heavy_hitters[0].frequency == Approx(0.30));
+		REQUIRE(flt_stats.heavy_hitters[1].frequency == Approx(0.20));
+
+		vector<Value> interval_vals;
+		for (int i = 0; i < 15; i++) {
+			interval_vals.push_back(Value::INTERVAL(1, 0, 0));  // 1 month
+			interval_vals.push_back(Value::INTERVAL(0, 30, 0)); // 30 days == 1 month
+		}
+		for (int i = 0; i < 10; i++) {
+			interval_vals.push_back(Value::INTERVAL(0, 1, 0));                        // 1 day
+			interval_vals.push_back(Value::INTERVAL(0, 0, Interval::MICROS_PER_DAY)); // 24 hours == 1 day
+		}
+		for (int i = 0; i < 50; i++) {
+			interval_vals.push_back(Value::INTERVAL(0, 0, static_cast<int64_t>(i + 1) * Interval::MICROS_PER_SEC));
+		}
+		const auto iv_stats = StatisticsCatalog::EstimateNdvFromValues(interval_vals);
+		REQUIRE(iv_stats.is_skewed);
+		REQUIRE(iv_stats.heavy_hitters.size() == 2);
+		REQUIRE(iv_stats.heavy_hitters[0].frequency == Approx(0.30));
+		REQUIRE(iv_stats.heavy_hitters[1].frequency == Approx(0.20));
+
+		// Bounded Space-Saving sketch detects heavy hitter accurately amidst 2000 distinct cold keys.
+		vector<Value> high_card;
+		high_card.reserve(3000);
+		for (int32_t i = 0; i < 2000; i++) {
+			high_card.push_back(Value("cold_" + std::to_string(i)));
+		}
+		for (int32_t i = 0; i < 1000; i++) {
+			high_card.push_back(Value("whale_key"));
+		}
+		const auto hc_stats = StatisticsCatalog::EstimateNdvFromValues(high_card);
+		REQUIRE(hc_stats.is_skewed);
+		REQUIRE(hc_stats.heavy_hitters.size() == 1);
+		REQUIRE(hc_stats.heavy_hitters[0].key_repr == "whale_key");
+		REQUIRE(hc_stats.heavy_hitters[0].frequency == Approx(1000.0 / 3000.0).epsilon(0.02));
 	}
 
 	// SampleColumnStats against real DuckDB table (normal, static EXPLAIN, zero rows, zero budget, error target).
@@ -1366,6 +1868,74 @@ TEST_CASE("StatisticsCatalog CRUD, skew factor, HLL NDV estimation, and bounded 
 	REQUIRE(sampled.is_skewed);
 	REQUIRE(sampled.heavy_hitters.size() == 1);
 	REQUIRE(sampled.heavy_hitters[0].key_repr == "hot");
+
+	// Qualified identifiers and worker_count threshold propagation work cleanly.
+	const auto sampled_qualified =
+	    StatisticsCatalog::SampleColumnStats(*con.context, "\"main\".\"sample_tbl\"", "k\"col", 100, 5000, false, 4);
+	REQUIRE(!sampled_qualified.is_provisional);
+	REQUIRE(sampled_qualified.sampled_rows == 32);
+	// With worker_count = 4, threshold = max(0.05, 2.0/4) = 0.50 > 10/32 (0.3125), so not marked skewed.
+	REQUIRE(!sampled_qualified.is_skewed);
+	REQUIRE(sampled_qualified.heavy_hitters.empty());
+
+	// Calling SampleColumnStats while caller holds context_lock and an active transaction never deadlocks or corrupts.
+	con.context->RunFunctionInTransaction([&]() {
+		const auto nested_sampled =
+		    StatisticsCatalog::SampleColumnStats(*con.context, "main.sample_tbl", "k\"col", 100, 5000, false);
+		REQUIRE(!nested_sampled.is_provisional);
+		REQUIRE(nested_sampled.sampled_rows == 32);
+	});
+	REQUIRE(!con.Query("SELECT count(*) FROM sample_tbl")->HasError());
+
+	// SQL injection and malformed qualified identifiers are strictly rejected without executing SQL.
+	const vector<string> bad_table_targets = {
+	    "sample_tbl; DROP TABLE sample_tbl",
+	    "sample_tbl -- comment",
+	    "sample_tbl /* comment */",
+	    "(SELECT 1)",
+	    "a..b",
+	    ".sample_tbl",
+	    "sample_tbl.",
+	    "a.b.c.d",
+	    "\"unterminated",
+	    "\"\"",
+	    "\"main\"extra",
+	};
+	for (const auto &bad_tbl : bad_table_targets) {
+		INFO("Bad table_sql: " << bad_tbl);
+		ExpectThrowsWithSubstrings<InvalidInputException>(
+		    [&]() { (void)StatisticsCatalog::SampleColumnStats(*con.context, bad_tbl, "k\"col", 10, 500, false); },
+		    {"DuckSkein INVALID_ARGUMENT:", "[INVALID_SAMPLE_TARGET]"});
+	}
+	// Verify sample_tbl survived all injection attempts intact.
+	auto survived = con.Query("SELECT count(*) FROM sample_tbl");
+	REQUIRE(!survived->HasError());
+	REQUIRE(survived->Collection().GetValue(0, 0).GetValue<int64_t>() == 32);
+
+	// Sampling runs with duckskein_execution = 'off' on an internal connection even when extension is loaded & forced.
+	{
+		DuckDB ext_db(nullptr);
+		ExtensionLoader ext_loader(*ext_db.instance, "duckskein");
+		DuckskeinExtension ext;
+		ext.Load(ext_loader);
+		Connection ext_con(ext_db);
+		REQUIRE(!ext_con.Query("CREATE TABLE t_sample (v INT)")->HasError());
+		REQUIRE(!ext_con.Query("INSERT INTO t_sample SELECT i % 5 FROM range(100) t(i)")->HasError());
+		REQUIRE(!ext_con.Query("SET GLOBAL duckskein_execution = 'force'")->HasError());
+		const auto ext_sampled =
+		    StatisticsCatalog::SampleColumnStats(*ext_con.context, "t_sample", "v", 100, 5000, false);
+		REQUIRE(!ext_sampled.is_provisional);
+		REQUIRE(ext_sampled.sampled_rows == 100);
+		REQUIRE(ext_sampled.estimated_ndv == 5);
+	}
+
+	// Tight budget_ms interrupts streaming scan promptly and marks the result provisional.
+	{
+		REQUIRE(!con.Query("CREATE VIEW slow_sample_view AS SELECT i FROM range(20000000) t(i)")->HasError());
+		const auto timed_out =
+		    StatisticsCatalog::SampleColumnStats(*con.context, "slow_sample_view", "i", 20000000, 1, false);
+		REQUIRE(timed_out.is_provisional);
+	}
 
 	// Sampling error on nonexistent table degrades cleanly to provisional without failing planning.
 	const auto missing_tbl =
@@ -1589,6 +2159,171 @@ TEST_CASE("BackgroundNdvSketcher never blocks planning, deduplicates 8 concurren
 		    bounded_sketcher.LookupOrSchedule(k_dropped, true, []() { return ColumnStatisticsEntry {}; }, prov);
 		REQUIRE(!after_stop.has_value());
 		REQUIRE(prov == true);
+	}
+
+	// 6. Provisional compute_fn output never poisons catalog; existing provisional entry stays provisional until
+	//    background refresh upgrades it to a non-provisional BACKGROUND_SKETCH entry.
+	{
+		const ColumnStatsKey prov_key {"lake_orders", "snap-42", "provisional_col"};
+		bool provisional = false;
+		const auto failed_res = sketcher.LookupOrSchedule(
+		    prov_key, true,
+		    []() -> ColumnStatisticsEntry {
+			    ColumnStatisticsEntry entry;
+			    entry.is_provisional = true;
+			    entry.source = "PROVISIONAL";
+			    return entry;
+		    },
+		    provisional);
+		REQUIRE(!failed_res.has_value());
+		REQUIRE(provisional == true);
+		sketcher.FlushForTests();
+		// Must count as failed and NOT install a poisoned entry into catalog.
+		REQUIRE(sketcher.FailedJobCount() == 2);
+		REQUIRE(!catalog.Lookup(prov_key).has_value());
+
+		// Pre-populate a provisional entry in catalog: LookupOrSchedule must report out_provisional = true
+		// and schedule a background upgrade.
+		ColumnStatisticsEntry seed_prov;
+		seed_prov.is_provisional = true;
+		seed_prov.estimated_ndv = 3;
+		seed_prov.source = "SAMPLED";
+		catalog.Put(prov_key, seed_prov);
+
+		bool prov_hit_flag = false;
+		const auto prov_hit = sketcher.LookupOrSchedule(
+		    prov_key, true,
+		    []() -> ColumnStatisticsEntry {
+			    ColumnStatisticsEntry upgraded;
+			    upgraded.is_provisional = false;
+			    upgraded.estimated_ndv = 77;
+			    upgraded.row_count = 5000;
+			    upgraded.source = "PROVISIONAL";
+			    return upgraded;
+		    },
+		    prov_hit_flag);
+		REQUIRE(prov_hit.has_value());
+		REQUIRE(prov_hit->estimated_ndv == 3);
+		REQUIRE(prov_hit_flag == true);
+		sketcher.FlushForTests();
+
+		bool upgraded_flag = true;
+		const auto upgraded = sketcher.LookupOrSchedule(prov_key, true, nullptr, upgraded_flag);
+		REQUIRE(upgraded.has_value());
+		REQUIRE(upgraded_flag == false);
+		REQUIRE(!upgraded->is_provisional);
+		REQUIRE(upgraded->estimated_ndv == 77);
+		REQUIRE(upgraded->source == "BACKGROUND_SKETCH");
+	}
+
+	// 7. Concurrent Shutdown() callers all block until the worker thread has completely exited (no UAF race).
+	{
+		StatisticsCatalog race_cat;
+		BackgroundNdvSketcher race_sketcher(race_cat, 65536);
+		const ColumnStatsKey race_key {"t_race", "s1", "c1"};
+
+		std::mutex gate_mu;
+		std::condition_variable gate_cv;
+		bool job_entered = false;
+		bool release_job = false;
+		std::atomic<bool> job_finished {false};
+
+		bool prov = false;
+		(void)race_sketcher.LookupOrSchedule(
+		    race_key, true,
+		    [&]() -> ColumnStatisticsEntry {
+			    {
+				    std::unique_lock<std::mutex> lock(gate_mu);
+				    job_entered = true;
+				    gate_cv.notify_all();
+				    gate_cv.wait(lock, [&]() { return release_job; });
+			    }
+			    job_finished.store(true);
+			    return ColumnStatisticsEntry {};
+		    },
+		    prov);
+		{
+			std::unique_lock<std::mutex> lock(gate_mu);
+			gate_cv.wait(lock, [&]() { return job_entered; });
+		}
+
+		// Launch Shutdown() on t1 first, wait deterministically until stopping == true (observed via a non-scheduled
+		// probe), then launch concurrent Shutdown() on t2 so t2 enters the shutdown_cv wait path.
+		std::atomic<bool> t1_done {false};
+		std::atomic<bool> t2_done {false};
+		std::atomic<bool> observed_premature_return {false};
+		std::mutex entry_mu;
+		std::condition_variable entry_cv;
+		bool t1_entering = false;
+		bool t2_entering = false;
+
+		std::thread t1([&]() {
+			{
+				std::lock_guard<std::mutex> lock(entry_mu);
+				t1_entering = true;
+			}
+			entry_cv.notify_all();
+			race_sketcher.Shutdown();
+			if (!job_finished.load()) {
+				observed_premature_return.store(true);
+			}
+			t1_done.store(true);
+		});
+		{
+			std::unique_lock<std::mutex> lock(entry_mu);
+			entry_cv.wait(lock, [&]() { return t1_entering; });
+		}
+
+		// Deterministic probe: LookupOrSchedule stops incrementing ScheduledJobCount once t1 sets stopping = true.
+		uint64_t probe_seq = 0;
+		while (probe_seq < 65535) {
+			const uint64_t before = race_sketcher.ScheduledJobCount();
+			const ColumnStatsKey probe_key {"t_probe", "s1", "c_" + std::to_string(probe_seq++)};
+			bool probe_prov = false;
+			(void)race_sketcher.LookupOrSchedule(
+			    probe_key, true, []() { return ColumnStatisticsEntry {}; }, probe_prov);
+			if (race_sketcher.ScheduledJobCount() == before) {
+				break;
+			}
+			std::this_thread::yield();
+		}
+
+		std::thread t2([&]() {
+			{
+				std::lock_guard<std::mutex> lock(entry_mu);
+				t2_entering = true;
+			}
+			entry_cv.notify_all();
+			race_sketcher.Shutdown();
+			if (!job_finished.load()) {
+				observed_premature_return.store(true);
+			}
+			t2_done.store(true);
+		});
+
+		{
+			std::unique_lock<std::mutex> lock(entry_mu);
+			entry_cv.wait(lock, [&]() { return t2_entering; });
+		}
+		for (int i = 0; i < 8; i++) {
+			std::this_thread::yield();
+		}
+		// Neither Shutdown() caller may have returned while the worker job is still gated.
+		REQUIRE(!t1_done.load());
+		REQUIRE(!t2_done.load());
+
+		{
+			std::lock_guard<std::mutex> lock(gate_mu);
+			release_job = true;
+		}
+		gate_cv.notify_all();
+
+		t1.join();
+		t2.join();
+		REQUIRE(t1_done.load());
+		REQUIRE(t2_done.load());
+		REQUIRE(!observed_premature_return.load());
+		REQUIRE(job_finished.load());
 	}
 
 	sketcher.Shutdown();

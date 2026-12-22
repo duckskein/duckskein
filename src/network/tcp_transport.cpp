@@ -24,6 +24,7 @@
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
+#include <openssl/x509_vfy.h>
 #endif
 
 namespace duckdb {
@@ -204,7 +205,7 @@ PollStatus PollFdWithWakeup(int fd, short events, int wakeup_read_fd, std::chron
 
 #ifdef DUCKSKEIN_HAS_OPENSSL
 
-constexpr uint32_t DEFAULT_ACCEPT_TLS_TIMEOUT_MS = 5000;
+constexpr uint32_t DEFAULT_ACCEPT_TLS_TIMEOUT_MS = DEFAULT_CONNECT_TIMEOUT_MS;
 
 struct SslCtxDeleter {
 	void operator()(SSL_CTX *ctx) const noexcept {
@@ -247,6 +248,7 @@ string GetOpenSslErrorString() {
 
 SslCtxPtr CreateConfiguredSslCtx(const GlobalWorkerSettings &settings, bool is_server, DuckSkeinErrorClass err_class,
                                  const char *sub_code) {
+	EnsureOpenSslInitialized();
 	ERR_clear_error();
 	SslCtxPtr ctx(SSL_CTX_new(is_server ? TLS_server_method() : TLS_client_method()));
 	if (!ctx) {
@@ -279,8 +281,7 @@ SslCtxPtr CreateConfiguredSslCtx(const GlobalWorkerSettings &settings, bool is_s
 }
 
 bool RunSslHandshake(SSL *ssl, int fd, int wakeup_read_fd, const std::atomic<bool> &stopping, bool is_server,
-                     uint32_t timeout_ms, string &err_out) {
-	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+                     std::chrono::steady_clock::time_point deadline, string &err_out) {
 	for (;;) {
 		if (stopping.load()) {
 			err_out = "listener stopped during TLS handshake";
@@ -318,6 +319,13 @@ bool RunSslHandshake(SSL *ssl, int fd, int wakeup_read_fd, const std::atomic<boo
 
 } // namespace
 
+void EnsureOpenSslInitialized() {
+#ifdef DUCKSKEIN_HAS_OPENSSL
+	static std::once_flag init_flag;
+	std::call_once(init_flag, []() { (void)OPENSSL_init_ssl(0, nullptr); });
+#endif
+}
+
 //===--------------------------------------------------------------------===//
 // TcpStream
 //===--------------------------------------------------------------------===//
@@ -330,12 +338,15 @@ struct TcpStream::Impl {
 	bool is_tls = false;
 #ifdef DUCKSKEIN_HAS_OPENSSL
 	SslPtr ssl;
+	bool tls_handshake_pending = false;
 #endif
 	// Coordinates Close() against concurrent poll()-based I/O without holding the lock across poll().
 	mutable std::mutex state_mutex;
 	std::condition_variable io_done_cv;
 	uint32_t in_flight_ops = 0;
 	std::atomic<bool> closed {false};
+	std::atomic<bool> write_broken {false};
+	mutable std::atomic<bool> peer_dead {false};
 
 	~Impl() {
 		CloseResources();
@@ -354,9 +365,12 @@ struct TcpStream::Impl {
 		io_done_cv.wait(lk, [this]() { return in_flight_ops == 0; });
 #ifdef DUCKSKEIN_HAS_OPENSSL
 		if (ssl) {
-			SSL_shutdown(ssl.get());
+			if (SSL_is_init_finished(ssl.get())) {
+				SSL_shutdown(ssl.get());
+			}
 			ERR_clear_error();
 			ssl.reset();
+			tls_handshake_pending = false;
 		}
 #endif
 		if (fd >= 0) {
@@ -526,6 +540,18 @@ struct TcpStream::Impl {
 		const auto *src = static_cast<const data_t *>(buf);
 		idx_t total_written = 0;
 
+		// Any write failure after bytes were transmitted (or on a TLS session) desynchronizes wire framing.
+		struct WriteBreakGuard {
+			Impl &owner;
+			const idx_t &written;
+			bool completed = false;
+			~WriteBreakGuard() {
+				if (!completed && (written > 0 || owner.is_tls)) {
+					owner.write_broken.store(true, std::memory_order_release);
+				}
+			}
+		} break_guard {*this, total_written};
+
 		while (total_written < len) {
 			short wait_events = 0;
 			{
@@ -551,6 +577,7 @@ struct TcpStream::Impl {
 					} else if (ssl_err == SSL_ERROR_WANT_READ) {
 						wait_events = POLLIN;
 					} else {
+						write_broken.store(true, std::memory_order_release);
 						ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "IO_ERROR",
 						                    "TLS write error to " + peer_endpoint + ": " + GetOpenSslErrorString());
 					}
@@ -568,6 +595,7 @@ struct TcpStream::Impl {
 					if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
 						wait_events = POLLOUT;
 					} else {
+						write_broken.store(true, std::memory_order_release);
 						ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "IO_ERROR",
 						                    "Socket write error to " + peer_endpoint + ": " + std::strerror(errno));
 					}
@@ -584,10 +612,12 @@ struct TcpStream::Impl {
 				                    "Timed out writing to " + peer_endpoint);
 			}
 			if (ps == PollStatus::POLL_ERROR) {
+				write_broken.store(true, std::memory_order_release);
 				ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "IO_ERROR",
 				                    "poll() error writing to " + peer_endpoint);
 			}
 		}
+		break_guard.completed = true;
 	}
 };
 
@@ -627,9 +657,10 @@ void TcpStream::SendRpcFrame(uint16_t msg_type, uint16_t flags, const vector<dat
 		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "INVALID_RPC_FLAGS",
 		                    "RPC frame flags exceed 8-bit wire field");
 	}
-	if (payload.size() > std::numeric_limits<uint32_t>::max()) {
+	if (payload.size() > DEFAULT_MAX_RPC_PAYLOAD_BYTES) {
 		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "RPC_PAYLOAD_TOO_LARGE",
-		                    "RPC payload exceeds 32-bit frame length field");
+		                    "RPC payload size " + std::to_string(payload.size()) + " exceeds limit " +
+		                        std::to_string(DEFAULT_MAX_RPC_PAYLOAD_BYTES));
 	}
 
 	data_t header[RPC_FRAME_HEADER_BYTES];
@@ -641,9 +672,23 @@ void TcpStream::SendRpcFrame(uint16_t msg_type, uint16_t flags, const vector<dat
 	const uint32_t crc32 = DataChunkWireCodec::ComputeCrc32(payload.data(), payload.size());
 	WriteLeU32(header + 12, crc32);
 
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
 	WriteExact(header, RPC_FRAME_HEADER_BYTES, timeout_ms);
 	if (!payload.empty()) {
-		WriteExact(payload.data(), payload.size(), timeout_ms);
+		try {
+			const auto now = std::chrono::steady_clock::now();
+			const auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+			const uint32_t payload_timeout_ms =
+			    rem_ms <= 0 ? 0U
+			                : static_cast<uint32_t>(std::min<int64_t>(rem_ms, std::numeric_limits<uint32_t>::max()));
+			WriteExact(payload.data(), payload.size(), payload_timeout_ms);
+		} catch (...) {
+			// The 16-byte header was already transmitted; any payload write failure desynchronizes wire framing.
+			if (impl) {
+				impl->write_broken.store(true, std::memory_order_release);
+			}
+			throw;
+		}
 	}
 }
 
@@ -677,9 +722,31 @@ bool TcpStream::RecvRpcFrame(RpcFrame &out_frame, uint64_t max_payload_bytes, ui
 		                        std::to_string(max_payload_bytes));
 	}
 
-	vector<data_t> payload(payload_bytes);
+	// Grow the payload buffer incrementally so a malicious 16-byte header claiming 64 MiB followed by EOF/stall
+	// allocates at most one 64 KiB chunk instead of the full declared payload length.
+	constexpr idx_t RECV_CHUNK_BYTES = 65536;
+	vector<data_t> payload;
 	if (payload_bytes > 0) {
-		ReadExact(payload.data(), payload_bytes, timeout_ms);
+		if (payload_bytes <= RECV_CHUNK_BYTES) {
+			payload.resize(payload_bytes);
+			ReadExact(payload.data(), payload_bytes, timeout_ms);
+		} else {
+			const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+			idx_t remaining = payload_bytes;
+			while (remaining > 0) {
+				const idx_t step = std::min<idx_t>(remaining, RECV_CHUNK_BYTES);
+				const idx_t offset = payload.size();
+				payload.resize(offset + step);
+				const auto now = std::chrono::steady_clock::now();
+				const auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+				const uint32_t step_timeout_ms =
+				    rem_ms <= 0
+				        ? 0U
+				        : static_cast<uint32_t>(std::min<int64_t>(rem_ms, std::numeric_limits<uint32_t>::max()));
+				ReadExact(payload.data() + offset, step, step_timeout_ms);
+				remaining -= step;
+			}
+		}
 	}
 	const uint32_t actual_crc32 = DataChunkWireCodec::ComputeCrc32(payload.data(), payload.size());
 	if (actual_crc32 != expected_crc32) {
@@ -691,6 +758,63 @@ bool TcpStream::RecvRpcFrame(RpcFrame &out_frame, uint64_t max_payload_bytes, ui
 	out_frame.flags = flags;
 	out_frame.payload = std::move(payload);
 	return true;
+}
+
+bool TcpStream::CompleteServerTlsHandshake(uint32_t timeout_ms) {
+	if (!impl) {
+		return false;
+	}
+#ifdef DUCKSKEIN_HAS_OPENSSL
+	int local_fd = -1;
+	int local_wakeup_fd = -1;
+	SSL *raw_ssl = nullptr;
+	{
+		std::lock_guard<std::mutex> lk(impl->state_mutex);
+		if (impl->closed.load() || impl->fd < 0) {
+			return false;
+		}
+		if (!impl->tls_handshake_pending) {
+			return true;
+		}
+		impl->in_flight_ops++;
+		local_fd = impl->fd;
+		local_wakeup_fd = impl->wakeup_read_fd;
+		raw_ssl = impl->ssl.get();
+	}
+
+	bool ok = false;
+	{
+		struct OpGuard {
+			Impl &owner;
+			~OpGuard() {
+				std::lock_guard<std::mutex> lk(owner.state_mutex);
+				owner.in_flight_ops--;
+				if (owner.in_flight_ops == 0 && owner.closed.load()) {
+					owner.io_done_cv.notify_all();
+				}
+			}
+		} guard {*impl};
+
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+		string handshake_err;
+		ok = RunSslHandshake(raw_ssl, local_fd, local_wakeup_fd, impl->closed, /*is_server=*/true, deadline,
+		                     handshake_err);
+		if (!ok) {
+			ERR_clear_error();
+		}
+		std::lock_guard<std::mutex> lk(impl->state_mutex);
+		impl->tls_handshake_pending = false;
+	}
+
+	if (!ok) {
+		Close();
+		return false;
+	}
+	return true;
+#else
+	(void)timeout_ms;
+	return IsOpen();
+#endif
 }
 
 void TcpStream::Close() {
@@ -707,15 +831,64 @@ bool TcpStream::IsOpen() const {
 	return !impl->closed.load() && impl->fd >= 0;
 }
 
+bool TcpStream::IsWriteBroken() const {
+	return impl && impl->write_broken.load(std::memory_order_acquire);
+}
+
 bool TcpStream::IsPeerAlive() const {
 	if (!impl) {
 		return false;
 	}
 	std::lock_guard<std::mutex> lk(impl->state_mutex);
-	if (impl->closed.load() || impl->fd < 0) {
+	if (impl->closed.load() || impl->peer_dead.load(std::memory_order_acquire) || impl->fd < 0) {
 		return false;
 	}
-	struct pollfd pfd {impl->fd, POLLIN, 0};
+#ifdef POLLRDHUP
+	constexpr short POLL_IN_EVENTS = static_cast<short>(POLLIN | POLLRDHUP);
+	constexpr short POLL_DEAD_EVENTS = static_cast<short>(POLLHUP | POLLERR | POLLNVAL | POLLRDHUP);
+#else
+	constexpr short POLL_IN_EVENTS = POLLIN;
+	constexpr short POLL_DEAD_EVENTS = static_cast<short>(POLLHUP | POLLERR | POLLNVAL);
+#endif
+#ifdef DUCKSKEIN_HAS_OPENSSL
+	if (impl->ssl && !impl->tls_handshake_pending) {
+		if ((SSL_get_shutdown(impl->ssl.get()) & SSL_RECEIVED_SHUTDOWN) != 0) {
+			impl->peer_dead.store(true, std::memory_order_release);
+			return false;
+		}
+		struct pollfd pfd {impl->fd, POLL_IN_EVENTS, 0};
+		int rc = 0;
+		do {
+			rc = ::poll(&pfd, 1, 0);
+		} while (rc < 0 && errno == EINTR);
+		if (rc < 0 || (pfd.revents & POLL_DEAD_EVENTS) != 0) {
+			impl->peer_dead.store(true, std::memory_order_release);
+			return false;
+		}
+		if ((pfd.revents & POLLIN) != 0 || SSL_pending(impl->ssl.get()) > 0) {
+			char peek_byte = 0;
+			ERR_clear_error();
+			errno = 0;
+			const int peek_rc = SSL_peek(impl->ssl.get(), &peek_byte, 1);
+			if (peek_rc > 0) {
+				return true;
+			}
+			if (peek_rc == 0) {
+				impl->peer_dead.store(true, std::memory_order_release);
+				return false;
+			}
+			const int ssl_err = SSL_get_error(impl->ssl.get(), peek_rc);
+			ERR_clear_error();
+			const bool still_alive = (ssl_err == SSL_ERROR_WANT_READ || ssl_err == SSL_ERROR_WANT_WRITE);
+			if (!still_alive) {
+				impl->peer_dead.store(true, std::memory_order_release);
+			}
+			return still_alive;
+		}
+		return true;
+	}
+#endif
+	struct pollfd pfd {impl->fd, POLL_IN_EVENTS, 0};
 	int rc = 0;
 	do {
 		rc = ::poll(&pfd, 1, 0);
@@ -723,7 +896,7 @@ bool TcpStream::IsPeerAlive() const {
 	if (rc == 0) {
 		return true;
 	}
-	if (rc < 0 || (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0) {
+	if (rc < 0 || (pfd.revents & POLL_DEAD_EVENTS) != 0) {
 		return false;
 	}
 	if ((pfd.revents & POLLIN) != 0) {
@@ -870,7 +1043,7 @@ unique_ptr<TcpListener> TcpListener::Bind(const NormalizedEndpoint &endpoint, co
 	return make_uniq<TcpListener>(std::move(listener_impl));
 }
 
-unique_ptr<TcpStream> TcpListener::Accept() {
+unique_ptr<TcpStream> TcpListener::Accept(bool defer_tls_handshake) {
 	int local_listen_fd = -1;
 	int local_wakeup_fd = -1;
 	{
@@ -909,6 +1082,9 @@ unique_ptr<TcpStream> TcpListener::Accept() {
 		if (impl->stopping.load() || (pfds[1].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
 			return nullptr;
 		}
+		if ((pfds[0].revents & (POLLERR | POLLNVAL)) != 0) {
+			return nullptr;
+		}
 		if ((pfds[0].revents & POLLIN) == 0) {
 			continue;
 		}
@@ -917,8 +1093,17 @@ unique_ptr<TcpStream> TcpListener::Accept() {
 		socklen_t peer_len = sizeof(peer_addr);
 		ScopedFd client_fd(::accept(local_listen_fd, reinterpret_cast<sockaddr *>(&peer_addr), &peer_len));
 		if (client_fd.fd < 0) {
-			if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+			const int err = errno;
+			if (err == EAGAIN || err == EWOULDBLOCK || err == EINTR || err == ECONNABORTED || err == ECONNRESET
+#ifdef EPROTO
+			    || err == EPROTO
+#endif
+			) {
 				continue;
+			}
+			if (err == EMFILE || err == ENFILE) {
+				ThrowDuckSkeinError(DuckSkeinErrorClass::WORKER_UNAVAILABLE, "ACCEPT_EMFILE",
+				                    string("accept() exhausted file descriptors: ") + std::strerror(err));
 			}
 			return nullptr;
 		}
@@ -928,20 +1113,29 @@ unique_ptr<TcpStream> TcpListener::Accept() {
 
 #ifdef DUCKSKEIN_HAS_OPENSSL
 		SslPtr ssl;
+		bool handshake_pending = false;
 		if (impl->tls_mode == TlsMode::MTLS) {
 			ssl.reset(SSL_new(impl->ssl_ctx.get()));
 			if (!ssl || SSL_set_fd(ssl.get(), client_fd.fd) != 1) {
 				ERR_clear_error();
 				continue;
 			}
-			string handshake_err;
-			if (!RunSslHandshake(ssl.get(), client_fd.fd, local_wakeup_fd, impl->stopping, /*is_server=*/true,
-			                     DEFAULT_ACCEPT_TLS_TIMEOUT_MS, handshake_err)) {
-				// Reject failed or untrusted client handshakes cleanly while keeping the listener alive.
-				ERR_clear_error();
-				continue;
+			if (defer_tls_handshake) {
+				handshake_pending = true;
+			} else {
+				const auto deadline =
+				    std::chrono::steady_clock::now() + std::chrono::milliseconds(DEFAULT_ACCEPT_TLS_TIMEOUT_MS);
+				string handshake_err;
+				if (!RunSslHandshake(ssl.get(), client_fd.fd, local_wakeup_fd, impl->stopping, /*is_server=*/true,
+				                     deadline, handshake_err)) {
+					// Reject failed or untrusted client handshakes cleanly while keeping the listener alive.
+					ERR_clear_error();
+					continue;
+				}
 			}
 		}
+#else
+		(void)defer_tls_handshake;
 #endif
 
 		int stream_wakeup_fds[2] = {-1, -1};
@@ -955,6 +1149,7 @@ unique_ptr<TcpStream> TcpListener::Accept() {
 		stream_impl->is_tls = (impl->tls_mode == TlsMode::MTLS);
 #ifdef DUCKSKEIN_HAS_OPENSSL
 		stream_impl->ssl = std::move(ssl);
+		stream_impl->tls_handshake_pending = handshake_pending;
 #endif
 		return make_uniq<TcpStream>(std::move(stream_impl));
 	}
@@ -1047,10 +1242,16 @@ unique_ptr<TcpStream> TcpClient::Connect(const NormalizedEndpoint &endpoint, con
 			ThrowDuckSkeinError(DuckSkeinErrorClass::WORKER_UNAVAILABLE, "TLS_HANDSHAKE_FAILED",
 			                    "Failed to initialize client SSL session: " + GetOpenSslErrorString());
 		}
+		// Enforce server leaf certificate IP SAN matching the literal endpoint IP (IPv4 or IPv6).
+		X509_VERIFY_PARAM *param = SSL_get0_param(ssl.get());
+		if (!param || X509_VERIFY_PARAM_set1_ip_asc(param, endpoint.host.c_str()) != 1) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::WORKER_UNAVAILABLE, "TLS_IP_SAN_CONFIG_FAILED",
+			                    "Failed to configure TLS IP SAN verification for '" + endpoint.host + "'");
+		}
 		std::atomic<bool> never_stop {false};
 		string handshake_err;
-		if (!RunSslHandshake(ssl.get(), fd.fd, /*wakeup_read_fd=*/-1, never_stop, /*is_server=*/false,
-		                     connect_timeout_ms, handshake_err)) {
+		if (!RunSslHandshake(ssl.get(), fd.fd, /*wakeup_read_fd=*/-1, never_stop, /*is_server=*/false, deadline,
+		                     handshake_err)) {
 			ThrowDuckSkeinError(DuckSkeinErrorClass::WORKER_UNAVAILABLE, "TLS_HANDSHAKE_FAILED",
 			                    "mTLS handshake to " + endpoint.canonical + " failed: " + handshake_err);
 		}

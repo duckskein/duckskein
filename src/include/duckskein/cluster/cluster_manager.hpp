@@ -103,6 +103,13 @@ struct WorkerStatusRow {
 	bool has_active_query_count = false;
 };
 
+struct ExplainClusterSnapshot {
+	bool has_any_clusters = false;
+	bool resolved_cluster = false;
+	ClusterSummaryRow summary;
+	vector<WorkerStatusRow> workers;
+};
+
 struct ClusterCheckRow {
 	string worker_id;
 	string endpoint;
@@ -163,6 +170,10 @@ public:
 	void ClearHealthCache();
 
 	// Tracks active Worker-side queries so StopWorker(drain := true) can enter and exit DRAINING cleanly.
+	// TryAcquireActiveWorkerQuery returns a non-zero generation token iff the Worker is READY (0 otherwise).
+	// ReleaseActiveWorkerQuery(generation) ignores stale releases from earlier force-stopped generations.
+	uint64_t TryAcquireActiveWorkerQuery();
+	void ReleaseActiveWorkerQuery(uint64_t generation);
 	void AcquireActiveWorkerQuery();
 	void ReleaseActiveWorkerQuery();
 
@@ -186,6 +197,10 @@ public:
 
 	// Lists locally configured clusters without probing remote nodes.
 	vector<ClusterSummaryRow> ListClusters() const;
+	// Atomically captures cluster presence, target cluster metadata, and cached worker status under one lock
+	// without probing remote nodes or throwing on concurrent cluster removal (used by EXPLAIN enrichment).
+	ExplainClusterSnapshot SnapshotClusterForExplain(const string &cluster_name_opt,
+	                                                 const GlobalWorkerSettings &settings) const;
 	// Lists Workers in the selected cluster with in-memory health status and optional bounded probe refresh.
 	vector<WorkerStatusRow> ListWorkers(const string &cluster_name_opt, const GlobalWorkerSettings &settings,
 	                                    bool probe_if_missing = true);
@@ -207,15 +222,28 @@ private:
 		string worker_session_id;
 		string execution_profile_id;
 		uint64_t active_query_count = 0;
+		string security_fingerprint;
+	};
+
+	struct LocalWorkerSnapshot {
+		bool has_local_endpoint = false;
+		string local_endpoint_canonical;
+		WorkerServiceState worker_state = WorkerServiceState::STOPPED;
+		string worker_session_id;
+		uint64_t active_query_count = 0;
 	};
 
 	static string NormalizeClusterKey(const string &name);
-	string GenerateSessionIdLocked();
-	WorkerServiceStatus StartWorkerLocked(const string &endpoint_opt, const GlobalWorkerSettings &settings);
-	WorkerProbeResult ProbeEndpointLocked(const NormalizedEndpoint &endpoint,
-	                                      const GlobalWorkerSettings &settings) const;
-	CachedWorkerHealth EvaluateAndCacheProbeLocked(const NormalizedEndpoint &endpoint,
-	                                               const GlobalWorkerSettings &settings);
+	static string ComputeSecurityFingerprint(const GlobalWorkerSettings &settings);
+	string GenerateSessionIdLocked(const string &endpoint_canonical);
+	LocalWorkerSnapshot SnapshotLocalWorkerLocked() const;
+	WorkerProbeResult ProbeEndpointUnlocked(const NormalizedEndpoint &endpoint, const GlobalWorkerSettings &settings,
+	                                        const LocalWorkerSnapshot &local_snap,
+	                                        const worker_probe_fn_t &probe_fn) const;
+	CachedWorkerHealth EvaluateProbeUnlocked(const NormalizedEndpoint &endpoint, const GlobalWorkerSettings &settings,
+	                                         const string &security_fingerprint, const LocalWorkerSnapshot &local_snap,
+	                                         const worker_probe_fn_t &probe_fn) const;
+	void ReleaseActiveWorkerQueryInternal(uint64_t generation, bool check_generation);
 	const ClusterRecord *ResolveClusterForReadLocked(const string &cluster_name_opt) const;
 
 	mutable mutex lock;
@@ -230,8 +258,11 @@ private:
 	TlsMode active_tls_mode = TlsMode::PLAINTEXT_LOOPBACK;
 	string worker_session_id;
 	uint64_t session_counter = 0;
+	uint64_t worker_generation = 0;
+	uint64_t health_cache_generation = 0;
 	uint64_t active_query_count = 0;
 	uint64_t active_drain_waiters = 0;
+	bool stop_requested_while_starting = false;
 
 	uint64_t probe_cache_ttl_ms = DEFAULT_PROBE_CACHE_TTL_MS;
 	worker_probe_fn_t custom_probe_fn;

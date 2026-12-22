@@ -61,9 +61,11 @@
 
 #ifdef DUCKSKEIN_HAS_OPENSSL
 #include <openssl/ec.h>
+#include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/obj_mac.h>
 #include <openssl/pem.h>
+#include <openssl/ssl.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 #endif
@@ -225,7 +227,7 @@ struct GeneratedCert {
 };
 
 GeneratedCert CreateSignedCert(const string &common_name, long serial, bool is_ca, bool is_server,
-                               const GeneratedCert *issuer) {
+                               const GeneratedCert *issuer, const char *san_override = nullptr) {
 	GeneratedCert out;
 	out.key = GenerateEcP256Key();
 	out.cert.reset(X509_new());
@@ -259,7 +261,11 @@ GeneratedCert CreateSignedCert(const string &common_name, long serial, bool is_c
 		AddX509Extension(out.cert.get(), &ext_ctx, NID_basic_constraints, "critical,CA:FALSE");
 		AddX509Extension(out.cert.get(), &ext_ctx, NID_key_usage, "critical,digitalSignature");
 		AddX509Extension(out.cert.get(), &ext_ctx, NID_ext_key_usage, is_server ? "serverAuth" : "clientAuth");
-		if (is_server) {
+		if (san_override != nullptr) {
+			if (san_override[0] != '\0') {
+				AddX509Extension(out.cert.get(), &ext_ctx, NID_subject_alt_name, san_override);
+			}
+		} else if (is_server) {
 			AddX509Extension(out.cert.get(), &ext_ctx, NID_subject_alt_name, "IP:127.0.0.1,IP:::1");
 		}
 	}
@@ -4442,7 +4448,7 @@ TEST_CASE("TcpTransport timeouts, write backpressure, concurrent Close, mTLS edg
 
 		string bind_socket_err;
 		string connect_socket_err;
-		bool accept_returned_null = false;
+		string accept_emfile_err;
 		{
 			ScopedTemporaryFdLimit limit_zero(static_cast<rlim_t>(next_fd));
 			if (limit_zero.active) {
@@ -4457,7 +4463,11 @@ TEST_CASE("TcpTransport timeouts, write backpressure, concurrent Close, mTLS edg
 				} catch (const std::exception &ex) {
 					connect_socket_err = ex.what();
 				}
-				accept_returned_null = (emfile_listener->Accept() == nullptr);
+				try {
+					(void)emfile_listener->Accept();
+				} catch (const std::exception &ex) {
+					accept_emfile_err = ex.what();
+				}
 			}
 		}
 
@@ -4480,7 +4490,7 @@ TEST_CASE("TcpTransport timeouts, write backpressure, concurrent Close, mTLS edg
 
 		REQUIRE(bind_socket_err.find("SOCKET_CREATE_FAILED") != string::npos);
 		REQUIRE(connect_socket_err.find("CONNECT_FAILED") != string::npos);
-		REQUIRE(accept_returned_null);
+		REQUIRE(accept_emfile_err.find("ACCEPT_EMFILE") != string::npos);
 		REQUIRE(pipe_create_err.find("PIPE_CREATE_FAILED") != string::npos);
 	}
 }
@@ -5086,5 +5096,712 @@ TEST_CASE("Worker drain handoff, IsPeerAlive pool eviction, retry race, AcceptLo
 		bad_utf8_rf.string_keys = {"valid_ascii", string("\xFF\xFE", 2)};
 		REQUIRE_FALSE(TryPushRuntimeFilterToTableScan(scan, 0, bad_utf8_rf));
 		REQUIRE(scan.table_filters == nullptr);
+	}
+}
+
+namespace {
+
+void WaitUntilTrackedThreadsEquals(const WorkerRpcServer &server, idx_t expected) {
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+	while (server.TrackedConnectionThreadCount() != expected && std::chrono::steady_clock::now() < deadline) {
+		std::this_thread::yield();
+	}
+}
+
+#ifdef DUCKSKEIN_HAS_OPENSSL
+struct TestSslCtxDeleter {
+	void operator()(SSL_CTX *ctx) const noexcept {
+		SSL_CTX_free(ctx);
+	}
+};
+
+struct TestSslDeleter {
+	void operator()(SSL *ssl) const noexcept {
+		SSL_free(ssl);
+	}
+};
+
+struct RawTlsClientConn {
+	int fd = -1;
+	std::unique_ptr<SSL_CTX, TestSslCtxDeleter> ctx;
+	std::unique_ptr<SSL, TestSslDeleter> ssl;
+
+	RawTlsClientConn() = default;
+	RawTlsClientConn(const RawTlsClientConn &) = delete;
+	RawTlsClientConn &operator=(const RawTlsClientConn &) = delete;
+	RawTlsClientConn(RawTlsClientConn &&other) noexcept
+	    : fd(other.fd), ctx(std::move(other.ctx)), ssl(std::move(other.ssl)) {
+		other.fd = -1;
+	}
+
+	~RawTlsClientConn() {
+		ssl.reset();
+		ctx.reset();
+		if (fd >= 0) {
+			::close(fd);
+			fd = -1;
+		}
+	}
+};
+
+RawTlsClientConn ConnectRawMtlsClient(const NormalizedEndpoint &ep, const GlobalWorkerSettings &client_settings) {
+	RawTlsClientConn conn;
+	conn.ctx.reset(SSL_CTX_new(TLS_client_method()));
+	REQUIRE(conn.ctx != nullptr);
+	REQUIRE(SSL_CTX_use_certificate_chain_file(conn.ctx.get(), client_settings.tls_cert_path.c_str()) == 1);
+	REQUIRE(SSL_CTX_use_PrivateKey_file(conn.ctx.get(), client_settings.tls_key_path.c_str(), SSL_FILETYPE_PEM) == 1);
+	REQUIRE(SSL_CTX_load_verify_locations(conn.ctx.get(), client_settings.tls_ca_path.c_str(), nullptr) == 1);
+	SSL_CTX_set_verify(conn.ctx.get(), SSL_VERIFY_PEER, nullptr);
+
+	conn.fd = ::socket(AF_INET, SOCK_STREAM, 0);
+	REQUIRE(conn.fd >= 0);
+	sockaddr_in addr {};
+	addr.sin_family = AF_INET;
+	addr.sin_port = htons(ep.port);
+	REQUIRE(::inet_pton(AF_INET, ep.host.c_str(), &addr.sin_addr) == 1);
+	REQUIRE(::connect(conn.fd, reinterpret_cast<const sockaddr *>(&addr), sizeof(addr)) == 0);
+
+	conn.ssl.reset(SSL_new(conn.ctx.get()));
+	REQUIRE(conn.ssl != nullptr);
+	REQUIRE(SSL_set_fd(conn.ssl.get(), conn.fd) == 1);
+	REQUIRE(SSL_connect(conn.ssl.get()) == 1);
+	return conn;
+}
+#endif
+
+} // namespace
+
+TEST_CASE("Network & RPC hardening: mTLS IP SAN, TLS IsPeerAlive, deferred handshake, EMFILE recovery, "
+          "incremental recv, concurrency cap, bounded connect timeout, write_broken, and REMOTE_RPC_ERROR",
+          "[duckskein][network][cluster]") {
+	RaiseSoftFdLimitForPoolTest();
+	WorkerRpcClient::ClearConnectionPool();
+	GlobalWorkerSettings plain;
+
+	// 1. M4-10: EnsureOpenSslInitialized() is safe and idempotent; pooled mTLS connections reuse cleanly.
+	EnsureOpenSslInitialized();
+	EnsureOpenSslInitialized();
+
+#ifdef DUCKSKEIN_HAS_OPENSSL
+	// 2. M4-1: Client mTLS enforces server IP SAN == endpoint.host (IPv4 & IPv6), rejecting wrong SAN & missing SAN
+	//    while client certs continue to require no IP SAN.
+	{
+		TestMtlsPki pki;
+		// Valid IPv4 (127.0.0.1) and IPv6 (::1) both match server SAN "IP:127.0.0.1,IP:::1".
+		{
+			auto v4_pair = EstablishLoopbackPair(/*is_ipv6=*/false, pki.ServerSettings(), pki.ValidClientSettings());
+			REQUIRE(v4_pair.client->IsTls());
+			REQUIRE(v4_pair.server->IsTls());
+			v4_pair.client->SendRpcFrame(1, 0, {0xA1});
+			RpcFrame f;
+			REQUIRE(v4_pair.server->RecvRpcFrame(f));
+			REQUIRE(f.payload == vector<data_t> {0xA1});
+		}
+		{
+			auto v6_pair = EstablishLoopbackPair(/*is_ipv6=*/true, pki.ServerSettings(), pki.ValidClientSettings());
+			REQUIRE(v6_pair.client->IsTls());
+			REQUIRE(v6_pair.server->IsTls());
+			v6_pair.client->SendRpcFrame(2, 0, {0xB2});
+			RpcFrame f;
+			REQUIRE(v6_pair.server->RecvRpcFrame(f));
+			REQUIRE(f.payload == vector<data_t> {0xB2});
+		}
+
+		// Build a fresh CA plus two CA-signed server certs: (a) wrong IP SAN 10.0.0.99, (b) NO SAN at all.
+		ScopedTempDir san_dir("duckskein_mtls_ip_san");
+		auto ca = CreateSignedCert("DuckSkein-SAN-CA", 100, /*is_ca=*/true, /*is_server=*/false, nullptr);
+		auto client = CreateSignedCert("san-client", 101, /*is_ca=*/false, /*is_server=*/false, &ca);
+		auto wrong_san_srv =
+		    CreateSignedCert("127.0.0.1", 102, /*is_ca=*/false, /*is_server=*/true, &ca, "IP:10.0.0.99");
+		auto no_san_srv = CreateSignedCert("127.0.0.1", 103, /*is_ca=*/false, /*is_server=*/true, &ca, "");
+
+		const string ca_path = san_dir.FilePath("ca.pem");
+		const string cli_cert = san_dir.FilePath("cli.pem");
+		const string cli_key = san_dir.FilePath("cli.key");
+		const string wrong_cert = san_dir.FilePath("wrong_srv.pem");
+		const string wrong_key = san_dir.FilePath("wrong_srv.key");
+		const string nosan_cert = san_dir.FilePath("nosan_srv.pem");
+		const string nosan_key = san_dir.FilePath("nosan_srv.key");
+		WriteCertPem(ca_path, ca.cert.get());
+		WriteCertPem(cli_cert, client.cert.get());
+		WriteKeyPem(cli_key, client.key.get());
+		WriteCertPem(wrong_cert, wrong_san_srv.cert.get());
+		WriteKeyPem(wrong_key, wrong_san_srv.key.get());
+		WriteCertPem(nosan_cert, no_san_srv.cert.get());
+		WriteKeyPem(nosan_key, no_san_srv.key.get());
+
+		GlobalWorkerSettings cli_settings;
+		cli_settings.tls_cert_path = cli_cert;
+		cli_settings.tls_key_path = cli_key;
+		cli_settings.tls_ca_path = ca_path;
+
+		auto expect_san_rejected = [&](const string &srv_cert, const string &srv_key) {
+			GlobalWorkerSettings srv_settings;
+			srv_settings.tls_cert_path = srv_cert;
+			srv_settings.tls_key_path = srv_key;
+			srv_settings.tls_ca_path = ca_path;
+
+			TlsMode mode = TlsMode::PLAINTEXT_LOOPBACK;
+			auto listener = TcpListener::Bind(MakeLoopbackEphemeral(/*is_ipv6=*/false), srv_settings, mode);
+			REQUIRE(mode == TlsMode::MTLS);
+			const auto ep = listener->BoundEndpoint();
+
+			auto accept_fut = std::async(std::launch::async, [&listener]() { return listener->Accept(); });
+			ExpectThrowsContaining([&]() { (void)TcpClient::Connect(ep, cli_settings, 5000); }, "TLS_HANDSHAKE_FAILED");
+			listener->Stop();
+			REQUIRE(accept_fut.get() == nullptr);
+		};
+
+		expect_san_rejected(wrong_cert, wrong_key);
+		expect_san_rejected(nosan_cert, nosan_key);
+	}
+
+	// 3. M4-2: TcpStream::IsPeerAlive() detects TLS close_notify (both unread via SSL_peek and
+	// post-SSL_RECEIVED_SHUTDOWN),
+	//    preserves unread decrypted app data, tolerates partial TLS records (SSL_ERROR_WANT_READ), and rejects corrupt
+	//    TLS records (SSL_ERROR_SSL).
+	{
+		TestMtlsPki pki;
+		TlsMode mode = TlsMode::PLAINTEXT_LOOPBACK;
+		auto listener = TcpListener::Bind(MakeLoopbackEphemeral(/*is_ipv6=*/false), pki.ServerSettings(), mode);
+		const auto ep = listener->BoundEndpoint();
+
+		// 3a. Unread decrypted app byte + SSL_shutdown WITHOUT closing TCP fd -> IsPeerAlive() == false.
+		{
+			auto accept_fut = std::async(std::launch::async, [&listener]() { return listener->Accept(); });
+			auto raw_client = ConnectRawMtlsClient(ep, pki.ValidClientSettings());
+			auto server_stream = accept_fut.get();
+			REQUIRE(server_stream != nullptr);
+			REQUIRE(server_stream->IsTls());
+			REQUIRE(server_stream->IsPeerAlive());
+
+			// Send 1 encrypted application byte; repeated IsPeerAlive() probes must return true without consuming it
+			// (exercising both POLLIN + SSL_peek > 0 and SSL_pending > 0).
+			const data_t marker = 0x6B;
+			REQUIRE(SSL_write(raw_client.ssl.get(), &marker, 1) == 1);
+			REQUIRE(server_stream->IsPeerAlive());
+			REQUIRE(server_stream->IsPeerAlive());
+			data_t read_back = 0;
+			server_stream->ReadExact(&read_back, 1, 5000);
+			REQUIRE(read_back == marker);
+
+			// Peer sends TLS close_notify via SSL_shutdown while keeping the underlying TCP socket open.
+			(void)SSL_shutdown(raw_client.ssl.get());
+			WaitUntilPeerDead(*server_stream);
+			REQUIRE_FALSE(server_stream->IsPeerAlive());
+			// Second check immediately sees SSL_RECEIVED_SHUTDOWN.
+			REQUIRE_FALSE(server_stream->IsPeerAlive());
+		}
+
+		// 3b. Partial TLS record header (SSL_ERROR_WANT_READ -> true) followed by corrupt TLS record (SSL_ERROR_SSL ->
+		//     false).
+		{
+			auto accept_fut = std::async(std::launch::async, [&listener]() { return listener->Accept(); });
+			auto raw_client = ConnectRawMtlsClient(ep, pki.ValidClientSettings());
+			auto server_stream = accept_fut.get();
+			REQUIRE(server_stream != nullptr);
+
+			// Exchange one byte so any post-handshake TLS 1.3 NewSessionTicket is drained and socket is quiescent.
+			const data_t sync_byte = 0x19;
+			REQUIRE(SSL_write(raw_client.ssl.get(), &sync_byte, 1) == 1);
+			data_t got_sync = 0;
+			server_stream->ReadExact(&got_sync, 1, 5000);
+			REQUIRE(got_sync == sync_byte);
+			REQUIRE(server_stream->IsPeerAlive());
+
+			// Inject 3 raw bytes of an incomplete TLS record header -> POLLIN + SSL_ERROR_WANT_READ -> alive.
+			const uint8_t partial_hdr[3] = {0x17, 0x03, 0x03};
+			REQUIRE(::send(raw_client.fd, partial_hdr, sizeof(partial_hdr), 0) == 3);
+			REQUIRE(server_stream->IsPeerAlive());
+
+			// Complete the forged record with garbage ciphertext -> SSL_peek hits SSL_ERROR_SSL -> dead.
+			uint8_t corrupt_tail[18] = {};
+			corrupt_tail[0] = 0x00;
+			corrupt_tail[1] = 0x10;
+			std::memset(corrupt_tail + 2, 0xEE, 16);
+			REQUIRE(::send(raw_client.fd, corrupt_tail, sizeof(corrupt_tail), 0) == 18);
+			WaitUntilPeerDead(*server_stream);
+			REQUIRE_FALSE(server_stream->IsPeerAlive());
+		}
+
+		listener->Stop();
+	}
+
+	// 4. M4-3: Deferred server mTLS handshake offloads SSL_accept from accept_thread onto worker threads.
+	{
+		TestMtlsPki pki;
+
+		// 4a. Direct TcpListener::Accept(defer_tls_handshake=true) & CompleteServerTlsHandshake edge cases.
+		{
+			TlsMode mode = TlsMode::PLAINTEXT_LOOPBACK;
+			auto tls_listener = TcpListener::Bind(MakeLoopbackEphemeral(/*is_ipv6=*/false), pki.ServerSettings(), mode);
+			const auto ep = tls_listener->BoundEndpoint();
+
+			// Valid deferred handshake + idempotent second call.
+			{
+				auto srv_fut = std::async(std::launch::async, [&]() {
+					auto s = tls_listener->Accept(/*defer_tls_handshake=*/true);
+					REQUIRE(s != nullptr);
+					REQUIRE(s->CompleteServerTlsHandshake(5000));
+					REQUIRE(s->CompleteServerTlsHandshake(5000));
+					return s;
+				});
+				auto cli = TcpClient::Connect(ep, pki.ValidClientSettings(), 5000);
+				auto srv = srv_fut.get();
+				cli->SendRpcFrame(11, 0, {1, 2, 3});
+				RpcFrame f;
+				REQUIRE(srv->RecvRpcFrame(f));
+				REQUIRE(f.payload == vector<data_t> {1, 2, 3});
+			}
+
+			// Silent plaintext client times out CompleteServerTlsHandshake cleanly and closes the stream.
+			{
+				auto srv_fut = std::async(std::launch::async, [&]() {
+					auto s = tls_listener->Accept(/*defer_tls_handshake=*/true);
+					REQUIRE(s != nullptr);
+					REQUIRE_FALSE(s->CompleteServerTlsHandshake(/*timeout_ms=*/25));
+					REQUIRE_FALSE(s->IsOpen());
+					REQUIRE_FALSE(s->CompleteServerTlsHandshake(25));
+					TcpStream moved_out(std::move(*s));
+					REQUIRE_FALSE(s->CompleteServerTlsHandshake(25));
+				});
+				auto silent = TcpClient::Connect(ep, plain, 5000);
+				srv_fut.get();
+				silent->Close();
+			}
+
+			// Concurrent Close() immediately interrupts a stalled CompleteServerTlsHandshake().
+			{
+				std::promise<std::shared_ptr<TcpStream>> stream_ready;
+				auto stream_ready_fut = stream_ready.get_future();
+				auto srv_fut = std::async(std::launch::async, [&]() -> bool {
+					auto accepted = tls_listener->Accept(/*defer_tls_handshake=*/true);
+					if (!accepted) {
+						stream_ready.set_value(nullptr);
+						return false;
+					}
+					std::shared_ptr<TcpStream> shared_srv(accepted.release());
+					stream_ready.set_value(shared_srv);
+					return shared_srv->CompleteServerTlsHandshake(5000);
+				});
+				auto silent = TcpClient::Connect(ep, plain, 5000);
+				auto shared_srv = stream_ready_fut.get();
+				REQUIRE(shared_srv != nullptr);
+				const data_t partial_hello[5] = {0x16, 0x03, 0x01, 0x01, 0x00};
+				silent->WriteExact(partial_hello, sizeof(partial_hello), 5000);
+				shared_srv->Close();
+				REQUIRE_FALSE(srv_fut.get());
+				silent->Close();
+			}
+
+			tls_listener->Stop();
+		}
+
+		// 4b. WorkerRpcServer mTLS accept_thread is NOT blocked by a stalled TLS peer, and Stop() interrupts it
+		//     immediately.
+		{
+			WorkerRpcClient::ClearConnectionPool();
+			WorkerRpcHandlers handlers;
+			handlers.on_heartbeat = [](const HeartbeatRequest &) {
+				return HeartbeatResponse {true, 42};
+			};
+			TlsMode mode = TlsMode::PLAINTEXT_LOOPBACK;
+			auto listener = TcpListener::Bind(MakeLoopbackEphemeral(/*is_ipv6=*/false), pki.ServerSettings(), mode);
+			WorkerRpcServer server(std::move(listener), std::move(handlers));
+			server.Start();
+			const auto ep = server.BoundEndpoint();
+
+			// Stall connection #1 mid-ClientHello on raw TCP without completing TLS.
+			auto stalled = TcpClient::Connect(ep, plain, 5000);
+			const data_t partial_hello[5] = {0x16, 0x03, 0x01, 0x01, 0x00};
+			stalled->WriteExact(partial_hello, sizeof(partial_hello), 5000);
+
+			// Valid mTLS client #2 must succeed immediately (well below the 5000ms TLS handshake timeout).
+			const auto t0 = std::chrono::steady_clock::now();
+			const auto hb =
+			    WorkerRpcClient::Heartbeat(ep, pki.ValidClientSettings(), HeartbeatRequest {"q_m43", 1}, 2000);
+			const auto elapsed_ms =
+			    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+			REQUIRE(hb.ok);
+			REQUIRE(hb.worker_active_queries == 42);
+			REQUIRE(elapsed_ms < 2000);
+
+			// Second pooled mTLS Heartbeat reuses the pooled connection (exercises M4-10 + M4-2 on pool Acquire).
+			const auto before_stats = WorkerRpcClient::GetConnectionPoolStats();
+			const auto hb2 =
+			    WorkerRpcClient::Heartbeat(ep, pki.ValidClientSettings(), HeartbeatRequest {"q_m43", 2}, 2000);
+			REQUIRE(hb2.ok);
+			REQUIRE(WorkerRpcClient::GetConnectionPoolStats().hits >= before_stats.hits + 1ULL);
+
+			// Stop() must wake and terminate the stalled handshake worker thread promptly.
+			const auto stop_t0 = std::chrono::steady_clock::now();
+			server.Stop();
+			const auto stop_ms =
+			    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - stop_t0)
+			        .count();
+			REQUIRE(stop_ms < 2000);
+			REQUIRE(server.TrackedConnectionThreadCount() == 0);
+			stalled->Close();
+			WorkerRpcClient::ClearConnectionPool();
+		}
+	}
+#endif
+
+	// 5. M4-4: WorkerRpcServer::AcceptLoop survives ::accept() EMFILE (0 free FDs) via wakeable backoff and resumes
+	//    serving once FDs become available; Stop() wakes backoff immediately.
+	{
+		WorkerRpcHandlers handlers;
+		handlers.on_heartbeat = [](const HeartbeatRequest &) {
+			return HeartbeatResponse {true, 77};
+		};
+		TlsMode mode = TlsMode::PLAINTEXT_LOOPBACK;
+		auto listener = TcpListener::Bind(MakeLoopbackEphemeral(/*is_ipv6=*/false), plain, mode);
+		WorkerRpcServer server(std::move(listener), std::move(handlers));
+		server.Start();
+		const auto ep = server.BoundEndpoint();
+
+		const int raw_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+		REQUIRE(raw_fd >= 0);
+		sockaddr_in addr {};
+		addr.sin_family = AF_INET;
+		addr.sin_port = htons(ep.port);
+		REQUIRE(::inet_pton(AF_INET, ep.host.c_str(), &addr.sin_addr) == 1);
+
+		const int next_fd = ProbeNextAvailableFd();
+		REQUIRE(next_fd >= 0);
+		{
+			// 0 free FDs: ::connect() wakes accept_thread and ::accept() fails with EMFILE -> ACCEPT_EMFILE backoff.
+			ScopedTemporaryFdLimit limit_zero(static_cast<rlim_t>(next_fd));
+			if (limit_zero.active) {
+				REQUIRE(::connect(raw_fd, reinterpret_cast<const sockaddr *>(&addr), sizeof(addr)) == 0);
+				// Yield so accept_thread observes POLLIN and enters the EMFILE catch/backoff path.
+				for (int i = 0; i < 64; i++) {
+					std::this_thread::yield();
+				}
+			}
+		}
+		::close(raw_fd);
+
+		// Once FD headroom is restored, the SAME server continues accepting and handling RPCs!
+		const auto resp = WorkerRpcClient::Heartbeat(ep, plain, HeartbeatRequest {"q_emfile_recover", 1}, 5000);
+		REQUIRE(resp.ok);
+		REQUIRE(resp.worker_active_queries == 77);
+		server.Stop();
+		WorkerRpcClient::ClearConnectionPool();
+	}
+
+	// 6. M4-6: Incremental RecvRpcFrame allocation + WorkerRpcServer max_concurrent_connections cap & proactive
+	// reaping.
+	{
+		// 6a. Malicious 16-byte header claiming 64 MiB followed by EOF or stall fails cleanly without allocating 64
+		// MiB.
+		{
+			auto pair = EstablishLoopbackPair(/*is_ipv6=*/false, plain, plain);
+			vector<data_t> bogus(RPC_FRAME_HEADER_BYTES + 8, 0);
+			WriteLeU32(bogus.data(), RPC_FRAME_MAGIC);
+			bogus[4] = static_cast<data_t>(RPC_FRAME_VERSION);
+			WriteLeU32(bogus.data() + 8, 64U * 1024U * 1024U);
+			pair.client->WriteExact(bogus.data(), bogus.size(), 5000);
+			pair.client->Close();
+			RpcFrame f;
+			ExpectThrowsContaining([&]() { (void)pair.server->RecvRpcFrame(f, DEFAULT_MAX_RPC_PAYLOAD_BYTES, 5000); },
+			                       "UNEXPECTED_EOF");
+		}
+		{
+			auto pair = EstablishLoopbackPair(/*is_ipv6=*/false, plain, plain);
+			vector<data_t> stall_hdr(RPC_FRAME_HEADER_BYTES, 0);
+			WriteLeU32(stall_hdr.data(), RPC_FRAME_MAGIC);
+			stall_hdr[4] = static_cast<data_t>(RPC_FRAME_VERSION);
+			WriteLeU32(stall_hdr.data() + 8, 64U * 1024U * 1024U);
+			pair.client->WriteExact(stall_hdr.data(), stall_hdr.size(), 5000);
+			RpcFrame f;
+			ExpectThrowsContaining([&]() { (void)pair.server->RecvRpcFrame(f, DEFAULT_MAX_RPC_PAYLOAD_BYTES, 25); },
+			                       "IO_TIMEOUT");
+		}
+		// Multi-chunk (> 64 KiB) valid payload round-trip + plaintext CompleteServerTlsHandshake no-op.
+		{
+			auto pair = EstablishLoopbackPair(/*is_ipv6=*/false, plain, plain);
+			REQUIRE(pair.server->CompleteServerTlsHandshake(5000));
+			vector<data_t> payload(200 * 1024);
+			for (idx_t i = 0; i < payload.size(); i++) {
+				payload[i] = static_cast<data_t>((i * 13 + 5) & 0xFFU);
+			}
+			auto send_fut = std::async(std::launch::async, [&]() { pair.client->SendRpcFrame(71, 0, payload, 5000); });
+			RpcFrame got;
+			REQUIRE(pair.server->RecvRpcFrame(got, DEFAULT_MAX_RPC_PAYLOAD_BYTES, 5000));
+			send_fut.get();
+			REQUIRE(got.payload == payload);
+		}
+
+		// 6b. WorkerRpcServer rejects max_concurrent_connections == 0, enforces hard cap, and proactively reaps
+		//     finished connection threads with zero subsequent accepts.
+		{
+			TlsMode mode = TlsMode::PLAINTEXT_LOOPBACK;
+			auto bad_listener = TcpListener::Bind(MakeLoopbackEphemeral(/*is_ipv6=*/false), plain, mode);
+			ExpectThrowsContaining([&]() { WorkerRpcServer srv(std::move(bad_listener), WorkerRpcHandlers {}, 0); },
+			                       "INVALID_MAX_CONNECTIONS");
+
+			WorkerRpcHandlers handlers;
+			handlers.on_heartbeat = [](const HeartbeatRequest &) {
+				return HeartbeatResponse {true, 3};
+			};
+			auto listener = TcpListener::Bind(MakeLoopbackEphemeral(/*is_ipv6=*/false), plain, mode);
+			WorkerRpcServer server(std::move(listener), std::move(handlers), /*max_concurrent_connections_p=*/2);
+			REQUIRE(server.MaxConcurrentConnections() == 2);
+			REQUIRE(server.RejectedConnections() == 0);
+			server.Start();
+			const auto ep = server.BoundEndpoint();
+
+			auto send_raw_hb = [](TcpStream &s) {
+				s.SendRpcFrame(static_cast<uint16_t>(RpcMessageType::HEARTBEAT_REQ), 0,
+				               EncodeHeartbeatRequest(HeartbeatRequest {"q_cap", 1}), 5000);
+				RpcFrame resp;
+				REQUIRE(s.RecvRpcFrame(resp, DEFAULT_MAX_RPC_PAYLOAD_BYTES, 5000));
+				REQUIRE(resp.msg_type == static_cast<uint16_t>(RpcMessageType::HEARTBEAT_RESP));
+			};
+
+			auto c1 = TcpClient::Connect(ep, plain, 5000);
+			auto c2 = TcpClient::Connect(ep, plain, 5000);
+			send_raw_hb(*c1);
+			send_raw_hb(*c2);
+			REQUIRE(server.TrackedConnectionThreadCount() == 2);
+
+			// 3rd simultaneous connection exceeds cap == 2 and is immediately closed without spawning a thread.
+			auto c3 = TcpClient::Connect(ep, plain, 5000);
+			RpcFrame rejected_resp;
+			bool c3_rejected = false;
+			try {
+				c3_rejected = !c3->RecvRpcFrame(rejected_resp, 1024, 5000);
+			} catch (const std::exception &) {
+				c3_rejected = true;
+			}
+			REQUIRE(c3_rejected);
+			c3->Close();
+			REQUIRE(server.RejectedConnections() >= 1);
+			REQUIRE(server.TrackedConnectionThreadCount() == 2);
+
+			// Closing c1 and c2 triggers proactive reaper_thread cleanup all the way to 0 WITHOUT any new accept!
+			c1->Close();
+			WaitUntilTrackedThreadsEquals(server, 1);
+			REQUIRE(server.TrackedConnectionThreadCount() == 1);
+
+			c2->Close();
+			WaitUntilTrackedThreadsEquals(server, 0);
+			REQUIRE(server.TrackedConnectionThreadCount() == 0);
+
+			// Server accepts new work cleanly after slots are freed.
+			auto c4 = TcpClient::Connect(ep, plain, 5000);
+			send_raw_hb(*c4);
+			c4->Close();
+			WaitUntilTrackedThreadsEquals(server, 0);
+			REQUIRE(server.TrackedConnectionThreadCount() == 0);
+
+			server.Stop();
+		}
+	}
+
+	// 7. M4-8: Bounded connect/handshake timeout separated from long RPC execution timeout & single shared deadline.
+	{
+		REQUIRE(WorkerRpcClient::EffectiveConnectTimeoutMs(300000) == DEFAULT_CONNECT_TIMEOUT_MS);
+		REQUIRE(WorkerRpcClient::EffectiveConnectTimeoutMs(DEFAULT_CONNECT_TIMEOUT_MS) == DEFAULT_CONNECT_TIMEOUT_MS);
+		REQUIRE(WorkerRpcClient::EffectiveConnectTimeoutMs(250) == 250);
+		REQUIRE(WorkerRpcClient::EffectiveConnectTimeoutMs(0) == 0);
+
+#ifdef DUCKSKEIN_HAS_OPENSSL
+		TestMtlsPki pki;
+		TlsMode mode = TlsMode::PLAINTEXT_LOOPBACK;
+		auto silent_srv = TcpListener::Bind(MakeLoopbackEphemeral(/*is_ipv6=*/false), plain, mode);
+		const auto ep = silent_srv->BoundEndpoint();
+		std::promise<void> release_srv;
+		auto release_fut = release_srv.get_future();
+		auto accept_fut = std::async(std::launch::async, [&]() {
+			auto s = silent_srv->Accept();
+			release_fut.wait();
+			if (s) {
+				s->Close();
+			}
+		});
+
+		const auto t0 = std::chrono::steady_clock::now();
+		StartStageRequest sreq;
+		sreq.query_id = "q_m48";
+		ExpectThrowsContaining(
+		    [&]() { (void)WorkerRpcClient::StartStageTask(ep, pki.ValidClientSettings(), sreq, /*timeout_ms=*/40); },
+		    "TLS_HANDSHAKE_FAILED");
+		const auto elapsed_ms =
+		    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+		REQUIRE(elapsed_ms < 2000);
+
+		release_srv.set_value();
+		accept_fut.get();
+		silent_srv->Stop();
+#endif
+	}
+
+	// 8. M4-5: Partial/failed writes mark TcpStream::IsWriteBroken() and prevent WorkerRpcServer from splicing
+	//    ERROR_RESP into a half-written frame.
+	{
+		// 8a. Direct TcpStream write_broken on WriteExact timeout, SendRpcFrame timeout, and socket IO_ERROR.
+		{
+			auto pair = EstablishLoopbackPair(/*is_ipv6=*/false, plain, plain);
+			REQUIRE_FALSE(pair.client->IsWriteBroken());
+			vector<data_t> big(4 * 1024 * 1024, 0x5A);
+			ExpectThrowsContaining([&]() { pair.client->WriteExact(big.data(), big.size(), /*timeout_ms=*/25); },
+			                       "IO_TIMEOUT");
+			REQUIRE(pair.client->IsWriteBroken());
+			TcpStream moved_out(std::move(*pair.client));
+			REQUIRE_FALSE(pair.client->IsWriteBroken());
+			REQUIRE(moved_out.IsWriteBroken());
+		}
+		{
+			auto pair = EstablishLoopbackPair(/*is_ipv6=*/false, plain, plain);
+			vector<data_t> big(4 * 1024 * 1024, 0x3C);
+			ExpectThrowsContaining([&]() { pair.client->SendRpcFrame(9, 0, big, /*timeout_ms=*/25); }, "IO_TIMEOUT");
+			REQUIRE(pair.client->IsWriteBroken());
+		}
+		{
+			auto pair = EstablishLoopbackPair(/*is_ipv6=*/false, plain, plain);
+			const vector<data_t> unread(1024, 0xAA);
+			pair.client->WriteExact(unread.data(), unread.size(), 5000);
+			pair.server->Close();
+			vector<data_t> big(2 * 1024 * 1024, 0xBB);
+			ExpectThrowsContaining([&]() { pair.client->WriteExact(big.data(), big.size(), 5000); }, "IO_ERROR");
+			REQUIRE(pair.client->IsWriteBroken());
+		}
+
+		// 8b. WorkerRpcServer::HandleConnection breaks cleanly without writing ERROR_RESP when DispatchFrame fails
+		//     mid-SendRpcFrame (write_broken == true).
+		{
+			std::promise<void> handler_entered;
+			std::promise<void> allow_return;
+			auto allow_return_fut = allow_return.get_future();
+
+			WorkerRpcHandlers handlers;
+			handlers.on_hello = [&](const HelloRequest &) {
+				handler_entered.set_value();
+				allow_return_fut.wait();
+				WorkerProbeResult res;
+				res.reachable = true;
+				res.detail = string(4 * 1024 * 1024, 'R');
+				return res;
+			};
+			handlers.on_heartbeat = [](const HeartbeatRequest &) {
+				return HeartbeatResponse {true, 5};
+			};
+
+			TlsMode mode = TlsMode::PLAINTEXT_LOOPBACK;
+			auto listener = TcpListener::Bind(MakeLoopbackEphemeral(/*is_ipv6=*/false), plain, mode);
+			WorkerRpcServer server(std::move(listener), std::move(handlers));
+			server.Start();
+			const auto ep = server.BoundEndpoint();
+
+			{
+				auto raw = TcpClient::Connect(ep, plain, 5000);
+				raw->SendRpcFrame(static_cast<uint16_t>(RpcMessageType::HELLO_REQ), 0,
+				                  EncodeHelloRequest(HelloRequest {"c", "p"}), 5000);
+				handler_entered.get_future().wait();
+				raw->Close();
+				allow_return.set_value();
+			}
+
+			// Server stays healthy after breaking out of the write-broken connection.
+			const auto hb = WorkerRpcClient::Heartbeat(ep, plain, HeartbeatRequest {"q_m45_ok", 1}, 5000);
+			REQUIRE(hb.ok);
+			REQUIRE(hb.worker_active_queries == 5);
+			server.Stop();
+			WorkerRpcClient::ClearConnectionPool();
+		}
+	}
+
+	// 9. M4-9: REMOTE_RPC_ERROR containing socket-error keywords NEVER triggers a false socket-level retry.
+	{
+		WorkerRpcClient::ClearConnectionPool();
+		std::atomic<uint64_t> hb_calls {0};
+		std::atomic<uint64_t> eos_calls {0};
+		std::atomic<bool> fail_remote {false};
+
+		WorkerRpcHandlers handlers;
+		handlers.on_heartbeat = [&](const HeartbeatRequest &) {
+			hb_calls.fetch_add(1, std::memory_order_acq_rel);
+			if (fail_remote.load(std::memory_order_acquire)) {
+				throw std::runtime_error("downstream IO_ERROR and UNEXPECTED_EOF on STREAM_CLOSED");
+			}
+			return HeartbeatResponse {true, 1};
+		};
+		handlers.on_exchange_eos = [&](const ExchangeEosRequest &) {
+			eos_calls.fetch_add(1, std::memory_order_acq_rel);
+			if (fail_remote.load(std::memory_order_acquire)) {
+				throw std::runtime_error("remote operator IO_ERROR / UNEXPECTED_EOF");
+			}
+		};
+
+		TlsMode mode = TlsMode::PLAINTEXT_LOOPBACK;
+		auto listener = TcpListener::Bind(MakeLoopbackEphemeral(/*is_ipv6=*/false), plain, mode);
+		WorkerRpcServer server(std::move(listener), std::move(handlers));
+		server.Start();
+		const auto ep = server.BoundEndpoint();
+
+		// Warm up the connection pool so the failing call uses a pooled socket (`from_pool == true`).
+		REQUIRE(WorkerRpcClient::Heartbeat(ep, plain, HeartbeatRequest {"q_m49", 1}, 5000).ok);
+		REQUIRE(hb_calls.load(std::memory_order_acquire) == 1);
+		REQUIRE(WorkerRpcClient::GetConnectionPoolStats().idle_connections == 1);
+
+		fail_remote.store(true, std::memory_order_release);
+		ExpectThrowsContaining(
+		    [&]() { (void)WorkerRpcClient::Heartbeat(ep, plain, HeartbeatRequest {"q_m49", 2}, 5000); },
+		    "REMOTE_RPC_ERROR");
+		// Exactly 1 remote execution on the failing call (total 2, NOT 3).
+		REQUIRE(hb_calls.load(std::memory_order_acquire) == 2);
+
+		// Same check for PersistentExchangeSender::SendEos (which has allow_recv_retry == true).
+		fail_remote.store(false, std::memory_order_release);
+		REQUIRE(WorkerRpcClient::Heartbeat(ep, plain, HeartbeatRequest {"q_m49", 3}, 5000).ok);
+		REQUIRE(WorkerRpcClient::GetConnectionPoolStats().idle_connections == 1);
+
+		fail_remote.store(true, std::memory_order_release);
+		PersistentExchangeSender sender(plain, 5000);
+		ExpectThrowsContaining([&]() { sender.SendEos(ep.canonical, ExchangeEosRequest {"q_m49", 1, 0, 0}); },
+		                       "REMOTE_RPC_ERROR");
+		REQUIRE(eos_calls.load(std::memory_order_acquire) == 1);
+		sender.CloseAll();
+
+		server.Stop();
+		WorkerRpcClient::ClearConnectionPool();
+	}
+
+	// 10. M4-11: DEFAULT_MAX_RPC_PAYLOAD_BYTES provides 1 MiB headroom above 64 MiB DataChunkWireCodec frames, and
+	//     SendRpcFrame rejects oversized payloads locally with RPC_PAYLOAD_TOO_LARGE without corrupting the stream.
+	{
+		REQUIRE(DEFAULT_MAX_RPC_PAYLOAD_BYTES == 64ULL * 1024ULL * 1024ULL + 1024ULL * 1024ULL);
+		REQUIRE(DEFAULT_MAX_RPC_PAYLOAD_BYTES > DataChunkWireCodec::DEFAULT_MAX_FRAME_BYTES);
+
+		// A max-size 64 MiB DataChunk frame inside ExchangeDataRequest fits within DEFAULT_MAX_RPC_PAYLOAD_BYTES.
+		{
+			ExchangeDataRequest max_chunk_req;
+			max_chunk_req.query_id = "q_m411_max_frame";
+			max_chunk_req.exchange_id = 1;
+			max_chunk_req.partition_id = 0;
+			max_chunk_req.producer_partition = 0;
+			max_chunk_req.chunk_frame_bytes.assign(DataChunkWireCodec::DEFAULT_MAX_FRAME_BYTES, 0x11);
+			const auto encoded = EncodeExchangeDataRequest(max_chunk_req);
+			REQUIRE(encoded.size() > DataChunkWireCodec::DEFAULT_MAX_FRAME_BYTES);
+			REQUIRE(encoded.size() <= DEFAULT_MAX_RPC_PAYLOAD_BYTES);
+		}
+
+		// SendRpcFrame fails fast locally for payload.size() > DEFAULT_MAX_RPC_PAYLOAD_BYTES without sending bytes.
+		{
+			auto pair = EstablishLoopbackPair(/*is_ipv6=*/false, plain, plain);
+			vector<data_t> oversized(DEFAULT_MAX_RPC_PAYLOAD_BYTES + 1, 0x22);
+			ExpectThrowsContaining([&]() { pair.client->SendRpcFrame(7, 0, oversized, 5000); },
+			                       "RPC_PAYLOAD_TOO_LARGE");
+			REQUIRE(pair.client->IsOpen());
+			REQUIRE_FALSE(pair.client->IsWriteBroken());
+			// Stream remains completely healthy and synchronized for subsequent valid frames!
+			pair.client->SendRpcFrame(7, 0, {0xAB, 0xCD}, 5000);
+			RpcFrame ok_frame;
+			REQUIRE(pair.server->RecvRpcFrame(ok_frame, DEFAULT_MAX_RPC_PAYLOAD_BYTES, 5000));
+			REQUIRE(ok_frame.msg_type == 7);
+			REQUIRE(ok_frame.payload == vector<data_t> {0xAB, 0xCD});
+		}
 	}
 }

@@ -14,6 +14,20 @@ Seam-Tests: DSK-IR-001, DSK-IR-008, DSK-START-001, DSK-START-002, DSK-START-003,
 Seam-Upstream: none
 Seam-Removal: upstream provides an equivalent start-selected-physical-plan entry point
 
+diff --git a/src/include/duckdb/execution/physical_plan_generator.hpp b/src/include/duckdb/execution/physical_plan_generator.hpp
+index a87a9e31677..8fa42b14cb7 100644
+--- a/src/include/duckdb/execution/physical_plan_generator.hpp
++++ b/src/include/duckdb/execution/physical_plan_generator.hpp
+@@ -56,6 +56,9 @@ public:
+ 		return *ptr;
+ 	}
+ 
++	bool HasRoot() const {
++		return root != nullptr;
++	}
+ 	PhysicalOperator &Root() {
+ 		D_ASSERT(root);
+ 		return *root;
 diff --git a/src/include/duckdb/main/client_context.hpp b/src/include/duckdb/main/client_context.hpp
 index 80a8bb14060..bf6c5f66c25 100644
 --- a/src/include/duckdb/main/client_context.hpp
@@ -148,7 +162,7 @@ index 1cfa3984079..50708cd144f 100644
    prepared_statement_data.cpp
    relation.cpp
 diff --git a/src/main/client_context_execution.cpp b/src/main/client_context_execution.cpp
-index f6c8f6cbef7..b0772615e78 100644
+index f6c8f6cbef7..1cda648224a 100644
 --- a/src/main/client_context_execution.cpp
 +++ b/src/main/client_context_execution.cpp
 @@ -2,11 +2,14 @@
@@ -166,7 +180,7 @@ index f6c8f6cbef7..b0772615e78 100644
  #include "duckdb/logging/log_manager.hpp"
  #include "duckdb/logging/log_type.hpp"
  #include "duckdb/main/active_query_context.hpp"
-@@ -613,4 +616,285 @@ ResultLifetime ClientContext::DecideResultLifetimeInternal(ClientContextLock &lo
+@@ -613,4 +616,299 @@ ResultLifetime ClientContext::DecideResultLifetimeInternal(ClientContextLock &lo
  	return active_query->retention;
  }
  
@@ -265,11 +279,17 @@ index f6c8f6cbef7..b0772615e78 100644
 +		    "RESULT_COLLECTOR",
 +		    PhysicalOperatorToString(collector->type));
 +	}
++	auto *result_collector = dynamic_cast<PhysicalResultCollector *>(collector.get());
++	if (!result_collector) {
++		throw InvalidInputException(
++		    "PhysicalPlanStartMetadata custom_collector_factory returned an operator that does not derive from "
++		    "PhysicalResultCollector");
++	}
 +	if (collector->GetTypes() != statement_data.types) {
 +		throw InvalidInputException("PhysicalPlanStartMetadata collector output types do not match metadata types");
 +	}
 +
-+	const bool delegating = collector->Cast<PhysicalResultCollector>().BuildsOwnResult();
++	const bool delegating = result_collector->BuildsOwnResult();
 +	if (delegating && parameters.format) {
 +		if (!parameters.format->Is<ChunkFormat>()) {
 +			throw InvalidInputException("A result format cannot be combined with a custom result collector");
@@ -284,10 +304,14 @@ index f6c8f6cbef7..b0772615e78 100644
 +
 +	shared_ptr<BufferedData> buffer;
 +	if (!delegating) {
-+		auto &sink = collector->Cast<PhysicalResultSink>();
++		auto *sink = dynamic_cast<PhysicalResultSink *>(collector.get());
++		if (!sink) {
++			throw InvalidInputException(
++			    "PhysicalPlanStartMetadata non-delegating custom collector must derive from PhysicalResultSink");
++		}
 +		ResultFormatContext format_context {statement_data.types, statement_data.names, client_properties,
-+		                                    sink.ordering};
-+		if (sink.ordering == ResultOrdering::BATCH_INDEX_ORDERED) {
++		                                    sink->ordering};
++		if (sink->ordering == ResultOrdering::BATCH_INDEX_ORDERED) {
 +			buffer = make_shared_ptr<BatchedBufferedData>(*this, ResultLifetime::UNDECIDED, std::move(format_context),
 +			                                              parameters.format);
 +		} else {
@@ -297,7 +321,7 @@ index f6c8f6cbef7..b0772615e78 100644
 +		if (active_query->retention != ResultLifetime::UNDECIDED) {
 +			buffer->Decide(active_query->retention);
 +		}
-+		sink.SetResultBuffer(buffer);
++		sink->SetResultBuffer(buffer);
 +	}
 +	executor.SetResultBuffer(buffer);
 +
@@ -375,6 +399,10 @@ index f6c8f6cbef7..b0772615e78 100644
 +
 +		if (!physical_plan) {
 +			throw InvalidInputException("PhysicalPlanStartRequest plan_factory returned a null PhysicalPlan");
++		}
++		if (!physical_plan->HasRoot()) {
++			throw InvalidInputException(
++			    "PhysicalPlanStartRequest plan_factory returned a PhysicalPlan without a root operator");
 +		}
 +		auto &root_types = physical_plan->Root().GetTypes();
 +		if (root_types != request.metadata.types) {
@@ -505,10 +533,10 @@ index c55ef670ae9..10dd939f4b9 100644
      test_lifecycle_hooks.cpp
 diff --git a/test/api/test_physical_plan_start.cpp b/test/api/test_physical_plan_start.cpp
 new file mode 100644
-index 00000000000..6b53d649a81
+index 00000000000..fa008a2b707
 --- /dev/null
 +++ b/test/api/test_physical_plan_start.cpp
-@@ -0,0 +1,1044 @@
+@@ -0,0 +1,1107 @@
 +#include "catch.hpp"
 +#include "test_helpers.hpp"
 +
@@ -813,6 +841,34 @@ index 00000000000..6b53d649a81
 +	MismatchedTypeCollector(PhysicalPlan &physical_plan, PreparedStatementData &data)
 +	    : PhysicalResultCollector(physical_plan, data) {
 +		types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR};
++	}
++
++	unique_ptr<QueryResult> GetResult(GlobalSinkState &state) const override {
++		return nullptr;
++	}
++};
++
++//! Non-PhysicalResultCollector operator spoofing PhysicalOperatorType::RESULT_COLLECTOR.
++class SpoofedCollectorOperator : public PhysicalOperator {
++public:
++	SpoofedCollectorOperator(PhysicalPlan &physical_plan, vector<LogicalType> types_p)
++	    : PhysicalOperator(physical_plan, PhysicalOperatorType::RESULT_COLLECTOR, std::move(types_p), 1) {
++	}
++
++	bool IsSink() const override {
++		return true;
++	}
++};
++
++//! PhysicalResultCollector overriding BuildsOwnResult() to false without deriving from PhysicalResultSink.
++class NonSinkNonDelegatingCollector : public PhysicalResultCollector {
++public:
++	NonSinkNonDelegatingCollector(PhysicalPlan &physical_plan, PreparedStatementData &data)
++	    : PhysicalResultCollector(physical_plan, data) {
++	}
++
++	bool BuildsOwnResult() const override {
++		return false;
 +	}
 +
 +	unique_ptr<QueryResult> GetResult(GlobalSinkState &state) const override {
@@ -1288,6 +1344,21 @@ index 00000000000..6b53d649a81
 +		REQUIRE(observer->query_begin == 1);
 +		REQUIRE(observer->query_end == 1);
 +		verify_reusable();
++
++		// Rootless PhysicalPlan returned from plan_factory (M6-8).
++		observer->Reset();
++		auto rootless_req = MakeRequest(encoded);
++		rootless_req.plan_factory = [](ClientContext &ctx) -> unique_ptr<PhysicalPlan> {
++			auto empty_plan = make_uniq<PhysicalPlan>(Allocator::Get(ctx));
++			REQUIRE_FALSE(empty_plan->HasRoot());
++			return empty_plan;
++		};
++		auto rootless_res = exec_con.context->ExecutePhysicalPlan(std::move(rootless_req));
++		REQUIRE(rootless_res->HasError());
++		REQUIRE(rootless_res->GetErrorType() == ExceptionType::INVALID_INPUT);
++		REQUIRE(observer->query_begin == 1);
++		REQUIRE(observer->query_end == 1);
++		verify_reusable();
 +	}
 +
 +	SECTION("Window (d): type mismatch between restored plan and metadata") {
@@ -1550,6 +1621,26 @@ index 00000000000..6b53d649a81
 +		auto wrong_types_res = exec_con.context->ExecutePhysicalPlan(std::move(wrong_types_req));
 +		REQUIRE(wrong_types_res->HasError());
 +		REQUIRE(wrong_types_res->GetErrorType() == ExceptionType::INVALID_INPUT);
++		REQUIRE(!exec_con.context->HasActiveTransaction());
++
++		// Spoofed RESULT_COLLECTOR operator not deriving from PhysicalResultCollector (M6-9).
++		auto spoofed_req = MakeRequest(encoded);
++		spoofed_req.metadata.custom_collector_factory = [](ClientContext &, PreparedStatementData &data) {
++			return make_uniq<SpoofedCollectorOperator>(*data.physical_plan, data.types);
++		};
++		auto spoofed_res = exec_con.context->ExecutePhysicalPlan(std::move(spoofed_req));
++		REQUIRE(spoofed_res->HasError());
++		REQUIRE(spoofed_res->GetErrorType() == ExceptionType::INVALID_INPUT);
++		REQUIRE(!exec_con.context->HasActiveTransaction());
++
++		// Non-delegating PhysicalResultCollector not deriving from PhysicalResultSink (M6-9).
++		auto non_sink_req = MakeRequest(encoded);
++		non_sink_req.metadata.custom_collector_factory = [](ClientContext &, PreparedStatementData &data) {
++			return make_uniq<NonSinkNonDelegatingCollector>(*data.physical_plan, data);
++		};
++		auto non_sink_res = exec_con.context->ExecutePhysicalPlan(std::move(non_sink_req));
++		REQUIRE(non_sink_res->HasError());
++		REQUIRE(non_sink_res->GetErrorType() == ExceptionType::INVALID_INPUT);
 +		REQUIRE(!exec_con.context->HasActiveTransaction());
 +	}
 +}

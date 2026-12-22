@@ -2,6 +2,7 @@
 
 #include "duckdb/common/string_util.hpp"
 #include "duckskein/core_seam_manifest.hpp"
+#include "duckskein/plan_ir/plan_envelope.hpp"
 
 #include <algorithm>
 #include <array>
@@ -228,6 +229,87 @@ bool IsAllWhitespace(const string &value) {
 	return true;
 }
 
+static constexpr uint64_t MAX_STOP_WORKER_WAIT_MS = 1000000000000ULL;
+
+enum class ProbeCompatCode : uint8_t {
+	OK = 0,
+	UNREACHABLE = 1,
+	ENDPOINT_MISMATCH = 2,
+	PROTOCOL_MISMATCH = 3,
+	BUILD_MISMATCH = 4,
+	EXECUTION_PROFILE_MISMATCH = 5,
+	CATALOG_MISMATCH = 6
+};
+
+struct ProbeCompatVerdict {
+	ProbeCompatCode code = ProbeCompatCode::OK;
+	string reason;
+	string detail;
+};
+
+// Single authoritative compatibility predicate shared across AddWorker, SelectCluster, ListWorkers, and
+// RunClusterCheck so membership validation and runtime selection never diverge (M2-19).
+ProbeCompatVerdict EvaluateProbeCompatibility(const NormalizedEndpoint &endpoint, const WorkerProbeResult &probe,
+                                              const string &local_core_build_id,
+                                              const string &local_execution_profile_id) {
+	ProbeCompatVerdict verdict;
+	if (!probe.reachable) {
+		verdict.code = ProbeCompatCode::UNREACHABLE;
+		verdict.reason = probe.detail.empty() ? "UNREACHABLE" : probe.detail;
+		verdict.detail = probe.detail.empty() ? "Worker endpoint is unreachable" : probe.detail;
+		return verdict;
+	}
+
+	string normalized_advertised;
+	try {
+		normalized_advertised = ParseAndNormalizeEndpoint(probe.advertised_endpoint).canonical;
+	} catch (const std::exception &) {
+		normalized_advertised.clear();
+	}
+	if (normalized_advertised != endpoint.canonical) {
+		verdict.code = ProbeCompatCode::ENDPOINT_MISMATCH;
+		verdict.reason =
+		    "ENDPOINT_MISMATCH: advertised '" + probe.advertised_endpoint + "', expected '" + endpoint.canonical + "'";
+		verdict.detail =
+		    "Advertised endpoint '" + probe.advertised_endpoint + "' does not match '" + endpoint.canonical + "'";
+		return verdict;
+	}
+
+	if (probe.protocol_version != "1") {
+		verdict.code = ProbeCompatCode::PROTOCOL_MISMATCH;
+		verdict.reason = "PROTOCOL_MISMATCH";
+		verdict.detail = "Protocol version mismatch: local='1', remote='" + probe.protocol_version + "'";
+		return verdict;
+	}
+
+	if (probe.core_build_id != local_core_build_id) {
+		verdict.code = ProbeCompatCode::BUILD_MISMATCH;
+		verdict.reason = "BUILD_MISMATCH";
+		verdict.detail =
+		    "Core build mismatch: local='" + local_core_build_id + "', remote='" + probe.core_build_id + "'";
+		return verdict;
+	}
+
+	if (probe.execution_profile_id != local_execution_profile_id) {
+		verdict.code = ProbeCompatCode::EXECUTION_PROFILE_MISMATCH;
+		verdict.reason = "EXECUTION_PROFILE_MISMATCH";
+		verdict.detail = "Execution profile mismatch: local='" + local_execution_profile_id + "', remote='" +
+		                 probe.execution_profile_id + "'";
+		return verdict;
+	}
+
+	if (!probe.catalog_parity) {
+		verdict.code = ProbeCompatCode::CATALOG_MISMATCH;
+		verdict.reason = "CATALOG_MISMATCH";
+		verdict.detail = probe.detail.empty() ? "Catalog or required extension parity check failed" : probe.detail;
+		return verdict;
+	}
+
+	verdict.code = ProbeCompatCode::OK;
+	verdict.detail = probe.detail.empty() ? "Ready" : probe.detail;
+	return verdict;
+}
+
 } // namespace
 
 NormalizedEndpoint ParseAndNormalizeEndpoint(const string &raw) {
@@ -410,7 +492,7 @@ const char *ClusterSelectionSourceToString(ClusterSelectionSource source) {
 LocalClusterManager::LocalClusterManager() {
 	const auto &core = CorePatchSet::Get();
 	local_core_build_id = core.source_id + ":" + core.core_patch_set_id;
-	local_execution_profile_id = ComputeSha256Hex("DUCKSKEIN_EXECUTION_PROFILE", local_core_build_id + "|protocol=1");
+	local_execution_profile_id = ExecutionProfile::CurrentLocal().ComputeProfileId();
 }
 
 string LocalClusterManager::NormalizeClusterKey(const string &name) {
@@ -421,12 +503,29 @@ string LocalClusterManager::NormalizeClusterKey(const string &name) {
 	return StringUtil::Lower(name);
 }
 
-string LocalClusterManager::GenerateSessionIdLocked() {
+string LocalClusterManager::ComputeSecurityFingerprint(const GlobalWorkerSettings &settings) {
+	return (settings.insecure_plaintext ? string("1") : string("0")) + "|" +
+	       std::to_string(settings.tls_cert_path.size()) + ":" + settings.tls_cert_path + "|" +
+	       std::to_string(settings.tls_key_path.size()) + ":" + settings.tls_key_path + "|" +
+	       std::to_string(settings.tls_ca_path.size()) + ":" + settings.tls_ca_path;
+}
+
+string LocalClusterManager::GenerateSessionIdLocked(const string &endpoint_canonical) {
 	session_counter++;
-	const string seed = local_endpoint.canonical + "|" + std::to_string(session_counter) + "|" +
+	const string seed = endpoint_canonical + "|" + std::to_string(session_counter) + "|" +
 	                    std::to_string(Timestamp::GetCurrentTimestamp().value);
 	const string digest = ComputeSha256Hex("DUCKSKEIN_WORKER_SESSION", seed);
 	return "ws-" + std::to_string(session_counter) + "-" + digest.substr(0, 12);
+}
+
+LocalClusterManager::LocalWorkerSnapshot LocalClusterManager::SnapshotLocalWorkerLocked() const {
+	LocalWorkerSnapshot snap;
+	snap.has_local_endpoint = has_local_endpoint;
+	snap.local_endpoint_canonical = has_local_endpoint ? local_endpoint.canonical : string();
+	snap.worker_state = worker_state;
+	snap.worker_session_id = worker_session_id;
+	snap.active_query_count = active_query_count;
+	return snap;
 }
 
 LocalClusterManager::~LocalClusterManager() {
@@ -460,6 +559,23 @@ void LocalClusterManager::SetProbeCacheTtlMs(uint64_t ttl_ms) {
 void LocalClusterManager::ClearHealthCache() {
 	lock_guard<mutex> guard(lock);
 	health_cache.clear();
+	health_cache_generation++;
+}
+
+uint64_t LocalClusterManager::TryAcquireActiveWorkerQuery() {
+	lock_guard<mutex> guard(lock);
+	if (worker_state != WorkerServiceState::READY) {
+		return 0;
+	}
+	active_query_count++;
+	return worker_generation;
+}
+
+void LocalClusterManager::ReleaseActiveWorkerQuery(uint64_t generation) {
+	if (generation == 0) {
+		return;
+	}
+	ReleaseActiveWorkerQueryInternal(generation, /*check_generation=*/true);
 }
 
 void LocalClusterManager::AcquireActiveWorkerQuery() {
@@ -468,17 +584,29 @@ void LocalClusterManager::AcquireActiveWorkerQuery() {
 }
 
 void LocalClusterManager::ReleaseActiveWorkerQuery() {
+	ReleaseActiveWorkerQueryInternal(0, /*check_generation=*/false);
+}
+
+void LocalClusterManager::ReleaseActiveWorkerQueryInternal(uint64_t generation, bool check_generation) {
 	worker_service_stop_fn_t stop_copy;
 	{
 		lock_guard<mutex> guard(lock);
+		if (check_generation && generation != worker_generation) {
+			return;
+		}
 		if (active_query_count > 0) {
 			active_query_count--;
 		}
 		if (active_query_count == 0 && worker_state == WorkerServiceState::DRAINING) {
-			worker_state = WorkerServiceState::STOPPED;
-			worker_session_id.clear();
-			// Defer service_stop_hook to an active StopWorker waiter so a Worker RPC thread does not race or self-join.
+			// When a StopWorker waiter is active, leave state as DRAINING and wake it so the waiter owns
+			// the STOPPED transition and service_stop_hook invocation on its own thread (no RPC self-join).
 			if (active_drain_waiters == 0) {
+				worker_state = WorkerServiceState::STOPPED;
+				worker_session_id.clear();
+				if (has_local_endpoint) {
+					health_cache.erase(local_endpoint.canonical);
+					health_cache_generation++;
+				}
 				stop_copy = service_stop_hook;
 			}
 			drain_cv.notify_all();
@@ -497,87 +625,144 @@ WorkerServiceStatus LocalClusterManager::GetWorkerStatus() const {
 	status.active_query_count = active_query_count;
 	status.worker_session_id = worker_session_id;
 	status.tls_mode = active_tls_mode;
-	status.message = WorkerServiceStateToString(worker_state);
-	return status;
-}
-
-WorkerServiceStatus LocalClusterManager::StartWorkerLocked(const string &endpoint_opt,
-                                                           const GlobalWorkerSettings &settings) {
-	if (worker_state == WorkerServiceState::DRAINING) {
-		ThrowDuckSkeinError(DuckSkeinErrorClass::ROLE_ACTIVATION_FAILED, "ROLE_BUSY",
-		                    "Local Worker service is currently draining active queries; retry after drain finishes");
-	}
-
-	const string raw_endpoint = !endpoint_opt.empty()
-	                                ? endpoint_opt
-	                                : (has_local_endpoint ? local_endpoint.canonical : string(DEFAULT_LOCAL_ENDPOINT));
-	const NormalizedEndpoint requested = ParseAndNormalizeEndpoint(raw_endpoint);
-
-	if (worker_state == WorkerServiceState::READY) {
-		if (requested.canonical == local_endpoint.canonical) {
-			WorkerServiceStatus status;
-			status.worker_state = WorkerServiceState::READY;
-			status.endpoint = local_endpoint.canonical;
-			status.active_query_count = active_query_count;
-			status.message = "Local Worker service already running";
-			status.worker_session_id = worker_session_id;
-			status.tls_mode = active_tls_mode;
-			return status;
-		}
-		if (!clusters.empty()) {
-			ThrowDuckSkeinError(DuckSkeinErrorClass::ROLE_ACTIVATION_FAILED, "NODE_ENDPOINT_ALREADY_BOUND",
-			                    "Cannot change local Worker endpoint from '" + local_endpoint.canonical + "' to '" +
-			                        requested.canonical + "' while local clusters reference the bound endpoint");
-		}
-		ThrowDuckSkeinError(DuckSkeinErrorClass::ROLE_ACTIVATION_FAILED, "ROLE_ALREADY_ACTIVE",
-		                    "Local Worker service is already active on '" + local_endpoint.canonical +
-		                        "'; stop it before starting on '" + requested.canonical + "'");
-	}
-
-	if (!clusters.empty() && has_local_endpoint && requested.canonical != local_endpoint.canonical) {
-		ThrowDuckSkeinError(DuckSkeinErrorClass::ROLE_ACTIVATION_FAILED, "NODE_ENDPOINT_ALREADY_BOUND",
-		                    "Cannot rebind local Worker endpoint to '" + requested.canonical +
-		                        "' while local clusters still reference '" + local_endpoint.canonical + "'");
-	}
-
-	const TlsMode tls_mode = ValidateTransportSecurity(requested, settings, /*is_listener=*/true);
-	const string new_session_id = GenerateSessionIdLocked();
-	if (service_start_hook) {
-		service_start_hook(requested, settings, tls_mode, new_session_id);
-	}
-
-	local_endpoint = requested;
-	has_local_endpoint = true;
-	active_tls_mode = tls_mode;
-	worker_state = WorkerServiceState::READY;
-	worker_session_id = new_session_id;
-
-	CachedWorkerHealth local_health;
-	local_health.status = WorkerAvailability::AVAILABLE;
-	local_health.checked_at = Timestamp::GetCurrentTimestamp();
-	local_health.observed_monotonic = std::chrono::steady_clock::now();
-	local_health.worker_session_id = worker_session_id;
-	local_health.execution_profile_id = local_execution_profile_id;
-	local_health.active_query_count = active_query_count;
-	health_cache[local_endpoint.canonical] = std::move(local_health);
-
-	WorkerServiceStatus status;
-	status.worker_state = worker_state;
-	status.endpoint = local_endpoint.canonical;
-	status.active_query_count = active_query_count;
-	status.message = "Local Worker service started (" + string(TlsModeToString(tls_mode)) + ")";
-	status.worker_session_id = worker_session_id;
-	status.tls_mode = tls_mode;
+	status.message = (worker_state == WorkerServiceState::STARTING && stop_requested_while_starting)
+	                     ? "Local Worker service stopping after startup"
+	                     : WorkerServiceStateToString(worker_state);
 	return status;
 }
 
 WorkerServiceStatus LocalClusterManager::StartWorker(const string &endpoint_opt, const GlobalWorkerSettings &settings) {
-	lock_guard<mutex> guard(lock);
-	return StartWorkerLocked(endpoint_opt, settings);
+	worker_service_start_fn_t start_hook_copy;
+	NormalizedEndpoint requested;
+	TlsMode tls_mode = TlsMode::PLAINTEXT_LOOPBACK;
+	string new_session_id;
+	{
+		lock_guard<mutex> guard(lock);
+		if (worker_state == WorkerServiceState::DRAINING) {
+			ThrowDuckSkeinError(
+			    DuckSkeinErrorClass::ROLE_ACTIVATION_FAILED, "ROLE_BUSY",
+			    "Local Worker service is currently draining active queries; retry after drain finishes");
+		}
+		if (worker_state == WorkerServiceState::STARTING) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::ROLE_ACTIVATION_FAILED, "ROLE_BUSY",
+			                    "Local Worker service is currently starting; retry after startup finishes");
+		}
+
+		const string raw_endpoint =
+		    !endpoint_opt.empty() ? endpoint_opt
+		                          : (has_local_endpoint ? local_endpoint.canonical : string(DEFAULT_LOCAL_ENDPOINT));
+		requested = ParseAndNormalizeEndpoint(raw_endpoint);
+
+		if (worker_state == WorkerServiceState::READY) {
+			if (requested.canonical == local_endpoint.canonical) {
+				WorkerServiceStatus status;
+				status.worker_state = WorkerServiceState::READY;
+				status.endpoint = local_endpoint.canonical;
+				status.active_query_count = active_query_count;
+				status.message = "Local Worker service already running";
+				status.worker_session_id = worker_session_id;
+				status.tls_mode = active_tls_mode;
+				return status;
+			}
+			if (!clusters.empty()) {
+				ThrowDuckSkeinError(DuckSkeinErrorClass::ROLE_ACTIVATION_FAILED, "NODE_ENDPOINT_ALREADY_BOUND",
+				                    "Cannot change local Worker endpoint from '" + local_endpoint.canonical + "' to '" +
+				                        requested.canonical + "' while local clusters reference the bound endpoint");
+			}
+			ThrowDuckSkeinError(DuckSkeinErrorClass::ROLE_ACTIVATION_FAILED, "ROLE_ALREADY_ACTIVE",
+			                    "Local Worker service is already active on '" + local_endpoint.canonical +
+			                        "'; stop it before starting on '" + requested.canonical + "'");
+		}
+
+		if (!clusters.empty() && has_local_endpoint && requested.canonical != local_endpoint.canonical) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::ROLE_ACTIVATION_FAILED, "NODE_ENDPOINT_ALREADY_BOUND",
+			                    "Cannot rebind local Worker endpoint to '" + requested.canonical +
+			                        "' while local clusters still reference '" + local_endpoint.canonical + "'");
+		}
+
+		tls_mode = ValidateTransportSecurity(requested, settings, /*is_listener=*/true);
+		new_session_id = GenerateSessionIdLocked(requested.canonical);
+		start_hook_copy = service_start_hook;
+		worker_state = WorkerServiceState::STARTING;
+		stop_requested_while_starting = false;
+	}
+
+	// Invoke listener startup outside `lock` to prevent AB-BA deadlocks with RPC handlers and retired stoppers.
+	if (start_hook_copy) {
+		try {
+			start_hook_copy(requested, settings, tls_mode, new_session_id);
+		} catch (...) {
+			lock_guard<mutex> guard(lock);
+			worker_state = WorkerServiceState::STOPPED;
+			stop_requested_while_starting = false;
+			drain_cv.notify_all();
+			throw;
+		}
+	}
+
+	worker_service_stop_fn_t rollback_stop_hook;
+	bool cancelled_by_stop = false;
+	WorkerServiceStatus status;
+	{
+		lock_guard<mutex> guard(lock);
+		if (stop_requested_while_starting) {
+			cancelled_by_stop = true;
+			rollback_stop_hook = service_stop_hook;
+		} else {
+			local_endpoint = requested;
+			has_local_endpoint = true;
+			active_tls_mode = tls_mode;
+			worker_state = WorkerServiceState::READY;
+			worker_generation++;
+			worker_session_id = new_session_id;
+
+			CachedWorkerHealth local_health;
+			local_health.status = WorkerAvailability::AVAILABLE;
+			local_health.checked_at = Timestamp::GetCurrentTimestamp();
+			local_health.observed_monotonic = std::chrono::steady_clock::now();
+			local_health.worker_session_id = worker_session_id;
+			local_health.execution_profile_id = local_execution_profile_id;
+			local_health.active_query_count = active_query_count;
+			local_health.security_fingerprint = ComputeSecurityFingerprint(settings);
+			health_cache[local_endpoint.canonical] = std::move(local_health);
+
+			status.worker_state = worker_state;
+			status.endpoint = local_endpoint.canonical;
+			status.active_query_count = active_query_count;
+			status.message = "Local Worker service started (" + string(TlsModeToString(tls_mode)) + ")";
+			status.worker_session_id = worker_session_id;
+			status.tls_mode = tls_mode;
+			drain_cv.notify_all();
+		}
+	}
+
+	if (cancelled_by_stop) {
+		struct FinishRollback {
+			LocalClusterManager &self;
+			~FinishRollback() {
+				lock_guard<mutex> guard(self.lock);
+				self.worker_state = WorkerServiceState::STOPPED;
+				self.stop_requested_while_starting = false;
+				self.worker_session_id.clear();
+				self.drain_cv.notify_all();
+			}
+		} finish_rollback {*this};
+		if (rollback_stop_hook) {
+			rollback_stop_hook();
+		}
+		ThrowDuckSkeinError(DuckSkeinErrorClass::ROLE_ACTIVATION_FAILED, "START_CANCELLED",
+		                    "Local Worker startup was cancelled by a concurrent stop request");
+	}
+	return status;
 }
 
 WorkerServiceStatus LocalClusterManager::StopWorker(bool drain, uint64_t wait_ms) {
+	const uint64_t clamped_wait_ms = std::min<uint64_t>(wait_ms, MAX_STOP_WORKER_WAIT_MS);
 	unique_lock<mutex> guard(lock);
+	if (worker_state == WorkerServiceState::STARTING) {
+		stop_requested_while_starting = true;
+		drain_cv.wait(guard, [this]() { return worker_state != WorkerServiceState::STARTING; });
+	}
 	if (worker_state == WorkerServiceState::STOPPED) {
 		WorkerServiceStatus status;
 		status.worker_state = WorkerServiceState::STOPPED;
@@ -588,40 +773,75 @@ WorkerServiceStatus LocalClusterManager::StopWorker(bool drain, uint64_t wait_ms
 		return status;
 	}
 
+	worker_service_stop_fn_t stop_copy;
+	WorkerServiceStatus status;
 	if (!drain) {
+		// Advance generation before clearing active_query_count so stale releases from prior queries are ignored.
+		worker_generation++;
 		active_query_count = 0;
 		worker_state = WorkerServiceState::STOPPED;
 		worker_session_id.clear();
+		if (has_local_endpoint) {
+			health_cache.erase(local_endpoint.canonical);
+			health_cache_generation++;
+		}
+		stop_copy = service_stop_hook;
 		drain_cv.notify_all();
+
+		status.worker_state = WorkerServiceState::STOPPED;
+		status.endpoint = has_local_endpoint ? local_endpoint.canonical : string();
+		status.active_query_count = 0;
+		status.tls_mode = active_tls_mode;
+		status.message = "Local Worker service stopped";
 	} else {
+		const uint64_t drain_gen = worker_generation;
 		worker_state = WorkerServiceState::DRAINING;
-		if (active_query_count > 0 && wait_ms > 0) {
+		if (has_local_endpoint) {
+			health_cache.erase(local_endpoint.canonical);
+			health_cache_generation++;
+		}
+		if (active_query_count > 0 && clamped_wait_ms > 0) {
 			active_drain_waiters++;
-			drain_cv.wait_for(guard, std::chrono::milliseconds(wait_ms), [this]() { return active_query_count == 0; });
+			drain_cv.wait_for(guard, std::chrono::milliseconds(static_cast<int64_t>(clamped_wait_ms)),
+			                  [this, drain_gen]() {
+				                  return active_query_count == 0 || worker_state != WorkerServiceState::DRAINING ||
+				                         worker_generation != drain_gen;
+			                  });
 			active_drain_waiters--;
 		}
-		if (active_query_count == 0) {
+		// Only transition and invoke stop hook for the exact draining generation so a stale waiter cannot
+		// terminate a newly restarted Worker.
+		if (worker_state == WorkerServiceState::DRAINING && worker_generation == drain_gen && active_query_count == 0) {
 			worker_state = WorkerServiceState::STOPPED;
 			worker_session_id.clear();
+			if (has_local_endpoint) {
+				health_cache.erase(local_endpoint.canonical);
+				health_cache_generation++;
+			}
+			stop_copy = service_stop_hook;
+			drain_cv.notify_all();
+
+			status.worker_state = WorkerServiceState::STOPPED;
+			status.endpoint = has_local_endpoint ? local_endpoint.canonical : string();
+			status.active_query_count = 0;
+			status.tls_mode = active_tls_mode;
+			status.message = "Local Worker service stopped";
+		} else if (worker_state == WorkerServiceState::DRAINING && worker_generation == drain_gen) {
+			status.worker_state = WorkerServiceState::DRAINING;
+			status.endpoint = has_local_endpoint ? local_endpoint.canonical : string();
+			status.active_query_count = active_query_count;
+			status.worker_session_id = worker_session_id;
+			status.tls_mode = active_tls_mode;
+			status.message = "Local Worker service draining active queries";
+		} else {
+			status.worker_state = WorkerServiceState::STOPPED;
+			status.endpoint = has_local_endpoint ? local_endpoint.canonical : string();
+			status.active_query_count = 0;
+			status.tls_mode = active_tls_mode;
+			status.message = "Local Worker service stopped";
 		}
 	}
 
-	if (has_local_endpoint) {
-		health_cache.erase(local_endpoint.canonical);
-	}
-
-	WorkerServiceStatus status;
-	status.worker_state = worker_state;
-	status.endpoint = has_local_endpoint ? local_endpoint.canonical : string();
-	status.active_query_count = active_query_count;
-	status.worker_session_id = worker_session_id;
-	status.tls_mode = active_tls_mode;
-	status.message = (worker_state == WorkerServiceState::DRAINING) ? "Local Worker service draining active queries"
-	                                                                : "Local Worker service stopped";
-	worker_service_stop_fn_t stop_copy;
-	if (worker_state == WorkerServiceState::STOPPED) {
-		stop_copy = service_stop_hook;
-	}
 	guard.unlock();
 	if (stop_copy) {
 		stop_copy();
@@ -637,14 +857,36 @@ ClusterMutationResult LocalClusterManager::CreateCluster(const string &name, con
 	}
 	const string key = NormalizeClusterKey(name);
 
+	bool need_start = false;
+	{
+		lock_guard<mutex> guard(lock);
+		if (clusters.find(key) != clusters.end()) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::CLUSTER_ALREADY_EXISTS, "",
+			                    "Cluster '" + name + "' already exists on this Coordinator");
+		}
+		if (worker_state == WorkerServiceState::READY && has_local_endpoint) {
+			ClusterRecord record;
+			record.name = name;
+			record.local_endpoint = local_endpoint.canonical;
+			record.endpoints.push_back(local_endpoint.canonical);
+			clusters.emplace(key, std::move(record));
+			return ClusterMutationResult {name, local_endpoint.canonical, 1ULL, "CREATE_CLUSTER"};
+		}
+		need_start = true;
+	}
+
+	if (need_start) {
+		(void)StartWorker("", settings);
+	}
+
 	lock_guard<mutex> guard(lock);
 	if (clusters.find(key) != clusters.end()) {
 		ThrowDuckSkeinError(DuckSkeinErrorClass::CLUSTER_ALREADY_EXISTS, "",
 		                    "Cluster '" + name + "' already exists on this Coordinator");
 	}
-
-	if (worker_state != WorkerServiceState::READY) {
-		StartWorkerLocked("", settings);
+	if (worker_state != WorkerServiceState::READY || !has_local_endpoint) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::ROLE_ACTIVATION_FAILED, "WORKER_STOPPED_CONCURRENTLY",
+		                    "Local Worker service stopped concurrently before cluster '" + name + "' could be created");
 	}
 
 	ClusterRecord record;
@@ -656,29 +898,31 @@ ClusterMutationResult LocalClusterManager::CreateCluster(const string &name, con
 	return ClusterMutationResult {name, local_endpoint.canonical, 1ULL, "CREATE_CLUSTER"};
 }
 
-WorkerProbeResult LocalClusterManager::ProbeEndpointLocked(const NormalizedEndpoint &endpoint,
-                                                           const GlobalWorkerSettings &settings) const {
-	if (has_local_endpoint && endpoint.canonical == local_endpoint.canonical) {
+WorkerProbeResult LocalClusterManager::ProbeEndpointUnlocked(const NormalizedEndpoint &endpoint,
+                                                             const GlobalWorkerSettings &settings,
+                                                             const LocalWorkerSnapshot &local_snap,
+                                                             const worker_probe_fn_t &probe_fn) const {
+	if (local_snap.has_local_endpoint && endpoint.canonical == local_snap.local_endpoint_canonical) {
 		WorkerProbeResult res;
-		if (worker_state == WorkerServiceState::READY) {
+		if (local_snap.worker_state == WorkerServiceState::READY) {
 			res.reachable = true;
-			res.advertised_endpoint = local_endpoint.canonical;
-			res.worker_session_id = worker_session_id;
+			res.advertised_endpoint = local_snap.local_endpoint_canonical;
+			res.worker_session_id = local_snap.worker_session_id;
 			res.protocol_version = "1";
 			res.core_build_id = local_core_build_id;
 			res.execution_profile_id = local_execution_profile_id;
-			res.active_query_count = active_query_count;
+			res.active_query_count = local_snap.active_query_count;
 			res.rtt_ms = 0.05;
 			res.catalog_parity = true;
 			res.detail = "Local Worker ready";
 		} else {
 			res.reachable = false;
-			res.detail = string("Local Worker service state is ") + WorkerServiceStateToString(worker_state);
+			res.detail = string("Local Worker service state is ") + WorkerServiceStateToString(local_snap.worker_state);
 		}
 		return res;
 	}
-	if (custom_probe_fn) {
-		return custom_probe_fn(endpoint, settings);
+	if (probe_fn) {
+		return probe_fn(endpoint, settings);
 	}
 	WorkerProbeResult unreachable;
 	unreachable.reachable = false;
@@ -687,48 +931,31 @@ WorkerProbeResult LocalClusterManager::ProbeEndpointLocked(const NormalizedEndpo
 }
 
 LocalClusterManager::CachedWorkerHealth
-LocalClusterManager::EvaluateAndCacheProbeLocked(const NormalizedEndpoint &endpoint,
-                                                 const GlobalWorkerSettings &settings) {
+LocalClusterManager::EvaluateProbeUnlocked(const NormalizedEndpoint &endpoint, const GlobalWorkerSettings &settings,
+                                           const string &security_fingerprint, const LocalWorkerSnapshot &local_snap,
+                                           const worker_probe_fn_t &probe_fn) const {
 	CachedWorkerHealth entry;
 	entry.checked_at = Timestamp::GetCurrentTimestamp();
 	entry.observed_monotonic = std::chrono::steady_clock::now();
+	entry.security_fingerprint = security_fingerprint;
 
 	try {
 		ValidateTransportSecurity(endpoint, settings, /*is_listener=*/false);
 	} catch (const std::exception &ex) {
 		entry.status = WorkerAvailability::UNAVAILABLE;
 		entry.reason = ex.what();
-		health_cache[endpoint.canonical] = entry;
 		return entry;
 	}
 
-	const WorkerProbeResult probe = ProbeEndpointLocked(endpoint, settings);
-	if (!probe.reachable) {
+	const WorkerProbeResult probe = ProbeEndpointUnlocked(endpoint, settings, local_snap, probe_fn);
+	const ProbeCompatVerdict verdict =
+	    EvaluateProbeCompatibility(endpoint, probe, local_core_build_id, local_execution_profile_id);
+	if (verdict.code != ProbeCompatCode::OK) {
 		entry.status = WorkerAvailability::UNAVAILABLE;
-		entry.reason = probe.detail.empty() ? "UNREACHABLE" : probe.detail;
-		health_cache[endpoint.canonical] = entry;
-		return entry;
-	}
-
-	string normalized_advertised;
-	try {
-		normalized_advertised = ParseAndNormalizeEndpoint(probe.advertised_endpoint).canonical;
-	} catch (const std::exception &) {
-		normalized_advertised.clear();
-	}
-	if (normalized_advertised != endpoint.canonical) {
-		entry.status = WorkerAvailability::UNAVAILABLE;
-		entry.reason =
-		    "ENDPOINT_MISMATCH: advertised '" + probe.advertised_endpoint + "', expected '" + endpoint.canonical + "'";
-		health_cache[endpoint.canonical] = entry;
-		return entry;
-	}
-
-	if (probe.execution_profile_id != local_execution_profile_id) {
-		entry.status = WorkerAvailability::UNAVAILABLE;
-		entry.reason = "EXECUTION_PROFILE_MISMATCH";
-		entry.execution_profile_id = probe.execution_profile_id;
-		health_cache[endpoint.canonical] = entry;
+		entry.reason = verdict.reason;
+		if (verdict.code == ProbeCompatCode::EXECUTION_PROFILE_MISMATCH) {
+			entry.execution_profile_id = probe.execution_profile_id;
+		}
 		return entry;
 	}
 
@@ -737,7 +964,6 @@ LocalClusterManager::EvaluateAndCacheProbeLocked(const NormalizedEndpoint &endpo
 	entry.worker_session_id = probe.worker_session_id;
 	entry.execution_profile_id = probe.execution_profile_id;
 	entry.active_query_count = probe.active_query_count;
-	health_cache[endpoint.canonical] = entry;
 	return entry;
 }
 
@@ -750,6 +976,68 @@ ClusterMutationResult LocalClusterManager::AddWorker(const string &cluster_name,
 	}
 	const string key = NormalizeClusterKey(cluster_name);
 	const NormalizedEndpoint endpoint = ParseAndNormalizeEndpoint(raw_endpoint);
+
+	LocalWorkerSnapshot local_snap;
+	worker_probe_fn_t probe_fn;
+	uint64_t cache_gen = 0;
+	{
+		lock_guard<mutex> guard(lock);
+		auto cluster_it = clusters.find(key);
+		if (cluster_it == clusters.end()) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::CLUSTER_NOT_FOUND, "",
+			                    "Cluster '" + cluster_name + "' does not exist on this Coordinator");
+		}
+		const auto &cluster = cluster_it->second;
+		for (const auto &existing : cluster.endpoints) {
+			if (existing == endpoint.canonical) {
+				ThrowDuckSkeinError(DuckSkeinErrorClass::WORKER_ALREADY_EXISTS, "",
+				                    "Worker '" + endpoint.canonical + "' already exists in cluster '" + cluster.name +
+				                        "'");
+			}
+		}
+		local_snap = SnapshotLocalWorkerLocked();
+		probe_fn = custom_probe_fn;
+		cache_gen = health_cache_generation;
+	}
+
+	// Run transport validation and remote Hello probe outside `lock` to avoid 2-node mutual probe deadlocks.
+	ValidateTransportSecurity(endpoint, settings, /*is_listener=*/false);
+	const WorkerProbeResult probe = ProbeEndpointUnlocked(endpoint, settings, local_snap, probe_fn);
+	const ProbeCompatVerdict verdict =
+	    EvaluateProbeCompatibility(endpoint, probe, local_core_build_id, local_execution_profile_id);
+	switch (verdict.code) {
+	case ProbeCompatCode::UNREACHABLE:
+		ThrowDuckSkeinError(DuckSkeinErrorClass::WORKER_UNAVAILABLE, "PROBE_FAILED",
+		                    "Probe failed for Worker '" + endpoint.canonical + "': " + probe.detail);
+	case ProbeCompatCode::ENDPOINT_MISMATCH:
+		ThrowDuckSkeinError(DuckSkeinErrorClass::WORKER_UNAVAILABLE, "ENDPOINT_MISMATCH",
+		                    "Worker at '" + endpoint.canonical + "' advertised mismatched endpoint '" +
+		                        probe.advertised_endpoint + "'");
+	case ProbeCompatCode::PROTOCOL_MISMATCH:
+		ThrowDuckSkeinError(DuckSkeinErrorClass::EXECUTION_PROFILE_MISMATCH, "PROTOCOL_MISMATCH",
+		                    "Worker '" + endpoint.canonical + "' " + verdict.detail);
+	case ProbeCompatCode::BUILD_MISMATCH:
+		ThrowDuckSkeinError(DuckSkeinErrorClass::EXECUTION_PROFILE_MISMATCH, "BUILD_MISMATCH",
+		                    "Worker '" + endpoint.canonical + "' " + verdict.detail);
+	case ProbeCompatCode::EXECUTION_PROFILE_MISMATCH:
+		ThrowDuckSkeinError(DuckSkeinErrorClass::EXECUTION_PROFILE_MISMATCH, "EXECUTION_PROFILE_MISMATCH",
+		                    "Worker '" + endpoint.canonical + "' execution_profile_id '" + probe.execution_profile_id +
+		                        "' does not match Coordinator profile '" + local_execution_profile_id + "'");
+	case ProbeCompatCode::CATALOG_MISMATCH:
+		ThrowDuckSkeinError(DuckSkeinErrorClass::EXECUTION_PROFILE_MISMATCH, "CATALOG_MISMATCH",
+		                    "Worker '" + endpoint.canonical + "' " + verdict.detail);
+	case ProbeCompatCode::OK:
+		break;
+	}
+
+	CachedWorkerHealth health;
+	health.status = WorkerAvailability::AVAILABLE;
+	health.checked_at = Timestamp::GetCurrentTimestamp();
+	health.observed_monotonic = std::chrono::steady_clock::now();
+	health.worker_session_id = probe.worker_session_id;
+	health.execution_profile_id = probe.execution_profile_id;
+	health.active_query_count = probe.active_query_count;
+	health.security_fingerprint = ComputeSecurityFingerprint(settings);
 
 	lock_guard<mutex> guard(lock);
 	auto cluster_it = clusters.find(key);
@@ -764,43 +1052,10 @@ ClusterMutationResult LocalClusterManager::AddWorker(const string &cluster_name,
 			                    "Worker '" + endpoint.canonical + "' already exists in cluster '" + cluster.name + "'");
 		}
 	}
-
-	ValidateTransportSecurity(endpoint, settings, /*is_listener=*/false);
-
-	const WorkerProbeResult probe = ProbeEndpointLocked(endpoint, settings);
-	if (!probe.reachable) {
-		ThrowDuckSkeinError(DuckSkeinErrorClass::WORKER_UNAVAILABLE, "PROBE_FAILED",
-		                    "Probe failed for Worker '" + endpoint.canonical + "': " + probe.detail);
-	}
-
-	string normalized_advertised;
-	try {
-		normalized_advertised = ParseAndNormalizeEndpoint(probe.advertised_endpoint).canonical;
-	} catch (const std::exception &) {
-		normalized_advertised.clear();
-	}
-	if (normalized_advertised != endpoint.canonical) {
-		ThrowDuckSkeinError(DuckSkeinErrorClass::WORKER_UNAVAILABLE, "ENDPOINT_MISMATCH",
-		                    "Worker at '" + endpoint.canonical + "' advertised mismatched endpoint '" +
-		                        probe.advertised_endpoint + "'");
-	}
-
-	if (probe.execution_profile_id != local_execution_profile_id) {
-		ThrowDuckSkeinError(DuckSkeinErrorClass::EXECUTION_PROFILE_MISMATCH, "PROFILE_MISMATCH",
-		                    "Worker '" + endpoint.canonical + "' execution_profile_id '" + probe.execution_profile_id +
-		                        "' does not match Coordinator profile '" + local_execution_profile_id + "'");
-	}
-
 	cluster.endpoints.push_back(endpoint.canonical);
-
-	CachedWorkerHealth health;
-	health.status = WorkerAvailability::AVAILABLE;
-	health.checked_at = Timestamp::GetCurrentTimestamp();
-	health.observed_monotonic = std::chrono::steady_clock::now();
-	health.worker_session_id = probe.worker_session_id;
-	health.execution_profile_id = probe.execution_profile_id;
-	health.active_query_count = probe.active_query_count;
-	health_cache[endpoint.canonical] = std::move(health);
+	if (health_cache_generation == cache_gen) {
+		health_cache[endpoint.canonical] = std::move(health);
+	}
 
 	return ClusterMutationResult {cluster.name, endpoint.canonical, static_cast<uint64_t>(cluster.endpoints.size()),
 	                              "ADD_WORKER"};
@@ -864,62 +1119,102 @@ ClusterSelectionResult LocalClusterManager::SelectCluster(ExecutionMode mode, co
 		return result;
 	}
 
-	lock_guard<mutex> guard(lock);
-	const ClusterRecord *selected = nullptr;
+	const string sec_fp = ComputeSecurityFingerprint(settings);
+	string selected_local_endpoint;
+	vector<CachedWorkerHealth> resolved_health;
+	vector<idx_t> indices_to_probe;
+	LocalWorkerSnapshot local_snap;
+	worker_probe_fn_t probe_fn;
+	uint64_t cache_gen = 0;
 
-	if (!explicit_cluster.empty()) {
-		const string key = NormalizeClusterKey(explicit_cluster);
-		auto it = clusters.find(key);
-		if (it == clusters.end()) {
-			ThrowDuckSkeinError(DuckSkeinErrorClass::CLUSTER_NOT_FOUND, "",
-			                    "Selected cluster '" + explicit_cluster + "' does not exist on this Coordinator");
+	{
+		lock_guard<mutex> guard(lock);
+		const ClusterRecord *selected = nullptr;
+
+		if (!explicit_cluster.empty()) {
+			const string key = NormalizeClusterKey(explicit_cluster);
+			auto it = clusters.find(key);
+			if (it == clusters.end()) {
+				ThrowDuckSkeinError(DuckSkeinErrorClass::CLUSTER_NOT_FOUND, "",
+				                    "Selected cluster '" + explicit_cluster + "' does not exist on this Coordinator");
+			}
+			selected = &it->second;
+			result.selection_source = ClusterSelectionSource::EXPLICIT;
+		} else if (clusters.size() == 1) {
+			selected = &clusters.begin()->second;
+			result.selection_source = ClusterSelectionSource::INFERRED_UNIQUE;
+		} else if (clusters.size() > 1) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::CLUSTER_AMBIGUOUS, "",
+			                    "Multiple local clusters exist; set duckskein_cluster explicitly");
+		} else {
+			if (mode == ExecutionMode::FORCE) {
+				ThrowDuckSkeinError(DuckSkeinErrorClass::CLUSTER_REQUIRED, "",
+				                    "duckskein_execution = 'force' requires a configured cluster on this Coordinator");
+			}
+			result.selection_source = ClusterSelectionSource::NATIVE_LOCAL;
+			return result;
 		}
-		selected = &it->second;
-		result.selection_source = ClusterSelectionSource::EXPLICIT;
-	} else if (clusters.size() == 1) {
-		selected = &clusters.begin()->second;
-		result.selection_source = ClusterSelectionSource::INFERRED_UNIQUE;
-	} else if (clusters.size() > 1) {
-		ThrowDuckSkeinError(DuckSkeinErrorClass::CLUSTER_AMBIGUOUS, "",
-		                    "Multiple local clusters exist; set duckskein_cluster explicitly");
-	} else {
-		if (mode == ExecutionMode::FORCE) {
-			ThrowDuckSkeinError(DuckSkeinErrorClass::CLUSTER_REQUIRED, "",
-			                    "duckskein_execution = 'force' requires a configured cluster on this Coordinator");
-		}
-		result.selection_source = ClusterSelectionSource::NATIVE_LOCAL;
-		return result;
-	}
 
-	result.cluster_name = selected->name;
-	result.configured_endpoints = selected->endpoints;
+		result.cluster_name = selected->name;
+		result.configured_endpoints = selected->endpoints;
+		selected_local_endpoint = selected->local_endpoint;
+		resolved_health.resize(result.configured_endpoints.size());
 
-	const auto now = std::chrono::steady_clock::now();
-	for (const auto &ep_str : selected->endpoints) {
-		const NormalizedEndpoint ep = ParseAndNormalizeEndpoint(ep_str);
-		CachedWorkerHealth health;
-		bool have_fresh = false;
-		auto cache_it = health_cache.find(ep_str);
-		if (cache_it != health_cache.end() && !refresh_probes) {
-			const auto age_ms =
-			    std::chrono::duration_cast<std::chrono::milliseconds>(now - cache_it->second.observed_monotonic)
-			        .count();
-			if (age_ms >= 0 && static_cast<uint64_t>(age_ms) <= probe_cache_ttl_ms) {
-				health = cache_it->second;
-				have_fresh = true;
+		const auto now = std::chrono::steady_clock::now();
+		for (idx_t i = 0; i < result.configured_endpoints.size(); i++) {
+			const auto &ep_str = result.configured_endpoints[i];
+			auto cache_it = health_cache.find(ep_str);
+			bool have_fresh = false;
+			if (cache_it != health_cache.end() && !refresh_probes && cache_it->second.security_fingerprint == sec_fp) {
+				const auto age_ms =
+				    std::chrono::duration_cast<std::chrono::milliseconds>(now - cache_it->second.observed_monotonic)
+				        .count();
+				if (age_ms >= 0 && static_cast<uint64_t>(age_ms) <= probe_cache_ttl_ms) {
+					resolved_health[i] = cache_it->second;
+					have_fresh = true;
+				}
+			}
+			if (!have_fresh) {
+				indices_to_probe.push_back(i);
 			}
 		}
-		if (!have_fresh) {
-			health = EvaluateAndCacheProbeLocked(ep, settings);
-		}
 
+		if (!indices_to_probe.empty()) {
+			local_snap = SnapshotLocalWorkerLocked();
+			probe_fn = custom_probe_fn;
+			cache_gen = health_cache_generation;
+		}
+	}
+
+	if (!indices_to_probe.empty()) {
+		for (idx_t idx : indices_to_probe) {
+			const NormalizedEndpoint ep = ParseAndNormalizeEndpoint(result.configured_endpoints[idx]);
+			resolved_health[idx] = EvaluateProbeUnlocked(ep, settings, sec_fp, local_snap, probe_fn);
+		}
+		lock_guard<mutex> guard(lock);
+		if (health_cache_generation == cache_gen) {
+			for (idx_t idx : indices_to_probe) {
+				const auto &ep_str = result.configured_endpoints[idx];
+				const auto &entry = resolved_health[idx];
+				auto existing = health_cache.find(ep_str);
+				if (existing == health_cache.end() || existing->second.security_fingerprint != sec_fp ||
+				    existing->second.observed_monotonic <= entry.observed_monotonic) {
+					health_cache[ep_str] = entry;
+				}
+			}
+		}
+	}
+
+	for (idx_t i = 0; i < result.configured_endpoints.size(); i++) {
+		const auto &ep_str = result.configured_endpoints[i];
+		const auto &health = resolved_health[i];
 		if (health.status == WorkerAvailability::AVAILABLE) {
 			WorkerCandidate cand;
 			cand.endpoint = ep_str;
 			cand.worker_session_id = health.worker_session_id;
 			cand.execution_profile_id = health.execution_profile_id;
 			cand.active_query_count = health.active_query_count;
-			cand.is_local = (ep_str == selected->local_endpoint);
+			cand.is_local = (ep_str == selected_local_endpoint);
 			result.available_workers.push_back(std::move(cand));
 		} else {
 			ExcludedWorkerInfo excluded;
@@ -932,7 +1227,7 @@ ClusterSelectionResult LocalClusterManager::SelectCluster(ExecutionMode mode, co
 
 	if (result.available_workers.empty()) {
 		ThrowDuckSkeinError(DuckSkeinErrorClass::NO_AVAILABLE_WORKERS, "",
-		                    "Cluster '" + selected->name + "' has no available compatible Workers");
+		                    "Cluster '" + result.cluster_name + "' has no available compatible Workers");
 	}
 	return result;
 }
@@ -974,27 +1269,49 @@ vector<ClusterSummaryRow> LocalClusterManager::ListClusters() const {
 	return rows;
 }
 
-vector<WorkerStatusRow> LocalClusterManager::ListWorkers(const string &cluster_name_opt,
-                                                         const GlobalWorkerSettings &settings, bool probe_if_missing) {
+ExplainClusterSnapshot LocalClusterManager::SnapshotClusterForExplain(const string &cluster_name_opt,
+                                                                      const GlobalWorkerSettings &settings) const {
+	ExplainClusterSnapshot snap;
+	const string sec_fp = ComputeSecurityFingerprint(settings);
+
 	lock_guard<mutex> guard(lock);
-	const ClusterRecord *cluster = ResolveClusterForReadLocked(cluster_name_opt);
-	if (!cluster) {
-		return {};
+	snap.has_any_clusters = !clusters.empty();
+	if (clusters.empty()) {
+		return snap;
 	}
 
-	vector<WorkerStatusRow> rows;
-	rows.reserve(cluster->endpoints.size());
-	const auto now = std::chrono::steady_clock::now();
+	const ClusterRecord *target = nullptr;
+	if (!cluster_name_opt.empty()) {
+		if (!IsAllWhitespace(cluster_name_opt)) {
+			auto it = clusters.find(StringUtil::Lower(cluster_name_opt));
+			if (it != clusters.end()) {
+				target = &it->second;
+			}
+		}
+	} else if (clusters.size() == 1) {
+		target = &clusters.begin()->second;
+	}
 
-	for (const auto &ep_str : cluster->endpoints) {
+	if (!target) {
+		return snap;
+	}
+
+	snap.resolved_cluster = true;
+	snap.summary.name = target->name;
+	snap.summary.worker_count = static_cast<uint64_t>(target->endpoints.size());
+	snap.summary.local_endpoint = target->local_endpoint;
+	snap.workers.reserve(target->endpoints.size());
+
+	const auto now = std::chrono::steady_clock::now();
+	for (const auto &ep_str : target->endpoints) {
 		WorkerStatusRow row;
-		row.cluster_name = cluster->name;
+		row.cluster_name = target->name;
 		row.endpoint = ep_str;
-		row.is_local = (ep_str == cluster->local_endpoint);
+		row.is_local = (ep_str == target->local_endpoint);
 
 		auto cache_it = health_cache.find(ep_str);
 		bool fresh = false;
-		if (cache_it != health_cache.end()) {
+		if (cache_it != health_cache.end() && cache_it->second.security_fingerprint == sec_fp) {
 			const auto age_ms =
 			    std::chrono::duration_cast<std::chrono::milliseconds>(now - cache_it->second.observed_monotonic)
 			        .count();
@@ -1010,8 +1327,90 @@ vector<WorkerStatusRow> LocalClusterManager::ListWorkers(const string &cluster_n
 			row.execution_profile_id = h.execution_profile_id;
 			row.active_query_count = h.active_query_count;
 			row.has_active_query_count = (h.status == WorkerAvailability::AVAILABLE);
-		} else if (probe_if_missing) {
-			const auto h = EvaluateAndCacheProbeLocked(ParseAndNormalizeEndpoint(ep_str), settings);
+		} else {
+			row.status = WorkerAvailability::UNKNOWN;
+			row.reason = "NOT_PROBED";
+			row.has_checked_at = false;
+			row.has_active_query_count = false;
+		}
+		snap.workers.push_back(std::move(row));
+	}
+	return snap;
+}
+
+vector<WorkerStatusRow> LocalClusterManager::ListWorkers(const string &cluster_name_opt,
+                                                         const GlobalWorkerSettings &settings, bool probe_if_missing) {
+	const string sec_fp = ComputeSecurityFingerprint(settings);
+	string cluster_name;
+	string local_ep;
+	vector<string> endpoints;
+	vector<WorkerStatusRow> rows;
+	vector<idx_t> indices_to_probe;
+	LocalWorkerSnapshot local_snap;
+	worker_probe_fn_t probe_fn;
+	uint64_t cache_gen = 0;
+
+	{
+		lock_guard<mutex> guard(lock);
+		const ClusterRecord *cluster = ResolveClusterForReadLocked(cluster_name_opt);
+		if (!cluster) {
+			return {};
+		}
+		cluster_name = cluster->name;
+		local_ep = cluster->local_endpoint;
+		endpoints = cluster->endpoints;
+		rows.resize(endpoints.size());
+
+		const auto now = std::chrono::steady_clock::now();
+		for (idx_t i = 0; i < endpoints.size(); i++) {
+			const auto &ep_str = endpoints[i];
+			auto &row = rows[i];
+			row.cluster_name = cluster_name;
+			row.endpoint = ep_str;
+			row.is_local = (ep_str == local_ep);
+
+			auto cache_it = health_cache.find(ep_str);
+			bool fresh = false;
+			if (cache_it != health_cache.end() && cache_it->second.security_fingerprint == sec_fp) {
+				const auto age_ms =
+				    std::chrono::duration_cast<std::chrono::milliseconds>(now - cache_it->second.observed_monotonic)
+				        .count();
+				fresh = (age_ms >= 0 && static_cast<uint64_t>(age_ms) <= probe_cache_ttl_ms);
+			}
+
+			if (fresh) {
+				const auto &h = cache_it->second;
+				row.status = h.status;
+				row.reason = h.reason;
+				row.checked_at = h.checked_at;
+				row.has_checked_at = true;
+				row.execution_profile_id = h.execution_profile_id;
+				row.active_query_count = h.active_query_count;
+				row.has_active_query_count = (h.status == WorkerAvailability::AVAILABLE);
+			} else if (probe_if_missing) {
+				indices_to_probe.push_back(i);
+			} else {
+				row.status = WorkerAvailability::UNKNOWN;
+				row.reason = "NOT_PROBED";
+				row.has_checked_at = false;
+				row.has_active_query_count = false;
+			}
+		}
+
+		if (!indices_to_probe.empty()) {
+			local_snap = SnapshotLocalWorkerLocked();
+			probe_fn = custom_probe_fn;
+			cache_gen = health_cache_generation;
+		}
+	}
+
+	if (!indices_to_probe.empty()) {
+		vector<CachedWorkerHealth> probed;
+		probed.reserve(indices_to_probe.size());
+		for (idx_t idx : indices_to_probe) {
+			const auto h = EvaluateProbeUnlocked(ParseAndNormalizeEndpoint(endpoints[idx]), settings, sec_fp,
+			                                     local_snap, probe_fn);
+			auto &row = rows[idx];
 			row.status = h.status;
 			row.reason = h.reason;
 			row.checked_at = h.checked_at;
@@ -1019,30 +1418,46 @@ vector<WorkerStatusRow> LocalClusterManager::ListWorkers(const string &cluster_n
 			row.execution_profile_id = h.execution_profile_id;
 			row.active_query_count = h.active_query_count;
 			row.has_active_query_count = (h.status == WorkerAvailability::AVAILABLE);
-		} else {
-			row.status = WorkerAvailability::UNKNOWN;
-			row.reason = "NOT_PROBED";
-			row.has_checked_at = false;
-			row.has_active_query_count = false;
+			probed.push_back(h);
 		}
-		rows.push_back(std::move(row));
+		lock_guard<mutex> guard(lock);
+		if (health_cache_generation == cache_gen) {
+			for (idx_t j = 0; j < indices_to_probe.size(); j++) {
+				const auto &ep_str = endpoints[indices_to_probe[j]];
+				const auto &entry = probed[j];
+				auto existing = health_cache.find(ep_str);
+				if (existing == health_cache.end() || existing->second.security_fingerprint != sec_fp ||
+				    existing->second.observed_monotonic <= entry.observed_monotonic) {
+					health_cache[ep_str] = entry;
+				}
+			}
+		}
 	}
+
 	return rows;
 }
 
 vector<ClusterCheckRow> LocalClusterManager::RunClusterCheck(const string &cluster_name_opt,
                                                              const GlobalWorkerSettings &settings) {
-	lock_guard<mutex> guard(lock);
-	const ClusterRecord *cluster = ResolveClusterForReadLocked(cluster_name_opt);
-	if (!cluster) {
-		return {};
+	vector<string> endpoints;
+	LocalWorkerSnapshot local_snap;
+	worker_probe_fn_t probe_fn;
+	{
+		lock_guard<mutex> guard(lock);
+		const ClusterRecord *cluster = ResolveClusterForReadLocked(cluster_name_opt);
+		if (!cluster) {
+			return {};
+		}
+		endpoints = cluster->endpoints;
+		local_snap = SnapshotLocalWorkerLocked();
+		probe_fn = custom_probe_fn;
 	}
 
 	vector<ClusterCheckRow> rows;
-	rows.reserve(cluster->endpoints.size());
+	rows.reserve(endpoints.size());
 
-	for (idx_t idx = 0; idx < cluster->endpoints.size(); idx++) {
-		const string &ep_str = cluster->endpoints[idx];
+	for (idx_t idx = 0; idx < endpoints.size(); idx++) {
+		const string &ep_str = endpoints[idx];
 		const NormalizedEndpoint ep = ParseAndNormalizeEndpoint(ep_str);
 
 		ClusterCheckRow row;
@@ -1063,42 +1478,40 @@ vector<ClusterCheckRow> LocalClusterManager::RunClusterCheck(const string &clust
 		}
 
 		row.tls_mode = TlsModeToString(tls_mode);
-		const WorkerProbeResult probe = ProbeEndpointLocked(ep, settings);
+		const WorkerProbeResult probe = ProbeEndpointUnlocked(ep, settings, local_snap, probe_fn);
 		row.protocol_version = probe.protocol_version;
 		row.core_build_id = probe.core_build_id;
 		row.rtt_ms = probe.rtt_ms;
 		row.catalog_parity = probe.catalog_parity;
 
-		if (!probe.reachable) {
+		const ProbeCompatVerdict verdict =
+		    EvaluateProbeCompatibility(ep, probe, local_core_build_id, local_execution_profile_id);
+		row.detail = verdict.detail;
+		switch (verdict.code) {
+		case ProbeCompatCode::UNREACHABLE:
 			row.status = "UNREACHABLE";
 			row.catalog_parity = false;
-			row.detail = probe.detail.empty() ? "Worker endpoint is unreachable" : probe.detail;
-		} else {
-			string normalized_advertised;
-			try {
-				normalized_advertised = ParseAndNormalizeEndpoint(probe.advertised_endpoint).canonical;
-			} catch (const std::exception &) {
-				normalized_advertised.clear();
-			}
-			if (normalized_advertised != ep_str) {
-				row.status = "ENDPOINT_MISMATCH";
-				row.catalog_parity = false;
-				row.detail = "Advertised endpoint '" + probe.advertised_endpoint + "' does not match '" + ep_str + "'";
-			} else if (probe.core_build_id != local_core_build_id) {
-				row.status = "BUILD_MISMATCH";
-				row.detail =
-				    "Core build mismatch: local='" + local_core_build_id + "', remote='" + probe.core_build_id + "'";
-			} else if (probe.execution_profile_id != local_execution_profile_id) {
-				row.status = "PROFILE_MISMATCH";
-				row.detail = "Execution profile mismatch: local='" + local_execution_profile_id + "', remote='" +
-				             probe.execution_profile_id + "'";
-			} else if (!probe.catalog_parity) {
-				row.status = "CATALOG_MISMATCH";
-				row.detail = probe.detail.empty() ? "Catalog or required extension parity check failed" : probe.detail;
-			} else {
-				row.status = "OK";
-				row.detail = probe.detail.empty() ? "Ready" : probe.detail;
-			}
+			break;
+		case ProbeCompatCode::ENDPOINT_MISMATCH:
+			row.status = "ENDPOINT_MISMATCH";
+			row.catalog_parity = false;
+			break;
+		case ProbeCompatCode::PROTOCOL_MISMATCH:
+			row.status = "PROTOCOL_MISMATCH";
+			break;
+		case ProbeCompatCode::BUILD_MISMATCH:
+			row.status = "BUILD_MISMATCH";
+			break;
+		case ProbeCompatCode::EXECUTION_PROFILE_MISMATCH:
+			row.status = "PROFILE_MISMATCH";
+			break;
+		case ProbeCompatCode::CATALOG_MISMATCH:
+			row.status = "CATALOG_MISMATCH";
+			row.catalog_parity = false;
+			break;
+		case ProbeCompatCode::OK:
+			row.status = "OK";
+			break;
 		}
 		rows.push_back(std::move(row));
 	}

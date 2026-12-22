@@ -15,7 +15,7 @@ Seam-Upstream: none
 Seam-Removal: upstream ProfilerExtension provides a physical plan finalization callback
 
 diff --git a/src/execution/physical_plan/plan_explain.cpp b/src/execution/physical_plan/plan_explain.cpp
-index 71ab0ea74c2..eda60f6f487 100644
+index 71ab0ea74c2..21214c9d786 100644
 --- a/src/execution/physical_plan/plan_explain.cpp
 +++ b/src/execution/physical_plan/plan_explain.cpp
 @@ -3,6 +3,7 @@
@@ -26,22 +26,33 @@ index 71ab0ea74c2..eda60f6f487 100644
  #include "duckdb/planner/operator/logical_explain.hpp"
  #include "duckdb/main/settings.hpp"
  #include "duckdb/common/enums/output_type.hpp"
-@@ -20,7 +21,18 @@ PhysicalOperator &PhysicalPlanGenerator::CreatePlan(LogicalExplain &op) {
+@@ -20,7 +21,29 @@ PhysicalOperator &PhysicalPlanGenerator::CreatePlan(LogicalExplain &op) {
  	if (!analyze && !single_plan) {
  		logical_plan_opt = op.children[0]->ToString(context, op.format);
  	}
-+	if (single_plan || analyze) {
-+		// Mirror PhysicalPlanGenerator::PlanInternal so single-plan EXPLAIN and EXPLAIN ANALYZE finalize
-+		// the child physical plan with the exact same estimated_cardinality as direct query execution,
-+		// without altering built-in multi-plan EXPLAIN output.
++	const bool has_finalization_callbacks = ProfilerExtension::HasPhysicalPlanFinalizationCallbacks(context);
++	string format_name;
++	bool sync_cardinality = false;
++	if (has_finalization_callbacks) {
++		format_name = op.format.ToString();
++		auto custom_extension = ProfilerExtension::Find(context, format_name);
++		sync_cardinality = custom_extension && custom_extension->create_renderer && (single_plan || analyze);
++	}
++	if (sync_cardinality) {
++		// Mirror PhysicalPlanGenerator::PlanInternal so custom single-plan EXPLAIN and EXPLAIN ANALYZE
++		// formats finalize the child physical plan with the exact same estimated_cardinality as direct
++		// query execution, without altering built-in EXPLAIN or EXPLAIN ANALYZE behavior.
 +		op.children[0]->estimated_cardinality = op.children[0]->EstimateCardinality(context);
 +	}
  	auto &plan = CreatePlan(*op.children[0]);
-+	if (single_plan || analyze) {
++	if (sync_cardinality) {
 +		plan.estimated_cardinality = op.children[0]->estimated_cardinality;
 +	}
-+	const auto kind = analyze ? PhysicalPlanFinalizationKind::EXPLAIN_ANALYZE : PhysicalPlanFinalizationKind::EXPLAIN;
-+	ProfilerExtension::NotifyPhysicalPlanFinalized(context, {*physical_plan, plan, kind, op.format.ToString()});
++	if (has_finalization_callbacks) {
++		const auto kind =
++		    analyze ? PhysicalPlanFinalizationKind::EXPLAIN_ANALYZE : PhysicalPlanFinalizationKind::EXPLAIN;
++		ProfilerExtension::NotifyPhysicalPlanFinalized(context, {*physical_plan, plan, kind, format_name});
++	}
  	if (analyze) {
  		auto &explain = Make<PhysicalExplainAnalyze>(op.types, op.format);
  		explain.children.push_back(plan);
@@ -73,7 +84,7 @@ index 722a324acc6..2ce8e03e106 100644
  }
  
 diff --git a/src/include/duckdb/main/extension_callback_manager.hpp b/src/include/duckdb/main/extension_callback_manager.hpp
-index 57da78701bf..af863bdc398 100644
+index 57da78701bf..8654be0d329 100644
 --- a/src/include/duckdb/main/extension_callback_manager.hpp
 +++ b/src/include/duckdb/main/extension_callback_manager.hpp
 @@ -8,6 +8,7 @@
@@ -92,28 +103,29 @@ index 57da78701bf..af863bdc398 100644
  
  template <class T>
  class ExtensionCallbackIteratorHelper;
-@@ -64,6 +66,7 @@ public:
+@@ -64,6 +66,8 @@ public:
  	optional_ptr<GrammarExtension> FindGrammarExtension(const string &name) const;
  	case_insensitive_map_t<shared_ptr<GrammarExtension>> GrammarExtensions() const;
  	optional_ptr<ProfilerExtension> FindProfilerExtension(const string &name) const;
++	bool HasPhysicalPlanFinalizationCallbacks() const;
 +	void NotifyPhysicalPlanFinalized(ClientContext &context, const PhysicalPlanFinalizedInfo &info) const;
  	bool HasParserExtensions() const;
  	optional_ptr<DialectExtension> GetDialectExtension(const string &name) const;
  
-@@ -71,6 +74,8 @@ private:
+@@ -71,6 +75,8 @@ private:
  	mutable mutex registry_lock;
  	shared_ptr<ExtensionCallbackRegistry> callback_registry;
  	vector<string> extension_schemas;
-+	//! Fast-path flag avoiding atomic shared_ptr loads when no ProfilerExtension is registered.
-+	atomic<bool> has_profiler_extensions {false};
++	//! Fast-path flag avoiding atomic shared_ptr loads when no physical plan finalization callback is registered.
++	atomic<bool> has_finalization_callbacks {false};
  };
  
  template <class T>
 diff --git a/src/include/duckdb/main/profiler_extension.hpp b/src/include/duckdb/main/profiler_extension.hpp
-index d22a83cd72c..50c6199924e 100644
+index d22a83cd72c..b292acea2e3 100644
 --- a/src/include/duckdb/main/profiler_extension.hpp
 +++ b/src/include/duckdb/main/profiler_extension.hpp
-@@ -16,19 +16,39 @@
+@@ -16,19 +16,40 @@
  namespace duckdb {
  struct DBConfig;
  class ClientContext;
@@ -143,20 +155,22 @@ index d22a83cd72c..50c6199924e 100644
  public:
  	//! Creates the renderer for the registered format name
  	create_tree_renderer_t create_renderer = nullptr;
-+	//! Optional callback invoked when physical plan generation finalizes a query or EXPLAIN plan
-+	on_physical_plan_finalized_t on_physical_plan_finalized = nullptr;
- 
+-
 -	static void Register(DBConfig &config, const string &format_name, shared_ptr<ProfilerExtension> extension);
 -	static optional_ptr<ProfilerExtension> Find(const ClientContext &context, const string &format_name);
++	//! Optional callback invoked when physical plan generation finalizes a query or EXPLAIN plan
++	on_physical_plan_finalized_t on_physical_plan_finalized = nullptr;
++
 +	DUCKDB_API static void Register(DBConfig &config, const string &format_name,
 +	                                shared_ptr<ProfilerExtension> extension);
 +	DUCKDB_API static optional_ptr<ProfilerExtension> Find(const ClientContext &context, const string &format_name);
++	DUCKDB_API static bool HasPhysicalPlanFinalizationCallbacks(const ClientContext &context);
 +	DUCKDB_API static void NotifyPhysicalPlanFinalized(ClientContext &context, const PhysicalPlanFinalizedInfo &info);
  };
  
  } // namespace duckdb
 diff --git a/src/main/extension_callback_manager.cpp b/src/main/extension_callback_manager.cpp
-index 70185e35b28..39cb2ed1471 100644
+index 70185e35b28..fc65f1038fe 100644
 --- a/src/main/extension_callback_manager.cpp
 +++ b/src/main/extension_callback_manager.cpp
 @@ -33,6 +33,10 @@ struct ExtensionCallbackRegistry {
@@ -170,7 +184,7 @@ index 70185e35b28..39cb2ed1471 100644
  };
  
  ExtensionCallbackManager &ExtensionCallbackManager::Get(ClientContext &context) {
-@@ -141,8 +145,31 @@ void ExtensionCallbackManager::Register(shared_ptr<ExtensionCallback> extension)
+@@ -141,8 +145,37 @@ void ExtensionCallbackManager::Register(shared_ptr<ExtensionCallback> extension)
  void ExtensionCallbackManager::Register(const string &name, shared_ptr<ProfilerExtension> extension) {
  	lock_guard<mutex> guard(registry_lock);
  	auto new_registry = make_shared_ptr<ExtensionCallbackRegistry>(*callback_registry);
@@ -197,19 +211,29 @@ index 70185e35b28..39cb2ed1471 100644
 +			new_registry->ordered_profiler_extensions.push_back(entry->second);
 +		}
 +	}
-+	const bool has_any = !new_registry->ordered_profiler_extensions.empty();
++	bool has_finalization = false;
++	for (const auto &existing : new_registry->ordered_profiler_extensions) {
++		if (existing && existing->on_physical_plan_finalized) {
++			has_finalization = true;
++			break;
++		}
++	}
 +	callback_registry.atomic_store(std::move(new_registry));
-+	has_profiler_extensions.store(has_any, std::memory_order_release);
++	has_finalization_callbacks.store(has_finalization, std::memory_order_release);
  }
  
  template <class T>
-@@ -223,6 +250,19 @@ optional_ptr<ProfilerExtension> ExtensionCallbackManager::FindProfilerExtension(
+@@ -223,6 +256,23 @@ optional_ptr<ProfilerExtension> ExtensionCallbackManager::FindProfilerExtension(
  	return entry->second.get();
  }
  
++bool ExtensionCallbackManager::HasPhysicalPlanFinalizationCallbacks() const {
++	return has_finalization_callbacks.load(std::memory_order_acquire);
++}
++
 +void ExtensionCallbackManager::NotifyPhysicalPlanFinalized(ClientContext &context,
 +                                                           const PhysicalPlanFinalizedInfo &info) const {
-+	if (!has_profiler_extensions.load(std::memory_order_acquire)) {
++	if (!has_finalization_callbacks.load(std::memory_order_acquire)) {
 +		return;
 +	}
 +	auto registry = callback_registry.atomic_load();
@@ -223,10 +247,14 @@ index 70185e35b28..39cb2ed1471 100644
  bool ExtensionCallbackManager::HasParserExtensions() const {
  	auto registry = callback_registry.atomic_load();
  	return !registry->parser_extensions.empty();
-@@ -283,6 +323,10 @@ optional_ptr<ProfilerExtension> ProfilerExtension::Find(const ClientContext &con
+@@ -283,6 +333,14 @@ optional_ptr<ProfilerExtension> ProfilerExtension::Find(const ClientContext &con
  	return ExtensionCallbackManager::Get(context).FindProfilerExtension(format_name);
  }
  
++bool ProfilerExtension::HasPhysicalPlanFinalizationCallbacks(const ClientContext &context) {
++	return ExtensionCallbackManager::Get(context).HasPhysicalPlanFinalizationCallbacks();
++}
++
 +void ProfilerExtension::NotifyPhysicalPlanFinalized(ClientContext &context, const PhysicalPlanFinalizedInfo &info) {
 +	ExtensionCallbackManager::Get(context).NotifyPhysicalPlanFinalized(context, info);
 +}
@@ -248,10 +276,10 @@ index 35d57b4f54d..c391ffbb52a 100644
      test_lifecycle_hooks.cpp
 diff --git a/test/api/test_explain_snapshot.cpp b/test/api/test_explain_snapshot.cpp
 new file mode 100644
-index 00000000000..feae81518c2
+index 00000000000..7d7752c2f48
 --- /dev/null
 +++ b/test/api/test_explain_snapshot.cpp
-@@ -0,0 +1,507 @@
+@@ -0,0 +1,641 @@
 +#include "catch.hpp"
 +#include "test_helpers.hpp"
 +
@@ -272,6 +300,9 @@ index 00000000000..feae81518c2
 +#include "duckdb/main/extension_manager.hpp"
 +#include "duckdb/main/profiler_extension.hpp"
 +#include "duckdb/main/query_profiler.hpp"
++#include "duckdb/parser/parser.hpp"
++#include "duckdb/planner/operator/logical_explain.hpp"
++#include "duckdb/planner/planner.hpp"
 +
 +using namespace duckdb;
 +
@@ -285,6 +316,7 @@ index 00000000000..feae81518c2
 +	string digest;
 +	bool has_digest = false;
 +	idx_t snapshot_id = 0;
++	idx_t root_estimated_cardinality = 0;
 +};
 +
 +struct ExplainSnapshotState : public ClientContextState {
@@ -303,6 +335,7 @@ index 00000000000..feae81518c2
 +		snapshot->root_operator_name = PhysicalOperatorToString(info.root.type);
 +		snapshot->plan_text = info.root.ToString();
 +		snapshot->snapshot_id = next_snapshot_id++;
++		snapshot->root_estimated_cardinality = info.root.estimated_cardinality;
 +		try {
 +			const auto raw_digest = PhysicalPlanCodec::Digest(context, info.root);
 +			static constexpr char HEX_DIGITS[] = "0123456789abcdef";
@@ -758,4 +791,133 @@ index 00000000000..feae81518c2
 +	events.clear();
 +	REQUIRE_NO_FAIL(con.Query("SELECT 3"));
 +	REQUIRE(events.empty());
++	REQUIRE_FALSE(ProfilerExtension::HasPhysicalPlanFinalizationCallbacks(*con.context));
++}
++
++TEST_CASE("M6-17: Built-in EXPLAIN ANALYZE and renderer-only formats preserve upstream cardinality behavior",
++          "[explain_snapshot]") {
++	// Validates zero behavioral/plan-text impact when no extension or only a renderer-only format is active.
++	auto plan_explain_analyze_child_cardinality = [](Connection &con, const string &explain_sql) -> idx_t {
++		idx_t child_card = DConstants::INVALID_INDEX;
++		con.context->RunFunctionInTransaction([&]() {
++			Parser parser(*con.context);
++			parser.ParseQuery(explain_sql);
++			REQUIRE(parser.statements.size() == 1);
++			Planner planner(*con.context);
++			planner.CreatePlan(std::move(parser.statements[0]));
++			REQUIRE(planner.plan);
++			REQUIRE(planner.plan->type == LogicalOperatorType::LOGICAL_EXPLAIN);
++
++			PhysicalPlanGenerator generator(*con.context);
++			auto physical_plan = generator.Plan(std::move(planner.plan));
++			auto &root = physical_plan->Root();
++			REQUIRE(root.type == PhysicalOperatorType::EXPLAIN_ANALYZE);
++			REQUIRE(root.children.size() == 1);
++			child_card = root.children[0].get().estimated_cardinality;
++		});
++		return child_card;
++	};
++
++	// 1. Plain DuckDB with zero extensions loaded: EXPLAIN ANALYZE must not mutate estimated_cardinality.
++	{
++		DuckDB db(nullptr);
++		Connection con(db);
++		REQUIRE_NO_FAIL(con.Query("CREATE TABLE t AS SELECT i, i * 2 AS v FROM range(50) r(i)"));
++		REQUIRE_FALSE(ProfilerExtension::HasPhysicalPlanFinalizationCallbacks(*con.context));
++
++		REQUIRE(plan_explain_analyze_child_cardinality(con, "EXPLAIN ANALYZE SELECT i, v FROM t ORDER BY i") == 0);
++	}
++
++	// 2. Renderer-only single-plan ProfilerExtension (no on_physical_plan_finalized): still zero mutation.
++	{
++		string captured_estimated_card;
++		class DummySinglePlanRenderer : public TreeRenderer {
++		public:
++			explicit DummySinglePlanRenderer(string &captured_p) : captured(captured_p) {
++			}
++			bool RendersSinglePlan() override {
++				return true;
++			}
++			void ToStreamInternal(RenderTree &tree, BaseTreeRenderer &ss) override {
++				auto node = tree.GetNode(0, 0);
++				REQUIRE(node);
++				auto entry = node->extra_text.find("Estimated Cardinality");
++				if (entry != node->extra_text.end()) {
++					captured = entry->second;
++				}
++				ss << "DUMMY_SINGLE_PLAN";
++			}
++
++		private:
++			string &captured;
++		};
++
++		DBConfig config;
++		auto renderer_only = make_shared_ptr<ProfilerExtension>();
++		renderer_only->create_renderer = [&](ClientContext &) -> unique_ptr<TreeRenderer> {
++			return make_uniq<DummySinglePlanRenderer>(captured_estimated_card);
++		};
++		ProfilerExtension::Register(config, "dummy_single", std::move(renderer_only));
++
++		DuckDB db(nullptr, &config);
++		Connection con(db);
++		REQUIRE_NO_FAIL(con.Query("CREATE TABLE t AS SELECT i, i * 2 AS v FROM range(50) r(i)"));
++		REQUIRE_FALSE(ProfilerExtension::HasPhysicalPlanFinalizationCallbacks(*con.context));
++
++		auto plan_explain_only = [](Connection &con, const string &explain_sql) {
++			con.context->RunFunctionInTransaction([&]() {
++				Parser parser(*con.context);
++				parser.ParseQuery(explain_sql);
++				REQUIRE(parser.statements.size() == 1);
++				Planner planner(*con.context);
++				planner.CreatePlan(std::move(parser.statements[0]));
++				REQUIRE(planner.plan);
++				REQUIRE(planner.plan->type == LogicalOperatorType::LOGICAL_EXPLAIN);
++
++				PhysicalPlanGenerator generator(*con.context);
++				auto physical_plan = generator.Plan(std::move(planner.plan));
++				REQUIRE(physical_plan->HasRoot());
++			});
++		};
++
++		plan_explain_only(con, "EXPLAIN (FORMAT dummy_single) SELECT i, v FROM t ORDER BY i");
++		REQUIRE((captured_estimated_card.empty() || captured_estimated_card == "0"));
++
++		auto rows = CollectExplainRows(con, "EXPLAIN (FORMAT dummy_single) SELECT i, v FROM t ORDER BY i");
++		REQUIRE(rows.size() == 1);
++		REQUIRE(rows[0].second == "DUMMY_SINGLE_PLAN");
++
++		REQUIRE(plan_explain_analyze_child_cardinality(con, "EXPLAIN ANALYZE SELECT i, v FROM t ORDER BY i") == 0);
++		REQUIRE(plan_explain_analyze_child_cardinality(
++		            con, "EXPLAIN (ANALYZE, FORMAT dummy_single) SELECT i, v FROM t ORDER BY i") == 0);
++	}
++
++	// 3. With on_physical_plan_finalized registered: built-in EXPLAIN ANALYZE still does not mutate cardinality,
++	//    while custom single-plan EXPLAIN and EXPLAIN (ANALYZE, FORMAT custom_json) synchronize it.
++	{
++		DBConfig config;
++		RegisterCustomExplainExtensions(config);
++		DuckDB db(nullptr, &config);
++		Connection con(db);
++		REQUIRE_NO_FAIL(con.Query("CREATE TABLE t AS SELECT i, i * 2 AS v FROM range(50) r(i)"));
++		REQUIRE(ProfilerExtension::HasPhysicalPlanFinalizationCallbacks(*con.context));
++
++		auto state = con.context->registered_state->GetOrCreate<ExplainSnapshotState>(SNAPSHOT_STATE_KEY);
++		state->ResetHistory();
++		REQUIRE(plan_explain_analyze_child_cardinality(con, "EXPLAIN ANALYZE SELECT i, v FROM t ORDER BY i") == 0);
++		REQUIRE(state->history.size() == 1);
++		REQUIRE(state->history[0]->root_estimated_cardinality == 0);
++
++		state->ResetHistory();
++		auto text_rows = CollectExplainRows(con, "EXPLAIN (FORMAT custom_text) SELECT i, v FROM t ORDER BY i");
++		REQUIRE(text_rows.size() == 1);
++		REQUIRE(state->history.size() == 1);
++		REQUIRE(state->history[0]->root_estimated_cardinality == 50);
++
++		state->ResetHistory();
++		REQUIRE(plan_explain_analyze_child_cardinality(
++		            con, "EXPLAIN (ANALYZE, FORMAT custom_json) SELECT i, v FROM t ORDER BY i") == 50);
++		REQUIRE(state->history.size() == 1);
++		REQUIRE(state->history[0]->root_estimated_cardinality == 50);
++	}
 +}
