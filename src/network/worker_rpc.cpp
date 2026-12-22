@@ -1,6 +1,7 @@
 #include "duckskein/network/worker_rpc.hpp"
 
 #include "duckskein/error.hpp"
+#include "duckskein/provider/parallel_writer.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -793,6 +794,15 @@ vector<data_t> EncodeStartStageRequest(const StartStageRequest &req) {
 		w.WriteU32(spec.target_scan_col_idx);
 		w.WriteBool(spec.enable_adaptive_bypass);
 	}
+
+	if (req.output_routing.kind == StageOutputRoutingKind::PARALLEL_PARQUET_WRITE) {
+		w.WriteString(req.output_routing.write_staging_dir);
+		w.WriteString(req.output_routing.write_request_id);
+		w.WriteStringVector(req.output_routing.write_column_names);
+		w.WriteString(req.output_routing.write_compression);
+		w.WriteU64(req.output_routing.write_row_group_size);
+		w.WriteBool(req.output_routing.write_empty_file);
+	}
 	return w.Take();
 }
 
@@ -806,7 +816,7 @@ StartStageRequest DecodeStartStageRequest(const vector<data_t> &bytes) {
 	req.plan_envelope_bytes = r.ReadBytes();
 
 	const uint8_t routing_kind_raw = r.ReadU8();
-	if (routing_kind_raw > static_cast<uint8_t>(StageOutputRoutingKind::SHARED_SPOOL)) {
+	if (routing_kind_raw > static_cast<uint8_t>(StageOutputRoutingKind::PARALLEL_PARQUET_WRITE)) {
 		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "CORRUPT_RPC_PAYLOAD",
 		                    "Invalid StageOutputRoutingKind value " + std::to_string(routing_kind_raw));
 	}
@@ -852,6 +862,15 @@ StartStageRequest DecodeStartStageRequest(const vector<data_t> &bytes) {
 		req.probe_filters.push_back(spec);
 	}
 
+	if (req.output_routing.kind == StageOutputRoutingKind::PARALLEL_PARQUET_WRITE) {
+		req.output_routing.write_staging_dir = r.ReadString();
+		req.output_routing.write_request_id = r.ReadString();
+		req.output_routing.write_column_names = r.ReadStringVector();
+		req.output_routing.write_compression = r.ReadString();
+		req.output_routing.write_row_group_size = r.ReadU64();
+		req.output_routing.write_empty_file = r.ReadBool();
+	}
+
 	r.ExpectEnd();
 	return req;
 }
@@ -892,6 +911,17 @@ vector<data_t> EncodeStartStageResponse(const StartStageResponse &resp) {
 		w.WriteBool(stats.applied);
 		w.WriteBool(stats.scan_pushed);
 		w.WriteBool(stats.bypassed);
+	}
+
+	CheckWireLimit(resp.written_files.size(), MAX_WRITE_MANIFEST_FILES, "written_files");
+	w.WriteU32(static_cast<uint32_t>(resp.written_files.size()));
+	for (const auto &wf : resp.written_files) {
+		w.WriteU32(wf.file_ordinal);
+		w.WriteString(wf.file_path);
+		w.WriteString(wf.final_file_name);
+		w.WriteU64(wf.row_count);
+		w.WriteU64(wf.byte_size);
+		w.WriteString(wf.sha256_checksum);
 	}
 	return w.Take();
 }
@@ -941,6 +971,23 @@ StartStageResponse DecodeStartStageResponse(const vector<data_t> &bytes) {
 		stats.scan_pushed = r.ReadBool();
 		stats.bypassed = r.ReadBool();
 		resp.filter_apply_stats.push_back(stats);
+	}
+
+	const uint32_t written_files_count = r.ReadU32();
+	CheckWireLimit(written_files_count, MAX_WRITE_MANIFEST_FILES, "written_files");
+	// Each WrittenFileWire requires at least 4 (ordinal) + 4*3 (empty string lengths) + 8*2 (row/byte counts) = 32
+	// bytes.
+	r.RequireBytes(static_cast<idx_t>(written_files_count) * 32);
+	resp.written_files.reserve(written_files_count);
+	for (uint32_t i = 0; i < written_files_count; i++) {
+		WrittenFileWire wf;
+		wf.file_ordinal = r.ReadU32();
+		wf.file_path = r.ReadString();
+		wf.final_file_name = r.ReadString();
+		wf.row_count = r.ReadU64();
+		wf.byte_size = r.ReadU64();
+		wf.sha256_checksum = r.ReadString();
+		resp.written_files.push_back(std::move(wf));
 	}
 
 	r.ExpectEnd();

@@ -22,6 +22,8 @@ class ExtensionLoader;
 
 namespace duckskein {
 
+class WriteCoordinator;
+
 // Row projection for duckskein_queries() (design doc 12 section 8.1).
 struct QueryRegistryEntry {
 	string query_id;
@@ -57,6 +59,7 @@ public:
 	static constexpr const char *STATE_KEY = "duckskein_connection_state";
 
 	bool has_last_write_outcome = false;
+	uint64_t last_write_seq = 0;
 	WriteOutcomeRow last_write_outcome;
 };
 
@@ -64,6 +67,8 @@ public:
 class DuckSkeinDatabaseState : public ObjectCacheEntry {
 public:
 	static constexpr const char *CACHE_KEY = "duckskein_database_state";
+
+	explicit DuckSkeinDatabaseState(shared_ptr<WriteCoordinator> write_coordinator_p = nullptr);
 
 	static string ObjectType() {
 		return "duckskein_database_state";
@@ -117,6 +122,7 @@ private:
 	unordered_map<string, QueryRegistryEntry> active_queries;
 
 	mutable mutex writes_lock;
+	shared_ptr<WriteCoordinator> write_coordinator;
 	unordered_map<string, WriteOutcomeRow> write_outcomes;
 	write_resolver_fn_t write_resolver;
 

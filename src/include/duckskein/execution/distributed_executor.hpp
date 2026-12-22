@@ -1,5 +1,6 @@
 #pragma once
 
+#include "duckdb/common/enums/copy_overwrite_mode.hpp"
 #include "duckdb/common/string.hpp"
 #include "duckdb/common/typedefs.hpp"
 #include "duckdb/common/types.hpp"
@@ -11,6 +12,7 @@
 #include "duckskein/config.hpp"
 #include "duckskein/interface/explain_snapshot.hpp"
 #include "duckskein/network/worker_rpc.hpp"
+#include "duckskein/provider/parallel_writer.hpp"
 
 namespace duckdb {
 class ClientContext;
@@ -122,6 +124,15 @@ struct DistributedQueryPlan {
 	GlobalWorkerSettings worker_settings;
 	string spool_uri;
 	bool use_shared_spool = false;
+	// Parallel multi-Worker Parquet / Lakehouse write specification (when is_parallel_write == true).
+	bool is_parallel_write = false;
+	string write_target_dir;
+	vector<string> write_column_names;
+	string write_compression = "snappy";
+	uint64_t write_row_group_size = 122880ULL;
+	bool write_empty_file = true;
+	CopyOverwriteMode write_overwrite_mode = CopyOverwriteMode::COPY_OVERWRITE_OR_IGNORE;
+	uint32_t parallel_write_stage_id = 0;
 };
 
 // Cuts a Coordinator DuckDB PhysicalPlan into a multi-stage distributed DAG using Core Seams #4 and #11.
@@ -134,6 +145,16 @@ public:
 	                                                 const string &cluster_name, const vector<WorkerCandidate> &workers,
 	                                                 const FrozenQuerySettings &frozen_settings,
 	                                                 const GlobalWorkerSettings &worker_settings);
+
+	// Fragments the input query of a COPY TO directory Parquet statement for parallel multi-Worker shard writing.
+	// Returns nullptr when the top operator requires Coordinator-only execution (falls back cleanly to native COPY).
+	static unique_ptr<DistributedQueryPlan>
+	FragmentForParallelWrite(ClientContext &context, PhysicalPlan &input_physical_plan,
+	                         const vector<string> &write_column_names, const string &target_dir,
+	                         const string &compression, uint64_t row_group_size, bool write_empty_file,
+	                         CopyOverwriteMode overwrite_mode, const string &query_id, const string &cluster_name,
+	                         const vector<WorkerCandidate> &workers, const FrozenQuerySettings &frozen_settings,
+	                         const GlobalWorkerSettings &worker_settings);
 };
 
 // Orchestrates end-to-end distributed query execution across real TCP/mTLS Worker processes and Coordinator gather.
@@ -145,6 +166,16 @@ public:
 	                                                            const string &coordinator_endpoint,
 	                                                            uint64_t *out_total_bytes_exchanged = nullptr,
 	                                                            uint64_t *out_worker_optimizer_invocations = nullptr);
+
+	// Executes a sealed parallel-write DistributedQueryPlan across all Workers, validates every Worker's
+	// TaskWriteManifest, commits atomically via `commit_adapter` (defaulting to DirectoryParquetCommitAdapter when
+	// null), records the tri-state outcome in WriteCoordinator + DuckSkeinDatabaseState, and cleans up all staged
+	// files on any pre-commit Worker failure.
+	static ParallelWriteCommitResult
+	ExecuteParallelWritePlan(ClientContext &context, const DistributedQueryPlan &plan,
+	                         shared_ptr<ParallelWriteCommitAdapter> commit_adapter = nullptr,
+	                         uint64_t *out_total_bytes_exchanged = nullptr,
+	                         uint64_t *out_worker_optimizer_invocations = nullptr);
 
 	// Worker-side RPC handler for START_STAGE_REQ: decodes PlanEnvelope, runs zero-rebind ExecutePhysicalPlan
 	// (Core Seams #1/#2/#4/#5), and streams native DataChunk frames (Core Seam #6) per `request.output_routing`.

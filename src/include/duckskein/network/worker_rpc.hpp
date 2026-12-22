@@ -44,7 +44,13 @@ enum class RpcMessageType : uint16_t {
 };
 
 // Output transport routing mode for a distributed Worker stage fragment.
-enum class StageOutputRoutingKind : uint8_t { GATHER = 0, HASH_REPARTITION = 1, BROADCAST = 2, SHARED_SPOOL = 3 };
+enum class StageOutputRoutingKind : uint8_t {
+	GATHER = 0,
+	HASH_REPARTITION = 1,
+	BROADCAST = 2,
+	SHARED_SPOOL = 3,
+	PARALLEL_PARQUET_WRITE = 4
+};
 
 // Routing contract telling a Worker where to stream output DataChunks from a stage fragment.
 struct StageOutputRouting {
@@ -58,6 +64,13 @@ struct StageOutputRouting {
 	// Object-store / filesystem prefix URI for SHARED_SPOOL mode.
 	string spool_uri;
 	bool compress_chunks = false;
+	// Parallel multi-Worker Parquet write parameters (populated only when kind == PARALLEL_PARQUET_WRITE).
+	string write_staging_dir;
+	string write_request_id;
+	vector<string> write_column_names;
+	string write_compression;
+	uint64_t write_row_group_size = 122880ULL;
+	bool write_empty_file = true;
 };
 
 struct HelloRequest {
@@ -151,6 +164,16 @@ struct StartStageRequest {
 	vector<ProbeRuntimeFilterSpec> probe_filters;
 };
 
+// Wire metadata for one immutable Parquet shard written by a Worker during PARALLEL_PARQUET_WRITE.
+struct WrittenFileWire {
+	uint32_t file_ordinal = 0;
+	string file_path;
+	string final_file_name;
+	uint64_t row_count = 0;
+	uint64_t byte_size = 0;
+	string sha256_checksum;
+};
+
 struct StartStageResponse {
 	bool ok = false;
 	string actual_pipeline_graph_digest;
@@ -160,6 +183,7 @@ struct StartStageResponse {
 	string error_message;
 	vector<RuntimeFilterContributionWire> filter_contributions;
 	vector<RuntimeFilterApplyStats> filter_apply_stats;
+	vector<WrittenFileWire> written_files;
 };
 
 struct ExchangeDataRequest {

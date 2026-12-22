@@ -4,6 +4,7 @@
 #include "duckdb/catalog/catalog_entry/aggregate_function_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
 #include "duckdb/common/atomic.hpp"
+#include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/common/constants.hpp"
 #include "duckdb/common/enum_util.hpp"
 #include "duckdb/common/enums/join_type.hpp"
@@ -63,6 +64,7 @@
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression/bound_window_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
+#include "duckdb/planner/operator/logical_copy_to_file.hpp"
 #include "duckdb/planner/operator/logical_explain.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
@@ -79,10 +81,14 @@
 #include "duckskein/optimizer/distributed_optimizer.hpp"
 #include "duckskein/optimizer/hypergraph_join_order.hpp"
 #include "duckskein/plan_ir/plan_envelope.hpp"
+#include "duckskein/provider/parallel_writer.hpp"
 #include "duckskein/provider/split_planner.hpp"
+#include "duckskein/provider/write_coordinator.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -3355,20 +3361,7 @@ unique_ptr<FunctionData> DistributedPlanBind(ClientContext &, TableFunctionBindI
 	                    "duckskein_distributed_plan is an internal operator and cannot be invoked directly from SQL");
 }
 
-unique_ptr<GlobalTableFunctionState> DistributedPlanInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
-	if (!input.bind_data) {
-		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "MISSING_DISTRIBUTED_PLAN",
-		                    "duckskein_distributed_plan initialized without bind_data");
-	}
-	const auto &bind_data = input.bind_data->Cast<DistributedPlanBindData>();
-	if (!bind_data.plan) {
-		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "NULL_DISTRIBUTED_PLAN",
-		                    "duckskein_distributed_plan has null DistributedQueryPlan");
-	}
-
-	const auto &plan = *bind_data.plan;
-	auto db_state = GetDatabaseState(*context.db);
-
+QueryRegistryEntry BuildDistributedQueryRegistryEntry(ClientContext &context, const DistributedQueryPlan &plan) {
 	QueryRegistryEntry reg;
 	reg.query_id = plan.query_id;
 	reg.role = "COORDINATOR";
@@ -3397,7 +3390,24 @@ unique_ptr<GlobalTableFunctionState> DistributedPlanInitGlobal(ClientContext &co
 			hub->CancelQuery(query_id, "Cancelled by user via duckskein_cancel_query");
 		}
 	};
-	db_state->RegisterQuery(std::move(reg));
+	return reg;
+}
+
+unique_ptr<GlobalTableFunctionState> DistributedPlanInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
+	if (!input.bind_data) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "MISSING_DISTRIBUTED_PLAN",
+		                    "duckskein_distributed_plan initialized without bind_data");
+	}
+	const auto &bind_data = input.bind_data->Cast<DistributedPlanBindData>();
+	if (!bind_data.plan) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "NULL_DISTRIBUTED_PLAN",
+		                    "duckskein_distributed_plan has null DistributedQueryPlan");
+	}
+
+	const auto &plan = *bind_data.plan;
+	auto db_state = GetDatabaseState(*context.db);
+
+	db_state->RegisterQuery(BuildDistributedQueryRegistryEntry(context, plan));
 	ScopeExit unregister_guard([&]() { db_state->UnregisterQuery(plan.query_id); });
 
 	uint64_t bytes_exchanged = 0;
@@ -3427,6 +3437,69 @@ void DistributedPlanScan(ClientContext &, TableFunctionInput &data, DataChunk &o
 TableFunction CreateDistributedPlanTableFunction() {
 	TableFunction fn(Identifier("__duckskein_distributed_plan"), {}, DistributedPlanScan, DistributedPlanBind,
 	                 DistributedPlanInitGlobal);
+	fn.verify_serialization = false;
+	fn.projection_pushdown = false;
+	fn.filter_pushdown = false;
+	fn.filter_prune = false;
+	fn.sampling_pushdown = false;
+	fn.late_materialization = false;
+	fn.order_preservation_type = OrderPreservationType::NO_ORDER;
+	fn.global_initialization = TableFunctionInitialization::INITIALIZE_ON_EXECUTE;
+	return fn;
+}
+
+struct ParallelWriteGlobalState : public GlobalTableFunctionState {
+	int64_t affected_rows = 0;
+	bool emitted = false;
+
+	idx_t MaxThreads() const override {
+		return 1;
+	}
+};
+
+unique_ptr<FunctionData> ParallelWriteBind(ClientContext &, TableFunctionBindInput &, vector<LogicalType> &,
+                                           vector<Identifier> &) {
+	ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "INTERNAL_PARALLEL_WRITE",
+	                    "__duckskein_parallel_write is an internal operator and cannot be invoked directly from SQL");
+}
+
+unique_ptr<GlobalTableFunctionState> ParallelWriteInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
+	if (!input.bind_data || !input.bind_data->Cast<DistributedPlanBindData>().plan) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "MISSING_PARALLEL_WRITE_PLAN",
+		                    "__duckskein_parallel_write initialized without DistributedQueryPlan");
+	}
+	const auto &plan = *input.bind_data->Cast<DistributedPlanBindData>().plan;
+	auto db_state = GetDatabaseState(*context.db);
+
+	db_state->RegisterQuery(BuildDistributedQueryRegistryEntry(context, plan));
+	ScopeExit unregister_guard([&]() { db_state->UnregisterQuery(plan.query_id); });
+
+	uint64_t bytes_exchanged = 0;
+	uint64_t worker_opt_invocations = 0;
+	const auto commit_res = DistributedQueryCoordinator::ExecuteParallelWritePlan(
+	    context, plan, /*commit_adapter=*/nullptr, &bytes_exchanged, &worker_opt_invocations);
+	db_state->UpdateQuery(plan.query_id, bytes_exchanged, 0, "FINISHED");
+
+	auto state = make_uniq<ParallelWriteGlobalState>();
+	state->affected_rows = static_cast<int64_t>(commit_res.affected_rows);
+	return std::move(state);
+}
+
+void ParallelWriteScan(ClientContext &, TableFunctionInput &data, DataChunk &output) {
+	auto &state = data.global_state->Cast<ParallelWriteGlobalState>();
+	if (!state.emitted) {
+		state.emitted = true;
+		output.data[0].Append(Value::BIGINT(state.affected_rows));
+		data.async_result = AsyncResultType::HAVE_MORE_OUTPUT;
+		return;
+	}
+	output.Reset();
+	data.async_result = AsyncResultType::FINISHED;
+}
+
+TableFunction CreateParallelWriteTableFunction() {
+	TableFunction fn(Identifier("__duckskein_parallel_write"), {}, ParallelWriteScan, ParallelWriteBind,
+	                 ParallelWriteInitGlobal);
 	fn.verify_serialization = false;
 	fn.projection_pushdown = false;
 	fn.filter_pushdown = false;
@@ -3545,6 +3618,47 @@ unique_ptr<LogicalGet> MakeDistributedPlanLogicalGet(Binder &binder, shared_ptr<
 	return new_get;
 }
 
+unique_ptr<LogicalGet> MakeParallelWriteLogicalGet(shared_ptr<DistributedQueryPlan> dist_plan, TableIndex table_index) {
+	auto bind_data = make_uniq<DistributedPlanBindData>();
+	bind_data->plan = std::move(dist_plan);
+
+	vector<LogicalType> output_types = {LogicalType::BIGINT};
+	vector<Identifier> returned_names = {Identifier("Count")};
+	vector<ColumnIndex> col_ids = {ColumnIndex(0)};
+
+	auto new_get = make_uniq<LogicalGet>(table_index, BoundTableFunction(CreateParallelWriteTableFunction()),
+	                                     std::move(bind_data), std::move(output_types), std::move(returned_names));
+	new_get->SetColumnIds(std::move(col_ids));
+	new_get->ResolveOperatorTypes();
+	return new_get;
+}
+
+bool IsDefaultFilenamePattern(const FilenamePattern &pattern) {
+	// DuckDB's default FilenamePattern is legacy literal "data_" followed by an offset at index 5 with no UUIDs.
+	return !pattern.HasUUID() && pattern.SerializeSegments().empty() && pattern.SerializeBase() == "data_" &&
+	       pattern.SerializePos() == 5;
+}
+
+void CleanupQueryOnRemoteWorkers(const DistributedQueryPlan &plan, const string &local_endpoint) {
+	std::unordered_set<string> remote_endpoints;
+	remote_endpoints.reserve(plan.workers.size());
+	for (const auto &w : plan.workers) {
+		if (!w.endpoint.empty() && w.endpoint != local_endpoint) {
+			remote_endpoints.insert(w.endpoint);
+		}
+	}
+	CleanupQueryRequest cleanup_req;
+	cleanup_req.query_id = plan.query_id;
+	for (const auto &ep_str : remote_endpoints) {
+		try {
+			const auto ep = ParseAndNormalizeEndpoint(ep_str);
+			(void)WorkerRpcClient::CleanupQuery(ep, plan.worker_settings, cleanup_req, 2000);
+		} catch (...) {
+			// Best-effort remote hub cleanup must never mask query results or errors.
+		}
+	}
+}
+
 void DuckSkeinOptimizeFunction(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	auto &context = input.context;
 
@@ -3632,6 +3746,105 @@ void DuckSkeinOptimizeFunction(OptimizerExtensionInput &input, unique_ptr<Logica
 			explain.children[0] =
 			    MakeDistributedPlanLogicalGet(input.optimizer.binder, std::move(shared_plan), child_output_types);
 		}
+		return;
+	}
+
+	// Handle distributed parallel directory Parquet writes: COPY (<query>) TO '<dir>/' (FORMAT PARQUET, ...).
+	if (plan->type == LogicalOperatorType::LOGICAL_COPY_TO_FILE) {
+		auto &copy = plan->Cast<LogicalCopyToFile>();
+		if (!context.transaction.IsAutoCommit() || copy.return_type != CopyFunctionReturnType::CHANGED_ROWS ||
+		    copy.rotate || copy.batches_per_file.IsValid() || copy.file_size_bytes.IsValid() ||
+		    copy.batch_size_bytes.IsValid() || copy.use_tmp_file || copy.write_partition_columns ||
+		    !copy.partition_columns.empty() || !copy.order_columns.empty() ||
+		    copy.partition_path_expression != nullptr || !copy.hive_file_pattern ||
+		    copy.preserve_order == PreserveOrderType::PRESERVE_ORDER ||
+		    !IsDefaultFilenamePattern(copy.filename_pattern) ||
+		    (!copy.file_extension.empty() && !StringUtil::CIEquals(copy.file_extension, "parquet")) ||
+		    copy.children.size() != 1 || !copy.children[0]) {
+			return;
+		}
+		case_insensitive_map_t<vector<Value>> copy_options;
+		if (copy.copy_info) {
+			for (const auto &entry : copy.copy_info->options) {
+				copy_options.emplace(entry.first.GetIdentifierName(), entry.second);
+			}
+		}
+		if (!IsSupportedParallelParquetCopyOptions(copy.overwrite_mode, copy_options)) {
+			return;
+		}
+		auto &fs = FileSystem::GetFileSystem(context);
+		if (!ShouldUseParallelParquetDirectoryWrite(copy.function.name.GetIdentifierName(), copy.file_path,
+		                                            copy.per_thread_output, copy.partition_output, fs)) {
+			return;
+		}
+		if (!IsDistributableReadOnlyLogicalPlan(*copy.children[0])) {
+			return;
+		}
+		auto selection =
+		    cluster_mgr.SelectCluster(frozen.execution, frozen.cluster, worker_settings, /*refresh_probes=*/false);
+		if (selection.selection_source == ClusterSelectionSource::NATIVE_LOCAL ||
+		    selection.available_workers.size() < 2) {
+			return;
+		}
+
+		copy.children[0]->ResolveOperatorTypes();
+		const auto child_output_types = copy.children[0]->types;
+		if (child_output_types.empty()) {
+			return;
+		}
+
+		vector<string> write_column_names;
+		write_column_names.reserve(copy.names.size());
+		for (const auto &ident : copy.names) {
+			write_column_names.push_back(ident.GetIdentifierName());
+		}
+		if (write_column_names.size() != child_output_types.size()) {
+			write_column_names = MakeSyntheticColumnNames(child_output_types.size());
+		}
+
+		string compression = "snappy";
+		uint64_t row_group_size =
+		    copy.batch_size.IsValid() ? static_cast<uint64_t>(copy.batch_size.GetIndex()) : 122880ULL;
+		if (copy.copy_info) {
+			const auto comp_it = copy.copy_info->options.find(Identifier("compression"));
+			if (comp_it != copy.copy_info->options.end() && !comp_it->second.empty() && !comp_it->second[0].IsNull()) {
+				compression = comp_it->second[0].ToString();
+			} else {
+				const auto codec_it = copy.copy_info->options.find(Identifier("codec"));
+				if (codec_it != copy.copy_info->options.end() && !codec_it->second.empty() &&
+				    !codec_it->second[0].IsNull()) {
+					compression = codec_it->second[0].ToString();
+				}
+			}
+			const auto rgs_it = copy.copy_info->options.find(Identifier("row_group_size"));
+			if (rgs_it != copy.copy_info->options.end() && !rgs_it->second.empty() && !rgs_it->second[0].IsNull()) {
+				const uint64_t parsed = rgs_it->second[0].GetValue<uint64_t>();
+				if (parsed > 0) {
+					row_group_size = parsed;
+				}
+			}
+		}
+
+		unique_ptr<LogicalOperator> cloned_child;
+		try {
+			cloned_child = copy.children[0]->Copy(context);
+		} catch (...) {
+			return;
+		}
+
+		auto phys_plan = BuildTemporaryPhysicalPlan(context, std::move(cloned_child));
+		const string query_id = GenerateDistributedQueryId();
+		auto dist_plan = PhysicalPlanFragmenter::FragmentForParallelWrite(
+		    context, *phys_plan, write_column_names, copy.file_path, compression, row_group_size, copy.write_empty_file,
+		    copy.overwrite_mode, query_id, selection.cluster_name, selection.available_workers, frozen,
+		    worker_settings);
+		if (!dist_plan) {
+			return;
+		}
+
+		const TableIndex copy_table_index = copy.table_index;
+		shared_ptr<DistributedQueryPlan> shared_plan(std::move(dist_plan));
+		plan = MakeParallelWriteLogicalGet(std::move(shared_plan), copy_table_index);
 		return;
 	}
 
@@ -3754,6 +3967,663 @@ NormalizedEndpoint MakeEphemeralLoopbackEndpoint() {
 	return ep;
 }
 
+// Coordinates Worker stage dispatch, upstream exchange preparation, OceanBase Runtime Filter merging & publication,
+// cancellation propagation, and execution telemetry for both SELECT and parallel-write distributed plans.
+class DistributedStageRunner {
+public:
+	DistributedStageRunner(ClientContext &context_p, shared_ptr<QueryExchangeHub> hub_p,
+	                       const DistributedQueryPlan &plan_p, string actual_coord_endpoint_p,
+	                       string write_staging_dir_p = string(), string write_request_id_p = string())
+	    : context(context_p), hub(std::move(hub_p)), plan(plan_p), query_id(plan_p.query_id),
+	      worker_settings(plan_p.worker_settings), actual_coord_endpoint(std::move(actual_coord_endpoint_p)),
+	      write_staging_dir(std::move(write_staging_dir_p)), write_request_id(std::move(write_request_id_p)),
+	      local_profile(ExecutionProfile::CurrentLocal()),
+	      session_semantics(SessionSemanticsManifest::CaptureFromContext(context_p)),
+	      worker_stats(plan_p.workers.size()), stage_rows(plan_p.stages.size(), 0),
+	      stage_bytes(plan_p.stages.size(), 0), exchange_bytes(plan_p.exchanges.size(), 0),
+	      exchange_max_part_bytes(plan_p.exchanges.size(), 0) {
+		worker_endpoints.reserve(plan.workers.size());
+		std::unordered_set<string> seen_endpoints;
+		seen_endpoints.reserve(plan.workers.size());
+		for (uint32_t p = 0; p < static_cast<uint32_t>(plan.workers.size()); p++) {
+			worker_stats[p].worker_position = p;
+			worker_stats[p].endpoint = plan.workers[p].endpoint;
+			worker_endpoints.push_back(plan.workers[p].endpoint);
+			if (!plan.workers[p].endpoint.empty() && seen_endpoints.insert(plan.workers[p].endpoint).second) {
+				unique_worker_endpoints.push_back(plan.workers[p].endpoint);
+			}
+		}
+		stage_worker_counts.reserve(plan.stages.size());
+		for (const auto &stage : plan.stages) {
+			stage_worker_counts.push_back(stage.worker_count);
+		}
+		for (idx_t i = 0; i < plan.exchanges.size(); i++) {
+			exchange_id_to_idx[plan.exchanges[i].exchange_id] = i;
+		}
+		if (plan.is_parallel_write && plan.parallel_write_stage_id < plan.stages.size()) {
+			const uint32_t writer_count = plan.stages[plan.parallel_write_stage_id].worker_count;
+			collected_written_files.resize(writer_count);
+			worker_write_completed.assign(writer_count, false);
+		}
+
+		live_filters.reserve(plan.runtime_filters.size());
+		for (const auto &rf : plan.runtime_filters) {
+			if (rf.producer_stage_id >= plan.stages.size() || rf.consumer_stage_id >= plan.stages.size()) {
+				continue;
+			}
+			LiveRuntimeFilter lf;
+			lf.desc = rf;
+			const uint32_t expected_producers = MaxValue<uint32_t>(1U, plan.stages[rf.producer_stage_id].worker_count);
+			const uint32_t bloom_blocks = (rf.bloom_num_blocks >= SplitBlockBloomFilter::MIN_BLOCKS &&
+			                               rf.bloom_num_blocks <= SplitBlockBloomFilter::MAX_BLOCKS &&
+			                               (rf.bloom_num_blocks & (rf.bloom_num_blocks - 1U)) == 0U)
+			                                  ? rf.bloom_num_blocks
+			                                  : 1024U;
+			lf.merger = make_uniq<AdaptiveRuntimeFilterMerger>(expected_producers, bloom_blocks, rf.in_set_limit,
+			                                                   RUNTIME_FILTER_MAX_BLOOM_NDV, rf.supports_min_max);
+			filter_id_to_idx[rf.filter_id] = live_filters.size();
+			live_filters.push_back(std::move(lf));
+		}
+	}
+
+	void PrepareExchanges(DatabaseInstance &db, vector<uint32_t> *out_coordinator_gather_exchanges) {
+		if (plan.use_shared_spool) {
+			return;
+		}
+		for (const auto &ex : plan.exchanges) {
+			if (ex.kind == StageOutputRoutingKind::PARALLEL_PARQUET_WRITE) {
+				continue;
+			}
+			if (ex.kind == StageOutputRoutingKind::GATHER) {
+				if (out_coordinator_gather_exchanges) {
+					out_coordinator_gather_exchanges->push_back(ex.exchange_id);
+				}
+				hub->PrepareChannel(plan.query_id, ex.exchange_id, 0, ex.producer_count,
+				                    plan.frozen_settings.exchange_credit_bytes, &BufferManager::GetBufferManager(db));
+			} else {
+				for (uint32_t p = 0; p < ex.consumer_count; p++) {
+					PrepareExchangeRequest prep;
+					prep.query_id = plan.query_id;
+					prep.exchange_id = ex.exchange_id;
+					prep.partition_id = p;
+					prep.expected_producers = ex.producer_count;
+					prep.credit_limit_bytes = plan.frozen_settings.exchange_credit_bytes;
+					const auto target_ep = ParseAndNormalizeEndpoint(plan.workers[p].endpoint);
+					WorkerRpcClient::PrepareExchange(target_ep, plan.worker_settings, prep);
+				}
+			}
+		}
+	}
+
+	// Waits until all threads finish while polling ClientContext::IsInterrupted and QueryExchangeHub cancellation,
+	// propagating remote CANCEL_QUERY_REQ promptly without stalling on long-running Worker RPCs.
+	void JoinThreadsWithInterruptWatch(vector<std::thread> &threads, const std::atomic<idx_t> &remaining,
+	                                   std::mutex &done_mu, std::condition_variable &done_cv,
+	                                   const string &cancel_reason) {
+		while (remaining.load(std::memory_order_acquire) > 0) {
+			if (context.IsInterrupted() || hub->IsQueryCancelled(query_id)) {
+				MarkExternallyCancelledIfNoFailure();
+				CancelAllWorkers(cancel_reason);
+			}
+			std::unique_lock<std::mutex> lk(done_mu);
+			done_cv.wait_for(lk, std::chrono::milliseconds(20),
+			                 [&]() { return remaining.load(std::memory_order_acquire) == 0; });
+		}
+		for (auto &t : threads) {
+			if (t.joinable()) {
+				t.join();
+			}
+		}
+		threads.clear();
+	}
+
+	void JoinLaunchedWorkersWithInterruptWatch(vector<std::thread> &worker_threads, const string &cancel_reason) {
+		JoinThreadsWithInterruptWatch(worker_threads, active_worker_threads, active_done_mu, active_done_cv,
+		                              cancel_reason);
+	}
+
+	void LaunchWorkerStages(vector<std::thread> &worker_threads) {
+		if (plan.use_shared_spool) {
+			const idx_t num_stages = plan.stages.size();
+			vector<bool> is_worker_stage(num_stages, false);
+			idx_t worker_stage_count = 0;
+			for (idx_t s = 0; s < num_stages; s++) {
+				if (!plan.stages[s].is_coordinator_root) {
+					is_worker_stage[s] = true;
+					worker_stage_count++;
+				}
+			}
+
+			std::set<std::pair<uint32_t, uint32_t>> dep_edges;
+			for (idx_t s = 0; s < num_stages; s++) {
+				if (!is_worker_stage[s]) {
+					continue;
+				}
+				for (uint32_t in_ex : plan.stages[s].input_exchange_ids) {
+					const auto ex_it = exchange_id_to_idx.find(in_ex);
+					if (ex_it != exchange_id_to_idx.end()) {
+						const uint32_t prod = plan.exchanges[ex_it->second].producer_stage_id;
+						if (prod < num_stages && is_worker_stage[prod] && prod != static_cast<uint32_t>(s)) {
+							dep_edges.insert({prod, static_cast<uint32_t>(s)});
+						}
+					}
+				}
+			}
+			for (const auto &rf : plan.runtime_filters) {
+				if (rf.producer_stage_id < num_stages && rf.consumer_stage_id < num_stages &&
+				    is_worker_stage[rf.producer_stage_id] && is_worker_stage[rf.consumer_stage_id] &&
+				    rf.producer_stage_id != rf.consumer_stage_id) {
+					dep_edges.insert({rf.producer_stage_id, rf.consumer_stage_id});
+				}
+			}
+
+			vector<vector<uint32_t>> adj(num_stages);
+			vector<uint32_t> in_degree(num_stages, 0);
+			for (const auto &edge : dep_edges) {
+				adj[edge.first].push_back(edge.second);
+				in_degree[edge.second]++;
+			}
+
+			std::priority_queue<uint32_t, vector<uint32_t>, std::greater<uint32_t>> ready;
+			for (uint32_t s = 0; s < static_cast<uint32_t>(num_stages); s++) {
+				if (is_worker_stage[s] && in_degree[s] == 0) {
+					ready.push(s);
+				}
+			}
+
+			vector<uint32_t> topo_order;
+			topo_order.reserve(worker_stage_count);
+			while (!ready.empty()) {
+				const uint32_t u = ready.top();
+				ready.pop();
+				topo_order.push_back(u);
+				for (uint32_t v : adj[u]) {
+					in_degree[v]--;
+					if (in_degree[v] == 0) {
+						ready.push(v);
+					}
+				}
+			}
+			if (topo_order.size() != worker_stage_count) {
+				ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "STAGE_DEPENDENCY_CYCLE",
+				                    "Distributed stage DAG contains a cycle across exchange and runtime filter edges");
+			}
+
+			for (uint32_t stage_idx : topo_order) {
+				if (context.IsInterrupted() || hub->IsQueryCancelled(query_id)) {
+					MarkExternallyCancelledIfNoFailure();
+					CancelAllWorkers("Query cancelled before SHARED_SPOOL wave");
+					ThrowDuckSkeinError(DuckSkeinErrorClass::QUERY_CANCELLED, "QUERY_CANCELLED",
+					                    "Distributed query '" + query_id + "' was cancelled before SHARED_SPOOL wave");
+				}
+				const DistributedStageDescriptor *stage_ptr = &plan.stages[stage_idx];
+				{
+					vector<std::thread> wave_threads;
+					std::atomic<idx_t> wave_remaining {stage_ptr->worker_count};
+					std::mutex wave_done_mu;
+					std::condition_variable wave_done_cv;
+					ScopeExit join_wave_guard([&]() {
+						for (auto &t : wave_threads) {
+							if (t.joinable()) {
+								t.join();
+							}
+						}
+					});
+					wave_threads.reserve(stage_ptr->worker_count);
+					for (uint32_t p = 0; p < stage_ptr->worker_count; p++) {
+						wave_threads.emplace_back(
+						    [this, stage_ptr, p, &wave_remaining, &wave_done_mu, &wave_done_cv]() {
+							    ScopeExit notify_done([&]() {
+								    {
+									    std::lock_guard<std::mutex> lk(wave_done_mu);
+									    wave_remaining.fetch_sub(1, std::memory_order_acq_rel);
+								    }
+								    wave_done_cv.notify_all();
+							    });
+							    RunWorkerTask(*stage_ptr, p, /*cancel_on_fail=*/true);
+						    });
+					}
+					JoinThreadsWithInterruptWatch(wave_threads, wave_remaining, wave_done_mu, wave_done_cv,
+					                              "Query cancelled during SHARED_SPOOL wave");
+				}
+				if (context.IsInterrupted() || WasExternallyCancelled()) {
+					ThrowDuckSkeinError(DuckSkeinErrorClass::QUERY_CANCELLED, "QUERY_CANCELLED",
+					                    "Distributed query '" + query_id + "' was cancelled during SHARED_SPOOL wave");
+				}
+				if (any_worker_failed.load(std::memory_order_acquire)) {
+					ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "WORKER_STAGE_FAILED",
+					                    FirstWorkerError());
+				}
+			}
+		} else {
+			if (context.IsInterrupted() || hub->IsQueryCancelled(query_id)) {
+				MarkExternallyCancelledIfNoFailure();
+				CancelAllWorkers("Query cancelled before worker stage launch");
+				ThrowDuckSkeinError(DuckSkeinErrorClass::QUERY_CANCELLED, "QUERY_CANCELLED",
+				                    "Distributed query '" + query_id + "' was cancelled before launch");
+			}
+			idx_t total_tasks = 0;
+			for (const auto &stage : plan.stages) {
+				if (!stage.is_coordinator_root) {
+					total_tasks += stage.worker_count;
+				}
+			}
+			active_worker_threads.store(total_tasks, std::memory_order_release);
+			worker_threads.reserve(total_tasks);
+			for (const auto &stage : plan.stages) {
+				if (stage.is_coordinator_root) {
+					continue;
+				}
+				const DistributedStageDescriptor *stage_ptr = &stage;
+				for (uint32_t p = 0; p < stage.worker_count; p++) {
+					worker_threads.emplace_back([this, stage_ptr, p]() {
+						ScopeExit notify_done([&]() {
+							{
+								std::lock_guard<std::mutex> lk(active_done_mu);
+								active_worker_threads.fetch_sub(1, std::memory_order_acq_rel);
+							}
+							active_done_cv.notify_all();
+						});
+						RunWorkerTask(*stage_ptr, p, /*cancel_on_fail=*/true);
+					});
+				}
+			}
+		}
+	}
+
+	// Idempotent cancellation dispatch: only accesses owned value members so concurrent callbacks cannot UAF `plan`.
+	void CancelAllWorkers(const string &reason) {
+		if (cancel_dispatched.exchange(true, std::memory_order_acq_rel)) {
+			return;
+		}
+		std::lock_guard<std::mutex> exec_guard(cancel_exec_mutex);
+		DisableUnpublishedFilters(NumericLimits<uint32_t>::Maximum());
+		CancelQueryRequest cancel_req;
+		cancel_req.query_id = query_id;
+		cancel_req.reason = reason;
+		for (const auto &ep_str : unique_worker_endpoints) {
+			try {
+				const auto ep = ParseAndNormalizeEndpoint(ep_str);
+				WorkerRpcClient::CancelQuery(ep, worker_settings, cancel_req, 2000);
+			} catch (...) {
+				// Best-effort remote cancellation.
+			}
+		}
+		hub->CancelQuery(query_id, reason);
+	}
+
+	void MarkExternallyCancelledIfNoFailure() {
+		if (!any_worker_failed.load(std::memory_order_acquire)) {
+			externally_cancelled.store(true, std::memory_order_release);
+		}
+	}
+
+	bool WasExternallyCancelled() const {
+		return externally_cancelled.load(std::memory_order_acquire);
+	}
+
+	// Prevents late cancellation callbacks from firing after teardown and waits for any in-flight CancelAllWorkers call
+	// to complete before CLEANUP_QUERY_REQ releases hub state.
+	void FinalizeCancellation() {
+		cancel_dispatched.store(true, std::memory_order_release);
+		std::lock_guard<std::mutex> exec_guard(cancel_exec_mutex);
+	}
+
+	DistributedQueryExecutionSummary BuildExecutionSummary() const {
+		DistributedQueryExecutionSummary summary;
+		summary.query_id = plan.query_id;
+		summary.cluster_name = plan.cluster_name;
+		summary.total_stages = static_cast<uint64_t>(plan.stages.size());
+		summary.total_bytes_exchanged = total_bytes_sent.load(std::memory_order_relaxed);
+		summary.total_worker_optimizer_invocations = total_worker_opt_invocations.load(std::memory_order_relaxed);
+		summary.per_worker = worker_stats;
+		summary.per_filter.reserve(live_filters.size());
+		for (const auto &lf : live_filters) {
+			RuntimeFilterExecutionStats rfs;
+			rfs.filter_id = lf.desc.filter_id;
+			const auto st = lf.merger->GetState();
+			if (st == FilterPublishState::PUBLISHED) {
+				rfs.state = "PUBLISHED";
+			} else if (st == FilterPublishState::DISABLED) {
+				rfs.state = "DISABLED";
+			} else {
+				rfs.state = "NOT_READY";
+			}
+			rfs.effective_mode = AdaptiveFilterModeToString(lf.merger->GetEffectiveMode());
+			rfs.rows_before = lf.rows_before;
+			rfs.rows_after = lf.rows_after;
+			rfs.pruned_rows = (lf.rows_before >= lf.rows_after) ? (lf.rows_before - lf.rows_after) : 0;
+			rfs.scan_pushed = lf.any_scan_pushed;
+			rfs.bypassed = lf.any_bypassed;
+			summary.per_filter.push_back(std::move(rfs));
+		}
+		return summary;
+	}
+
+	bool HasWorkerFailure() const {
+		return any_worker_failed.load(std::memory_order_acquire);
+	}
+
+	string FirstWorkerError() const {
+		std::lock_guard<std::mutex> guard(error_mutex);
+		return first_worker_error;
+	}
+
+	const SessionSemanticsManifest &SessionSemantics() const {
+		return session_semantics;
+	}
+
+	uint64_t TotalBytesSent() const {
+		return total_bytes_sent.load(std::memory_order_relaxed);
+	}
+
+	uint64_t TotalWorkerOptInvocations() const {
+		return total_worker_opt_invocations.load(std::memory_order_relaxed);
+	}
+
+	const vector<uint64_t> &StageRows() const {
+		return stage_rows;
+	}
+
+	const vector<uint64_t> &StageBytes() const {
+		return stage_bytes;
+	}
+
+	bool TryGetExchangeTelemetry(uint32_t exchange_id, uint64_t &out_bytes, uint64_t &out_max_part_bytes) const {
+		const auto it = exchange_id_to_idx.find(exchange_id);
+		if (it == exchange_id_to_idx.end()) {
+			return false;
+		}
+		out_bytes = exchange_bytes[it->second];
+		out_max_part_bytes = exchange_max_part_bytes[it->second];
+		return true;
+	}
+
+	bool FilterAnyApplied(idx_t filter_idx) const {
+		return filter_idx < live_filters.size() && live_filters[filter_idx].any_applied;
+	}
+
+	const vector<vector<WrittenFileWire>> &CollectedWrittenFiles() const {
+		return collected_written_files;
+	}
+
+	const vector<bool> &WorkerWriteCompleted() const {
+		return worker_write_completed;
+	}
+
+private:
+	struct LiveRuntimeFilter {
+		DistributedRuntimeFilterDescriptor desc;
+		unique_ptr<AdaptiveRuntimeFilterMerger> merger;
+		bool published_to_consumers = false;
+		uint64_t rows_before = 0;
+		uint64_t rows_after = 0;
+		bool any_applied = false;
+		bool any_scan_pushed = false;
+		bool any_bypassed = false;
+	};
+
+	StartStageRequest BuildStartRequest(const DistributedStageDescriptor &stage, uint32_t worker_pos) const {
+		const string session_id = plan.workers[worker_pos].worker_session_id.empty()
+		                              ? StringUtil::Format("worker-session-%u", worker_pos)
+		                              : plan.workers[worker_pos].worker_session_id;
+		PlanEnvelope env;
+		env.ir_version = CURRENT_PLAN_IR_VERSION;
+		env.query_id = plan.query_id;
+		env.worker_session_id = session_id;
+		env.worker_position = worker_pos;
+		env.execution_profile = local_profile;
+		env.session_semantics = session_semantics;
+		env.query_settings = plan.frozen_settings;
+		env.frozen_environment_digest = env.ComputeFrozenEnvironmentDigest();
+		env.plan_metadata = stage.metadata;
+		env.physical_plan_bytes = stage.per_worker_plan_bytes[worker_pos];
+		env.physical_plan_digest = stage.per_worker_plan_digests[worker_pos];
+		env.expected_pipeline_graph_digest = stage.per_worker_pipeline_digests[worker_pos];
+		env.remaining_budget_ms = plan.frozen_settings.max_query_duration_ms;
+		env.envelope_checksum = env.ComputeEnvelopeChecksum();
+
+		StartStageRequest req;
+		req.query_id = plan.query_id;
+		req.worker_session_id = session_id;
+		req.stage_id = stage.stage_id;
+		req.worker_position = worker_pos;
+		req.plan_envelope_bytes = PlanEnvelopeCodec::Encode(env);
+		req.output_routing = stage.output_routing;
+		req.output_routing.producer_partition = worker_pos;
+		if (plan.is_parallel_write && stage.stage_id == plan.parallel_write_stage_id) {
+			req.output_routing.write_staging_dir = write_staging_dir;
+			req.output_routing.write_request_id = write_request_id;
+		}
+		req.force_saturation = true;
+		req.build_filters = stage.build_filters;
+		req.probe_filters = stage.probe_filters;
+		for (auto &ep : req.output_routing.target_endpoints) {
+			if (ep == COORDINATOR_ENDPOINT_PLACEHOLDER) {
+				ep = actual_coord_endpoint;
+			}
+		}
+		return req;
+	}
+
+	void BroadcastRuntimeFilter(const DistributedRuntimeFilterDescriptor &desc,
+	                            const PublishRuntimeFilterRequest &pub_req) {
+		const uint32_t target_workers = MinValue<uint32_t>(stage_worker_counts[desc.consumer_stage_id],
+		                                                   static_cast<uint32_t>(worker_endpoints.size()));
+		for (uint32_t p = 0; p < target_workers; p++) {
+			try {
+				const auto ep = ParseAndNormalizeEndpoint(worker_endpoints[p]);
+				WorkerRpcClient::PublishRuntimeFilter(ep, worker_settings, pub_req);
+			} catch (...) {
+				// Best-effort publication so unreachable workers never stall remaining peers.
+			}
+		}
+	}
+
+	void DisableUnpublishedFilters(uint32_t only_producer_stage_id) {
+		vector<std::pair<DistributedRuntimeFilterDescriptor, PublishRuntimeFilterRequest>> to_publish;
+		{
+			std::lock_guard<std::mutex> guard(filter_mutex);
+			for (auto &lf : live_filters) {
+				if (lf.published_to_consumers) {
+					continue;
+				}
+				if (only_producer_stage_id != NumericLimits<uint32_t>::Maximum() &&
+				    lf.desc.producer_stage_id != only_producer_stage_id) {
+					continue;
+				}
+				lf.merger->Disable();
+				lf.published_to_consumers = true;
+
+				PublishRuntimeFilterRequest pub_req;
+				pub_req.query_id = query_id;
+				pub_req.filter_id = lf.desc.filter_id;
+				pub_req.filter_kind = lf.desc.filter_kind;
+				pub_req.effective_mode = static_cast<uint8_t>(AdaptiveFilterMode::DISABLED);
+				pub_req.disabled = true;
+				to_publish.emplace_back(lf.desc, std::move(pub_req));
+			}
+		}
+		for (const auto &entry : to_publish) {
+			BroadcastRuntimeFilter(entry.first, entry.second);
+		}
+	}
+
+	void RecordWorkerError(const string &msg, bool notify_cancel) {
+		bool first = false;
+		{
+			std::lock_guard<std::mutex> guard(error_mutex);
+			if (first_worker_error.empty()) {
+				first_worker_error = msg;
+				first = true;
+			}
+		}
+		any_worker_failed.store(true, std::memory_order_release);
+		DisableUnpublishedFilters(NumericLimits<uint32_t>::Maximum());
+		if (first && notify_cancel) {
+			CancelAllWorkers(msg);
+		}
+	}
+
+	void RunWorkerTask(const DistributedStageDescriptor &stage, uint32_t worker_pos, bool cancel_on_fail) {
+		try {
+			auto req = BuildStartRequest(stage, worker_pos);
+			const auto target_ep = ParseAndNormalizeEndpoint(plan.workers[worker_pos].endpoint);
+			const auto resp = WorkerRpcClient::StartStageTask(target_ep, plan.worker_settings, req);
+			total_bytes_sent.fetch_add(resp.bytes_sent, std::memory_order_relaxed);
+			total_worker_opt_invocations.fetch_add(resp.optimizer_invocations, std::memory_order_relaxed);
+			{
+				std::lock_guard<std::mutex> guard(telemetry_mutex);
+				if (worker_pos < worker_stats.size()) {
+					worker_stats[worker_pos].stages_executed += 1;
+					worker_stats[worker_pos].rows_produced += resp.rows_produced;
+					worker_stats[worker_pos].bytes_sent += resp.bytes_sent;
+					worker_stats[worker_pos].optimizer_invocations += resp.optimizer_invocations;
+				}
+				if (stage.stage_id < stage_rows.size()) {
+					stage_rows[stage.stage_id] += resp.rows_produced;
+					stage_bytes[stage.stage_id] += resp.bytes_sent;
+				}
+				const auto ex_it = exchange_id_to_idx.find(stage.output_routing.exchange_id);
+				if (ex_it != exchange_id_to_idx.end()) {
+					exchange_bytes[ex_it->second] += resp.bytes_sent;
+					exchange_max_part_bytes[ex_it->second] =
+					    MaxValue<uint64_t>(exchange_max_part_bytes[ex_it->second], resp.bytes_sent);
+				}
+			}
+
+			if (!resp.ok) {
+				DisableUnpublishedFilters(stage.stage_id);
+				const string err = resp.error_message.empty() ? "Worker stage task failed" : resp.error_message;
+				RecordWorkerError(err, cancel_on_fail);
+				return;
+			}
+
+			if (plan.is_parallel_write && stage.stage_id == plan.parallel_write_stage_id) {
+				std::lock_guard<std::mutex> guard(written_files_mutex);
+				if (worker_pos < collected_written_files.size()) {
+					collected_written_files[worker_pos] = resp.written_files;
+					worker_write_completed[worker_pos] = true;
+				}
+			}
+
+			vector<std::pair<DistributedRuntimeFilterDescriptor, PublishRuntimeFilterRequest>> to_publish;
+			if (!resp.filter_apply_stats.empty() || !resp.filter_contributions.empty()) {
+				std::lock_guard<std::mutex> guard(filter_mutex);
+				for (const auto &st : resp.filter_apply_stats) {
+					auto it = filter_id_to_idx.find(st.filter_id);
+					if (it != filter_id_to_idx.end()) {
+						auto &lf = live_filters[it->second];
+						lf.rows_before += st.rows_before;
+						lf.rows_after += st.rows_after;
+						if (st.applied) {
+							lf.any_applied = true;
+						}
+						if (st.scan_pushed) {
+							lf.any_scan_pushed = true;
+						}
+						if (st.bypassed) {
+							lf.any_bypassed = true;
+						}
+					}
+				}
+				for (const auto &wire : resp.filter_contributions) {
+					auto it = filter_id_to_idx.find(wire.filter_id);
+					if (it == filter_id_to_idx.end()) {
+						continue;
+					}
+					auto &lf = live_filters[it->second];
+					AdaptiveFilterContribution contrib;
+					contrib.producer_partition = wire.producer_partition;
+					contrib.empty = wire.empty;
+					contrib.has_bounds = wire.has_bounds;
+					contrib.min_val = wire.min_val;
+					contrib.max_val = wire.max_val;
+					contrib.distinct_count = wire.distinct_count;
+					contrib.is_string_key = wire.is_string_key;
+					contrib.exact_int_keys = wire.keys;
+					contrib.exact_string_keys = wire.string_keys;
+					contrib.bloom_bytes = wire.bloom_bytes;
+					contrib.saturated = wire.overflowed;
+
+					lf.merger->SubmitWorkerContribution(contrib);
+
+					const auto new_state = lf.merger->GetState();
+					if (!lf.published_to_consumers && new_state != FilterPublishState::NOT_READY) {
+						lf.published_to_consumers = true;
+						const auto eff = lf.merger->GetEffectiveMode();
+						PublishRuntimeFilterRequest pub_req;
+						pub_req.query_id = plan.query_id;
+						pub_req.filter_id = lf.desc.filter_id;
+						pub_req.filter_kind = (eff == AdaptiveFilterMode::MIN_MAX) ? uint8_t(0) : lf.desc.filter_kind;
+						pub_req.effective_mode = static_cast<uint8_t>(eff);
+						pub_req.disabled = (new_state == FilterPublishState::DISABLED);
+						if (!pub_req.disabled) {
+							pub_req.complete_empty = (eff == AdaptiveFilterMode::COMPLETE_EMPTY);
+							pub_req.has_bounds = lf.merger->GetMinMaxBounds(pub_req.min_val, pub_req.max_val);
+							pub_req.bloom_keys = lf.merger->GetExactIntKeys();
+							pub_req.string_keys = lf.merger->GetExactStringKeys();
+							pub_req.bloom_bytes = lf.merger->GetBloomBytes();
+						}
+						to_publish.emplace_back(lf.desc, std::move(pub_req));
+					}
+				}
+			}
+			// Broadcast merged runtime filter artifacts outside filter_mutex to avoid holding locks over RPCs.
+			for (const auto &entry : to_publish) {
+				BroadcastRuntimeFilter(entry.first, entry.second);
+			}
+		} catch (const std::exception &ex) {
+			DisableUnpublishedFilters(stage.stage_id);
+			RecordWorkerError(ex.what(), cancel_on_fail);
+		}
+	}
+
+	ClientContext &context;
+	shared_ptr<QueryExchangeHub> hub;
+	const DistributedQueryPlan &plan;
+	// Owned cancellation metadata so concurrent CancelAllWorkers callbacks never dereference `plan`.
+	string query_id;
+	GlobalWorkerSettings worker_settings;
+	vector<string> worker_endpoints;
+	vector<string> unique_worker_endpoints;
+	vector<uint32_t> stage_worker_counts;
+	string actual_coord_endpoint;
+	string write_staging_dir;
+	string write_request_id;
+	ExecutionProfile local_profile;
+	SessionSemanticsManifest session_semantics;
+
+	std::atomic<bool> cancel_dispatched {false};
+	std::atomic<bool> externally_cancelled {false};
+	std::mutex cancel_exec_mutex;
+	std::atomic<idx_t> active_worker_threads {0};
+	std::mutex active_done_mu;
+	std::condition_variable active_done_cv;
+
+	std::mutex filter_mutex;
+	vector<LiveRuntimeFilter> live_filters;
+	std::unordered_map<uint32_t, idx_t> filter_id_to_idx;
+
+	std::mutex telemetry_mutex;
+	vector<WorkerExecutionStats> worker_stats;
+	vector<uint64_t> stage_rows;
+	vector<uint64_t> stage_bytes;
+	std::unordered_map<uint32_t, idx_t> exchange_id_to_idx;
+	vector<uint64_t> exchange_bytes;
+	vector<uint64_t> exchange_max_part_bytes;
+
+	std::mutex written_files_mutex;
+	vector<vector<WrittenFileWire>> collected_written_files;
+	vector<bool> worker_write_completed;
+
+	std::atomic<uint64_t> total_bytes_sent {0};
+	std::atomic<uint64_t> total_worker_opt_invocations {0};
+	std::atomic<bool> any_worker_failed {false};
+	mutable std::mutex error_mutex;
+	string first_worker_error;
+};
+
 } // namespace
 
 //===--------------------------------------------------------------------===//
@@ -3854,6 +4724,65 @@ unique_ptr<DistributedQueryPlan> PhysicalPlanFragmenter::Fragment(ClientContext 
 	return plan;
 }
 
+unique_ptr<DistributedQueryPlan> PhysicalPlanFragmenter::FragmentForParallelWrite(
+    ClientContext &context, PhysicalPlan &input_physical_plan, const vector<string> &write_column_names,
+    const string &target_dir, const string &compression, uint64_t row_group_size, bool write_empty_file,
+    CopyOverwriteMode overwrite_mode, const string &query_id, const string &cluster_name,
+    const vector<WorkerCandidate> &workers, const FrozenQuerySettings &frozen_settings,
+    const GlobalWorkerSettings &worker_settings) {
+	if (target_dir.empty()) {
+		return nullptr;
+	}
+	const string normalized_target = DirectoryParquetCommitAdapter::NormalizeDirectoryTarget(target_dir);
+	if (normalized_target.empty()) {
+		return nullptr;
+	}
+
+	auto dist_plan = PhysicalPlanFragmenter::Fragment(context, input_physical_plan, write_column_names, query_id,
+	                                                  cluster_name, workers, frozen_settings, worker_settings);
+	if (!dist_plan || dist_plan->has_coordinator_root_plan || dist_plan->stages.empty()) {
+		return nullptr;
+	}
+
+	auto &final_stage = dist_plan->stages.back();
+	if (final_stage.is_coordinator_root || final_stage.worker_count == 0) {
+		return nullptr;
+	}
+
+	const uint32_t root_ex_id = dist_plan->root_gather_exchange_id;
+	if (final_stage.output_routing.exchange_id == root_ex_id) {
+		dist_plan->exchanges.erase(std::remove_if(dist_plan->exchanges.begin(), dist_plan->exchanges.end(),
+		                                          [root_ex_id](const DistributedExchangeDescriptor &ex) {
+			                                          return ex.exchange_id == root_ex_id;
+		                                          }),
+		                           dist_plan->exchanges.end());
+	}
+
+	const vector<string> effective_col_names =
+	    (write_column_names.size() == dist_plan->output_types.size()) ? write_column_names : dist_plan->output_names;
+	const string effective_compression = compression.empty() ? string("snappy") : compression;
+	const uint64_t effective_row_group_size = (row_group_size > 0) ? row_group_size : 122880ULL;
+
+	final_stage.output_routing.kind = StageOutputRoutingKind::PARALLEL_PARQUET_WRITE;
+	final_stage.output_routing.target_endpoints.clear();
+	final_stage.output_routing.spool_uri.clear();
+	final_stage.output_routing.hash_key_columns.clear();
+	final_stage.output_routing.write_column_names = effective_col_names;
+	final_stage.output_routing.write_compression = effective_compression;
+	final_stage.output_routing.write_row_group_size = effective_row_group_size;
+	final_stage.output_routing.write_empty_file = write_empty_file;
+
+	dist_plan->is_parallel_write = true;
+	dist_plan->write_target_dir = normalized_target;
+	dist_plan->write_column_names = effective_col_names;
+	dist_plan->write_compression = effective_compression;
+	dist_plan->write_row_group_size = effective_row_group_size;
+	dist_plan->write_empty_file = write_empty_file;
+	dist_plan->write_overwrite_mode = overwrite_mode;
+	dist_plan->parallel_write_stage_id = final_stage.stage_id;
+	return dist_plan;
+}
+
 //===--------------------------------------------------------------------===//
 // DistributedQueryCoordinator
 //===--------------------------------------------------------------------===//
@@ -3875,27 +4804,9 @@ vector<unique_ptr<DataChunk>> DistributedQueryCoordinator::ExecuteDistributedPla
 	runtime_state->TryGetBoundEndpoint(local_endpoint);
 
 	// Always clean up remote Worker hubs, Coordinator exchange channels, and temporary spool segments on scope exit
-	// (runs after join_workers_guard so every Worker stage task has finished).
+	// (runs after join_workers_guard and cleanup_runner_cancel so every Worker stage task and cancel RPC has finished).
 	ScopeExit cleanup_guard([&]() {
-		std::unordered_set<string> remote_endpoints;
-		remote_endpoints.reserve(plan.workers.size());
-		for (const auto &w : plan.workers) {
-			if (!w.endpoint.empty() && w.endpoint != local_endpoint) {
-				remote_endpoints.insert(w.endpoint);
-			}
-		}
-		if (!remote_endpoints.empty()) {
-			CleanupQueryRequest cleanup_req;
-			cleanup_req.query_id = plan.query_id;
-			for (const auto &ep_str : remote_endpoints) {
-				try {
-					const auto ep = ParseAndNormalizeEndpoint(ep_str);
-					(void)WorkerRpcClient::CleanupQuery(ep, plan.worker_settings, cleanup_req, 2000);
-				} catch (...) {
-					// Best-effort remote hub cleanup must never mask query results or errors.
-				}
-			}
-		}
+		CleanupQueryOnRemoteWorkers(plan, local_endpoint);
 		hub->CleanupQuery(plan.query_id);
 		if (plan.use_shared_spool && !plan.spool_uri.empty()) {
 			try {
@@ -3936,305 +4847,21 @@ vector<unique_ptr<DataChunk>> DistributedQueryCoordinator::ExecuteDistributedPla
 
 	// Collect Coordinator-bound gather exchange IDs for PrepareExchange and early-stop detection.
 	vector<uint32_t> coordinator_gather_exchanges;
-	if (!plan.use_shared_spool) {
-		for (const auto &ex : plan.exchanges) {
-			if (ex.kind == StageOutputRoutingKind::GATHER) {
-				coordinator_gather_exchanges.push_back(ex.exchange_id);
-				hub->PrepareChannel(plan.query_id, ex.exchange_id, 0, ex.producer_count,
-				                    plan.frozen_settings.exchange_credit_bytes, &BufferManager::GetBufferManager(db));
-			} else {
-				for (uint32_t p = 0; p < ex.consumer_count; p++) {
-					PrepareExchangeRequest prep;
-					prep.query_id = plan.query_id;
-					prep.exchange_id = ex.exchange_id;
-					prep.partition_id = p;
-					prep.expected_producers = ex.producer_count;
-					prep.credit_limit_bytes = plan.frozen_settings.exchange_credit_bytes;
-					const auto target_ep = ParseAndNormalizeEndpoint(plan.workers[p].endpoint);
-					WorkerRpcClient::PrepareExchange(target_ep, plan.worker_settings, prep);
-				}
-			}
+	auto runner = make_shared_ptr<DistributedStageRunner>(context, hub, plan, actual_coord_endpoint);
+	weak_ptr<DistributedStageRunner> weak_runner = runner;
+	const uint64_t runner_cancel_handle = hub->RegisterCancelCallback(plan.query_id, [weak_runner]() {
+		if (auto r = weak_runner.lock()) {
+			r->MarkExternallyCancelledIfNoFailure();
+			r->CancelAllWorkers("Query cancelled via QueryExchangeHub");
 		}
-	}
+	});
+	ScopeExit cleanup_runner_cancel([&]() {
+		hub->UnregisterCancelCallback(plan.query_id, runner_cancel_handle);
+		runner->FinalizeCancellation();
+	});
 
-	// Capture session semantics and execution profile once on Coordinator for all sealed envelopes.
-	const auto local_profile = ExecutionProfile::CurrentLocal();
-	const auto session_semantics = SessionSemanticsManifest::CaptureFromContext(context);
+	runner->PrepareExchanges(db, &coordinator_gather_exchanges);
 
-	auto build_start_request = [&](const DistributedStageDescriptor &stage, uint32_t worker_pos) -> StartStageRequest {
-		const string session_id = plan.workers[worker_pos].worker_session_id.empty()
-		                              ? StringUtil::Format("worker-session-%u", worker_pos)
-		                              : plan.workers[worker_pos].worker_session_id;
-		PlanEnvelope env;
-		env.ir_version = CURRENT_PLAN_IR_VERSION;
-		env.query_id = plan.query_id;
-		env.worker_session_id = session_id;
-		env.worker_position = worker_pos;
-		env.execution_profile = local_profile;
-		env.session_semantics = session_semantics;
-		env.query_settings = plan.frozen_settings;
-		env.frozen_environment_digest = env.ComputeFrozenEnvironmentDigest();
-		env.plan_metadata = stage.metadata;
-		env.physical_plan_bytes = stage.per_worker_plan_bytes[worker_pos];
-		env.physical_plan_digest = stage.per_worker_plan_digests[worker_pos];
-		env.expected_pipeline_graph_digest = stage.per_worker_pipeline_digests[worker_pos];
-		env.remaining_budget_ms = plan.frozen_settings.max_query_duration_ms;
-		env.envelope_checksum = env.ComputeEnvelopeChecksum();
-
-		StartStageRequest req;
-		req.query_id = plan.query_id;
-		req.worker_session_id = session_id;
-		req.stage_id = stage.stage_id;
-		req.worker_position = worker_pos;
-		req.plan_envelope_bytes = PlanEnvelopeCodec::Encode(env);
-		req.output_routing = stage.output_routing;
-		req.output_routing.producer_partition = worker_pos;
-		req.force_saturation = true;
-		req.build_filters = stage.build_filters;
-		req.probe_filters = stage.probe_filters;
-		for (auto &ep : req.output_routing.target_endpoints) {
-			if (ep == COORDINATOR_ENDPOINT_PLACEHOLDER) {
-				ep = actual_coord_endpoint;
-			}
-		}
-		return req;
-	};
-
-	// Initialize Coordinator-side AdaptiveRuntimeFilterMerger instances and per-node/per-stage telemetry accumulators.
-	struct LiveRuntimeFilter {
-		DistributedRuntimeFilterDescriptor desc;
-		unique_ptr<AdaptiveRuntimeFilterMerger> merger;
-		bool published_to_consumers = false;
-		uint64_t rows_before = 0;
-		uint64_t rows_after = 0;
-		bool any_applied = false;
-		bool any_scan_pushed = false;
-		bool any_bypassed = false;
-	};
-	std::mutex filter_mutex;
-	vector<LiveRuntimeFilter> live_filters;
-	std::unordered_map<uint32_t, idx_t> filter_id_to_idx;
-	live_filters.reserve(plan.runtime_filters.size());
-	for (const auto &rf : plan.runtime_filters) {
-		if (rf.producer_stage_id >= plan.stages.size() || rf.consumer_stage_id >= plan.stages.size()) {
-			continue;
-		}
-		LiveRuntimeFilter lf;
-		lf.desc = rf;
-		const uint32_t expected_producers = MaxValue<uint32_t>(1U, plan.stages[rf.producer_stage_id].worker_count);
-		const uint32_t bloom_blocks = (rf.bloom_num_blocks >= SplitBlockBloomFilter::MIN_BLOCKS &&
-		                               rf.bloom_num_blocks <= SplitBlockBloomFilter::MAX_BLOCKS &&
-		                               (rf.bloom_num_blocks & (rf.bloom_num_blocks - 1U)) == 0U)
-		                                  ? rf.bloom_num_blocks
-		                                  : 1024U;
-		lf.merger = make_uniq<AdaptiveRuntimeFilterMerger>(expected_producers, bloom_blocks, rf.in_set_limit,
-		                                                   RUNTIME_FILTER_MAX_BLOOM_NDV, rf.supports_min_max);
-		filter_id_to_idx[rf.filter_id] = live_filters.size();
-		live_filters.push_back(std::move(lf));
-	}
-
-	auto broadcast_runtime_filter = [&](const DistributedRuntimeFilterDescriptor &desc,
-	                                    const PublishRuntimeFilterRequest &pub_req) {
-		const uint32_t target_workers = MinValue<uint32_t>(plan.stages[desc.consumer_stage_id].worker_count,
-		                                                   static_cast<uint32_t>(plan.workers.size()));
-		for (uint32_t p = 0; p < target_workers; p++) {
-			try {
-				const auto ep = ParseAndNormalizeEndpoint(plan.workers[p].endpoint);
-				WorkerRpcClient::PublishRuntimeFilter(ep, plan.worker_settings, pub_req);
-			} catch (...) {
-				// Best-effort publication so unreachable workers never stall remaining peers.
-			}
-		}
-	};
-
-	auto disable_unpublished_filters = [&](uint32_t only_producer_stage_id) {
-		vector<std::pair<DistributedRuntimeFilterDescriptor, PublishRuntimeFilterRequest>> to_publish;
-		{
-			std::lock_guard<std::mutex> guard(filter_mutex);
-			for (auto &lf : live_filters) {
-				if (lf.published_to_consumers) {
-					continue;
-				}
-				if (only_producer_stage_id != NumericLimits<uint32_t>::Maximum() &&
-				    lf.desc.producer_stage_id != only_producer_stage_id) {
-					continue;
-				}
-				lf.merger->Disable();
-				lf.published_to_consumers = true;
-
-				PublishRuntimeFilterRequest pub_req;
-				pub_req.query_id = plan.query_id;
-				pub_req.filter_id = lf.desc.filter_id;
-				pub_req.filter_kind = lf.desc.filter_kind;
-				pub_req.effective_mode = static_cast<uint8_t>(AdaptiveFilterMode::DISABLED);
-				pub_req.disabled = true;
-				to_publish.emplace_back(lf.desc, std::move(pub_req));
-			}
-		}
-		for (const auto &entry : to_publish) {
-			broadcast_runtime_filter(entry.first, entry.second);
-		}
-	};
-
-	auto cancel_all_workers = [&](const string &reason) {
-		disable_unpublished_filters(NumericLimits<uint32_t>::Maximum());
-		CancelQueryRequest cancel_req;
-		cancel_req.query_id = plan.query_id;
-		cancel_req.reason = reason;
-		for (const auto &w : plan.workers) {
-			try {
-				const auto ep = ParseAndNormalizeEndpoint(w.endpoint);
-				WorkerRpcClient::CancelQuery(ep, plan.worker_settings, cancel_req, 2000);
-			} catch (...) {
-				// Best-effort remote cancellation.
-			}
-		}
-		hub->CancelQuery(plan.query_id, reason);
-	};
-
-	std::mutex telemetry_mutex;
-	vector<WorkerExecutionStats> worker_stats(plan.workers.size());
-	for (uint32_t p = 0; p < static_cast<uint32_t>(plan.workers.size()); p++) {
-		worker_stats[p].worker_position = p;
-		worker_stats[p].endpoint = plan.workers[p].endpoint;
-	}
-	vector<uint64_t> stage_rows(plan.stages.size(), 0);
-	vector<uint64_t> stage_bytes(plan.stages.size(), 0);
-	vector<uint64_t> exchange_bytes(plan.exchanges.size(), 0);
-	vector<uint64_t> exchange_max_part_bytes(plan.exchanges.size(), 0);
-
-	std::atomic<uint64_t> total_bytes_sent {0};
-	std::atomic<uint64_t> total_worker_opt_invocations {0};
-	std::atomic<bool> any_worker_failed {false};
-	std::mutex error_mutex;
-	string first_worker_error;
-
-	auto record_worker_error = [&](const string &msg, bool notify_cancel) {
-		bool first = false;
-		{
-			std::lock_guard<std::mutex> guard(error_mutex);
-			if (first_worker_error.empty()) {
-				first_worker_error = msg;
-				first = true;
-			}
-		}
-		any_worker_failed.store(true, std::memory_order_release);
-		disable_unpublished_filters(NumericLimits<uint32_t>::Maximum());
-		if (first && notify_cancel) {
-			cancel_all_workers(msg);
-		}
-	};
-
-	auto run_worker_task = [&](const DistributedStageDescriptor &stage, uint32_t worker_pos, bool cancel_on_fail) {
-		try {
-			auto req = build_start_request(stage, worker_pos);
-			const auto target_ep = ParseAndNormalizeEndpoint(plan.workers[worker_pos].endpoint);
-			const auto resp = WorkerRpcClient::StartStageTask(target_ep, plan.worker_settings, req);
-			total_bytes_sent.fetch_add(resp.bytes_sent, std::memory_order_relaxed);
-			total_worker_opt_invocations.fetch_add(resp.optimizer_invocations, std::memory_order_relaxed);
-			{
-				std::lock_guard<std::mutex> guard(telemetry_mutex);
-				if (worker_pos < worker_stats.size()) {
-					worker_stats[worker_pos].stages_executed += 1;
-					worker_stats[worker_pos].rows_produced += resp.rows_produced;
-					worker_stats[worker_pos].bytes_sent += resp.bytes_sent;
-					worker_stats[worker_pos].optimizer_invocations += resp.optimizer_invocations;
-				}
-				if (stage.stage_id < stage_rows.size()) {
-					stage_rows[stage.stage_id] += resp.rows_produced;
-					stage_bytes[stage.stage_id] += resp.bytes_sent;
-				}
-				const uint32_t out_ex = stage.output_routing.exchange_id;
-				if (out_ex < exchange_bytes.size()) {
-					exchange_bytes[out_ex] += resp.bytes_sent;
-					exchange_max_part_bytes[out_ex] =
-					    MaxValue<uint64_t>(exchange_max_part_bytes[out_ex], resp.bytes_sent);
-				}
-			}
-
-			if (!resp.ok) {
-				disable_unpublished_filters(stage.stage_id);
-				const string err = resp.error_message.empty() ? "Worker stage task failed" : resp.error_message;
-				record_worker_error(err, cancel_on_fail);
-				return;
-			}
-
-			vector<std::pair<DistributedRuntimeFilterDescriptor, PublishRuntimeFilterRequest>> to_publish;
-			if (!resp.filter_apply_stats.empty() || !resp.filter_contributions.empty()) {
-				std::lock_guard<std::mutex> guard(filter_mutex);
-				for (const auto &st : resp.filter_apply_stats) {
-					auto it = filter_id_to_idx.find(st.filter_id);
-					if (it != filter_id_to_idx.end()) {
-						auto &lf = live_filters[it->second];
-						lf.rows_before += st.rows_before;
-						lf.rows_after += st.rows_after;
-						if (st.applied) {
-							lf.any_applied = true;
-						}
-						if (st.scan_pushed) {
-							lf.any_scan_pushed = true;
-						}
-						if (st.bypassed) {
-							lf.any_bypassed = true;
-						}
-					}
-				}
-				for (const auto &wire : resp.filter_contributions) {
-					auto it = filter_id_to_idx.find(wire.filter_id);
-					if (it == filter_id_to_idx.end()) {
-						continue;
-					}
-					auto &lf = live_filters[it->second];
-					AdaptiveFilterContribution contrib;
-					contrib.producer_partition = wire.producer_partition;
-					contrib.empty = wire.empty;
-					contrib.has_bounds = wire.has_bounds;
-					contrib.min_val = wire.min_val;
-					contrib.max_val = wire.max_val;
-					contrib.distinct_count = wire.distinct_count;
-					contrib.is_string_key = wire.is_string_key;
-					contrib.exact_int_keys = wire.keys;
-					contrib.exact_string_keys = wire.string_keys;
-					contrib.bloom_bytes = wire.bloom_bytes;
-					contrib.saturated = wire.overflowed;
-
-					lf.merger->SubmitWorkerContribution(contrib);
-
-					const auto new_state = lf.merger->GetState();
-					if (!lf.published_to_consumers && new_state != FilterPublishState::NOT_READY) {
-						lf.published_to_consumers = true;
-						const auto eff = lf.merger->GetEffectiveMode();
-						PublishRuntimeFilterRequest pub_req;
-						pub_req.query_id = plan.query_id;
-						pub_req.filter_id = lf.desc.filter_id;
-						pub_req.filter_kind = (eff == AdaptiveFilterMode::MIN_MAX) ? uint8_t(0) : lf.desc.filter_kind;
-						pub_req.effective_mode = static_cast<uint8_t>(eff);
-						pub_req.disabled = (new_state == FilterPublishState::DISABLED);
-						if (!pub_req.disabled) {
-							pub_req.complete_empty = (eff == AdaptiveFilterMode::COMPLETE_EMPTY);
-							pub_req.has_bounds = lf.merger->GetMinMaxBounds(pub_req.min_val, pub_req.max_val);
-							pub_req.bloom_keys = lf.merger->GetExactIntKeys();
-							pub_req.string_keys = lf.merger->GetExactStringKeys();
-							pub_req.bloom_bytes = lf.merger->GetBloomBytes();
-						}
-						to_publish.emplace_back(lf.desc, std::move(pub_req));
-					}
-				}
-			}
-			// Broadcast merged runtime filter artifacts outside filter_mutex to avoid holding locks over RPCs.
-			for (const auto &entry : to_publish) {
-				broadcast_runtime_filter(entry.first, entry.second);
-			}
-		} catch (const std::exception &ex) {
-			disable_unpublished_filters(stage.stage_id);
-			record_worker_error(ex.what(), cancel_on_fail);
-		}
-	};
-
-	// Step 2: Launch Worker stages.
-	// In SHARED_SPOOL mode, execute stages in topological wave order respecting BOTH exchange dependencies AND
-	// runtime filter dependencies so build stages publish filters before probe waves start.
-	// In DIRECT_STREAM mode, launch all Worker stages concurrently.
 	vector<std::thread> worker_threads;
 	ScopeExit join_workers_guard([&]() {
 		for (auto &t : worker_threads) {
@@ -4243,104 +4870,7 @@ vector<unique_ptr<DataChunk>> DistributedQueryCoordinator::ExecuteDistributedPla
 			}
 		}
 	});
-	if (plan.use_shared_spool) {
-		const idx_t num_stages = plan.stages.size();
-		vector<bool> is_worker_stage(num_stages, false);
-		idx_t worker_stage_count = 0;
-		for (idx_t s = 0; s < num_stages; s++) {
-			if (!plan.stages[s].is_coordinator_root) {
-				is_worker_stage[s] = true;
-				worker_stage_count++;
-			}
-		}
-
-		std::set<std::pair<uint32_t, uint32_t>> dep_edges;
-		for (idx_t s = 0; s < num_stages; s++) {
-			if (!is_worker_stage[s]) {
-				continue;
-			}
-			for (uint32_t in_ex : plan.stages[s].input_exchange_ids) {
-				if (in_ex < plan.exchanges.size()) {
-					const uint32_t prod = plan.exchanges[in_ex].producer_stage_id;
-					if (prod < num_stages && is_worker_stage[prod] && prod != static_cast<uint32_t>(s)) {
-						dep_edges.insert({prod, static_cast<uint32_t>(s)});
-					}
-				}
-			}
-		}
-		for (const auto &rf : plan.runtime_filters) {
-			if (rf.producer_stage_id < num_stages && rf.consumer_stage_id < num_stages &&
-			    is_worker_stage[rf.producer_stage_id] && is_worker_stage[rf.consumer_stage_id] &&
-			    rf.producer_stage_id != rf.consumer_stage_id) {
-				dep_edges.insert({rf.producer_stage_id, rf.consumer_stage_id});
-			}
-		}
-
-		vector<vector<uint32_t>> adj(num_stages);
-		vector<uint32_t> in_degree(num_stages, 0);
-		for (const auto &edge : dep_edges) {
-			adj[edge.first].push_back(edge.second);
-			in_degree[edge.second]++;
-		}
-
-		std::priority_queue<uint32_t, vector<uint32_t>, std::greater<uint32_t>> ready;
-		for (uint32_t s = 0; s < static_cast<uint32_t>(num_stages); s++) {
-			if (is_worker_stage[s] && in_degree[s] == 0) {
-				ready.push(s);
-			}
-		}
-
-		vector<uint32_t> topo_order;
-		topo_order.reserve(worker_stage_count);
-		while (!ready.empty()) {
-			const uint32_t u = ready.top();
-			ready.pop();
-			topo_order.push_back(u);
-			for (uint32_t v : adj[u]) {
-				in_degree[v]--;
-				if (in_degree[v] == 0) {
-					ready.push(v);
-				}
-			}
-		}
-		if (topo_order.size() != worker_stage_count) {
-			ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "STAGE_DEPENDENCY_CYCLE",
-			                    "Distributed stage DAG contains a cycle across exchange and runtime filter edges");
-		}
-
-		for (uint32_t stage_idx : topo_order) {
-			const DistributedStageDescriptor *stage_ptr = &plan.stages[stage_idx];
-			{
-				vector<std::thread> wave_threads;
-				ScopeExit join_wave_guard([&]() {
-					for (auto &t : wave_threads) {
-						if (t.joinable()) {
-							t.join();
-						}
-					}
-				});
-				wave_threads.reserve(stage_ptr->worker_count);
-				for (uint32_t p = 0; p < stage_ptr->worker_count; p++) {
-					wave_threads.emplace_back(
-					    [&, stage_ptr, p]() { run_worker_task(*stage_ptr, p, /*cancel_on_fail=*/false); });
-				}
-			}
-			if (any_worker_failed.load(std::memory_order_acquire)) {
-				ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "WORKER_STAGE_FAILED", first_worker_error);
-			}
-		}
-	} else {
-		for (const auto &stage : plan.stages) {
-			if (stage.is_coordinator_root) {
-				continue;
-			}
-			const DistributedStageDescriptor *stage_ptr = &stage;
-			for (uint32_t p = 0; p < stage.worker_count; p++) {
-				worker_threads.emplace_back(
-				    [&, stage_ptr, p]() { run_worker_task(*stage_ptr, p, /*cancel_on_fail=*/true); });
-			}
-		}
-	}
+	runner->LaunchWorkerStages(worker_threads);
 
 	// Step 3: Execute Coordinator root fragment (or drain final gather exchange).
 	vector<unique_ptr<DataChunk>> result_chunks;
@@ -4349,7 +4879,7 @@ vector<unique_ptr<DataChunk>> DistributedQueryCoordinator::ExecuteDistributedPla
 		if (plan.has_coordinator_root_plan) {
 			auto coord_con = Connection::CreateInternal(context);
 			auto &coord_ctx = *coord_con.context;
-			session_semantics.ApplyAndVerifyOnWorker(coord_ctx);
+			runner->SessionSemantics().ApplyAndVerifyOnWorker(coord_ctx);
 			weak_ptr<ClientContext> weak_coord_ctx = coord_con.context;
 			const uint64_t cancel_handle = hub->RegisterCancelCallback(plan.query_id, [weak_coord_ctx]() {
 				if (auto ctx = weak_coord_ctx.lock()) {
@@ -4386,7 +4916,7 @@ vector<unique_ptr<DataChunk>> DistributedQueryCoordinator::ExecuteDistributedPla
 			}
 
 			// Detect early-stop roots (e.g. LIMIT) where Coordinator finished before all upstream gather EOS arrived.
-			if (!plan.use_shared_spool && !any_worker_failed.load(std::memory_order_acquire)) {
+			if (!plan.use_shared_spool && !runner->HasWorkerFailure()) {
 				for (uint32_t ex_id : coordinator_gather_exchanges) {
 					auto ch = hub->GetChannel(plan.query_id, ex_id, 0);
 					if (!ch) {
@@ -4402,7 +4932,7 @@ vector<unique_ptr<DataChunk>> DistributedQueryCoordinator::ExecuteDistributedPla
 					}
 				}
 				if (early_stop_cancelled) {
-					cancel_all_workers("Coordinator root completed early (LIMIT/early-stop)");
+					runner->CancelAllWorkers("Coordinator root completed early (LIMIT/early-stop)");
 					hub->CancelQuery(plan.query_id, "early_stop");
 				}
 			}
@@ -4444,28 +4974,23 @@ vector<unique_ptr<DataChunk>> DistributedQueryCoordinator::ExecuteDistributedPla
 			}
 		}
 	} catch (...) {
-		if (!plan.use_shared_spool) {
-			cancel_all_workers("Coordinator root execution failed");
+		if (context.IsInterrupted()) {
+			runner->MarkExternallyCancelledIfNoFailure();
 		}
-		for (auto &t : worker_threads) {
-			if (t.joinable()) {
-				t.join();
-			}
-		}
-		if (any_worker_failed.load(std::memory_order_acquire) && !first_worker_error.empty()) {
-			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "WORKER_STAGE_FAILED", first_worker_error);
+		runner->CancelAllWorkers("Coordinator root execution failed");
+		runner->JoinLaunchedWorkersWithInterruptWatch(worker_threads, "Coordinator root execution failed");
+		const string first_err = runner->FirstWorkerError();
+		if (runner->HasWorkerFailure() && !first_err.empty() && !context.IsInterrupted() &&
+		    !runner->WasExternallyCancelled()) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "WORKER_STAGE_FAILED", first_err);
 		}
 		throw;
 	}
 
-	for (auto &t : worker_threads) {
-		if (t.joinable()) {
-			t.join();
-		}
-	}
+	runner->JoinLaunchedWorkersWithInterruptWatch(worker_threads, "Distributed query cancelled");
 
-	if (any_worker_failed.load(std::memory_order_acquire) && !early_stop_cancelled) {
-		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "WORKER_STAGE_FAILED", first_worker_error);
+	if (runner->HasWorkerFailure() && !early_stop_cancelled) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "WORKER_STAGE_FAILED", runner->FirstWorkerError());
 	}
 
 	uint64_t coord_output_rows = 0;
@@ -4475,33 +5000,7 @@ vector<unique_ptr<DataChunk>> DistributedQueryCoordinator::ExecuteDistributedPla
 		}
 	}
 
-	DistributedQueryExecutionSummary summary;
-	summary.query_id = plan.query_id;
-	summary.cluster_name = plan.cluster_name;
-	summary.total_stages = static_cast<uint64_t>(plan.stages.size());
-	summary.total_bytes_exchanged = total_bytes_sent.load(std::memory_order_relaxed);
-	summary.total_worker_optimizer_invocations = total_worker_opt_invocations.load(std::memory_order_relaxed);
-	summary.per_worker = worker_stats;
-	summary.per_filter.reserve(live_filters.size());
-	for (const auto &lf : live_filters) {
-		RuntimeFilterExecutionStats rfs;
-		rfs.filter_id = lf.desc.filter_id;
-		const auto st = lf.merger->GetState();
-		if (st == FilterPublishState::PUBLISHED) {
-			rfs.state = "PUBLISHED";
-		} else if (st == FilterPublishState::DISABLED) {
-			rfs.state = "DISABLED";
-		} else {
-			rfs.state = "NOT_READY";
-		}
-		rfs.effective_mode = AdaptiveFilterModeToString(lf.merger->GetEffectiveMode());
-		rfs.rows_before = lf.rows_before;
-		rfs.rows_after = lf.rows_after;
-		rfs.pruned_rows = (lf.rows_before >= lf.rows_after) ? (lf.rows_before - lf.rows_after) : 0;
-		rfs.scan_pushed = lf.any_scan_pushed;
-		rfs.bypassed = lf.any_bypassed;
-		summary.per_filter.push_back(std::move(rfs));
-	}
+	const auto summary = runner->BuildExecutionSummary();
 	runtime_state->RecordExecutionSummary(summary);
 
 	// Attach a sealed runtime profile overlay when running under EXPLAIN ANALYZE (FORMAT duckskein | duckskein_json).
@@ -4521,6 +5020,8 @@ vector<unique_ptr<DataChunk>> DistributedQueryCoordinator::ExecuteDistributedPla
 				overlay.worker_targets.push_back(std::move(wta));
 			}
 
+			const auto &stage_rows = runner->StageRows();
+			const auto &stage_bytes = runner->StageBytes();
 			for (const auto &stage : plan.stages) {
 				FragmentActual fa;
 				fa.fragment_id = StringUtil::Format("F%u", stage.stage_id);
@@ -4544,9 +5045,11 @@ vector<unique_ptr<DataChunk>> DistributedQueryCoordinator::ExecuteDistributedPla
 			for (const auto &ex : plan.exchanges) {
 				ExchangeActual ea;
 				ea.exchange_id = StringUtil::Format("E%u", ex.exchange_id);
-				if (ex.exchange_id < exchange_bytes.size()) {
-					ea.bytes = exchange_bytes[ex.exchange_id];
-					ea.max_partition_bytes = exchange_max_part_bytes[ex.exchange_id];
+				uint64_t ex_bytes = 0;
+				uint64_t ex_max_bytes = 0;
+				if (runner->TryGetExchangeTelemetry(ex.exchange_id, ex_bytes, ex_max_bytes)) {
+					ea.bytes = ex_bytes;
+					ea.max_partition_bytes = ex_max_bytes;
 				}
 				ea.credit_stall_ms = 0.0;
 				overlay.exchanges_actual.push_back(std::move(ea));
@@ -4557,7 +5060,7 @@ vector<unique_ptr<DataChunk>> DistributedQueryCoordinator::ExecuteDistributedPla
 				FilterActual fa;
 				fa.filter_id = StringUtil::Format("RF%u", rfs.filter_id);
 				fa.state = rfs.state;
-				fa.consumer_states.push_back(live_filters[i].any_applied ? "APPLIED" : "PASS_ALL");
+				fa.consumer_states.push_back(runner->FilterAnyApplied(i) ? "APPLIED" : "PASS_ALL");
 				fa.rows_before = rfs.rows_before;
 				fa.rows_after = rfs.rows_after;
 				overlay.filters_actual.push_back(std::move(fa));
@@ -4575,12 +5078,230 @@ vector<unique_ptr<DataChunk>> DistributedQueryCoordinator::ExecuteDistributedPla
 	}
 
 	if (out_total_bytes_exchanged) {
-		*out_total_bytes_exchanged = total_bytes_sent.load(std::memory_order_relaxed);
+		*out_total_bytes_exchanged = runner->TotalBytesSent();
 	}
 	if (out_worker_optimizer_invocations) {
-		*out_worker_optimizer_invocations = total_worker_opt_invocations.load(std::memory_order_relaxed);
+		*out_worker_optimizer_invocations = runner->TotalWorkerOptInvocations();
 	}
 	return result_chunks;
+}
+
+ParallelWriteCommitResult DistributedQueryCoordinator::ExecuteParallelWritePlan(
+    ClientContext &context, const DistributedQueryPlan &plan, shared_ptr<ParallelWriteCommitAdapter> commit_adapter,
+    uint64_t *out_total_bytes_exchanged, uint64_t *out_worker_optimizer_invocations) {
+	if (!plan.is_parallel_write || plan.write_target_dir.empty() || plan.workers.empty() || plan.stages.empty() ||
+	    plan.parallel_write_stage_id >= plan.stages.size()) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "INVALID_PARALLEL_WRITE_PLAN",
+		                    "DistributedQueryPlan is not a valid parallel-write plan");
+	}
+	const auto &write_stage = plan.stages[plan.parallel_write_stage_id];
+	if (write_stage.is_coordinator_root || write_stage.worker_count == 0 ||
+	    write_stage.worker_count > plan.workers.size() ||
+	    write_stage.output_routing.kind != StageOutputRoutingKind::PARALLEL_PARQUET_WRITE) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "INVALID_PARALLEL_WRITE_STAGE",
+		                    "Parallel-write plan final stage must be a non-empty PARALLEL_PARQUET_WRITE worker stage");
+	}
+
+	auto adapter = commit_adapter ? std::move(commit_adapter)
+	                              : make_shared_ptr<DirectoryParquetCommitAdapter>(plan.write_overwrite_mode);
+	auto &db = *context.db;
+	auto hub = QueryExchangeHub::Get(db);
+	auto runtime_state = WorkerRpcRuntimeState::Get(db);
+	auto write_coord = WriteCoordinator::Get(context);
+	auto db_state = GetDatabaseState(db);
+	auto &fs = FileSystem::GetFileSystem(context);
+
+	const string write_request_id = write_coord->GenerateWriteRequestId();
+
+	auto record_write_outcome = [&](WriteOutcomeState outcome_state, bool terminal, const string &err_msg) {
+		const string sanitized = WriteCoordinator::SanitizeErrorMessage(err_msg);
+		WriteOutcomeRecord rec;
+		rec.write_request_id = write_request_id;
+		rec.target = plan.write_target_dir;
+		rec.outcome = outcome_state;
+		rec.terminal = terminal;
+		rec.safe_error_message = sanitized;
+		write_coord->RecordWriteOutcome(context.GetConnectionId(), rec);
+
+		WriteOutcomeRow row;
+		row.write_request_id = write_request_id;
+		row.target = plan.write_target_dir;
+		row.outcome = WriteOutcomeStateToString(outcome_state);
+		row.terminal = terminal;
+		row.safe_error_message = sanitized;
+		db_state->RecordWriteOutcome(context, std::move(row));
+	};
+
+	string staging_dir;
+	try {
+		staging_dir = adapter->BeginWrite(fs, write_request_id, plan.write_target_dir);
+	} catch (const std::exception &ex) {
+		record_write_outcome(WriteOutcomeState::NOT_COMMITTED, /*terminal=*/true, ex.what());
+		throw;
+	}
+
+	string local_endpoint;
+	runtime_state->TryGetBoundEndpoint(local_endpoint);
+
+	// Clean up remote Worker hubs and intermediate exchange channels/spool segments only (runs after worker threads
+	// join and cancel callbacks unregister); write staging cleanup is governed strictly by tri-state commit semantics
+	// (forbidden when commit state is UNKNOWN).
+	ScopeExit cleanup_exchange_guard([&]() {
+		CleanupQueryOnRemoteWorkers(plan, local_endpoint);
+		hub->CleanupQuery(plan.query_id);
+		if (plan.use_shared_spool && !plan.spool_uri.empty()) {
+			try {
+				SharedSpoolExchange::CleanupQuerySpool(fs, plan.spool_uri, plan.query_id);
+			} catch (...) {
+				// Best-effort cleanup of intermediate exchange spool segments.
+			}
+		}
+	});
+
+	auto runner = make_shared_ptr<DistributedStageRunner>(context, hub, plan, /*actual_coord_endpoint=*/string(),
+	                                                      staging_dir, write_request_id);
+	weak_ptr<DistributedStageRunner> weak_runner = runner;
+	const uint64_t runner_cancel_handle = hub->RegisterCancelCallback(plan.query_id, [weak_runner]() {
+		if (auto r = weak_runner.lock()) {
+			r->MarkExternallyCancelledIfNoFailure();
+			r->CancelAllWorkers("Parallel write query cancelled");
+		}
+	});
+	ScopeExit cleanup_runner_cancel([&]() {
+		hub->UnregisterCancelCallback(plan.query_id, runner_cancel_handle);
+		runner->FinalizeCancellation();
+	});
+
+	vector<std::thread> worker_threads;
+	ScopeExit join_workers_guard([&]() {
+		for (auto &t : worker_threads) {
+			if (t.joinable()) {
+				t.join();
+			}
+		}
+	});
+
+	try {
+		if (plan.use_shared_spool && !plan.exchanges.empty()) {
+			const string query_dir = SharedSpoolExchange::BuildQueryDirectoryPath(plan.spool_uri, plan.query_id);
+			fs.CreateDirectoriesRecursive(query_dir);
+		}
+		runner->PrepareExchanges(db, /*out_coordinator_gather_exchanges=*/nullptr);
+		runner->LaunchWorkerStages(worker_threads);
+		runner->JoinLaunchedWorkersWithInterruptWatch(worker_threads, "Parallel write query cancelled");
+
+		if (context.IsInterrupted() || runner->WasExternallyCancelled()) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::QUERY_CANCELLED, "PARALLEL_WRITE_CANCELLED",
+			                    "Parallel write query was cancelled before commit dispatch");
+		}
+		if (runner->HasWorkerFailure()) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "WORKER_STAGE_FAILED",
+			                    runner->FirstWorkerError());
+		}
+	} catch (const std::exception &ex) {
+		runner->CancelAllWorkers(ex.what());
+		runner->JoinLaunchedWorkersWithInterruptWatch(worker_threads, "Parallel write query aborted");
+		adapter->AbortBestEffort(fs, write_request_id, staging_dir);
+		record_write_outcome(WriteOutcomeState::NOT_COMMITTED, /*terminal=*/true, ex.what());
+		throw;
+	}
+
+	// Assemble and validate all W Worker task write manifests before entering the atomic commit boundary.
+	const uint32_t writer_count = write_stage.worker_count;
+	const auto &collected_files = runner->CollectedWrittenFiles();
+	const auto &completed_flags = runner->WorkerWriteCompleted();
+	vector<TaskWriteManifest> worker_manifests;
+	worker_manifests.reserve(writer_count);
+	for (uint32_t p = 0; p < writer_count; p++) {
+		if (!completed_flags[p]) {
+			continue;
+		}
+		TaskWriteManifest manifest;
+		manifest.write_request_id = write_request_id;
+		manifest.worker_position = p;
+		manifest.staging_namespace = staging_dir;
+		manifest.entries.reserve(collected_files[p].size());
+		for (const auto &wire : collected_files[p]) {
+			WrittenFileEntry entry;
+			entry.file_ordinal = wire.file_ordinal;
+			entry.worker_position = p;
+			entry.file_path = wire.file_path;
+			entry.final_file_name = wire.final_file_name;
+			entry.row_count = wire.row_count;
+			entry.byte_size = wire.byte_size;
+			entry.sha256_checksum = wire.sha256_checksum;
+			manifest.total_rows += entry.row_count;
+			manifest.total_bytes += entry.byte_size;
+			manifest.entries.push_back(std::move(entry));
+		}
+		manifest.content_id = ComputeTaskManifestContentId(manifest);
+		worker_manifests.push_back(std::move(manifest));
+	}
+
+	ValidatedWriteSet validated;
+	try {
+		validated = ValidateAndSealWriteSet(write_request_id, plan.write_target_dir, staging_dir, writer_count,
+		                                    worker_manifests);
+	} catch (const std::exception &ex) {
+		adapter->AbortBestEffort(fs, write_request_id, staging_dir);
+		record_write_outcome(WriteOutcomeState::NOT_COMMITTED, /*terminal=*/true, ex.what());
+		throw;
+	}
+
+	// Register authoritative read-only receipt resolver before commit dispatch so UNKNOWN outcomes remain resolvable
+	// across connections without dangling references.
+	DatabaseInstance *db_ptr = context.db.get();
+	const string target_copy = plan.write_target_dir;
+	write_coord->RegisterResolver(target_copy, [adapter, target_copy, db_ptr](const string &req_id) {
+		auto &resolve_fs = FileSystem::GetFileSystem(*db_ptr);
+		return adapter->LookupOutcome(resolve_fs, req_id, target_copy);
+	});
+
+	// Record execution telemetry for all parallel writer workers & upstream stages.
+	const auto summary = runner->BuildExecutionSummary();
+	runtime_state->RecordExecutionSummary(summary);
+	if (out_total_bytes_exchanged) {
+		*out_total_bytes_exchanged = runner->TotalBytesSent();
+	}
+	if (out_worker_optimizer_invocations) {
+		*out_worker_optimizer_invocations = runner->TotalWorkerOptInvocations();
+	}
+
+	ParallelWriteCommitResult commit_res;
+	try {
+		commit_res = adapter->Commit(fs, write_request_id, plan.write_target_dir, validated);
+	} catch (const std::exception &ex) {
+		// Post-dispatch exception without proof of non-commit must be treated as UNKNOWN; never delete staged files.
+		record_write_outcome(WriteOutcomeState::UNKNOWN, /*terminal=*/false, ex.what());
+		ThrowDuckSkeinError(DuckSkeinErrorClass::COMMIT_STATE_UNKNOWN, "COMMIT_STATE_UNKNOWN",
+		                    "Parallel write commit outcome is UNKNOWN (write_request_id: " + write_request_id +
+		                        "): " + WriteCoordinator::SanitizeErrorMessage(ex.what()));
+	}
+
+	if (commit_res.write_request_id.empty()) {
+		commit_res.write_request_id = write_request_id;
+	}
+	if (commit_res.target.empty()) {
+		commit_res.target = plan.write_target_dir;
+	}
+
+	const bool is_terminal = (commit_res.outcome != WriteOutcomeState::UNKNOWN);
+	record_write_outcome(commit_res.outcome, is_terminal, commit_res.safe_error_message);
+
+	if (commit_res.outcome == WriteOutcomeState::NOT_COMMITTED) {
+		adapter->AbortBestEffort(fs, write_request_id, staging_dir);
+		ThrowDuckSkeinError(DuckSkeinErrorClass::SNAPSHOT_INVALID, "PARALLEL_WRITE_NOT_COMMITTED",
+		                    commit_res.safe_error_message.empty() ? string("Parallel write commit was rejected")
+		                                                          : commit_res.safe_error_message);
+	}
+	if (commit_res.outcome == WriteOutcomeState::UNKNOWN) {
+		// Strictly forbidden to call AbortBestEffort or delete staged files when commit state is UNKNOWN.
+		ThrowDuckSkeinError(DuckSkeinErrorClass::COMMIT_STATE_UNKNOWN, "COMMIT_STATE_UNKNOWN",
+		                    "Parallel write commit outcome is UNKNOWN (write_request_id: " + write_request_id +
+		                        "): " + commit_res.safe_error_message);
+	}
+
+	return commit_res;
 }
 
 StartStageResponse DistributedQueryCoordinator::ExecuteStageTaskOnWorker(DatabaseInstance &db,
@@ -4595,11 +5316,13 @@ StartStageResponse DistributedQueryCoordinator::ExecuteStageTaskOnWorker(Databas
 	ScopeExit release_active_guard([&]() { cluster_mgr.ReleaseActiveWorkerQuery(); });
 
 	const auto &routing = request.output_routing;
-	const bool use_spool = (routing.kind == StageOutputRoutingKind::SHARED_SPOOL || !routing.spool_uri.empty());
+	const bool is_parallel_write = (routing.kind == StageOutputRoutingKind::PARALLEL_PARQUET_WRITE);
+	const bool use_spool =
+	    !is_parallel_write && (routing.kind == StageOutputRoutingKind::SHARED_SPOOL || !routing.spool_uri.empty());
 	auto opt_counter = make_shared_ptr<WorkerOptimizerCountState>();
 
 	auto notify_downstream_error = [&](const string &reason) {
-		if (use_spool || routing.target_endpoints.empty()) {
+		if (is_parallel_write || use_spool || routing.target_endpoints.empty()) {
 			return;
 		}
 		try {
@@ -4730,6 +5453,7 @@ StartStageResponse DistributedQueryCoordinator::ExecuteStageTaskOnWorker(Databas
 			query_result->ThrowError();
 		}
 
+		const auto output_types = query_result->GetTypes();
 		QueryResultStream<ChunkFormat> result_stream(std::move(query_result));
 		uint64_t rows_produced = 0;
 		uint64_t bytes_sent = 0;
@@ -4787,7 +5511,51 @@ StartStageResponse DistributedQueryCoordinator::ExecuteStageTaskOnWorker(Databas
 			return chunk && chunk->size() > 0;
 		};
 
-		if (use_spool) {
+		if (is_parallel_write) {
+			ParquetShardWriteOptions write_opts;
+			write_opts.staging_dir = routing.write_staging_dir;
+			write_opts.write_request_id = routing.write_request_id;
+			write_opts.worker_position = request.worker_position;
+			write_opts.column_names = !routing.write_column_names.empty()
+			                              ? routing.write_column_names
+			                              : ((envelope.plan_metadata.names.size() == output_types.size())
+			                                     ? envelope.plan_metadata.names
+			                                     : MakeSyntheticColumnNames(output_types.size()));
+			write_opts.column_types = output_types;
+			write_opts.compression = routing.write_compression.empty() ? string("snappy") : routing.write_compression;
+			write_opts.row_group_size = (routing.write_row_group_size > 0) ? routing.write_row_group_size : 122880ULL;
+			write_opts.write_empty_file = routing.write_empty_file;
+
+			WorkerParquetShardWriter shard_writer(worker_ctx, std::move(write_opts));
+			try {
+				while (auto chunk = result_stream.Fetch()) {
+					if (!apply_stage_filters(chunk)) {
+						continue;
+					}
+					shard_writer.AppendChunk(*chunk);
+				}
+				if (result_stream.HasError()) {
+					result_stream.GetErrorObject().Throw();
+				}
+				const auto manifest = shard_writer.FinalizeAndSeal();
+				resp.written_files.reserve(manifest.entries.size());
+				for (const auto &entry : manifest.entries) {
+					WrittenFileWire wire;
+					wire.file_ordinal = entry.file_ordinal;
+					wire.file_path = entry.file_path;
+					wire.final_file_name = entry.final_file_name;
+					wire.row_count = entry.row_count;
+					wire.byte_size = entry.byte_size;
+					wire.sha256_checksum = entry.sha256_checksum;
+					resp.written_files.push_back(std::move(wire));
+				}
+				rows_produced = manifest.total_rows;
+				bytes_sent = manifest.total_bytes;
+			} catch (...) {
+				shard_writer.AbortAndCleanup();
+				throw;
+			}
+		} else if (use_spool) {
 			auto &fs = FileSystem::GetFileSystem(worker_ctx);
 			const uint32_t num_targets =
 			    (routing.kind == StageOutputRoutingKind::GATHER)
@@ -4973,7 +5741,7 @@ DuckSkeinExplainSnapshot DistributedQueryCoordinator::BuildExplainSnapshot(Clien
 		snap.fragments.push_back(std::move(fi));
 	}
 
-	if (!plan.has_coordinator_root_plan) {
+	if (!plan.has_coordinator_root_plan && !plan.is_parallel_write) {
 		FragmentExplainInfo gather_frag;
 		gather_frag.fragment_id = StringUtil::Format("F%u", static_cast<uint32_t>(plan.stages.size()));
 		gather_frag.placement = "COORDINATOR";
@@ -5016,6 +5784,9 @@ DuckSkeinExplainSnapshot DistributedQueryCoordinator::BuildExplainSnapshot(Clien
 			break;
 		case StageOutputRoutingKind::BROADCAST:
 			ei.distribution = "BROADCAST";
+			break;
+		case StageOutputRoutingKind::PARALLEL_PARQUET_WRITE:
+			ei.distribution = "PARALLEL_WRITE";
 			break;
 		case StageOutputRoutingKind::GATHER:
 		case StageOutputRoutingKind::SHARED_SPOOL:
@@ -5070,6 +5841,7 @@ void RegisterDistributedExecution(ExtensionLoader &loader) {
 
 	RegisterExchangeSourceFunction(loader);
 	loader.RegisterFunction(CreateDistributedPlanTableFunction());
+	loader.RegisterFunction(CreateParallelWriteTableFunction());
 
 	OptimizerExtension opt_ext;
 	opt_ext.optimize_function = DuckSkeinOptimizeFunction;

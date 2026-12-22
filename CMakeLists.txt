@@ -36,6 +36,7 @@ set(EXTENSION_SOURCES
     src/filter/runtime_filter.cpp
     src/provider/split_planner.cpp
     src/provider/write_coordinator.cpp
+    src/provider/parallel_writer.cpp
     src/exchange/native_chunk_exchange.cpp
     src/runtime/query_runtime.cpp
     src/cluster/cluster_manager.cpp
@@ -88,10 +89,13 @@ if(DUCKSKEIN_BUILD_CPP_TESTS)
         test/duckskein/test_exchange_and_runtime.cpp
         test/duckskein/test_cluster_and_interface.cpp
         test/cluster/test_network_and_rpc.cpp
-        test/cluster/test_distributed_execution.cpp)
+        test/cluster/test_distributed_execution.cpp
+        test/cluster/test_parallel_writer.cpp)
     target_include_directories(duckskein_unittest PRIVATE
         ${DUCKSKEIN_INCLUDE_DIRS}
         ${CMAKE_CURRENT_LIST_DIR}/third_party/duckdb/third_party/catch)
+    target_compile_definitions(duckskein_unittest PRIVATE
+        DUCKSKEIN_WORKER_BIN_PATH="$<TARGET_FILE:duckskein_worker>")
     target_link_libraries(duckskein_unittest
         ${EXTENSION_NAME}
         duckdb_static
@@ -119,6 +123,7 @@ if(DUCKSKEIN_BUILD_CPP_TESTS)
     if(OpenSSL_FOUND)
         target_link_libraries(duckskein_worker OpenSSL::SSL OpenSSL::Crypto)
     endif()
+    add_dependencies(duckskein_unittest duckskein_worker)
 
     # Real 3-node multi-process TPC-H (Q01-Q22) correctness and mTLS test executable.
     add_executable(duckskein_tpch_test
