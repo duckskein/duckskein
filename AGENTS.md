@@ -9,11 +9,12 @@ DuckSkein turns DuckDB into a distributed MPP engine: an out-of-tree DuckDB C++ 
 The design specification lives in `../duckdb/duckskein_design/` (Chinese `00`–`18` and English mirrors in `../duckdb/duckskein_design/en/`). Document 18 (`18-implementation-plan.md`) governs implementation order, seam discipline, and release gates; Document 15 (`15-validation.md`) defines every `DSK-<FAMILY>-<nnn>` acceptance test.
 
 Core architectural pillars that differentiate DuckSkein from SQL-rewriting/object-store-only distributed DuckDB approaches (such as DuckDB Scales and GizmoData Hardcharger):
-- **Zero-rebind native physical-plan IR**: Coordinator plans once; Workers restore the exact physical operator graph (`NATIVE_PHYSICAL_PLAN_CODEC`) and start directly (`NATIVE_PHYSICAL_PLAN_START`) with zero Binder/Optimizer/PhysicalPlanGenerator invocations, preserving full DuckDB SQL semantics (collations, window frames, recursive CTEs, complex types, custom functions, session settings) and exact algorithm/build-side choices.
-- **Native push-based streaming Exchange + adaptive `SHARED_SPOOL`**: Direct Worker-to-Worker streaming of native DuckDB `DataChunk` frames (zero Arrow/SQL translation overhead, integrated into DuckDB's `BLOCKED` scheduler and `BufferManager` accounting) as the low-latency default, complemented by object-store `SHARED_SPOOL` mode for cross-AZ/NAT/fault-isolated large shuffles and stage-level resilience.
-- **Speculative local-vs-cluster racing in `auto` mode**: Small/borderline read-only queries can start locally immediately and race against delayed cluster dispatch, eliminating coordination latency penalties for interactive queries while keeping full Memo cost-based placement for large workloads.
-- **Single-process embedded + Python parity**: Delivered as a standard DuckDB Compute Build (CLI, C/C++, Python wheel via `third_party/duckdb-python`), preserving in-process DuckDB ergonomics and lakehouse (Parquet/CSV/DuckLake/Iceberg/Delta) provider neutrality.
-- **No silent capability faking**: Loading `duckskein` against a DuckDB Core missing any required seam fails loudly with `UNSUPPORTED_DUCKDB_BUILD`.
+- **One physical plan**: DuckDB plans the statement once, on the Coordinator. The Fragmenter cuts this physical plan into stages. Workers restore the operators of their stages (`NATIVE_PHYSICAL_PLAN_CODEC`), without Binder, optimizer or physical planner. This keeps DuckDB's semantics (collations, window frames, complex types, session settings) and its choice of algorithms and build sides. What cannot be encoded runs on the Coordinator.
+- **Plans that know the network**: DuckDB enumerates the join orders, and DuckSkein adds what it costs to move the rows (`NATIVE_JOIN_ORDER_SEARCH`). The keys of a join's build side filter the scans of other stages before their rows are sent (runtime filters).
+- **Streaming exchange of native chunks**: Workers send DuckDB `DataChunk`s directly to each other. Operators that wait return `BLOCKED`, credit limits the bytes on their way, and the memory counts towards the `BufferManager`. With `duckskein_exchange_spool_uri`, Workers exchange rows through files on shared storage instead.
+- **The user decides where statements run**: with `duckskein_execution = 'on'`, the default, the cluster runs every statement that several Workers can work on. `off` runs all of them locally, and `force` reports an error for those that the cluster cannot run. Nothing guesses from estimates whether a cluster is worth it.
+- **Embedded**: DuckSkein is an extension in the user's own DuckDB process (shell, C/C++). There is no service besides the nodes. A tested Python package and tables of lakehouse formats are open goals (Design Doc 18 §4).
+- **No silent capability faking**: The extension loads only into the DuckDB build that it was compiled against, and otherwise fails with `UNSUPPORTED_DUCKDB_BUILD`. A statement that cannot be distributed runs locally, or is an error with `duckskein_execution = 'force'`.
 
 ## 2. Language & Documentation Policy (Strict)
 
@@ -28,13 +29,13 @@ Core architectural pillars that differentiate DuckSkein from SQL-rewriting/objec
 
 ## 3. Repository Layout & Dependency Management
 
-- `third_party/duckdb`: Submodule tracking fork branch `duckskein/core-v2.0.1` (upstream tag `v2.0.1` at `8d78114e90a53823803660bf821f6073ac87da8c` plus linear Core seam commits in `scripts/core_seams.txt` order). Relative URL `../duckdb`.
+- `third_party/duckdb`: Submodule tracking fork branch `duckskein/core-v2.0.1-slim` (upstream tag `v2.0.1` at `8d78114e90a53823803660bf821f6073ac87da8c` plus one commit for each of the three Core seams, in `scripts/core_seams.txt` order). Relative URL `../duckdb`.
 - `third_party/duckdb-python`: Upstream `duckdb-python` pinned to tag `v2.0.1`.
 - `third_party/extension-ci-tools`: Upstream DuckDB extension build tooling on `v2.0-cyanoptera`.
 - `patches/core/UPSTREAM_BASE`: Records `<upstream_sha> <upstream_ref>` (currently `v2.0.1`).
 - `patches/core/*.patch`: Exported review artifacts generated by `scripts/export_core_patches.sh` (never hand-edited and never build inputs).
-- `src/`: Extension C++17 source organized by subsystem (`optimizer/`, `statistics/`, `exchange/`, `execution/`, `network/`, `filter/`, `plan_ir/`, `provider/`, `cluster/`, `interface/`).
-- `test/`: `test/sql/` (sqllogictest `.test` suites), `test/duckskein/` (Catch2 C++ unit tests), `test/cluster/` (multi-process cluster, network & mTLS tests), `test/tpch/` (3-node distributed TPC-H correctness & performance tests), `test/artifact/` (multi-process tests of the release shell and loadable extension), `test/native/` (the SQL tests of DuckDB with the loadable extension), `test/configs/` (their configs; every skipped test has a reason there).
+- `src/`: Extension C++17 source by module: `planning/` (what is distributed, and the cut into stages), `execution/` (the Coordinator's and the Worker's side of a query), `exchange/` (rows and runtime filters between nodes), `network/` (endpoints, TLS connections, links), `cluster/` (the Worker of the process and its clusters), `interface/` (SQL functions), `common/` (settings, errors, build check). Headers are in `src/include/duckskein/<module>/`.
+- `test/`: `test/cpp/` (Catch2 C++ tests with several nodes in one process, built as `duckskein_unittest`), `test/sql/` (sqllogictest `.test` suites), `test/artifact/` (the release shell and loadable extension as a cluster of processes), `test/native/` (the SQL tests of DuckDB with the loadable extension), `test/configs/` (their configs; every skipped test has a reason there), `test/fuzz/` (random statements on a cluster compared with one process).
 - `.pi/`: Pi coding-agent skills (`review-pr`, `fix-pr`, `approve-pr`, `reject-pr`) and review agents (`review-reader`, `review-prober`, `risk-assessor`, `review-pr-runner`).
 
 ### Core Seam Discipline (Design Docs 17 & 18)
@@ -51,8 +52,7 @@ Core architectural pillars that differentiate DuckSkein from SQL-rewriting/objec
 4. Core seams MUST remain generic, DuckSkein-agnostic, and have **zero behavioral or plan-text impact** when DuckSkein is not loaded.
 5. After modifying any Core seam, run:
    - `bash scripts/export_core_patches.sh` (verifies patch export, clean `git am` onto `UPSTREAM_BASE`, and seam ordering)
-   - `python3 third_party/duckdb/scripts/physical_plan_codec_coverage.py` (when touching physical operators or codec)
-   - `python3 third_party/duckdb/scripts/physical_plan_digest_check.py <unittest_bin>` (when touching codec/digest)
+   - `<unittest_bin> --test-config third_party/duckdb/test/configs/verify_physical_plan_codec.json` (when touching physical operators or the codec: runs the SQL tests with restored plans)
 
 ## 4. Coding Guidelines & Comment Quality
 
@@ -90,12 +90,15 @@ make test_artifact
 # Run the SQL tests of DuckDB with the extension loaded: distributed execution off, then on a cluster
 make test_native
 # The same for some tests only
-python3 test/native/run.py auto 'test/sql/join/*'
+python3 test/native/run.py on 'test/sql/join/*'
+# Compare random statements on a cluster with one process
+make test_fuzz
 
 # Build & test Core seams directly in third_party/duckdb (reldebug recommended)
 GEN=ninja make -C third_party/duckdb reldebug
-third_party/duckdb/build/reldebug/test/unittest "[multi_sink_root]"
 third_party/duckdb/build/reldebug/test/unittest "[physical_plan_codec]"
+third_party/duckdb/build/reldebug/test/unittest "[partial_file_scan]"
+third_party/duckdb/build/reldebug/test/unittest "[join_order_search]"
 third_party/duckdb/build/reldebug/test/unittest --test-config third_party/duckdb/test/configs/verify_physical_plan_codec.json
 ```
 
@@ -128,6 +131,6 @@ This repository uses an isolated GitHub identity (`https://github.com/yuanyuanli
 ## 7. Git & PR Conventions
 
 - **Commit messages**: English only, imperative subject line (<= 72 chars), concise body explaining problem/goal, root cause/design, and tests (including `DSK-*` IDs). Never push, amend published commits, or use `git add -A` indiscriminately.
-- **PR title**: `<type>(<scope>): <effect>` (e.g., `feat(core-seam): add deterministic pipeline dependency mode`, `fix(codec): encode JoinFilterPushdownFilter scan cardinality`).
+- **PR title**: `<type>(<scope>): <effect>` (e.g., `feat(core-seam): add a native physical plan codec`, `fix(codec): encode JoinFilterPushdownFilter scan cardinality`).
 - **PR body**: concise user/architectural effects, design/root-cause approach, `DSK-*` test IDs satisfied, design-doc sections updated (if any), and benchmark numbers for performance-sensitive changes. Leave out ephemeral commit hashes or raw file counts.
 - **Pre-merge review**: Run `/skill:review-pr --level=3` before approving any PR (and `/skill:fix-pr` for iterative test-first development).

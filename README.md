@@ -1,98 +1,129 @@
 # DuckSkein
 
-**DuckSkein** turns [DuckDB](https://duckdb.org) into a native distributed MPP SQL engine: an out-of-tree C++17 extension paired with 13 minimal, generic DuckDB `v2.0.1` Core seams, shipped together as a single Compute Build.
+**DuckSkein** lets several [DuckDB](https://duckdb.org) processes run one query together. It is a DuckDB extension, together with three small, generic additions to DuckDB `v2.0.1` that it needs.
 
-## Why DuckSkein
-
-- **Any node can be Coordinator, Worker, or both**: No external coordinator daemon, scheduler service, or metadata store. Any DuckSkein Compute Build process (CLI, C++, or Python) can coordinate queries, serve as a Worker (`CALL duckskein_start_worker()`), or both simultaneously.
-- **Zero-rebind native physical-plan IR**: The Coordinator plans once and ships sealed DuckDB physical operator subgraphs (`PhysicalPlanCodec`). Workers restore and execute directly (`ExecutePhysicalPlan`) with **zero Binder, Optimizer, or PhysicalPlanGenerator calls**, preserving full DuckDB SQL semantics.
-- **Native `DataChunk` Exchange + adaptive `SHARED_SPOOL`**: Direct Worker-to-Worker streaming of native DuckDB `DataChunk` frames (credit-based flow control, `BufferManager` accounting, non-blocking `BLOCKED` scheduling), plus object-store `SHARED_SPOOL` for large or cross-AZ shuffles.
-- **Distributed optimization & resilience**: Skew-aware placement, sealed `SealedFileList` file/row-group splits, distributed MinMax/BloomSet Runtime Filters, and tri-state lakehouse commit recovery.
-- **Secure & strict by default**: Mutual TLS (mTLS) is required for all non-loopback endpoints; loading `duckskein` on a DuckDB build missing any required Core seam fails loudly with `UNSUPPORTED_DUCKDB_BUILD`.
+- **It is still DuckDB.** You use DuckDB's shell, C++ API or SQL as before. Statements that read Parquet or CSV files on shared storage are divided between the nodes. Everything else, and every statement that would not gain, runs in your process.
+- **One plan.** DuckDB plans the statement once, in your process. DuckSkein cuts the physical plan into stages and sends them, encoded, to the Workers. These run them without binding, optimizing or planning again, so the result, the types and the errors are those of DuckDB.
+- **No extra service.** Any process can coordinate its own queries, work for others, or both. There is no scheduler and no metadata store.
+- **Rows stream.** Workers send DuckDB data chunks directly to each other, with a limit on the bytes on their way, or through files on shared storage.
+- **Less to read.** The keys of a join's build side filter the scans of other nodes. Workers write partitioned `COPY` output themselves.
+- **Mutual TLS** is required for every address except loopback.
 
 ```text
-   Any DuckSkein DuckDB Node (Coordinator [+ optional Local Worker])
-       │  TCP / mTLS RPC: sealed PlanEnvelope + SealedFileList splits
-       ▼
-  ┌──────────┐       Native DataChunk stream       ┌──────────┐
-  │ Worker 0 │◄───────── (or SHARED_SPOOL) ───────►│ Worker N │
-  └──────────┘     0 re-bind / 0 re-optimize       └──────────┘
+        your process: Coordinator (and usually a Worker as well)
+             │  stages: encoded DuckDB physical plans, each with its part of the files
+      ┌──────┴───────┐
+      ▼              ▼
+  ┌────────┐  rows  ┌────────┐
+  │ Worker │◄──────►│ Worker │        rows of the last stage go to the Coordinator
+  └────────┘        └────────┘
 ```
 
-## Quick Start
+## Try it
 
-```sql
-LOAD 'duckskein';
-
--- Start local Worker service (loopback plaintext allowed by default)
-CALL duckskein_start_worker('127.0.0.1:7400');
-CALL duckskein_create_cluster('analytics');
-
--- Non-loopback Workers require mTLS by default
-SET duckskein_tls_cert_path = '/etc/duckskein/node.crt';
-SET duckskein_tls_key_path  = '/etc/duckskein/node.key';
-SET duckskein_tls_ca_path   = '/etc/duckskein/ca.crt';
-
-CALL duckskein_add_worker('analytics', '10.0.1.11:7400');
-CALL duckskein_add_worker('analytics', '10.0.1.12:7400');
-
--- Live preflight check (reachability, Core build, TLS mode, RTT)
-SELECT * FROM duckskein_cluster_check('analytics');
-
--- Inspect the distributed plan (text or JSON) and execute normally
-EXPLAIN (FORMAT duckskein)
-SELECT l_returnflag, sum(l_extendedprice * (1 - l_discount))
-FROM read_parquet('s3://warehouse/lineitem/*.parquet')
-GROUP BY l_returnflag;
-```
-
-## SQL Surface
-
-- **Cluster & lifecycle (`CALL`)**: `duckskein_start_worker`, `duckskein_stop_worker`, `duckskein_create_cluster`, `duckskein_add_worker`, `duckskein_remove_worker`, `duckskein_drop_cluster`, `duckskein_cancel_query`.
-- **Inspection & recovery**: `duckskein_clusters()`, `duckskein_workers([name])`, `duckskein_cluster_check([name])`, `duckskein_queries()`, `duckskein_last_write_outcome()`, `duckskein_resolve_write(id)`.
-- **EXPLAIN**: `EXPLAIN (FORMAT duckskein | duckskein_json)` and `EXPLAIN (ANALYZE, FORMAT duckskein | duckskein_json)`.
-- **Settings**: 23 `duckskein_*` options (execution mode `off`/`auto`/`force`, exchange mode `direct`/`object_store`/`auto`, credit budget, speculative race thresholds, retries, background NDV sketching, mTLS paths). Inspect via `SELECT name, value, description FROM duckdb_settings() WHERE name LIKE 'duckskein_%'`.
-
-## Build & Test
+Build it, then open two shells on one machine:
 
 ```bash
 git clone --recursive git@github.com:duckskein/duckskein.git
 cd duckskein
-
-# Build DuckDB Core (v2.0.1 + 13 linear Core seams) and duckskein extension
 make release
-make test
-
-# Run the SQL tests of DuckDB with the extension: distributed execution off, then on a local cluster
-make test_native
-
-# Verify Core seam patches apply cleanly onto upstream v2.0.1
-bash scripts/export_core_patches.sh
+./build/release/duckdb -unsigned
 ```
 
-Run the C++ unit test suite and `>= 95%` LLVM diff-coverage gate:
+In the first one, start a Worker, and leave the shell open:
+
+```sql
+LOAD 'build/release/extension/duckskein/duckskein.duckdb_extension';
+CALL duckskein_start_worker('127.0.0.1:7401');
+```
+
+In the second one, make a cluster of both processes and run a query on it:
+
+```sql
+LOAD 'build/release/extension/duckskein/duckskein.duckdb_extension';
+CALL duckskein_create_cluster('demo');             -- starts a Worker here, on 127.0.0.1:7400
+CALL duckskein_add_worker('demo', '127.0.0.1:7401');
+SELECT * FROM duckskein_workers();
+
+COPY (SELECT range AS id, range % 100 AS k FROM range(10_000_000)) TO 'numbers.parquet';
+EXPLAIN ANALYZE SELECT k, count(*), sum(id) FROM 'numbers.parquet' GROUP BY k;
+```
+
+Between machines, every node needs a certificate that names its IP address, signed by an authority of your own. Set it before you start or add Workers:
+
+```sql
+SET GLOBAL duckskein_tls_cert_path = '/etc/duckskein/node.pem';
+SET GLOBAL duckskein_tls_key_path = '/etc/duckskein/node.key';
+SET GLOBAL duckskein_tls_ca_path = '/etc/duckskein/ca.pem';
+CALL duckskein_start_worker('10.0.0.1:7400');
+```
+
+A node that can connect to a Worker can read and write everything that the Worker's process can. Sign certificates only for nodes that you trust completely.
+
+## Functions and settings
+
+| Function | Effect |
+| --- | --- |
+| `duckskein_start_worker(endpoint)`, `duckskein_stop_worker(wait_ms)` | Start and stop the Worker of this process |
+| `duckskein_create_cluster(name)`, `duckskein_drop_cluster(name)` | Make and forget a cluster, a list of Workers in the memory of this process |
+| `duckskein_add_worker(name, endpoint)`, `duckskein_remove_worker(name, endpoint)` | Change the list |
+| `duckskein_clusters()`, `duckskein_workers(name)` | Show the clusters, and whether their Workers are available |
+| `duckskein_queries()`, `duckskein_cancel_query(query_id)` | Show and cancel the distributed queries of this process |
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `duckskein_execution` | `on` | `on`: use the cluster, if there is one, for whatever several Workers can work on, and run the rest locally. `off`: run everything locally. `force`: like `on`, but report an error instead of running a statement locally |
+| `duckskein_cluster` | | The cluster to use, if there are several |
+| `duckskein_exchange_credit_bytes` | 64 MiB | How many bytes may be on their way to one node |
+| `duckskein_exchange_spool_uri` | | A directory on shared storage for the rows between Workers |
+| `duckskein_tls_cert_path`, `duckskein_tls_key_path`, `duckskein_tls_ca_path` | | TLS files in PEM format |
+| `duckskein_insecure_plaintext` | `false` | Allow other addresses than loopback without TLS. Only for development |
+
+## Limits
+
+- Workers read files only. Tables of a database are read by the Coordinator, and sorts of the whole result run there.
+- All nodes must see the files under the same names, and need their own access to the storage. They must run the same build.
+- If a Worker is lost, the query fails. Nothing is repeated automatically.
+- The extension works only in the DuckDB that is built with it, not in the public releases.
+
+## Development
+
+Building needs CMake, Ninja, a C++17 compiler and OpenSSL.
 
 ```bash
-cmake -G Ninja -DEXTENSION_STATIC_BUILD=1 \
-  -DDUCKDB_EXTENSION_CONFIGS="$PWD/extension_config.cmake" \
-  -DDUCKSKEIN_BUILD_CPP_TESTS=ON -DDUCKSKEIN_ENABLE_COVERAGE=ON \
-  -DBUILD_SHELL=FALSE -DBUILD_UNITTESTS=FALSE -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-  -S third_party/duckdb -B build/coverage
-cmake --build build/coverage --target duckskein_unittest
-
-python3 scripts/diff_coverage.py --base HEAD~1 --paths src/ \
-  --binary build/coverage/extension/duckskein/duckskein_unittest \
-  --min-line-coverage 95 -- \
-  build/coverage/extension/duckskein/duckskein_unittest
+make release         # DuckDB and the loadable extension
+make test            # SQL tests of the functions and settings
+make test_artifact   # the release binaries as a cluster of processes
+make test_native     # the SQL tests of DuckDB with the extension: distributed execution off, then on a cluster
+make test_fuzz       # random statements on a cluster and in one process
 ```
 
-## Repository Structure
+C++ tests, and the coverage of the changed lines, which must be at least 95%:
 
-- `src/` — C++17 extension (`plan_ir/`, `statistics/`, `optimizer/`, `filter/`, `provider/`, `exchange/`, `network/`, `execution/`, `cluster/`, `interface/`).
-- `third_party/duckdb` — Submodule (`../duckdb`) on `duckskein/core-v2.0.1` (upstream `v2.0.1` + 13 linear Core seam commits; zero behavioral impact when DuckSkein is not loaded).
-- `patches/core/` — Exported Core seam patches generated by `scripts/export_core_patches.sh`.
-- `test/` — `test/sql/` (sqllogictests), `test/duckskein/` (unit tests), `test/cluster/` (multi-process/network/mTLS), `test/tpch/` (3-node TPC-H).
+```bash
+export CC=clang CXX=clang++
+cmake -G Ninja -S third_party/duckdb -B build/coverage \
+  -DEXTENSION_STATIC_BUILD=0 -DDUCKDB_EXTENSION_CONFIGS="$PWD/extension_config.cmake" \
+  -DDUCKSKEIN_BUILD_CPP_TESTS=ON -DDUCKSKEIN_ENABLE_COVERAGE=ON \
+  -DENABLE_UNITTEST_CPP_TESTS=FALSE -DCMAKE_BUILD_TYPE=RelWithDebInfo
+cmake --build build/coverage --target duckskein_unittest
+
+python3 scripts/diff_coverage.py --base origin/main --paths src/ --min-line-coverage 95 \
+  --binary build/coverage/extension/duckskein/duckskein_unittest \
+  -- build/coverage/extension/duckskein/duckskein_unittest
+```
+
+| Path | Content |
+| --- | --- |
+| `src/planning/` | Decides what to distribute, and cuts the physical plan into stages |
+| `src/execution/` | The Coordinator's and the Worker's side of a query |
+| `src/exchange/` | Rows and runtime filters between nodes |
+| `src/network/` | Endpoints, TLS connections and messages |
+| `src/cluster/`, `src/interface/`, `src/common/` | Clusters, SQL functions, settings and errors |
+| `test/` | `cpp/`, `sql/`, `artifact/`, `native/` with `configs/`, and `fuzz/` |
+| `third_party/duckdb` | A fork of DuckDB: `v2.0.1` and one commit for each of the three additions. They change nothing while DuckSkein is not loaded |
+| `patches/core/` | These commits as patches for review, made by `scripts/export_core_patches.sh` |
 
 ## License
 
-Apache-2.0 for DuckSkein (`src/`, `scripts/`, `test/`); MIT for DuckDB and Core seam patches (`third_party/duckdb`, `patches/core/`).
+Apache-2.0 for DuckSkein (`src/`, `scripts/`, `test/`); MIT for DuckDB and the patches (`third_party/duckdb`, `patches/core/`).
