@@ -2,8 +2,6 @@
 
 #include "duckskein/common/wire_utils.hpp"
 #include "duckdb/catalog/catalog.hpp"
-#include "duckdb/catalog/catalog_entry/aggregate_function_catalog_entry.hpp"
-#include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/common/atomic.hpp"
 #include "duckdb/common/case_insensitive_map.hpp"
@@ -48,7 +46,6 @@
 #include "duckdb/execution/physical_operator.hpp"
 #include "duckdb/execution/physical_plan_codec.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
-#include "duckdb/function/function_binder.hpp"
 #include "duckdb/function/table/table_scan.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/client_context_state.hpp"
@@ -64,12 +61,7 @@
 #include "duckdb/optimizer/optimizer_extension.hpp"
 #include "duckdb/parallel/pipeline_graph_view.hpp"
 #include "duckdb/planner/binder.hpp"
-#include "duckdb/planner/expression/bound_aggregate_expression.hpp"
-#include "duckdb/planner/expression/bound_case_expression.hpp"
-#include "duckdb/planner/expression/bound_cast_expression.hpp"
-#include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
-#include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression/bound_window_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
@@ -91,6 +83,7 @@
 #include "duckskein/interface/sql_interface.hpp"
 #include "duckskein/network/tcp_transport.hpp"
 #include "duckskein/network/worker_rpc.hpp"
+#include "duckskein/optimizer/two_stage_aggregate.hpp"
 #include "duckskein/plan_ir/plan_envelope.hpp"
 #include "duckskein/provider/parallel_writer.hpp"
 #include "duckskein/provider/scan_files.hpp"
@@ -784,146 +777,6 @@ bool ExpressionHasStateMutatingFunction(const Expression &expr) {
 		}
 	});
 	return found;
-}
-
-bool IsNumericTypeForAvg(const LogicalType &type) {
-	switch (type.id()) {
-	case LogicalTypeId::TINYINT:
-	case LogicalTypeId::SMALLINT:
-	case LogicalTypeId::INTEGER:
-	case LogicalTypeId::BIGINT:
-	case LogicalTypeId::HUGEINT:
-	case LogicalTypeId::UTINYINT:
-	case LogicalTypeId::USMALLINT:
-	case LogicalTypeId::UINTEGER:
-	case LogicalTypeId::UBIGINT:
-	case LogicalTypeId::FLOAT:
-	case LogicalTypeId::DOUBLE:
-	case LogicalTypeId::DECIMAL:
-		return true;
-	default:
-		return false;
-	}
-}
-
-unique_ptr<BoundAggregateExpression> TryBindSystemAggregate(ClientContext &context, const string &name,
-                                                            vector<unique_ptr<Expression>> args,
-                                                            unique_ptr<Expression> filter = nullptr) {
-	try {
-		auto &sys_catalog = Catalog::GetSystemCatalog(context);
-		const QualifiedName qname(sys_catalog.GetName(), Identifier::DefaultSchema(), Identifier(name));
-		auto entry = Catalog::GetEntry<AggregateFunctionCatalogEntry>(context, qname, OnEntryNotFound::RETURN_NULL);
-		if (!entry) {
-			return nullptr;
-		}
-		vector<pair<Identifier, unique_ptr<Expression>>> bound_args;
-		bound_args.reserve(args.size());
-		for (auto &arg : args) {
-			bound_args.emplace_back(Identifier(), std::move(arg));
-		}
-		ErrorData error;
-		FunctionBinder binder(context);
-		auto expr = binder.BindAggregateFunction(*entry, std::move(bound_args), error, std::move(filter),
-		                                         AggregateType::NON_DISTINCT);
-		if (!expr || error.HasError()) {
-			return nullptr;
-		}
-		return expr;
-	} catch (...) {
-		return nullptr;
-	}
-}
-
-unique_ptr<Expression> TryBindSystemScalar(ClientContext &context, const string &name,
-                                           vector<unique_ptr<Expression>> args) {
-	try {
-		auto &sys_catalog = Catalog::GetSystemCatalog(context);
-		const QualifiedName qname(sys_catalog.GetName(), Identifier::DefaultSchema(), Identifier(name));
-		auto entry = Catalog::GetEntry<ScalarFunctionCatalogEntry>(context, qname, OnEntryNotFound::RETURN_NULL);
-		if (!entry) {
-			return nullptr;
-		}
-		vector<pair<Identifier, unique_ptr<Expression>>> bound_args;
-		bound_args.reserve(args.size());
-		for (auto &arg : args) {
-			bound_args.emplace_back(Identifier(), std::move(arg));
-		}
-		ErrorData error;
-		FunctionBinder binder(context);
-		auto expr = binder.BindScalarFunction(*entry, std::move(bound_args), error);
-		if (!expr || error.HasError()) {
-			return nullptr;
-		}
-		return expr;
-	} catch (...) {
-		return nullptr;
-	}
-}
-
-bool HasOnlyBoundRefChildren(const BoundAggregateExpression &aggr) {
-	for (const auto &child : aggr.GetChildren()) {
-		if (!child || child->GetExpressionClass() != ExpressionClass::BOUND_REF) {
-			return false;
-		}
-	}
-	return true;
-}
-
-unique_ptr<Expression> BuildCoalesceZeroCountExpr(ClientContext &context, idx_t final_col_idx,
-                                                  const LogicalType &final_col_type, const LogicalType &target_type) {
-	auto col_ref = make_uniq<BoundReferenceExpression>(final_col_type, static_cast<storage_t>(final_col_idx));
-	auto cast_col = BoundCastExpression::AddCastToType(context, std::move(col_ref), target_type);
-	auto zero_val =
-	    BoundCastExpression::AddCastToType(context, make_uniq<BoundConstantExpression>(Value::BIGINT(0)), target_type);
-	if (!cast_col || cast_col->GetReturnType() != target_type || !zero_val ||
-	    zero_val->GetReturnType() != target_type) {
-		return nullptr;
-	}
-	auto coal = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_COALESCE, target_type);
-	coal->GetChildrenMutable().push_back(std::move(cast_col));
-	coal->GetChildrenMutable().push_back(std::move(zero_val));
-	return std::move(coal);
-}
-
-unique_ptr<Expression> BuildAvgProjectionExpr(ClientContext &context, idx_t final_sum_col,
-                                              const LogicalType &final_sum_type, idx_t final_cnt_col,
-                                              const LogicalType &final_cnt_type) {
-	auto cnt_non_null = BuildCoalesceZeroCountExpr(context, final_cnt_col, final_cnt_type, LogicalType::BIGINT);
-	if (!cnt_non_null) {
-		return nullptr;
-	}
-
-	vector<unique_ptr<Expression>> eq_args;
-	eq_args.push_back(cnt_non_null->Copy());
-	eq_args.push_back(make_uniq<BoundConstantExpression>(Value::BIGINT(0)));
-	auto when_zero = TryBindSystemScalar(context, "=", std::move(eq_args));
-	if (!when_zero || when_zero->GetReturnType() != LogicalType::BOOLEAN) {
-		return nullptr;
-	}
-
-	auto then_null = make_uniq<BoundConstantExpression>(Value(LogicalType::DOUBLE));
-
-	auto sum_ref = make_uniq<BoundReferenceExpression>(final_sum_type, static_cast<storage_t>(final_sum_col));
-	auto sum_dbl = BoundCastExpression::AddCastToType(context, std::move(sum_ref), LogicalType::DOUBLE);
-	auto cnt_dbl = BoundCastExpression::AddCastToType(context, std::move(cnt_non_null), LogicalType::DOUBLE);
-	if (!sum_dbl || sum_dbl->GetReturnType() != LogicalType::DOUBLE || !cnt_dbl ||
-	    cnt_dbl->GetReturnType() != LogicalType::DOUBLE) {
-		return nullptr;
-	}
-
-	vector<unique_ptr<Expression>> div_args;
-	div_args.push_back(std::move(sum_dbl));
-	div_args.push_back(std::move(cnt_dbl));
-	auto else_div = TryBindSystemScalar(context, "/", std::move(div_args));
-	if (!else_div || else_div->GetReturnType() != LogicalType::DOUBLE) {
-		return nullptr;
-	}
-
-	auto case_expr = make_uniq<BoundCaseExpression>(std::move(when_zero), std::move(then_null), std::move(else_div));
-	if (case_expr->GetReturnType() != LogicalType::DOUBLE) {
-		return nullptr;
-	}
-	return std::move(case_expr);
 }
 
 // Remaps LHS input columns `left_keys` into PhysicalHashJoin output indices when LHS is never NULL-padded.
@@ -2469,213 +2322,6 @@ private:
 		return {SubtreeDist::LOCAL_ONLY, std::move(pending), {}};
 	}
 
-	// Splits an eligible ungrouped aggregate into Worker-local Partial -> GATHER -> Coordinator Final (+ Projection).
-	bool TrySplitPartialFinalUngroupedAggregate(PhysicalUngroupedAggregate &agg, FragmentWalkResult &child_res,
-	                                            FragmentWalkResult &out_res) {
-		if (agg.children.empty() || agg.aggregates.empty() || agg.types.size() != agg.aggregates.size() ||
-		    !CanCutOperator(agg.children[0].get())) {
-			return false;
-		}
-
-		vector<LogicalType> partial_types;
-		vector<unique_ptr<Expression>> partial_exprs;
-		vector<LogicalType> final_types;
-		vector<unique_ptr<Expression>> final_exprs;
-		vector<unique_ptr<Expression>> proj_exprs;
-		bool needs_projection = false;
-
-		for (idx_t i = 0; i < agg.aggregates.size(); i++) {
-			const auto &aggr = agg.aggregates[i]->Cast<BoundAggregateExpression>();
-			if (aggr.IsDistinct() || aggr.GetOrderBys() != nullptr ||
-			    FunctionBinder::IsSortedAggregate(aggr.Function()) ||
-			    aggr.StateExportMode() != AggregateStateExportMode::NONE) {
-				return false;
-			}
-			const string fn_name = StringUtil::Lower(aggr.Function().GetName().GetIdentifierName());
-			const LogicalType &orig_type = agg.types[i];
-
-			if (fn_name == "sum" || fn_name == "sum_no_overflow") {
-				if (aggr.GetChildren().size() != 1) {
-					return false;
-				}
-				auto p_expr = aggr.Copy();
-				const idx_t p_col = partial_exprs.size();
-				const LogicalType p_type = p_expr->GetReturnType();
-				partial_types.push_back(p_type);
-				partial_exprs.push_back(std::move(p_expr));
-
-				vector<unique_ptr<Expression>> f_args;
-				f_args.push_back(make_uniq<BoundReferenceExpression>(p_type, static_cast<storage_t>(p_col)));
-				auto f_expr = TryBindSystemAggregate(context, "sum", std::move(f_args));
-				if (!f_expr) {
-					return false;
-				}
-				const idx_t f_col = final_exprs.size();
-				const LogicalType f_type = f_expr->GetReturnType();
-				final_types.push_back(f_type);
-				final_exprs.push_back(std::move(f_expr));
-
-				unique_ptr<Expression> out_expr =
-				    make_uniq<BoundReferenceExpression>(f_type, static_cast<storage_t>(f_col));
-				if (f_type != orig_type) {
-					out_expr = BoundCastExpression::AddCastToType(context, std::move(out_expr), orig_type);
-					if (!out_expr || out_expr->GetReturnType() != orig_type) {
-						return false;
-					}
-					needs_projection = true;
-				}
-				proj_exprs.push_back(std::move(out_expr));
-			} else if (fn_name == "count_star" || fn_name == "count") {
-				auto p_expr = aggr.Copy();
-				const idx_t p_col = partial_exprs.size();
-				const LogicalType p_type = p_expr->GetReturnType();
-				partial_types.push_back(p_type);
-				partial_exprs.push_back(std::move(p_expr));
-
-				vector<unique_ptr<Expression>> f_args;
-				f_args.push_back(make_uniq<BoundReferenceExpression>(p_type, static_cast<storage_t>(p_col)));
-				auto f_expr = TryBindSystemAggregate(context, "sum", std::move(f_args));
-				if (!f_expr) {
-					return false;
-				}
-				const idx_t f_col = final_exprs.size();
-				const LogicalType f_type = f_expr->GetReturnType();
-				final_types.push_back(f_type);
-				final_exprs.push_back(std::move(f_expr));
-
-				// COALESCE(CAST(sum AS BIGINT), 0) preserves count(*) == 0 semantics even on zero upstream chunks.
-				auto out_expr = BuildCoalesceZeroCountExpr(context, f_col, f_type, orig_type);
-				if (!out_expr) {
-					return false;
-				}
-				needs_projection = true;
-				proj_exprs.push_back(std::move(out_expr));
-			} else if (fn_name == "min" || fn_name == "max") {
-				if (aggr.GetChildren().size() != 1) {
-					return false;
-				}
-				auto p_expr = aggr.Copy();
-				const idx_t p_col = partial_exprs.size();
-				const LogicalType p_type = p_expr->GetReturnType();
-				partial_types.push_back(p_type);
-				partial_exprs.push_back(std::move(p_expr));
-
-				vector<unique_ptr<Expression>> f_args;
-				f_args.push_back(make_uniq<BoundReferenceExpression>(p_type, static_cast<storage_t>(p_col)));
-				auto f_expr = TryBindSystemAggregate(context, fn_name, std::move(f_args));
-				if (!f_expr) {
-					return false;
-				}
-				const idx_t f_col = final_exprs.size();
-				const LogicalType f_type = f_expr->GetReturnType();
-				final_types.push_back(f_type);
-				final_exprs.push_back(std::move(f_expr));
-
-				unique_ptr<Expression> out_expr =
-				    make_uniq<BoundReferenceExpression>(f_type, static_cast<storage_t>(f_col));
-				if (f_type != orig_type) {
-					out_expr = BoundCastExpression::AddCastToType(context, std::move(out_expr), orig_type);
-					if (!out_expr || out_expr->GetReturnType() != orig_type) {
-						return false;
-					}
-					needs_projection = true;
-				}
-				proj_exprs.push_back(std::move(out_expr));
-			} else if (fn_name == "avg") {
-				if (aggr.GetChildren().size() != 1 || orig_type.id() != LogicalTypeId::DOUBLE ||
-				    !IsNumericTypeForAvg(aggr.GetChildren()[0]->GetReturnType())) {
-					return false;
-				}
-				vector<unique_ptr<Expression>> p_sum_args;
-				p_sum_args.push_back(aggr.GetChildren()[0]->Copy());
-				auto p_sum = TryBindSystemAggregate(context, "sum", std::move(p_sum_args),
-				                                    aggr.GetFilter() ? aggr.GetFilter()->Copy() : nullptr);
-
-				vector<unique_ptr<Expression>> p_cnt_args;
-				p_cnt_args.push_back(aggr.GetChildren()[0]->Copy());
-				auto p_cnt = TryBindSystemAggregate(context, "count", std::move(p_cnt_args),
-				                                    aggr.GetFilter() ? aggr.GetFilter()->Copy() : nullptr);
-				if (!p_sum || !p_cnt) {
-					return false;
-				}
-
-				const idx_t p_sum_col = partial_exprs.size();
-				const LogicalType p_sum_type = p_sum->GetReturnType();
-				partial_types.push_back(p_sum_type);
-				partial_exprs.push_back(std::move(p_sum));
-
-				const idx_t p_cnt_col = partial_exprs.size();
-				const LogicalType p_cnt_type = p_cnt->GetReturnType();
-				partial_types.push_back(p_cnt_type);
-				partial_exprs.push_back(std::move(p_cnt));
-
-				vector<unique_ptr<Expression>> f_sum_args;
-				f_sum_args.push_back(
-				    make_uniq<BoundReferenceExpression>(p_sum_type, static_cast<storage_t>(p_sum_col)));
-				auto f_sum = TryBindSystemAggregate(context, "sum", std::move(f_sum_args));
-
-				vector<unique_ptr<Expression>> f_cnt_args;
-				f_cnt_args.push_back(
-				    make_uniq<BoundReferenceExpression>(p_cnt_type, static_cast<storage_t>(p_cnt_col)));
-				auto f_cnt = TryBindSystemAggregate(context, "sum", std::move(f_cnt_args));
-				if (!f_sum || !f_cnt) {
-					return false;
-				}
-
-				const idx_t f_sum_col = final_exprs.size();
-				const LogicalType f_sum_type = f_sum->GetReturnType();
-				final_types.push_back(f_sum_type);
-				final_exprs.push_back(std::move(f_sum));
-
-				const idx_t f_cnt_col = final_exprs.size();
-				const LogicalType f_cnt_type = f_cnt->GetReturnType();
-				final_types.push_back(f_cnt_type);
-				final_exprs.push_back(std::move(f_cnt));
-
-				auto avg_expr = BuildAvgProjectionExpr(context, f_sum_col, f_sum_type, f_cnt_col, f_cnt_type);
-				if (!avg_expr || avg_expr->GetReturnType() != orig_type) {
-					return false;
-				}
-				needs_projection = true;
-				proj_exprs.push_back(std::move(avg_expr));
-			} else {
-				return false;
-			}
-		}
-
-		if (!needs_projection && final_types != agg.types) {
-			return false;
-		}
-
-		auto &partial_agg = physical_plan.Make<PhysicalUngroupedAggregate>(partial_types, std::move(partial_exprs),
-		                                                                   /*estimated_cardinality=*/1,
-		                                                                   TupleDataValidityType::CAN_HAVE_NULL_VALUES);
-		partial_agg.children.push_back(agg.children[0]);
-		if (!CanCutOperator(partial_agg)) {
-			return false;
-		}
-
-		const uint32_t ex_id = EmitStage(partial_agg, child_res.dist, StageOutputRoutingKind::GATHER, {},
-		                                 child_res.pending_input_exchanges, {}, child_res.pending_scan_filters);
-		const uint32_t producer_cnt = exchanges[ex_id].producer_count;
-		auto &ex_scan = CreateExchangeSourceScan(physical_plan, partial_types, producer_cnt, query_id, ex_id, 0,
-		                                         producer_cnt, use_shared_spool, spool_uri);
-
-		auto &final_agg = physical_plan.Make<PhysicalUngroupedAggregate>(final_types, std::move(final_exprs),
-		                                                                 /*estimated_cardinality=*/1,
-		                                                                 TupleDataValidityType::CAN_HAVE_NULL_VALUES);
-		final_agg.children.push_back(ex_scan);
-
-		if (needs_projection) {
-			auto &final_proj = physical_plan.Make<PhysicalProjection>(agg.types, std::move(proj_exprs), 1);
-			final_proj.children.push_back(final_agg);
-			out_res = {SubtreeDist::LOCAL_ONLY, {ex_id}, {}, &final_proj};
-		} else {
-			out_res = {SubtreeDist::LOCAL_ONLY, {ex_id}, {}, &final_agg};
-		}
-		return true;
-	}
-
 	bool TryPreserveOrDowngradeReplicated(PhysicalOperator &op, FragmentWalkResult &child_res,
 	                                      FragmentWalkResult &out_res) {
 		if (child_res.dist != SubtreeDist::REPLICATED) {
@@ -2690,6 +2336,64 @@ private:
 			return true;
 		}
 		return false;
+	}
+
+	PhysicalOperator &MakeAggregate(const vector<LogicalType> &types, vector<unique_ptr<Expression>> aggregates,
+	                                vector<unique_ptr<Expression>> groups, idx_t estimated_cardinality,
+	                                TupleDataValidityType group_validity) {
+		if (groups.empty()) {
+			return physical_plan.Make<PhysicalUngroupedAggregate>(types, std::move(aggregates), estimated_cardinality,
+			                                                      TupleDataValidityType::CAN_HAVE_NULL_VALUES);
+		}
+		return physical_plan.Make<PhysicalHashAggregate>(
+		    context, types, std::move(aggregates), std::move(groups), vector<GroupingSet> {},
+		    vector<unsafe_vector<ProjectionIndex>> {}, estimated_cardinality, group_validity,
+		    TupleDataValidityType::CAN_HAVE_NULL_VALUES);
+	}
+
+	// Aggregates on the Workers first and sends the states to the Worker that owns the group, or to the Coordinator if
+	// there are no groups. Does not look at the estimated number of groups: files have no distinct counts, so it is
+	// often the number of rows. A first stage that reduces nothing is cheap compared with a needless shuffle of all
+	// rows.
+	bool TryCutAggregate(PhysicalOperator &aggregate, const vector<unique_ptr<Expression>> &groups,
+	                     const vector<unique_ptr<Expression>> &aggregates,
+	                     const reference_map_t<const Expression, size_t> &filter_columns,
+	                     TupleDataValidityType group_validity, FragmentWalkResult &child_res,
+	                     FragmentWalkResult &out_res) {
+		auto &input = aggregate.children[0].get();
+		const auto cardinality = aggregate.estimated_cardinality;
+		TwoStageAggregate split;
+		if (!CanCutOperator(input) || !TrySplitAggregate(context, groups, aggregates, filter_columns, split)) {
+			return false;
+		}
+		vector<unique_ptr<Expression>> input_groups;
+		vector<uint32_t> group_columns;
+		for (const auto &group : groups) {
+			group_columns.push_back(NumericCast<uint32_t>(input_groups.size()));
+			input_groups.push_back(group->Copy());
+		}
+		auto &first_stage = MakeAggregate(split.types, std::move(split.export_states), std::move(input_groups),
+		                                  cardinality, group_validity);
+		first_stage.children.push_back(input);
+		if (!CanCutOperator(first_stage)) {
+			return false;
+		}
+
+		const auto routing = groups.empty() ? StageOutputRoutingKind::GATHER : StageOutputRoutingKind::HASH_REPARTITION;
+		const uint32_t ex_id = EmitStage(first_stage, child_res.dist, routing, group_columns,
+		                                 child_res.pending_input_exchanges, {}, child_res.pending_scan_filters);
+		const uint32_t producers = exchanges[ex_id].producer_count;
+		auto &states = CreateExchangeSourceScan(physical_plan, split.types, cardinality * producers, query_id, ex_id, 0,
+		                                        producers, use_shared_spool, spool_uri);
+		auto &second_stage = MakeAggregate(split.types, std::move(split.combine_states), std::move(split.groups),
+		                                   cardinality, group_validity);
+		second_stage.children.push_back(states);
+		auto &results = physical_plan.Make<PhysicalProjection>(aggregate.types, std::move(split.results), cardinality);
+		results.children.push_back(second_stage);
+
+		const auto dist = groups.empty() ? SubtreeDist::LOCAL_ONLY : SubtreeDist::HASH_PARTITIONED;
+		out_res = {dist, {ex_id}, std::move(group_columns), &results};
+		return true;
 	}
 
 	FragmentWalkResult HandleUngroupedAggregate(PhysicalUngroupedAggregate &agg) {
@@ -2707,7 +2411,8 @@ private:
 
 		if (IsPartitioned(child_res.dist)) {
 			FragmentWalkResult split_res;
-			if (TrySplitPartialFinalUngroupedAggregate(agg, child_res, split_res)) {
+			if (TryCutAggregate(agg, {}, agg.aggregates, {}, TupleDataValidityType::CAN_HAVE_NULL_VALUES, child_res,
+			                    split_res)) {
 				return split_res;
 			}
 		}
@@ -2719,354 +2424,26 @@ private:
 			return {SubtreeDist::LOCAL_ONLY, {ex_id}, {}};
 		}
 		return {SubtreeDist::LOCAL_ONLY, std::move(child_res.pending_input_exchanges), {}};
-	}
-
-	// Splits an eligible grouped aggregate into Worker-local Partial -> HASH_REPARTITION -> Worker Final (+ Proj).
-	// Does not look at the estimated number of groups: files have no distinct counts, so it is often the number of
-	// rows. A partial aggregation that reduces nothing is cheap compared with a needless shuffle of all rows.
-	bool TrySplitPartialFinalGroupedAggregate(PhysicalOperator &orig_op,
-	                                          const vector<unique_ptr<Expression>> &orig_groups,
-	                                          const vector<unique_ptr<Expression>> &orig_aggregates,
-	                                          const reference_map_t<const Expression, size_t> &orig_filter_indexes,
-	                                          TupleDataValidityType group_validity, const vector<uint32_t> &group_keys,
-	                                          FragmentWalkResult &child_res, FragmentWalkResult &out_res) {
-		const idx_t group_count = orig_groups.size();
-		if (orig_op.children.empty() || group_count == 0 || group_keys.size() != group_count ||
-		    orig_op.types.size() != group_count + orig_aggregates.size() ||
-		    !CanCutOperator(orig_op.children[0].get())) {
-			return false;
-		}
-
-		// Restores the original child column index on a cloned aggregate filter before PhysicalHashAggregate rewrites
-		// it.
-		auto clone_restored_filter = [&](const BoundAggregateExpression &aggr, bool &ok) -> unique_ptr<Expression> {
-			ok = true;
-			if (!aggr.GetFilter()) {
-				return nullptr;
-			}
-			auto it = orig_filter_indexes.find(*aggr.GetFilter());
-			if (it == orig_filter_indexes.end()) {
-				ok = false;
-				return nullptr;
-			}
-			auto fcopy = aggr.GetFilter()->Copy();
-			if (!fcopy || fcopy->GetExpressionClass() != ExpressionClass::BOUND_REF) {
-				ok = false;
-				return nullptr;
-			}
-			fcopy->Cast<BoundReferenceExpression>().IndexMutable() = it->second;
-			return fcopy;
-		};
-
-		vector<LogicalType> partial_types;
-		vector<unique_ptr<Expression>> partial_groups;
-		vector<unique_ptr<Expression>> partial_aggregates;
-		vector<LogicalType> final_types;
-		vector<unique_ptr<Expression>> final_groups;
-		vector<unique_ptr<Expression>> final_aggregates;
-		vector<unique_ptr<Expression>> proj_exprs;
-		bool needs_projection = false;
-
-		partial_types.reserve(group_count + orig_aggregates.size() * 2);
-		partial_groups.reserve(group_count);
-		final_types.reserve(group_count + orig_aggregates.size() * 2);
-		final_groups.reserve(group_count);
-		proj_exprs.reserve(orig_op.types.size());
-
-		for (idx_t g = 0; g < group_count; g++) {
-			const LogicalType &gtype = orig_groups[g]->GetReturnType();
-			if (gtype != orig_op.types[g]) {
-				return false;
-			}
-			partial_types.push_back(gtype);
-			partial_groups.push_back(orig_groups[g]->Copy());
-			final_types.push_back(gtype);
-			final_groups.push_back(make_uniq<BoundReferenceExpression>(gtype, static_cast<storage_t>(g)));
-			proj_exprs.push_back(make_uniq<BoundReferenceExpression>(gtype, static_cast<storage_t>(g)));
-		}
-
-		for (idx_t i = 0; i < orig_aggregates.size(); i++) {
-			const auto &aggr = orig_aggregates[i]->Cast<BoundAggregateExpression>();
-			if (aggr.IsDistinct() || aggr.GetOrderBys() != nullptr ||
-			    FunctionBinder::IsSortedAggregate(aggr.Function()) ||
-			    aggr.StateExportMode() != AggregateStateExportMode::NONE || !HasOnlyBoundRefChildren(aggr)) {
-				return false;
-			}
-			const string fn_name = StringUtil::Lower(aggr.Function().GetName().GetIdentifierName());
-			const LogicalType &orig_type = orig_op.types[group_count + i];
-
-			if (fn_name == "sum" || fn_name == "sum_no_overflow") {
-				if (aggr.GetChildren().size() != 1) {
-					return false;
-				}
-				bool filter_ok = false;
-				auto restored_filter = clone_restored_filter(aggr, filter_ok);
-				if (!filter_ok) {
-					return false;
-				}
-				auto p_expr = aggr.Copy();
-				p_expr->Cast<BoundAggregateExpression>().GetFilterMutable() = std::move(restored_filter);
-				const idx_t p_col = partial_types.size();
-				const LogicalType p_type = p_expr->GetReturnType();
-				partial_types.push_back(p_type);
-				partial_aggregates.push_back(std::move(p_expr));
-
-				vector<unique_ptr<Expression>> f_args;
-				f_args.push_back(make_uniq<BoundReferenceExpression>(p_type, static_cast<storage_t>(p_col)));
-				auto f_expr = TryBindSystemAggregate(context, "sum", std::move(f_args));
-				if (!f_expr || !HasOnlyBoundRefChildren(*f_expr)) {
-					return false;
-				}
-				const idx_t f_col = final_types.size();
-				const LogicalType f_type = f_expr->GetReturnType();
-				final_types.push_back(f_type);
-				final_aggregates.push_back(std::move(f_expr));
-
-				unique_ptr<Expression> out_expr =
-				    make_uniq<BoundReferenceExpression>(f_type, static_cast<storage_t>(f_col));
-				if (f_type != orig_type) {
-					out_expr = BoundCastExpression::AddCastToType(context, std::move(out_expr), orig_type);
-					if (!out_expr || out_expr->GetReturnType() != orig_type) {
-						return false;
-					}
-					needs_projection = true;
-				}
-				proj_exprs.push_back(std::move(out_expr));
-			} else if (fn_name == "count_star" || fn_name == "count") {
-				bool filter_ok = false;
-				auto restored_filter = clone_restored_filter(aggr, filter_ok);
-				if (!filter_ok) {
-					return false;
-				}
-				auto p_expr = aggr.Copy();
-				p_expr->Cast<BoundAggregateExpression>().GetFilterMutable() = std::move(restored_filter);
-				const idx_t p_col = partial_types.size();
-				const LogicalType p_type = p_expr->GetReturnType();
-				partial_types.push_back(p_type);
-				partial_aggregates.push_back(std::move(p_expr));
-
-				vector<unique_ptr<Expression>> f_args;
-				f_args.push_back(make_uniq<BoundReferenceExpression>(p_type, static_cast<storage_t>(p_col)));
-				auto f_expr = TryBindSystemAggregate(context, "sum", std::move(f_args));
-				if (!f_expr || !HasOnlyBoundRefChildren(*f_expr)) {
-					return false;
-				}
-				const idx_t f_col = final_types.size();
-				const LogicalType f_type = f_expr->GetReturnType();
-				final_types.push_back(f_type);
-				final_aggregates.push_back(std::move(f_expr));
-
-				auto out_expr = BuildCoalesceZeroCountExpr(context, f_col, f_type, orig_type);
-				if (!out_expr) {
-					return false;
-				}
-				needs_projection = true;
-				proj_exprs.push_back(std::move(out_expr));
-			} else if (fn_name == "min" || fn_name == "max") {
-				if (aggr.GetChildren().size() != 1) {
-					return false;
-				}
-				bool filter_ok = false;
-				auto restored_filter = clone_restored_filter(aggr, filter_ok);
-				if (!filter_ok) {
-					return false;
-				}
-				auto p_expr = aggr.Copy();
-				p_expr->Cast<BoundAggregateExpression>().GetFilterMutable() = std::move(restored_filter);
-				const idx_t p_col = partial_types.size();
-				const LogicalType p_type = p_expr->GetReturnType();
-				partial_types.push_back(p_type);
-				partial_aggregates.push_back(std::move(p_expr));
-
-				vector<unique_ptr<Expression>> f_args;
-				f_args.push_back(make_uniq<BoundReferenceExpression>(p_type, static_cast<storage_t>(p_col)));
-				auto f_expr = TryBindSystemAggregate(context, fn_name, std::move(f_args));
-				if (!f_expr || !HasOnlyBoundRefChildren(*f_expr)) {
-					return false;
-				}
-				const idx_t f_col = final_types.size();
-				const LogicalType f_type = f_expr->GetReturnType();
-				final_types.push_back(f_type);
-				final_aggregates.push_back(std::move(f_expr));
-
-				unique_ptr<Expression> out_expr =
-				    make_uniq<BoundReferenceExpression>(f_type, static_cast<storage_t>(f_col));
-				if (f_type != orig_type) {
-					out_expr = BoundCastExpression::AddCastToType(context, std::move(out_expr), orig_type);
-					if (!out_expr || out_expr->GetReturnType() != orig_type) {
-						return false;
-					}
-					needs_projection = true;
-				}
-				proj_exprs.push_back(std::move(out_expr));
-			} else if (fn_name == "avg") {
-				if (aggr.GetChildren().size() != 1 || orig_type.id() != LogicalTypeId::DOUBLE ||
-				    !IsNumericTypeForAvg(aggr.GetChildren()[0]->GetReturnType())) {
-					return false;
-				}
-				bool sum_filter_ok = false;
-				auto sum_filter = clone_restored_filter(aggr, sum_filter_ok);
-				bool cnt_filter_ok = false;
-				auto cnt_filter = clone_restored_filter(aggr, cnt_filter_ok);
-				if (!sum_filter_ok || !cnt_filter_ok) {
-					return false;
-				}
-
-				vector<unique_ptr<Expression>> p_sum_args;
-				p_sum_args.push_back(aggr.GetChildren()[0]->Copy());
-				auto p_sum = TryBindSystemAggregate(context, "sum", std::move(p_sum_args), std::move(sum_filter));
-
-				vector<unique_ptr<Expression>> p_cnt_args;
-				p_cnt_args.push_back(aggr.GetChildren()[0]->Copy());
-				auto p_cnt = TryBindSystemAggregate(context, "count", std::move(p_cnt_args), std::move(cnt_filter));
-				if (!p_sum || !p_cnt || !HasOnlyBoundRefChildren(*p_sum) || !HasOnlyBoundRefChildren(*p_cnt)) {
-					return false;
-				}
-
-				const idx_t p_sum_col = partial_types.size();
-				const LogicalType p_sum_type = p_sum->GetReturnType();
-				partial_types.push_back(p_sum_type);
-				partial_aggregates.push_back(std::move(p_sum));
-
-				const idx_t p_cnt_col = partial_types.size();
-				const LogicalType p_cnt_type = p_cnt->GetReturnType();
-				partial_types.push_back(p_cnt_type);
-				partial_aggregates.push_back(std::move(p_cnt));
-
-				vector<unique_ptr<Expression>> f_sum_args;
-				f_sum_args.push_back(
-				    make_uniq<BoundReferenceExpression>(p_sum_type, static_cast<storage_t>(p_sum_col)));
-				auto f_sum = TryBindSystemAggregate(context, "sum", std::move(f_sum_args));
-
-				vector<unique_ptr<Expression>> f_cnt_args;
-				f_cnt_args.push_back(
-				    make_uniq<BoundReferenceExpression>(p_cnt_type, static_cast<storage_t>(p_cnt_col)));
-				auto f_cnt = TryBindSystemAggregate(context, "sum", std::move(f_cnt_args));
-				if (!f_sum || !f_cnt || !HasOnlyBoundRefChildren(*f_sum) || !HasOnlyBoundRefChildren(*f_cnt)) {
-					return false;
-				}
-
-				const idx_t f_sum_col = final_types.size();
-				const LogicalType f_sum_type = f_sum->GetReturnType();
-				final_types.push_back(f_sum_type);
-				final_aggregates.push_back(std::move(f_sum));
-
-				const idx_t f_cnt_col = final_types.size();
-				const LogicalType f_cnt_type = f_cnt->GetReturnType();
-				final_types.push_back(f_cnt_type);
-				final_aggregates.push_back(std::move(f_cnt));
-
-				auto avg_expr = BuildAvgProjectionExpr(context, f_sum_col, f_sum_type, f_cnt_col, f_cnt_type);
-				if (!avg_expr || avg_expr->GetReturnType() != orig_type) {
-					return false;
-				}
-				needs_projection = true;
-				proj_exprs.push_back(std::move(avg_expr));
-			} else {
-				return false;
-			}
-		}
-
-		if (!needs_projection && final_types != orig_op.types) {
-			return false;
-		}
-
-		const idx_t partial_est = MinValue<idx_t>(orig_op.children[0].get().estimated_cardinality,
-		                                          MaxValue<idx_t>(1, orig_op.estimated_cardinality));
-		auto &partial_agg = physical_plan.Make<PhysicalHashAggregate>(
-		    context, partial_types, std::move(partial_aggregates), std::move(partial_groups), vector<GroupingSet> {},
-		    vector<unsafe_vector<ProjectionIndex>> {}, partial_est, group_validity,
-		    TupleDataValidityType::CAN_HAVE_NULL_VALUES);
-		partial_agg.children.push_back(orig_op.children[0]);
-		if (!CanCutOperator(partial_agg)) {
-			return false;
-		}
-
-		vector<uint32_t> partial_group_out_cols;
-		partial_group_out_cols.reserve(group_count);
-		for (uint32_t g = 0; g < static_cast<uint32_t>(group_count); g++) {
-			partial_group_out_cols.push_back(g);
-		}
-
-		const uint32_t ex_id =
-		    EmitStage(partial_agg, child_res.dist, StageOutputRoutingKind::HASH_REPARTITION, partial_group_out_cols,
-		              child_res.pending_input_exchanges, {}, child_res.pending_scan_filters);
-		const uint32_t producer_cnt = exchanges[ex_id].producer_count;
-		auto &ex_scan =
-		    CreateExchangeSourceScan(physical_plan, partial_types, partial_est * static_cast<idx_t>(producer_cnt),
-		                             query_id, ex_id, 0, producer_cnt, use_shared_spool, spool_uri);
-
-		auto &final_agg = physical_plan.Make<PhysicalHashAggregate>(
-		    context, final_types, std::move(final_aggregates), std::move(final_groups), vector<GroupingSet> {},
-		    vector<unsafe_vector<ProjectionIndex>> {}, orig_op.estimated_cardinality, group_validity,
-		    TupleDataValidityType::CAN_HAVE_NULL_VALUES);
-		final_agg.children.push_back(ex_scan);
-
-		if (needs_projection) {
-			auto &final_proj = physical_plan.Make<PhysicalProjection>(orig_op.types, std::move(proj_exprs),
-			                                                          orig_op.estimated_cardinality);
-			final_proj.children.push_back(final_agg);
-			out_res = {SubtreeDist::HASH_PARTITIONED, {ex_id}, std::move(partial_group_out_cols), &final_proj};
-		} else {
-			out_res = {SubtreeDist::HASH_PARTITIONED, {ex_id}, std::move(partial_group_out_cols), &final_agg};
-		}
-		return true;
 	}
 
 	FragmentWalkResult HandleHashAggregate(PhysicalHashAggregate &agg) {
-		auto child_res = WalkChild(agg, 0);
-		if (child_res.dist == SubtreeDist::LOCAL_ONLY) {
-			return child_res;
-		}
-		FragmentWalkResult rep_res;
-		if (TryPreserveOrDowngradeReplicated(agg, child_res, rep_res)) {
-			return rep_res;
-		}
-
-		const auto &groups = agg.grouped_aggregate_data.groups;
-		const bool single_full_grouping_set =
-		    agg.grouping_sets.size() <= 1 &&
-		    (agg.grouping_sets.empty() || agg.grouping_sets[0].size() == groups.size()) &&
-		    agg.grouped_aggregate_data.grouping_functions.empty();
-		vector<uint32_t> group_keys;
-		if (single_full_grouping_set && CanCutOperator(agg) && CanCutOperator(agg.children[0].get()) &&
-		    ExtractGroupByKeyColumns(groups, agg.children[0].get(), group_keys)) {
-			// Co-partitioned shuffle elimination: child hash keys are already a subset of group_keys.
-			vector<uint32_t> out_hash_keys;
-			if (TryRemapCoPartitionedGroupKeys(child_res, group_keys, out_hash_keys)) {
-				return {SubtreeDist::HASH_PARTITIONED, std::move(child_res.pending_input_exchanges),
-				        std::move(out_hash_keys), nullptr, std::move(child_res.pending_scan_filters)};
-			}
-
-			// Two-stage VALUE_PARTIAL_FINAL reduces shuffle volume drastically on low/moderate cardinality groups.
-			FragmentWalkResult split_res;
-			if (TrySplitPartialFinalGroupedAggregate(agg, groups, agg.grouped_aggregate_data.aggregates,
-			                                         agg.filter_indexes, agg.group_validity, group_keys, child_res,
-			                                         split_res)) {
-				return split_res;
-			}
-
-			const uint32_t ex_id =
-			    CutChildAndReplace(agg, 0, child_res.dist, StageOutputRoutingKind::HASH_REPARTITION, group_keys,
-			                       child_res.pending_input_exchanges, child_res.pending_scan_filters);
-			vector<uint32_t> full_group_out_cols;
-			full_group_out_cols.reserve(group_keys.size());
-			for (uint32_t g = 0; g < static_cast<uint32_t>(group_keys.size()); g++) {
-				full_group_out_cols.push_back(g);
-			}
-			return {SubtreeDist::HASH_PARTITIONED, {ex_id}, std::move(full_group_out_cols)};
-		}
-
-		if (CanCutOperator(agg.children[0].get())) {
-			const uint32_t ex_id =
-			    CutChildAndReplace(agg, 0, child_res.dist, StageOutputRoutingKind::GATHER, {},
-			                       child_res.pending_input_exchanges, child_res.pending_scan_filters);
-			return {SubtreeDist::LOCAL_ONLY, {ex_id}, {}};
-		}
-		return {SubtreeDist::LOCAL_ONLY, std::move(child_res.pending_input_exchanges), {}};
+		const auto &data = agg.grouped_aggregate_data;
+		const bool one_grouping_set = agg.grouping_sets.size() == 1 &&
+		                              agg.grouping_sets[0].size() == data.groups.size() &&
+		                              data.grouping_functions.empty();
+		return HandleGroupedAggregate(agg, data.groups, data.aggregates, agg.filter_indexes, agg.group_validity,
+		                              one_grouping_set);
 	}
 
 	FragmentWalkResult HandlePerfectHashAggregate(PhysicalPerfectHashAggregate &agg) {
+		return HandleGroupedAggregate(agg, agg.groups, agg.aggregates, agg.filter_indexes,
+		                              TupleDataValidityType::CAN_HAVE_NULL_VALUES, true);
+	}
+
+	FragmentWalkResult HandleGroupedAggregate(PhysicalOperator &agg, const vector<unique_ptr<Expression>> &groups,
+	                                          const vector<unique_ptr<Expression>> &aggregates,
+	                                          const reference_map_t<const Expression, size_t> &filter_columns,
+	                                          TupleDataValidityType group_validity, bool one_grouping_set) {
 		auto child_res = WalkChild(agg, 0);
 		if (child_res.dist == SubtreeDist::LOCAL_ONLY) {
 			return child_res;
@@ -3076,34 +2453,31 @@ private:
 			return rep_res;
 		}
 
+		auto &input = agg.children[0].get();
 		vector<uint32_t> group_keys;
-		if (CanCutOperator(agg) && CanCutOperator(agg.children[0].get()) &&
-		    ExtractGroupByKeyColumns(agg.groups, agg.children[0].get(), group_keys)) {
+		if (one_grouping_set && CanCutOperator(agg) && CanCutOperator(input) &&
+		    ExtractGroupByKeyColumns(groups, input, group_keys)) {
+			// All rows of a group are on one Worker already if the input is partitioned by some of the group keys.
 			vector<uint32_t> out_hash_keys;
 			if (TryRemapCoPartitionedGroupKeys(child_res, group_keys, out_hash_keys)) {
 				return {SubtreeDist::HASH_PARTITIONED, std::move(child_res.pending_input_exchanges),
 				        std::move(out_hash_keys), nullptr, std::move(child_res.pending_scan_filters)};
 			}
-
 			FragmentWalkResult split_res;
-			if (TrySplitPartialFinalGroupedAggregate(agg, agg.groups, agg.aggregates, agg.filter_indexes,
-			                                         TupleDataValidityType::CAN_HAVE_NULL_VALUES, group_keys, child_res,
-			                                         split_res)) {
+			if (TryCutAggregate(agg, groups, aggregates, filter_columns, group_validity, child_res, split_res)) {
 				return split_res;
 			}
-
 			const uint32_t ex_id =
 			    CutChildAndReplace(agg, 0, child_res.dist, StageOutputRoutingKind::HASH_REPARTITION, group_keys,
 			                       child_res.pending_input_exchanges, child_res.pending_scan_filters);
-			vector<uint32_t> full_group_out_cols;
-			full_group_out_cols.reserve(group_keys.size());
-			for (uint32_t g = 0; g < static_cast<uint32_t>(group_keys.size()); g++) {
-				full_group_out_cols.push_back(g);
+			vector<uint32_t> group_columns;
+			for (idx_t g = 0; g < groups.size(); g++) {
+				group_columns.push_back(NumericCast<uint32_t>(g));
 			}
-			return {SubtreeDist::HASH_PARTITIONED, {ex_id}, std::move(full_group_out_cols)};
+			return {SubtreeDist::HASH_PARTITIONED, {ex_id}, std::move(group_columns)};
 		}
 
-		if (CanCutOperator(agg.children[0].get())) {
+		if (CanCutOperator(input)) {
 			const uint32_t ex_id =
 			    CutChildAndReplace(agg, 0, child_res.dist, StageOutputRoutingKind::GATHER, {},
 			                       child_res.pending_input_exchanges, child_res.pending_scan_filters);

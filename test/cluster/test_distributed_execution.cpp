@@ -2044,6 +2044,24 @@ TEST_CASE("Distributed optimizer upgrades: Runtime Filters, Partial-Final Agg, L
 		                    "partial_final_few_groups", few_groups_summary);
 		REQUIRE(few_groups_res->RowCount() == 24);
 		REQUIRE(few_groups_summary.total_bytes_exchanged < 65536);
+
+		// The Workers aggregate first with every function that has a small state, and the results have the same bits as
+		// those of a local run.
+		const string small_states = "avg((v * 0.37)::DECIMAL(12, 2)), round(stddev(v), 6), bool_and(v > 7), "
+		                            "avg(v) FILTER (v % 5 = 1), max(g || v), count(*)";
+		for (const string groups : {"", " GROUP BY g, h"}) {
+			DistributedQueryExecutionSummary summary;
+			run_and_compare("SELECT " + small_states + " FROM read_parquet('" + few_groups + "')" + groups, false,
+			                "small_states" + groups, summary);
+			REQUIRE(summary.total_bytes_exchanged < 65536);
+
+			// These states hold all values of a group, so the rows are sent.
+			for (const string function : {"median(v)", "len(string_agg(g))"}) {
+				run_and_compare("SELECT " + function + " FROM read_parquet('" + few_groups + "')" + groups, false,
+				                function + groups, summary);
+				REQUIRE(summary.total_bytes_exchanged > 300000);
+			}
+		}
 	}
 
 	// 3. Worker-Local PhysicalTopN Pushdown (LIMIT and LIMIT + OFFSET).
@@ -3133,67 +3151,7 @@ TEST_CASE("PhysicalPlanFragmenter and DistributedQueryCoordinator edge-case and 
 			                                         sel.available_workers, frozen, wsettings) == nullptr);
 		});
 
-		// 3e. PhysicalHashAggregate & PhysicalUngroupedAggregate validation guards, missing filter_indexes, and
-		//     valid narrowing/widening output casts (f_type != orig_type).
 		{
-			// Ungrouped SUM/MIN with f_type != orig_type -> adds valid cast projection.
-			auto ug_cast_phys = build_phys_plan("SELECT SUM(e_val), MIN(e_val) FROM u_fact");
-			auto *ug_op = find_op(ug_cast_phys->Root(), PhysicalOperatorType::UNGROUPED_AGGREGATE);
-			REQUIRE(ug_op != nullptr);
-			ug_op->types[0] = LogicalType::DOUBLE;
-			ug_op->types[1] = LogicalType::BIGINT;
-			con.context->RunFunctionInTransaction([&]() {
-				auto dist = PhysicalPlanFragmenter::Fragment(*con.context, *ug_cast_phys, {"s", "m"}, "q_ug_cast",
-				                                             "unit2", sel.available_workers, frozen, wsettings);
-				REQUIRE(dist != nullptr);
-			});
-
-			// Ungrouped type-count mismatch.
-			auto ug_bad_types = build_phys_plan("SELECT SUM(e_val) FROM u_fact");
-			auto *ug_bt = find_op(ug_bad_types->Root(), PhysicalOperatorType::UNGROUPED_AGGREGATE);
-			REQUIRE(ug_bt != nullptr);
-			ug_bt->types.push_back(LogicalType::INTEGER);
-			wrap_unserializable_union(*ug_bad_types, ug_bad_types->Root());
-			con.context->RunFunctionInTransaction([&]() {
-				REQUIRE(PhysicalPlanFragmenter::Fragment(*con.context, *ug_bad_types, {"x"}, "q_ug_bt", "unit2",
-				                                         sel.available_workers, frozen, wsettings) == nullptr);
-			});
-
-			// Grouped SUM/MIN with f_type != orig_type -> adds valid cast projection.
-			auto grp_cast_phys = build_phys_plan("SELECT e_group, SUM(e_val), MIN(e_val) FROM u_fact GROUP BY e_group");
-			auto *grp_op = find_op(grp_cast_phys->Root(), PhysicalOperatorType::HASH_GROUP_BY);
-			REQUIRE(grp_op != nullptr);
-			grp_op->types[1] = LogicalType::DOUBLE;
-			grp_op->types[2] = LogicalType::BIGINT;
-			con.context->RunFunctionInTransaction([&]() {
-				auto dist =
-				    PhysicalPlanFragmenter::Fragment(*con.context, *grp_cast_phys, {"g", "s", "m"}, "q_grp_cast",
-				                                     "unit2", sel.available_workers, frozen, wsettings);
-				REQUIRE(dist != nullptr);
-			});
-
-			// Grouped empty groups, type-count mismatch, and group-type mismatch.
-			for (int mode = 0; mode < 3; mode++) {
-				auto gp = build_phys_plan("SELECT e_group, SUM(e_val) FROM u_fact GROUP BY e_group");
-				auto *gop = find_op(gp->Root(), PhysicalOperatorType::HASH_GROUP_BY);
-				REQUIRE(gop != nullptr);
-				auto &hagg = gop->Cast<PhysicalHashAggregate>();
-				if (mode == 0) {
-					hagg.grouped_aggregate_data.groups.clear();
-					hagg.grouping_sets.clear();
-				} else if (mode == 1) {
-					hagg.types.push_back(LogicalType::INTEGER);
-				} else {
-					hagg.types[0] = LogicalType::VARCHAR;
-				}
-				wrap_unserializable_union(*gp, gp->Root());
-				con.context->RunFunctionInTransaction([&]() {
-					REQUIRE(PhysicalPlanFragmenter::Fragment(*con.context, *gp, {"x"},
-					                                         "q_grp_guard_" + std::to_string(mode), "unit2",
-					                                         sel.available_workers, frozen, wsettings) == nullptr);
-				});
-			}
-
 			// Direct Fragment() check for OBJECT_STORE exchange mode without spool URI.
 			{
 				auto sp = build_phys_plan("SELECT COUNT(*) FROM u_fact");

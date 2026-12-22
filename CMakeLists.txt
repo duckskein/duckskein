@@ -34,6 +34,7 @@ set(EXTENSION_SOURCES
     src/statistics/statistics_catalog.cpp
     src/optimizer/distributed_optimizer.cpp
     src/optimizer/hypergraph_join_order.cpp
+    src/optimizer/two_stage_aggregate.cpp
     src/filter/runtime_filter.cpp
     src/provider/scan_files.cpp
     src/provider/write_coordinator.cpp
