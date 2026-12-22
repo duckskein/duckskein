@@ -161,8 +161,12 @@ private:
 		case PhysicalOperatorType::TOP_N:
 			return true;
 		default:
-			return std::any_of(op.children.begin(), op.children.end(),
-			                   [this](const reference<PhysicalOperator> &child) { return ReducesRows(child.get()); });
+			for (auto &child : op.children) {
+				if (ReducesRows(child.get())) {
+					return true;
+				}
+			}
+			return false;
 		}
 	}
 

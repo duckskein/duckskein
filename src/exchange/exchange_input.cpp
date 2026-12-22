@@ -4,8 +4,7 @@ namespace duckdb {
 namespace duckskein {
 
 ExchangeInput::ExchangeInput(vector<Producer> producers_p, idx_t window_bytes_p, bool ordered_p)
-    : window_bytes(window_bytes_p), ordered(ordered_p) {
-	producers.resize(producers_p.size());
+    : window_bytes(window_bytes_p), ordered(ordered_p), producers(producers_p.size()) {
 	for (idx_t i = 0; i < producers.size(); i++) {
 		producers[i].producer = std::move(producers_p[i]);
 	}
