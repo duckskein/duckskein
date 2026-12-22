@@ -1832,7 +1832,6 @@ TEST_CASE("Real 3-worker multi-process parallel Parquet writes, SHARED_SPOOL, fa
 
 	// 1. Direct internal operator rejection + Live SQL parallel directory Parquet COPY (grouped agg, scan, join,
 	//    conflict/overwrite, and empty write).
-	QueryExpectError(con, "SELECT * FROM __duckskein_parallel_write()", "INTERNAL_PARALLEL_WRITE");
 
 	{
 		const string out_agg = (tmp.dir / "out_agg").string();

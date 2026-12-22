@@ -235,6 +235,9 @@ unique_ptr<QueryResult> RequireRunsLocally(Connection &con, const string &sql, c
                                            const string &label) {
 	QueryOk(con, "SET duckskein_execution = 'force'");
 	QueryExpectError(con, sql, "UNSUPPORTED_STATEMENT: [NO_DISTRIBUTED_PLAN] " + refusal);
+	QueryExpectError(con, "EXPLAIN (ANALYZE, FORMAT duckskein) " + sql,
+	                 "UNSUPPORTED_STATEMENT: [NO_DISTRIBUTED_PLAN] " + refusal);
+	QueryOk(con, "EXPLAIN (FORMAT duckskein) " + sql);
 	QueryOk(con, "SET duckskein_execution = 'off'");
 	auto expected = QueryOk(con, sql);
 	QueryOk(con, "SET duckskein_execution = 'auto'");
@@ -722,7 +725,6 @@ TEST_CASE("duckskein_exchange_source PhysicalPlanCodec round-trip, DIRECT_STREAM
 
 	SECTION("Direct SQL invocation of internal table functions is rejected") {
 		QueryExpectError(con, "SELECT * FROM __duckskein_exchange_source()", "INTERNAL_EXCHANGE_SOURCE");
-		QueryExpectError(con, "SELECT * FROM __duckskein_distributed_plan()", "INTERNAL_DISTRIBUTED_PLAN");
 	}
 
 	SECTION("ExchangeSourceBindData Copy and Equals") {
@@ -1077,6 +1079,13 @@ TEST_CASE("End-to-end 3-worker real TCP distributed execution, SHARED_SPOOL, EXP
 	    {"limit_offset_in_scan_order",
 	     "SELECT l_orderkey, l_linenumber, l_price FROM lineitem WHERE l_qty > 10 LIMIT 70 OFFSET 200", true},
 	    {"limit_after_single_row", "SELECT 1 AS k UNION ALL SELECT o_orderkey FROM orders LIMIT 60", true},
+	    // The stages come from the plan of DuckDB itself, with all that its functions were bound to.
+	    {"aggregate_that_needs_statistics",
+	     "SELECT n_regionkey, bitstring_agg(n_nationkey) FROM nations GROUP BY n_regionkey ORDER BY n_regionkey", true},
+	    {"exported_aggregate_state",
+	     "SELECT l_flag, finalize(sum(l_qty) EXPORT_STATE) FROM lineitem GROUP BY l_flag ORDER BY l_flag", true},
+	    {"function_with_template_types", "SELECT list_value(o_orderkey, o_custkey) FROM orders ORDER BY o_orderkey",
+	     true},
 	};
 
 	// 1. DIRECT_STREAM mode across all queries (bit-exact vs single-node DuckDB).
@@ -1099,7 +1108,7 @@ TEST_CASE("End-to-end 3-worker real TCP distributed execution, SHARED_SPOOL, EXP
 	                              "default_order = 'DESC'", "TimeZone = 'America/New_York'"}) {
 		const string sql = "SELECT o_orderkey, list_transform([o_custkey, 7], lambda x, i: x * 10 + i), "
 		                   "list_sort(['b', 'A', o_status]), o_totalprice / (o_orderkey % 5), "
-		                   "(to_timestamp(o_orderkey * 3600))::VARCHAR, min(lower(o_status)) "
+		                   "(to_timestamp(o_orderkey * 3600))::VARCHAR, count(DISTINCT lower(o_status)) "
 		                   "FROM orders GROUP BY ALL ORDER BY o_orderkey ASC";
 		QueryOk(con, "SET duckskein_execution = 'off'");
 		auto unset = QueryOk(con, sql);
@@ -1112,6 +1121,9 @@ TEST_CASE("End-to-end 3-worker real TCP distributed execution, SHARED_SPOOL, EXP
 		AssertResultsEqual(*expected, *actual, true, setting);
 		QueryOk(con, "RESET SESSION " + setting.substr(0, setting.find(' ')));
 	}
+	// DuckDB computes the minimum of a collation with another function, and that one cannot be sent to a Worker.
+	RequireRunsLocally(con, "SELECT min(o_status COLLATE NOCASE) FROM orders",
+	                   "Function \"arg_min\" has no catalog overload", "collated_min");
 	// The client sees an error of a Worker as DuckDB reports it locally, with its place in the statement.
 	QueryOk(con, "SET SESSION ieee_floating_point_ops = false");
 	const string divide = "SELECT o_totalprice / (o_orderkey % 5) FROM orders";
@@ -2020,6 +2032,18 @@ TEST_CASE("Distributed optimizer upgrades: Runtime Filters, Partial-Final Agg, L
 			REQUIRE(ws.rows_produced > 0);
 			REQUIRE(ws.bytes_sent > 0);
 		}
+
+		// Files have no distinct counts: DuckDB expects almost as many groups as rows here, but there are 24.
+		const string few_groups = EscapeSqlPath(data_dir.dir / "few_groups.parquet");
+		QueryOk(con, "COPY (SELECT 'g' || (range % 8) AS g, 'h' || (range % 3) AS h, range AS v FROM range(300000)) "
+		             "TO '" +
+		                 few_groups + "' (ROW_GROUP_SIZE 50000)");
+		DistributedQueryExecutionSummary few_groups_summary;
+		auto few_groups_res =
+		    run_and_compare("SELECT g, h, sum(v) FROM read_parquet('" + few_groups + "') GROUP BY g, h", false,
+		                    "partial_final_few_groups", few_groups_summary);
+		REQUIRE(few_groups_res->RowCount() == 24);
+		REQUIRE(few_groups_summary.total_bytes_exchanged < 65536);
 	}
 
 	// 3. Worker-Local PhysicalTopN Pushdown (LIMIT and LIMIT + OFFSET).
@@ -2965,6 +2989,26 @@ TEST_CASE("PhysicalPlanFragmenter and DistributedQueryCoordinator edge-case and 
 			                                         sel.available_workers, frozen, wsettings) == nullptr);
 		});
 
+		// DuckDB runs its plan itself if the Workers cannot, so nothing of it may be lost.
+		auto refused = build_phys_plan("SELECT cardinality(MAP {e_id: d_key}) FROM (SELECT * FROM u_fact JOIN u_dim "
+		                               "ON e_key = d_key ORDER BY e_id, d_key LIMIT 5)");
+		const auto get_filters = [&]() {
+			const auto &join = find_op(refused->Root(), PhysicalOperatorType::HASH_JOIN)->Cast<PhysicalHashJoin>();
+			const auto &top_n = find_op(refused->Root(), PhysicalOperatorType::TOP_N)->Cast<PhysicalTopN>();
+			REQUIRE(join.filter_pushdown);
+			REQUIRE(join.filter_pushdown->probe_info.size() == 1);
+			REQUIRE(top_n.dynamic_filter);
+			return std::make_tuple(join.filter_pushdown->probe_info[0].dynamic_filters, top_n.dynamic_filter,
+			                       refused->Root().ToString());
+		};
+		const auto before = get_filters();
+		con.context->RunFunctionInTransaction([&]() {
+			REQUIRE_THROWS_WITH(PhysicalPlanFragmenter::Fragment(*con.context, *refused, {"n"}, "q_refused", "unit2",
+			                                                     sel.available_workers, frozen, wsettings),
+			                    Catch::Contains("cardinality"));
+		});
+		REQUIRE(get_filters() == before);
+
 		// Direct Optimizer -> PhysicalPlanGenerator preserves JoinFilterPushdownInfo + DynamicTableFilterSet so
 		// SanitizeDynamicFiltersForFragment strips cross-fragment links cleanly for two-cut joins (> 10,000 build
 		// rows) and preserves in-stage links for broadcast joins (<= 10,000 build rows).
@@ -2989,39 +3033,6 @@ TEST_CASE("PhysicalPlanFragmenter and DistributedQueryCoordinator edge-case and 
 			REQUIRE(dist != nullptr);
 			REQUIRE(dist->stages.size() >= 2);
 		});
-	}
-
-	// 2. DistributedPlanBindData Copy/Equals/SupportStatementCache & DistributedPlanInitGlobal missing bind_data.
-	{
-		QueryOk(con, "SET duckskein_execution = 'force'");
-		QueryOk(con, "SET duckskein_cluster = 'unit2'");
-		con.context->RunFunctionInTransaction([&]() {
-			Parser parser(*con.context);
-			parser.ParseQuery("SELECT COUNT(*) FROM u_fact");
-			REQUIRE(parser.statements.size() == 1);
-			Planner planner(*con.context);
-			planner.CreatePlan(std::move(parser.statements[0]));
-			Optimizer optimizer(*planner.binder, *con.context);
-			auto logical = optimizer.Optimize(std::move(planner.plan));
-			REQUIRE(logical->type == LogicalOperatorType::LOGICAL_GET);
-
-			auto &get = logical->Cast<LogicalGet>();
-			REQUIRE(get.bind_data != nullptr);
-			auto copy = get.bind_data->Copy();
-			REQUIRE(copy != nullptr);
-			REQUIRE(get.bind_data->Equals(*copy));
-			TableFunctionData other_type;
-			REQUIRE(!get.bind_data->Equals(other_type));
-			REQUIRE(!get.bind_data->SupportStatementCache());
-
-			vector<ColumnIndex> cids;
-			vector<idx_t> pids;
-			TableFunctionInitInput missing_bind_input(nullptr, std::move(cids), pids, nullptr);
-			REQUIRE(get.function.init_global != nullptr);
-			ExpectThrowsContaining([&]() { (void)get.function.init_global(*con.context, missing_bind_input); },
-			                       "MISSING_DISTRIBUTED_PLAN");
-		});
-		QueryOk(con, "SET duckskein_execution = 'off'");
 	}
 
 	// 3. Controlled Fragmenter edge-case trees (empty children, non-cuttable unary/proj, TopN overflow,
