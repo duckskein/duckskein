@@ -1,0 +1,107 @@
+name: DuckSkein Nightly
+
+on:
+  schedule:
+    - cron: "0 18 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: duckskein-nightly
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    name: Random Statements
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: false
+
+      - name: Checkout submodules
+        uses: ./.github/actions/checkout-submodules
+        with:
+          token: ${{ secrets.DUCKSKEIN_SUBMODULE_TOKEN }}
+
+      - name: Install build toolchain and OpenSSL
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build libssl-dev ccache pkg-config
+
+      - name: Configure ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: duckskein-nightly-release
+          max-size: 2G
+
+      - name: Build
+        env:
+          EXT_RELEASE_FLAGS: "-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache"
+        run: make release
+
+      # Other statements every night. The output names the seed and the number of a statement that fails.
+      - name: Compare random statements on a cluster with one process
+        run: make test_fuzz FUZZ_ARGS="--seed ${{ github.run_number }} --queries 20000"
+
+  sanitizers:
+    name: C++ Tests (${{ matrix.sanitizer }} sanitizer)
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - sanitizer: address
+            flags: -DENABLE_SANITIZER=TRUE -DENABLE_UBSAN=TRUE
+            fuzz_cases: 100000
+          - sanitizer: thread
+            flags: -DENABLE_SANITIZER=FALSE -DENABLE_UBSAN=FALSE -DENABLE_THREAD_SANITIZER=TRUE
+            fuzz_cases: 1000
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: false
+
+      - name: Checkout submodules
+        uses: ./.github/actions/checkout-submodules
+        with:
+          token: ${{ secrets.DUCKSKEIN_SUBMODULE_TOKEN }}
+
+      - name: Install build toolchain and OpenSSL
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build clang llvm lld libssl-dev ccache pkg-config
+
+      - name: Configure ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: duckskein-nightly-${{ matrix.sanitizer }}
+          max-size: 2G
+
+      - name: Build
+        run: |
+          cmake -G Ninja -S third_party/duckdb -B build/sanitizer \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DEXTENSION_STATIC_BUILD=0 \
+            -DDUCKDB_EXTENSION_CONFIGS="$PWD/extension_config.cmake" \
+            -DDUCKSKEIN_BUILD_CPP_TESTS=ON \
+            -DENABLE_UNITTEST_CPP_TESTS=FALSE \
+            ${{ matrix.flags }}
+          cmake --build build/sanitizer --target duckskein_unittest
+
+      - name: Run the C++ tests, with other damaged messages every night
+        env:
+          DUCKSKEIN_FUZZ_SEED: ${{ github.run_number }}
+          DUCKSKEIN_FUZZ_CASES: ${{ matrix.fuzz_cases }}
+          TSAN_OPTIONS: suppressions=${{ github.workspace }}/test/sanitizers/thread.supp halt_on_error=1
+        run: build/sanitizer/extension/duckskein/duckskein_unittest

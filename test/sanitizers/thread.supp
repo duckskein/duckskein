@@ -1,0 +1,5 @@
+# DuckDB 2.0.1: threads that probe the same hash table mark a build row as matched without synchronization.
+race:duckdb::JoinHashTable::ScanStructure::NextInnerJoin
+race:duckdb::JoinHashTable::ScanStructure::NextRightSemiOrAntiJoin
+# DuckDB 2.0.1: every database that opens sets the same global function pointers of the ICU extension again.
+race:duckdb::ICUStrptime::TailPatch
