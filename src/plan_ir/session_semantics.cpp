@@ -55,7 +55,10 @@ const vector<string> &SessionSemanticsManifest::SettingNames() {
 	    // JSON
 	    "json_geometry_format",
 	    // Parquet
+	    "binary_as_string",
 	    "enable_geoparquet_conversion",
+	    "parquet_can_have_nan",
+	    "parquet_use_page_index",
 	};
 	return NAMES;
 }

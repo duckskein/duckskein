@@ -3235,6 +3235,12 @@ bool StoresRejects(const LogicalOperator &op) {
 	       (store_rejects != options.end() && BooleanValue::Get(store_rejects->second));
 }
 
+// Whether `op` reads a file with a key from PRAGMA add_parquet_key, which is not sent over the network.
+bool IsEncryptedScan(const LogicalOperator &op) {
+	return op.type == LogicalOperatorType::LOGICAL_GET &&
+	       op.Cast<LogicalGet>().named_parameters.contains("encryption_config");
+}
+
 template <class PRED>
 bool AnyLogicalOperator(const LogicalOperator &op, PRED &&matches) {
 	if (matches(op)) {
@@ -3266,6 +3272,9 @@ string FindRefusal(ClientContext &context, const LogicalOperator &query) {
 	}
 	if (AnyLogicalOperator(query, StoresRejects)) {
 		return "read_csv stores rejected rows in temporary tables";
+	}
+	if (AnyLogicalOperator(query, IsEncryptedScan)) {
+		return "the keys of an encrypted file are only known to the Coordinator";
 	}
 	if (!AnyLogicalOperator(query, [](const LogicalOperator &op) {
 		    const auto *files = GetScannedFiles(op);

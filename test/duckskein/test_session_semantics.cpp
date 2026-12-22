@@ -43,7 +43,6 @@ const unordered_set<string> &SettingsThatStayLocal() {
 	                                            "autoinstall_extension_repository",
 	                                            "autoinstall_known_extensions",
 	                                            "autoload_known_extensions",
-	                                            "binary_as_string",
 	                                            "block_allocator_memory",
 	                                            "cache_local_files",
 	                                            "catalog_error_max_schemas",
@@ -133,10 +132,8 @@ const unordered_set<string> &SettingsThatStayLocal() {
 	                                            "operator_memory_limit",
 	                                            "order_by_non_integer_literal",
 	                                            "ordered_aggregate_threshold",
-	                                            "parquet_can_have_nan",
 	                                            "parquet_metadata_cache",
 	                                            "parquet_prefetch_column_gap",
-	                                            "parquet_use_page_index",
 	                                            "partitioned_write_flush_threshold",
 	                                            "partitioned_write_max_open_files",
 	                                            "password",
@@ -241,7 +238,10 @@ TEST_CASE("The session semantics manifest makes a Worker session equal to the Co
 	                                             {"Calendar", "buddhist"},
 	                                             {"TimeZone", "America/New_York"},
 	                                             {"json_geometry_format", "geojson"},
-	                                             {"enable_geoparquet_conversion", "false"}};
+	                                             {"binary_as_string", "true"},
+	                                             {"enable_geoparquet_conversion", "false"},
+	                                             {"parquet_can_have_nan", "true"},
+	                                             {"parquet_use_page_index", "false"}};
 	REQUIRE(values.size() == SessionSemanticsManifest::SettingNames().size());
 	for (const auto &setting : values) {
 		REQUIRE_FALSE(coordinator.Query("SET SESSION " + setting.first + " = '" + setting.second + "'")->HasError());
