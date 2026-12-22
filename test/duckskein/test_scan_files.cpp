@@ -156,6 +156,18 @@ TEST_CASE("A worker refuses a file that is not the planned one (DSK-SOURCE-003)"
 	});
 }
 
+TEST_CASE("A file size that the user stated is not checked (DSK-SOURCE-003)", "[duckskein][provider]") {
+	ScanFixture fixture;
+	fixture.WithScan("SELECT sum(i) FROM read_parquet([{'filename': 'data/region=EU/f.parquet', 'file_size': 7}])",
+	                 [&](PhysicalTableScan &, MultiFileBindData &data) {
+		                 auto file = data.file_list->GetFirstFile();
+		                 idx_t size = 0;
+		                 REQUIRE(file.extended_info->TryGetOption("file_size", size));
+		                 REQUIRE(size == 7);
+		                 VerifyScanFiles(*fixture.con.context, data);
+	                 });
+}
+
 TEST_CASE("Scans are split into contiguous parts of about equal size (DSK-SOURCE-003)", "[duckskein][provider]") {
 	const auto file = [](const string &path, uint64_t size_bytes, idx_t row_group_count = 1) {
 		ScanFile result;
