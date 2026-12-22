@@ -1,0 +1,222 @@
+#include "duckskein/exchange/query_exchanges.hpp"
+
+#include "duckdb/common/string_util.hpp"
+#include "duckdb/main/database.hpp"
+#include "duckskein/common/error.hpp"
+#include "duckskein/exchange/chunk_codec.hpp"
+#include "duckskein/exchange/spool.hpp"
+
+#include <algorithm>
+
+namespace duckdb {
+namespace duckskein {
+
+namespace {
+
+constexpr idx_t MIN_WINDOW_BYTES = 1024ULL * 1024ULL;
+
+optional_idx FindPosition(const vector<idx_t> &participants, idx_t participant) {
+	const auto entry = std::find(participants.begin(), participants.end(), participant);
+	return entry == participants.end() ? optional_idx() : optional_idx(entry - participants.begin());
+}
+
+[[noreturn]] void ThrowUnexpectedMessage(const string &detail) {
+	ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "UNEXPECTED_MESSAGE", detail);
+}
+
+} // namespace
+
+QueryExchanges::QueryExchanges(DatabaseInstance &db_p, idx_t position_p, idx_t participant_count,
+                               const vector<Exchange> &exchanges, idx_t credit_bytes, string spool_directory_p)
+    : db(db_p), position(position_p), spool_directory(std::move(spool_directory_p)) {
+	for (idx_t i = 0; i < participant_count; i++) {
+		links.push_back(i == position ? nullptr : make_shared_ptr<Link>(BufferAllocator::Get(db)));
+	}
+	states.resize(exchanges.size());
+	for (idx_t i = 0; i < exchanges.size(); i++) {
+		auto &state = states[i];
+		state.exchange = exchanges[i];
+		const auto is_participant = [&](idx_t participant) {
+			return participant < participant_count;
+		};
+		if (state.exchange.id != i || state.exchange.producers.empty() ||
+		    !std::all_of(state.exchange.producers.begin(), state.exchange.producers.end(), is_participant) ||
+		    !std::all_of(state.exchange.consumers.begin(), state.exchange.consumers.end(), is_participant)) {
+			ThrowUnexpectedMessage("the description of an exchange is not valid");
+		}
+		const auto window_bytes = MaxValue(credit_bytes / state.exchange.producers.size(), MIN_WINDOW_BYTES);
+		// The output of this participant needs its input.
+		if (FindPosition(state.exchange.consumers, position).IsValid()) {
+			CreateInput(state, window_bytes);
+		}
+		if (FindPosition(state.exchange.producers, position).IsValid()) {
+			CreateOutput(state, window_bytes);
+		}
+	}
+}
+
+void QueryExchanges::CreateInput(State &state, idx_t window_bytes) {
+	const auto id = state.exchange.id;
+	vector<ExchangeInput::Producer> producers;
+	if (state.exchange.spooled) {
+		// It has no rows. The Coordinator ends it when the files are complete.
+		producers.push_back({[](idx_t) {},
+		                     []() {
+		                     }});
+		state.input = make_shared_ptr<ExchangeInput>(std::move(producers), window_bytes, /*ordered=*/false);
+		return;
+	}
+	for (const auto participant : state.exchange.producers) {
+		ExchangeInput::Producer producer;
+		if (participant == position) {
+			const auto consumer = FindPosition(state.exchange.consumers, position).GetIndex();
+			producer.grant_credit = [&state, consumer](idx_t bytes) {
+				state.output->AddCredit(consumer, bytes);
+			};
+			producer.close = [&state, consumer]() {
+				state.output->CloseConsumer(consumer);
+			};
+		} else {
+			const auto link = links[participant];
+			producer.grant_credit = [link, id](idx_t bytes) {
+				auto credit = make_shared_ptr<MemoryStream>();
+				credit->Write(id);
+				credit->Write<uint64_t>(bytes);
+				link->Send(MessageType::EXCHANGE_CREDIT, std::move(credit));
+			};
+			producer.close = [link, id]() {
+				auto close = make_shared_ptr<MemoryStream>();
+				close->Write(id);
+				link->Send(MessageType::EXCHANGE_CLOSE, std::move(close));
+			};
+		}
+		producers.push_back(std::move(producer));
+	}
+	state.input = make_shared_ptr<ExchangeInput>(std::move(producers), window_bytes, state.exchange.ordered);
+}
+
+void QueryExchanges::CreateOutput(State &state, idx_t window_bytes) {
+	const auto &exchange = state.exchange;
+	const auto producer = FindPosition(exchange.producers, position).GetIndex();
+	auto &fs = FileSystem::GetFileSystem(db);
+	vector<ExchangeOutput::Consumer> consumers;
+	for (idx_t i = 0; i < exchange.consumers.size(); i++) {
+		ExchangeOutput::Consumer consumer;
+		if (exchange.spooled) {
+			consumer.spool = make_uniq<SpoolWriter>(fs, BufferAllocator::Get(db),
+			                                        Spool::FilePath(fs, spool_directory, exchange.id, producer, i));
+		} else if (exchange.consumers[i] == position) {
+			consumer.input = state.input;
+			consumer.producer = producer;
+		} else {
+			consumer.link = links[exchange.consumers[i]];
+		}
+		consumers.push_back(std::move(consumer));
+	}
+	state.output =
+	    make_shared_ptr<ExchangeOutput>(exchange.id, std::move(consumers), window_bytes, BufferAllocator::Get(db));
+}
+
+bool QueryExchanges::ExchangesRowsWith(idx_t participant) const {
+	return std::any_of(states.begin(), states.end(), [&](const State &state) {
+		const auto &exchange = state.exchange;
+		const auto sends = [&](idx_t producer, idx_t consumer) {
+			return FindPosition(exchange.producers, producer).IsValid() &&
+			       FindPosition(exchange.consumers, consumer).IsValid();
+		};
+		return !exchange.spooled && (sends(position, participant) || sends(participant, position));
+	});
+}
+
+const QueryExchanges::State &QueryExchanges::GetState(uint32_t exchange) const {
+	if (exchange >= states.size()) {
+		ThrowUnexpectedMessage(StringUtil::Format("there is no exchange %u", exchange));
+	}
+	return states[exchange];
+}
+
+const Exchange &QueryExchanges::Get(uint32_t exchange) const {
+	return GetState(exchange).exchange;
+}
+
+OpenExchange QueryExchanges::OpenInput(uint32_t exchange_id) const {
+	const auto &state = GetState(exchange_id);
+	const auto consumer = FindPosition(state.exchange.consumers, position);
+	if (!consumer.IsValid()) {
+		ThrowUnexpectedMessage(StringUtil::Format("exchange %u has no rows for this participant", exchange_id));
+	}
+	OpenExchange result;
+	result.input = state.input;
+	if (state.exchange.spooled) {
+		auto &fs = FileSystem::GetFileSystem(db);
+		vector<string> files;
+		for (idx_t producer = 0; producer < state.exchange.producers.size(); producer++) {
+			files.push_back(Spool::FilePath(fs, spool_directory, exchange_id, producer, consumer.GetIndex()));
+		}
+		result.spool = make_uniq<SpoolInput>(fs, BufferAllocator::Get(db), std::move(files));
+	}
+	return result;
+}
+
+const shared_ptr<ExchangeOutput> &QueryExchanges::GetOutput(uint32_t exchange) const {
+	const auto &state = GetState(exchange);
+	if (!state.output) {
+		ThrowUnexpectedMessage(StringUtil::Format("exchange %u takes no rows from this participant", exchange));
+	}
+	return state.output;
+}
+
+void QueryExchanges::HandleMessage(idx_t sender, MessageType type, AllocatedData payload) {
+	const auto id = ChunkCodec::DecodeExchange(payload.get(), payload.GetSize());
+	const auto &state = GetState(id);
+	if (state.exchange.spooled) {
+		if (type != MessageType::EXCHANGE_END || sender != Coordinator() || !state.input) {
+			ThrowUnexpectedMessage(StringUtil::Format("the rows of exchange %u are in files", id));
+		}
+		state.input->Finish(0);
+		return;
+	}
+	const auto producer = FindPosition(state.exchange.producers, sender);
+	const auto consumer = FindPosition(state.exchange.consumers, sender);
+	const bool to_input = type == MessageType::EXCHANGE_ROWS || type == MessageType::EXCHANGE_END;
+	if (to_input ? !state.input || !producer.IsValid() : !state.output || !consumer.IsValid()) {
+		ThrowUnexpectedMessage(StringUtil::Format("participant %llu is not part of exchange %u", sender, id));
+	}
+	switch (type) {
+	case MessageType::EXCHANGE_ROWS: {
+		ExchangeRows rows;
+		rows.bytes = payload.GetSize();
+		rows.message = std::move(payload);
+		state.input->Push(producer.GetIndex(), std::move(rows));
+		break;
+	}
+	case MessageType::EXCHANGE_END:
+		state.input->Finish(producer.GetIndex());
+		break;
+	case MessageType::EXCHANGE_CREDIT:
+		if (payload.GetSize() != ChunkCodec::HEADER_BYTES + sizeof(uint64_t)) {
+			ThrowUnexpectedMessage("a credit message has the wrong size");
+		}
+		state.output->AddCredit(consumer.GetIndex(), Load<uint64_t>(payload.get() + ChunkCodec::HEADER_BYTES));
+		break;
+	case MessageType::EXCHANGE_CLOSE:
+		state.output->CloseConsumer(consumer.GetIndex());
+		break;
+	default:
+		ThrowUnexpectedMessage(StringUtil::Format("type %u is not for an exchange", static_cast<uint32_t>(type)));
+	}
+}
+
+void QueryExchanges::Fail(const ErrorData &error) {
+	for (auto &state : states) {
+		if (state.input) {
+			state.input->Fail(error);
+		}
+		if (state.output) {
+			state.output->Cancel();
+		}
+	}
+}
+
+} // namespace duckskein
+} // namespace duckdb

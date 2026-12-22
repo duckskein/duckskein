@@ -7,6 +7,8 @@ GEN ?= ninja
 # The loadable binary resolves DuckDB symbols from the process that loads it. With its own static copy, functions and
 # types would exist twice, and plans that mix both cannot be serialized; the extension refuses to load that way.
 EXTENSION_STATIC_BUILD ?= 0
+# The other SQL files are parts of test/native.
+TESTS_BASE_DIRECTORY ?= test/sql/
 
 include third_party/extension-ci-tools/makefiles/duckdb_extension.Makefile
 
@@ -19,4 +21,4 @@ test_artifact:
 .PHONY: test_native
 test_native:
 	python3 ${PROJ_DIR}test/native/run.py off
-	python3 ${PROJ_DIR}test/native/run.py auto
+	python3 ${PROJ_DIR}test/native/run.py on

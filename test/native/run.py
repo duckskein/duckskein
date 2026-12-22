@@ -8,7 +8,6 @@ Patterns select tests by path, such as 'test/sql/join/*'; all fast tests run by 
 import argparse
 import json
 import os
-import shlex
 import subprocess
 import sys
 import tempfile
@@ -16,7 +15,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "test" / "artifact"))
-from cluster import BUILD_DIR, EXTENSION, Session, free_port, start_worker  # noqa: E402
+from cluster import BUILD_DIR, EXTENSION, Session, start_worker  # noqa: E402
 
 DUCKDB = ROOT / "third_party" / "duckdb"
 # The build of DuckDB also registers the SQL tests of DuckSkein, which start a cluster of their own.
@@ -45,9 +44,6 @@ def main():
                 for i in (1, 2):
                     sessions.append(Session(cwd=DUCKDB, env=env))
                     env[f"DUCKSKEIN_WORKER_{i}"] = start_worker(sessions[-1])
-            # Each test process is a coordinator, which needs a port of its own.
-            pick_port = f"{sys.executable} {ROOT / 'test/artifact/cluster.py'}"
-            with_port = shlex.quote(f'DUCKSKEIN_PORT=$({pick_port}) exec "$0" "$@"')
             # Catch wants tests that match one of the patterns in one argument, and all of them in several arguments.
             selection = [",".join(args.patterns)] if args.patterns else FAST_TESTS
             command = [
@@ -55,9 +51,7 @@ def main():
                 *("--test-config", str(config), "--workers", args.jobs, "--max-retries", "0"),
                 *("--batch-size", args.batch_size),
                 *("--max-failures", "1000000", "--test-flags", f"--test-dir {DUCKDB} --temp-dir-root {temp}/tests"),
-                *("--test-command", f"sh -c {with_port} {{binary}} {{flags}} -f {{test_list}}"),
             ]
-            env.setdefault("DUCKSKEIN_PORT", str(free_port()))  # for listing the tests
             return subprocess.run(command, cwd=DUCKDB, env=env, check=False).returncode
         finally:
             for session in sessions:

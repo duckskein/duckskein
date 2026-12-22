@@ -4,7 +4,6 @@
 Results of distributed execution are compared, in order, with `duckskein_execution = 'off'` on the same files.
 """
 
-import json
 import os
 import tempfile
 import unittest
@@ -47,10 +46,8 @@ class ArtifactTest(unittest.TestCase):
         return f"'{cls.dir}/{name}/*.parquet'"
 
     def assert_distributed(self, sql):
-        self.cluster.coordinator.execute("SET duckskein_execution = 'force';")
-        output = self.cluster.coordinator.print(f"EXPLAIN (FORMAT duckskein_json) {sql}")
-        snapshot, _ = json.JSONDecoder().raw_decode(output[output.index("{") :])
-        self.assertNotEqual(snapshot["decision"], "LOCAL", sql)
+        # `force` fails if workers can run no part of the statement
+        self.cluster.execute(f"EXPLAIN {sql}", "force")
 
     def assert_same_as_local(self, sql):
         self.assertEqual(self.cluster.execute(sql, "force"), self.cluster.execute(sql, "off"), sql)
@@ -130,18 +127,18 @@ class EmptyBuildPartition(ArtifactTest):
 
     @classmethod
     def write_data(cls):
-        # DOUBLE keys get no runtime filter, so all probe rows are sent.
-        cls.probe = cls.write_files("probe", "i::DOUBLE AS k, repeat('x', 100) || i AS pad", rows=500_000)
-        cls.build = cls.write_files("build", "7::DOUBLE AS k, i AS w", rows=20_000)
+        cls.probe = cls.write_files("probe", "i AS k, repeat('x', 100) || i AS pad", rows=500_000)
+        cls.build = cls.write_files("build", "7 AS k, i AS w", rows=20_000)
 
     def test_join_with_one_build_key(self):
-        sql = f"SELECT count(*), min(pad), max(w) FROM {self.probe} p JOIN {self.build} b ON p.k = b.k;"
+        # The key of the probe side is no column, so that there is no runtime filter and all probe rows are sent.
+        sql = f"SELECT count(*), min(pad), max(w) FROM {self.probe} p JOIN {self.build} b ON p.k + 0 = b.k;"
         self.assert_distributed(sql)
         self.assert_same_as_local(sql)
 
 
 class LocalOnlyStatements(ArtifactTest):
-    """`auto` leaves statements that workers cannot run to DuckDB, and `force` says why."""
+    """`on` leaves statements that workers cannot run to DuckDB, and `force` says why."""
 
     def test_rejected_rows_are_stored_in_the_session(self):
         path = self.dir / "rejects.csv"
@@ -149,7 +146,7 @@ class LocalOnlyStatements(ArtifactTest):
         sql = f"SELECT * FROM read_csv('{path}', columns = {{'a': 'INTEGER'}}, header = true, store_rejects = true);"
         with self.assertRaisesRegex(SqlError, "UNSUPPORTED_STATEMENT.*rejected rows"):
             self.cluster.execute(sql, "force")
-        self.assertEqual(self.cluster.execute(sql, "auto"), [("1",), ("3",)])
+        self.assertEqual(self.cluster.execute(sql, "on"), [("1",), ("3",)])
         rejects = self.cluster.coordinator.execute("SELECT line, csv_line FROM reject_errors;")
         self.assertEqual(rejects, [("3", "x")])
 
@@ -186,7 +183,7 @@ class RelativePaths(unittest.TestCase):
         sql = "SELECT filename, sum(k) FROM 'rel/*.parquet' GROUP BY filename ORDER BY filename;"
         with self.assertRaisesRegex(SqlError, "UNSUPPORTED_STATEMENT.*names that the statement uses"):
             self.cluster.execute(sql, "force")
-        self.assertEqual(self.cluster.execute(sql, "auto"), self.cluster.execute(sql, "off"))
+        self.assertEqual(self.cluster.execute(sql, "on"), self.cluster.execute(sql, "off"))
 
 
 if __name__ == "__main__":

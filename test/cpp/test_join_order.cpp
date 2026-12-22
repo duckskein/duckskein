@@ -1,0 +1,136 @@
+#include "test_cluster.hpp"
+
+#include <set>
+
+using namespace duckdb;
+using namespace duckdb::duckskein;
+
+TEST_CASE("Joins with the same key follow each other (DSK-OPT-026)", "[join_order]") {
+	TestTables fixture;
+	// All joins return about 60000 rows, so that DuckDB does not care about their order. The two large tables have the
+	// key `k` in common. A join by `m` between them would move the rows once more.
+	fixture.Create("a", 60000, "i AS k, i AS m, i AS x");
+	fixture.Create("b", 60000, "i AS k, i AS y");
+	fixture.Create("c", 60000, "i AS k, i AS z");
+	fixture.Create("d", 60000, "i AS m, i AS w");
+	const string query = "SELECT sum(x + y + z + w) FROM a JOIN d USING (m) JOIN b USING (k) JOIN c USING (k)";
+	fixture.Cluster().Compare(query);
+	const auto rows = fixture.RowsSent(query);
+	// a, b and c once by `k`, the result and d by `m`, and the sums of the Workers
+	std::multiset<idx_t> sent(rows.begin(), rows.end());
+	REQUIRE(sent.count(60000) == 5);
+	REQUIRE(sent.size() == 6);
+}
+
+TEST_CASE("Joins of several relations give the results of a local run (DSK-OPT-001)", "[join_order]") {
+	QueryFixture fixture;
+	auto &connection = fixture.cluster.Coordinator();
+	SECTION("rows go through the network") {
+	}
+	SECTION("rows go through files") {
+		Run(connection, "SET duckskein_exchange_spool_uri = '" + fixture.directory.Path("spool") + "'");
+	}
+	SECTION("little credit") {
+		Run(connection, "SET duckskein_exchange_credit_bytes = 1048576");
+	}
+	SECTION("the conditions stay above the joins") {
+		Run(connection, "SET disabled_optimizers = 'filter_pushdown,projection_pullup'");
+	}
+	fixture.CompareAll({
+	    "SELECT count(*), sum(i), sum(v) FROM fact JOIN dim ON n = dim.k JOIN small ON b = small.k",
+	    "SELECT count(*), sum(i) FROM small JOIN fact ON b = small.k JOIN dim ON n = dim.k",
+	    "SELECT small.k, count(*), sum(f.i + g.a + v) FROM fact f JOIN fact g ON f.i = g.i JOIN dim ON f.n = dim.k "
+	    "JOIN small ON f.b = small.k GROUP BY small.k",
+	    "SELECT count(*), max(t.x) FROM fact f JOIN fact g ON f.i = g.i + 1 JOIN dim ON g.n = dim.k "
+	    "JOIN small ON category = small.k JOIN (VALUES (0, 'x'), (10, 'y'), (20, 'z')) t(v, x) ON small.v = t.v",
+	    // a cycle
+	    "SELECT count(*), sum(f.i) FROM fact f JOIN fact g ON f.i = g.i JOIN dim ON f.a = dim.k AND g.b = category",
+	    // conditions over two and three relations
+	    "SELECT count(*), sum(i) FROM fact, dim, small WHERE n = dim.k AND b = small.k AND i + v > 100",
+	    "SELECT count(*), sum(i) FROM fact, dim, small WHERE n = dim.k AND b = small.k AND i + category + v > 100",
+	    "SELECT count(*) FROM fact, dim, small WHERE n = dim.k AND b = small.k AND random() >= 0",
+	    "SELECT count(*) FROM fact f JOIN dim ON n = dim.k JOIN fact g ON g.i = f.i + category",
+	    "SELECT count(*) FROM (FROM fact WHERE i < 2000) f CROSS JOIN small JOIN dim ON f.a + small.k = dim.k",
+	    "SELECT count(*) FROM fact JOIN dim ON n = dim.k AND a > category CROSS JOIN small WHERE i < 2000",
+	    // outer joins
+	    "SELECT count(*), sum(v) FROM fact JOIN dim ON n + 1 = dim.k + 1 LEFT JOIN small ON b = small.k AND i + v > 50",
+	    "SELECT count(*), count(name) FROM fact LEFT JOIN dim ON n = dim.k AND dim.k < 50 JOIN small ON b = small.k",
+	    "SELECT count(*), count(name) FROM fact LEFT JOIN dim ON n = dim.k AND dim.k < 50 JOIN small ON b = small.k "
+	    "WHERE category IS NULL OR category + v > 20",
+	    "SELECT count(*), count(v) FROM fact LEFT JOIN dim ON n = dim.k LEFT JOIN small ON category = small.k",
+	    "SELECT count(*), sum(t.v) FROM fact LEFT JOIN dim ON n = dim.k "
+	    "LEFT JOIN (FROM small UNION ALL SELECT NULL, 999) t ON category IS NOT DISTINCT FROM t.k",
+	    "SELECT count(*), count(name) FROM (FROM fact CROSS JOIN small) f "
+	    "LEFT JOIN dim ON f.a = dim.k AND f.v = category",
+	    "SELECT count(*), count(x.name) FROM fact LEFT JOIN "
+	    "(SELECT small.k AS sk, dim.k AS dk, name FROM small CROSS JOIN dim) x ON n = x.dk AND b = x.sk",
+	    "SELECT count(*), count(x.name) FROM (SELECT small.k AS sk, dim.k AS dk, name FROM small CROSS JOIN dim) x "
+	    "FULL JOIN fact ON n = x.dk AND b = x.sk",
+	    // joins that keep or drop rows by their matches
+	    "SELECT count(*), sum(f.i) FROM (fact f JOIN small ON f.b = small.k) SEMI JOIN "
+	    "(dim SEMI JOIN (SELECT k * 2 AS h FROM small) ON dim.k = h) ON f.n = dim.k",
+	    "SELECT count(*) FROM fact JOIN small ON b = small.k WHERE EXISTS (FROM dim WHERE dim.k = n)",
+	    "SELECT count(*) FROM fact JOIN small ON b = small.k WHERE NOT EXISTS (FROM dim WHERE dim.k = n AND dim.k < "
+	    "50)",
+	    // joins at several levels
+	    "SELECT t.b, total, v, category FROM (SELECT f.b, sum(f.i + g.a + category) AS total FROM fact f "
+	    "JOIN fact g ON f.i = g.i JOIN dim ON f.n = dim.k GROUP BY f.b) t "
+	    "JOIN small ON t.b = small.k JOIN dim ON small.v = dim.k",
+	    "SELECT i FROM fact JOIN dim ON n = dim.k JOIN small ON b = small.k WHERE i < 50 UNION ALL "
+	    "SELECT i FROM fact JOIN dim ON a = dim.k JOIN small ON category = small.k WHERE i < 50",
+	    "WITH RECURSIVE r(x) AS (SELECT 0 UNION ALL SELECT x + 1 FROM r WHERE x < 3) "
+	    "SELECT x, name, v FROM r JOIN dim ON x = dim.k JOIN small ON x = small.k",
+	    "WITH RECURSIVE r(x) AS (SELECT 0 UNION ALL SELECT x + 1 FROM r WHERE x < 3) "
+	    "SELECT i, name, x FROM fact JOIN dim ON a = dim.k LEFT JOIN r ON i = x WHERE i < 100",
+	});
+}
+
+TEST_CASE("Joins of many relations are planned (DSK-OPT-006)", "[join_order]") {
+	QueryFixture fixture;
+	// The exact search is only for up to 12 relations or so. After that, DuckDB combines them greedily.
+	const idx_t relations = GENERATE(8, 12, 20);
+	const string shape = GENERATE("chain", "star", "clique");
+	INFO(relations << " relations, " << shape);
+	string query = "SELECT count(*), sum(t0.k) FROM dim t0";
+	for (idx_t i = 1; i < relations; i++) {
+		const auto current = "t" + std::to_string(i);
+		query += (i % 3 == 0 ? " JOIN small " : " JOIN dim ") + current + " ON ";
+		if (shape == "chain") {
+			query += current + ".k = t" + std::to_string(i - 1) + ".k";
+		} else if (shape == "star") {
+			query += current + ".k = t0.k";
+		} else {
+			for (idx_t other = 0; other < i; other++) {
+				query += (other == 0 ? "" : " AND ") + current + ".k + 0 = t" + std::to_string(other) + ".k + 0";
+			}
+		}
+	}
+	fixture.cluster.Compare(query);
+}
+
+TEST_CASE("Without several Workers, DuckDB orders the joins as always (DSK-OPT-001)", "[join_order]") {
+	TestTables tables;
+	auto &cluster = tables.Cluster();
+	tables.Create("a", 60000, "i AS k, i AS m, i AS x");
+	tables.Create("b", 60000, "i AS k, i AS y");
+	tables.Create("c", 60000, "i AS k, i AS z");
+	tables.Create("d", 60000, "i AS m, i AS w");
+	const string query = "EXPLAIN SELECT sum(x + y + z + w) FROM a JOIN d USING (m) JOIN b USING (k) JOIN c USING (k)";
+
+	DuckDB plain(nullptr);
+	Connection alone(plain);
+	for (const string name : {"a", "b", "c", "d"}) {
+		Run(alone, "CREATE VIEW " + name + " AS FROM '" + tables.Directory().Path(name + "_*.parquet") + "'");
+	}
+	const auto expected = Rows(*Run(alone, query));
+
+	SECTION("off") {
+		Run(cluster.Coordinator(), "SET duckskein_execution = 'off'");
+	}
+	SECTION("one Worker") {
+		for (idx_t worker = 1; worker < 3; worker++) {
+			Run(cluster.Coordinator(), "CALL duckskein_remove_worker('test', '" + cluster.Endpoint(worker) + "')");
+		}
+	}
+	REQUIRE(Rows(*Run(cluster.Coordinator(), query)) == expected);
+}

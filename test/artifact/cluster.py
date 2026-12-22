@@ -8,7 +8,6 @@ import csv
 import io
 import os
 import queue
-import socket
 import subprocess
 import tempfile
 import threading
@@ -22,13 +21,6 @@ EXTENSION = Path(
 )
 DEFAULT_TIMEOUT_S = 60.0
 NULL = "<NULL>"
-PORT_ATTEMPTS = 5
-
-
-def free_port():
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        return probe.getsockname()[1]
 
 
 class SqlError(Exception):
@@ -133,15 +125,7 @@ class Session:
 
 def start_worker(session):
     """Starts the worker service of a session on a free port and returns its endpoint."""
-    for attempt in range(PORT_ATTEMPTS):
-        endpoint = f"127.0.0.1:{free_port()}"
-        try:
-            session.execute(f"CALL duckskein_start_worker('{endpoint}');")
-            return endpoint
-        except SqlError:
-            # another process can take the port between the probe and the start
-            if attempt + 1 == PORT_ATTEMPTS:
-                raise
+    return session.execute("CALL duckskein_start_worker('127.0.0.1:0');")[0][0]
 
 
 class Cluster:
@@ -177,7 +161,3 @@ class Cluster:
     def close(self):
         """Closes the coordinator first, then the workers, and returns all exit codes."""
         return [session.close() for session in self.sessions]
-
-
-if __name__ == "__main__":
-    print(free_port())

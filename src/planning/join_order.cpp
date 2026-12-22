@@ -1,0 +1,417 @@
+#include "duckskein/planning/join_order.hpp"
+
+#include "duckdb/optimizer/join_order/query_graph_manager.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
+#include "duckdb/planner/logical_operator_visitor.hpp"
+#include "duckdb/planner/operator/logical_get.hpp"
+#include "duckskein/planning/plan_operators.hpp"
+#include "duckskein/planning/scan_files.hpp"
+
+namespace duckdb {
+namespace duckskein {
+
+namespace {
+
+// What the whole statement tells about the relations. DuckDB has not removed the columns yet that it does not use.
+struct StatementInfo {
+	struct Column {
+		double bytes = 0;
+		idx_t uses = 0;
+	};
+	column_binding_map_t<Column> columns;
+	// Tables, and everything made of rows that only the Coordinator can read.
+	unordered_set<TableIndex> on_coordinator;
+};
+
+// Join keys that must have equal values in the result have the same bit.
+using KeySet = uint64_t;
+
+// Where the rows of a partial result are.
+struct Placement {
+	bool on_coordinator = false;
+	// If they are divided among the Workers: the keys whose hash selects the Worker, or none if nothing is known.
+	KeySet hash_keys = 0;
+
+	bool operator==(const Placement &other) const {
+		return on_coordinator == other.on_coordinator && hash_keys == other.hash_keys;
+	}
+};
+
+// The best way to join a set of relations so that the result has this placement
+struct Candidate {
+	unique_ptr<DPJoinNode> node;
+	Placement placement;
+	// The candidates for the inputs
+	Placement left;
+	Placement right;
+};
+
+struct PartialResult {
+	double row_bytes = 0;
+	vector<Candidate> candidates;
+};
+
+// The equality conditions of a join
+struct JoinKeys {
+	// Whether there are any. Not all of them have a bit.
+	bool found = false;
+	vector<pair<KeySet, KeySet>> bits;
+
+	KeySet All(JoinSide side) const {
+		KeySet result = 0;
+		for (const auto &key : bits) {
+			result |= side == JoinSide::LEFT ? key.first : key.second;
+		}
+		return result;
+	}
+	// Returns the keys of the other side that are equal to `keys` of this side. None if one of them is no join key.
+	KeySet GetPartner(JoinSide side, KeySet keys) const {
+		KeySet result = 0;
+		KeySet known = 0;
+		for (const auto &key : bits) {
+			const auto own = side == JoinSide::LEFT ? key.first : key.second;
+			if (own & keys) {
+				known |= own;
+				result |= side == JoinSide::LEFT ? key.second : key.first;
+			}
+		}
+		return known == keys ? result : 0;
+	}
+};
+
+JoinType GetJoinType(const DPJoinNode &node) {
+	if (!node.join_operator) {
+		return JoinType::INNER;
+	}
+	switch (node.join_operator->type) {
+	case JoinOrderOperatorType::LEFT:
+		return JoinType::LEFT;
+	case JoinOrderOperatorType::SEMI:
+		return JoinType::SEMI;
+	case JoinOrderOperatorType::ANTI:
+		return JoinType::ANTI;
+	default:
+		return JoinType::INNER;
+	}
+}
+
+// DuckDB keeps the cheapest join tree for each set of relations. A more expensive one can be better for the joins above
+// it, if it leaves the rows where they need them. So this keeps the cheapest one for every placement of the result.
+class ClusterPlanEnumerator : public PlanEnumerator {
+public:
+	ClusterPlanEnumerator(QueryGraphManager &query_graph_manager, CostModel &cost_model,
+	                      const QueryGraphEdges &query_graph, const StatementInfo &statement_p, idx_t worker_count_p)
+	    : PlanEnumerator(query_graph_manager, cost_model, query_graph), statement(statement_p),
+	      worker_count(worker_count_p) {
+		CollectColumns();
+		for (const auto &equality_class : query_graph_manager.GetPredicateModel().GetEqualityClasses()) {
+			const auto bit = NextKeyBit();
+			for (const auto &column : equality_class.columns) {
+				key_bits.emplace(column, bit);
+			}
+		}
+	}
+
+	void InitLeafPlans() override {
+		PlanEnumerator::InitLeafPlans();
+		for (const auto &plan : plans) {
+			auto &result = results[plan.first];
+			result.row_bytes = GetRowBytes(plan.first);
+			result.candidates.emplace_back();
+			result.candidates[0].node = make_uniq<DPJoinNode>(*plan.second);
+		}
+		for (const auto &entry : query_graph_manager.relation_manager.relation_mapping) {
+			if (statement.on_coordinator.count(entry.first)) {
+				auto &relation = query_graph_manager.set_manager.GetJoinRelation(entry.second);
+				results.at(relation).candidates[0].placement.on_coordinator = true;
+			}
+		}
+	}
+
+	bool SolveJoinOrder() override {
+		if (!PlanEnumerator::SolveJoinOrder()) {
+			return false;
+		}
+		unordered_set<RelationIndex> relations;
+		for (idx_t i = 0; i < query_graph_manager.relation_manager.NumRelations(); i++) {
+			relations.insert(RelationIndex(i));
+		}
+		auto &all = query_graph_manager.set_manager.GetJoinRelation(relations);
+		Choose(all, FindCheapest(results.at(all)).placement);
+		return true;
+	}
+
+protected:
+	optional_ptr<DPJoinNode> EmitPair(JoinRelationSet &left, JoinRelationSet &right,
+	                                  const vector<reference<NeighborInfo>> &info) override {
+		auto &set = query_graph_manager.set_manager.Union(left, right);
+		const auto &left_plan = *plans.at(left);
+		const auto &right_plan = *plans.at(right);
+		const auto node = CreateJoinTree(set, info, *plans.at(left), *plans.at(right));
+		if (!node) {
+			return nullptr;
+		}
+		const double join_cost = node->cost - left_plan.cost - right_plan.cost;
+		const auto &left_result = results.at(left);
+		const auto &right_result = results.at(right);
+		const auto type = GetJoinType(*node);
+		const auto keys = GetJoinKeys(*node);
+
+		auto &result = results[set];
+		if (result.candidates.empty()) {
+			result.row_bytes = GetRowBytes(set);
+		}
+		for (const auto &left_input : left_result.candidates) {
+			for (const auto &right_input : right_result.candidates) {
+				const auto add = [&](double cost, Placement placement) {
+					node->cost = left_input.node->cost + right_input.node->cost + cost;
+					AddCandidate(result, *node, placement, left_input.placement, right_input.placement);
+				};
+				JoinInputs(type, keys, left_input, left_result.row_bytes, right_input, right_result.row_bytes,
+				           join_cost, add);
+			}
+		}
+		plans[set] = make_uniq<DPJoinNode>(*FindCheapest(result).node);
+		return plans[set].get();
+	}
+
+private:
+	void CollectColumns() {
+		column_binding_map_t<idx_t> positions;
+		for (const auto &entry : statement.columns) {
+			const auto relation = query_graph_manager.relation_manager.relation_mapping.find(entry.first.table_index);
+			if (relation != query_graph_manager.relation_manager.relation_mapping.end()) {
+				positions.emplace(entry.first, columns.size());
+				columns.push_back({query_graph_manager.set_manager.GetJoinRelation(relation->second),
+				                   entry.second.bytes,
+				                   entry.second.uses,
+				                   {}});
+			}
+		}
+		for (const auto &predicate : query_graph_manager.GetPredicateModel().GetPredicates()) {
+			ExpressionIterator::VisitExpression<BoundColumnRefExpression>(
+			    *predicate.get().GetFilter().filter, [&](const BoundColumnRefExpression &column) {
+				    const auto position = positions.find(column.Binding());
+				    if (position != positions.end()) {
+					    columns[position->second].predicates.push_back(predicate.get().GetSet());
+				    }
+			    });
+		}
+	}
+
+	// The size of a row of the joined relations. It has no columns that only the predicates of these joins need.
+	double GetRowBytes(const JoinRelationSet &set) const {
+		double bytes = 0;
+		for (const auto &column : columns) {
+			if (!JoinRelationSet::IsSubset(set, column.relation)) {
+				continue;
+			}
+			const auto applied = std::count_if(
+			    column.predicates.begin(), column.predicates.end(),
+			    [&](const JoinRelationSet &predicate) { return JoinRelationSet::IsSubset(set, predicate); });
+			if (static_cast<idx_t>(applied) < column.uses) {
+				bytes += column.bytes;
+			}
+		}
+		return bytes;
+	}
+
+	// Calls `add` with the cost and the placement of the result for every way to bring matching rows together. The cost
+	// of the join itself is the one of DuckDB, the number of rows that it returns.
+	template <class ADD>
+	void JoinInputs(JoinType type, const JoinKeys &keys, const Candidate &left, double left_row_bytes,
+	                const Candidate &right, double right_row_bytes, double join_cost, const ADD &add) const {
+		const double left_rows = left.node->cardinality.GetDouble();
+		const double right_rows = right.node->cardinality.GetDouble();
+		const double left_bytes = left_rows * left_row_bytes;
+		const double right_bytes = right_rows * right_row_bytes;
+		const bool left_on_coordinator = left.placement.on_coordinator;
+		const bool right_on_coordinator = right.placement.on_coordinator;
+
+		// What the Coordinator does alone takes as long as if every Worker did it.
+		const auto alone = static_cast<double>(worker_count);
+		const double gathered_bytes = (left_on_coordinator ? 0 : left_bytes) + (right_on_coordinator ? 0 : right_bytes);
+		add(alone * (join_cost + CostOfMoving(gathered_bytes)), Placement {true, 0});
+
+		// DuckDB may still swap the sides of an inner join, so that the Coordinator can send either of them.
+		if (!left_on_coordinator && CanReplicate(type, JoinSide::RIGHT)) {
+			const double bytes = right_on_coordinator ? alone * right_bytes : right_bytes;
+			add(join_cost + CostOfCopying(right_rows, bytes, worker_count), left.placement);
+		}
+		if (!right_on_coordinator && CanReplicate(type, JoinSide::LEFT)) {
+			const double bytes = left_on_coordinator ? alone * left_bytes : left_bytes;
+			add(join_cost + CostOfCopying(left_rows, bytes, worker_count), right.placement);
+		}
+		if (!keys.found || left_on_coordinator || right_on_coordinator) {
+			return;
+		}
+		// The rows go to the Worker that the hash of their keys selects. A side that is there already can stay.
+		add(join_cost + CostOfMoving(left_bytes + right_bytes), Placement {false, keys.All(JoinSide::LEFT)});
+		if (const auto partner = keys.GetPartner(JoinSide::RIGHT, right.placement.hash_keys)) {
+			const auto moved_bytes = left.placement.hash_keys == partner ? 0 : left_bytes;
+			add(join_cost + CostOfMoving(moved_bytes), Placement {false, partner});
+		}
+		if (keys.GetPartner(JoinSide::LEFT, left.placement.hash_keys)) {
+			add(join_cost + CostOfMoving(right_bytes), left.placement);
+		}
+	}
+
+	static void AddCandidate(PartialResult &result, const DPJoinNode &node, Placement placement, Placement left,
+	                         Placement right) {
+		auto same_placement =
+		    std::find_if(result.candidates.begin(), result.candidates.end(),
+		                 [&](const Candidate &candidate) { return candidate.placement == placement; });
+		if (same_placement == result.candidates.end()) {
+			result.candidates.emplace_back();
+			same_placement = result.candidates.end() - 1;
+		} else if (same_placement->node->cost <= node.cost) {
+			return;
+		}
+		same_placement->node = make_uniq<DPJoinNode>(node);
+		same_placement->placement = placement;
+		same_placement->left = left;
+		same_placement->right = right;
+	}
+
+	static const Candidate &FindCheapest(const PartialResult &result) {
+		return *std::min_element(
+		    result.candidates.begin(), result.candidates.end(),
+		    [](const Candidate &left, const Candidate &right) { return left.node->cost < right.node->cost; });
+	}
+
+	// Puts the join tree of a candidate into the plans that DuckDB builds the result from.
+	void Choose(JoinRelationSet &set, Placement placement) {
+		const auto &candidates = results.at(set).candidates;
+		const auto &chosen = *std::find_if(candidates.begin(), candidates.end(), [&](const Candidate &candidate) {
+			return candidate.placement == placement;
+		});
+		plans[set] = make_uniq<DPJoinNode>(*chosen.node);
+		if (!chosen.node->is_leaf) {
+			Choose(chosen.node->left_set, chosen.left);
+			Choose(chosen.node->right_set, chosen.right);
+		}
+	}
+
+	JoinKeys GetJoinKeys(const DPJoinNode &node) {
+		JoinKeys keys;
+		for (const auto &predicate : node.predicates) {
+			AddJoinKey(node, predicate.get(), keys);
+		}
+		if (node.join_operator) {
+			const auto &model = query_graph_manager.GetPredicateModel();
+			for (const auto index : node.join_operator->costing_predicate_indices) {
+				if (const auto predicate = model.GetPredicateByFilterIndex(index)) {
+					AddJoinKey(node, *predicate, keys);
+				}
+			}
+		}
+		return keys;
+	}
+
+	void AddJoinKey(const DPJoinNode &node, const JoinPredicate &predicate, JoinKeys &keys) {
+		if ((predicate.GetComparisonType() != ExpressionType::COMPARE_EQUAL &&
+		     predicate.GetComparisonType() != ExpressionType::COMPARE_NOT_DISTINCT_FROM) ||
+		    !predicate.HasValidJoinEndpoints()) {
+			return;
+		}
+		keys.found = true;
+		if (!predicate.HasValidEqualityBindings()) {
+			return;
+		}
+		const bool swapped = !JoinRelationSet::IsSubset(node.left_set, predicate.GetLeftSet());
+		const auto left = GetKeyBit(predicate.GetEqualityBinding(!swapped));
+		const auto right = GetKeyBit(predicate.GetEqualityBinding(swapped));
+		if (left && right) {
+			keys.bits.emplace_back(left, right);
+		}
+	}
+
+	KeySet GetKeyBit(const ColumnBinding &column) {
+		const auto entry = key_bits.find(column);
+		return entry != key_bits.end() ? entry->second : key_bits.emplace(column, NextKeyBit()).first->second;
+	}
+
+	// Returns no bit if there are too many keys. It is then not known that rows are partitioned by them.
+	KeySet NextKeyBit() {
+		const auto bit = next_key_bit;
+		next_key_bit <<= 1;
+		return bit;
+	}
+
+	struct Column {
+		reference<JoinRelationSet> relation;
+		double bytes;
+		idx_t uses;
+		// The relations of each predicate that uses it, once for each use
+		vector<reference<JoinRelationSet>> predicates;
+	};
+
+	const StatementInfo &statement;
+	const idx_t worker_count;
+	vector<Column> columns;
+	column_binding_map_t<KeySet> key_bits;
+	KeySet next_key_bit = 1;
+	reference_map_t<JoinRelationSet, PartialResult> results;
+};
+
+class ClusterJoinOrderSearch : public JoinOrderSearch {
+public:
+	ClusterJoinOrderSearch(const LogicalOperator &plan, idx_t worker_count_p) : worker_count(worker_count_p) {
+		ReadStatement(plan);
+	}
+
+	unique_ptr<PlanEnumerator> CreateEnumerator(QueryGraphManager &query_graph_manager, CostModel &cost_model,
+	                                            const QueryGraphEdges &query_graph) override {
+		return make_uniq<ClusterPlanEnumerator>(query_graph_manager, cost_model, query_graph, statement, worker_count);
+	}
+
+private:
+	// Returns whether the Coordinator has to read rows for `op`.
+	bool ReadStatement(const LogicalOperator &op) {
+		bool on_coordinator = false;
+		switch (op.type) {
+		case LogicalOperatorType::LOGICAL_GET:
+			on_coordinator = !ReadsFiles(op);
+			if (!on_coordinator) {
+				EstimateRowsByFileSize(op.Cast<LogicalGet>());
+			}
+			break;
+		case LogicalOperatorType::LOGICAL_CTE_REF:
+		case LogicalOperatorType::LOGICAL_DELIM_GET:
+			on_coordinator = true;
+			break;
+		default:
+			break;
+		}
+		for (const auto &child : op.children) {
+			on_coordinator |= ReadStatement(*child);
+		}
+		if (on_coordinator) {
+			for (const auto &index : op.GetTableIndex()) {
+				statement.on_coordinator.insert(index);
+			}
+		}
+		LogicalOperatorVisitor::EnumerateExpressions(op, [&](const unique_ptr<Expression> *expression) {
+			ExpressionIterator::VisitExpression<BoundColumnRefExpression>(
+			    **expression, [&](const BoundColumnRefExpression &column) {
+				    auto &used = statement.columns[column.Binding()];
+				    used.bytes = EstimateValueBytes(column.GetReturnType());
+				    used.uses++;
+			    });
+		});
+		return on_coordinator;
+	}
+
+	const idx_t worker_count;
+	StatementInfo statement;
+};
+
+} // namespace
+
+unique_ptr<JoinOrderSearch> MakeJoinOrderSearch(const LogicalOperator &statement, idx_t worker_count) {
+	return make_uniq<ClusterJoinOrderSearch>(statement, worker_count);
+}
+
+} // namespace duckskein
+} // namespace duckdb

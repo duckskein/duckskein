@@ -1,0 +1,38 @@
+#include "duckskein/exchange/exchange.hpp"
+
+#include "duckdb/common/serializer/deserializer.hpp"
+#include "duckdb/common/serializer/serializer.hpp"
+
+namespace duckdb {
+namespace duckskein {
+
+void Exchange::Serialize(Serializer &serializer) const {
+	serializer.WriteProperty(100, "id", id);
+	serializer.WriteProperty(101, "kind", static_cast<uint8_t>(kind));
+	serializer.WriteProperty(102, "hash_columns", hash_columns);
+	serializer.WriteProperty(103, "ordered", ordered);
+	serializer.WriteProperty(104, "spooled", spooled);
+	serializer.WriteProperty(105, "types", types);
+	serializer.WriteProperty(106, "producers", producers);
+	serializer.WriteProperty(107, "consumers", consumers);
+}
+
+Exchange Exchange::Deserialize(Deserializer &deserializer) {
+	Exchange result;
+	deserializer.ReadProperty(100, "id", result.id);
+	const auto kind = deserializer.ReadProperty<uint8_t>(101, "kind");
+	if (kind > static_cast<uint8_t>(ExchangeKind::REPARTITION)) {
+		throw SerializationException("unknown kind of exchange");
+	}
+	result.kind = static_cast<ExchangeKind>(kind);
+	deserializer.ReadProperty(102, "hash_columns", result.hash_columns);
+	deserializer.ReadProperty(103, "ordered", result.ordered);
+	deserializer.ReadProperty(104, "spooled", result.spooled);
+	deserializer.ReadProperty(105, "types", result.types);
+	deserializer.ReadProperty(106, "producers", result.producers);
+	deserializer.ReadProperty(107, "consumers", result.consumers);
+	return result;
+}
+
+} // namespace duckskein
+} // namespace duckdb

@@ -1,0 +1,93 @@
+#pragma once
+
+#include "duckdb/common/deque.hpp"
+#include "duckdb/common/serializer/memory_stream.hpp"
+#include "duckdb/common/shared_ptr.hpp"
+#include "duckskein/network/tcp_transport.hpp"
+
+#include <condition_variable>
+#include <exception>
+#include <functional>
+#include <mutex>
+#include <thread>
+
+namespace duckdb {
+namespace duckskein {
+
+enum class MessageType : uint16_t {
+	// Sent by a link that has nothing else to send.
+	HEARTBEAT = 0,
+
+	// A Coordinator asks a Worker for its state.
+	HELLO = 1,
+	HELLO_REPLY = 2,
+
+	// Between the Coordinator of a query and a Worker, in the order in which they are sent.
+	START_QUERY = 10,
+	QUERY_READY = 11,
+	RUN_QUERY = 12,
+	RUNTIME_FILTER = 13,
+	STAGE_FINISHED = 14,
+	QUERY_FAILED = 15,
+	STOP_QUERY = 16,
+	QUERY_STOPPED = 17,
+
+	// The first message of a link between two Workers.
+	JOIN_QUERY = 20,
+
+	// From a producer of an exchange to a consumer, and back.
+	EXCHANGE_ROWS = 30,
+	EXCHANGE_END = 31,
+	EXCHANGE_CREDIT = 32,
+	EXCHANGE_CLOSE = 33
+};
+
+// A connection between two participants of a query. It carries everything that they tell each other, in both
+// directions. Messages may be sent before the connection exists. Sending never blocks, so whoever sends rows has to
+// limit how much is under way (see ExchangeOutput).
+class Link {
+public:
+	using handler_t = std::function<void(MessageType type, AllocatedData payload)>;
+
+	// A peer is lost if nothing has arrived from it for this long.
+	static constexpr uint32_t DEFAULT_TIMEOUT_MS = 15000;
+
+	// `allocator` provides the memory of received messages.
+	explicit Link(Allocator &allocator, uint32_t timeout_ms = DEFAULT_TIMEOUT_MS);
+	~Link();
+
+	Link(const Link &) = delete;
+	Link &operator=(const Link &) = delete;
+
+	void Send(MessageType type, shared_ptr<const MemoryStream> payload = nullptr);
+
+	// Uses the connection until one side closes the link, and passes every received message to `handler`. Throws if
+	// the connection breaks, or what the handler throws. That does not close the link, so that the peer does not take
+	// an error of this side for a lost connection before the error has been reported.
+	void Run(unique_ptr<TcpStream> connection, const handler_t &handler);
+
+	// Drops the messages that are not written yet.
+	void Close();
+
+private:
+	struct OutgoingMessage {
+		MessageType type;
+		shared_ptr<const MemoryStream> payload;
+	};
+
+	void Write();
+
+	Allocator &allocator;
+	const uint32_t timeout_ms;
+
+	std::mutex lock;
+	std::condition_variable changed;
+	deque<OutgoingMessage> outbox;
+	unique_ptr<TcpStream> stream;
+	bool closed = false;
+	std::exception_ptr write_error;
+	std::thread writer;
+};
+
+} // namespace duckskein
+} // namespace duckdb

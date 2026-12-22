@@ -1,0 +1,146 @@
+#pragma once
+
+#include "duckdb/common/allocator.hpp"
+#include "duckdb/common/error_data.hpp"
+#include "duckdb/common/serializer/binary_deserializer.hpp"
+#include "duckdb/common/serializer/binary_serializer.hpp"
+#include "duckdb/common/serializer/memory_stream.hpp"
+#include "duckdb/common/shared_ptr.hpp"
+#include "duckskein/common/bytes_read_stream.hpp"
+#include "duckskein/exchange/join_key_filter.hpp"
+#include "duckskein/network/link.hpp"
+#include "duckskein/execution/session_semantics.hpp"
+#include "duckskein/planning/distributed_plan.hpp"
+
+namespace duckdb {
+namespace duckskein {
+
+// The payloads of the messages that control a query. See MessageType.
+
+// What the processes of a cluster must have in common: a physical plan only means the same to the same build.
+string LocalBuildId();
+
+struct HelloReply {
+	string build_id;
+	idx_t active_queries = 0;
+	// Why the Worker accepts no queries, or an empty string if it does
+	string problem;
+
+	void Serialize(Serializer &serializer) const;
+	static HelloReply Deserialize(Deserializer &deserializer);
+};
+
+// The part of one participant in a stage.
+struct StageTask {
+	uint32_t stage = 0;
+	string plan;
+
+	void Serialize(Serializer &serializer) const;
+	static StageTask Deserialize(Deserializer &deserializer);
+};
+
+struct StartQueryMessage {
+	string query_id;
+	string build_id;
+	// Of the Worker that gets this message
+	idx_t position = 0;
+	vector<string> workers;
+	SessionSemanticsManifest session;
+	// What now() returns
+	timestamp_t transaction_start;
+	idx_t exchange_credit_bytes = 0;
+	string spool_directory;
+	vector<StageTask> tasks;
+	vector<Exchange> exchanges;
+	vector<RuntimeFilter> filters;
+
+	void Serialize(Serializer &serializer) const;
+	static StartQueryMessage Deserialize(Deserializer &deserializer);
+	// Fails if the message comes from another build, which may have given it another form.
+	static void CheckBuild(const AllocatedData &payload);
+};
+
+struct JoinQueryMessage {
+	string query_id;
+	idx_t position = 0;
+
+	void Serialize(Serializer &serializer) const;
+	static JoinQueryMessage Deserialize(Deserializer &deserializer);
+};
+
+struct RuntimeFilterMessage {
+	uint32_t id = 0;
+	shared_ptr<JoinKeyFilter> filter;
+
+	void Serialize(Serializer &serializer) const;
+	static RuntimeFilterMessage Deserialize(Deserializer &deserializer);
+};
+
+struct StageFinishedMessage {
+	uint32_t stage = 0;
+	// See ExchangeOutput
+	vector<idx_t> rows;
+	idx_t bytes = 0;
+
+	void Serialize(Serializer &serializer) const;
+	static StageFinishedMessage Deserialize(Deserializer &deserializer);
+};
+
+struct QueryFailedMessage {
+	// An error of the query, such as a failed cast, arrives as it was. An internal error says that the sender is
+	// broken, not the receiver, which must not close its database because of it. So it arrives as EXCHANGE_FAILED.
+	ErrorData error;
+
+	void Serialize(Serializer &serializer) const;
+	static QueryFailedMessage Deserialize(Deserializer &deserializer);
+};
+
+struct StopQueryMessage {
+	// Whether to delete the files that a COPY has written, because the statement has failed
+	bool discard_files = false;
+
+	void Serialize(Serializer &serializer) const;
+	static StopQueryMessage Deserialize(Deserializer &deserializer);
+};
+
+[[noreturn]] void ThrowMalformedMessage(const std::exception &error);
+
+template <class T>
+shared_ptr<const MemoryStream> EncodeMessage(const T &message, Allocator &allocator = Allocator::DefaultAllocator()) {
+	auto stream = make_shared_ptr<MemoryStream>(allocator);
+	BinarySerializer::Serialize(message, *stream);
+	return stream;
+}
+
+// Writes a message to a connection that has no link.
+template <class T>
+void WriteMessage(TcpStream &stream, MessageType type, const T &message) {
+	const auto payload = EncodeMessage(message);
+	stream.WriteFrame(static_cast<uint16_t>(type), payload->GetData(), payload->GetPosition(),
+	                  Link::DEFAULT_TIMEOUT_MS);
+}
+
+// A message with large parts needs the database, which accounts for their memory.
+template <class T>
+T DecodeMessage(const AllocatedData &payload, optional_ptr<DatabaseInstance> db = nullptr) {
+	try {
+		BytesReadStream stream(payload.get(), payload.GetSize());
+		BinaryDeserializer deserializer(stream);
+		deserializer.SetMaxNestingLevel(MAX_WIRE_NESTING_LEVEL);
+		if (db) {
+			deserializer.Set<DatabaseInstance &>(*db);
+		}
+		deserializer.Begin();
+		auto result = T::Deserialize(deserializer);
+		deserializer.End();
+		if (stream.Remaining() != 0) {
+			throw SerializationException("unexpected bytes after the message");
+		}
+		return result;
+	} catch (const std::exception &ex) {
+		ThrowMalformedMessage(ex);
+	}
+}
+
+} // namespace duckskein
+} // namespace duckdb

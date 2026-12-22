@@ -1,0 +1,426 @@
+#include "duckskein/planning/plan_operators.hpp"
+
+#include "duckdb/common/multi_file/table_function_multi_file.hpp"
+#include "duckdb/common/serializer/binary_deserializer.hpp"
+#include "duckdb/common/serializer/binary_serializer.hpp"
+#include "duckdb/common/serializer/memory_stream.hpp"
+#include "duckdb/execution/operator/aggregate/physical_hash_aggregate.hpp"
+#include "duckdb/execution/operator/aggregate/physical_limited_distinct.hpp"
+#include "duckdb/execution/operator/aggregate/physical_perfecthash_aggregate.hpp"
+#include "duckdb/execution/operator/aggregate/physical_streaming_window.hpp"
+#include "duckdb/execution/operator/aggregate/physical_ungrouped_aggregate.hpp"
+#include "duckdb/execution/operator/aggregate/physical_window.hpp"
+#include "duckdb/execution/operator/filter/physical_filter.hpp"
+#include "duckdb/execution/operator/helper/physical_streaming_limit.hpp"
+#include "duckdb/execution/operator/join/physical_blockwise_nl_join.hpp"
+#include "duckdb/execution/operator/join/physical_hash_join.hpp"
+#include "duckdb/execution/operator/order/physical_order.hpp"
+#include "duckdb/execution/operator/order/physical_top_n.hpp"
+#include "duckdb/execution/operator/projection/physical_projection.hpp"
+#include "duckdb/execution/operator/projection/physical_unnest.hpp"
+#include "duckdb/execution/operator/scan/physical_column_data_scan.hpp"
+#include "duckdb/execution/operator/scan/physical_expression_scan.hpp"
+#include "duckdb/execution/operator/scan/physical_table_scan.hpp"
+#include "duckdb/function/function_serialization.hpp"
+#include "duckdb/planner/expression/bound_aggregate_expression.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
+#include "duckdb/planner/expression/bound_window_expression.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
+#include "duckdb/planner/filter/expression_filter.hpp"
+#include "duckdb/planner/operator/logical_get.hpp"
+#include "duckskein/exchange/exchange_source.hpp"
+
+namespace duckdb {
+namespace duckskein {
+
+namespace {
+
+// Larger constant collections stay on the Coordinator, since they would travel inside the plan.
+constexpr idx_t MAX_CONSTANT_ROWS = 10000;
+// A guess for values without a fixed size
+constexpr idx_t VARIABLE_SIZE_BYTES = 32;
+
+using ExpressionPredicate = std::function<bool(const Expression &)>;
+
+bool AnyOf(const vector<unique_ptr<Expression>> &expressions, const ExpressionPredicate &matches) {
+	return std::any_of(expressions.begin(), expressions.end(),
+	                   [&](const unique_ptr<Expression> &expression) { return matches(*expression); });
+}
+
+bool AnyOf(const vector<BoundOrderByNode> &orders, const ExpressionPredicate &matches) {
+	return std::any_of(orders.begin(), orders.end(),
+	                   [&](const BoundOrderByNode &order) { return matches(*order.expression); });
+}
+
+bool AnyOf(const TableFilterSet &filters, const ExpressionPredicate &matches) {
+	const auto filter_matches = [&](const TableFilter &filter) {
+		return filter.filter_type == TableFilterType::EXPRESSION_FILTER &&
+		       matches(*filter.Cast<ExpressionFilter>().expr);
+	};
+	for (const auto &entry : filters) {
+		if (filter_matches(entry.Filter())) {
+			return true;
+		}
+	}
+	const auto &multi_column = filters.GetMultiColumnFilters();
+	return std::any_of(multi_column.begin(), multi_column.end(),
+	                   [&](const unique_ptr<TableFilter> &filter) { return filter_matches(*filter); });
+}
+
+bool AnyOf(const PhysicalComparisonJoin &join, const ExpressionPredicate &matches) {
+	return (join.predicate && matches(*join.predicate)) ||
+	       std::any_of(join.conditions.begin(), join.conditions.end(), [&](const JoinCondition &condition) {
+		       return condition.IsComparison() ? matches(condition.GetLHS()) || matches(condition.GetRHS())
+		                                       : matches(condition.GetJoinExpression());
+	       });
+}
+
+// Whether an expression matches that `op` evaluates itself. Only knows the operators that Workers can run.
+bool AnyExpressionOf(const PhysicalOperator &op, const ExpressionPredicate &matches) {
+	switch (op.type) {
+	case PhysicalOperatorType::TABLE_SCAN: {
+		const auto &filters = op.Cast<PhysicalTableScan>().table_filters;
+		return filters && AnyOf(*filters, matches);
+	}
+	case PhysicalOperatorType::EXPRESSION_SCAN: {
+		const auto &rows = op.Cast<PhysicalExpressionScan>().expressions;
+		return std::any_of(rows.begin(), rows.end(),
+		                   [&](const vector<unique_ptr<Expression>> &row) { return AnyOf(row, matches); });
+	}
+	case PhysicalOperatorType::FILTER:
+		return matches(*op.Cast<PhysicalFilter>().expression);
+	case PhysicalOperatorType::PROJECTION:
+		return AnyOf(op.Cast<PhysicalProjection>().select_list, matches);
+	case PhysicalOperatorType::UNNEST:
+		return AnyOf(op.Cast<PhysicalUnnest>().select_list, matches);
+	case PhysicalOperatorType::HASH_JOIN:
+	case PhysicalOperatorType::NESTED_LOOP_JOIN:
+	case PhysicalOperatorType::PIECEWISE_MERGE_JOIN:
+	case PhysicalOperatorType::IE_JOIN:
+	case PhysicalOperatorType::ASOF_JOIN:
+		return AnyOf(static_cast<const PhysicalComparisonJoin &>(op), matches);
+	case PhysicalOperatorType::BLOCKWISE_NL_JOIN:
+		return matches(*op.Cast<PhysicalBlockwiseNLJoin>().condition);
+	case PhysicalOperatorType::HASH_GROUP_BY: {
+		const auto &data = op.Cast<PhysicalHashAggregate>().grouped_aggregate_data;
+		return AnyOf(data.groups, matches) || AnyOf(data.aggregates, matches);
+	}
+	case PhysicalOperatorType::PERFECT_HASH_GROUP_BY: {
+		const auto &aggregate = op.Cast<PhysicalPerfectHashAggregate>();
+		return AnyOf(aggregate.groups, matches) || AnyOf(aggregate.aggregates, matches);
+	}
+	case PhysicalOperatorType::UNGROUPED_AGGREGATE:
+		return AnyOf(op.Cast<PhysicalUngroupedAggregate>().aggregates, matches);
+	case PhysicalOperatorType::LIMITED_DISTINCT: {
+		const auto &distinct = op.Cast<PhysicalLimitedDistinct>();
+		return AnyOf(distinct.groups, matches) || AnyOf(distinct.aggregates, matches);
+	}
+	case PhysicalOperatorType::TOP_N:
+		return AnyOf(op.Cast<PhysicalTopN>().orders, matches);
+	case PhysicalOperatorType::ORDER_BY:
+		return AnyOf(op.Cast<PhysicalOrder>().orders, matches);
+	case PhysicalOperatorType::WINDOW:
+		return AnyOf(op.Cast<PhysicalWindow>().select_list, matches);
+	case PhysicalOperatorType::STREAMING_WINDOW:
+		return AnyOf(op.Cast<PhysicalStreamingWindow>().select_list, matches);
+	default:
+		return false;
+	}
+}
+
+// Returns what an expression needs that only the Coordinator has, or an empty string.
+string FindLocalState(const Expression &expression) {
+	static const case_insensitive_set_t SESSION_FUNCTIONS = {"nextval",
+	                                                         "currval",
+	                                                         "setval",
+	                                                         "setseed",
+	                                                         "getvariable",
+	                                                         "current_setting",
+	                                                         "current_database",
+	                                                         "current_schema",
+	                                                         "current_schemas",
+	                                                         "in_search_path",
+	                                                         "current_query",
+	                                                         "current_query_id",
+	                                                         "current_connection_id",
+	                                                         "txid_current",
+	                                                         "current_transaction_id",
+	                                                         "write_log"};
+	// The functions that a client registers through the C API carry an object of this process.
+	bool is_registered_here = false;
+	switch (expression.GetExpressionClass()) {
+	case ExpressionClass::BOUND_FUNCTION: {
+		const auto &function = expression.Cast<BoundFunctionExpression>().Function();
+		if (SESSION_FUNCTIONS.count(function.GetName().GetIdentifierName())) {
+			return "a function uses the state of the session";
+		}
+		is_registered_here = function.HasExtraFunctionInfo();
+		break;
+	}
+	case ExpressionClass::BOUND_AGGREGATE:
+		is_registered_here = expression.Cast<BoundAggregateExpression>().Function().HasExtraFunctionInfo();
+		break;
+	case ExpressionClass::BOUND_WINDOW: {
+		const auto &aggregate = expression.Cast<BoundWindowExpression>().AggregateFunction();
+		is_registered_here = aggregate && aggregate->HasExtraFunctionInfo();
+		break;
+	}
+	default:
+		break;
+	}
+	if (is_registered_here) {
+		return "a function is only registered in this process";
+	}
+	string result;
+	ExpressionIterator::EnumerateChildren(expression, [&](const Expression &child) {
+		if (result.empty()) {
+			result = FindLocalState(child);
+		}
+	});
+	return result;
+}
+
+// Returns why a Worker cannot evaluate an expression, or an empty string if it can.
+string FindWorkerObstacle(ClientContext &context, const Expression &expression) {
+	const auto local_state = FindLocalState(expression);
+	if (!local_state.empty()) {
+		return local_state;
+	}
+	// Only a trial shows whether another process can restore all functions as they are.
+	SerializationOptions options;
+	options.storage_compatibility = StorageCompatibility::Latest();
+	MemoryStream stream;
+	try {
+		StrictFunctionSerialization encoded_functions;
+		BinarySerializer serializer(stream, options);
+		serializer.GetSerializationData().Set<ClientContext &>(context);
+		serializer.GetSerializationData().SetCustom(encoded_functions);
+		serializer.Begin();
+		expression.Serialize(serializer);
+		serializer.End();
+
+		stream.Rewind();
+		bound_parameter_map_t parameters;
+		StrictFunctionSerialization restored_functions;
+		BinaryDeserializer deserializer(stream);
+		deserializer.Set<ClientContext &>(context);
+		deserializer.Set<bound_parameter_map_t &>(parameters);
+		deserializer.GetSerializationData().SetCustom(restored_functions);
+		deserializer.Begin();
+		Expression::Deserialize(deserializer);
+		deserializer.End();
+	} catch (const std::exception &ex) {
+		const ErrorData error(ex);
+		switch (error.Type()) {
+		case ExceptionType::NOT_IMPLEMENTED:
+		case ExceptionType::SERIALIZATION:
+		// The planner also uses functions that are not in the catalog.
+		case ExceptionType::CATALOG:
+			return error.RawMessage();
+		default:
+			throw;
+		}
+	}
+	return string();
+}
+
+} // namespace
+
+void CollectTableScans(PhysicalOperator &op, vector<reference<PhysicalTableScan>> &scans) {
+	if (op.type == PhysicalOperatorType::TABLE_SCAN) {
+		scans.push_back(op.Cast<PhysicalTableScan>());
+	}
+	for (auto &child : op.children) {
+		CollectTableScans(child.get(), scans);
+	}
+}
+
+void CollectHashJoins(PhysicalOperator &op, vector<reference<PhysicalHashJoin>> &joins) {
+	if (op.type == PhysicalOperatorType::HASH_JOIN) {
+		joins.push_back(op.Cast<PhysicalHashJoin>());
+	}
+	for (auto &child : op.children) {
+		CollectHashJoins(child.get(), joins);
+	}
+}
+
+string FindWorkerObstacle(ClientContext &context, const PhysicalOperator &op) {
+	switch (op.type) {
+	case PhysicalOperatorType::TABLE_SCAN: {
+		const auto &scan = op.Cast<PhysicalTableScan>();
+		if (!TryGetExchangeSource(scan) && !TableFunctionMultiFileWrapper::CanSerializeBindData(scan.bind_data.get())) {
+			return StringUtil::Format("only the Coordinator can read %s",
+			                          StringUtil::Lower(scan.function.GetName().GetIdentifierName()));
+		}
+		break;
+	}
+	case PhysicalOperatorType::COLUMN_DATA_SCAN:
+		if (op.Cast<PhysicalColumnDataScan>().collection->Count() > MAX_CONSTANT_ROWS) {
+			return "a list of values is too long to be sent to the Workers";
+		}
+		break;
+	case PhysicalOperatorType::DUMMY_SCAN:
+	case PhysicalOperatorType::EMPTY_RESULT:
+	case PhysicalOperatorType::EXPRESSION_SCAN:
+	case PhysicalOperatorType::FILTER:
+	case PhysicalOperatorType::PROJECTION:
+	case PhysicalOperatorType::SECURE_VIEW:
+	case PhysicalOperatorType::UNNEST:
+	case PhysicalOperatorType::HASH_JOIN:
+	case PhysicalOperatorType::NESTED_LOOP_JOIN:
+	case PhysicalOperatorType::PIECEWISE_MERGE_JOIN:
+	case PhysicalOperatorType::IE_JOIN:
+	case PhysicalOperatorType::ASOF_JOIN:
+	case PhysicalOperatorType::BLOCKWISE_NL_JOIN:
+	case PhysicalOperatorType::CROSS_PRODUCT:
+	case PhysicalOperatorType::HASH_GROUP_BY:
+	case PhysicalOperatorType::PERFECT_HASH_GROUP_BY:
+	case PhysicalOperatorType::UNGROUPED_AGGREGATE:
+	case PhysicalOperatorType::LIMITED_DISTINCT:
+	case PhysicalOperatorType::TOP_N:
+	case PhysicalOperatorType::ORDER_BY:
+	case PhysicalOperatorType::LIMIT:
+	case PhysicalOperatorType::STREAMING_LIMIT:
+	case PhysicalOperatorType::WINDOW:
+	case PhysicalOperatorType::STREAMING_WINDOW:
+	case PhysicalOperatorType::UNION:
+		break;
+	default:
+		return StringUtil::Format("only the Coordinator can run the operator %s", PhysicalOperatorToString(op.type));
+	}
+	string obstacle;
+	AnyExpressionOf(op, [&](const Expression &expression) {
+		obstacle = FindWorkerObstacle(context, expression);
+		return !obstacle.empty();
+	});
+	return obstacle;
+}
+
+bool IsVolatile(const PhysicalOperator &op) {
+	return AnyExpressionOf(op, [](const Expression &expression) { return expression.IsVolatile(); });
+}
+
+bool NeedsOrderedInput(const PhysicalOperator &op, idx_t child, bool order_matters) {
+	if (op.type == PhysicalOperatorType::COPY_TO_FILE) {
+		// It always claims to depend on the order, but only writes with several threads if the order may be lost.
+		return !op.ParallelSink();
+	}
+	const bool fills_cte = op.type == PhysicalOperatorType::CTE && child == 0;
+	if (op.IsSink() && (op.IsSource() || fills_cte)) {
+		return !op.ParallelSink() || op.SinkOrderDependent() || op.RequiredPartitionInfo().RequiresBatchIndex();
+	}
+	if (op.type == PhysicalOperatorType::STREAMING_LIMIT) {
+		return !op.Cast<PhysicalStreamingLimit>().parallel;
+	}
+	switch (op.OperatorOrder()) {
+	case OrderPreservationType::NO_ORDER:
+		return false;
+	case OrderPreservationType::FIXED_ORDER:
+		return true;
+	default:
+		return order_matters;
+	}
+}
+
+bool ReadsFiles(const LogicalOperator &op) {
+	return op.type == LogicalOperatorType::LOGICAL_GET &&
+	       dynamic_cast<const MultiFileBindData *>(op.Cast<LogicalGet>().bind_data.get());
+}
+
+bool IsNarrowerInteger(const LogicalType &from, const LogicalType &to) {
+	return from.IsIntegral() && to.IsIntegral() && Value::MinimumValue(from).DefaultTryCastAs(to) &&
+	       Value::MaximumValue(from).DefaultTryCastAs(to);
+}
+
+bool HashAlike(const LogicalType &left, const LogicalType &right) {
+	return left == right ||
+	       (IsNarrowerInteger(left, LogicalType::BIGINT) && IsNarrowerInteger(right, LogicalType::BIGINT));
+}
+
+optional_idx GetSourceColumn(const Expression &expression) {
+	if (expression.GetExpressionClass() == ExpressionClass::BOUND_REF) {
+		return expression.Cast<BoundReferenceExpression>().Index();
+	}
+	if (BoundCastExpression::IsCast(expression)) {
+		const auto &child = BoundCastExpression::Child(expression.Cast<BoundFunctionExpression>());
+		if (IsNarrowerInteger(child.GetReturnType(), expression.GetReturnType())) {
+			return GetSourceColumn(child);
+		}
+	}
+	return optional_idx();
+}
+
+double EstimateValueBytes(const LogicalType &type) {
+	const auto physical_type = type.InternalType();
+	return static_cast<double>(TypeIsConstantSize(physical_type) ? GetTypeIdSize(physical_type) : VARIABLE_SIZE_BYTES);
+}
+
+double CostOfMoving(double bytes) {
+	constexpr double ROWS_PER_BYTE = 0.1;
+	return bytes * ROWS_PER_BYTE;
+}
+
+double CostOfCopying(double rows, double bytes, idx_t worker_count) {
+	const auto copies = static_cast<double>(worker_count);
+	return (copies - 1) * rows + copies * CostOfMoving(bytes);
+}
+
+double EstimateBytes(const PhysicalOperator &op) {
+	double row_bytes = 0;
+	for (const auto &type : op.types) {
+		row_bytes += EstimateValueBytes(type);
+	}
+	return static_cast<double>(op.estimated_cardinality) * row_bytes;
+}
+
+bool CanReplicate(JoinType type, JoinSide side) {
+	switch (type) {
+	case JoinType::INNER:
+		return true;
+	case JoinType::LEFT:
+	case JoinType::SEMI:
+	case JoinType::ANTI:
+	case JoinType::MARK:
+	case JoinType::SINGLE:
+		return side == JoinSide::RIGHT;
+	case JoinType::RIGHT:
+	case JoinType::RIGHT_SEMI:
+	case JoinType::RIGHT_ANTI:
+		return side == JoinSide::LEFT;
+	default:
+		return false;
+	}
+}
+
+JoinColumn GetJoinColumn(const PhysicalHashJoin &join, idx_t output_column) {
+	JoinColumn result;
+	const bool only_right = join.join_type == JoinType::RIGHT_SEMI || join.join_type == JoinType::RIGHT_ANTI;
+	const auto &left_columns = join.lhs_output_columns.col_idxs;
+	const idx_t left_count = only_right ? 0 : left_columns.size();
+	if (output_column < left_count) {
+		result.column = left_columns[output_column];
+		return result;
+	}
+	result.side = JoinSide::RIGHT;
+	const auto &right_columns = join.rhs_output_columns.col_idxs;
+	if (output_column - left_count >= right_columns.size()) {
+		// the marker of a MARK join
+		return result;
+	}
+	// The hash table holds the keys first, and then the other columns.
+	const auto position = right_columns[output_column - left_count];
+	if (position >= join.condition_types.size()) {
+		result.column = join.payload_columns.col_idxs[position - join.condition_types.size()];
+	} else {
+		const auto &key = join.conditions[position].GetRHS();
+		if (key.GetExpressionClass() == ExpressionClass::BOUND_REF) {
+			result.column = key.Cast<BoundReferenceExpression>().Index();
+		}
+	}
+	return result;
+}
+
+} // namespace duckskein
+} // namespace duckdb

@@ -1,0 +1,95 @@
+#pragma once
+
+#include "duckdb/common/unordered_map.hpp"
+#include "duckdb/common/unordered_set.hpp"
+#include "duckskein/exchange/query_exchanges.hpp"
+#include "duckskein/execution/query_messages.hpp"
+
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+
+namespace duckdb {
+class ClientContext;
+class PhysicalOperator;
+class PhysicalPlan;
+
+namespace duckskein {
+
+struct TransportSettings;
+
+// The part of a distributed query that this Worker runs.
+//
+// Every stage has a thread, which restores its plan at once and then waits until the Coordinator lets the stage run.
+// Errors go to the Coordinator, which decides about the end of the query. The query ends when the Coordinator says so,
+// or when its connection breaks.
+class WorkerQuery {
+public:
+	WorkerQuery(DatabaseInstance &db, const TransportSettings &settings, StartQueryMessage message);
+
+	const string &Id() const {
+		return message.query_id;
+	}
+
+	// Runs the query. Returns when no thread works on it any more.
+	void ServeCoordinator(unique_ptr<TcpStream> connection);
+	// Exchanges rows with another Worker until the end of the query.
+	void ServeWorker(idx_t worker, unique_ptr<TcpStream> connection);
+	// Ends the query as if the Coordinator were gone.
+	void Abort();
+	// Whether the query has ended, although its Coordinator is still connected.
+	bool HasStopped() const {
+		return stopped;
+	}
+
+private:
+	idx_t Coordinator() const {
+		return message.workers.size();
+	}
+
+	// The thread is joined when the query stops. If it cannot start, that is an error of the query.
+	void StartThread(std::function<void()> run);
+	void HandleCoordinatorMessage(MessageType type, AllocatedData payload);
+	void ConnectToWorkers();
+	void Stop();
+	void ReportError(const ErrorData &error);
+	void DeleteWrittenFiles();
+
+	void RunStage(const StageTask &task);
+	void ExecuteStage(ClientContext &context, const StageTask &task);
+	// Adds the operators of a stage to an empty plan and returns the last one, once the stage may run.
+	PhysicalOperator &RestorePlan(ClientContext &context, const StageTask &task, PhysicalPlan &plan);
+	// Waits until the query runs and the runtime filters for the stage are there.
+	void WaitForStart(uint32_t stage);
+	// Returns the last operator, which can be a new one.
+	PhysicalOperator &ApplyRuntimeFilters(PhysicalPlan &plan, PhysicalOperator &stage_root, uint32_t stage);
+
+	DatabaseInstance &db;
+	const TransportSettings &settings;
+	const StartQueryMessage message;
+	QueryExchanges exchanges;
+
+	std::mutex lock;
+	std::condition_variable changed;
+	idx_t ready_stages = 0;
+	bool running = false;
+	unordered_map<uint32_t, shared_ptr<const JoinKeyFilter>> filters;
+	vector<shared_ptr<ClientContext>> contexts;
+	// What a COPY has written, and where
+	string copy_directory;
+	vector<string> written_files;
+	// The Workers that have been connected to this one, and how many of them still are
+	unordered_set<idx_t> joined_workers;
+	idx_t connected_workers = 0;
+	bool failed = false;
+	bool stopping = false;
+	std::atomic<bool> stopped {false};
+
+	// Only used by the thread that serves the Coordinator
+	vector<std::thread> threads;
+	bool connected = false;
+};
+
+} // namespace duckskein
+} // namespace duckdb

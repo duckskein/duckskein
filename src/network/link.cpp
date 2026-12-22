@@ -1,0 +1,102 @@
+#include "duckskein/network/link.hpp"
+
+namespace duckdb {
+namespace duckskein {
+
+Link::Link(Allocator &allocator_p, uint32_t timeout_ms_p) : allocator(allocator_p), timeout_ms(timeout_ms_p) {
+}
+
+Link::~Link() {
+	Close();
+	if (writer.joinable()) {
+		writer.join();
+	}
+}
+
+void Link::Send(MessageType type, shared_ptr<const MemoryStream> payload) {
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		if (closed) {
+			return;
+		}
+		outbox.push_back({type, std::move(payload)});
+	}
+	changed.notify_one();
+}
+
+void Link::Run(unique_ptr<TcpStream> connection, const handler_t &handler) {
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		if (closed) {
+			return;
+		}
+		stream = std::move(connection);
+		writer = std::thread([this]() { Write(); });
+	}
+	std::exception_ptr error;
+	try {
+		Frame frame;
+		while (stream->ReadFrame(allocator, frame, timeout_ms)) {
+			const auto type = static_cast<MessageType>(frame.type);
+			if (type != MessageType::HEARTBEAT) {
+				handler(type, std::move(frame.payload));
+			}
+		}
+	} catch (...) {
+		error = std::current_exception();
+	}
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		if (write_error) {
+			// The reader only noticed that the writer has closed the connection.
+			error = write_error;
+		}
+	}
+	if (error) {
+		std::rethrow_exception(error);
+	}
+}
+
+void Link::Write() {
+	const std::chrono::milliseconds heartbeat_interval(timeout_ms / 5);
+	std::unique_lock<std::mutex> guard(lock);
+	while (true) {
+		changed.wait_for(guard, heartbeat_interval, [this]() { return closed || !outbox.empty(); });
+		if (closed) {
+			return;
+		}
+		OutgoingMessage message {MessageType::HEARTBEAT, nullptr};
+		if (!outbox.empty()) {
+			message = std::move(outbox.front());
+			outbox.pop_front();
+		}
+		guard.unlock();
+		try {
+			const_data_ptr_t data = message.payload ? message.payload->GetData() : nullptr;
+			const idx_t size = message.payload ? message.payload->GetPosition() : 0;
+			stream->WriteFrame(static_cast<uint16_t>(message.type), data, size, timeout_ms);
+		} catch (...) {
+			guard.lock();
+			if (!closed) {
+				write_error = std::current_exception();
+			}
+			guard.unlock();
+			Close();
+			return;
+		}
+		guard.lock();
+	}
+}
+
+void Link::Close() {
+	std::lock_guard<std::mutex> guard(lock);
+	closed = true;
+	outbox.clear();
+	changed.notify_one();
+	if (stream) {
+		stream->Close();
+	}
+}
+
+} // namespace duckskein
+} // namespace duckdb

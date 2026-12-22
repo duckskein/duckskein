@@ -3,7 +3,7 @@
 # group: [duckskein]
 
 statement ok
-CALL duckskein_start_worker('127.0.0.1:{DUCKSKEIN_PORT}');
+CALL duckskein_start_worker('127.0.0.1:0');
 
 statement ok
 CALL duckskein_create_cluster('native');

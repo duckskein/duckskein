@@ -1,0 +1,420 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yuanyuanli615-ctrl <yuanyuanli615-ctrl@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 14:51:18 +0000
+Subject: [PATCH 2/3] Add scans of a part of the files
+
+A scan can be split into scans that each read some of its files, or some
+row groups of a file. The creator of a file list says so in the entries:
+OpenFileInfo has the range of row groups to read, and the index that the
+file has in the whole scan, which the virtual column file_index returns.
+A user cannot set either of them.
+
+A reader has to declare that it supports row group ranges, as the parquet
+reader does. The others refuse such a file. A range that the file does
+not have is an error. The physical plan codec keeps both fields.
+
+Seam: NATIVE_PARTIAL_FILE_SCAN
+Seam-Tests: DSK-SOURCE-001, DSK-SOURCE-002, DSK-SOURCE-003, DSK-SOURCE-005, DSK-SOURCE-016
+Seam-Upstream: none
+Seam-Removal: upstream scans can read a range of the row groups of a file
+
+diff --git a/extension/parquet/include/parquet_multi_file_info.hpp b/extension/parquet/include/parquet_multi_file_info.hpp
+index a16aaf14d52..bbde79c9d1d 100644
+--- a/extension/parquet/include/parquet_multi_file_info.hpp
++++ b/extension/parquet/include/parquet_multi_file_info.hpp
+@@ -56,6 +56,8 @@ struct ParquetReadGlobalState : public GlobalTableFunctionState {
+ 	}
+ 	//! Index of row group within file currently up for scanning
+ 	idx_t row_group_index;
++	//! The row group to stop at, if not at the end of the file
++	optional_idx row_group_end;
+ 	//! (Optional) pointer to physical operator performing the scan
+ 	optional_ptr<const PhysicalOperator> op;
+ 	//! Row groups read but not yet reported to the profiler
+diff --git a/extension/parquet/parquet_multi_file_info.cpp b/extension/parquet/parquet_multi_file_info.cpp
+index 18ec4822bcf..e69070269e9 100644
+--- a/extension/parquet/parquet_multi_file_info.cpp
++++ b/extension/parquet/parquet_multi_file_info.cpp
+@@ -568,8 +568,9 @@ bool ParquetReader::TryInitializeScan(ClientContext &context, GlobalTableFunctio
+                                       LocalTableFunctionState &lstate_p) {
+ 	auto &gstate = gstate_p.Cast<ParquetReadGlobalState>();
+ 	auto &lstate = lstate_p.Cast<ParquetReadLocalState>();
+-	if (gstate.row_group_index >= NumRowGroups()) {
+-		// scanned all row groups in this file
++	const auto row_group_end = gstate.row_group_end.IsValid() ? gstate.row_group_end.GetIndex() : NumRowGroups();
++	if (gstate.row_group_index >= row_group_end) {
++		// scanned all row groups in this file, or all that were asked for
+ 		return false;
+ 	}
+ 	// The current reader has rowgroups left to be scanned
+diff --git a/extension/parquet/read_single_parquet_file.cpp b/extension/parquet/read_single_parquet_file.cpp
+index f4bae0cf3c5..7f474bb247d 100644
+--- a/extension/parquet/read_single_parquet_file.cpp
++++ b/extension/parquet/read_single_parquet_file.cpp
+@@ -253,7 +253,18 @@ static unique_ptr<GlobalTableFunctionState> ReadSingleParquetFileInitGlobal(Clie
+ 		// by the caller, which outlives this scan
+ 		reader.deletion_filter = make_uniq<BorrowedDeleteFilter>(*file_input.deletion_filter);
+ 	}
+-	result->max_threads = MaxValue<idx_t>(reader.NumRowGroups(), 1);
++	idx_t row_group_count = reader.NumRowGroups();
++	if (file_input.row_groups) {
++		auto &range = *file_input.row_groups;
++		if (range.start > range.end || range.end > row_group_count) {
++			throw InvalidInputException("Row groups %llu to %llu of file \"%s\" do not exist, it has %llu", range.start,
++			                            range.end, reader.GetFileName(), row_group_count);
++		}
++		result->state.row_group_index = range.start;
++		result->state.row_group_end = range.end;
++		row_group_count = range.end - range.start;
++	}
++	result->max_threads = MaxValue<idx_t>(row_group_count, 1);
+ 	return std::move(result);
+ }
+ 
+@@ -608,6 +619,7 @@ TableFunctionMultiFileSettings ParquetScanFunction::GetMultiFileSettings() {
+ 	// the order the filters are best applied in is learned while reading, and carries over to the next file
+ 	settings.reuses_local_state = true;
+ 	settings.reports_bytes_scanned = true;
++	settings.supports_row_group_range = true;
+ 	settings.serialize_bind_data = SerializeReadSingleParquetFileData;
+ 	settings.deserialize_bind_data = DeserializeReadSingleParquetFileData;
+ 	return settings;
+diff --git a/src/common/multi_file/multi_file_reader.cpp b/src/common/multi_file/multi_file_reader.cpp
+index 685ff1e3e41..d3b774e34cb 100644
+--- a/src/common/multi_file/multi_file_reader.cpp
++++ b/src/common/multi_file/multi_file_reader.cpp
+@@ -772,17 +772,17 @@ void MultiFileReader::GetVirtualColumns(ClientContext &context, MultiFileReaderB
+ 
+ // Resolves `column_id` to a Value from info known without opening the file: filename, file_index,
+ // or hive partitioning columns. `hive_partitions` is a caller-owned lazy cache.
+-static bool TryResolvePreOpenConstant(column_t column_id, const string &file_path, idx_t file_list_idx,
++static bool TryResolvePreOpenConstant(column_t column_id, const OpenFileInfo &file, idx_t file_list_idx,
+                                       const MultiFileReaderBindData &reader_bind, const MultiFileOptions &file_options,
+                                       ClientContext &context, std::map<string, string> &hive_partitions,
+                                       bool &hive_partitions_parsed, Value &out_constant) {
+ 	if ((reader_bind.filename_idx.IsValid() && column_id == reader_bind.filename_idx.GetIndex()) ||
+ 	    column_id == MultiFileReader::COLUMN_IDENTIFIER_FILENAME) {
+-		out_constant = Value(file_path);
++		out_constant = Value(file.path);
+ 		return true;
+ 	}
+ 	if (column_id == MultiFileReader::COLUMN_IDENTIFIER_FILE_INDEX) {
+-		out_constant = Value::UBIGINT(file_list_idx);
++		out_constant = Value::UBIGINT(file.file_index.IsValid() ? file.file_index.GetIndex() : file_list_idx);
+ 		return true;
+ 	}
+ 	auto &hive = reader_bind.hive_partitioning_indexes;
+@@ -792,7 +792,7 @@ static bool TryResolvePreOpenConstant(column_t column_id, const string &file_pat
+ 		return false;
+ 	}
+ 	if (!hive_partitions_parsed) {
+-		hive_partitions = HivePartitioning::Parse(file_path);
++		hive_partitions = HivePartitioning::Parse(file.path);
+ 		hive_partitions_parsed = true;
+ 	}
+ 	auto entry = hive_partitions.find(hp->value);
+@@ -810,7 +810,6 @@ void MultiFileReader::FinalizeBind(MultiFileReaderData &reader_data, const Multi
+                                    optional_ptr<MultiFileReaderGlobalState> global_state) {
+ 	// create a map of name -> column index
+ 	auto &local_columns = reader_data.reader->GetColumns();
+-	auto &filename = reader_data.reader->GetFileName();
+ 	case_insensitive_map_t<idx_t> name_map;
+ 	// a column a file lacks is read as NULL when the schema is a union of the files - a schema given up front instead
+ 	// says what such a column is read as, which the column mapper takes care of
+@@ -828,8 +827,8 @@ void MultiFileReader::FinalizeBind(MultiFileReaderData &reader_data, const Multi
+ 		auto global_idx = MultiFileGlobalIndex(i);
+ 		auto &col_id = global_column_ids[i];
+ 		auto column_id = col_id.GetPrimaryIndex();
+-		if (TryResolvePreOpenConstant(column_id, filename, reader_data.reader->file_list_idx.GetIndex(), options,
+-		                              file_options, context, hive_partitions, hive_partitions_parsed,
++		if (TryResolvePreOpenConstant(column_id, reader_data.reader->file, reader_data.reader->file_list_idx.GetIndex(),
++		                              options, file_options, context, hive_partitions, hive_partitions_parsed,
+ 		                              pre_open_constant)) {
+ 			reader_data.constant_map.Add(global_idx, pre_open_constant);
+ 			continue;
+@@ -1226,7 +1225,7 @@ bool MultiFileReader::CanSkipFileFromFilters(ClientContext &context, const OpenF
+ 		auto projection_idx = it.GetIndex().GetIndex();
+ 		D_ASSERT(projection_idx < global_column_ids.size());
+ 		auto column_id = global_column_ids[projection_idx].GetPrimaryIndex();
+-		if (!TryResolvePreOpenConstant(column_id, file.path, file_list_idx, reader_bind, file_options, context,
++		if (!TryResolvePreOpenConstant(column_id, file, file_list_idx, reader_bind, file_options, context,
+ 		                               hive_partitions, hive_partitions_parsed, constant)) {
+ 			continue;
+ 		}
+diff --git a/src/common/multi_file/table_function_multi_file.cpp b/src/common/multi_file/table_function_multi_file.cpp
+index 39b6c9c18ff..3c591561a30 100644
+--- a/src/common/multi_file/table_function_multi_file.cpp
++++ b/src/common/multi_file/table_function_multi_file.cpp
+@@ -266,6 +266,11 @@ TableFunctionInitInput TableFunctionFileReader::GetInitInput(TableFunctionFileIn
+ 	if (!cast_map.empty()) {
+ 		file_input.cast_map = cast_map;
+ 	}
++	if (file.row_groups && !settings.supports_row_group_range) {
++		throw InvalidInputException("The %s reader cannot read some row groups of file \"%s\"", GetReaderType(),
++		                            file.path);
++	}
++	file_input.row_groups = file.row_groups;
+ 	input.multi_file_input = file_input;
+ 	return input;
+ }
+@@ -864,11 +869,19 @@ bool TableFunctionMultiFileWrapper::CanSerializeBindData(optional_ptr<const Func
+ }
+ 
+ void TableFunctionMultiFileWrapper::SerializeBindData(Serializer &serializer, const MultiFileBindData &bind_data) {
+-	vector<Value> files;
+-	for (auto &file : bind_data.file_list->GetAllFiles()) {
+-		files.push_back(file.ToValue());
+-	}
+-	serializer.WriteProperty(100, "files", files);
++	auto files = bind_data.file_list->GetAllFiles();
++	serializer.WriteList(100, "files", files.size(), [&](Serializer::List &list, idx_t i) {
++		auto &file = files[i];
++		list.WriteObject([&](Serializer &object) {
++			object.WriteProperty(100, "file", file.ToValue());
++			object.WriteProperty(101, "file_index", file.file_index);
++			object.WriteProperty(102, "has_row_groups", file.row_groups.has_value());
++			if (file.row_groups) {
++				object.WriteProperty(103, "start", file.row_groups->start);
++				object.WriteProperty(104, "end", file.row_groups->end);
++			}
++		});
++	});
+ 	serializer.WriteProperty(101, "file_options", bind_data.file_options);
+ 	serializer.WriteProperty(102, "reader_bind", bind_data.reader_bind);
+ 	serializer.WriteProperty(103, "schema", bind_data.reader_bind.schema);
+@@ -908,9 +921,19 @@ unique_ptr<FunctionData> TableFunctionMultiFileWrapper::DeserializeBindData(Dese
+ 	}
+ 	auto result = make_uniq<MultiFileBindData>();
+ 	vector<OpenFileInfo> files;
+-	for (auto &file : deserializer.ReadProperty<vector<Value>>(100, "files")) {
+-		files.push_back(OpenFileInfo::FromValue(file, function.GetName()));
+-	}
++	deserializer.ReadList(100, "files", [&](Deserializer::List &list, idx_t) {
++		list.ReadObject([&](Deserializer &object) {
++			auto file = OpenFileInfo::FromValue(object.ReadProperty<Value>(100, "file"), function.GetName());
++			file.file_index = object.ReadProperty<optional_idx>(101, "file_index");
++			if (object.ReadProperty<bool>(102, "has_row_groups")) {
++				RowGroupRange row_groups;
++				row_groups.start = object.ReadProperty<idx_t>(103, "start");
++				row_groups.end = object.ReadProperty<idx_t>(104, "end");
++				file.row_groups = row_groups;
++			}
++			files.push_back(std::move(file));
++		});
++	});
+ 	result->file_list = make_shared_ptr<SimpleMultiFileList>(std::move(files));
+ 	result->multi_file_reader = MultiFileReader::CreateDefault(function.GetName().GetIdentifierName());
+ 	result->interface = make_uniq<TableFunctionMultiFileWrapper>(info->function, info->settings);
+diff --git a/src/include/duckdb/common/multi_file/table_function_multi_file.hpp b/src/include/duckdb/common/multi_file/table_function_multi_file.hpp
+index 0a229cd5f4d..44d505958ef 100644
+--- a/src/include/duckdb/common/multi_file/table_function_multi_file.hpp
++++ b/src/include/duckdb/common/multi_file/table_function_multi_file.hpp
+@@ -89,6 +89,9 @@ struct TableFunctionFileInitInput {
+ 	//! TableFunctionInitInput::op is the operator all those files are read for
+ 	optional_idx file_index;
+ 	idx_t file_count = 1;
++	//! (Optional) The only row groups to read of the file. Only set for functions that declare
++	//! "supports_row_group_range"
++	optional<RowGroupRange> row_groups;
+ 
+ 	//! The multi-file input of an initialization - an empty one when the function is not read as part of a
+ 	//! multi-file scan
+@@ -214,6 +217,8 @@ struct TableFunctionMultiFileSettings {
+ 	//! TableFunctionFileInitInput::cast_map. The function then reports the schema of its own file, and still
+ 	//! produces the types of the scan
+ 	bool supports_cast_map = false;
++	//! Whether the function can read some row groups of a file - see TableFunctionFileInitInput::row_groups
++	bool supports_row_group_range = false;
+ 	//! Whether the function counts the bytes it scans, reported as operator.bytes_scanned of the scan
+ 	bool reports_bytes_scanned = false;
+ };
+diff --git a/src/include/duckdb/common/open_file_info.hpp b/src/include/duckdb/common/open_file_info.hpp
+index 29d4088d96a..8f3872a9639 100644
+--- a/src/include/duckdb/common/open_file_info.hpp
++++ b/src/include/duckdb/common/open_file_info.hpp
+@@ -10,6 +10,8 @@
+ 
+ #include "duckdb/common/common.hpp"
+ #include "duckdb/common/identifier.hpp"
++#include "duckdb/common/optional.hpp"
++#include "duckdb/common/optional_idx.hpp"
+ #include "duckdb/common/shared_ptr.hpp"
+ #include "duckdb/common/types/value.hpp"
+ 
+@@ -43,6 +45,12 @@ DUCKDB_API bool ExtendedOpenFileInfo::TryGetOption(const string &name, idx_t &re
+ template <>
+ DUCKDB_API bool ExtendedOpenFileInfo::TryGetOption(const string &name, timestamp_t &result) const;
+ 
++//! The row groups [start, end) of a file
++struct RowGroupRange {
++	idx_t start = 0;
++	idx_t end = 0;
++};
++
+ struct OpenFileInfo {
+ 	OpenFileInfo() = default;
+ 	OpenFileInfo(string path_p) // NOLINT: allow implicit conversion from string
+@@ -51,6 +59,11 @@ struct OpenFileInfo {
+ 
+ 	string path;
+ 	shared_ptr<ExtendedOpenFileInfo> extended_info;
++	//! The index of the file in its scan, if that is not its index in the list that holds it: a scan can be split into
++	//! scans of a part of the files. Like the row groups below, only the creator of a file list can set it, not a user
++	optional_idx file_index;
++	//! (Optional) The only row groups to read
++	optional<RowGroupRange> row_groups;
+ 
+ 	//! The field of a file struct that holds the path of the file
+ 	static constexpr const char *PATH_FIELD = "filename";
+diff --git a/test/api/CMakeLists.txt b/test/api/CMakeLists.txt
+index 471ad0e93c3..2e7975206b8 100644
+--- a/test/api/CMakeLists.txt
++++ b/test/api/CMakeLists.txt
+@@ -47,6 +47,7 @@ set(TEST_API_OBJECTS
+     test_results.cpp
+     test_reset.cpp
+     test_get_table_names.cpp
++    test_partial_file_scan.cpp
+     test_physical_plan_codec.cpp
+     test_prepared_api.cpp
+     test_table_info.cpp
+diff --git a/test/api/test_partial_file_scan.cpp b/test/api/test_partial_file_scan.cpp
+new file mode 100644
+index 00000000000..e9b50acf2b2
+--- /dev/null
++++ b/test/api/test_partial_file_scan.cpp
+@@ -0,0 +1,134 @@
++#include "catch.hpp"
++#include "test_helpers.hpp"
++
++#include "duckdb/common/multi_file/multi_file_list.hpp"
++#include "duckdb/common/multi_file/multi_file_states.hpp"
++#include "duckdb/main/config.hpp"
++#include "duckdb/optimizer/optimizer_extension.hpp"
++#include "duckdb/planner/operator/logical_get.hpp"
++
++using namespace duckdb;
++
++namespace {
++
++//! The files that every scan reads instead of the files that its query names, if there are any
++struct ReplacedFiles : public OptimizerExtensionInfo {
++	optional<vector<OpenFileInfo>> files;
++};
++
++void ReplaceFiles(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
++	auto &files = static_cast<ReplacedFiles &>(*input.info).files;
++	if (files && plan->type == LogicalOperatorType::LOGICAL_GET) {
++		auto &bind_data = plan->Cast<LogicalGet>().bind_data->Cast<MultiFileBindData>();
++		bind_data.file_list = make_shared_ptr<SimpleMultiFileList>(*files);
++		bind_data.initial_reader.reset();
++		bind_data.union_readers.clear();
++	}
++	for (auto &child : plan->children) {
++		ReplaceFiles(input, child);
++	}
++}
++
++OpenFileInfo FilePart(const string &path, idx_t file_index, idx_t start, idx_t end) {
++	OpenFileInfo file(path);
++	file.file_index = file_index;
++	RowGroupRange row_groups;
++	row_groups.start = start;
++	row_groups.end = end;
++	file.row_groups = row_groups;
++	return file;
++}
++
++struct PartialScanFixture {
++	PartialScanFixture() : db(nullptr), con(db), replaced(make_shared_ptr<ReplacedFiles>()) {
++		OptimizerExtension extension;
++		extension.optimize_function = ReplaceFiles;
++		extension.optimizer_info = replaced;
++		OptimizerExtension::Register(DBConfig::GetConfig(*db.instance), std::move(extension));
++		// three files of five row groups
++		for (idx_t i = 0; i < 3; i++) {
++			paths.push_back(TestCreatePath("partial_file_scan_" + to_string(i) + ".parquet"));
++			REQUIRE_NO_FAIL(con.Query("COPY (SELECT " + to_string(i) + " * 10240 + range AS i FROM range(10240)) TO '" +
++			                          paths[i] + "' (ROW_GROUP_SIZE 2048)"));
++		}
++	}
++
++	unique_ptr<QueryResult> Scan(const string &query, vector<OpenFileInfo> files) {
++		replaced->files = std::move(files);
++		auto result = con.Query(query);
++		replaced->files.reset();
++		return result;
++	}
++
++	DuckDB db;
++	Connection con;
++	shared_ptr<ReplacedFiles> replaced;
++	vector<string> paths;
++};
++
++} // namespace
++
++TEST_CASE("Test scans of a part of the files", "[api][partial_file_scan]") {
++	PartialScanFixture fixture;
++	auto &paths = fixture.paths;
++	const auto files = "['" + StringUtil::Join(paths, "', '") + "']";
++	const auto verify = GENERATE(false, true);
++	REQUIRE_NO_FAIL(fixture.con.Query("SET debug_verify_physical_plan_codec = " + string(verify ? "true" : "false")));
++
++	OpenFileInfo whole(paths[1]);
++	whole.file_index = 1;
++	const vector<vector<OpenFileInfo>> parts {
++	    {FilePart(paths[0], 0, 0, 5), FilePart(paths[1], 1, 0, 2)},
++	    {FilePart(paths[1], 1, 2, 3)},
++	    {FilePart(paths[1], 1, 3, 5), FilePart(paths[2], 2, 0, 5)},
++	    {whole},
++	    // nothing to read
++	    {FilePart(paths[2], 2, 5, 5)},
++	    {},
++	};
++	const vector<pair<idx_t, idx_t>> expected_rows {{0, 14336},     {14336, 16384}, {16384, 30720},
++	                                                {10240, 20480}, {0, 0},         {0, 0}};
++	for (idx_t i = 0; i < parts.size(); i++) {
++		INFO("part " << i);
++		const auto rows = "(SELECT range AS i FROM range(" + to_string(expected_rows[i].first) + ", " +
++		                  to_string(expected_rows[i].second) + "))";
++		// in the order of the list
++		auto result = fixture.Scan("SELECT i FROM read_parquet(" + files + ")", parts[i]);
++		REQUIRE_NO_FAIL(*result);
++		REQUIRE(result->Equals(*fixture.con.Query("FROM " + rows)));
++		// with the index and the row numbers that the files have in the whole scan
++		result = fixture.Scan("SELECT count(*) AS count, sum(i) AS sum, count(*) FILTER (file_index <> i // 10240 OR "
++		                      "file_row_number <> i % 10240) AS misplaced FROM read_parquet(" +
++		                          files + ")",
++		                      parts[i]);
++		REQUIRE_NO_FAIL(*result);
++		REQUIRE(result->Equals(
++		    *fixture.con.Query("SELECT count(*) AS count, sum(i) AS sum, 0::BIGINT AS misplaced FROM " + rows)));
++	}
++	// a filter on the index skips files
++	auto result = fixture.Scan("SELECT count(*) FROM read_parquet(" + files + ") WHERE file_index = 2", parts[2]);
++	REQUIRE(CHECK_COLUMN(result, 0, {10240}));
++}
++
++TEST_CASE("Test that scans refuse row groups that they cannot read", "[api][partial_file_scan]") {
++	PartialScanFixture fixture;
++	auto &path = fixture.paths[0];
++	const auto query = "SELECT * FROM '" + path + "'";
++	REQUIRE_THAT(fixture.Scan(query, {FilePart(path, 0, 4, 6)})->GetError(), Catch::Contains("do not exist"));
++	REQUIRE_THAT(fixture.Scan(query, {FilePart(path, 0, 3, 2)})->GetError(), Catch::Contains("do not exist"));
++
++	const auto csv = TestCreatePath("partial_file_scan.csv");
++	REQUIRE_NO_FAIL(fixture.con.Query("COPY (FROM range(10)) TO '" + csv + "'"));
++	REQUIRE_THAT(fixture.Scan("SELECT * FROM '" + csv + "'", {FilePart(csv, 0, 0, 1)})->GetError(),
++	             Catch::Contains("cannot read some row groups"));
++}
++
++TEST_CASE("Test that a user cannot set the index of a file", "[api][partial_file_scan]") {
++	PartialScanFixture fixture;
++	for (const string value : {"7", "'abc'"}) {
++		auto result = fixture.con.Query("SELECT DISTINCT file_index FROM read_parquet([{'filename': '" +
++		                                fixture.paths[0] + "', 'file_index': " + value + "}])");
++		REQUIRE_NO_FAIL(*result);
++		REQUIRE(CHECK_COLUMN(result, 0, {0}));
++	}
++}

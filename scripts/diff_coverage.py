@@ -7,19 +7,21 @@ Runs one or more coverage-instrumented binaries (compiled with `-fprofile-instr-
 `git diff` against `--base`.
 
 Examples:
-  # Run an instrumented unittest binary and enforce >= 95% changed-line coverage in duckskein:
-  python3 scripts/diff_coverage.py --base HEAD~1 --binary build/coverage/test/unittest \
-      --min-line-coverage 95 -- build/coverage/test/unittest test/sql/duckskein/load_rejects_incomplete_core.test
+  # Run the C++ tests and enforce >= 95% changed-line coverage in duckskein:
+  python3 scripts/diff_coverage.py --base HEAD~1 --paths src/ \
+      --binary build/coverage/extension/duckskein/duckskein_unittest \
+      --min-line-coverage 95 -- build/coverage/extension/duckskein/duckskein_unittest
 
   # Measure coverage for a Core seam inside third_party/duckdb:
   python3 scripts/diff_coverage.py --repo third_party/duckdb --base v2.0.1 \
       --binary third_party/duckdb/build/coverage/test/unittest \
-      --paths src/execution/operator/helper/physical_multi_sink_root.cpp \
-      --min-line-coverage 95 -- third_party/duckdb/build/coverage/test/unittest "[multi_sink_root]"
+      --paths src/execution/physical_plan_codec.cpp \
+      --min-line-coverage 95 -- third_party/duckdb/build/coverage/test/unittest "[physical_plan_codec]"
 
   # Append another test invocation onto the previous profile run:
-  python3 scripts/diff_coverage.py --base HEAD~1 --append --binary build/coverage/test/unittest \
-      -- build/coverage/test/unittest "[core_seam]"
+  python3 scripts/diff_coverage.py --base HEAD~1 --append \
+      --binary build/coverage/extension/duckskein/duckskein_unittest \
+      -- build/coverage/extension/duckskein/duckskein_unittest "[copy]"
 
   # Re-read the last run without executing tests:
   python3 scripts/diff_coverage.py --no-run --summary

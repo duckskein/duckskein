@@ -1,0 +1,96 @@
+#pragma once
+
+#include "duckdb/common/optional_idx.hpp"
+#include "duckdb/common/string.hpp"
+#include "duckdb/common/vector.hpp"
+#include "duckskein/exchange/exchange.hpp"
+
+#include <algorithm>
+
+namespace duckdb {
+class ClientContext;
+class Deserializer;
+class PhysicalOperator;
+class PhysicalPlan;
+class Serializer;
+
+namespace duckskein {
+
+// Lets stages drop rows that match nothing on the build side of a hash join in a later stage, or on the Coordinator.
+struct RuntimeFilter {
+	// Where rows are dropped
+	struct Target {
+		uint32_t stage = 0;
+		// The scan that drops them, by its number among the table scans of the stage in depth-first order. If no scan
+		// can do it, the stage drops them before it sends them.
+		optional_idx scan;
+		// The position of the key in the column ids of the scan, or among the columns of the stage
+		idx_t column = 0;
+
+		void Serialize(Serializer &serializer) const;
+		static Target Deserialize(Deserializer &deserializer);
+	};
+
+	uint32_t id = 0;
+	// The join, by its number among the hash joins of its stage in depth-first order, and the number of the condition
+	// that compares the keys. The part of the plan that the Coordinator runs itself is no stage.
+	optional_idx stage;
+	idx_t join = 0;
+	idx_t condition = 0;
+	idx_t estimated_keys = 0;
+	vector<Target> targets;
+
+	// Whether a stage has to wait for the filter
+	bool IsFor(uint32_t stage) const {
+		return std::any_of(targets.begin(), targets.end(),
+		                   [stage](const Target &target) { return target.stage == stage; });
+	}
+
+	void Serialize(Serializer &serializer) const;
+	static RuntimeFilter Deserialize(Deserializer &deserializer);
+};
+
+// A part of a physical plan. Several Workers run it at the same time, each on its share of the rows, or one Worker
+// does, or the Coordinator, if no Worker can.
+struct Stage {
+	// The rows of the stage go to the exchange with the same id.
+	uint32_t id = 0;
+	vector<uint32_t> input_exchanges;
+	vector<idx_t> participants;
+	// The encoded physical plan for each Worker. They differ in the files to scan.
+	vector<string> plans;
+	// Whether it is inside of a secure view. Then EXPLAIN ANALYZE does not tell how many rows it has sent.
+	bool in_secure_view = false;
+};
+
+// How a statement runs. The Coordinator runs what is in no stage: the root of the physical plan, which reads the rows
+// of the last stages through exchange sources.
+struct DistributedPlan {
+	string cluster_name;
+	// Their endpoints
+	vector<string> workers;
+	// Both by their ids. Every stage comes after those that it reads from.
+	vector<Stage> stages;
+	vector<Exchange> exchanges;
+	vector<RuntimeFilter> filters;
+
+	idx_t Coordinator() const {
+		return workers.size();
+	}
+	bool IsRunByCoordinator(uint32_t stage) const {
+		return stages[stage].participants[0] == Coordinator();
+	}
+	// The number of nodes that have a part of the keys of a filter, or all of them
+	idx_t CountContributors(const RuntimeFilter &filter) const {
+		return filter.stage.IsValid() ? stages[filter.stage.GetIndex()].participants.size() : 1;
+	}
+};
+
+// Plans on their way to a Worker. Whatever is wrong with the bytes, decoding them gives no internal error, which would
+// close the database.
+string EncodePlan(ClientContext &context, PhysicalOperator &root);
+// Adds the operators to the plan and returns the last one.
+PhysicalOperator &DecodePlan(ClientContext &context, const string &bytes, PhysicalPlan &plan);
+
+} // namespace duckskein
+} // namespace duckdb

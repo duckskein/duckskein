@@ -1,0 +1,69 @@
+#pragma once
+
+#include "duckdb/common/unordered_map.hpp"
+#include "duckskein/execution/worker_query.hpp"
+#include "duckskein/network/tcp_transport.hpp"
+
+#include <condition_variable>
+#include <list>
+#include <mutex>
+#include <thread>
+
+namespace duckdb {
+namespace duckskein {
+
+// The Worker of this process. It accepts the connections of Coordinators and of other Workers. Every connection has a
+// thread, and its first message says what it is for.
+class WorkerServer {
+public:
+	WorkerServer(DatabaseInstance &db, const Endpoint &endpoint);
+	// Ends all queries.
+	~WorkerServer();
+
+	WorkerServer(const WorkerServer &) = delete;
+	WorkerServer &operator=(const WorkerServer &) = delete;
+
+	const Endpoint &BoundEndpoint() const {
+		return listener.BoundEndpoint();
+	}
+
+	// Refuses new queries from now on, and waits for the others, but not longer than `wait_ms`. If the statement that
+	// waits is interrupted, the Worker goes on as before.
+	void Drain(ClientContext &context, uint32_t wait_ms);
+
+private:
+	struct Connection {
+		std::thread thread;
+		// The connection as long as its first message has not arrived. The thread owns it.
+		optional_ptr<TcpStream> waiting;
+		// Then the thread does not use the server any more.
+		bool finished = false;
+	};
+
+	void AcceptConnections(const weak_ptr<DatabaseInstance> &weak_db);
+	void StartConnection(const weak_ptr<DatabaseInstance> &weak_db, unique_ptr<TcpStream> stream);
+	void DropFinishedConnections();
+	void ServeConnection(Connection &connection, unique_ptr<TcpStream> &stream);
+	void ReplyToHello(TcpStream &stream);
+	void ServeQuery(const AllocatedData &start_message, unique_ptr<TcpStream> stream);
+	shared_ptr<WorkerQuery> AdmitQuery(StartQueryMessage message);
+	shared_ptr<WorkerQuery> FindQuery(const string &query_id) const;
+	// Returns why the Worker accepts no queries, or an empty string. Must hold the lock.
+	string FindProblem() const;
+
+	DatabaseInstance &db;
+	const TransportSettings settings;
+	TcpListener listener;
+
+	mutable std::mutex lock;
+	std::condition_variable query_ended;
+	unordered_map<string, shared_ptr<WorkerQuery>> queries;
+	std::list<Connection> connections;
+	bool draining = false;
+	bool stopping = false;
+
+	std::thread accept_thread;
+};
+
+} // namespace duckskein
+} // namespace duckdb

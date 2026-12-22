@@ -1,0 +1,623 @@
+#include "test_certificates.hpp"
+#include "test_cluster.hpp"
+
+#include "duckdb/main/query_result_stream.hpp"
+#include "duckdb/main/valid_checker.hpp"
+#include "duckskein/common/core_build.hpp"
+#include "duckskein/execution/query_messages.hpp"
+#include "duckskein/network/tcp_transport.hpp"
+#include "duckskein_extension.hpp"
+
+#include <future>
+
+using namespace duckdb;
+using namespace duckdb::duckskein;
+using Catch::Matchers::Contains;
+
+namespace {
+
+using ResultStream = QueryResultStream<ChunkFormat>;
+
+// A cluster with six files, and a query on them that no test waits for
+class WorkerFixture {
+public:
+	explicit WorkerFixture(idx_t workers = 3, const TransportSettings &transport = {})
+	    : cluster(workers, 2, transport) {
+		for (idx_t file = 0; file < 6; file++) {
+			Run(cluster.Coordinator(), StringUtil::Format("COPY (SELECT range AS i FROM range(5000)) TO '%s'",
+			                                              directory.Path(StringUtil::Format("%d.parquet", file))));
+		}
+		Run(cluster.Coordinator(), "CREATE VIEW source AS FROM '" + directory.Path("*.parquet") + "'");
+		Run(cluster.Coordinator(), "SET duckskein_exchange_credit_bytes = 1048576");
+	}
+
+	// Starts a query with far more rows than there is credit for. It runs until the result is closed.
+	unique_ptr<ResultStream> StartEndlessQuery(Connection &connection) {
+		Run(connection, "SET duckskein_execution = 'force'");
+		auto result = make_uniq<ResultStream>(
+		    connection.Submit("SELECT repeat('x', 1000) || u FROM source, unnest(range(1000)) t(u)"));
+		REQUIRE(result->Fetch());
+		return result;
+	}
+	// The queries that a Worker runs
+	string ActiveQueries(idx_t worker) {
+		return GetText(cluster.Coordinator(), "SELECT active_queries FROM duckskein_workers() WHERE endpoint = '" +
+		                                          cluster.Endpoint(worker) + "'");
+	}
+	void CheckCluster() {
+		REQUIRE(Rows(*cluster.RunDistributed("SELECT count(*), sum(i) FROM source")) ==
+		        vector<string> {"30000 | 74985000"});
+	}
+
+	TestCluster cluster;
+	TestDirectory directory;
+};
+
+// Reads a result to its end, and returns the error that it ends with.
+string DrainResult(ResultStream &result) {
+	while (result.Fetch()) {
+	}
+	return result.HasError() ? result.GetErrorObject().Message() : string();
+}
+
+// Talks to a Worker as a Coordinator does.
+class ManualCoordinator {
+public:
+	explicit ManualCoordinator(const string &endpoint)
+	    : stream(TcpStream::Connect(Endpoint::Parse(endpoint), TransportSettings())) {
+	}
+
+	template <class MESSAGE>
+	static string Encode(const MESSAGE &message) {
+		const auto payload = EncodeMessage(message);
+		return string(const_char_ptr_cast(payload->GetData()), payload->GetPosition());
+	}
+	static StartQueryMessage StartMessage(vector<string> workers) {
+		StartQueryMessage start;
+		start.query_id = "query";
+		start.build_id = LocalBuildId();
+		start.workers = std::move(workers);
+		return start;
+	}
+
+	void Send(MessageType type, const string &payload) {
+		stream->WriteFrame(static_cast<uint16_t>(type), const_data_ptr_cast(payload.data()), payload.size(),
+		                   Link::DEFAULT_TIMEOUT_MS);
+	}
+	// Waits for a message, and returns false if the Worker hangs up before.
+	bool WaitFor(MessageType type) {
+		do {
+			if (!stream->ReadFrame(Allocator::DefaultAllocator(), frame, Link::DEFAULT_TIMEOUT_MS)) {
+				return false;
+			}
+		} while (static_cast<MessageType>(frame.type) != type);
+		return true;
+	}
+	// Waits until the Worker closes the connection.
+	bool HangsUp() {
+		try {
+			return !WaitFor(MessageType::QUERY_FAILED);
+		} catch (const std::exception &) {
+			// the network says so earlier than the Worker
+			return true;
+		}
+	}
+	// Returns the error that the Worker reports, or an empty string if it hangs up without one.
+	string WaitForError() {
+		return WaitFor(MessageType::QUERY_FAILED) ? DecodeMessage<QueryFailedMessage>(frame.payload).error.Message()
+		                                          : string();
+	}
+
+private:
+	unique_ptr<TcpStream> stream;
+	Frame frame;
+};
+
+string GetError(Connection &connection, const string &sql) {
+	auto result = connection.Query(sql);
+	INFO(sql);
+	REQUIRE(result->HasError());
+	return result->GetError();
+}
+
+} // namespace
+
+TEST_CASE("Clusters are made of Workers that reply (DSK-CLUSTER-002, DSK-CLUSTER-004)", "[workers]") {
+	TestCluster cluster(2);
+	auto &coordinator = cluster.Coordinator();
+	Connection other(cluster.Instance(1));
+
+	REQUIRE_THAT(GetError(coordinator, "CALL duckskein_start_worker('127.0.0.1:0')"),
+	             Contains("ROLE_ACTIVATION_FAILED: [WORKER_ALREADY_RUNNING]"));
+	REQUIRE_THAT(GetError(coordinator, "CALL duckskein_create_cluster('test')"), Contains("CLUSTER_ALREADY_EXISTS"));
+	REQUIRE_THAT(GetError(coordinator, "CALL duckskein_create_cluster('')"), Contains("INVALID_CLUSTER_NAME"));
+	REQUIRE_THAT(GetError(coordinator, "CALL duckskein_create_cluster(NULL)"), Contains("NULL_ARGUMENT"));
+	REQUIRE_THAT(GetError(coordinator, "CALL duckskein_drop_cluster('other')"), Contains("CLUSTER_NOT_FOUND"));
+	REQUIRE_THAT(GetError(coordinator, "CALL duckskein_add_worker('test', '" + cluster.Endpoint(1) + "')"),
+	             Contains("WORKER_ALREADY_EXISTS"));
+	REQUIRE_THAT(GetError(coordinator, "FROM duckskein_workers('other')"), Contains("CLUSTER_NOT_FOUND"));
+
+	SECTION("A Worker that has stopped cannot be added") {
+		Run(coordinator, "CALL duckskein_remove_worker('test', '" + cluster.Endpoint(1) + "')");
+		REQUIRE_THAT(GetError(coordinator, "CALL duckskein_remove_worker('test', '" + cluster.Endpoint(1) + "')"),
+		             Contains("WORKER_NOT_FOUND"));
+		REQUIRE(GetText(other, "CALL duckskein_stop_worker()") == "true");
+		REQUIRE(GetText(other, "CALL duckskein_stop_worker()") == "false");
+		REQUIRE_THAT(GetError(coordinator, "CALL duckskein_add_worker('test', '" + cluster.Endpoint(1) + "')"),
+		             Contains("WORKER_UNAVAILABLE"));
+		REQUIRE(GetText(coordinator, "SELECT len(workers) FROM duckskein_clusters()") == "1");
+	}
+	SECTION("Several clusters") {
+		Run(coordinator, "CALL duckskein_create_cluster('second')");
+		REQUIRE_THAT(GetError(coordinator, "FROM duckskein_workers()"), Contains("CLUSTER_AMBIGUOUS"));
+		Run(coordinator, "SET duckskein_cluster = 'second'");
+		REQUIRE(GetText(coordinator, "SELECT count(*) FROM duckskein_workers()") == "1");
+		Run(coordinator, "CALL duckskein_drop_cluster('second')");
+		REQUIRE_THAT(GetError(coordinator, "FROM duckskein_workers()"), Contains("CLUSTER_NOT_FOUND"));
+	}
+	SECTION("No cluster") {
+		Run(coordinator, "CALL duckskein_drop_cluster('test')");
+		REQUIRE_THAT(GetError(coordinator, "FROM duckskein_workers()"), Contains("CLUSTER_REQUIRED"));
+	}
+}
+
+TEST_CASE("Only Workers with the same build take part (DSK-CLUSTER-013)", "[workers]") {
+	TestCluster cluster(1);
+	auto &coordinator = cluster.Coordinator();
+	// replies like the Worker of another version
+	TcpListener other(Endpoint::Parse("127.0.0.1:0"), TransportSettings());
+	auto reply = std::async(std::launch::async, [&]() {
+		const auto stream = other.Accept();
+		Frame hello;
+		stream->ReadFrame(Allocator::DefaultAllocator(), hello, Link::DEFAULT_TIMEOUT_MS);
+		HelloReply reply;
+		reply.build_id = "another build";
+		WriteMessage(*stream, MessageType::HELLO_REPLY, reply);
+	});
+	REQUIRE_THAT(GetError(coordinator, "CALL duckskein_add_worker('test', '" + other.BoundEndpoint().ToString() + "')"),
+	             Contains("WORKER_UNAVAILABLE") && Contains("it runs another build than this node"));
+	reply.get();
+}
+
+TEST_CASE("The extension only runs in the DuckDB that it was built for (DSK-IFACE-004)", "[workers]") {
+	REQUIRE_NOTHROW(CheckSourceId("8d78114e90", "8d78114e90"));
+	REQUIRE_THROWS_WITH(CheckSourceId("8d78114e90", "0123456789"),
+	                    Contains("DuckSkein UNSUPPORTED_DUCKDB_BUILD") && Contains("OTHER_DUCKDB_BUILD"));
+}
+
+TEST_CASE("The nodes of a cluster talk over mutual TLS (DSK-CLUSTER-017)", "[workers]") {
+	const TestCertificates certificates;
+	WorkerFixture fixture(3, certificates.Node());
+	// Whoever connects and says nothing does not keep others waiting.
+	ManualCoordinator silent(fixture.cluster.Endpoint(1));
+	fixture.CheckCluster();
+	fixture.cluster.Compare("SELECT i % 100, count(*) FROM source GROUP BY ALL");
+
+	SECTION("A node without a certificate is no part of it") {
+		TestCluster stranger(1);
+		const auto error = GetError(stranger.Coordinator(),
+		                            "CALL duckskein_add_worker('test', '" + fixture.cluster.Endpoint(1) + "')");
+		REQUIRE_THAT(error, Contains("WORKER_UNAVAILABLE"));
+	}
+}
+
+TEST_CASE("A running query can be seen and cancelled (DSK-FAIL-003, DSK-IFACE-005)", "[workers]") {
+	WorkerFixture fixture;
+	Connection client(fixture.cluster.Instance(0));
+	auto &observer = fixture.cluster.Coordinator();
+	auto result = fixture.StartEndlessQuery(client);
+	REQUIRE(fixture.ActiveQueries(1) == "1");
+	REQUIRE(GetText(observer, "SELECT cluster_name, connection_id FROM duckskein_queries()") ==
+	        "test | " + std::to_string(client.context->GetConnectionId()));
+	const auto query_id = GetText(observer, "SELECT query_id FROM duckskein_queries()");
+
+	SECTION("By its id") {
+		REQUIRE(GetText(observer, "CALL duckskein_cancel_query('" + query_id + "')") == "true");
+		REQUIRE_THAT(DrainResult(*result), Contains("Interrupted"));
+	}
+	SECTION("By its connection") {
+		client.Interrupt();
+		REQUIRE_THAT(DrainResult(*result), Contains("Interrupted"));
+	}
+	SECTION("By closing the result") {
+	}
+	result.reset();
+	Run(client, "SELECT 1");
+	REQUIRE(GetText(observer, "SELECT count(*) FROM duckskein_queries()") == "0");
+	REQUIRE(GetText(observer, "CALL duckskein_cancel_query('" + query_id + "')") == "false");
+	for (idx_t worker = 0; worker < 3; worker++) {
+		REQUIRE(fixture.ActiveQueries(worker) == "0");
+	}
+	fixture.CheckCluster();
+}
+
+TEST_CASE("A Worker finishes its queries before its database closes (DSK-CLUSTER-016)", "[workers]") {
+	WorkerFixture fixture;
+	auto &coordinator = fixture.cluster.Coordinator();
+	Connection client(fixture.cluster.Instance(0));
+	auto result = fixture.StartEndlessQuery(client);
+	fixture.cluster.Close(2);
+	REQUIRE(fixture.ActiveQueries(2) == "1");
+	REQUIRE(result->Fetch());
+	result.reset();
+	Run(client, "SELECT 1");
+
+	// The thread that served the query closes the database when it ends.
+	while (GetText(coordinator, "SELECT count(*) FROM duckskein_workers() WHERE available") != "2") {
+	}
+	REQUIRE(GetText(coordinator, "SELECT problem IS NOT NULL AND build_id IS NULL FROM duckskein_workers() "
+	                             "WHERE NOT available") == "true");
+	fixture.CheckCluster();
+}
+
+TEST_CASE("A database can close as soon as its Worker has started (DSK-CLUSTER-016)", "[workers]") {
+	const auto start_and_close = []() {
+		DBConfig config;
+		config.SetOptionByName("threads", Value::UBIGINT(1));
+		DuckDB db(nullptr, &config);
+		db.LoadStaticExtension<DuckskeinExtension>();
+		const auto result = Connection(db).Query("CALL duckskein_start_worker('127.0.0.1:0')");
+		if (result->HasError()) {
+			result->ThrowError();
+		}
+	};
+	// More threads than cores, so that some Workers are still starting when their database closes
+	vector<std::future<void>> users;
+	for (idx_t user = 0; user < 32; user++) {
+		users.push_back(std::async(std::launch::async, [&]() {
+			for (idx_t i = 0; i < 5; i++) {
+				start_and_close();
+			}
+		}));
+	}
+	for (auto &user : users) {
+		REQUIRE_NOTHROW(user.get());
+	}
+}
+
+TEST_CASE("A Worker that stops ends its queries (DSK-CLUSTER-005)", "[workers]") {
+	WorkerFixture fixture;
+	Connection client(fixture.cluster.Instance(0));
+	Connection stopping(fixture.cluster.Instance(1));
+	auto result = fixture.StartEndlessQuery(client);
+	REQUIRE(GetText(stopping, "CALL duckskein_stop_worker(1)") == "true");
+	REQUIRE_THAT(DrainResult(*result), Contains("DuckSkein WORKER_LOST"));
+	result.reset();
+	REQUIRE(GetText(fixture.cluster.Coordinator(), "SELECT count(*) FROM duckskein_workers() WHERE available") == "2");
+	fixture.CheckCluster();
+
+	SECTION("The Coordinator is a Worker as well") {
+		REQUIRE(GetText(fixture.cluster.Coordinator(), "CALL duckskein_stop_worker(1000)") == "true");
+		REQUIRE(GetText(fixture.cluster.Coordinator(), "SELECT count(*) FROM duckskein_workers() WHERE available") ==
+		        "1");
+		fixture.CheckCluster();
+	}
+	SECTION("Without any Worker") {
+		fixture.cluster.Close(2);
+		Run(fixture.cluster.Coordinator(), "CALL duckskein_stop_worker()");
+		Run(fixture.cluster.Coordinator(), "FROM duckskein_workers()");
+		REQUIRE_THAT(fixture.cluster.FailDistributed("SELECT sum(i) FROM source"),
+		             Contains("DuckSkein NO_AVAILABLE_WORKERS"));
+		Run(fixture.cluster.Coordinator(), "SET duckskein_execution = 'on'");
+		REQUIRE(GetText(fixture.cluster.Coordinator(), "SELECT sum(i) FROM source") == "74985000");
+	}
+}
+
+TEST_CASE("A Worker outlives the Coordinator that uses it (DSK-FAIL-006)", "[workers]") {
+	WorkerFixture fixture(2);
+	auto &remote = fixture.cluster.Instance(1);
+	Connection client(remote);
+	Run(client, "CALL duckskein_create_cluster('back')");
+	Run(client, "CALL duckskein_add_worker('back', '" + fixture.cluster.Endpoint(0) + "')");
+	Run(client, "CREATE VIEW source AS FROM '" + fixture.directory.Path("*.parquet") + "'");
+	auto result = fixture.StartEndlessQuery(client);
+	REQUIRE(fixture.ActiveQueries(0) == "1");
+	fixture.cluster.Close(1);
+	// The connection keeps the database open.
+	REQUIRE(result->Fetch());
+	result.reset();
+	Run(client, "SELECT 1");
+	REQUIRE(fixture.ActiveQueries(0) == "0");
+}
+
+TEST_CASE("A Worker that stops gives its queries time to end (DSK-CLUSTER-005)", "[workers]") {
+	WorkerFixture fixture;
+	auto &observer = fixture.cluster.Coordinator();
+	Connection client(fixture.cluster.Instance(0));
+	auto result = fixture.StartEndlessQuery(client);
+	// says nothing, and does not keep the Worker from stopping
+	ManualCoordinator silent(fixture.cluster.Endpoint(1));
+
+	Connection stopping(fixture.cluster.Instance(1));
+	auto stopped =
+	    std::async(std::launch::async, [&]() { return stopping.Query("CALL duckskein_stop_worker(60000)"); });
+	const auto problem =
+	    "SELECT problem FROM duckskein_workers() WHERE endpoint = '" + fixture.cluster.Endpoint(1) + "'";
+	while (GetText(observer, problem) != "it is stopping") {
+	}
+	ManualCoordinator late(fixture.cluster.Endpoint(1));
+	late.Send(MessageType::START_QUERY, late.Encode(late.StartMessage({fixture.cluster.Endpoint(1)})));
+	REQUIRE_THAT(late.WaitForError(), Contains("WORKER_UNAVAILABLE") && Contains("it is stopping"));
+
+	SECTION("They end") {
+		REQUIRE(result->Fetch());
+		result.reset();
+		Run(client, "SELECT 1");
+		REQUIRE(Rows(*stopped.get()) == vector<string> {"true"});
+		REQUIRE(silent.HangsUp());
+	}
+	SECTION("The user does not wait for them") {
+		stopping.Interrupt();
+		REQUIRE_THAT(stopped.get()->GetError(), Contains("Interrupted"));
+		// The Worker goes on.
+		REQUIRE(GetText(observer, problem) == "NULL");
+		REQUIRE(result->Fetch());
+		result.reset();
+		fixture.CheckCluster();
+	}
+}
+
+TEST_CASE("A Worker whose database is not valid any more gets no queries (DSK-CLUSTER-004)", "[workers]") {
+	WorkerFixture fixture;
+	ValidChecker::Invalidate(*fixture.cluster.Instance(1).instance, "a fatal error");
+	const auto problem =
+	    "SELECT problem FROM duckskein_workers() WHERE endpoint = '" + fixture.cluster.Endpoint(1) + "'";
+	REQUIRE_THAT(GetText(fixture.cluster.Coordinator(), problem), Contains("a fatal error"));
+	fixture.CheckCluster();
+}
+
+TEST_CASE("The time limit of a statement also holds for the Workers (DSK-FAIL-003)", "[workers]") {
+	WorkerFixture fixture;
+	Run(fixture.cluster.Coordinator(), "SET max_execution_time = 100");
+	// All the work is on the Workers.
+	const auto error = fixture.cluster.FailDistributed(
+	    "SELECT sum(hash(i, u, v)) FROM source, unnest(range(100000)) t(u), unnest(range(1000)) s(v)");
+	REQUIRE_THAT(error, Contains("Query exceeded maximum execution time"));
+	Run(fixture.cluster.Coordinator(), "SET max_execution_time = 0");
+	fixture.CheckCluster();
+}
+
+TEST_CASE("A database without external access has no cluster (DSK-IFACE-005)", "[workers]") {
+	WorkerFixture fixture;
+	auto &connection = fixture.cluster.Coordinator();
+	const string sql = "SELECT count(*) FROM source";
+	const auto rows = GetText(connection, sql);
+	Run(connection, "SET allowed_directories = ['" + fixture.directory.Path() + "']");
+	Run(connection, "SET enable_external_access = false");
+	REQUIRE_THAT(GetError(connection, "FROM duckskein_workers()"), Contains("Permission Error"));
+	REQUIRE_THAT(GetError(connection, "CALL duckskein_add_worker('test', '127.0.0.1:1')"),
+	             Contains("Permission Error"));
+
+	// A statement can still read files that are allowed, but only locally.
+	REQUIRE(GetText(connection, sql) == rows);
+	REQUIRE_THAT(fixture.cluster.FailDistributed(sql), Contains("NO_DISTRIBUTED_PLAN"));
+}
+
+TEST_CASE("A Worker refuses messages that it does not understand (DSK-IR-009)", "[workers]") {
+	TestCluster cluster(1);
+	const auto endpoint = cluster.Endpoint(0);
+	const auto ask = [&](MessageType type, const string &payload) {
+		ManualCoordinator coordinator(endpoint);
+		coordinator.Send(type, payload);
+		return coordinator.WaitForError();
+	};
+
+	auto start = ManualCoordinator::StartMessage({endpoint});
+	const auto complete = ManualCoordinator::Encode(start);
+	REQUIRE_THAT(ask(MessageType::START_QUERY, "nonsense"), Contains("MALFORMED_MESSAGE"));
+	REQUIRE_THAT(ask(MessageType::START_QUERY, complete + "more"), Contains("MALFORMED_MESSAGE"));
+	for (idx_t size = 0; size < complete.size(); size++) {
+		REQUIRE_THAT(ask(MessageType::START_QUERY, complete.substr(0, size)), Contains("MALFORMED_MESSAGE"));
+	}
+	start.build_id = "another build";
+	REQUIRE_THAT(ask(MessageType::START_QUERY, ManualCoordinator::Encode(start)), Contains("BUILD_MISMATCH"));
+
+	// It hangs up on whatever does not begin a conversation.
+	REQUIRE(ask(MessageType::JOIN_QUERY, "nonsense").empty());
+	REQUIRE(ask(MessageType::JOIN_QUERY, ManualCoordinator::Encode(JoinQueryMessage())).empty());
+	REQUIRE(ask(MessageType::QUERY_READY, "").empty());
+	REQUIRE(ask(static_cast<MessageType>(999), "").empty());
+	REQUIRE(GetText(cluster.Coordinator(), "SELECT active_queries FROM duckskein_workers()") == "0");
+}
+
+TEST_CASE("A Worker reports what goes wrong while it prepares a query (DSK-START-009, DSK-START-012)", "[workers]") {
+	TestCluster cluster(1);
+	const auto endpoint = cluster.Endpoint(0);
+	ManualCoordinator coordinator(endpoint);
+
+	SECTION("It has the query already") {
+		const auto start = ManualCoordinator::Encode(ManualCoordinator::StartMessage({endpoint}));
+		coordinator.Send(MessageType::START_QUERY, start);
+		REQUIRE(coordinator.WaitFor(MessageType::QUERY_READY));
+		ManualCoordinator second(endpoint);
+		second.Send(MessageType::START_QUERY, start);
+		REQUIRE_THAT(second.WaitForError(), Contains("DUPLICATE_QUERY") && Contains(endpoint));
+	}
+	SECTION("It cannot connect to another Worker") {
+		string closed_endpoint;
+		{
+			TcpListener listener(Endpoint::Parse("127.0.0.1:0"), TransportSettings());
+			closed_endpoint = listener.BoundEndpoint().ToString();
+		}
+		auto start = ManualCoordinator::StartMessage({endpoint, closed_endpoint});
+		Exchange exchange;
+		exchange.kind = ExchangeKind::REPARTITION;
+		exchange.types = {LogicalType::BIGINT};
+		exchange.producers = {0, 1};
+		exchange.consumers = {0, 1};
+		start.exchanges.push_back(std::move(exchange));
+		coordinator.Send(MessageType::START_QUERY, coordinator.Encode(start));
+		REQUIRE(coordinator.WaitFor(MessageType::QUERY_READY));
+		coordinator.Send(MessageType::RUN_QUERY, "");
+		REQUIRE_THAT(coordinator.WaitForError(), Contains(closed_endpoint));
+	}
+	SECTION("The query is cancelled just before it would run") {
+		auto start = ManualCoordinator::StartMessage({endpoint, "127.0.0.1:1"});
+		Exchange exchange;
+		exchange.kind = ExchangeKind::REPARTITION;
+		exchange.types = {LogicalType::BIGINT};
+		exchange.producers = {0, 1};
+		exchange.consumers = {0, 1};
+		start.exchanges.push_back(std::move(exchange));
+		{
+			ManualCoordinator cancelled(endpoint);
+			cancelled.Send(MessageType::START_QUERY, cancelled.Encode(start));
+			REQUIRE(cancelled.WaitFor(MessageType::QUERY_READY));
+			cancelled.Send(MessageType::STOP_QUERY, cancelled.Encode(StopQueryMessage()));
+			// The thread that cancels a statement can overtake the one that starts it.
+			cancelled.Send(MessageType::RUN_QUERY, "");
+			REQUIRE(cancelled.WaitFor(MessageType::QUERY_STOPPED));
+		}
+		// waits for the end of the query
+		REQUIRE(GetText(cluster.Coordinator(), "CALL duckskein_stop_worker(60000)") == "true");
+	}
+	SECTION("Its plan is damaged") {
+		auto start = ManualCoordinator::StartMessage({endpoint});
+		Exchange exchange;
+		exchange.types = {LogicalType::BIGINT};
+		exchange.producers = {0};
+		exchange.consumers = {1};
+		start.exchanges.push_back(std::move(exchange));
+		StageTask task;
+		task.plan = "nonsense";
+		start.tasks.push_back(std::move(task));
+		start.session = SessionSemanticsManifest::CaptureFromContext(*cluster.Coordinator().context);
+		coordinator.Send(MessageType::START_QUERY, coordinator.Encode(start));
+		REQUIRE_THAT(coordinator.WaitForError(), Contains("Serialization"));
+	}
+}
+
+TEST_CASE("Queries do not disturb each other (DSK-EXCHANGE-012, DSK-EXCHANGE-013)", "[workers]") {
+	WorkerFixture fixture;
+	SECTION("One of them fails") {
+		Connection first(fixture.cluster.Instance(0));
+		Connection second(fixture.cluster.Instance(0));
+		auto endless = fixture.StartEndlessQuery(first);
+		Run(second, "SET duckskein_execution = 'force'");
+		REQUIRE_THAT(GetError(second, "SELECT sum(('x' || i)::INTEGER) FROM source"), Contains("Could not convert"));
+		REQUIRE(fixture.ActiveQueries(1) == "1");
+		REQUIRE(endless->Fetch());
+		fixture.CheckCluster();
+		REQUIRE(endless->Fetch());
+	}
+	SECTION("Many at the same time") {
+		const string sql = "SELECT count(*), sum(a.i) FROM source a JOIN (SELECT DISTINCT i FROM source) b USING (i)";
+		vector<std::future<vector<string>>> clients;
+		for (idx_t client = 0; client < 16; client++) {
+			clients.push_back(std::async(std::launch::async, [&]() {
+				Connection connection(fixture.cluster.Instance(0));
+				vector<string> rows;
+				for (idx_t round = 0; round < 3; round++) {
+					connection.Query("SET duckskein_execution = 'force'");
+					auto result = connection.Query(sql);
+					rows.push_back(result->HasError() ? result->GetError() : Rows(*result)[0]);
+				}
+				return rows;
+			}));
+		}
+		for (auto &client : clients) {
+			REQUIRE(client.get() == vector<string>(3, "30000 | 74985000"));
+		}
+	}
+	for (idx_t worker = 1; worker < 3; worker++) {
+		while (fixture.ActiveQueries(worker) != "0") {
+		}
+	}
+}
+
+TEST_CASE("Queries return all memory (DSK-EXCHANGE-004)", "[workers]") {
+	WorkerFixture fixture;
+	const string spool = GENERATE("", "spool");
+	if (!spool.empty()) {
+		Run(fixture.cluster.Coordinator(),
+		    "SET duckskein_exchange_spool_uri = '" + fixture.directory.Path(spool) + "'");
+	}
+	const auto memory = [&](idx_t worker) {
+		Connection connection(fixture.cluster.Instance(worker));
+		return GetText(connection, "SELECT sum(memory_usage_bytes) FROM duckdb_memory() WHERE tag = 'ALLOCATOR'");
+	};
+	const auto run = [&]() {
+		fixture.cluster.Compare("SELECT a.i, count(*), max(repeat('x', 1000) || b.i) FROM source a "
+		                        "JOIN (SELECT DISTINCT i FROM source) b USING (i) GROUP BY a.i");
+		fixture.cluster.FailDistributed("SELECT sum(('x' || i)::INTEGER) FROM source");
+	};
+	run();
+	vector<string> before;
+	for (idx_t worker = 0; worker < 3; worker++) {
+		before.push_back(memory(worker));
+	}
+	for (idx_t round = 0; round < 3; round++) {
+		run();
+	}
+	for (idx_t worker = 0; worker < 3; worker++) {
+		REQUIRE(memory(worker) == before[worker]);
+	}
+}
+
+TEST_CASE("A stage that waits for a runtime filter can be stopped (DSK-FILTER-004, DSK-FILTER-011)", "[workers]") {
+	WorkerFixture fixture;
+	Connection client(fixture.cluster.Instance(0));
+	Run(client, "SET duckskein_execution = 'force'");
+	// The keys are the result of an aggregation that takes minutes.
+	const string sql = "SELECT count(*) FROM source p JOIN (SELECT i FROM source, unnest(range(100000)) t(u), "
+	                   "unnest(range(1000)) s(v) WHERE i % 10 = 3 GROUP BY i HAVING sum(hash(u, v)) > 0) b USING (i)";
+	BackgroundQuery joined(client, sql);
+	while (joined.IsRunning() && fixture.ActiveQueries(1) != "1") {
+	}
+	string expected;
+	SECTION("By the user") {
+		client.Interrupt();
+		expected = "Interrupted";
+	}
+	SECTION("Because a Worker is lost") {
+		Connection remote(fixture.cluster.Instance(2));
+		Run(remote, "CALL duckskein_stop_worker()");
+		expected = "WORKER_LOST";
+	}
+	REQUIRE_THAT(joined.WaitForError(), Contains(expected));
+	while (fixture.ActiveQueries(1) != "0") {
+	}
+	fixture.CheckCluster();
+}
+
+TEST_CASE("A Worker can start again on the same endpoint (DSK-CLUSTER-005, DSK-CLUSTER-012)", "[workers]") {
+	WorkerFixture fixture;
+	Connection remote(fixture.cluster.Instance(1));
+	const auto &endpoint = fixture.cluster.Endpoint(1);
+	const string available = "SELECT available FROM duckskein_workers() WHERE endpoint = '" + endpoint + "'";
+	REQUIRE(GetText(remote, "CALL duckskein_stop_worker()") == "true");
+	REQUIRE(GetText(remote, "CALL duckskein_stop_worker()") == "false");
+	REQUIRE(GetText(fixture.cluster.Coordinator(), available) == "false");
+	REQUIRE(GetText(remote, "CALL duckskein_start_worker('" + endpoint + "')") == endpoint);
+	REQUIRE(GetText(fixture.cluster.Coordinator(), available) == "true");
+	fixture.CheckCluster();
+	Run(fixture.cluster.Coordinator(), "SET duckskein_execution = 'force'");
+	REQUIRE_THAT(Rows(*Run(fixture.cluster.Coordinator(), "EXPLAIN SELECT i FROM source"))[0], Contains("3"));
+}
+
+TEST_CASE("Clusters belong to one database (DSK-CLUSTER-003, DSK-CLUSTER-015)", "[workers]") {
+	TestCluster cluster(2);
+	Connection remote(cluster.Instance(1));
+	REQUIRE(GetText(remote, "SELECT count(*) FROM duckskein_clusters()") == "0");
+	const auto port = cluster.Endpoint(1).substr(cluster.Endpoint(1).rfind(':'));
+	REQUIRE_THAT(GetError(cluster.Coordinator(), "CALL duckskein_add_worker('test', '[::ffff:127.0.0.1]" + port + "')"),
+	             Contains("WORKER_ALREADY_EXISTS"));
+
+	// Both add each other at the same time.
+	Run(remote, "CALL duckskein_create_cluster('test')");
+	Run(cluster.Coordinator(), "CALL duckskein_remove_worker('test', '" + cluster.Endpoint(1) + "')");
+	const auto add = [&](idx_t from, idx_t to) {
+		return std::async(std::launch::async, [&cluster, from, to]() {
+			Connection connection(cluster.Instance(from));
+			return connection.Query("CALL duckskein_add_worker('test', '" + cluster.Endpoint(to) + "')");
+		});
+	};
+	auto there = add(0, 1);
+	auto back = add(1, 0);
+	REQUIRE(!there.get()->HasError());
+	REQUIRE(!back.get()->HasError());
+	for (idx_t node = 0; node < 2; node++) {
+		Connection connection(cluster.Instance(node));
+		REQUIRE(GetText(connection, "SELECT count(*) FROM duckskein_workers() WHERE available") == "2");
+	}
+}
