@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""End-to-end tests of the shipped artifact. Usage: python3 test/artifact/test_artifact.py [-v] [Class.test]
+
+Results of distributed execution are compared, in order, with `duckskein_execution = 'off'` on the same files.
+"""
+
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+
+from cluster import Cluster, Session, SqlError
+
+FILES = 6
+ROWS_PER_FILE = 20_000
+
+
+class ArtifactTest(unittest.TestCase):
+    """Base of tests that share one cluster and one data set per class."""
+
+    maxDiff = 2000
+
+    @classmethod
+    def setUpClass(cls):
+        cls.temp = tempfile.TemporaryDirectory(prefix="duckskein_artifact_")
+        cls.addClassCleanup(cls.temp.cleanup)
+        cls.dir = Path(cls.temp.name)
+        cls.cluster = Cluster()
+        cls.addClassCleanup(cls.cluster.kill)
+        cls.write_data()
+
+    @classmethod
+    def write_data(cls):
+        pass
+
+    @classmethod
+    def write_files(cls, name, select, files=FILES, rows=ROWS_PER_FILE):
+        """Writes the rows of `select`, which reads the row number `i`, to one parquet file per range of i."""
+        (cls.dir / name).mkdir()
+        cls.cluster.coordinator.execute("SET duckskein_execution = 'off';")
+        for f in range(files):
+            cls.cluster.coordinator.execute(
+                f"COPY (SELECT {select} FROM range({f * rows}, {(f + 1) * rows}) r(i)) "
+                f"TO '{cls.dir}/{name}/{f}.parquet' (FORMAT parquet);"
+            )
+        return f"'{cls.dir}/{name}/*.parquet'"
+
+    def assert_distributed(self, sql):
+        self.cluster.coordinator.execute("SET duckskein_execution = 'force';")
+        output = self.cluster.coordinator.print(f"EXPLAIN (FORMAT duckskein_json) {sql}")
+        snapshot, _ = json.JSONDecoder().raw_decode(output[output.index("{") :])
+        self.assertNotEqual(snapshot["decision"], "LOCAL", sql)
+
+    def assert_same_as_local(self, sql):
+        self.assertEqual(self.cluster.execute(sql, "force"), self.cluster.execute(sql, "off"), sql)
+
+
+class CommonQueries(ArtifactTest):
+    """Statements any user runs in the first minutes."""
+
+    @classmethod
+    def write_data(cls):
+        cls.fact = cls.write_files(
+            "fact",
+            "i AS id, i % 97 AS k, i % 5 AS g, (i * 7 % 1000)::DECIMAL(12, 2) AS d, 's' || i % 1000 AS s, "
+            "CASE WHEN i % 11 = 0 THEN NULL ELSE i % 13 END AS n",
+        )
+        cls.dim = cls.write_files("dim", "i AS k, 'name' || i AS name", rows=20)
+
+    def test_distributed_results_match_local(self):
+        queries = [
+            "SELECT count(*) FROM {fact}",
+            "SELECT count(*) FROM {fact} WHERE id < 1000",
+            "SELECT count(n), sum(n), min(n), max(n) FROM {fact}",
+            "SELECT count(DISTINCT s) FROM {fact}",
+            "SELECT sum(id + 1) FROM {fact}",
+            "SELECT avg(d), avg(id) FROM {fact}",
+            "SELECT count(*) FROM {fact} WHERE s LIKE '%99'",
+            "SELECT count(*) FROM {fact} WHERE id BETWEEN 10 AND 70000",
+            "SELECT count(*) FILTER (WHERE n IS NULL) FROM {fact}",
+            "SELECT g, count(*), sum(d), avg(d) FROM {fact} GROUP BY g ORDER BY g",
+            "SELECT count(*) FROM {fact} f JOIN {dim} USING (k)",
+            "SELECT name, count(*) c FROM {fact} f JOIN {dim} USING (k) GROUP BY name ORDER BY c DESC, name LIMIT 5",
+            "SELECT count(*) FROM {fact} WHERE d > (SELECT avg(d) FROM {fact})",
+            "SELECT count(*) FROM {fact} WHERE k NOT IN (SELECT k FROM {dim} WHERE k < 50)",
+            "SELECT g, k, count(*) FROM {fact} GROUP BY ROLLUP (g, k) ORDER BY ALL LIMIT 20",
+            "SELECT id, sum(d) OVER (PARTITION BY k ORDER BY id) FROM {fact} ORDER BY id LIMIT 50",
+        ]
+        for template in queries:
+            sql = template.format(fact=self.fact, dim=self.dim) + ";"
+            with self.subTest(sql=template):
+                self.assert_distributed(sql)
+                self.assert_same_as_local(sql)
+
+    def test_prepared_statement(self):
+        self.cluster.coordinator.execute(f"PREPARE p AS SELECT count(*) FROM {self.fact} WHERE id < $1;")
+        for bound in (10, 1000, 100000):
+            self.assertEqual(self.cluster.execute(f"EXECUTE p({bound});", "force"), [(str(bound),)])
+
+
+if __name__ == "__main__":
+    os.chdir(Path(__file__).parent)
+    unittest.main()

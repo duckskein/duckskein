@@ -186,7 +186,7 @@ jobs:
             -DCMAKE_CXX_COMPILER=clang++ \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
-            -DEXTENSION_STATIC_BUILD=1 \
+            -DEXTENSION_STATIC_BUILD=0 \
             -DDUCKDB_EXTENSION_CONFIGS="$PWD/extension_config.cmake" \
             -DDUCKSKEIN_BUILD_CPP_TESTS=ON \
             -DDUCKSKEIN_ENABLE_COVERAGE=ON \
@@ -256,7 +256,7 @@ jobs:
                             f"({report.get('covered_lines', 0)}/{report.get('total_lines', 0)} lines)\n")
           PY
 
-      - name: Build Release loadable extension & run sqllogictest
+      - name: Build Release loadable extension & run sqllogictest and artifact tests
         env:
           CC: clang
           CXX: clang++
@@ -264,6 +264,7 @@ jobs:
         run: |
           make release
           make test
+          make test_artifact
 
   macos-build-and-test:
     name: macOS ARM64 (AppleClang, Tests, Release)
@@ -307,7 +308,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
-            -DEXTENSION_STATIC_BUILD=1 \
+            -DEXTENSION_STATIC_BUILD=0 \
             -DDUCKDB_EXTENSION_CONFIGS="$PWD/extension_config.cmake" \
             -DDUCKSKEIN_BUILD_CPP_TESTS=ON \
             -DENABLE_UNITTEST_CPP_TESTS=FALSE
@@ -330,9 +331,10 @@ jobs:
             "${BIN_DIR}/duckskein_tpcds_test"
           fi
 
-      - name: Build Release loadable extension & run sqllogictest
+      - name: Build Release loadable extension & run sqllogictest and artifact tests
         env:
           EXT_RELEASE_FLAGS: "-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache"
         run: |
           make release
           make test
+          make test_artifact

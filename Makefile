@@ -4,5 +4,13 @@ EXT_NAME=duckskein
 EXT_CONFIG=${PROJ_DIR}extension_config.cmake
 DUCKDB_SRCDIR=${PROJ_DIR}third_party/duckdb
 GEN ?= ninja
+# The loadable binary resolves DuckDB symbols from the process that loads it. With its own static copy, functions and
+# types would exist twice, and plans that mix both cannot be serialized; the extension refuses to load that way.
+EXTENSION_STATIC_BUILD ?= 0
 
 include third_party/extension-ci-tools/makefiles/duckdb_extension.Makefile
+
+# Runs the loadable binary and the shell of the release build as a cluster of processes.
+.PHONY: test_artifact
+test_artifact:
+	python3 ${PROJ_DIR}test/artifact/test_artifact.py

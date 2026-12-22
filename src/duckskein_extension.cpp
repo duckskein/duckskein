@@ -2,6 +2,10 @@
 
 #include "duckskein_extension.hpp"
 
+#include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
+#include "duckdb/function/scalar/operator_functions.hpp"
+#include "duckdb/main/client_context.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
@@ -17,8 +21,7 @@ namespace duckdb {
 static void CheckCoreBuild(ExtensionLoader &loader) {
 	auto &core = duckskein::CorePatchSet::Get();
 	const auto missing_seams = core.MissingRequiredSeams();
-	// Query the host DatabaseInstance's pragma_version() table function so dynamically loaded extensions
-	// validate against the running host binary's SourceID rather than their own statically linked copy.
+	// Ask the running database for its source id: DuckDB::SourceID() is that of this binary if it links its own copy.
 	auto probe_con = Connection::CreateInternal(loader.GetDatabaseInstance());
 	auto res = probe_con.Query("SELECT source_id FROM pragma_version()");
 	if (!res || res->HasError() || res->RowCount() == 0 || res->ColumnCount() == 0) {
@@ -32,6 +35,15 @@ static void CheckCoreBuild(ExtensionLoader &loader) {
 	}
 	const string host_source_id = source_val.ToString();
 	duckskein::ValidateCoreBuild(core, host_source_id.c_str(), missing_seams);
+
+	auto &context = *probe_con.context;
+	context.RunFunctionInTransaction([&]() {
+		auto &entry = Catalog::GetSystemCatalog(context)
+		                  .GetEntry(context, CatalogType::SCALAR_FUNCTION_ENTRY, Identifier(DEFAULT_SCHEMA),
+		                            Identifier(CastFun::Name))
+		                  .Cast<ScalarFunctionCatalogEntry>();
+		duckskein::ValidateSharedCore(*entry.functions.functions[0]);
+	});
 }
 
 static void LoadInternal(ExtensionLoader &loader) {

@@ -15,6 +15,7 @@
 #include "duckdb/execution/physical_operator.hpp"
 #include "duckdb/execution/physical_plan_codec.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
+#include "duckdb/function/scalar/operator_functions.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/client_context_state.hpp"
 #include "duckdb/main/config.hpp"
@@ -293,6 +294,14 @@ TEST_CASE("CorePatchSet and ValidateCoreBuild enforce exact Core build and seam 
 		REQUIRE(StringUtil::Contains(raw, "NATIVE_PHYSICAL_PLAN_CODEC"));
 		REQUIRE(StringUtil::Contains(raw, "NATIVE_PHYSICAL_PLAN_START"));
 	}
+
+	// The cast function of another copy of DuckDB has other callbacks.
+	auto host_cast = CastFun::GetFunction();
+	REQUIRE_NOTHROW(ValidateSharedCore(host_cast));
+	host_cast.SetDeserializeCallback(nullptr);
+	ExpectThrowsWithSubstrings<InvalidInputException>(
+	    [&]() { ValidateSharedCore(host_cast); },
+	    {"DuckSkein UNSUPPORTED_DUCKDB_BUILD:", "[PRIVATE_DUCKDB_COPY]", "EXTENSION_STATIC_BUILD=0"});
 
 	// Extension load validates against the host DatabaseInstance's pragma_version() source_id.
 	DuckDB host_db(nullptr);

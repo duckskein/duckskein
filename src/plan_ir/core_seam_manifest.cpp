@@ -1,6 +1,7 @@
 #include "duckskein/core_seam_manifest.hpp"
 
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/function/scalar/operator_functions.hpp"
 #include "duckskein/core_seam_manifest_generated.hpp"
 #include "duckskein/error.hpp"
 
@@ -78,6 +79,14 @@ void ValidateCoreBuild(const CorePatchSet &core, const char *running_source_id,
 		                    StringUtil::Format("DuckDB %s lacks %llu required Core seam(s): %s", core.source_id,
 		                                       static_cast<uint64_t>(missing_required_seams.size()),
 		                                       StringUtil::Join(missing_required_seams, ", ")));
+	}
+}
+
+void ValidateSharedCore(const ScalarFunction &host_cast) {
+	if (host_cast.GetDeserializeCallback() != CastFun::GetFunction().GetDeserializeCallback()) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::UNSUPPORTED_DUCKDB_BUILD, "PRIVATE_DUCKDB_COPY",
+		                    "this duckskein binary links its own copy of DuckDB; build it with "
+		                    "EXTENSION_STATIC_BUILD=0, or link it statically into the DuckDB binary");
 	}
 }
 

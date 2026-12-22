@@ -58,15 +58,10 @@ set(DUCKSKEIN_INCLUDE_DIRS
 target_include_directories(${EXTENSION_NAME} PRIVATE ${DUCKSKEIN_INCLUDE_DIRS})
 target_include_directories(${LOADABLE_EXTENSION_NAME} PRIVATE ${DUCKSKEIN_INCLUDE_DIRS})
 
-if(TARGET duckdb_mbedtls)
-    target_link_libraries(${EXTENSION_NAME} duckdb_mbedtls)
-    target_link_libraries(${LOADABLE_EXTENSION_NAME} duckdb_mbedtls)
-endif()
-
-if(TARGET duckdb_yyjson)
-    target_link_libraries(${EXTENSION_NAME} duckdb_yyjson)
-    target_link_libraries(${LOADABLE_EXTENSION_NAME} duckdb_yyjson)
-endif()
+# DuckDB does not export the symbols of its bundled libraries, so the loadable binary needs its own copy of them. DuckDB
+# defines these targets after it processes extensions, so a TARGET check here would always be false.
+target_link_libraries(${EXTENSION_NAME} duckdb_mbedtls duckdb_yyjson)
+target_link_libraries(${LOADABLE_EXTENSION_NAME} duckdb_mbedtls duckdb_yyjson)
 
 if(OpenSSL_FOUND)
     message(STATUS "duckskein: enabling OpenSSL mTLS transport (${OPENSSL_VERSION})")
