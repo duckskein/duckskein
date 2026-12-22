@@ -38,7 +38,6 @@ set(EXTENSION_SOURCES
     src/provider/write_coordinator.cpp
     src/provider/parallel_writer.cpp
     src/exchange/native_chunk_exchange.cpp
-    src/runtime/query_runtime.cpp
     src/cluster/cluster_manager.cpp
     src/interface/explain_snapshot.cpp
     src/interface/sql_interface.cpp
@@ -92,7 +91,7 @@ if(DUCKSKEIN_BUILD_CPP_TESTS)
         test/duckskein/test_plan_ir_and_statistics.cpp
         test/duckskein/test_optimizer_filter_provider.cpp
         test/duckskein/test_hypergraph_join_order.cpp
-        test/duckskein/test_exchange_and_runtime.cpp
+        test/duckskein/test_exchange.cpp
         test/duckskein/test_cluster_and_interface.cpp
         test/cluster/test_network_and_rpc.cpp
         test/cluster/test_distributed_execution.cpp
