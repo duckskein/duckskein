@@ -581,6 +581,19 @@ void LoadDuckSkeinFull(DuckDB &db) {
 	}
 }
 
+// A distributed plan reads the start time of the transaction that it runs in.
+ParallelWriteCommitResult ExecuteWritePlan(Connection &con, const DistributedQueryPlan &plan,
+                                           shared_ptr<ParallelWriteCommitAdapter> adapter = nullptr,
+                                           uint64_t *bytes_exchanged = nullptr,
+                                           uint64_t *optimizer_invocations = nullptr) {
+	ParallelWriteCommitResult result;
+	con.context->RunFunctionInTransaction([&]() {
+		result = DistributedQueryCoordinator::ExecuteParallelWritePlan(*con.context, plan, std::move(adapter),
+		                                                               bytes_exchanged, optimizer_invocations);
+	});
+	return result;
+}
+
 unique_ptr<QueryResult> QueryOk(Connection &con, const string &sql) {
 	auto res = con.Query(sql);
 	INFO("SQL: " << sql);
@@ -1657,7 +1670,6 @@ TEST_CASE("Worker RPC StartStageRequest and StartStageResponse wire codec handle
 		req.output_routing.write_compression = "zstd";
 		req.output_routing.write_row_group_size = 65536ULL;
 		req.output_routing.write_empty_file = false;
-		req.force_saturation = true;
 
 		const auto encoded = EncodeStartStageRequest(req);
 		const auto decoded = DecodeStartStageRequest(encoded);
@@ -2022,9 +2034,7 @@ TEST_CASE("Real 3-worker multi-process parallel Parquet writes, SHARED_SPOOL, fa
 
 		// Invalid plan rejections in ExecuteParallelWritePlan.
 		DistributedQueryPlan invalid_plan;
-		ExpectThrowsContaining(
-		    [&]() { (void)DistributedQueryCoordinator::ExecuteParallelWritePlan(*con.context, invalid_plan); },
-		    "INVALID_PARALLEL_WRITE_PLAN");
+		ExpectThrowsContaining([&]() { (void)ExecuteWritePlan(con, invalid_plan); }, "INVALID_PARALLEL_WRITE_PLAN");
 
 		DistributedQueryPlan bad_stage_plan;
 		bad_stage_plan.is_parallel_write = true;
@@ -2035,9 +2045,7 @@ TEST_CASE("Real 3-worker multi-process parallel Parquet writes, SHARED_SPOOL, fa
 		bad_stage_plan.stages[0].worker_count = 1;
 		bad_stage_plan.stages[0].output_routing.kind = StageOutputRoutingKind::GATHER;
 		bad_stage_plan.parallel_write_stage_id = 0;
-		ExpectThrowsContaining(
-		    [&]() { (void)DistributedQueryCoordinator::ExecuteParallelWritePlan(*con.context, bad_stage_plan); },
-		    "INVALID_PARALLEL_WRITE_STAGE");
+		ExpectThrowsContaining([&]() { (void)ExecuteWritePlan(con, bad_stage_plan); }, "INVALID_PARALLEL_WRITE_STAGE");
 
 		const string warehouse_dir = (tmp.dir / "lakehouse_warehouse").string();
 		const string warehouse_data_dir = warehouse_dir + "/data";
@@ -2082,8 +2090,7 @@ TEST_CASE("Real 3-worker multi-process parallel Parquet writes, SHARED_SPOOL, fa
 		auto plan_v1 = make_lh_plan("q_lh_v1");
 		uint64_t bytes_exchanged = 0;
 		uint64_t worker_opt_invocations = 99;
-		const auto res_v1 = DistributedQueryCoordinator::ExecuteParallelWritePlan(
-		    *con.context, *plan_v1, lh_adapter, &bytes_exchanged, &worker_opt_invocations);
+		const auto res_v1 = ExecuteWritePlan(con, *plan_v1, lh_adapter, &bytes_exchanged, &worker_opt_invocations);
 		REQUIRE(res_v1.outcome == WriteOutcomeState::COMMITTED);
 		REQUIRE(res_v1.committed_version == 1);
 		REQUIRE(res_v1.affected_rows == 12);
@@ -2114,11 +2121,8 @@ TEST_CASE("Real 3-worker multi-process parallel Parquet writes, SHARED_SPOOL, fa
 		const idx_t files_before_post_unk = CountRegularFilesRecursive(fs, warehouse_data_dir);
 		lh_adapter->SetNextCommitFaultMode(LakehouseCommitFaultMode::POST_COMMIT_TIMEOUT_UNKNOWN);
 		auto plan_post_unk = make_lh_plan("q_lh_post_unk");
-		ExpectThrowsContaining(
-		    [&]() {
-			    (void)DistributedQueryCoordinator::ExecuteParallelWritePlan(*con.context, *plan_post_unk, lh_adapter);
-		    },
-		    "DuckSkein COMMIT_STATE_UNKNOWN:");
+		ExpectThrowsContaining([&]() { (void)ExecuteWritePlan(con, *plan_post_unk, lh_adapter); },
+		                       "DuckSkein COMMIT_STATE_UNKNOWN:");
 
 		REQUIRE(CountRegularFilesRecursive(fs, warehouse_data_dir) == files_before_post_unk + 3);
 		REQUIRE(lh_adapter->CurrentVersion() == 2);
@@ -2145,11 +2149,8 @@ TEST_CASE("Real 3-worker multi-process parallel Parquet writes, SHARED_SPOOL, fa
 		const idx_t files_before_pre_unk = CountRegularFilesRecursive(fs, warehouse_data_dir);
 		lh_adapter->SetNextCommitFaultMode(LakehouseCommitFaultMode::PRE_COMMIT_TIMEOUT_UNKNOWN);
 		auto plan_pre_unk = make_lh_plan("q_lh_pre_unk");
-		ExpectThrowsContaining(
-		    [&]() {
-			    (void)DistributedQueryCoordinator::ExecuteParallelWritePlan(*con.context, *plan_pre_unk, lh_adapter);
-		    },
-		    "DuckSkein COMMIT_STATE_UNKNOWN:");
+		ExpectThrowsContaining([&]() { (void)ExecuteWritePlan(con, *plan_pre_unk, lh_adapter); },
+		                       "DuckSkein COMMIT_STATE_UNKNOWN:");
 
 		REQUIRE(CountRegularFilesRecursive(fs, warehouse_data_dir) == files_before_pre_unk + 3);
 		REQUIRE(lh_adapter->CurrentVersion() == 2);
@@ -2169,9 +2170,7 @@ TEST_CASE("Real 3-worker multi-process parallel Parquet writes, SHARED_SPOOL, fa
 		const idx_t files_before_occ = CountRegularFilesRecursive(fs, warehouse_data_dir);
 		lh_adapter->SetExpectedBaseVersion(0); // Current version is 2.
 		auto plan_occ = make_lh_plan("q_lh_occ");
-		ExpectThrowsContaining(
-		    [&]() { (void)DistributedQueryCoordinator::ExecuteParallelWritePlan(*con.context, *plan_occ, lh_adapter); },
-		    "OCC_VERSION_CONFLICT");
+		ExpectThrowsContaining([&]() { (void)ExecuteWritePlan(con, *plan_occ, lh_adapter); }, "OCC_VERSION_CONFLICT");
 
 		REQUIRE(CountRegularFilesRecursive(fs, warehouse_data_dir) == files_before_occ);
 		REQUIRE(lh_adapter->CurrentVersion() == 2);
@@ -3105,11 +3104,7 @@ TEST_CASE("Cluster Level-3 regressions: COPY option decline, remote hub cleanup,
 
 		auto spy_adapter = make_shared_ptr<UnknownCommitSpyAdapter>(
 		    make_shared_ptr<DirectoryParquetCommitAdapter>(CopyOverwriteMode::COPY_OVERWRITE));
-		ExpectThrowsContaining(
-		    [&]() {
-			    (void)DistributedQueryCoordinator::ExecuteParallelWritePlan(*con.context, *unk_plan, spy_adapter);
-		    },
-		    "COMMIT_STATE_UNKNOWN");
+		ExpectThrowsContaining([&]() { (void)ExecuteWritePlan(con, *unk_plan, spy_adapter); }, "COMMIT_STATE_UNKNOWN");
 		REQUIRE(!spy_adapter->abort_called.load(std::memory_order_acquire));
 		REQUIRE(!spy_adapter->last_staging_dir.empty());
 		REQUIRE(CountRegularFilesRecursive(fs, spy_adapter->last_staging_dir) == 2);
@@ -3277,9 +3272,7 @@ TEST_CASE("Cluster Level-3 regressions: COPY option decline, remote hub cleanup,
 		    direct_frozen, wsettings);
 		REQUIRE(direct_plan != nullptr);
 		coord_hub->CancelQuery(direct_plan->query_id, "cancelled before direct launch");
-		ExpectThrowsContaining(
-		    [&]() { (void)DistributedQueryCoordinator::ExecuteParallelWritePlan(*con.context, *direct_plan); },
-		    "QUERY_CANCELLED");
+		ExpectThrowsContaining([&]() { (void)ExecuteWritePlan(con, *direct_plan); }, "QUERY_CANCELLED");
 		REQUIRE(CountParquetFilesTopLevel(out_pre_direct) == 0);
 		REQUIRE(CountRegularFilesRecursive(fs, out_pre_direct + "/.duckskein_staging") == 0);
 		assert_hubs_clean();
@@ -3295,9 +3288,7 @@ TEST_CASE("Cluster Level-3 regressions: COPY option decline, remote hub cleanup,
 		REQUIRE(spool_plan != nullptr);
 		REQUIRE(spool_plan->use_shared_spool);
 		coord_hub->CancelQuery(spool_plan->query_id, "cancelled before SHARED_SPOOL wave");
-		ExpectThrowsContaining(
-		    [&]() { (void)DistributedQueryCoordinator::ExecuteParallelWritePlan(*con.context, *spool_plan); },
-		    "QUERY_CANCELLED");
+		ExpectThrowsContaining([&]() { (void)ExecuteWritePlan(con, *spool_plan); }, "QUERY_CANCELLED");
 		REQUIRE(CountParquetFilesTopLevel(out_pre_spool) == 0);
 		REQUIRE(CountRegularFilesRecursive(fs, out_pre_spool + "/.duckskein_staging") == 0);
 		REQUIRE(CountRegularFilesRecursive(fs, spool_dir.string()) == 0);

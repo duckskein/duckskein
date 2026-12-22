@@ -485,7 +485,7 @@ TEST_CASE("Worker RPC binary wire codecs round-trip and reject malformed inputs"
 			req.output_routing.target_endpoints = {"127.0.0.1:7400", "[::1]:7401"};
 			req.output_routing.spool_uri = "/tmp/duckskein_spool";
 			req.output_routing.compress_chunks = true;
-			req.force_saturation = false;
+			req.transaction_start = timestamp_t(-1234567890123);
 			req.build_filters = {BuildRuntimeFilterSpec {101, 0, 0, 0, 256, 512},
 			                     BuildRuntimeFilterSpec {102, 2, 1, 65536, 2048, 1024}};
 			req.probe_filters = {ProbeRuntimeFilterSpec {101, 1, 2500, true, 0, 2, true},
@@ -505,7 +505,7 @@ TEST_CASE("Worker RPC binary wire codecs round-trip and reject malformed inputs"
 			REQUIRE(decoded.output_routing.target_endpoints == req.output_routing.target_endpoints);
 			REQUIRE(decoded.output_routing.spool_uri == req.output_routing.spool_uri);
 			REQUIRE(decoded.output_routing.compress_chunks == req.output_routing.compress_chunks);
-			REQUIRE(decoded.force_saturation == req.force_saturation);
+			REQUIRE(decoded.transaction_start == req.transaction_start);
 			REQUIRE(decoded.build_filters.size() == 2);
 			REQUIRE(decoded.build_filters[0].filter_id == 101);
 			REQUIRE(decoded.build_filters[0].key_column_idx == 0);
@@ -586,31 +586,31 @@ TEST_CASE("Worker RPC binary wire codecs round-trip and reject malformed inputs"
 		ExpectThrowsContaining([&]() { (void)EncodeStartStageRequest(bad_build_kind); }, "CORRUPT_RPC_PAYLOAD");
 
 		// Craft oversized build_filters & probe_filters counts on wire.
-		// Offset to build_filters count on empty_req: 33 + 4 (target_endpoints) + 4 (spool_uri) + 1 + 1 = 43.
+		// Offset to build_filters count on empty_req: 33 + 4 (target_endpoints) + 4 (spool_uri) + 1 + 8 = 50.
 		auto crafted_build_cnt = EncodeStartStageRequest(empty_req);
-		WriteLeU32(crafted_build_cnt.data() + 43, 1025U);
+		WriteLeU32(crafted_build_cnt.data() + 50, 1025U);
 		ExpectThrowsContaining([&]() { (void)DecodeStartStageRequest(crafted_build_cnt); }, "RPC_FIELD_TOO_LARGE");
 
 		auto crafted_build_trunc = EncodeStartStageRequest(empty_req);
-		WriteLeU32(crafted_build_trunc.data() + 43, 2U);
+		WriteLeU32(crafted_build_trunc.data() + 50, 2U);
 		ExpectThrowsContaining([&]() { (void)DecodeStartStageRequest(crafted_build_trunc); }, "TRUNCATED_RPC_PAYLOAD");
 
-		// Offset to probe_filters count on empty_req: 43 + 4 = 47.
+		// Offset to probe_filters count on empty_req: 50 + 4 = 54.
 		auto crafted_probe_cnt = EncodeStartStageRequest(empty_req);
-		WriteLeU32(crafted_probe_cnt.data() + 47, 1025U);
+		WriteLeU32(crafted_probe_cnt.data() + 54, 1025U);
 		ExpectThrowsContaining([&]() { (void)DecodeStartStageRequest(crafted_probe_cnt); }, "RPC_FIELD_TOO_LARGE");
 
 		auto crafted_probe_trunc = EncodeStartStageRequest(empty_req);
-		WriteLeU32(crafted_probe_trunc.data() + 47, 2U);
+		WriteLeU32(crafted_probe_trunc.data() + 54, 2U);
 		ExpectThrowsContaining([&]() { (void)DecodeStartStageRequest(crafted_probe_trunc); }, "TRUNCATED_RPC_PAYLOAD");
 
 		// Mutate filter_kind byte of build_filters[0] on wire.
 		StartStageRequest one_build_filter;
 		one_build_filter.build_filters.push_back(BuildRuntimeFilterSpec {7, 1, 1, 100});
 		auto bad_wire_build_kind = EncodeStartStageRequest(one_build_filter);
-		// Offset to build_filters[0].filter_kind: 43 + 4 (count) + 4 (filter_id) + 4 (key_col) = 55.
-		REQUIRE(bad_wire_build_kind.size() > 55);
-		bad_wire_build_kind[55] = 7;
+		// Offset to build_filters[0].filter_kind: 50 + 4 (count) + 4 (filter_id) + 4 (key_col) = 62.
+		REQUIRE(bad_wire_build_kind.size() > 62);
+		bad_wire_build_kind[62] = 7;
 		ExpectThrowsContaining([&]() { (void)DecodeStartStageRequest(bad_wire_build_kind); }, "CORRUPT_RPC_PAYLOAD");
 
 		// Invalid target_scan_ordinal (< -1) rejected on both encode and decode.
@@ -621,8 +621,8 @@ TEST_CASE("Worker RPC binary wire codecs round-trip and reject malformed inputs"
 		StartStageRequest valid_probe_req;
 		valid_probe_req.probe_filters.push_back(ProbeRuntimeFilterSpec {1, 0, 1000, true, 0, 0, true});
 		auto bad_wire_ordinal = EncodeStartStageRequest(valid_probe_req);
-		// Offset to probe_filters[0].target_scan_ordinal: 43 + 4 (build_cnt) + 4 (probe_cnt) + 4 + 4 + 4 + 1 = 64.
-		WriteLeU32(bad_wire_ordinal.data() + 64, static_cast<uint32_t>(static_cast<int32_t>(-5)));
+		// Offset to probe_filters[0].target_scan_ordinal: 50 + 4 (build_cnt) + 4 (probe_cnt) + 4 + 4 + 4 + 1 = 71.
+		WriteLeU32(bad_wire_ordinal.data() + 71, static_cast<uint32_t>(static_cast<int32_t>(-5)));
 		ExpectThrowsContaining([&]() { (void)DecodeStartStageRequest(bad_wire_ordinal); }, "CORRUPT_RPC_PAYLOAD");
 	}
 
@@ -1487,7 +1487,6 @@ TEST_CASE("WorkerRpcServer, WorkerRpcClient, and PersistentExchangeSender over T
 		stage_req.output_routing.hash_key_columns = {0, 1};
 		stage_req.output_routing.target_endpoints = {ep.canonical};
 		stage_req.output_routing.compress_chunks = true;
-		stage_req.force_saturation = true;
 		stage_req.build_filters.push_back(BuildRuntimeFilterSpec {77, 0, 1, 1024});
 		stage_req.probe_filters.push_back(ProbeRuntimeFilterSpec {88, 1, 3000});
 

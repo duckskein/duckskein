@@ -74,6 +74,7 @@
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
 #include "duckdb/storage/object_cache.hpp"
+#include "duckdb/transaction/meta_transaction.hpp"
 #include "duckskein/core_seam_manifest.hpp"
 #include "duckskein/error.hpp"
 #include "duckskein/exchange/native_chunk_exchange.hpp"
@@ -3712,6 +3713,7 @@ public:
 	      write_staging_dir(std::move(write_staging_dir_p)), write_request_id(std::move(write_request_id_p)),
 	      local_profile(ExecutionProfile::CurrentLocal()),
 	      session_semantics(SessionSemanticsManifest::CaptureFromContext(context_p)),
+	      transaction_start(MetaTransaction::Get(context_p).start_timestamp),
 	      query_deadline(std::chrono::steady_clock::now() +
 	                     SafeChronoMilliseconds(plan_p.frozen_settings.max_query_duration_ms)),
 	      worker_stats(plan_p.workers.size()), stage_rows(plan_p.stages.size(), 0),
@@ -4179,7 +4181,7 @@ private:
 			req.output_routing.write_staging_dir = write_staging_dir;
 			req.output_routing.write_request_id = write_request_id;
 		}
-		req.force_saturation = true;
+		req.transaction_start = transaction_start;
 		req.build_filters = stage.build_filters;
 		req.probe_filters = stage.probe_filters;
 		for (auto &ep : req.output_routing.target_endpoints) {
@@ -4383,6 +4385,7 @@ private:
 	string write_request_id;
 	ExecutionProfile local_profile;
 	SessionSemanticsManifest session_semantics;
+	timestamp_t transaction_start;
 	std::chrono::steady_clock::time_point query_deadline;
 
 	std::atomic<bool> cancel_dispatched {false};
@@ -4513,6 +4516,10 @@ public:
 				start_req.metadata.collector_mode = PhysicalPlanCollectorMode::CUSTOM_COLLECTOR;
 				start_req.metadata.custom_collector_factory = PhysicalResultCollector::GetResultCollector;
 				start_req.retain_result = false;
+				start_req.configure_context = [transaction_start =
+				                                   MetaTransaction::Get(context).start_timestamp](ClientContext &ctx) {
+					MetaTransaction::Get(ctx).start_timestamp = transaction_start;
+				};
 				const auto *plan_ptr = &plan;
 				start_req.plan_factory = [plan_ptr](ClientContext &ctx) {
 					ConstBytesReadStream stream(plan_ptr->coordinator_root_plan_bytes.data(),
@@ -5559,9 +5566,10 @@ StartStageResponse DistributedQueryCoordinator::ExecuteStageTaskOnWorker(Databas
 		PhysicalPlanStartRequest start_req;
 		start_req.metadata = envelope.plan_metadata;
 		start_req.retain_result = false;
-		start_req.configure_context = [force_sat = request.force_saturation](ClientContext &ctx) {
-			const string mode_str = force_sat ? "FORCE_SATURATION" : "RESPECT_PARALLELISM";
-			ctx.config.user_settings.SetUserSetting(PipelineDependencyModeSetting::SettingIndex, Value(mode_str));
+		start_req.configure_context = [transaction_start = request.transaction_start](ClientContext &ctx) {
+			ctx.config.user_settings.SetUserSetting(PipelineDependencyModeSetting::SettingIndex,
+			                                        Value("FORCE_SATURATION"));
+			MetaTransaction::Get(ctx).start_timestamp = transaction_start;
 		};
 		start_req.plan_factory = [&envelope, &active_probe_filters, &input_channels](ClientContext &ctx) {
 			auto restored = PlanEnvelopeCodec::RestoreAndVerifyPhysicalPlan(ctx, envelope);

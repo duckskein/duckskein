@@ -44,6 +44,7 @@
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/planner.hpp"
+#include "duckdb/transaction/meta_transaction.hpp"
 #include "duckskein/cluster/cluster_manager.hpp"
 #include "duckskein/exchange/native_chunk_exchange.hpp"
 #include "duckskein/execution/distributed_executor.hpp"
@@ -136,6 +137,23 @@ void LoadDuckSkeinFull(DuckDB &db) {
 		Connection con(db);
 		(void)con.Query("LOAD parquet");
 	}
+}
+
+// The start time of the statement, as the functions that depend on it read it.
+void StatementStart(DataChunk &args, ExpressionState &state, Vector &result) {
+	result.Reference(Value::TIMESTAMP(MetaTransaction::Get(state.GetContext()).start_timestamp), count_t(args.size()));
+}
+
+// A distributed plan reads the start time of the transaction that it runs in.
+vector<unique_ptr<DataChunk>> ExecutePlan(Connection &con, const DistributedQueryPlan &plan, const string &endpoint,
+                                          uint64_t *bytes_exchanged = nullptr,
+                                          uint64_t *optimizer_invocations = nullptr) {
+	vector<unique_ptr<DataChunk>> chunks;
+	con.context->RunFunctionInTransaction([&]() {
+		chunks = DistributedQueryCoordinator::ExecuteDistributedPlan(*con.context, plan, endpoint, bytes_exchanged,
+		                                                             optimizer_invocations);
+	});
+	return chunks;
 }
 
 unique_ptr<QueryResult> QueryOk(Connection &con, const string &sql) {
@@ -1264,8 +1282,7 @@ TEST_CASE("End-to-end 3-worker real TCP distributed execution, SHARED_SPOOL, EXP
 
 		uint64_t total_bytes = 0;
 		uint64_t worker_opt_invocations = 999;
-		auto chunks = DistributedQueryCoordinator::ExecuteDistributedPlan(*coord_con.context, *dist_plan, "",
-		                                                                  &total_bytes, &worker_opt_invocations);
+		auto chunks = ExecutePlan(coord_con, *dist_plan, "", &total_bytes, &worker_opt_invocations);
 		REQUIRE(total_bytes > 0);
 		REQUIRE(worker_opt_invocations == 0);
 
@@ -3295,9 +3312,7 @@ TEST_CASE("PhysicalPlanFragmenter and DistributedQueryCoordinator edge-case and 
 	{
 		// Empty plan rejected with EMPTY_DISTRIBUTED_PLAN.
 		DistributedQueryPlan empty_plan;
-		ExpectThrowsContaining(
-		    [&]() { (void)DistributedQueryCoordinator::ExecuteDistributedPlan(*con.context, empty_plan, ""); },
-		    "EMPTY_DISTRIBUTED_PLAN");
+		ExpectThrowsContaining([&]() { (void)ExecutePlan(con, empty_plan, ""); }, "EMPTY_DISTRIBUTED_PLAN");
 
 		// SHARED_SPOOL stage dependency cycle rejected with STAGE_DEPENDENCY_CYCLE.
 		DistributedQueryPlan cyclic_plan;
@@ -3324,9 +3339,7 @@ TEST_CASE("PhysicalPlanFragmenter and DistributedQueryCoordinator edge-case and 
 		ex1.producer_stage_id = 1;
 		ex1.consumer_stage_id = 0;
 		cyclic_plan.exchanges = {ex0, ex1};
-		ExpectThrowsContaining(
-		    [&]() { (void)DistributedQueryCoordinator::ExecuteDistributedPlan(*con.context, cyclic_plan, ""); },
-		    "STAGE_DEPENDENCY_CYCLE");
+		ExpectThrowsContaining([&]() { (void)ExecutePlan(con, cyclic_plan, ""); }, "STAGE_DEPENDENCY_CYCLE");
 
 		// Build a valid SHARED_SPOOL plan for runtime-filter NOT_READY / DISABLED / unknown-id / out-of-range tests
 		// and truncated coordinator_root_plan_bytes deserialization error (BytesReadStream L135 + L4173).
@@ -3379,7 +3392,7 @@ TEST_CASE("PhysicalPlanFragmenter and DistributedQueryCoordinator edge-case and 
 		bf_unknown.key_column_idx = 0;
 		spool_plan->stages[0].build_filters.push_back(bf_unknown);
 
-		auto rf_chunks = DistributedQueryCoordinator::ExecuteDistributedPlan(*con.context, *spool_plan, "");
+		auto rf_chunks = ExecutePlan(con, *spool_plan, "");
 		idx_t rf_rows = 0;
 		for (const auto &c : rf_chunks) {
 			rf_rows += c->size();
@@ -3408,9 +3421,7 @@ TEST_CASE("PhysicalPlanFragmenter and DistributedQueryCoordinator edge-case and 
 		trunc_plan.has_coordinator_root_plan = true;
 		trunc_plan.coordinator_root_plan_bytes = {0x64};
 		trunc_plan.coordinator_root_metadata = spool_plan->stages[0].metadata;
-		ExpectThrowsContaining(
-		    [&]() { (void)DistributedQueryCoordinator::ExecuteDistributedPlan(*con.context, trunc_plan, ""); },
-		    "not enough data in buffer");
+		ExpectThrowsContaining([&]() { (void)ExecutePlan(con, trunc_plan, ""); }, "not enough data in buffer");
 
 		// Missing root gather exchange channel in DIRECT_STREAM mode throws MISSING_ROOT_GATHER_CHANNEL.
 		auto direct_phys = build_phys_plan("SELECT e_id FROM u_fact WHERE e_id <= 5");
@@ -3425,9 +3436,7 @@ TEST_CASE("PhysicalPlanFragmenter and DistributedQueryCoordinator edge-case and 
 		missing_ch_plan.stages[0].is_coordinator_root = true;
 		missing_ch_plan.has_coordinator_root_plan = false;
 		missing_ch_plan.root_gather_exchange_id = 999;
-		ExpectThrowsContaining(
-		    [&]() { (void)DistributedQueryCoordinator::ExecuteDistributedPlan(*con.context, missing_ch_plan, ""); },
-		    "MISSING_ROOT_GATHER_CHANNEL");
+		ExpectThrowsContaining([&]() { (void)ExecutePlan(con, missing_ch_plan, ""); }, "MISSING_ROOT_GATHER_CHANNEL");
 
 		// A Worker fails after the plan of the Coordinator has already returned its rows.
 		auto scalar_phys = build_phys_plan("SELECT 42 AS v");
@@ -3444,9 +3453,8 @@ TEST_CASE("PhysicalPlanFragmenter and DistributedQueryCoordinator edge-case and 
 		worker_fail_plan.coordinator_root_metadata.types = {LogicalType::INTEGER};
 		worker_fail_plan.coordinator_root_metadata.names = {"v"};
 		worker_fail_plan.stages[0].per_worker_pipeline_digests[0] = string(64, '0');
-		ExpectThrowsContaining(
-		    [&]() { (void)DistributedQueryCoordinator::ExecuteDistributedPlan(*con.context, worker_fail_plan, ""); },
-		    "PIPELINE_GRAPH_DIGEST_MISMATCH");
+		ExpectThrowsContaining([&]() { (void)ExecutePlan(con, worker_fail_plan, ""); },
+		                       "PIPELINE_GRAPH_DIGEST_MISMATCH");
 
 		// ExecuteStageTaskOnWorker: MISSING_TARGET_ENDPOINTS, unreachable notify_downstream_error catch, and
 		// ProbeRuntimeFilterSpec DISABLED / out-of-range target_scan_ordinal handling.
@@ -4967,7 +4975,7 @@ TEST_CASE("Module 5 deep review hardening regressions (M5-1 through M5-11)",
 			});
 			REQUIRE(gather_plan != nullptr);
 			REQUIRE(!gather_plan->has_coordinator_root_plan);
-			auto chunks = DistributedQueryCoordinator::ExecuteDistributedPlan(*con.context, *gather_plan, ep0);
+			auto chunks = ExecutePlan(con, *gather_plan, ep0);
 			idx_t rows = 0;
 			for (const auto &ch : chunks) {
 				rows += ch->size();
@@ -4983,9 +4991,8 @@ TEST_CASE("Module 5 deep review hardening regressions (M5-1 through M5-11)",
 				st.output_routing.spool_uri = abs_spool;
 			}
 			bad_spool_plan.root_gather_exchange_id = 9999;
-			ExpectThrowsContaining(
-			    [&]() { (void)DistributedQueryCoordinator::ExecuteDistributedPlan(*con.context, bad_spool_plan, ep0); },
-			    "MISSING_ROOT_GATHER_EXCHANGE");
+			ExpectThrowsContaining([&]() { (void)ExecutePlan(con, bad_spool_plan, ep0); },
+			                       "MISSING_ROOT_GATHER_EXCHANGE");
 
 			// Interrupted caller ClientContext mid-stream via Submit() triggers InterruptException teardown cleanly.
 			QueryOk(con, "SET duckskein_execution = 'force'");
@@ -5176,7 +5183,7 @@ TEST_CASE("PR6: Live worker_max_active_queries limit, max_query_duration timeout
 			                                                      sel.available_workers[p].worker_session_id);
 			REQUIRE(dec.expected_pipeline_graph_digest == dplan->stages[0].per_worker_sealed_pipeline_digests[p]);
 		}
-		auto chunks = DistributedQueryCoordinator::ExecuteDistributedPlan(*con.context, *dplan, "");
+		auto chunks = ExecutePlan(con, *dplan, "");
 		idx_t total_rows = 0;
 		for (const auto &ch : chunks) {
 			total_rows += ch->size();
@@ -5255,11 +5262,7 @@ TEST_CASE("PR6: Live worker_max_active_queries limit, max_query_duration timeout
 		});
 		REQUIRE(direct_timeout_plan != nullptr);
 		direct_timeout_plan->frozen_settings.max_query_duration_ms = 0;
-		ExpectThrowsContaining(
-		    [&]() {
-			    (void)DistributedQueryCoordinator::ExecuteDistributedPlan(*con.context, *direct_timeout_plan, "");
-		    },
-		    "QUERY_TIMEOUT");
+		ExpectThrowsContaining([&]() { (void)ExecutePlan(con, *direct_timeout_plan, ""); }, "QUERY_TIMEOUT");
 
 		QueryOk(con, "SET duckskein_exchange_spool_uri = '" + EscapeSqlPath(spool_dir) + "'");
 		QueryOk(con, "SET duckskein_exchange_mode = 'object_store'");
@@ -5273,9 +5276,7 @@ TEST_CASE("PR6: Live worker_max_active_queries limit, max_query_duration timeout
 		});
 		REQUIRE(spool_timeout_plan != nullptr);
 		spool_timeout_plan->frozen_settings.max_query_duration_ms = 0;
-		ExpectThrowsContaining(
-		    [&]() { (void)DistributedQueryCoordinator::ExecuteDistributedPlan(*con.context, *spool_timeout_plan, ""); },
-		    "QUERY_TIMEOUT");
+		ExpectThrowsContaining([&]() { (void)ExecutePlan(con, *spool_timeout_plan, ""); }, "QUERY_TIMEOUT");
 		QueryOk(con, "SET duckskein_exchange_mode = 'direct'");
 
 		REQUIRE(QueryExchangeHub::Get(*coord_db.instance)->ActiveChannelCount() == 0);

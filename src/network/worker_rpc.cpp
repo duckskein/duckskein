@@ -769,7 +769,7 @@ vector<data_t> EncodeStartStageRequest(const StartStageRequest &req) {
 	w.WriteStringVector(req.output_routing.target_endpoints);
 	w.WriteString(req.output_routing.spool_uri);
 	w.WriteBool(req.output_routing.compress_chunks);
-	w.WriteBool(req.force_saturation);
+	w.WriteU64(static_cast<uint64_t>(req.transaction_start.value));
 
 	CheckWireLimit(req.build_filters.size(), MAX_RUNTIME_FILTERS_PER_STAGE, "build_filters");
 	w.WriteU32(static_cast<uint32_t>(req.build_filters.size()));
@@ -828,7 +828,7 @@ StartStageRequest DecodeStartStageRequest(const vector<data_t> &bytes) {
 	req.output_routing.target_endpoints = r.ReadStringVector();
 	req.output_routing.spool_uri = r.ReadString();
 	req.output_routing.compress_chunks = r.ReadBool();
-	req.force_saturation = r.ReadBool();
+	req.transaction_start = timestamp_t(static_cast<int64_t>(r.ReadU64()));
 
 	const uint32_t build_filter_count = r.ReadU32();
 	CheckWireLimit(build_filter_count, MAX_RUNTIME_FILTERS_PER_STAGE, "build_filters");

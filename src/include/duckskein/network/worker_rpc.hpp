@@ -3,6 +3,7 @@
 #include "duckdb/common/shared_ptr.hpp"
 #include "duckdb/common/string.hpp"
 #include "duckdb/common/typedefs.hpp"
+#include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/common/unique_ptr.hpp"
 #include "duckdb/common/unordered_map.hpp"
 #include "duckdb/common/vector.hpp"
@@ -160,7 +161,8 @@ struct StartStageRequest {
 	uint32_t worker_position = 0;
 	vector<data_t> plan_envelope_bytes;
 	StageOutputRouting output_routing;
-	bool force_saturation = true;
+	// When the transaction of the statement started, which is what now() and age() use
+	timestamp_t transaction_start;
 	vector<BuildRuntimeFilterSpec> build_filters;
 	vector<ProbeRuntimeFilterSpec> probe_filters;
 };
