@@ -28,6 +28,7 @@
 #include "duckdb/execution/operator/aggregate/physical_ungrouped_aggregate.hpp"
 #include "duckdb/execution/operator/aggregate/physical_window.hpp"
 #include "duckdb/execution/operator/filter/physical_filter.hpp"
+#include "duckdb/execution/operator/helper/physical_result_collector.hpp"
 #include "duckdb/execution/operator/join/join_filter_pushdown.hpp"
 #include "duckdb/execution/operator/join/physical_asof_join.hpp"
 #include "duckdb/execution/operator/join/physical_comparison_join.hpp"
@@ -4970,6 +4971,10 @@ public:
 
 				PhysicalPlanStartRequest start_req;
 				start_req.metadata = plan.coordinator_root_metadata;
+				// This plan produces the rows of the query, so it needs the collector that keeps the order the plan
+				// defines, chosen by the rules of a local query.
+				start_req.metadata.collector_mode = PhysicalPlanCollectorMode::CUSTOM_COLLECTOR;
+				start_req.metadata.custom_collector_factory = PhysicalResultCollector::GetResultCollector;
 				start_req.retain_result = false;
 				const auto *plan_ptr = &plan;
 				start_req.plan_factory = [plan_ptr](ClientContext &ctx) {

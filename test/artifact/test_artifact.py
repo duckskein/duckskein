@@ -99,6 +99,20 @@ class CommonQueries(ArtifactTest):
             self.assertEqual(self.cluster.execute(f"EXECUTE p({bound});", "force"), [(str(bound),)])
 
 
+class ResultOrder(ArtifactTest):
+    @classmethod
+    def write_data(cls):
+        cls.rows = cls.write_files("rows", "hash(i) % 1000000007 AS k, i", rows=500_000)
+
+    def test_order_by_returns_sorted_rows(self):
+        sql = f"SELECT k FROM {self.rows} ORDER BY k;"
+        self.assert_distributed(sql)
+        keys = [int(k) for (k,) in self.cluster.execute(sql, "force")]
+        self.assertEqual(len(keys), FILES * 500_000)
+        inversions = sum(a > b for a, b in zip(keys, keys[1:]))
+        self.assertEqual(inversions, 0)
+
+
 if __name__ == "__main__":
     os.chdir(Path(__file__).parent)
     unittest.main()
