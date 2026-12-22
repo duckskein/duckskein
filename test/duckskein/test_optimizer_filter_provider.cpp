@@ -1,7 +1,6 @@
 #include "catch.hpp"
 
 #include "duckskein/filter/runtime_filter.hpp"
-#include "duckskein/optimizer/distributed_optimizer.hpp"
 #include "duckskein/provider/parallel_writer.hpp"
 #include "duckskein/provider/write_coordinator.hpp"
 
@@ -14,7 +13,6 @@
 #include "duckdb/common/local_file_system.hpp"
 #include "duckdb/common/process_util.hpp"
 #include "duckdb/common/string_util.hpp"
-#include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/config.hpp"
@@ -22,13 +20,6 @@
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/valid_checker.hpp"
-#include "duckdb/optimizer/optimizer.hpp"
-#include "duckdb/parser/parser.hpp"
-#include "duckdb/planner/operator/logical_aggregate.hpp"
-#include "duckdb/planner/operator/logical_comparison_join.hpp"
-#include "duckdb/planner/operator/logical_order.hpp"
-#include "duckdb/planner/operator/logical_top_n.hpp"
-#include "duckdb/planner/planner.hpp"
 #include "duckdb/storage/storage_extension.hpp"
 #include "duckdb/transaction/duck_transaction_manager.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
@@ -57,45 +48,7 @@ void RequireQuerySuccess(const unique_ptr<QueryResult> &result) {
 	REQUIRE_FALSE(result->HasError());
 }
 
-unique_ptr<LogicalOperator> BuildOptimizedLogicalPlan(ClientContext &context, const string &sql) {
-	Parser parser(context);
-	parser.ParseQuery(sql);
-	REQUIRE(parser.statements.size() == 1);
-	Planner planner(context);
-	planner.CreatePlan(std::move(parser.statements[0]));
-	Optimizer optimizer(*planner.binder, context);
-	return optimizer.Optimize(std::move(planner.plan));
-}
-
-template <class T>
-optional_ptr<T> FindLogicalOperator(LogicalOperator &root, LogicalOperatorType target_type) {
-	if (root.type == target_type) {
-		return &root.Cast<T>();
-	}
-	for (auto &child : root.children) {
-		if (child) {
-			auto found = FindLogicalOperator<T>(*child, target_type);
-			if (found) {
-				return found;
-			}
-		}
-	}
-	return nullptr;
-}
-
-bool HasPhysicalOperatorType(const PhysicalOperator &root, PhysicalOperatorType target_type) {
-	if (root.type == target_type) {
-		return true;
-	}
-	for (const auto &child : root.children) {
-		if (HasPhysicalOperatorType(child.get(), target_type)) {
-			return true;
-		}
-	}
-	return false;
-}
-
-// Reusable deterministic barrier (no sleep loops) for concurrent RuntimeFilterCoordinator tests.
+// Reusable deterministic barrier (no sleep loops) for the tests with several threads.
 class TestBarrier {
 public:
 	explicit TestBarrier(idx_t count_p) : threshold(count_p), remaining(count_p) {
@@ -187,828 +140,6 @@ struct WriteTestStorageExtension : public StorageExtension {
 };
 
 } // namespace
-
-//===--------------------------------------------------------------------===//
-// DistributedOptimizer Tests (DSK-OPT-001..022, DSK-COVERAGE-001..003)
-//===--------------------------------------------------------------------===//
-
-TEST_CASE("DistributedOptimizer cohort width ladder and partition sizing", "[duckskein][optimizer]") {
-	// Validates DSK-OPT-007, DSK-OPT-008, DSK-OPT-020.
-	REQUIRE(DistributedOptimizer::SelectCohortWidth(0, 10000000ULL) == 0ULL);
-	REQUIRE(DistributedOptimizer::SelectCohortWidth(1, 0ULL) == 1ULL);
-	REQUIRE(DistributedOptimizer::SelectCohortWidth(1, 50000000ULL) == 1ULL);
-
-	// For W = 16, ladder is strictly {1, 4, 8, 16}.
-	REQUIRE(DistributedOptimizer::SelectCohortWidth(16, 0ULL) == 1ULL);
-	REQUIRE(DistributedOptimizer::SelectCohortWidth(16, 250000ULL) == 1ULL);
-	REQUIRE(DistributedOptimizer::SelectCohortWidth(16, 250001ULL) == 4ULL);
-	REQUIRE(DistributedOptimizer::SelectCohortWidth(16, 1000000ULL) == 4ULL);
-	REQUIRE(DistributedOptimizer::SelectCohortWidth(16, 1000001ULL) == 8ULL);
-	REQUIRE(DistributedOptimizer::SelectCohortWidth(16, 2000000ULL) == 8ULL);
-	REQUIRE(DistributedOptimizer::SelectCohortWidth(16, 2000001ULL) == 16ULL);
-	REQUIRE(DistributedOptimizer::SelectCohortWidth(16, 100000000ULL) == 16ULL);
-
-	// Odd worker counts strictly select from {1, ceil(W/4), ceil(W/2), W}.
-	for (uint64_t w : {uint64_t(3), uint64_t(5), uint64_t(7), uint64_t(9), uint64_t(13)}) {
-		const std::set<uint64_t> allowed = {1ULL, (w + 3ULL) / 4ULL, (w + 1ULL) / 2ULL, w};
-		for (uint64_t rows :
-		     {uint64_t(0), uint64_t(10000), uint64_t(300000), uint64_t(900000), uint64_t(1500000), uint64_t(5000000)}) {
-			const uint64_t chosen = DistributedOptimizer::SelectCohortWidth(w, rows);
-			REQUIRE(allowed.count(chosen) == 1);
-		}
-	}
-
-	// Partition count uses explicit partitions_per_worker or falls back to threads_per_worker (>= 1).
-	DistributedPlanRequest req;
-	req.settings.execution = ExecutionMode::FORCE;
-	req.available_workers = 8;
-	req.threads_per_worker = 6;
-	req.estimated_input_rows = 10000000ULL;
-	req.estimated_input_bytes = 320000000ULL;
-
-	auto d_inherited = DistributedOptimizer::Plan(req);
-	REQUIRE(d_inherited.decision == PlacementDecision::REMOTE);
-	REQUIRE(d_inherited.cohort_width == 8ULL);
-	REQUIRE(d_inherited.partition_count == 48ULL);
-
-	req.settings.partitions_per_worker = 3;
-	auto d_explicit = DistributedOptimizer::Plan(req);
-	REQUIRE(d_explicit.partition_count == 24ULL);
-
-	req.settings.partitions_per_worker = 0;
-	req.threads_per_worker = 0;
-	auto d_zero_threads = DistributedOptimizer::Plan(req);
-	REQUIRE(d_zero_threads.partition_count == 8ULL);
-}
-
-TEST_CASE("DistributedOptimizer aggregate strategy cost model", "[duckskein][optimizer]") {
-	// Validates DSK-OPT-013, DSK-OPT-017.
-	// Trivial single-worker, empty input, or non-decomposable aggregates always pick SINGLE_STAGE.
-	REQUIRE(DistributedOptimizer::ChooseAggregateStrategy(true, true, 1000000, 10, 32, 1) ==
-	        AggregateStrategy::SINGLE_STAGE);
-	REQUIRE(DistributedOptimizer::ChooseAggregateStrategy(true, true, 0, 10, 32, 4) == AggregateStrategy::SINGLE_STAGE);
-	REQUIRE(DistributedOptimizer::ChooseAggregateStrategy(false, false, 1000000, 10, 32, 4) ==
-	        AggregateStrategy::SINGLE_STAGE);
-
-	// Low-cardinality aggregate with algebraic value decomposition chooses VALUE_PARTIAL_FINAL.
-	REQUIRE(DistributedOptimizer::ChooseAggregateStrategy(true, true, 1000000, 100, 64, 4) ==
-	        AggregateStrategy::VALUE_PARTIAL_FINAL);
-
-	// Low-cardinality non-algebraic aggregate with compact sketch state chooses STATE_PARTIAL_FINAL.
-	REQUIRE(DistributedOptimizer::ChooseAggregateStrategy(false, true, 1000000, 100, 64, 4) ==
-	        AggregateStrategy::STATE_PARTIAL_FINAL);
-
-	// Scalar aggregate (estimated_groups = 0 clamped to 1) with state combine chooses STATE_PARTIAL_FINAL.
-	REQUIRE(DistributedOptimizer::ChooseAggregateStrategy(false, true, 1000000, 0, 64, 4) ==
-	        AggregateStrategy::STATE_PARTIAL_FINAL);
-
-	// Unknown state width (avg_state_bytes = 0) uses conservative prior + uncertainty penalty rather than zero cost.
-	REQUIRE(DistributedOptimizer::ChooseAggregateStrategy(false, true, 1000000, 50, 0, 4) ==
-	        AggregateStrategy::STATE_PARTIAL_FINAL);
-
-	// Identical G/N with narrow vs wide states flips strategy (DSK-OPT-013).
-	REQUIRE(DistributedOptimizer::ChooseAggregateStrategy(false, true, 1000000, 50000, 16, 4) ==
-	        AggregateStrategy::STATE_PARTIAL_FINAL);
-	REQUIRE(DistributedOptimizer::ChooseAggregateStrategy(false, true, 1000000, 50000, 8192, 4) ==
-	        AggregateStrategy::SINGLE_STAGE);
-
-	// Very high cardinality (G ~ N) provides insufficient reduction so SINGLE_STAGE wins.
-	REQUIRE(DistributedOptimizer::ChooseAggregateStrategy(true, true, 1000000, 990000, 64, 4) ==
-	        AggregateStrategy::SINGLE_STAGE);
-}
-
-TEST_CASE("DistributedOptimizer exchange transport mode and wait-cycle materialization", "[duckskein][optimizer]") {
-	// Validates DSK-OPT-004, DSK-EXCHANGE-018.
-	FrozenQuerySettings settings;
-	string reason;
-
-	// Default direct streaming mode.
-	settings.exchange_mode = ExchangeTransportMode::DIRECT;
-	REQUIRE(DistributedOptimizer::SelectExchangeMode(settings, 1024ULL * 1024ULL * 1024ULL, false, true, reason) ==
-	        ResolvedExchangeMode::DIRECT_STREAM);
-	REQUIRE(reason.empty());
-
-	// Explicit object_store mode requires duckskein_exchange_spool_uri.
-	settings.exchange_mode = ExchangeTransportMode::OBJECT_STORE;
-	settings.exchange_spool_uri.clear();
-	try {
-		DistributedOptimizer::SelectExchangeMode(settings, 1024ULL, false, false, reason);
-		FAIL("Expected InvalidInputException when exchange_spool_uri is empty under object_store mode");
-	} catch (const InvalidInputException &ex) {
-		REQUIRE(string(ex.what()).find("DuckSkein INVALID_ARGUMENT:") != string::npos);
-		REQUIRE(string(ex.what()).find("MISSING_EXCHANGE_SPOOL_URI") != string::npos);
-	}
-
-	// Explicit object_store with valid URI selects SHARED_SPOOL.
-	settings.exchange_spool_uri = "s3://analytics-spool/duckskein/";
-	REQUIRE(DistributedOptimizer::SelectExchangeMode(settings, 1024ULL, false, false, reason) ==
-	        ResolvedExchangeMode::SHARED_SPOOL);
-	REQUIRE(reason == "explicit");
-
-	// Wait-cycle materialization breaks cycles using LOCAL_WORKER.
-	REQUIRE(DistributedOptimizer::SelectExchangeMode(settings, 1024ULL, true, false, reason) ==
-	        ResolvedExchangeMode::LOCAL_WORKER);
-	REQUIRE(reason == "break a wait cycle");
-
-	// Auto mode without spool URI always stays DIRECT_STREAM.
-	settings.exchange_mode = ExchangeTransportMode::AUTO;
-	settings.exchange_spool_uri.clear();
-	REQUIRE(DistributedOptimizer::SelectExchangeMode(settings, 1024ULL * 1024ULL * 1024ULL, false, true, reason) ==
-	        ResolvedExchangeMode::DIRECT_STREAM);
-	REQUIRE(reason.empty());
-
-	// Auto mode with spool URI switches to SHARED_SPOOL on large shuffle or cross-AZ topology.
-	settings.exchange_spool_uri = "s3://analytics-spool/duckskein/";
-	REQUIRE(DistributedOptimizer::SelectExchangeMode(settings, 16ULL * 1024ULL * 1024ULL, false, false, reason) ==
-	        ResolvedExchangeMode::DIRECT_STREAM);
-	REQUIRE(reason.empty());
-
-	REQUIRE(DistributedOptimizer::SelectExchangeMode(settings, DistributedOptimizer::AUTO_SPOOL_SHUFFLE_THRESHOLD_BYTES,
-	                                                 false, false, reason) == ResolvedExchangeMode::SHARED_SPOOL);
-	REQUIRE(reason == "auto_large_shuffle");
-
-	REQUIRE(DistributedOptimizer::SelectExchangeMode(settings, 1024ULL, false, true, reason) ==
-	        ResolvedExchangeMode::SHARED_SPOOL);
-	REQUIRE(reason == "auto_cross_az");
-}
-
-TEST_CASE("DistributedOptimizer placement decisions, skew mitigation, alignment, racing, and rejections",
-          "[duckskein][optimizer]") {
-	// Validates DSK-OPT-003..006, DSK-OPT-009..011, DSK-OPT-014..015, DSK-OPT-021..022.
-	SECTION("ExecutionMode::OFF returns LOCAL with EXECUTION_OFF") {
-		DistributedPlanRequest req;
-		req.settings.execution = ExecutionMode::OFF;
-		req.available_workers = 8;
-		req.estimated_input_rows = 20000000ULL;
-
-		auto d = DistributedOptimizer::Plan(req);
-		REQUIRE(d.decision == PlacementDecision::LOCAL);
-		REQUIRE(d.decision_reason == "EXECUTION_OFF");
-		REQUIRE(d.cohort_width == 0ULL);
-		REQUIRE(d.partition_count == 0ULL);
-		REQUIRE_FALSE(d.eligible_for_speculative_race);
-		REQUIRE(d.candidates.size() == 1);
-		REQUIRE(d.candidates[0].placement == "LOCAL");
-	}
-
-	SECTION("NO_CLUSTER, OPTIMIZER_DISABLED_BY_SESSION, CORE_REMOTE_ROUTING_ACTIVE, and RECURSIVE_ROUNDS_ILLEGAL") {
-		struct RejectionCase {
-			string expected_reason;
-			string expected_error_prefix;
-			std::function<void(DistributedPlanRequest &)> configure;
-		};
-		const vector<RejectionCase> cases = {
-		    {"NO_CLUSTER", "DuckSkein NO_AVAILABLE_WORKERS:",
-		     [](DistributedPlanRequest &r) {
-			     r.available_workers = 0;
-		     }},
-		    {"OPTIMIZER_DISABLED_BY_SESSION", "DuckSkein UNSUPPORTED_STATEMENT:",
-		     [](DistributedPlanRequest &r) {
-			     r.optimizer_disabled_by_session = true;
-		     }},
-		    {"CORE_REMOTE_ROUTING_ACTIVE", "DuckSkein UNSUPPORTED_STATEMENT:",
-		     [](DistributedPlanRequest &r) {
-			     r.core_remote_routing_active = true;
-		     }},
-		    {"RECURSIVE_ROUNDS_ILLEGAL", "DuckSkein UNSUPPORTED_STATEMENT:",
-		     [](DistributedPlanRequest &r) {
-			     r.has_recursive_cte = true;
-			     r.settings.recursive_cte_mode = RecursiveCTEMode::ROUNDS;
-			     r.recursive_rounds_legal = false;
-		     }},
-		};
-
-		for (const auto &tc : cases) {
-			// AUTO falls back to LOCAL with stable reason.
-			DistributedPlanRequest auto_req;
-			auto_req.settings.execution = ExecutionMode::AUTO;
-			auto_req.available_workers = 4;
-			auto_req.estimated_input_rows = 10000000ULL;
-			tc.configure(auto_req);
-
-			auto auto_dec = DistributedOptimizer::Plan(auto_req);
-			REQUIRE(auto_dec.decision == PlacementDecision::LOCAL);
-			REQUIRE(auto_dec.decision_reason == tc.expected_reason);
-			REQUIRE(auto_dec.cohort_width == 0ULL);
-			REQUIRE_FALSE(auto_dec.eligible_for_speculative_race);
-
-			// FORCE throws unless allow_explain_rejection = true.
-			DistributedPlanRequest force_req = auto_req;
-			force_req.settings.execution = ExecutionMode::FORCE;
-			try {
-				DistributedOptimizer::Plan(force_req);
-				FAIL("Expected exception in FORCE mode for " << tc.expected_reason);
-			} catch (const InvalidInputException &ex) {
-				const string msg(ex.what());
-				REQUIRE(msg.find(tc.expected_error_prefix) != string::npos);
-				REQUIRE(msg.find(tc.expected_reason) != string::npos);
-			}
-
-			// FORCE with allow_explain_rejection returns REJECTED without throwing.
-			force_req.allow_explain_rejection = true;
-			auto explain_dec = DistributedOptimizer::Plan(force_req);
-			REQUIRE(explain_dec.decision == PlacementDecision::REJECTED);
-			REQUIRE(explain_dec.decision_reason == tc.expected_reason);
-		}
-	}
-
-	SECTION("Coordinator-only operators: HYBRID boundary vs non-hybridizable REJECTED") {
-		// Non-hybridizable cases (both explicit reason and has_distributable_subtree = false).
-		for (const string &reason :
-		     {string(""), string("NON_PINNABLE_SOURCE"), string("STRICT_WRITER_CAPABILITY_ABSENT"),
-		      string("CAPTURE_HARD_LIMIT_REQUIRED"), string("UNSUPPORTED_OPERATOR")}) {
-			DistributedPlanRequest req;
-			req.settings.execution = ExecutionMode::AUTO;
-			req.available_workers = 4;
-			req.estimated_input_rows = 10000000ULL;
-			req.has_coordinator_only_operator = true;
-			req.coordinator_only_reason = reason;
-			req.has_distributable_subtree = !reason.empty();
-
-			auto auto_dec = DistributedOptimizer::Plan(req);
-			REQUIRE(auto_dec.decision == PlacementDecision::LOCAL);
-			REQUIRE(auto_dec.decision_reason == "COORDINATOR_ONLY_OPERATOR");
-
-			req.settings.execution = ExecutionMode::FORCE;
-			REQUIRE_THROWS_AS(DistributedOptimizer::Plan(req), InvalidInputException);
-
-			req.allow_explain_rejection = true;
-			auto rej_dec = DistributedOptimizer::Plan(req);
-			REQUIRE(rej_dec.decision == PlacementDecision::REJECTED);
-			REQUIRE(rej_dec.decision_reason == "COORDINATOR_ONLY_OPERATOR");
-		}
-
-		// Hybridizable coordinator-only operator (e.g., Python UDF over remote subtree).
-		DistributedPlanRequest hybrid_req;
-		hybrid_req.settings.execution = ExecutionMode::AUTO;
-		hybrid_req.available_workers = 4;
-		hybrid_req.estimated_input_rows = 10000000ULL;
-		hybrid_req.estimated_input_bytes = 320000000ULL;
-		hybrid_req.has_coordinator_only_operator = true;
-		hybrid_req.coordinator_only_reason = "PYTHON_UDF";
-		hybrid_req.has_distributable_subtree = true;
-
-		auto hybrid_auto = DistributedOptimizer::Plan(hybrid_req);
-		REQUIRE(hybrid_auto.decision == PlacementDecision::HYBRID);
-		REQUIRE(hybrid_auto.decision_reason == "HYBRID_COORDINATOR_BOUNDARY");
-		REQUIRE(hybrid_auto.cohort_width == 4ULL);
-
-		// Tiny query in AUTO stays LOCAL; in FORCE uses HYBRID.
-		hybrid_req.estimated_input_rows = 1000ULL;
-		hybrid_req.estimated_input_bytes = 0ULL;
-		auto tiny_auto = DistributedOptimizer::Plan(hybrid_req);
-		REQUIRE(tiny_auto.decision == PlacementDecision::LOCAL);
-		REQUIRE(tiny_auto.decision_reason == "COST_WINNER");
-
-		hybrid_req.settings.execution = ExecutionMode::FORCE;
-		auto tiny_force = DistributedOptimizer::Plan(hybrid_req);
-		REQUIRE(tiny_force.decision == PlacementDecision::HYBRID);
-		REQUIRE(tiny_force.decision_reason == "HYBRID_COORDINATOR_BOUNDARY");
-		REQUIRE(tiny_force.cohort_width == 1ULL);
-	}
-
-	SECTION("Cost comparison, FORCE_DISTRIBUTED, SOURCE_PARTITION_ALIGNED, skew mitigation, and exchange modes") {
-		// Tiny query stays LOCAL in AUTO and becomes REMOTE with FORCE_DISTRIBUTED in FORCE.
-		DistributedPlanRequest tiny_req;
-		tiny_req.settings.execution = ExecutionMode::AUTO;
-		tiny_req.available_workers = 4;
-		tiny_req.estimated_input_rows = 1000ULL;
-		tiny_req.estimated_input_bytes = 32000ULL;
-
-		auto local_win = DistributedOptimizer::Plan(tiny_req);
-		REQUIRE(local_win.decision == PlacementDecision::LOCAL);
-		REQUIRE(local_win.decision_reason == "COST_WINNER");
-		REQUIRE(local_win.candidates.size() == 2);
-		REQUIRE(local_win.candidates[0].cost.Total() < local_win.candidates[1].cost.Total());
-
-		tiny_req.settings.execution = ExecutionMode::FORCE;
-		auto forced_remote = DistributedOptimizer::Plan(tiny_req);
-		REQUIRE(forced_remote.decision == PlacementDecision::REMOTE);
-		REQUIRE(forced_remote.decision_reason == "FORCE_DISTRIBUTED");
-		REQUIRE(forced_remote.cohort_width == 1ULL);
-
-		// Large query wins REMOTE on cost in AUTO.
-		DistributedPlanRequest large_req;
-		large_req.settings.execution = ExecutionMode::AUTO;
-		large_req.available_workers = 4;
-		large_req.estimated_input_rows = 10000000ULL;
-		large_req.estimated_input_bytes = 320000000ULL;
-
-		auto remote_win = DistributedOptimizer::Plan(large_req);
-		REQUIRE(remote_win.decision == PlacementDecision::REMOTE);
-		REQUIRE(remote_win.decision_reason == "COST_WINNER");
-		REQUIRE(remote_win.cohort_width == 4ULL);
-		REQUIRE(remote_win.candidates[1].cost.risk_penalty >= 0.0);
-		REQUIRE(remote_win.candidates[1].cost.Total() ==
-		        Approx(remote_win.candidates[1].cost.expected_cost + remote_win.candidates[1].cost.risk_penalty));
-
-		// SOURCE_PARTITION_ALIGNED eliminates cross-node shuffle cost and reports stable reason.
-		DistributedPlanRequest aligned_req = large_req;
-		aligned_req.has_clustered_aligned_sources = true;
-		auto aligned_dec = DistributedOptimizer::Plan(aligned_req);
-		REQUIRE(aligned_dec.decision == PlacementDecision::REMOTE);
-		REQUIRE(aligned_dec.decision_reason == "SOURCE_PARTITION_ALIGNED");
-		REQUIRE(aligned_dec.source_partition_aligned);
-		REQUIRE(aligned_dec.candidates[1].cost.expected_cost < remote_win.candidates[1].cost.expected_cost);
-
-		// Heavy skew degrades unmitigated REMOTE so LOCAL wins; enabling heavy-hitter broadcast flips back to REMOTE.
-		DistributedPlanRequest skewed_req;
-		skewed_req.settings.execution = ExecutionMode::AUTO;
-		skewed_req.available_workers = 8;
-		skewed_req.estimated_input_rows = 10000000ULL;
-		skewed_req.estimated_input_bytes = 320000000ULL;
-		skewed_req.skew.f_max = 0.85;
-		skewed_req.skew.uncertain = false;
-		skewed_req.skew.enable_heavy_hitter_broadcast = false;
-
-		auto unmitigated = DistributedOptimizer::Plan(skewed_req);
-		REQUIRE_FALSE(unmitigated.skew_mitigation_active);
-		REQUIRE(unmitigated.decision == PlacementDecision::LOCAL);
-
-		skewed_req.skew.enable_heavy_hitter_broadcast = true;
-		auto mitigated = DistributedOptimizer::Plan(skewed_req);
-		REQUIRE(mitigated.skew_mitigation_active);
-		REQUIRE(mitigated.decision == PlacementDecision::REMOTE);
-		REQUIRE(mitigated.candidates[1].cost.Total() < unmitigated.candidates[1].cost.Total());
-
-		// Wait cycle and object_store spool exchange modes propagate into DistributedPlanDecision.
-		DistributedPlanRequest spool_req = large_req;
-		spool_req.settings.exchange_mode = ExchangeTransportMode::OBJECT_STORE;
-		spool_req.settings.exchange_spool_uri = "s3://bucket/spool";
-		auto spool_dec = DistributedOptimizer::Plan(spool_req);
-		REQUIRE(spool_dec.exchange_mode == ResolvedExchangeMode::SHARED_SPOOL);
-		REQUIRE(spool_dec.materialization_reason == "explicit");
-
-		DistributedPlanRequest cycle_req = large_req;
-		cycle_req.has_exchange_wait_cycle = true;
-		auto cycle_dec = DistributedOptimizer::Plan(cycle_req);
-		REQUIRE(cycle_dec.exchange_mode == ResolvedExchangeMode::LOCAL_WORKER);
-		REQUIRE(cycle_dec.materialization_reason == "break a wait cycle");
-	}
-
-	SECTION("Speculative local-vs-cluster racing eligibility bounds") {
-		DistributedPlanRequest req;
-		req.settings.execution = ExecutionMode::AUTO;
-		req.is_read_only = true;
-		req.available_workers = 4;
-		req.settings.race_delay_ms = 500;
-		req.settings.race_min_rows = 100000ULL;
-		req.settings.race_max_rows = 50000000ULL;
-
-		// Lower and upper inclusive boundaries are eligible.
-		req.estimated_input_rows = 100000ULL;
-		REQUIRE(DistributedOptimizer::Plan(req).eligible_for_speculative_race);
-		req.estimated_input_rows = 50000000ULL;
-		REQUIRE(DistributedOptimizer::Plan(req).eligible_for_speculative_race);
-
-		// Out of bounds: ineligible.
-		req.estimated_input_rows = 99999ULL;
-		REQUIRE_FALSE(DistributedOptimizer::Plan(req).eligible_for_speculative_race);
-		req.estimated_input_rows = 50000001ULL;
-		REQUIRE_FALSE(DistributedOptimizer::Plan(req).eligible_for_speculative_race);
-
-		// Reset inside band and test every disabling flag individually.
-		req.estimated_input_rows = 500000ULL;
-		req.is_read_only = false;
-		REQUIRE_FALSE(DistributedOptimizer::Plan(req).eligible_for_speculative_race);
-
-		req.is_read_only = true;
-		req.settings.race_delay_ms = 0;
-		REQUIRE_FALSE(DistributedOptimizer::Plan(req).eligible_for_speculative_race);
-
-		req.settings.race_delay_ms = 500;
-		req.available_workers = 1;
-		REQUIRE_FALSE(DistributedOptimizer::Plan(req).eligible_for_speculative_race);
-
-		req.available_workers = 4;
-		req.settings.execution = ExecutionMode::FORCE;
-		REQUIRE_FALSE(DistributedOptimizer::Plan(req).eligible_for_speculative_race);
-	}
-}
-
-TEST_CASE("DistributedOptimizer Core Seams #8, #9, and #10 live DuckDB integration", "[duckskein][optimizer]") {
-	// Validates DSK-OPT-001, DSK-OPT-002, DSK-OPT-012, DSK-OPT-016, DSK-OPT-019, DSK-COVERAGE-001..003, DSK-FILTER-008.
-	SECTION("Seam #8: InstallJoinOrderHook rejects empty hook and intercepts live join queries") {
-		DuckDB db(nullptr);
-		auto &config = DBConfig::GetConfig(*db.instance);
-		REQUIRE_THROWS_AS(DistributedOptimizer::InstallJoinOrderHook(config, nullptr), InvalidInputException);
-
-		auto invocations = make_shared_ptr<std::atomic<idx_t>>(0);
-		auto observed_regions = make_shared_ptr<std::atomic<idx_t>>(0);
-		DistributedOptimizer::InstallJoinOrderHook(
-		    config, [invocations, observed_regions](ClientContext &, Optimizer &, const NativeJoinPlanningView &view) {
-			    invocations->fetch_add(1);
-			    observed_regions->store(view.regions.size());
-			    return JoinOrderReplacementResult::Decline();
-		    });
-
-		Connection con(db);
-		RequireQuerySuccess(con.Query("CREATE TABLE t1 AS SELECT i::BIGINT AS k, i * 2 AS v FROM range(100) r(i)"));
-		RequireQuerySuccess(con.Query("CREATE TABLE t2 AS SELECT i::BIGINT AS k, i * 3 AS w FROM range(30) r(i)"));
-
-		invocations->store(0);
-		auto res = con.Query("SELECT count(*), sum(t1.v + t2.w) FROM t1 JOIN t2 ON t1.k = t2.k");
-		RequireQuerySuccess(res);
-		REQUIRE(invocations->load() == 1);
-		REQUIRE(observed_regions->load() >= 1);
-		auto chunk = res->FetchRaw();
-		REQUIRE(chunk != nullptr);
-		REQUIRE(chunk->size() == 1);
-		REQUIRE(chunk->GetValue(0, 0).GetValue<int64_t>() == 30);
-	}
-
-	SECTION("Seam #9: BuildDefaultPassDispositionPolicy verifies exhaustive inventory and scope classes") {
-		auto policy = DistributedOptimizer::BuildDefaultPassDispositionPolicy(
-		    [](const LogicalOperator &op) { return op.type == LogicalOperatorType::LOGICAL_EXTENSION_OPERATOR; });
-		REQUIRE(policy.active);
-		REQUIRE(policy.is_boundary_operator != nullptr);
-		REQUIRE(policy.GetEffectiveScope(OptimizerType::EXPRESSION_REWRITER) == OptimizerPassScopeClass::PRE_MEMO);
-		REQUIRE(policy.GetEffectiveScope(OptimizerType::JOIN_FILTER_PUSHDOWN) == OptimizerPassScopeClass::NATIVE_LOCAL);
-		REQUIRE(policy.GetEffectiveScope(OptimizerType::TOP_N) == OptimizerPassScopeClass::NATIVE_LOCAL);
-		REQUIRE(policy.GetEffectiveScope(OptimizerType::JOIN_ORDER) == OptimizerPassScopeClass::MPP_CONTROLLED);
-		REQUIRE(policy.GetEffectiveScope(OptimizerType::BUILD_SIDE_PROBE_SIDE) ==
-		        OptimizerPassScopeClass::MPP_CONTROLLED);
-		REQUIRE(policy.GetEffectiveScope(OptimizerType::MATERIALIZED_CTE) == OptimizerPassScopeClass::NOT_SCHEDULED);
-		REQUIRE(policy.GetEffectiveInlinedScope(InlinedOptimizerSite::MULTI_STAGE_AGGREGATE_COST_BASED) ==
-		        OptimizerPassScopeClass::MPP_CONTROLLED);
-	}
-
-	SECTION("Seam #10: BuildSelectionConstraints pins join, aggregate, order, and top-N on real plans") {
-		DuckDB db(nullptr);
-		Connection con(db);
-		RequireQuerySuccess(con.Query(
-		    "CREATE TABLE big_t AS SELECT i::INTEGER AS k, (i % 7)::INTEGER AS g, i AS v FROM range(500) r(i)"));
-		RequireQuerySuccess(
-		    con.Query("CREATE TABLE small_u AS SELECT i::INTEGER AS k, i * 10 AS w FROM range(20) r(i)"));
-
-		DistributedPlanDecision local_dec;
-		local_dec.decision = PlacementDecision::LOCAL;
-		DistributedPlanDecision rejected_dec;
-		rejected_dec.decision = PlacementDecision::REJECTED;
-		DistributedPlanDecision remote_dec;
-		remote_dec.decision = PlacementDecision::REMOTE;
-
-		// 1. INNER JOIN with right smaller -> RIGHT build; left smaller -> LEFT build; LOCAL/REJECTED -> empty.
-		con.context->RunFunctionInTransaction([&]() {
-			auto join_plan = BuildOptimizedLogicalPlan(
-			    *con.context, "SELECT big_t.k, small_u.w FROM big_t JOIN small_u ON big_t.k = small_u.k");
-			REQUIRE(DistributedOptimizer::BuildSelectionConstraints(*join_plan, local_dec).Empty());
-			REQUIRE(DistributedOptimizer::BuildSelectionConstraints(*join_plan, rejected_dec).Empty());
-
-			auto join_op =
-			    FindLogicalOperator<LogicalComparisonJoin>(*join_plan, LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
-			REQUIRE(join_op != nullptr);
-			// Force explicit child cardinalities to exercise both LEFT and RIGHT build side selection
-			// deterministically.
-			join_op->children[0]->has_estimated_cardinality = true;
-			join_op->children[0]->estimated_cardinality = 500;
-			join_op->children[1]->has_estimated_cardinality = true;
-			join_op->children[1]->estimated_cardinality = 20;
-
-			auto right_constraints = DistributedOptimizer::BuildSelectionConstraints(*join_plan, remote_dec);
-			auto rc = right_constraints.FindJoinConstraint(*join_op);
-			REQUIRE(rc != nullptr);
-			REQUIRE(rc->algorithm == SelectedJoinAlgorithm::HASH_JOIN);
-			REQUIRE(rc->build_side == SelectedBuildSide::RIGHT);
-
-			join_op->children[0]->estimated_cardinality = 10;
-			join_op->children[1]->estimated_cardinality = 500;
-			auto left_constraints = DistributedOptimizer::BuildSelectionConstraints(*join_plan, remote_dec);
-			auto lc = left_constraints.FindJoinConstraint(*join_op);
-			REQUIRE(lc != nullptr);
-			REQUIRE(lc->algorithm == SelectedJoinAlgorithm::HASH_JOIN);
-			REQUIRE(lc->build_side == SelectedBuildSide::LEFT);
-
-			PhysicalPlanGenerator generator(*con.context);
-			generator.SetSelectionConstraints(left_constraints);
-			auto phys = generator.Plan(std::move(join_plan));
-			REQUIRE(phys != nullptr);
-			REQUIRE(HasPhysicalOperatorType(phys->Root(), PhysicalOperatorType::HASH_JOIN));
-		});
-
-		// 2. Grouped aggregate -> HASH_AGGREGATE (overrides PERFECT_HASH_GROUP_BY).
-		con.context->RunFunctionInTransaction([&]() {
-			auto agg_plan = BuildOptimizedLogicalPlan(*con.context, "SELECT g, count(*), sum(v) FROM big_t GROUP BY g");
-			auto agg_op =
-			    FindLogicalOperator<LogicalAggregate>(*agg_plan, LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY);
-			REQUIRE(agg_op != nullptr);
-			auto constraints = DistributedOptimizer::BuildSelectionConstraints(*agg_plan, remote_dec);
-			auto ac = constraints.FindAggregateConstraint(*agg_op);
-			REQUIRE(ac != nullptr);
-			REQUIRE(ac->algorithm == SelectedAggregateAlgorithm::HASH_AGGREGATE);
-
-			PhysicalPlanGenerator generator(*con.context);
-			generator.SetSelectionConstraints(constraints);
-			auto phys = generator.Plan(std::move(agg_plan));
-			REQUIRE(HasPhysicalOperatorType(phys->Root(), PhysicalOperatorType::HASH_GROUP_BY));
-		});
-
-		// 3. Ungrouped scalar aggregate -> UNGROUPED_AGGREGATE.
-		con.context->RunFunctionInTransaction([&]() {
-			auto ungrouped_plan = BuildOptimizedLogicalPlan(*con.context, "SELECT count(*), sum(v) FROM big_t");
-			auto agg_op = FindLogicalOperator<LogicalAggregate>(*ungrouped_plan,
-			                                                    LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY);
-			REQUIRE(agg_op != nullptr);
-			auto constraints = DistributedOptimizer::BuildSelectionConstraints(*ungrouped_plan, remote_dec);
-			auto ac = constraints.FindAggregateConstraint(*agg_op);
-			REQUIRE(ac != nullptr);
-			REQUIRE(ac->algorithm == SelectedAggregateAlgorithm::UNGROUPED_AGGREGATE);
-
-			PhysicalPlanGenerator generator(*con.context);
-			generator.SetSelectionConstraints(constraints);
-			auto phys = generator.Plan(std::move(ungrouped_plan));
-			REQUIRE(HasPhysicalOperatorType(phys->Root(), PhysicalOperatorType::UNGROUPED_AGGREGATE));
-		});
-
-		// 4. ORDER BY -> ORDER, ORDER BY ... LIMIT -> TOP_N.
-		con.context->RunFunctionInTransaction([&]() {
-			auto order_plan = BuildOptimizedLogicalPlan(*con.context, "SELECT k, v FROM big_t ORDER BY v DESC");
-			auto order_op = FindLogicalOperator<LogicalOrder>(*order_plan, LogicalOperatorType::LOGICAL_ORDER_BY);
-			REQUIRE(order_op != nullptr);
-			auto constraints = DistributedOptimizer::BuildSelectionConstraints(*order_plan, remote_dec);
-			auto oc = constraints.FindOrderConstraint(*order_op);
-			REQUIRE(oc != nullptr);
-			REQUIRE(oc->algorithm == SelectedOrderAlgorithm::ORDER);
-
-			PhysicalPlanGenerator generator(*con.context);
-			generator.SetSelectionConstraints(constraints);
-			auto phys = generator.Plan(std::move(order_plan));
-			REQUIRE(HasPhysicalOperatorType(phys->Root(), PhysicalOperatorType::ORDER_BY));
-		});
-
-		con.context->RunFunctionInTransaction([&]() {
-			auto top_n_plan = BuildOptimizedLogicalPlan(*con.context, "SELECT k, v FROM big_t ORDER BY v DESC LIMIT 5");
-			auto top_n_op = FindLogicalOperator<LogicalTopN>(*top_n_plan, LogicalOperatorType::LOGICAL_TOP_N);
-			REQUIRE(top_n_op != nullptr);
-			auto constraints = DistributedOptimizer::BuildSelectionConstraints(*top_n_plan, remote_dec);
-			auto oc = constraints.FindOrderConstraint(*top_n_op);
-			REQUIRE(oc != nullptr);
-			REQUIRE(oc->algorithm == SelectedOrderAlgorithm::TOP_N);
-
-			PhysicalPlanGenerator generator(*con.context);
-			generator.SetSelectionConstraints(constraints);
-			auto phys = generator.Plan(std::move(top_n_plan));
-			REQUIRE(HasPhysicalOperatorType(phys->Root(), PhysicalOperatorType::TOP_N));
-		});
-	}
-}
-
-//===--------------------------------------------------------------------===//
-// RuntimeFilterCoordinator Tests (DSK-FILTER-004, 008, 011, 013)
-//===--------------------------------------------------------------------===//
-
-TEST_CASE("RuntimeFilterCoordinator MinMax and BloomSet merging, pruning, and Seam #7 gating", "[duckskein][filter]") {
-	// Validates DSK-FILTER-004, DSK-FILTER-011, DSK-FILTER-013.
-	SECTION("Constructor and contribution validation errors") {
-		REQUIRE_THROWS_AS(RuntimeFilterCoordinator(RuntimeFilterKind::MIN_MAX, 0, 1024, FilterWaitPolicy::NO_WAIT),
-		                  InvalidInputException);
-		REQUIRE_THROWS_AS(RuntimeFilterCoordinator(RuntimeFilterKind::BLOOM_SET, 2, 0, FilterWaitPolicy::BARRIER),
-		                  InvalidInputException);
-
-		RuntimeFilterCoordinator mm_filter(RuntimeFilterKind::MIN_MAX, 2, 0, FilterWaitPolicy::NO_WAIT);
-		RuntimeFilterContribution bad_part;
-		bad_part.producer_partition = 2;
-		REQUIRE_THROWS_AS(mm_filter.SubmitContribution(bad_part), InvalidInputException);
-
-		RuntimeFilterContribution bad_range;
-		bad_range.producer_partition = 0;
-		bad_range.empty = false;
-		bad_range.min_val = 50;
-		bad_range.max_val = 10;
-		REQUIRE_THROWS_AS(mm_filter.SubmitContribution(bad_range), InvalidInputException);
-
-		RuntimeFilterCoordinator bloom_filter(RuntimeFilterKind::BLOOM_SET, 2, 16, FilterWaitPolicy::WAIT_UP_TO);
-		RuntimeFilterContribution empty_keys;
-		empty_keys.producer_partition = 0;
-		empty_keys.empty = false;
-		REQUIRE_THROWS_AS(bloom_filter.SubmitContribution(empty_keys), InvalidInputException);
-
-		REQUIRE_THROWS_AS(mm_filter.EvaluateRangeOverlap(20, 10), InvalidInputException);
-	}
-
-	SECTION("MIN_MAX merge across multiple producers releases ExternalInputGate on completion") {
-		auto gate = make_shared_ptr<ExternalInputGate>();
-		RuntimeFilterCoordinator filter(RuntimeFilterKind::MIN_MAX, 2, 0, FilterWaitPolicy::BARRIER, gate);
-
-		REQUIRE(filter.GetKind() == RuntimeFilterKind::MIN_MAX);
-		REQUIRE(filter.GetWaitPolicy() == FilterWaitPolicy::BARRIER);
-		REQUIRE(filter.GetExpectedProducers() == 2U);
-		REQUIRE(filter.GetReceivedProducers() == 0U);
-		REQUIRE(filter.GetMaxBloomEntries() == 0ULL);
-		REQUIRE(filter.GetPreInitGate().get() == gate.get());
-		REQUIRE(filter.GetState() == FilterPublishState::NOT_READY);
-		REQUIRE_FALSE(filter.IsCompleteEmptySet());
-
-		// While NOT_READY, PASS_ALL holds for both values and row groups.
-		int64_t bmin = 0;
-		int64_t bmax = 0;
-		REQUIRE_FALSE(filter.GetMinMaxBounds(bmin, bmax));
-		REQUIRE(filter.EvaluateValue(-999999));
-		REQUIRE(filter.EvaluateRangeOverlap(-100, -50));
-		REQUIRE(gate->IsPending());
-
-		RuntimeFilterContribution c0;
-		c0.producer_partition = 0;
-		c0.empty = false;
-		c0.min_val = 10;
-		c0.max_val = 50;
-		filter.SubmitContribution(c0);
-
-		// Duplicate submission is rejected even before publication.
-		REQUIRE_THROWS_AS(filter.SubmitContribution(c0), InvalidInputException);
-
-		REQUIRE(filter.GetState() == FilterPublishState::NOT_READY);
-		REQUIRE(filter.GetReceivedProducers() == 1U);
-		REQUIRE(gate->IsPending());
-		REQUIRE(filter.EvaluateValue(-10));
-
-		RuntimeFilterContribution c1;
-		c1.producer_partition = 1;
-		c1.empty = false;
-		c1.min_val = 30;
-		c1.max_val = 100;
-		filter.SubmitContribution(c1);
-
-		REQUIRE(filter.GetState() == FilterPublishState::PUBLISHED);
-		REQUIRE(filter.GetReceivedProducers() == 2U);
-		REQUIRE(gate->IsCompleted());
-		REQUIRE_FALSE(filter.IsCompleteEmptySet());
-		REQUIRE(filter.GetMinMaxBounds(bmin, bmax));
-		REQUIRE(bmin == 10);
-		REQUIRE(bmax == 100);
-
-		// Value pruning and row-group range overlap pruning.
-		REQUIRE_FALSE(filter.EvaluateValue(9));
-		REQUIRE(filter.EvaluateValue(10));
-		REQUIRE(filter.EvaluateValue(55));
-		REQUIRE(filter.EvaluateValue(100));
-		REQUIRE_FALSE(filter.EvaluateValue(101));
-
-		REQUIRE_FALSE(filter.EvaluateRangeOverlap(-100, 9));
-		REQUIRE(filter.EvaluateRangeOverlap(0, 10));
-		REQUIRE(filter.EvaluateRangeOverlap(40, 60));
-		REQUIRE(filter.EvaluateRangeOverlap(100, 200));
-		REQUIRE_FALSE(filter.EvaluateRangeOverlap(101, 500));
-	}
-
-	SECTION("BLOOM_SET merges deduplicated keys and prunes absent in-range keys") {
-		auto gate = make_shared_ptr<ExternalInputGate>();
-		RuntimeFilterCoordinator filter(RuntimeFilterKind::BLOOM_SET, 2, 16, FilterWaitPolicy::WAIT_UP_TO, gate);
-
-		RuntimeFilterContribution c0;
-		c0.producer_partition = 0;
-		c0.empty = false;
-		c0.keys = {10, 20, 30};
-		filter.SubmitContribution(c0);
-
-		RuntimeFilterContribution c1;
-		c1.producer_partition = 1;
-		c1.empty = false;
-		c1.keys = {20, 40};
-		filter.SubmitContribution(c1);
-
-		REQUIRE(filter.GetState() == FilterPublishState::PUBLISHED);
-		REQUIRE(gate->IsCompleted());
-		REQUIRE(filter.GetMergedKeyCount() == 4);
-
-		int64_t bmin = 0;
-		int64_t bmax = 0;
-		REQUIRE(filter.GetMinMaxBounds(bmin, bmax));
-		REQUIRE(bmin == 10);
-		REQUIRE(bmax == 40);
-
-		REQUIRE(filter.EvaluateValue(10));
-		REQUIRE(filter.EvaluateValue(20));
-		REQUIRE(filter.EvaluateValue(30));
-		REQUIRE(filter.EvaluateValue(40));
-		REQUIRE_FALSE(filter.EvaluateValue(25));
-		REQUIRE_FALSE(filter.EvaluateValue(5));
-		REQUIRE_FALSE(filter.EvaluateRangeOverlap(1, 9));
-		REQUIRE(filter.EvaluateRangeOverlap(15, 25));
-	}
-
-	SECTION("Complete empty build publishes empty filter pruning all rows and row groups") {
-		auto gate = make_shared_ptr<ExternalInputGate>();
-		RuntimeFilterCoordinator filter(RuntimeFilterKind::BLOOM_SET, 2, 16, FilterWaitPolicy::BARRIER, gate);
-
-		RuntimeFilterContribution c0;
-		c0.producer_partition = 0;
-		c0.empty = true;
-		filter.SubmitContribution(c0);
-		REQUIRE(filter.GetState() == FilterPublishState::NOT_READY);
-		REQUIRE(filter.EvaluateValue(42));
-		REQUIRE(filter.EvaluateRangeOverlap(0, 100));
-
-		RuntimeFilterContribution c1;
-		c1.producer_partition = 1;
-		c1.empty = true;
-		filter.SubmitContribution(c1);
-
-		REQUIRE(filter.GetState() == FilterPublishState::PUBLISHED);
-		REQUIRE(filter.IsCompleteEmptySet());
-		REQUIRE(gate->IsCompleted());
-		REQUIRE_FALSE(filter.EvaluateValue(42));
-		REQUIRE_FALSE(filter.EvaluateRangeOverlap(0, 100));
-	}
-
-	SECTION("Overflow (explicit flag or exceeding max_bloom_entries) disables filter and completes gate") {
-		// Explicit producer overflow flag.
-		auto gate_a = make_shared_ptr<ExternalInputGate>();
-		RuntimeFilterCoordinator filter_a(RuntimeFilterKind::BLOOM_SET, 2, 16, FilterWaitPolicy::BARRIER, gate_a);
-		RuntimeFilterContribution ov;
-		ov.producer_partition = 0;
-		ov.overflowed = true;
-		filter_a.SubmitContribution(ov);
-
-		REQUIRE(filter_a.GetState() == FilterPublishState::DISABLED);
-		REQUIRE(gate_a->IsCompleted());
-		REQUIRE(filter_a.EvaluateValue(12345));
-		REQUIRE(filter_a.EvaluateRangeOverlap(0, 10));
-
-		// Late contribution from remaining producer stays DISABLED without throwing.
-		RuntimeFilterContribution late;
-		late.producer_partition = 1;
-		late.empty = false;
-		late.keys = {1, 2};
-		REQUIRE_NOTHROW(filter_a.SubmitContribution(late));
-		REQUIRE(filter_a.GetState() == FilterPublishState::DISABLED);
-
-		// Cross-producer distinct count exceeding max_bloom_entries.
-		auto gate_b = make_shared_ptr<ExternalInputGate>();
-		RuntimeFilterCoordinator filter_b(RuntimeFilterKind::BLOOM_SET, 2, 3, FilterWaitPolicy::BARRIER, gate_b);
-		RuntimeFilterContribution b0;
-		b0.producer_partition = 0;
-		b0.empty = false;
-		b0.keys = {1, 2};
-		filter_b.SubmitContribution(b0);
-		REQUIRE(filter_b.GetState() == FilterPublishState::NOT_READY);
-
-		RuntimeFilterContribution b1;
-		b1.producer_partition = 1;
-		b1.empty = false;
-		b1.keys = {3, 4};
-		filter_b.SubmitContribution(b1);
-		REQUIRE(filter_b.GetState() == FilterPublishState::DISABLED);
-		REQUIRE(filter_b.GetMergedKeyCount() == 0);
-		REQUIRE(gate_b->IsCompleted());
-		REQUIRE(filter_b.EvaluateValue(999));
-	}
-
-	SECTION("DisableFilter completes gate for PASS_ALL; CancelFilter cancels gate cleanly") {
-		// Artifact-level DisableFilter (e.g., WAIT_UP_TO timeout): completes gate so scan proceeds PASS_ALL.
-		auto disable_gate = make_shared_ptr<ExternalInputGate>();
-		RuntimeFilterCoordinator disable_filter(RuntimeFilterKind::MIN_MAX, 2, 0, FilterWaitPolicy::WAIT_UP_TO,
-		                                        disable_gate);
-		disable_filter.DisableFilter();
-		REQUIRE(disable_filter.GetState() == FilterPublishState::DISABLED);
-		REQUIRE(disable_gate->IsCompleted());
-		REQUIRE(disable_filter.EvaluateValue(7));
-		// Repeated DisableFilter is an idempotent no-op.
-		disable_filter.DisableFilter();
-		REQUIRE(disable_gate->IsCompleted());
-
-		// Query-level CancelFilter (DSK-FILTER-004 / DSK-FILTER-011): cancels gate so scan never initializes.
-		auto cancel_gate = make_shared_ptr<ExternalInputGate>();
-		RuntimeFilterCoordinator cancel_filter(RuntimeFilterKind::MIN_MAX, 2, 0, FilterWaitPolicy::BARRIER,
-		                                       cancel_gate);
-		cancel_filter.CancelFilter();
-		REQUIRE(cancel_filter.GetState() == FilterPublishState::DISABLED);
-		REQUIRE(cancel_gate->IsCancelled());
-		REQUIRE(cancel_filter.EvaluateValue(7));
-	}
-
-	SECTION("Concurrent producer submissions publish deterministically with zero lost wakeups") {
-		constexpr uint32_t PRODUCERS = 4;
-		auto gate = make_shared_ptr<ExternalInputGate>();
-		RuntimeFilterCoordinator filter(RuntimeFilterKind::BLOOM_SET, PRODUCERS, 128, FilterWaitPolicy::BARRIER, gate);
-		TestBarrier barrier(PRODUCERS);
-
-		vector<std::thread> workers;
-		workers.reserve(PRODUCERS);
-		for (uint32_t p = 0; p < PRODUCERS; p++) {
-			workers.emplace_back([&, p]() {
-				barrier.ArriveAndWait();
-				RuntimeFilterContribution c;
-				c.producer_partition = p;
-				c.empty = false;
-				c.keys = {static_cast<int64_t>(p * 10), static_cast<int64_t>(p * 10 + 5)};
-				filter.SubmitContribution(c);
-			});
-		}
-		for (auto &t : workers) {
-			t.join();
-		}
-
-		REQUIRE(filter.GetState() == FilterPublishState::PUBLISHED);
-		REQUIRE(gate->IsCompleted());
-		REQUIRE(filter.GetMergedKeyCount() == 8);
-		for (uint32_t p = 0; p < PRODUCERS; p++) {
-			REQUIRE(filter.EvaluateValue(static_cast<int64_t>(p * 10)));
-			REQUIRE(filter.EvaluateValue(static_cast<int64_t>(p * 10 + 5)));
-		}
-		REQUIRE_FALSE(filter.EvaluateValue(7));
-	}
-}
 
 //===--------------------------------------------------------------------===//
 // WriteCoordinator & Seam #13 Tests (DSK-WRITE-003..005, DSK-WRITE-008)
@@ -1432,9 +563,8 @@ TEST_CASE("AdaptiveRuntimeFilterMerger 3-tier promotion, heterogeneous merge, an
 		REQUIRE_THROWS_AS(merger.SubmitWorkerContribution(mismatch_bloom), InvalidInputException);
 	}
 
-	SECTION("Complete empty build publishes COMPLETE_EMPTY and releases gate") {
-		auto gate = make_shared_ptr<ExternalInputGate>();
-		AdaptiveRuntimeFilterMerger merger(3, 256, 1024, 500000, true, gate);
+	SECTION("Complete empty build publishes COMPLETE_EMPTY") {
+		AdaptiveRuntimeFilterMerger merger(3, 256, 1024, 500000, true);
 		REQUIRE(merger.GetExpectedProducers() == 3U);
 		REQUIRE(merger.GetBloomBlockCount() == 256U);
 		REQUIRE(merger.SupportsMinMax());
@@ -1448,7 +578,6 @@ TEST_CASE("AdaptiveRuntimeFilterMerger 3-tier promotion, heterogeneous merge, an
 		REQUIRE(merger.GetState() == FilterPublishState::PUBLISHED);
 		REQUIRE(merger.GetEffectiveMode() == AdaptiveFilterMode::COMPLETE_EMPTY);
 		REQUIRE(merger.GetTotalDistinctCount() == 0ULL);
-		REQUIRE(gate->IsCompleted());
 		int64_t bmin = 0;
 		int64_t bmax = 0;
 		REQUIRE_FALSE(merger.GetMinMaxBounds(bmin, bmax));
@@ -1621,8 +750,7 @@ TEST_CASE("AdaptiveRuntimeFilterMerger 3-tier promotion, heterogeneous merge, an
 
 	SECTION("Saturation gracefully degrades to PUBLISHED MIN_MAX when bounds are complete, or DISABLED for VARCHAR") {
 		// 1. Explicit saturation waits for remaining producers so global [min, max] is complete.
-		auto gate = make_shared_ptr<ExternalInputGate>();
-		AdaptiveRuntimeFilterMerger sat_merger(2, 256, 16, 1000, true, gate);
+		AdaptiveRuntimeFilterMerger sat_merger(2, 256, 16, 1000, true);
 
 		AdaptiveFilterContribution w0;
 		w0.producer_partition = 0;
@@ -1634,7 +762,6 @@ TEST_CASE("AdaptiveRuntimeFilterMerger 3-tier promotion, heterogeneous merge, an
 		w0.saturated = true;
 		sat_merger.SubmitWorkerContribution(w0);
 		REQUIRE(sat_merger.GetState() == FilterPublishState::NOT_READY);
-		REQUIRE(gate->IsPending());
 
 		AdaptiveFilterContribution w1;
 		w1.producer_partition = 1;
@@ -1647,7 +774,6 @@ TEST_CASE("AdaptiveRuntimeFilterMerger 3-tier promotion, heterogeneous merge, an
 
 		REQUIRE(sat_merger.GetState() == FilterPublishState::PUBLISHED);
 		REQUIRE(sat_merger.GetEffectiveMode() == AdaptiveFilterMode::MIN_MAX);
-		REQUIRE(gate->IsCompleted());
 		int64_t bmin = 0;
 		int64_t bmax = 0;
 		REQUIRE(sat_merger.GetMinMaxBounds(bmin, bmax));
@@ -1680,8 +806,7 @@ TEST_CASE("AdaptiveRuntimeFilterMerger 3-tier promotion, heterogeneous merge, an
 		REQUIRE(bmax == 19999);
 
 		// 3. Saturated VARCHAR (supports_min_max = false) transitions IMMEDIATELY to DISABLED.
-		auto str_gate = make_shared_ptr<ExternalInputGate>();
-		AdaptiveRuntimeFilterMerger str_sat(2, 256, 16, 1000, false, str_gate);
+		AdaptiveRuntimeFilterMerger str_sat(2, 256, 16, 1000, false);
 		AdaptiveFilterContribution sw0;
 		sw0.producer_partition = 0;
 		sw0.empty = false;
@@ -1690,7 +815,6 @@ TEST_CASE("AdaptiveRuntimeFilterMerger 3-tier promotion, heterogeneous merge, an
 		str_sat.SubmitWorkerContribution(sw0);
 		REQUIRE(str_sat.GetState() == FilterPublishState::DISABLED);
 		REQUIRE(str_sat.GetEffectiveMode() == AdaptiveFilterMode::DISABLED);
-		REQUIRE(str_gate->IsCompleted());
 
 		// Late producer submission stays DISABLED cleanly.
 		AdaptiveFilterContribution sw1;
@@ -1702,24 +826,15 @@ TEST_CASE("AdaptiveRuntimeFilterMerger 3-tier promotion, heterogeneous merge, an
 		REQUIRE(str_sat.GetState() == FilterPublishState::DISABLED);
 	}
 
-	SECTION("Disable, Cancel, and concurrent multi-producer submissions") {
-		auto dis_gate = make_shared_ptr<ExternalInputGate>();
-		AdaptiveRuntimeFilterMerger dis_merger(2, 256, 16, 1000, true, dis_gate);
+	SECTION("Disable and concurrent multi-producer submissions") {
+		AdaptiveRuntimeFilterMerger dis_merger(2, 256, 16, 1000, true);
 		dis_merger.Disable();
 		REQUIRE(dis_merger.GetState() == FilterPublishState::DISABLED);
 		REQUIRE(dis_merger.GetEffectiveMode() == AdaptiveFilterMode::DISABLED);
-		REQUIRE(dis_gate->IsCompleted());
 		dis_merger.Disable(); // Idempotent.
 
-		auto can_gate = make_shared_ptr<ExternalInputGate>();
-		AdaptiveRuntimeFilterMerger can_merger(2, 256, 16, 1000, true, can_gate);
-		can_merger.Cancel();
-		REQUIRE(can_merger.GetState() == FilterPublishState::DISABLED);
-		REQUIRE(can_gate->IsCancelled());
-
 		constexpr uint32_t PRODUCERS = 4;
-		auto conc_gate = make_shared_ptr<ExternalInputGate>();
-		AdaptiveRuntimeFilterMerger conc_merger(PRODUCERS, 256, 8, 50000, true, conc_gate);
+		AdaptiveRuntimeFilterMerger conc_merger(PRODUCERS, 256, 8, 50000, true);
 		TestBarrier barrier(PRODUCERS);
 		vector<std::thread> threads;
 		threads.reserve(PRODUCERS);
@@ -1744,7 +859,6 @@ TEST_CASE("AdaptiveRuntimeFilterMerger 3-tier promotion, heterogeneous merge, an
 		REQUIRE(conc_merger.GetState() == FilterPublishState::PUBLISHED);
 		REQUIRE(conc_merger.GetEffectiveMode() == AdaptiveFilterMode::SPLIT_BLOCK_BLOOM);
 		REQUIRE(conc_merger.GetReceivedProducers() == PRODUCERS);
-		REQUIRE(conc_gate->IsCompleted());
 		int64_t bmin = 0;
 		int64_t bmax = 0;
 		REQUIRE(conc_merger.GetMinMaxBounds(bmin, bmax));
@@ -1764,8 +878,7 @@ TEST_CASE("AdaptiveRuntimeFilterMerger 3-tier promotion, heterogeneous merge, an
 		// 1. {empty=true, saturated=true} MUST publish DISABLED (never COMPLETE_EMPTY!), regardless of
 		// supports_min_max.
 		for (bool supports_mm : {true, false}) {
-			auto gate = make_shared_ptr<ExternalInputGate>();
-			AdaptiveRuntimeFilterMerger merger(1, 256, 16, 1000, supports_mm, gate);
+			AdaptiveRuntimeFilterMerger merger(1, 256, 16, 1000, supports_mm);
 			AdaptiveFilterContribution c;
 			c.producer_partition = 0;
 			c.empty = true;
@@ -1773,13 +886,11 @@ TEST_CASE("AdaptiveRuntimeFilterMerger 3-tier promotion, heterogeneous merge, an
 			merger.SubmitWorkerContribution(c);
 			REQUIRE(merger.GetState() == FilterPublishState::DISABLED);
 			REQUIRE(merger.GetEffectiveMode() == AdaptiveFilterMode::DISABLED);
-			REQUIRE(gate->IsCompleted());
 		}
 
 		// 2. Multi-producer: producer 0 sends {empty=true, saturated=true}, producer 1 sends valid keys -> DISABLED.
 		{
-			auto gate = make_shared_ptr<ExternalInputGate>();
-			AdaptiveRuntimeFilterMerger merger(2, 256, 16, 1000, true, gate);
+			AdaptiveRuntimeFilterMerger merger(2, 256, 16, 1000, true);
 			AdaptiveFilterContribution c0;
 			c0.producer_partition = 0;
 			c0.empty = true;
@@ -1787,7 +898,6 @@ TEST_CASE("AdaptiveRuntimeFilterMerger 3-tier promotion, heterogeneous merge, an
 			merger.SubmitWorkerContribution(c0);
 			REQUIRE(merger.GetState() == FilterPublishState::DISABLED);
 			REQUIRE(merger.GetEffectiveMode() == AdaptiveFilterMode::DISABLED);
-			REQUIRE(gate->IsCompleted());
 
 			AdaptiveFilterContribution c1;
 			c1.producer_partition = 1;
@@ -2017,49 +1127,6 @@ public:
 
 TEST_CASE("Deep review hardening: optimizer overflow/clamp, filter key types, split planner, and write coordinator",
           "[duckskein][optimizer][filter][provider][hardening]") {
-	SECTION("M3-1: ChooseAggregateStrategy has zero std::clamp UB when input_rows < worker_count") {
-		// Previously std::clamp(..., 1.0, min(g, n_per_worker)) had hi < lo whenever n_per_worker < 1.0 and g > 1.
-		REQUIRE(DistributedOptimizer::ChooseAggregateStrategy(true, true, 2, 2, 32, 8) ==
-		        AggregateStrategy::SINGLE_STAGE);
-		REQUIRE(DistributedOptimizer::ChooseAggregateStrategy(false, true, 3, 3, 64, 16) ==
-		        AggregateStrategy::SINGLE_STAGE);
-		REQUIRE(DistributedOptimizer::ChooseAggregateStrategy(true, true, 1, 1, 32, 4) ==
-		        AggregateStrategy::SINGLE_STAGE);
-		REQUIRE(DistributedOptimizer::ChooseAggregateStrategy(true, true, 4, 4, 32, 4) ==
-		        AggregateStrategy::SINGLE_STAGE);
-		REQUIRE(DistributedOptimizer::ChooseAggregateStrategy(true, true, 5, 5, 32, 4) ==
-		        AggregateStrategy::SINGLE_STAGE);
-	}
-
-	SECTION("M3-2: SelectCohortWidth and Plan avoid uint64 overflow and zero wraparound") {
-		const uint64_t umax = std::numeric_limits<uint64_t>::max();
-		const uint64_t expected_q = umax / 4ULL + (umax % 4ULL != 0ULL ? 1ULL : 0ULL);
-		const uint64_t expected_h = umax / 2ULL + (umax % 2ULL != 0ULL ? 1ULL : 0ULL);
-		REQUIRE(DistributedOptimizer::SelectCohortWidth(umax, 1ULL) == 1ULL);
-		REQUIRE(DistributedOptimizer::SelectCohortWidth(umax, 250001ULL) == expected_q);
-		REQUIRE(DistributedOptimizer::SelectCohortWidth(umax - 3ULL, 250001ULL) == (umax - 3ULL) / 4ULL);
-		REQUIRE(DistributedOptimizer::SelectCohortWidth(umax - 1ULL, 250001ULL) == (umax - 1ULL) / 4ULL + 1ULL);
-		// Verify w_half branch without overflow on large worker count.
-		const uint64_t large_w = (1ULL << 62) + 3ULL;
-		const uint64_t large_q = large_w / 4ULL + 1ULL;
-		const uint64_t large_h = large_w / 2ULL + 1ULL;
-		REQUIRE(DistributedOptimizer::SelectCohortWidth(large_w, 250001ULL) == large_q);
-		REQUIRE(expected_h > expected_q);
-		REQUIRE(large_h > large_q);
-
-		// Saturating multiplication for estimated_input_rows * 32 and cohort_width * effective_ppw.
-		DistributedPlanRequest req;
-		req.settings.execution = ExecutionMode::FORCE;
-		req.available_workers = (1ULL << 62);
-		req.settings.partitions_per_worker = 16ULL;
-		req.estimated_input_rows = umax / 8ULL; // rows * 32 would overflow without saturation.
-		req.estimated_input_bytes = 0ULL;
-		const auto dec = DistributedOptimizer::Plan(req);
-		REQUIRE(dec.decision == PlacementDecision::REMOTE);
-		REQUIRE(dec.cohort_width > 0ULL);
-		REQUIRE(dec.partition_count == umax);
-	}
-
 	SECTION("M3-8: AdaptiveRuntimeFilterMerger strictly rejects mixed int and string key types") {
 		AdaptiveRuntimeFilterMerger single_err_merger(2, 256, 16, 10000, false);
 

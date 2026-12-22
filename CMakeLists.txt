@@ -31,9 +31,6 @@ set(EXTENSION_SOURCES
     src/interface/error_and_config.cpp
     src/plan_ir/plan_envelope.cpp
     src/plan_ir/session_semantics.cpp
-    src/statistics/statistics_catalog.cpp
-    src/optimizer/distributed_optimizer.cpp
-    src/optimizer/hypergraph_join_order.cpp
     src/optimizer/two_stage_aggregate.cpp
     src/filter/runtime_filter.cpp
     src/provider/scan_files.cpp
@@ -86,11 +83,10 @@ endif()
 if(DUCKSKEIN_BUILD_CPP_TESTS)
     add_executable(duckskein_unittest
         test/duckskein/test_main.cpp
-        test/duckskein/test_plan_ir_and_statistics.cpp
+        test/duckskein/test_plan_ir.cpp
         test/duckskein/test_optimizer_filter_provider.cpp
         test/duckskein/test_scan_files.cpp
         test/duckskein/test_session_semantics.cpp
-        test/duckskein/test_hypergraph_join_order.cpp
         test/duckskein/test_crc32c.cpp
         test/duckskein/test_exchange.cpp
         test/duckskein/test_cluster_and_interface.cpp

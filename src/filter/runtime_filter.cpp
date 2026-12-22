@@ -8,217 +8,6 @@
 namespace duckdb {
 namespace duckskein {
 
-RuntimeFilterCoordinator::RuntimeFilterCoordinator(RuntimeFilterKind kind_p, uint32_t expected_producers_p,
-                                                   uint64_t max_bloom_entries_p, FilterWaitPolicy wait_policy_p,
-                                                   shared_ptr<ExternalInputGate> pre_init_gate_p)
-    : kind(kind_p), expected_producers(expected_producers_p), max_bloom_entries(max_bloom_entries_p),
-      wait_policy(wait_policy_p), pre_init_gate(std::move(pre_init_gate_p)),
-      received_producers(expected_producers_p, false) {
-	if (expected_producers == 0) {
-		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "INVALID_RUNTIME_FILTER",
-		                    "expected_producers must be strictly positive (> 0)");
-	}
-	if (kind == RuntimeFilterKind::BLOOM_SET && max_bloom_entries == 0) {
-		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "INVALID_RUNTIME_FILTER",
-		                    "max_bloom_entries must be strictly positive (> 0) for BLOOM_SET runtime filters");
-	}
-}
-
-void RuntimeFilterCoordinator::SubmitContribution(const RuntimeFilterContribution &contrib) {
-	if (contrib.producer_partition >= expected_producers) {
-		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "INVALID_PRODUCER_PARTITION",
-		                    StringUtil::Format("producer_partition %u out of range [0, %u)", contrib.producer_partition,
-		                                       expected_producers));
-	}
-	if (!contrib.overflowed && !contrib.empty) {
-		if (kind == RuntimeFilterKind::MIN_MAX && contrib.min_val > contrib.max_val) {
-			ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "INVALID_CONTRIBUTION_RANGE",
-			                    StringUtil::Format("contribution min_val (%lld) exceeds max_val (%lld)",
-			                                       contrib.min_val, contrib.max_val));
-		}
-		if (kind == RuntimeFilterKind::BLOOM_SET && contrib.keys.empty()) {
-			ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "EMPTY_BLOOM_CONTRIBUTION_KEYS",
-			                    "non-empty BLOOM_SET contribution must provide keys or set overflowed = true");
-		}
-	}
-
-	shared_ptr<ExternalInputGate> gate_to_complete;
-	{
-		lock_guard<mutex> guard(lock);
-		if (received_producers[contrib.producer_partition]) {
-			ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "DUPLICATE_FILTER_CONTRIBUTION",
-			                    StringUtil::Format("duplicate runtime filter contribution for producer_partition %u",
-			                                       contrib.producer_partition));
-		}
-		received_producers[contrib.producer_partition] = true;
-		received_count++;
-
-		if (state == FilterPublishState::DISABLED) {
-			return;
-		}
-		D_ASSERT(state == FilterPublishState::NOT_READY);
-
-		if (contrib.overflowed) {
-			state = FilterPublishState::DISABLED;
-			merged_keys.clear();
-			gate_to_complete = pre_init_gate;
-		} else if (!contrib.empty) {
-			int64_t contrib_min = contrib.min_val;
-			int64_t contrib_max = contrib.max_val;
-			bool overflow_detected = false;
-
-			if (kind == RuntimeFilterKind::BLOOM_SET) {
-				contrib_min = contrib.keys[0];
-				contrib_max = contrib.keys[0];
-				for (const int64_t key : contrib.keys) {
-					contrib_min = std::min(contrib_min, key);
-					contrib_max = std::max(contrib_max, key);
-					merged_keys.insert(key);
-					if (merged_keys.size() > max_bloom_entries) {
-						overflow_detected = true;
-						break;
-					}
-				}
-			}
-
-			if (overflow_detected) {
-				state = FilterPublishState::DISABLED;
-				merged_keys.clear();
-				gate_to_complete = pre_init_gate;
-			} else {
-				if (!has_non_empty_bounds) {
-					merged_min = contrib_min;
-					merged_max = contrib_max;
-					has_non_empty_bounds = true;
-				} else {
-					merged_min = std::min(merged_min, contrib_min);
-					merged_max = std::max(merged_max, contrib_max);
-				}
-			}
-		}
-
-		if (state == FilterPublishState::NOT_READY && received_count == expected_producers) {
-			state = FilterPublishState::PUBLISHED;
-			gate_to_complete = pre_init_gate;
-		}
-	}
-
-	if (gate_to_complete) {
-		gate_to_complete->Complete();
-	}
-}
-
-void RuntimeFilterCoordinator::CancelFilter() {
-	shared_ptr<ExternalInputGate> gate_to_cancel;
-	{
-		lock_guard<mutex> guard(lock);
-		state = FilterPublishState::DISABLED;
-		merged_keys.clear();
-		gate_to_cancel = pre_init_gate;
-	}
-	if (gate_to_cancel) {
-		gate_to_cancel->Cancel();
-	}
-}
-
-void RuntimeFilterCoordinator::DisableFilter() {
-	shared_ptr<ExternalInputGate> gate_to_complete;
-	{
-		lock_guard<mutex> guard(lock);
-		if (state != FilterPublishState::NOT_READY) {
-			return;
-		}
-		state = FilterPublishState::DISABLED;
-		merged_keys.clear();
-		gate_to_complete = pre_init_gate;
-	}
-	if (gate_to_complete) {
-		gate_to_complete->Complete();
-	}
-}
-
-bool RuntimeFilterCoordinator::EvaluateValue(int64_t value) const {
-	lock_guard<mutex> guard(lock);
-	if (state != FilterPublishState::PUBLISHED) {
-		return true;
-	}
-	if (!has_non_empty_bounds) {
-		return false;
-	}
-	if (value < merged_min || value > merged_max) {
-		return false;
-	}
-	if (kind == RuntimeFilterKind::BLOOM_SET) {
-		return merged_keys.find(value) != merged_keys.end();
-	}
-	return true;
-}
-
-bool RuntimeFilterCoordinator::EvaluateRangeOverlap(int64_t rg_min, int64_t rg_max) const {
-	if (rg_min > rg_max) {
-		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "INVALID_ROW_GROUP_RANGE",
-		                    StringUtil::Format("row group min (%lld) exceeds max (%lld)", rg_min, rg_max));
-	}
-	lock_guard<mutex> guard(lock);
-	if (state != FilterPublishState::PUBLISHED) {
-		return true;
-	}
-	if (!has_non_empty_bounds) {
-		return false;
-	}
-	return !(rg_max < merged_min || rg_min > merged_max);
-}
-
-FilterPublishState RuntimeFilterCoordinator::GetState() const {
-	lock_guard<mutex> guard(lock);
-	return state;
-}
-
-RuntimeFilterKind RuntimeFilterCoordinator::GetKind() const {
-	return kind;
-}
-
-FilterWaitPolicy RuntimeFilterCoordinator::GetWaitPolicy() const {
-	return wait_policy;
-}
-
-uint32_t RuntimeFilterCoordinator::GetExpectedProducers() const {
-	return expected_producers;
-}
-
-uint32_t RuntimeFilterCoordinator::GetReceivedProducers() const {
-	lock_guard<mutex> guard(lock);
-	return received_count;
-}
-
-uint64_t RuntimeFilterCoordinator::GetMaxBloomEntries() const {
-	return max_bloom_entries;
-}
-
-bool RuntimeFilterCoordinator::IsCompleteEmptySet() const {
-	lock_guard<mutex> guard(lock);
-	return state == FilterPublishState::PUBLISHED && !has_non_empty_bounds;
-}
-
-bool RuntimeFilterCoordinator::GetMinMaxBounds(int64_t &out_min, int64_t &out_max) const {
-	lock_guard<mutex> guard(lock);
-	if (state != FilterPublishState::PUBLISHED || !has_non_empty_bounds) {
-		return false;
-	}
-	out_min = merged_min;
-	out_max = merged_max;
-	return true;
-}
-
-idx_t RuntimeFilterCoordinator::GetMergedKeyCount() const {
-	lock_guard<mutex> guard(lock);
-	return merged_keys.size();
-}
-
-shared_ptr<ExternalInputGate> RuntimeFilterCoordinator::GetPreInitGate() const {
-	return pre_init_gate;
-}
-
 //===--------------------------------------------------------------------===//
 // Canonical Cross-Process Hash Helpers & SplitBlockBloomFilter
 //===--------------------------------------------------------------------===//
@@ -445,10 +234,9 @@ bool SplitBlockBloomFilter::DeserializeBytes(const vector<uint8_t> &bytes, Split
 
 AdaptiveRuntimeFilterMerger::AdaptiveRuntimeFilterMerger(uint32_t expected_producers_p, uint32_t bloom_num_blocks_p,
                                                          uint32_t in_set_limit_p, uint64_t max_bloom_ndv_p,
-                                                         bool supports_min_max_p,
-                                                         shared_ptr<ExternalInputGate> pre_init_gate_p)
+                                                         bool supports_min_max_p)
     : expected_producers(expected_producers_p), bloom_num_blocks(bloom_num_blocks_p), in_set_limit(in_set_limit_p),
-      max_bloom_ndv(max_bloom_ndv_p), supports_min_max(supports_min_max_p), pre_init_gate(std::move(pre_init_gate_p)),
+      max_bloom_ndv(max_bloom_ndv_p), supports_min_max(supports_min_max_p),
       received_producers(expected_producers_p, false) {
 	if (expected_producers == 0) {
 		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "INVALID_RUNTIME_FILTER",
@@ -525,205 +313,172 @@ void AdaptiveRuntimeFilterMerger::SubmitWorkerContribution(const AdaptiveFilterC
 		has_incoming_bloom = true;
 	}
 
-	shared_ptr<ExternalInputGate> gate_to_complete;
-	{
-		lock_guard<mutex> guard(lock);
-		if (received_producers[contrib.producer_partition]) {
-			ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "DUPLICATE_FILTER_CONTRIBUTION",
-			                    StringUtil::Format("duplicate runtime filter contribution for producer_partition %u",
-			                                       contrib.producer_partition));
+	lock_guard<mutex> guard(lock);
+	if (received_producers[contrib.producer_partition]) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "DUPLICATE_FILTER_CONTRIBUTION",
+		                    StringUtil::Format("duplicate runtime filter contribution for producer_partition %u",
+		                                       contrib.producer_partition));
+	}
+	const bool contrib_declares_key_type = !contrib.empty || contrib.is_string_key || !contrib.exact_int_keys.empty() ||
+	                                       !contrib.exact_string_keys.empty();
+	if (contrib_declares_key_type) {
+		if (key_type_established && is_string_key != contrib.is_string_key) {
+			ThrowDuckSkeinError(
+			    DuckSkeinErrorClass::INVALID_ARGUMENT, "MIXED_RUNTIME_FILTER_KEY_TYPE",
+			    "Worker contribution key type (is_string_key) conflicts with previously submitted contributions");
 		}
-		const bool contrib_declares_key_type = !contrib.empty || contrib.is_string_key ||
-		                                       !contrib.exact_int_keys.empty() || !contrib.exact_string_keys.empty();
-		if (contrib_declares_key_type) {
-			if (key_type_established && is_string_key != contrib.is_string_key) {
-				ThrowDuckSkeinError(
-				    DuckSkeinErrorClass::INVALID_ARGUMENT, "MIXED_RUNTIME_FILTER_KEY_TYPE",
-				    "Worker contribution key type (is_string_key) conflicts with previously submitted contributions");
-			}
-			key_type_established = true;
-			is_string_key = contrib.is_string_key;
-		}
-		received_producers[contrib.producer_partition] = true;
-		received_count++;
+		key_type_established = true;
+		is_string_key = contrib.is_string_key;
+	}
+	received_producers[contrib.producer_partition] = true;
+	received_count++;
 
-		if (state != FilterPublishState::NOT_READY) {
-			return;
-		}
+	if (state != FilterPublishState::NOT_READY) {
+		return;
+	}
 
-		// Handle explicit producer saturation before `!contrib.empty` so `{empty=true, saturated=true}` fails open
-		// to DISABLED instead of falsely publishing COMPLETE_EMPTY.
-		if (contrib.saturated) {
-			MarkSaturatedLocked();
-			if (contrib.empty || !contrib.has_bounds) {
+	// Handle explicit producer saturation before `!contrib.empty` so `{empty=true, saturated=true}` fails open
+	// to DISABLED instead of falsely publishing COMPLETE_EMPTY.
+	if (contrib.saturated) {
+		MarkSaturatedLocked();
+		if (contrib.empty || !contrib.has_bounds) {
+			bounds_incomplete = true;
+		}
+	}
+
+	if (!contrib.empty) {
+		any_non_empty = true;
+
+		// Always widen global min/max bounds across every non-empty producer so degraded MIN_MAX is exact.
+		if (supports_min_max) {
+			if (contrib.has_bounds) {
+				if (!has_non_empty_bounds) {
+					merged_min = contrib.min_val;
+					merged_max = contrib.max_val;
+					has_non_empty_bounds = true;
+				} else {
+					merged_min = std::min(merged_min, contrib.min_val);
+					merged_max = std::max(merged_max, contrib.max_val);
+				}
+			} else {
+				// A non-empty contribution lacking bounds makes global [min, max] incomplete.
 				bounds_incomplete = true;
 			}
 		}
 
-		if (!contrib.empty) {
-			any_non_empty = true;
+		uint64_t contrib_distinct = contrib.distinct_count;
+		if (contrib_distinct == 0) {
+			contrib_distinct = !contrib.exact_int_keys.empty()
+			                       ? static_cast<uint64_t>(contrib.exact_int_keys.size())
+			                       : static_cast<uint64_t>(contrib.exact_string_keys.size());
+		}
+		reported_distinct_sum = SaturatingAddU64(reported_distinct_sum, contrib_distinct);
 
-			// Always widen global min/max bounds across every non-empty producer so degraded MIN_MAX is exact.
-			if (supports_min_max) {
-				if (contrib.has_bounds) {
-					if (!has_non_empty_bounds) {
-						merged_min = contrib.min_val;
-						merged_max = contrib.max_val;
-						has_non_empty_bounds = true;
-					} else {
-						merged_min = std::min(merged_min, contrib.min_val);
-						merged_max = std::max(merged_max, contrib.max_val);
-					}
-				} else {
-					// A non-empty contribution lacking bounds makes global [min, max] incomplete.
-					bounds_incomplete = true;
-				}
-			}
-
-			uint64_t contrib_distinct = contrib.distinct_count;
-			if (contrib_distinct == 0) {
-				contrib_distinct = !contrib.exact_int_keys.empty()
-				                       ? static_cast<uint64_t>(contrib.exact_int_keys.size())
-				                       : static_cast<uint64_t>(contrib.exact_string_keys.size());
-			}
-			reported_distinct_sum = SaturatingAddU64(reported_distinct_sum, contrib_distinct);
-
-			if (!is_saturated) {
-				if (has_incoming_bloom) {
-					PromoteToBloomLocked();
-					const bool merged_ok = merged_bloom.MergeFrom(incoming_bloom);
-					if (!merged_ok) {
-						MarkSaturatedLocked();
-					}
-				} else if (!contrib.exact_string_keys.empty()) {
-					if (using_bloom) {
-						for (const auto &key : contrib.exact_string_keys) {
-							merged_bloom.InsertHash64(RuntimeFilterHashBytes(key.data(), key.size()));
-						}
-					} else {
-						for (const auto &key : contrib.exact_string_keys) {
-							if (!using_bloom) {
-								merged_string_keys.insert(key);
-								if (merged_string_keys.size() > static_cast<idx_t>(in_set_limit)) {
-									PromoteToBloomLocked();
-								}
-							} else {
-								merged_bloom.InsertHash64(RuntimeFilterHashBytes(key.data(), key.size()));
-							}
-						}
-					}
-				} else if (!contrib.exact_int_keys.empty()) {
-					if (using_bloom) {
-						for (int64_t key : contrib.exact_int_keys) {
-							merged_bloom.InsertHash64(RuntimeFilterHashInt64(key));
-						}
-					} else {
-						for (int64_t key : contrib.exact_int_keys) {
-							if (!using_bloom) {
-								merged_int_keys.insert(key);
-								if (merged_int_keys.size() > static_cast<idx_t>(in_set_limit)) {
-									PromoteToBloomLocked();
-								}
-							} else {
-								merged_bloom.InsertHash64(RuntimeFilterHashInt64(key));
-							}
-						}
-					}
-				} else {
-					// A non-empty contribution carrying neither exact keys nor a Bloom filter (e.g. bounds-only)
-					// cannot safely merge with key/Bloom peers; degrade to MIN_MAX or DISABLED.
+		if (!is_saturated) {
+			if (has_incoming_bloom) {
+				PromoteToBloomLocked();
+				const bool merged_ok = merged_bloom.MergeFrom(incoming_bloom);
+				if (!merged_ok) {
 					MarkSaturatedLocked();
 				}
-
-				if (!is_saturated) {
-					const uint64_t distinct_estimate =
-					    using_bloom
-					        ? reported_distinct_sum
-					        : static_cast<uint64_t>(is_string_key ? merged_string_keys.size() : merged_int_keys.size());
-					if (distinct_estimate > max_bloom_ndv ||
-					    (using_bloom && merged_bloom.EstimatedFillRatio() > MAX_BLOOM_FILL_RATIO)) {
-						MarkSaturatedLocked();
+			} else if (!contrib.exact_string_keys.empty()) {
+				if (using_bloom) {
+					for (const auto &key : contrib.exact_string_keys) {
+						merged_bloom.InsertHash64(RuntimeFilterHashBytes(key.data(), key.size()));
 					}
+				} else {
+					for (const auto &key : contrib.exact_string_keys) {
+						if (!using_bloom) {
+							merged_string_keys.insert(key);
+							if (merged_string_keys.size() > static_cast<idx_t>(in_set_limit)) {
+								PromoteToBloomLocked();
+							}
+						} else {
+							merged_bloom.InsertHash64(RuntimeFilterHashBytes(key.data(), key.size()));
+						}
+					}
+				}
+			} else if (!contrib.exact_int_keys.empty()) {
+				if (using_bloom) {
+					for (int64_t key : contrib.exact_int_keys) {
+						merged_bloom.InsertHash64(RuntimeFilterHashInt64(key));
+					}
+				} else {
+					for (int64_t key : contrib.exact_int_keys) {
+						if (!using_bloom) {
+							merged_int_keys.insert(key);
+							if (merged_int_keys.size() > static_cast<idx_t>(in_set_limit)) {
+								PromoteToBloomLocked();
+							}
+						} else {
+							merged_bloom.InsertHash64(RuntimeFilterHashInt64(key));
+						}
+					}
+				}
+			} else {
+				// A non-empty contribution carrying neither exact keys nor a Bloom filter (e.g. bounds-only)
+				// cannot safely merge with key/Bloom peers; degrade to MIN_MAX or DISABLED.
+				MarkSaturatedLocked();
+			}
+
+			if (!is_saturated) {
+				const uint64_t distinct_estimate =
+				    using_bloom
+				        ? reported_distinct_sum
+				        : static_cast<uint64_t>(is_string_key ? merged_string_keys.size() : merged_int_keys.size());
+				if (distinct_estimate > max_bloom_ndv ||
+				    (using_bloom && merged_bloom.EstimatedFillRatio() > MAX_BLOOM_FILL_RATIO)) {
+					MarkSaturatedLocked();
 				}
 			}
 		}
+	}
 
-		// If saturated and MIN_MAX degradation is impossible, disable immediately so consumers stop waiting.
-		if (is_saturated && (!supports_min_max || bounds_incomplete)) {
-			state = FilterPublishState::DISABLED;
-			effective_mode = AdaptiveFilterMode::DISABLED;
-			gate_to_complete = pre_init_gate;
-		}
+	// If saturated and MIN_MAX degradation is impossible, disable immediately so consumers stop waiting.
+	if (is_saturated && (!supports_min_max || bounds_incomplete)) {
+		state = FilterPublishState::DISABLED;
+		effective_mode = AdaptiveFilterMode::DISABLED;
+	}
 
-		if (state == FilterPublishState::NOT_READY && received_count == expected_producers) {
-			if (is_saturated) {
-				if (supports_min_max && has_non_empty_bounds && !bounds_incomplete) {
-					state = FilterPublishState::PUBLISHED;
-					effective_mode = AdaptiveFilterMode::MIN_MAX;
-				} else {
-					state = FilterPublishState::DISABLED;
-					effective_mode = AdaptiveFilterMode::DISABLED;
-				}
-			} else if (!any_non_empty) {
-				state = FilterPublishState::PUBLISHED;
-				effective_mode = AdaptiveFilterMode::COMPLETE_EMPTY;
-			} else if (using_bloom) {
-				state = FilterPublishState::PUBLISHED;
-				effective_mode = AdaptiveFilterMode::SPLIT_BLOCK_BLOOM;
-			} else if (!merged_int_keys.empty() || !merged_string_keys.empty()) {
-				state = FilterPublishState::PUBLISHED;
-				effective_mode = AdaptiveFilterMode::EXACT_IN_SET;
-			} else if (supports_min_max && has_non_empty_bounds && !bounds_incomplete) {
+	if (state == FilterPublishState::NOT_READY && received_count == expected_producers) {
+		if (is_saturated) {
+			if (supports_min_max && has_non_empty_bounds && !bounds_incomplete) {
 				state = FilterPublishState::PUBLISHED;
 				effective_mode = AdaptiveFilterMode::MIN_MAX;
 			} else {
 				state = FilterPublishState::DISABLED;
 				effective_mode = AdaptiveFilterMode::DISABLED;
 			}
-			gate_to_complete = pre_init_gate;
+		} else if (!any_non_empty) {
+			state = FilterPublishState::PUBLISHED;
+			effective_mode = AdaptiveFilterMode::COMPLETE_EMPTY;
+		} else if (using_bloom) {
+			state = FilterPublishState::PUBLISHED;
+			effective_mode = AdaptiveFilterMode::SPLIT_BLOCK_BLOOM;
+		} else if (!merged_int_keys.empty() || !merged_string_keys.empty()) {
+			state = FilterPublishState::PUBLISHED;
+			effective_mode = AdaptiveFilterMode::EXACT_IN_SET;
+		} else if (supports_min_max && has_non_empty_bounds && !bounds_incomplete) {
+			state = FilterPublishState::PUBLISHED;
+			effective_mode = AdaptiveFilterMode::MIN_MAX;
+		} else {
+			state = FilterPublishState::DISABLED;
+			effective_mode = AdaptiveFilterMode::DISABLED;
 		}
-	}
-
-	if (gate_to_complete) {
-		gate_to_complete->Complete();
 	}
 }
 
 void AdaptiveRuntimeFilterMerger::Disable() {
-	shared_ptr<ExternalInputGate> gate_to_complete;
-	{
-		lock_guard<mutex> guard(lock);
-		if (state != FilterPublishState::NOT_READY) {
-			return;
-		}
-		state = FilterPublishState::DISABLED;
-		effective_mode = AdaptiveFilterMode::DISABLED;
-		merged_int_keys.clear();
-		merged_string_keys.clear();
-		merged_bloom.Reset();
-		using_bloom = false;
-		gate_to_complete = pre_init_gate;
+	lock_guard<mutex> guard(lock);
+	if (state != FilterPublishState::NOT_READY) {
+		return;
 	}
-	if (gate_to_complete) {
-		gate_to_complete->Complete();
-	}
-}
-
-void AdaptiveRuntimeFilterMerger::Cancel() {
-	shared_ptr<ExternalInputGate> gate_to_cancel;
-	{
-		lock_guard<mutex> guard(lock);
-		state = FilterPublishState::DISABLED;
-		effective_mode = AdaptiveFilterMode::DISABLED;
-		merged_int_keys.clear();
-		merged_string_keys.clear();
-		merged_bloom.Reset();
-		using_bloom = false;
-		gate_to_cancel = pre_init_gate;
-	}
-	if (gate_to_cancel) {
-		gate_to_cancel->Cancel();
-	}
+	state = FilterPublishState::DISABLED;
+	effective_mode = AdaptiveFilterMode::DISABLED;
+	merged_int_keys.clear();
+	merged_string_keys.clear();
+	merged_bloom.Reset();
+	using_bloom = false;
 }
 
 FilterPublishState AdaptiveRuntimeFilterMerger::GetState() const {
