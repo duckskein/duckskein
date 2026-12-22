@@ -2228,9 +2228,9 @@ TEST_CASE("Real 3-worker multi-process parallel Parquet writes, SHARED_SPOOL, fa
 		QueryExpectError(con, copy_to_topn("FROM local_rows"),
 		                 "UNSUPPORTED_STATEMENT: [NO_DISTRIBUTED_PLAN] the statement reads a temporary table");
 		QueryExpectError(con,
-		                 copy_to_topn("SELECT cardinality(MAP {l_orderkey: 1}) AS c FROM read_parquet('" +
+		                 copy_to_topn("SELECT in_search_path('memory', l_comment) AS v FROM read_parquet('" +
 		                              EscapeSqlLiteral(lineitem_glob) + "')"),
-		                 "cannot be restored without binding it again");
+		                 "reads the session, which a plan does not hold");
 		REQUIRE(!fs.DirectoryExists(out_topn));
 		QueryOk(con, "SET duckskein_execution = 'auto'");
 		QueryOk(con, topn_copy);

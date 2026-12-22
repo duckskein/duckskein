@@ -5,8 +5,8 @@ Subject: [PATCH 04/13] Add a native physical plan codec
 
 The codec encodes the static graph of a physical plan and restores it into a
 new PhysicalPlan in another ClientContext, without binding, optimizing or
-physical planning again. Execution state is never encoded: restored operators
-start without any state.
+physical planning the statement again. Execution state is never encoded:
+restored operators start without any state.
 
 It covers every read-only operator that planning produces: scans of tables,
 files and in-memory rows, filters, projections, all joins (hash, nested loop,
@@ -61,12 +61,15 @@ without a codec.
   (de)serializer: a scalar, aggregate, window or table function is restored
   from the catalog overload it belongs to, which the encoder locates and
   restore finds again by its declared parameters and its catalog entry
-  instead of by overload resolution, and it is never bound again: no bind,
-  no bind_expression, no cast on a return type mismatch, and no names of
-  keyword arguments guessed from aliases. Its bound name and return type are
-  restored as encoded. A function without a bind data codec is accepted only
-  if binding cannot have changed it and it has exactly the callbacks and
-  properties of its catalog overload. A function that binding renamed keeps
+  instead of by overload resolution, without a cast on a return type
+  mismatch and without names of keyword arguments guessed from aliases. Its
+  bound name and return type are restored as encoded. A function with a bind
+  data codec is not bound again. Without one, a function that binding cannot
+  have changed must have exactly the callbacks and properties of its catalog
+  overload. A scalar function that binding can change is bound again on that
+  overload if it is CONSISTENT, so that its bind depends on the arguments
+  alone, and restore refuses it if its types then differ from the plan. All
+  other functions are refused, among them those that read the session. A function that binding renamed keeps
   the codec of the overload it was bound from; a logical plan binds it again
   by its bound name. The sorted aggregate wrapper, aggregate state export,
   combine_aggr and finalize are restored with the aggregate they wrap.
@@ -101,10 +104,9 @@ without a codec.
   and the projection expressions pushed into the scan. Readers, buffers and
   metadata that binding opened are not serialized, a restored scan opens its
   files when it runs; both verifications skip the two logging tests that
-  observe this. Logical plans restore the scans the same way; a logical plan
-  deserialized before it is optimized therefore lacks the file statistics
-  its bind read, and verify_serializer skips the two tests that observe
-  them.
+  observe this. Logical plans with these scans are still
+  not verified by serializing them and not merged as common subplans: a
+  restored one lacks the statistics that its bind read from the files.
 - MultiFileOptions and MultiFileReaderBindData also serialize the column
   mapping mode, the options of custom readers and the schema a reader sets,
   and the parquet options the legacy variant encoding, from v2.0.0 on.
@@ -2192,10 +2194,10 @@ index 0ee8876aedf..52c52a92732 100644
  	static duckdb::unique_ptr<FunctionLocalState>
  	InitCalendarCache(ExpressionState &state, const BoundFunctionExpression &expr, FunctionData *bind_data);
 diff --git a/extension/parquet/parquet_multi_file_info.cpp b/extension/parquet/parquet_multi_file_info.cpp
-index 18ec4822bcf..8c7bb6543cb 100644
+index 18ec4822bcf..30271b79384 100644
 --- a/extension/parquet/parquet_multi_file_info.cpp
 +++ b/extension/parquet/parquet_multi_file_info.cpp
-@@ -279,12 +279,21 @@ static unique_ptr<FunctionData> ParquetMultiFileBind(ClientContext &context, Tab
+@@ -279,12 +279,24 @@ static unique_ptr<FunctionData> ParquetMultiFileBind(ClientContext &context, Tab
  	                                                        ParquetScanFunction::GetMultiFileSettings());
  }
  
@@ -2212,6 +2214,9 @@ index 18ec4822bcf..8c7bb6543cb 100644
  	                                                            GetMultiFileSettings(), ParquetMultiFileBind);
  	result.GetSignature().ExtendTypedKwargs(
  	    [](TypedKwargs &options) { options.Add("bound_schema", LogicalType::ANY); });
++	// the callbacks are for physical plans: a restored logical plan lacks the statistics that the bind read from the
++	// files
++	result.verify_serialization = false;
 +	result.serialize = TableFunctionMultiFileWrapper::MultiFileSerialize;
 +	result.deserialize = ParquetMultiFileDeserialize;
  	// the callbacks below describe the scan rather than one of its files, so they are set on the wrapper
@@ -3026,7 +3031,7 @@ index 676be10a0dd..05489dc37ba 100644
  	return other.columns.size() == columns.size() || empty || other.empty;
  }
 diff --git a/src/execution/operator/csv_scanner/table_function/read_single_csv_file.cpp b/src/execution/operator/csv_scanner/table_function/read_single_csv_file.cpp
-index 0f768c747f0..6bc8cba70d8 100644
+index 0f768c747f0..54a405e848e 100644
 --- a/src/execution/operator/csv_scanner/table_function/read_single_csv_file.cpp
 +++ b/src/execution/operator/csv_scanner/table_function/read_single_csv_file.cpp
 @@ -1,5 +1,7 @@
@@ -3157,13 +3162,16 @@ index 0f768c747f0..6bc8cba70d8 100644
  	ReadCSVAddNamedParameters(read_csv);
  	return read_csv;
  }
-@@ -524,7 +572,11 @@ TableFunction ReadCSVTableFunction::GetMultiFileFunction(Identifier name) {
+@@ -524,7 +572,14 @@ TableFunction ReadCSVTableFunction::GetMultiFileFunction(Identifier name) {
  	// the scanner converts to the types the scan asks for while parsing, rather than casting its output
  	settings.supports_cast_map = true;
  	settings.reports_bytes_scanned = true;
 -	return TableFunctionMultiFileWrapper::CreateFunction(GetSingleFileFunction(), std::move(name), std::move(settings));
 +	auto result =
 +	    TableFunctionMultiFileWrapper::CreateFunction(GetSingleFileFunction(), std::move(name), std::move(settings));
++	// the callbacks are for physical plans: a restored logical plan lacks the statistics that the bind read from the
++	// files
++	result.verify_serialization = false;
 +	result.serialize = TableFunctionMultiFileWrapper::MultiFileSerialize;
 +	result.deserialize = TableFunctionMultiFileWrapper::MultiFileDeserialize;
 +	return result;
@@ -9863,10 +9871,10 @@ index 6bc03ded8c3..a5500276b7d 100644
  	BindWindowFunction(shared_ptr<const WindowFunction> function, vector<unique_ptr<Expression>> children,
  	                   vector<pair<Identifier, unique_ptr<Expression>>> keyword_args, vector<LogicalType> &order_types,
 diff --git a/src/include/duckdb/function/function_serialization.hpp b/src/include/duckdb/function/function_serialization.hpp
-index b2593883d50..e6de11cb7db 100644
+index b2593883d50..87c8303d031 100644
 --- a/src/include/duckdb/function/function_serialization.hpp
 +++ b/src/include/duckdb/function/function_serialization.hpp
-@@ -8,28 +8,53 @@
+@@ -8,28 +8,54 @@
  
  #pragma once
  
@@ -9885,7 +9893,8 @@ index b2593883d50..e6de11cb7db 100644
  class ClientContext;
 +struct DynamicFilterData;
 +
-+//! Marks a (de)serializer that restores functions exactly as they were bound, without binding them again
++//! Marks a (de)serializer that restores functions exactly as they were bound. It selects their overload by its identity
++//! and binds only functions again whose bind depends on nothing but the arguments
 +struct StrictFunctionSerialization : public SerializationData::CustomData {
 +	static string GetType() {
 +		return "strict_function_serialization";
@@ -9927,7 +9936,7 @@ index b2593883d50..e6de11cb7db 100644
  		}
  		return QualifiedName(catalog.empty() ? Identifier::SystemCatalog() : catalog,
  		                     schema.empty() ? Identifier::DefaultSchema() : schema, std::move(name));
-@@ -73,10 +98,202 @@ private:
+@@ -73,10 +99,225 @@ private:
  		function.SetLogicalReturnType(return_type.IsAggregateState() ? function.GetReturnType() : return_type);
  	}
  
@@ -9940,6 +9949,25 @@ index b2593883d50..e6de11cb7db 100644
 +			}
 +		}
 +		return function.HasBindCallback();
++	}
++
++	//! Whether a function reads the session that it is bound or runs in. A plan does not hold the session
++	template <class FUNC>
++	static bool ReadsSession(const FUNC &function) {
++		if constexpr (std::is_same_v<FUNC, BoundScalarFunction>) {
++			return function.GetStability() == FunctionStability::CONSISTENT_WITHIN_QUERY;
++		}
++		return false;
++	}
++
++	//! Whether binding a function again with the arguments of the plan restores it. The bind of a consistent function
++	//! depends on nothing else
++	template <class FUNC>
++	static bool CanBindAgain(const FUNC &function) {
++		if constexpr (std::is_same_v<FUNC, BoundScalarFunction>) {
++			return function.GetStability() == FunctionStability::CONSISTENT;
++		}
++		return false;
 +	}
 +
 +	//! The declared parameters identify an overload in its set; binding may have specialized the return type
@@ -10030,7 +10058,7 @@ index b2593883d50..e6de11cb7db 100644
 +				throw NotImplementedException("Function %s catalog overload lacks matching deserialization callback",
 +				                              function.GetName());
 +			}
-+		} else if (!IsCatalogFunction(function, catalog_overload)) {
++		} else if (!CanBindChangeFunction(function) && !IsCatalogFunction(function, catalog_overload)) {
 +			throw NotImplementedException("Function %s differs from its catalog overload", function.GetName());
 +		}
 +		return overload;
@@ -10091,7 +10119,8 @@ index b2593883d50..e6de11cb7db 100644
 +	static void SerializeResolvedTypes(Serializer &serializer, const optional_ptr<FunctionData> bind_data,
 +	                                   const FUNC &function) {
 +	}
-+	template <class FUNC>
+ 	template <class FUNC>
+-	static void Serialize(Serializer &serializer, const FUNC &function, optional_ptr<FunctionData> bind_info) {
 +	static unique_ptr<FunctionData> DeserializeResolvedTypes(Deserializer &deserializer, FUNC &function) {
 +		function.SetReturnType(deserializer.Get<const LogicalType &>());
 +		return nullptr;
@@ -10113,8 +10142,7 @@ index b2593883d50..e6de11cb7db 100644
 +	}
 +
 +	//! Returns whether the plan holds the bind data; without it, the function is bound again when it is restored
- 	template <class FUNC>
--	static void Serialize(Serializer &serializer, const FUNC &function, optional_ptr<FunctionData> bind_info) {
++	template <class FUNC>
 +	static bool Serialize(Serializer &serializer, const FUNC &function, optional_ptr<FunctionData> bind_info) {
  		D_ASSERT(!function.GetName().empty());
 +		const auto strict = IsStrict(serializer);
@@ -10123,7 +10151,11 @@ index b2593883d50..e6de11cb7db 100644
 +			// a function that its bind renamed is found again by its bound name, and bound again
 +			has_serialize = false;
 +		}
-+		if (strict && !has_serialize && (bind_info || CanBindChangeFunction(function))) {
++		if (strict && !has_serialize && ReadsSession(function)) {
++			throw NotImplementedException("Function %s reads the session, which a plan does not hold",
++			                              function.GetName());
++		}
++		if (strict && !has_serialize && (bind_info || CanBindChangeFunction(function)) && !CanBindAgain(function)) {
 +			throw NotImplementedException("Function %s cannot be restored without binding it again",
 +			                              function.GetName());
 +		}
@@ -10131,7 +10163,7 @@ index b2593883d50..e6de11cb7db 100644
  		if (!serializer.ShouldSerialize(StorageVersion::V2_0_0)) {
  			serializer.WriteProperty(500, "name", function.GetName());
  		}
-@@ -94,16 +311,37 @@ public:
+@@ -94,16 +335,37 @@ public:
  			serializer.WritePropertyWithDefault(506, "schema_name", function.GetSchemaName(), Identifier());
  		}
  
@@ -10170,7 +10202,7 @@ index b2593883d50..e6de11cb7db 100644
  	}
  
  	//! Older versions select a table function by its positional arguments alone
-@@ -237,10 +475,16 @@ public:
+@@ -237,10 +499,16 @@ public:
  		auto name = deserializer.ReadPropertyWithDefault<Identifier>(500, "name");
  		auto arguments = deserializer.ReadProperty<vector<LogicalType>>(501, "arguments");
  		auto original_arguments = deserializer.ReadPropertyWithDefault<vector<LogicalType>>(502, "original_arguments");
@@ -10188,7 +10220,7 @@ index b2593883d50..e6de11cb7db 100644
  
  		RestoreErasedArguments(arguments, original_arguments);
  		if (named_arguments.empty()) {
-@@ -261,8 +505,10 @@ public:
+@@ -261,8 +529,10 @@ public:
  		                   keyword_types);
  		FunctionBinder binder(context);
  		ErrorData error;
@@ -10201,7 +10233,7 @@ index b2593883d50..e6de11cb7db 100644
  			func_idx = SelectWithoutNamedArguments(binder, qualified_name.Name(), functions, positional_types);
  		}
  		if (!func_idx.IsValid()) {
-@@ -271,6 +517,9 @@ public:
+@@ -271,6 +541,9 @@ public:
  		}
  
  		BoundTableFunction function(functions.GetFunctionByOffset(func_idx.GetIndex()));
@@ -10211,7 +10243,7 @@ index b2593883d50..e6de11cb7db 100644
  		function.GetArguments() = std::move(arguments);
  		function.SetNamedArguments(positional_count, std::move(named_arguments));
  		return make_pair(std::move(function), has_serialize);
-@@ -288,6 +537,168 @@ public:
+@@ -288,6 +561,168 @@ public:
  		return result;
  	}
  
@@ -10380,7 +10412,7 @@ index b2593883d50..e6de11cb7db 100644
  	static bool TypeRequiresAssignment(const LogicalType &type) {
  		switch (type.id()) {
  		case LogicalTypeId::SQLNULL:
-@@ -375,15 +786,27 @@ public:
+@@ -375,15 +810,27 @@ public:
  		auto name = deserializer.ReadPropertyWithDefault<Identifier>(500, "name");
  		auto arguments = deserializer.ReadProperty<vector<LogicalType>>(501, "arguments");
  		auto original_arguments = deserializer.ReadPropertyWithDefault<vector<LogicalType>>(502, "original_arguments");
@@ -10410,7 +10442,7 @@ index b2593883d50..e6de11cb7db 100644
  			// The function is specified as having no arguments, but somehow expressions were passed anyway
  			// Assume this is a "varargs" function and use the types of the expressions as the arguments
  			// This can happen when we change a function that used to take varargs, to no longer do so.
-@@ -409,7 +832,7 @@ public:
+@@ -409,7 +856,7 @@ public:
  			// names were serialized leaves both fields empty and holds the names in the aliases of its children
  			const bool argument_names_serialized = positional_count != 0;
  			positional_count = arguments.size();
@@ -10419,7 +10451,7 @@ index b2593883d50..e6de11cb7db 100644
  				RestoreNamesFromAliases(functions, children, return_type, positional_count, named_arguments);
  			}
  		}
-@@ -439,8 +862,10 @@ public:
+@@ -439,8 +886,10 @@ public:
  		FunctionBinder binder(context);
  		binder.arguments_collated = true;
  		ErrorData error;
@@ -10432,25 +10464,54 @@ index b2593883d50..e6de11cb7db 100644
  		    legacy_without_original_arguments && named_arguments.empty() && !arguments.empty()) {
  			overload = SelectByLeadingArguments(functions, arguments, return_type);
  			positional_count = arguments.size();
-@@ -454,8 +879,8 @@ public:
+@@ -454,8 +903,17 @@ public:
  
  		const auto function = functions.GetFunctionByOffset(overload.GetIndex());
  
--		// Does this function support serializing its bound data?
--		if (!has_serialize) {
-+		// Does this function support serializing its bound data? A strict deserializer never binds again
-+		if (!has_serialize && !strict) {
- 			// No, then just rebind the function
- 			try {
- 				// Split children into positional and keyword args expression
-@@ -484,24 +909,57 @@ public:
- 
- 		// Otherwise, construct the bound function from its parts
- 		FUNC bound_function(function);
-+		if (!has_serialize && (bound_function.HasSerializationCallbacks() || CanBindChangeFunction(bound_function))) {
++		FUNC bound_function(function);
++		const auto can_bind_change_function = CanBindChangeFunction(bound_function);
++		if (strict && !has_serialize &&
++		    (bound_function.HasSerializationCallbacks() ||
++		     (can_bind_change_function && !CanBindAgain(bound_function)))) {
 +			throw SerializationException("Function %s cannot be restored without binding it again",
 +			                             qualified_name.ToString());
 +		}
++
+ 		// Does this function support serializing its bound data?
+-		if (!has_serialize) {
++		if (!has_serialize && (!strict || can_bind_change_function)) {
+ 			// No, then just rebind the function
+ 			try {
+ 				// Split children into positional and keyword args expression
+@@ -468,13 +926,19 @@ public:
+ 				}
+ 
+ 				// Resolve function
+-				auto [bound_function, bound_data] = binder.ResolveFunction(function, children, keyword_args);
++				auto [rebound_function, bound_data] = binder.ResolveFunction(function, children, keyword_args);
+ 
+-				if (TypeRequiresAssignment(bound_function.GetReturnType())) {
+-					bound_function.SetReturnType(std::move(return_type));
++				if (TypeRequiresAssignment(rebound_function.GetReturnType())) {
++					rebound_function.SetReturnType(return_type);
++				}
++				if (strict &&
++				    (rebound_function.GetArguments() != arguments || rebound_function.GetReturnType() != return_type)) {
++					throw SerializationException("it became %s(%s) -> %s", qualified_name.ToString(),
++					                             StringUtil::ToString(rebound_function.GetArguments(), ","),
++					                             rebound_function.GetReturnType().ToString());
+ 				}
+ 
+-				return make_pair(std::move(bound_function), std::move(bound_data));
++				return make_pair(std::move(rebound_function), std::move(bound_data));
+ 			} catch (std::exception &ex) {
+ 				ErrorData inner_error(ex);
+ 				throw SerializationException("Error during bind of function in deserialization: %s",
+@@ -483,25 +947,53 @@ public:
+ 		}
+ 
+ 		// Otherwise, construct the bound function from its parts
+-		FUNC bound_function(function);
 +		if (strict) {
 +			bool has_bind_lambda = false;
 +			if constexpr (std::is_same_v<FUNC, BoundScalarFunction>) {
@@ -11404,10 +11465,10 @@ index c3b5f3ee449..c55ef670ae9 100644
      test_lifecycle_hooks.cpp
 diff --git a/test/api/test_physical_plan_codec.cpp b/test/api/test_physical_plan_codec.cpp
 new file mode 100644
-index 00000000000..6d659673e1e
+index 00000000000..a7ca78eb8b6
 --- /dev/null
 +++ b/test/api/test_physical_plan_codec.cpp
-@@ -0,0 +1,1540 @@
+@@ -0,0 +1,1461 @@
 +#include "catch.hpp"
 +#include "test_config.hpp"
 +#include "test_helpers.hpp"
@@ -11945,6 +12006,51 @@ index 00000000000..6d659673e1e
 +	}
 +}
 +
++TEST_CASE("Test that the physical plan codec binds consistent functions without a codec again",
++          "[api][physical_plan_codec]") {
++	DuckDB db(nullptr);
++	Connection coordinator(db);
++	Connection worker(db);
++	REQUIRE_NO_FAIL(coordinator.Query(
++	    "CREATE TABLE t AS SELECT i AS a, 'v' || i AS c, [i, i + 1] AS l, (i / 7)::DECIMAL(10, 3) AS d, "
++	    "{'k': i, 's': 'x'} AS st, (['x', 'y'])[1 + i % 2]::ENUM('x', 'y', 'z') AS e, MAP {i: 'm'} AS m "
++	    "FROM range(1000) r(i)"));
++	const vector<string> queries {
++	    // the implementation depends on the types of the arguments
++	    "SELECT len(l), array_length(l), array_length(l, 1), ceil(d), floor(d), round(d), trunc(d) FROM t",
++	    "SELECT struct_keys(st), struct_values(st), enum_code(e), cardinality(m), map_concat(m, m) FROM t",
++	    // the precision is a constant that the bind evaluates, and part of the return type
++	    "SELECT round(d, 1), round(d, -2), trunc(d, 2), round(a, -1) FROM t",
++	    "SELECT concat_ws(c, 'a', a, NULL), list_zip(l, l), string_split_regex(c, '[0-4]') FROM t",
++	};
++	for (auto &query : queries) {
++		RequireExactRestore(coordinator, worker, query);
++	}
++
++	coordinator.context->RunFunctionInTransaction([&]() {
++		auto plan = PlanQuery(*coordinator.context, "SELECT round(d, 1), len(l) FROM t");
++		auto bytes = Encode(*coordinator.context, plan->Root());
++		auto restored = Decode(*coordinator.context, bytes);
++		auto expected = SelectedFunctions(plan->Root());
++		auto actual = SelectedFunctions(restored->Root());
++		for (idx_t i = 0; i < expected.size(); i++) {
++			REQUIRE(actual[i].get().HasFunctionCallback(expected[i].get().GetCallbacks().function));
++		}
++	});
++
++	// the result of these depends on the session or the query
++	const vector<pair<string, string>> refused {
++	    {"current_query_id() + a", "cannot be restored without binding it again"},
++	    {"in_search_path('memory', c)", "reads the session, which a plan does not hold"}};
++	for (auto &entry : refused) {
++		coordinator.context->RunFunctionInTransaction([&]() {
++			INFO(entry.first);
++			auto plan = PlanQuery(*coordinator.context, "SELECT " + entry.first + " FROM t");
++			REQUIRE_THROWS_WITH(Encode(*coordinator.context, plan->Root()), Catch::Contains(entry.second));
++		});
++	}
++}
++
 +TEST_CASE("Test that the physical plan codec restores implementations picked from settings of the coordinator",
 +          "[api][physical_plan_codec]") {
 +	DuckDB db(nullptr);
@@ -12336,190 +12442,66 @@ index 00000000000..6d659673e1e
 +
 +		SECTION(
 +		    "M6-2: FunctionSerializer, StructExtract, and UnionExtract reject forged signatures and empty arguments") {
-+			auto write_projection_with_raw_fn = [&](const std::function<void(Serializer &)> &write_expr,
-+			                                        LogicalType out_type) {
-+				return build_ops({
-+				    [&](Serializer &o) { write_dummy_scan(o); },
-+				    [&](Serializer &o) {
-+					    o.WriteProperty(100, "type", PhysicalOperatorType::PROJECTION);
-+					    o.WriteProperty<vector<LogicalType>>(101, "types", {out_type});
-+					    o.WriteProperty<idx_t>(102, "estimated_cardinality", 1);
-+					    o.WriteProperty<vector<idx_t>>(103, "children", {0});
-+					    o.WriteList(200, "select_list", 1, [&](Serializer::List &list, idx_t) {
-+						    list.WriteObject([&](Serializer &expr) { write_expr(expr); });
-+					    });
-+				    },
++			// Encodes the plan of `query` after `change` has forged the function that it selects.
++			auto forge = [&](const string &query, const std::function<void(BoundFunctionExpression &)> &change) {
++				auto plan = PlanQuery(context, query);
++				auto genuine = Encode(context, plan->Root());
++				REQUIRE(Decode(context, genuine));
++				auto projection = FindOperator<PhysicalProjection>(plan->Root());
++				REQUIRE(projection);
++				change(projection->select_list[0]->Cast<BoundFunctionExpression>());
++				return Encode(context, plan->Root());
++			};
++			const auto forge_return_type = [](BoundFunctionExpression &call) {
++				call.SetReturnType(LogicalType::VARCHAR);
++			};
++			const auto erase_arguments = [](BoundFunctionExpression &call) {
++				call.GetChildrenMutable().clear();
++				call.FunctionMutable().GetArguments().clear();
++				call.FunctionMutable().SetNamedArguments(0, {});
++			};
++
++			const string isnan = "SELECT isnan(range::FLOAT) FROM range(2)";
++			auto forged_return = forge(isnan, forge_return_type);
++			REQUIRE_THROWS_WITH(
++			    Decode(context, forged_return),
++			    Catch::Contains("return type VARCHAR is incompatible with overload return type BOOLEAN"));
++			auto forged_argument = forge(isnan, [](BoundFunctionExpression &call) {
++				call.GetChildrenMutable()[0] = make_uniq<BoundConstantExpression>(Value("not_a_float"));
++			});
++			REQUIRE_THROWS_WITH(Decode(context, forged_argument),
++			                    Catch::Contains("child 0 type VARCHAR does not match argument type FLOAT"));
++
++			// this function is bound again
++			auto forged_bind = forge("SELECT len([range::INTEGER]) FROM range(2)", forge_return_type);
++			REQUIRE_THROWS_WITH(Decode(context, forged_bind), Catch::Contains("main.len(INTEGER[]) -> BIGINT"));
++
++			// these functions restore their bind data
++			const string struct_extract =
++			    "SELECT struct_extract(list_extract([{'a': range::INTEGER}], 1), 'a') FROM range(2)";
++			const string union_extract = "SELECT union_extract(union_value(a := range::INTEGER), 'a') FROM range(2)";
++			struct ExtractCase {
++				string query;
++				LogicalTypeId argument;
++				string wrong_type;
++				string no_fields;
++			};
++			const vector<ExtractCase> extracts {
++			    {struct_extract, LogicalTypeId::STRUCT, "return type VARCHAR does not match struct entry type INTEGER",
++			     "Entry 0 cannot be extracted from STRUCT"},
++			    {union_extract, LogicalTypeId::UNION, "return type VARCHAR does not match union member type INTEGER",
++			     "union_extract extracts member 0 of UNION"}};
++			for (auto &entry : extracts) {
++				INFO(entry.query);
++				auto no_arguments = forge(entry.query, erase_arguments);
++				REQUIRE_THROWS_WITH(Decode(context, no_arguments), Catch::Contains("requires at least one argument"));
++				auto forged_extract = forge(entry.query, forge_return_type);
++				REQUIRE_THROWS_WITH(Decode(context, forged_extract), Catch::Contains(entry.wrong_type));
++				auto no_fields = forge(entry.query, [&](BoundFunctionExpression &call) {
++					call.FunctionMutable().GetArguments()[0] = LogicalType(entry.argument);
 +				});
-+			};
-+
-+			// 1. Concrete function isnan(FLOAT) -> BOOLEAN with tampered return_type = VARCHAR.
-+			auto forged_return = write_projection_with_raw_fn(
-+			    [&](Serializer &e) {
-+				    e.WriteProperty(100, "class", ExpressionClass::BOUND_FUNCTION);
-+				    e.WriteProperty(101, "type", ExpressionType::BOUND_FUNCTION);
-+				    e.WriteProperty(200, "return_type", LogicalType::VARCHAR);
-+				    vector<unique_ptr<Expression>> kids;
-+				    kids.push_back(make_uniq<BoundConstantExpression>(Value::FLOAT(1.0f)));
-+				    e.WriteProperty(201, "children", kids);
-+				    e.WriteProperty<vector<LogicalType>>(501, "arguments", {LogicalType::FLOAT});
-+				    e.WriteProperty(
-+				        507, "qname",
-+				        QualifiedName(Identifier::SystemCatalog(), Identifier::DefaultSchema(), Identifier("isnan")));
-+				    e.WriteProperty(503, "has_serialize", false);
-+				    e.WriteProperty<idx_t>(508, "positional_arguments", 1);
-+				    e.WriteProperty<string>(510, "overload", "(FLOAT)");
-+				    e.WriteProperty(
-+				        511, "overload_entry",
-+				        QualifiedName(Identifier::SystemCatalog(), Identifier::DefaultSchema(), Identifier("isnan")));
-+				    e.WriteProperty(202, "is_operator", false);
-+			    },
-+			    LogicalType::VARCHAR);
-+			REQUIRE_THROWS_AS(Decode(context, forged_return), SerializationException);
-+
-+			// 2. Concrete function isnan(FLOAT) with tampered child type VARCHAR.
-+			auto forged_arg = write_projection_with_raw_fn(
-+			    [&](Serializer &e) {
-+				    e.WriteProperty(100, "class", ExpressionClass::BOUND_FUNCTION);
-+				    e.WriteProperty(101, "type", ExpressionType::BOUND_FUNCTION);
-+				    e.WriteProperty(200, "return_type", LogicalType::BOOLEAN);
-+				    vector<unique_ptr<Expression>> kids;
-+				    kids.push_back(make_uniq<BoundConstantExpression>(Value("not_a_float")));
-+				    e.WriteProperty(201, "children", kids);
-+				    e.WriteProperty<vector<LogicalType>>(501, "arguments", {LogicalType::FLOAT});
-+				    e.WriteProperty(
-+				        507, "qname",
-+				        QualifiedName(Identifier::SystemCatalog(), Identifier::DefaultSchema(), Identifier("isnan")));
-+				    e.WriteProperty(503, "has_serialize", false);
-+				    e.WriteProperty<idx_t>(508, "positional_arguments", 1);
-+				    e.WriteProperty<string>(510, "overload", "(FLOAT)");
-+				    e.WriteProperty(
-+				        511, "overload_entry",
-+				        QualifiedName(Identifier::SystemCatalog(), Identifier::DefaultSchema(), Identifier("isnan")));
-+				    e.WriteProperty(202, "is_operator", false);
-+			    },
-+			    LogicalType::BOOLEAN);
-+			REQUIRE_THROWS_AS(Decode(context, forged_arg), SerializationException);
-+
-+			// 3. struct_extract with empty arguments (previously OOB crash in StructExtractDeserialize).
-+			auto empty_struct_extract = write_projection_with_raw_fn(
-+			    [&](Serializer &e) {
-+				    e.WriteProperty(100, "class", ExpressionClass::BOUND_FUNCTION);
-+				    e.WriteProperty(101, "type", ExpressionType::BOUND_FUNCTION);
-+				    e.WriteProperty(200, "return_type", LogicalType::INTEGER);
-+				    e.WriteProperty<vector<unique_ptr<Expression>>>(201, "children", {});
-+				    e.WriteProperty<vector<LogicalType>>(501, "arguments", {});
-+				    e.WriteProperty(507, "qname",
-+				                    QualifiedName(Identifier::SystemCatalog(), Identifier::DefaultSchema(),
-+				                                  Identifier("struct_extract")));
-+				    e.WriteProperty(503, "has_serialize", true);
-+				    e.WriteProperty<idx_t>(508, "positional_arguments", 0);
-+				    e.WriteProperty<string>(510, "overload", "(struct := STRUCT, entry := VARCHAR)");
-+				    e.WriteProperty(511, "overload_entry",
-+				                    QualifiedName(Identifier::SystemCatalog(), Identifier::DefaultSchema(),
-+				                                  Identifier("struct_extract")));
-+				    e.WriteObject(504, "function_data",
-+				                  [](Serializer &fd) { fd.WriteProperty<idx_t>(100, "index", 0); });
-+				    e.WriteProperty(202, "is_operator", false);
-+			    },
-+			    LogicalType::INTEGER);
-+			REQUIRE_THROWS_AS(Decode(context, empty_struct_extract), SerializationException);
-+
-+			// 4. union_extract with empty arguments (previously OOB crash in UnionExtractDeserialize).
-+			auto empty_union_extract = write_projection_with_raw_fn(
-+			    [&](Serializer &e) {
-+				    e.WriteProperty(100, "class", ExpressionClass::BOUND_FUNCTION);
-+				    e.WriteProperty(101, "type", ExpressionType::BOUND_FUNCTION);
-+				    e.WriteProperty(200, "return_type", LogicalType::INTEGER);
-+				    e.WriteProperty<vector<unique_ptr<Expression>>>(201, "children", {});
-+				    e.WriteProperty<vector<LogicalType>>(501, "arguments", {});
-+				    e.WriteProperty(507, "qname",
-+				                    QualifiedName(Identifier::SystemCatalog(), Identifier::DefaultSchema(),
-+				                                  Identifier("union_extract")));
-+				    e.WriteProperty(503, "has_serialize", true);
-+				    e.WriteProperty<idx_t>(508, "positional_arguments", 0);
-+				    e.WriteProperty<string>(510, "overload", "(union := UNION, tag := VARCHAR)");
-+				    e.WriteProperty(511, "overload_entry",
-+				                    QualifiedName(Identifier::SystemCatalog(), Identifier::DefaultSchema(),
-+				                                  Identifier("union_extract")));
-+				    e.WriteObject(504, "function_data", [](Serializer &fd) {
-+					    fd.WriteProperty<string>(100, "key", "a");
-+					    fd.WriteProperty<idx_t>(101, "index", 0);
-+				    });
-+				    e.WriteProperty(202, "is_operator", false);
-+			    },
-+			    LogicalType::INTEGER);
-+			REQUIRE_THROWS_AS(Decode(context, empty_union_extract), SerializationException);
-+
-+			// 5. struct_extract with forged return_type (VARCHAR instead of field type INTEGER), or without the fields.
-+			auto struct_type = LogicalType::STRUCT({{"a", LogicalType::INTEGER}});
-+			auto forge_struct_extract = [&](const LogicalType &argument_type) {
-+				return write_projection_with_raw_fn(
-+				    [&](Serializer &e) {
-+					    e.WriteProperty(100, "class", ExpressionClass::BOUND_FUNCTION);
-+					    e.WriteProperty(101, "type", ExpressionType::BOUND_FUNCTION);
-+					    e.WriteProperty(200, "return_type", LogicalType::VARCHAR);
-+					    vector<unique_ptr<Expression>> kids;
-+					    kids.push_back(
-+					        make_uniq<BoundConstantExpression>(Value::STRUCT(struct_type, {Value::INTEGER(7)})));
-+					    kids.push_back(make_uniq<BoundConstantExpression>(Value("a")));
-+					    e.WriteProperty(201, "children", kids);
-+					    e.WriteProperty<vector<LogicalType>>(501, "arguments", {argument_type, LogicalType::VARCHAR});
-+					    e.WriteProperty(507, "qname",
-+					                    QualifiedName(Identifier::SystemCatalog(), Identifier::DefaultSchema(),
-+					                                  Identifier("struct_extract")));
-+					    e.WriteProperty(503, "has_serialize", true);
-+					    e.WriteProperty<idx_t>(508, "positional_arguments", 2);
-+					    e.WriteProperty<string>(510, "overload", "(struct := STRUCT, entry := VARCHAR)");
-+					    e.WriteProperty(511, "overload_entry",
-+					                    QualifiedName(Identifier::SystemCatalog(), Identifier::DefaultSchema(),
-+					                                  Identifier("struct_extract")));
-+					    e.WriteObject(504, "function_data",
-+					                  [](Serializer &fd) { fd.WriteProperty<idx_t>(100, "index", 0); });
-+					    e.WriteProperty(202, "is_operator", false);
-+				    },
-+				    LogicalType::VARCHAR);
-+			};
-+			auto forged_struct_return = forge_struct_extract(struct_type);
-+			REQUIRE_THROWS_AS(Decode(context, forged_struct_return), SerializationException);
-+			auto struct_without_fields = forge_struct_extract(LogicalType(LogicalTypeId::STRUCT));
-+			REQUIRE_THROWS_AS(Decode(context, struct_without_fields), SerializationException);
-+
-+			// 6. union_extract with forged return_type (VARCHAR instead of member type INTEGER), or without the
-+			// members.
-+			auto union_type = LogicalType::UNION({{"a", LogicalType::INTEGER}, {"b", LogicalType::VARCHAR}});
-+			auto forge_union_extract = [&](const LogicalType &argument_type) {
-+				return write_projection_with_raw_fn(
-+				    [&](Serializer &e) {
-+					    e.WriteProperty(100, "class", ExpressionClass::BOUND_FUNCTION);
-+					    e.WriteProperty(101, "type", ExpressionType::BOUND_FUNCTION);
-+					    e.WriteProperty(200, "return_type", LogicalType::VARCHAR);
-+					    vector<unique_ptr<Expression>> kids;
-+					    kids.push_back(make_uniq<BoundConstantExpression>(
-+					        Value::UNION(UnionType::CopyMemberTypes(union_type), 0, Value::INTEGER(7))));
-+					    kids.push_back(make_uniq<BoundConstantExpression>(Value("a")));
-+					    e.WriteProperty(201, "children", kids);
-+					    e.WriteProperty<vector<LogicalType>>(501, "arguments", {argument_type, LogicalType::VARCHAR});
-+					    e.WriteProperty(507, "qname",
-+					                    QualifiedName(Identifier::SystemCatalog(), Identifier::DefaultSchema(),
-+					                                  Identifier("union_extract")));
-+					    e.WriteProperty(503, "has_serialize", true);
-+					    e.WriteProperty<idx_t>(508, "positional_arguments", 2);
-+					    e.WriteProperty<string>(510, "overload", "(union := UNION, tag := VARCHAR)");
-+					    e.WriteProperty(511, "overload_entry",
-+					                    QualifiedName(Identifier::SystemCatalog(), Identifier::DefaultSchema(),
-+					                                  Identifier("union_extract")));
-+					    e.WriteObject(504, "function_data", [](Serializer &fd) {
-+						    fd.WriteProperty<string>(100, "key", "a");
-+						    fd.WriteProperty<idx_t>(101, "index", 0);
-+					    });
-+					    e.WriteProperty(202, "is_operator", false);
-+				    },
-+				    LogicalType::VARCHAR);
-+			};
-+			auto forged_union_return = forge_union_extract(union_type);
-+			REQUIRE_THROWS_AS(Decode(context, forged_union_return), SerializationException);
-+			auto union_without_members = forge_union_extract(LogicalType(LogicalTypeId::UNION));
-+			REQUIRE_THROWS_AS(Decode(context, union_without_members), SerializationException);
++				REQUIRE_THROWS_WITH(Decode(context, no_fields), Catch::Contains(entry.no_fields));
++			}
 +		}
 +
 +		SECTION("M6-3: Operator children must form a strict tree without duplicate or shared DAG edges") {
@@ -12968,31 +12950,6 @@ index 00000000000..096da53e6bc
 +    }
 +  ]
 +}
-diff --git a/test/configs/verify_serializer.json b/test/configs/verify_serializer.json
-index 61c67d494f7..37bbfb74cb6 100644
---- a/test/configs/verify_serializer.json
-+++ b/test/configs/verify_serializer.json
-@@ -21,6 +21,20 @@
-       "paths": [
-         "test/sql/cte/materialized/cte_buffered_consumer_cycle_demotion.test"
-       ]
-+    },
-+    {
-+      "reason": "A deserialized scan of files does not have the statistics that its bind read from the files",
-+      "paths": [
-+        "test/optimizer/compressed_materialization.test_slow",
-+        "test/sql/copy/parquet/parquet_expression_filter_pruning.test"
-+      ]
-+    },
-+    {
-+      "reason": "A deserialized scan of files opens its files again when it runs, where the original reads what its bind opened",
-+      "paths": [
-+        "test/sql/logging/logging_csv.test",
-+        "test/sql/logging/logging_types.test"
-+      ]
-     }
-   ]
- }
 diff --git a/test/sql/copy/csv/csv_nullstr_list.test b/test/sql/copy/csv/csv_nullstr_list.test
 index e8ee4f3f6bc..44ee5e5eb6a 100644
 --- a/test/sql/copy/csv/csv_nullstr_list.test

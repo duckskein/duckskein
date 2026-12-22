@@ -74,7 +74,7 @@ index dc51ebeb9d2..8e9fb996eb8 100644
  
  } // namespace duckdb
 diff --git a/extension/parquet/parquet_multi_file_info.cpp b/extension/parquet/parquet_multi_file_info.cpp
-index 8c7bb6543cb..8c79c23bef6 100644
+index 30271b79384..1670a28c826 100644
 --- a/extension/parquet/parquet_multi_file_info.cpp
 +++ b/extension/parquet/parquet_multi_file_info.cpp
 @@ -222,6 +222,9 @@ GetCachedPartitionStats(ClientContext &context, const vector<ParquetMetadataCach
@@ -87,7 +87,7 @@ index 8c7bb6543cb..8c79c23bef6 100644
  	if (bind_data.file_list->GetExpandResult() == FileExpandResult::SINGLE_FILE) {
  		auto result = TableFunctionMultiFileWrapper::GetPartitionStats(context, input);
  		if (!bind_data.file_options.bound_schema.empty()) {
-@@ -437,6 +440,16 @@ optional_idx ParquetMultiFileInfo::MaxThreads(const MultiFileBindData &bind_data
+@@ -440,6 +443,16 @@ optional_idx ParquetMultiFileInfo::MaxThreads(const MultiFileBindData &bind_data
  		// always launch max threads if we are reading multiple files
  		return optional_idx();
  	}
@@ -104,7 +104,7 @@ index 8c7bb6543cb..8c79c23bef6 100644
  	auto &bind_data = bind_data_p.bind_data->Cast<ParquetReadBindData>();
  	return MaxValue(bind_data.initial_file_row_groups, static_cast<idx_t>(1));
  }
-@@ -511,7 +524,18 @@ unique_ptr<BaseStatistics> ParquetReader::GetStatistics(ClientContext &context,
+@@ -514,7 +527,18 @@ unique_ptr<BaseStatistics> ParquetReader::GetStatistics(ClientContext &context,
  
  double ParquetReader::GetProgressInFile(ClientContext &context) {
  	auto read_rows = rows_read.load();
@@ -124,7 +124,7 @@ index 8c7bb6543cb..8c79c23bef6 100644
  }
  
  void ParquetMultiFileInfo::GetVirtualColumns(ClientContext &, MultiFileBindData &, virtual_column_map_t &result) {
-@@ -528,12 +552,25 @@ shared_ptr<BaseFileReader> ParquetMultiFileInfo::CreateReader(ClientContext &con
+@@ -531,12 +555,25 @@ shared_ptr<BaseFileReader> ParquetMultiFileInfo::CreateReader(ClientContext &con
  	return make_shared_ptr<ParquetReader>(context, union_data.file, union_data.options, union_data.metadata);
  }
  
@@ -153,7 +153,7 @@ index 8c7bb6543cb..8c79c23bef6 100644
  }
  
  shared_ptr<BaseFileReader> ParquetMultiFileInfo::CreateReader(ClientContext &context, const OpenFileInfo &file,
-@@ -565,7 +602,8 @@ shared_ptr<BaseUnionData> ParquetReader::GetUnionData(idx_t file_idx) {
+@@ -568,7 +605,8 @@ shared_ptr<BaseUnionData> ParquetReader::GetUnionData(idx_t file_idx) {
  
  unique_ptr<GlobalTableFunctionState> ParquetMultiFileInfo::InitializeGlobalState(ClientContext &, MultiFileBindData &,
                                                                                   MultiFileGlobalState &global_state) {
@@ -163,7 +163,7 @@ index 8c7bb6543cb..8c79c23bef6 100644
  }
  
  unique_ptr<LocalTableFunctionState> ParquetMultiFileInfo::InitializeLocalState(ClientContext &,
-@@ -577,8 +615,31 @@ bool ParquetReader::TryInitializeScan(ClientContext &context, GlobalTableFunctio
+@@ -580,8 +618,31 @@ bool ParquetReader::TryInitializeScan(ClientContext &context, GlobalTableFunctio
                                        LocalTableFunctionState &lstate_p) {
  	auto &gstate = gstate_p.Cast<ParquetReadGlobalState>();
  	auto &lstate = lstate_p.Cast<ParquetReadLocalState>();

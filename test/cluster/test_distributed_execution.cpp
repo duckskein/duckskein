@@ -1086,6 +1086,11 @@ TEST_CASE("End-to-end 3-worker real TCP distributed execution, SHARED_SPOOL, EXP
 	     "SELECT l_flag, finalize(sum(l_qty) EXPORT_STATE) FROM lineitem GROUP BY l_flag ORDER BY l_flag", true},
 	    {"function_with_template_types", "SELECT list_value(o_orderkey, o_custkey) FROM orders ORDER BY o_orderkey",
 	     true},
+	    {"functions_without_codec",
+	     "SELECT o_orderkey, round(o_totalprice, 1), ceil(o_totalprice), len([o_custkey, 7]), "
+	     "concat_ws('-', o_status, o_custkey), ('{\"k\": [' || o_custkey || ']}')::JSON -> 'k' ->> 0 "
+	     "FROM orders WHERE json_extract_string('{\"s\": \"' || o_status || '\"}', '$.s') <> 'O' ORDER BY o_orderkey",
+	     true},
 	};
 
 	// 1. DIRECT_STREAM mode across all queries (bit-exact vs single-node DuckDB).
@@ -2788,8 +2793,8 @@ TEST_CASE("Distributed execution operator, aggregation, adaptive RF bypass, and 
 		}
 		RequireRunsLocally(con, "SELECT COUNT(e_key), COUNT(d_key) FROM fact_events POSITIONAL JOIN dim_keys",
 		                   "no scan of the physical plan can run on a Worker", "positional_join");
-		RequireRunsLocally(con, "SELECT SUM(cardinality(MAP {e_key: e_val})) FROM fact_events",
-		                   "Function \"cardinality\" cannot be restored without binding it again",
+		RequireRunsLocally(con, "SELECT in_search_path('memory', e_str_key) FROM fact_events",
+		                   "Function \"in_search_path\" reads the session, which a plan does not hold",
 		                   "function_without_codec");
 		const auto relative_path = std::filesystem::relative(data_dir.dir / "fact_events_part_0.parquet").string();
 		RequireRunsLocally(con, "SELECT DISTINCT filename FROM '" + relative_path + "'",
@@ -3008,8 +3013,9 @@ TEST_CASE("PhysicalPlanFragmenter and DistributedQueryCoordinator edge-case and 
 		});
 
 		// DuckDB runs its plan itself if the Workers cannot, so nothing of it may be lost.
-		auto refused = build_phys_plan("SELECT cardinality(MAP {e_id: d_key}) FROM (SELECT * FROM u_fact JOIN u_dim "
-		                               "ON e_key = d_key ORDER BY e_id, d_key LIMIT 5)");
+		auto refused = build_phys_plan(
+		    "SELECT in_search_path('memory', (e_id + d_key)::VARCHAR) FROM (SELECT * FROM u_fact JOIN u_dim "
+		    "ON e_key = d_key ORDER BY e_id, d_key LIMIT 5)");
 		const auto get_filters = [&]() {
 			const auto &join = find_op(refused->Root(), PhysicalOperatorType::HASH_JOIN)->Cast<PhysicalHashJoin>();
 			const auto &top_n = find_op(refused->Root(), PhysicalOperatorType::TOP_N)->Cast<PhysicalTopN>();
@@ -3023,7 +3029,7 @@ TEST_CASE("PhysicalPlanFragmenter and DistributedQueryCoordinator edge-case and 
 		con.context->RunFunctionInTransaction([&]() {
 			REQUIRE_THROWS_WITH(PhysicalPlanFragmenter::Fragment(*con.context, *refused, {"n"}, "q_refused", "unit2",
 			                                                     sel.available_workers, frozen, wsettings),
-			                    Catch::Contains("cardinality"));
+			                    Catch::Contains("in_search_path"));
 		});
 		REQUIRE(get_filters() == before);
 
