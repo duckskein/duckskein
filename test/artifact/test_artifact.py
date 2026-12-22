@@ -140,6 +140,36 @@ class EmptyBuildPartition(ArtifactTest):
         self.assert_same_as_local(sql)
 
 
+class RelativePaths(unittest.TestCase):
+    """Workers run in other directories than the coordinator."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="duckskein_artifact_")
+        self.addCleanup(temp.cleanup)
+        self.dirs = {name: Path(temp.name, name) for name in ("coordinator", "worker")}
+        # The same relative names hold other rows in the working directory of the workers.
+        for factor, directory in enumerate(self.dirs.values(), start=1):
+            (directory / "rel").mkdir(parents=True)
+            writer = Session(cwd=directory, load_extension=False)
+            for f in range(FILES):
+                writer.execute(
+                    f"COPY (SELECT i * {factor} AS k FROM range({f * 1000}, {f * 1000 + 1000}) r(i)) "
+                    f"TO 'rel/{f}.parquet';"
+                )
+            writer.close()
+        self.cluster = Cluster(coordinator_cwd=self.dirs["coordinator"], worker_cwd=self.dirs["worker"])
+        self.addCleanup(self.cluster.kill)
+
+    def test_relative_paths_are_those_of_the_coordinator(self):
+        for sql in (
+            "SELECT sum(k) FROM 'rel/*.parquet';",
+            "SELECT sum(k) FROM read_parquet(['rel/0.parquet', 'rel/4.parquet', './rel/2.parquet']);",
+            "SELECT filename, sum(k) FROM 'rel/*.parquet' GROUP BY filename ORDER BY filename;",
+        ):
+            with self.subTest(sql=sql):
+                self.assertEqual(self.cluster.execute(sql, "force"), self.cluster.execute(sql, "off"))
+
+
 if __name__ == "__main__":
     os.chdir(Path(__file__).parent)
     unittest.main()

@@ -93,7 +93,7 @@
 #include "duckskein/optimizer/hypergraph_join_order.hpp"
 #include "duckskein/plan_ir/plan_envelope.hpp"
 #include "duckskein/provider/parallel_writer.hpp"
-#include "duckskein/provider/split_planner.hpp"
+#include "duckskein/provider/scan_files.hpp"
 #include "duckskein/provider/write_coordinator.hpp"
 
 #include <algorithm>
@@ -294,7 +294,6 @@ bool IsPartitioned(SubtreeDist dist) {
 struct ScanSplitPlan {
 	bool is_replicated = false;
 	vector<shared_ptr<SealedFileList>> per_worker_lists;
-	uint64_t total_bytes = 0;
 };
 
 // Deferred in-stage scan Runtime Filter created by a BROADCAST or co-partitioned join whose probe column traces to an
@@ -2035,40 +2034,6 @@ private:
 		return ex_id;
 	}
 
-	ScanSplitPlan BuildPartitionedScanSplitPlan(const vector<OpenFileInfo> &files) {
-		ScanSplitPlan plan;
-		auto &fs = FileSystem::GetFileSystem(context);
-		vector<FileSplitSpec> specs;
-		specs.reserve(files.size());
-		for (const auto &f : files) {
-			FileSplitSpec spec;
-			spec.path = f.path;
-			uint64_t fsize = SplitPlanner::FALLBACK_FILE_WEIGHT_BYTES;
-			try {
-				if (fs.FileExists(f.path)) {
-					auto fh = fs.OpenFile(f.path, FileFlags::FILE_FLAGS_READ);
-					const int64_t sz = fs.GetFileSize(*fh);
-					if (sz > 0) {
-						fsize = static_cast<uint64_t>(sz);
-					}
-				}
-			} catch (...) {
-				fsize = SplitPlanner::FALLBACK_FILE_WEIGHT_BYTES;
-			}
-			spec.file_size_bytes = fsize;
-			plan.total_bytes += fsize;
-			specs.push_back(std::move(spec));
-		}
-
-		auto assignments = SplitPlanner::AssignOrderPreserving(specs, worker_count);
-		plan.is_replicated = false;
-		plan.per_worker_lists.reserve(worker_count);
-		for (uint32_t p = 0; p < worker_count; p++) {
-			plan.per_worker_lists.push_back(SplitPlanner::ToSealedFileList(assignments[p]));
-		}
-		return plan;
-	}
-
 	FragmentWalkResult HandleTableScan(PhysicalTableScan &scan) {
 		auto *mbd = dynamic_cast<MultiFileBindData *>(scan.bind_data.get());
 		if (!mbd || !mbd->file_list || mbd->file_list->GetTotalFileCount() == 0 ||
@@ -2076,8 +2041,8 @@ private:
 			return {SubtreeDist::LOCAL_ONLY, {}, {}};
 		}
 
-		const auto files = mbd->file_list->GetAllFiles();
-		if (files.empty()) {
+		vector<ScanFile> files;
+		if (!ResolveScanFiles(context, scan, *mbd, files) || files.empty()) {
 			return {SubtreeDist::LOCAL_ONLY, {}, {}};
 		}
 
@@ -2087,11 +2052,11 @@ private:
 			return {SubtreeDist::LOCAL_ONLY, {}, {}};
 		}
 
-		// SplitPlanner rejects duplicate paths; keep duplicate-path scans on Coordinator safely.
+		// A sealed file list cannot hold the same file twice.
 		std::unordered_set<string> seen_paths;
 		seen_paths.reserve(files.size());
 		for (const auto &f : files) {
-			if (!seen_paths.insert(f.path).second) {
+			if (!seen_paths.insert(f.file.path).second) {
 				return {SubtreeDist::LOCAL_ONLY, {}, {}};
 			}
 		}
@@ -2102,13 +2067,12 @@ private:
 			}
 			ScanSplitPlan plan;
 			plan.is_replicated = true;
-			auto replicated_list = SealedFileList::FromFiles(files);
-			plan.per_worker_lists.assign(worker_count, replicated_list);
+			plan.per_worker_lists.assign(worker_count, SealedFileList::FromFiles({files[0].file}));
 			scan_plans.emplace(&scan, std::move(plan));
 			return {SubtreeDist::REPLICATED, {}, {}};
 		}
 
-		scan_plans.emplace(&scan, BuildPartitionedScanSplitPlan(files));
+		scan_plans[&scan].per_worker_lists = SplitScanFiles(files, worker_count);
 		return {SubtreeDist::PARTITIONED, {}, {}};
 	}
 
@@ -3273,15 +3237,17 @@ private:
 			}
 		}
 
-		const auto files_a = payload_mbd->file_list->GetAllFiles();
-		const auto files_b = key_mbd->file_list->GetAllFiles();
-		if (files_a.size() <= 1 || files_a.size() != files_b.size()) {
+		vector<ScanFile> files_a;
+		vector<ScanFile> files_b;
+		if (!ResolveScanFiles(context, *payload_scan, *payload_mbd, files_a) ||
+		    !ResolveScanFiles(context, *key_scan, *key_mbd, files_b) || files_a.size() <= 1 ||
+		    files_a.size() != files_b.size()) {
 			return HandleCoordinatorBoundary(order);
 		}
 		std::unordered_set<string> seen_paths;
 		seen_paths.reserve(files_a.size());
 		for (idx_t i = 0; i < files_a.size(); i++) {
-			if (files_a[i].path != files_b[i].path || !seen_paths.insert(files_a[i].path).second) {
+			if (files_a[i].file.path != files_b[i].file.path || !seen_paths.insert(files_a[i].file.path).second) {
 				return HandleCoordinatorBoundary(order);
 			}
 		}
@@ -3342,7 +3308,8 @@ private:
 		}
 
 		// Assign the exact same per-worker SealedFileList to both scans so local `file_index` 0..k-1 aligns 1-to-1.
-		const ScanSplitPlan shared_split_plan = BuildPartitionedScanSplitPlan(files_a);
+		ScanSplitPlan shared_split_plan;
+		shared_split_plan.per_worker_lists = SplitScanFiles(files_a, worker_count);
 		scan_plans[payload_scan] = shared_split_plan;
 		scan_plans[key_scan] = shared_split_plan;
 		join.children[1] = local_top_n;
@@ -6079,6 +6046,15 @@ StartStageResponse DistributedQueryCoordinator::ExecuteStageTaskOnWorker(Databas
 			auto restored = PlanEnvelopeCodec::RestoreAndVerifyPhysicalPlan(ctx, envelope);
 			if (restored) {
 				CollectInputChannels(restored->Root(), input_channels);
+				VisitFragmentOperators(restored->Root(), [&](PhysicalOperator &node) {
+					if (node.type != PhysicalOperatorType::TABLE_SCAN) {
+						return;
+					}
+					auto *files = dynamic_cast<MultiFileBindData *>(node.Cast<PhysicalTableScan>().bind_data.get());
+					if (files) {
+						VerifyScanFiles(ctx, *files);
+					}
+				});
 			}
 			if (restored && !active_probe_filters.empty()) {
 				vector<PhysicalTableScan *> scans;
