@@ -143,20 +143,21 @@ string MakeUniqueStagingPath(const string &segment_path) {
 // DataChunkWireCodec
 //===--------------------------------------------------------------------===//
 
-vector<data_t> DataChunkWireCodec::EncodeChunk(const DataChunk &chunk, uint32_t exchange_id, uint32_t partition_id,
-                                               uint64_t seq_no, optional_idx batch_index, bool compressed,
-                                               uint64_t max_frame_bytes) {
+namespace {
+
+void SerializeChunk(const DataChunk &chunk, bool compressed, MemoryStream &stream) {
 	if (chunk.ColumnCount() == 0) {
 		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "EMPTY_CHUNK_SCHEMA",
 		                    "Cannot encode a DataChunk with zero columns");
 	}
-
-	MemoryStream stream;
 	BinarySerializer serializer(stream);
 	serializer.Begin();
 	chunk.Serialize(serializer, compressed);
 	serializer.End();
+}
 
+vector<data_t> EncodeFrame(const MemoryStream &stream, uint32_t exchange_id, uint32_t partition_id, uint64_t seq_no,
+                           optional_idx batch_index, bool compressed, uint64_t max_frame_bytes) {
 	const idx_t payload_size = stream.GetPosition();
 	const uint64_t total_frame_bytes =
 	    static_cast<uint64_t>(DATA_CHUNK_FRAME_HEADER_BYTES) + static_cast<uint64_t>(payload_size);
@@ -189,6 +190,48 @@ vector<data_t> DataChunkWireCodec::EncodeChunk(const DataChunk &chunk, uint32_t 
 		std::memcpy(frame.data() + DATA_CHUNK_FRAME_HEADER_BYTES, stream.GetData(), payload_size);
 	}
 	return frame;
+}
+
+// A slice would not do: DuckDB serializes the whole child vector of a list, also for a part of its rows.
+unique_ptr<DataChunk> CopyRows(const DataChunk &chunk, idx_t begin, idx_t end) {
+	auto result = make_uniq<DataChunk>();
+	result->Initialize(Allocator::DefaultAllocator(), chunk.GetTypes(), end - begin);
+	chunk.Copy(*result, *FlatVector::IncrementalSelectionVector(), end, begin);
+	return result;
+}
+
+} // namespace
+
+vector<data_t> DataChunkWireCodec::EncodeChunk(const DataChunk &chunk, uint32_t exchange_id, uint32_t partition_id,
+                                               uint64_t seq_no, optional_idx batch_index, bool compressed,
+                                               uint64_t max_frame_bytes) {
+	MemoryStream stream;
+	SerializeChunk(chunk, compressed, stream);
+	return EncodeFrame(stream, exchange_id, partition_id, seq_no, batch_index, compressed, max_frame_bytes);
+}
+
+vector<vector<data_t>> DataChunkWireCodec::EncodeFrames(const DataChunk &chunk, uint32_t exchange_id,
+                                                        uint32_t partition_id, uint64_t &next_seq_no,
+                                                        optional_idx batch_index, bool compressed,
+                                                        uint64_t max_frame_bytes, uint64_t split_frame_bytes) {
+	vector<vector<data_t>> frames;
+	{
+		MemoryStream stream;
+		SerializeChunk(chunk, compressed, stream);
+		if (stream.GetPosition() <= split_frame_bytes || chunk.size() <= 1) {
+			frames.push_back(
+			    EncodeFrame(stream, exchange_id, partition_id, next_seq_no, batch_index, compressed, max_frame_bytes));
+			next_seq_no++;
+			return frames;
+		}
+	}
+	const idx_t middle = chunk.size() / 2;
+	for (const auto &half : {std::make_pair(idx_t(0), middle), std::make_pair(middle, chunk.size())}) {
+		auto encoded = EncodeFrames(*CopyRows(chunk, half.first, half.second), exchange_id, partition_id, next_seq_no,
+		                            batch_index, compressed, max_frame_bytes, split_frame_bytes);
+		std::move(encoded.begin(), encoded.end(), std::back_inserter(frames));
+	}
+	return frames;
 }
 
 vector<data_t> DataChunkWireCodec::EncodeEos(uint32_t exchange_id, uint32_t partition_id, uint64_t seq_no) {
@@ -337,12 +380,8 @@ PushStatus ExchangeChannel::CheckPushStateLocked(uint64_t frame_size, const Inte
 	if (closed || producer_finished) {
 		return PushStatus::CLOSED;
 	}
-	if (frame_size > credit_limit_bytes) {
-		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "CREDIT_VIOLATION",
-		                    StringUtil::Format("Single frame size %llu exceeds channel credit_limit_bytes %llu",
-		                                       frame_size, credit_limit_bytes));
-	}
-	if (in_flight_bytes > 0 && frame_size > credit_limit_bytes - in_flight_bytes) {
+	if (in_flight_bytes > 0 &&
+	    (in_flight_bytes >= credit_limit_bytes || frame_size > credit_limit_bytes - in_flight_bytes)) {
 		if (producer_interrupt.CanCallback()) {
 			producer_waiters.push_back(producer_interrupt);
 		}
@@ -618,17 +657,18 @@ void SharedSpoolSegmentWriter::AppendChunk(const DataChunk &chunk, optional_idx 
 		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "SEGMENT_NOT_OPEN",
 		                    "Cannot append chunk to closed spool segment '" + segment_path + "'");
 	}
-	auto frame = DataChunkWireCodec::EncodeChunk(chunk, exchange_id, partition_id, next_seq_no, batch_index, compressed,
-	                                             max_frame_bytes);
-	std::array<data_t, 4> len_buf {};
-	WriteLeU32(len_buf.data(), static_cast<uint32_t>(frame.size()));
-	WriteExact(*file_handle, len_buf.data(), len_buf.size());
-	WriteExact(*file_handle, frame.data(), frame.size());
+	auto frames = DataChunkWireCodec::EncodeFrames(chunk, exchange_id, partition_id, next_seq_no, batch_index,
+	                                               compressed, max_frame_bytes);
+	for (auto &frame : frames) {
+		std::array<data_t, 4> len_buf {};
+		WriteLeU32(len_buf.data(), static_cast<uint32_t>(frame.size()));
+		WriteExact(*file_handle, len_buf.data(), len_buf.size());
+		WriteExact(*file_handle, frame.data(), frame.size());
 
-	running_digest = ChainSpoolDigest(running_digest, frame.data(), frame.size());
-	next_seq_no++;
-	frame_count++;
-	body_bytes += 4ULL + static_cast<uint64_t>(frame.size());
+		running_digest = ChainSpoolDigest(running_digest, frame.data(), frame.size());
+		frame_count++;
+		body_bytes += 4ULL + static_cast<uint64_t>(frame.size());
+	}
 }
 
 SpoolSegmentSealInfo SharedSpoolSegmentWriter::SealSegment() {

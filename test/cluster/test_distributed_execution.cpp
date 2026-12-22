@@ -398,7 +398,7 @@ TEST_CASE("MultiProducerExchangeChannel async wakeups, sync blocking, backpressu
 		REQUIRE(ch.PopChunkAsync(Allocator::DefaultAllocator(), out, hdr, interrupt_state) == PopStatus::FINISHED);
 	}
 
-	SECTION("Credit backpressure blocks producer until consumer pops, plus timeout and CREDIT_VIOLATION") {
+	SECTION("Credit backpressure blocks producer until consumer pops, plus timeout and frames above the credit") {
 		auto chunk = MakeIntStringChunk(100, 8);
 		auto frame = DataChunkWireCodec::EncodeChunk(*chunk, 1, 0, 0, optional_idx(), false);
 		// Credit limit fits exactly 1 frame.
@@ -408,11 +408,16 @@ TEST_CASE("MultiProducerExchangeChannel async wakeups, sync blocking, backpressu
 		// A second frame gets no credit while the channel is full.
 		REQUIRE(ch.PushFrameBlocking(0, frame, 5) == ExchangePushResult::NO_CREDIT);
 
-		// Oversized frame larger than credit limit throws CREDIT_VIOLATION.
+		// A frame larger than the credit waits until the channel is empty.
 		auto big_chunk = MakeIntStringChunk(200, 64);
 		auto big_frame = DataChunkWireCodec::EncodeChunk(*big_chunk, 1, 0, 1, optional_idx(), false);
 		REQUIRE(big_frame.size() > frame.size());
-		ExpectThrowsContaining([&]() { (void)ch.PushFrameBlocking(0, big_frame, 5000); }, "CREDIT_VIOLATION");
+		REQUIRE(ch.PushFrameBlocking(0, big_frame, 5) == ExchangePushResult::NO_CREDIT);
+		{
+			MultiProducerExchangeChannel empty(1, frame.size());
+			REQUIRE(empty.PushFrameBlocking(0, big_frame, 5000) == ExchangePushResult::ACCEPTED);
+			REQUIRE(empty.PushFrameBlocking(0, frame, 5) == ExchangePushResult::NO_CREDIT);
+		}
 
 		// Blocking push unblocks immediately once consumer pops.
 		std::mutex mu;

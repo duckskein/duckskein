@@ -389,6 +389,53 @@ TEST_CASE("DataChunkWireCodec round-trips primitives, NULLs, strings, nested typ
 		RequireChunksEqual(*sentinel, out_chunk);
 	}
 
+	SECTION("a chunk that is too large for one frame is divided by rows") {
+		Allocator &allocator = Allocator::DefaultAllocator();
+		// 100 rows of a list and a string; every seventh row is NULL. All lists share one child vector.
+		DataChunk chunk;
+		chunk.Initialize(allocator, {LogicalType::LIST(LogicalType::BIGINT), LogicalType::VARCHAR});
+		for (idx_t row = 0; row < 100; row++) {
+			vector<Value> numbers;
+			for (idx_t i = 0; i < 50; i++) {
+				numbers.push_back(Value::BIGINT(static_cast<int64_t>(row * 1000 + i)));
+			}
+			chunk.data[0].Append(row % 7 == 0 ? Value(chunk.data[0].GetType())
+			                                  : Value::LIST(LogicalType::BIGINT, std::move(numbers)));
+			chunk.data[1].Append(row % 7 == 0 ? Value(LogicalType::VARCHAR) : Value(string(row, 'x')));
+		}
+		REQUIRE(chunk.size() == 100);
+
+		constexpr uint64_t SPLIT_BYTES = 8192;
+		REQUIRE(DataChunkWireCodec::EncodeChunk(chunk, 3, 1, 0, optional_idx(), true).size() > 4 * SPLIT_BYTES);
+		uint64_t next_seq_no = 5;
+		const auto frames = DataChunkWireCodec::EncodeFrames(chunk, 3, 1, next_seq_no, optional_idx(9), true,
+		                                                     DataChunkWireCodec::DEFAULT_MAX_FRAME_BYTES, SPLIT_BYTES);
+		REQUIRE(frames.size() > 4);
+		REQUIRE(next_seq_no == 5 + frames.size());
+		idx_t row = 0;
+		for (idx_t f = 0; f < frames.size(); f++) {
+			REQUIRE(frames[f].size() <= SPLIT_BYTES + DATA_CHUNK_FRAME_HEADER_BYTES);
+			DataChunk part;
+			DataChunkFrameHeader header;
+			REQUIRE(DataChunkWireCodec::DecodeFrame(frames[f], allocator, part, header));
+			REQUIRE(header.sequence_no == 5 + f);
+			REQUIRE(header.batch_index == 9);
+			for (idx_t i = 0; i < part.size(); i++, row++) {
+				REQUIRE(Value::NotDistinctFrom(part.GetValue(0, i), chunk.GetValue(0, row)));
+				REQUIRE(Value::NotDistinctFrom(part.GetValue(1, i), chunk.GetValue(1, row)));
+			}
+		}
+		REQUIRE(row == 100);
+
+		// One row cannot be divided. It may exceed the split size, but not the size of a frame.
+		auto one_row = MakeSimpleChunk(1, 1);
+		REQUIRE(DataChunkWireCodec::EncodeFrames(*one_row, 3, 1, next_seq_no, optional_idx(), true,
+		                                         DataChunkWireCodec::DEFAULT_MAX_FRAME_BYTES, 1)
+		            .size() == 1);
+		REQUIRE_THROWS_WITH(DataChunkWireCodec::EncodeFrames(*one_row, 3, 1, next_seq_no, optional_idx(), true, 48, 1),
+		                    Catch::Contains("ENCODE_LIMIT_EXCEEDED"));
+	}
+
 	SECTION("validation, corruption, truncation, encode limit, and OOM rejection paths") {
 		AccountingAllocator alloc;
 		DataChunk out_chunk;
@@ -511,7 +558,7 @@ TEST_CASE("DataChunkWireCodec round-trips primitives, NULLs, strings, nested typ
 TEST_CASE("ExchangeChannel credit backpressure, InterruptState callbacks, BufferManager accounting, and Fail/Close "
           "(DSK-EXCHANGE-002, DSK-EXCHANGE-003, DSK-EXCHANGE-004, DSK-START-011)",
           "[duckskein][exchange]") {
-	SECTION("invalid credit limit and CREDIT_VIOLATION rejection") {
+	SECTION("invalid credit limit, and a frame larger than the credit") {
 		REQUIRE_THROWS_WITH(ExchangeChannel(0), Catch::Contains("DuckSkein INVALID_ARGUMENT:"));
 
 		auto chunk = MakeSimpleChunk(0, 16);
@@ -520,9 +567,16 @@ TEST_CASE("ExchangeChannel credit backpressure, InterruptState callbacks, Buffer
 
 		ExchangeChannel channel(64);
 		REQUIRE(channel.CreditLimitBytes() == 64);
-		REQUIRE_THROWS_WITH(channel.PushFrame(frame, InterruptState()),
-		                    Catch::Contains("DuckSkein EXCHANGE_FAILED:") && Catch::Contains("CREDIT_VIOLATION"));
+		// Waiting would not help such a frame, so it passes when it is the only one.
+		REQUIRE(channel.PushFrame(frame, InterruptState()) == PushStatus::ACCEPTED);
+		REQUIRE(channel.InFlightBytes() == frame.size());
+		REQUIRE(channel.PushFrame(frame, InterruptState()) == PushStatus::BLOCKED);
+		DataChunk out;
+		DataChunkFrameHeader header;
+		REQUIRE(channel.PopChunk(Allocator::DefaultAllocator(), out, header, InterruptState()) == PopStatus::CHUNK);
+		RequireChunksEqual(*chunk, out);
 		REQUIRE(channel.InFlightBytes() == 0);
+		REQUIRE(channel.PushFrame(frame, InterruptState()) == PushStatus::ACCEPTED);
 	}
 
 	SECTION("multi-threaded producer/consumer with credit backpressure and BufferManager reservations") {
@@ -1393,10 +1447,9 @@ TEST_CASE("M2-6 & M5-7: ExchangeChannel rejects empty frames, wakes producers on
 	REQUIRE(ch.InFlightBytes() == 0);
 	REQUIRE(bm.GetUsedMemory() == baseline_used);
 
-	// BufferManager precheck paths (CREDIT_VIOLATION, FAILED, CLOSED) never leak reservations.
+	// A push that is not accepted never leaks a reservation.
 	{
 		ExchangeChannel small_ch(16, &bm);
-		REQUIRE_THROWS_WITH(small_ch.PushFrame(frame, InterruptState()), Catch::Contains("CREDIT_VIOLATION"));
 		small_ch.Fail("forced fail");
 		REQUIRE(small_ch.PushFrame(frame, InterruptState()) == PushStatus::FAILED);
 		REQUIRE(bm.GetUsedMemory() == baseline_used);

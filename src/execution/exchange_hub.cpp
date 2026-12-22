@@ -836,8 +836,7 @@ ExchangePushResult MultiProducerExchangeChannel::PushFrameBlocking(uint32_t prod
 	const uint64_t frame_size = static_cast<uint64_t>(frame_bytes.size());
 	const uint64_t credit_limit = channel.CreditLimitBytes();
 	const auto has_credit_or_terminal = [&]() {
-		// No wait helps a frame that exceeds the limit on its own; PushFrame refuses it.
-		if (channel.IsFailed() || channel.IsClosed() || frame_size > credit_limit) {
+		if (channel.IsFailed() || channel.IsClosed()) {
 			return true;
 		}
 		const uint64_t committed = channel.InFlightBytes() + lane.pending_push_bytes;

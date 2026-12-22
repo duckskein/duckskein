@@ -4098,6 +4098,8 @@ TEST_CASE("TcpTransport timeouts, write backpressure, concurrent Close, mTLS edg
 		{
 			auto pair = EstablishLoopbackPair(/*is_ipv6=*/false, plain, plain);
 			std::promise<void> streaming_active;
+			// the reader stops until the close, or the writer could finish before it
+			std::promise<void> closed;
 			bool signaled = false;
 			auto drainer_fut = std::async(std::launch::async, [&]() {
 				vector<data_t> scratch(4096);
@@ -4109,6 +4111,7 @@ TEST_CASE("TcpTransport timeouts, write backpressure, concurrent Close, mTLS edg
 						if (!signaled && drained >= 256 * 1024) {
 							signaled = true;
 							streaming_active.set_value();
+							closed.get_future().wait();
 						}
 					}
 				} catch (const std::exception &) {
@@ -4130,6 +4133,7 @@ TEST_CASE("TcpTransport timeouts, write backpressure, concurrent Close, mTLS edg
 
 			streaming_active.get_future().wait();
 			pair.client->Close();
+			closed.set_value();
 			const string werr = writer_fut.get();
 			drainer_fut.get();
 			INFO("Active WriteExact Close error: " << werr);
@@ -5784,23 +5788,23 @@ TEST_CASE("Network & RPC hardening: mTLS IP SAN, TLS IsPeerAlive, deferred hands
 		WorkerRpcClient::ClearConnectionPool();
 	}
 
-	// 10. M4-11: DEFAULT_MAX_RPC_PAYLOAD_BYTES provides 1 MiB headroom above 64 MiB DataChunkWireCodec frames, and
+	// 10. M4-11: DEFAULT_MAX_RPC_PAYLOAD_BYTES leaves 1 MiB above the largest DataChunkWireCodec frame, and
 	//     SendRpcFrame rejects oversized payloads locally with RPC_PAYLOAD_TOO_LARGE without corrupting the stream.
 	{
-		REQUIRE(DEFAULT_MAX_RPC_PAYLOAD_BYTES == 64ULL * 1024ULL * 1024ULL + 1024ULL * 1024ULL);
-		REQUIRE(DEFAULT_MAX_RPC_PAYLOAD_BYTES > DataChunkWireCodec::DEFAULT_MAX_FRAME_BYTES);
+		constexpr uint64_t REQUEST_OVERHEAD = 1024ULL * 1024ULL;
+		REQUIRE(DEFAULT_MAX_RPC_PAYLOAD_BYTES == DataChunkWireCodec::DEFAULT_MAX_FRAME_BYTES + REQUEST_OVERHEAD);
 
-		// A max-size 64 MiB DataChunk frame inside ExchangeDataRequest fits within DEFAULT_MAX_RPC_PAYLOAD_BYTES.
+		// The other fields of an ExchangeDataRequest do not depend on the size of the frame.
 		{
 			ExchangeDataRequest max_chunk_req;
 			max_chunk_req.query_id = "q_m411_max_frame";
 			max_chunk_req.exchange_id = 1;
 			max_chunk_req.partition_id = 0;
 			max_chunk_req.producer_partition = 0;
-			max_chunk_req.chunk_frame_bytes.assign(DataChunkWireCodec::DEFAULT_MAX_FRAME_BYTES, 0x11);
+			max_chunk_req.chunk_frame_bytes.assign(1024, 0x11);
 			const auto encoded = EncodeExchangeDataRequest(max_chunk_req);
-			REQUIRE(encoded.size() > DataChunkWireCodec::DEFAULT_MAX_FRAME_BYTES);
-			REQUIRE(encoded.size() <= DEFAULT_MAX_RPC_PAYLOAD_BYTES);
+			REQUIRE(encoded.size() > 1024);
+			REQUIRE(encoded.size() <= 1024 + REQUEST_OVERHEAD);
 		}
 
 		// SendRpcFrame fails fast locally for payload.size() > DEFAULT_MAX_RPC_PAYLOAD_BYTES without sending bytes.

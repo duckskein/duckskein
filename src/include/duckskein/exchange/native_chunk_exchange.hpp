@@ -55,13 +55,23 @@ struct DataChunkFrameHeader {
 // Zero-Arrow wire framing codec for DuckDB native DataChunks (Core Seam #6).
 class DataChunkWireCodec {
 public:
-	static constexpr uint64_t DEFAULT_MAX_FRAME_BYTES = 64ULL * 1024ULL * 1024ULL;
+	// EncodeFrames divides larger chunks by rows.
+	static constexpr uint64_t SPLIT_FRAME_BYTES = 64ULL * 1024ULL * 1024ULL;
+	// A row cannot be divided, and a list() over a whole table is one row.
+	static constexpr uint64_t DEFAULT_MAX_FRAME_BYTES = 1024ULL * 1024ULL * 1024ULL;
 
 	// Encodes `chunk` via DataChunk::Serialize with framing header and CRC32C checksum.
 	// Throws EXCHANGE_FAILED (ENCODE_LIMIT_EXCEEDED) if total frame exceeds `max_frame_bytes`.
 	static vector<data_t> EncodeChunk(const DataChunk &chunk, uint32_t exchange_id, uint32_t partition_id,
 	                                  uint64_t seq_no, optional_idx batch_index, bool compressed,
 	                                  uint64_t max_frame_bytes = DEFAULT_MAX_FRAME_BYTES);
+
+	// Encodes `chunk` as one frame, or as several if one would exceed `split_frame_bytes`. The frames get consecutive
+	// sequence numbers from `next_seq_no`, which is advanced.
+	static vector<vector<data_t>> EncodeFrames(const DataChunk &chunk, uint32_t exchange_id, uint32_t partition_id,
+	                                           uint64_t &next_seq_no, optional_idx batch_index, bool compressed,
+	                                           uint64_t max_frame_bytes = DEFAULT_MAX_FRAME_BYTES,
+	                                           uint64_t split_frame_bytes = SPLIT_FRAME_BYTES);
 
 	// Encodes a 40-byte end-of-stream marker frame carrying no payload.
 	static vector<data_t> EncodeEos(uint32_t exchange_id, uint32_t partition_id, uint64_t seq_no);
@@ -90,7 +100,7 @@ public:
 	ExchangeChannel &operator=(const ExchangeChannel &) = delete;
 
 	// Enqueues a framed chunk if credit permits; returns BLOCKED and registers `producer_interrupt` otherwise.
-	// Rejects any single frame larger than `credit_limit_bytes` with EXCHANGE_FAILED (CREDIT_VIOLATION).
+	// A frame larger than `credit_limit_bytes` is accepted while no other frame is in flight.
 	PushStatus PushFrame(vector<data_t> frame_bytes, const InterruptState &producer_interrupt);
 
 	// Signals normal end-of-stream from the producer and wakes blocked producers and consumers.

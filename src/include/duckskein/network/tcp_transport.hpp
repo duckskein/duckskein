@@ -17,9 +17,8 @@ namespace duckskein {
 static constexpr uint32_t RPC_FRAME_MAGIC = 0x44534B52U;
 static constexpr uint16_t RPC_FRAME_VERSION = 2U;
 static constexpr idx_t RPC_FRAME_HEADER_BYTES = 16;
-// 64 MiB DataChunkWireCodec::DEFAULT_MAX_FRAME_BYTES plus 1 MiB headroom for RPC envelope metadata
-// (EXCHANGE_DATA_REQ, START_STAGE_REQ).
-static constexpr uint64_t DEFAULT_MAX_RPC_PAYLOAD_BYTES = 64ULL * 1024ULL * 1024ULL + 1024ULL * 1024ULL;
+// DataChunkWireCodec::DEFAULT_MAX_FRAME_BYTES plus 1 MiB for the other fields of EXCHANGE_DATA_REQ.
+static constexpr uint64_t DEFAULT_MAX_RPC_PAYLOAD_BYTES = 1024ULL * 1024ULL * 1024ULL + 1024ULL * 1024ULL;
 static constexpr uint32_t DEFAULT_CONNECT_TIMEOUT_MS = 5000U;
 
 // Ensures OpenSSL is initialized (and its atexit(OPENSSL_cleanup) handler registered) before process-wide singletons

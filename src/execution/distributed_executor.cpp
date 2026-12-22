@@ -5776,28 +5776,31 @@ StartStageResponse DistributedQueryCoordinator::ExecuteStageTaskOnWorker(Databas
 				if (target_finished[target_idx]) {
 					return;
 				}
-				auto frame = DataChunkWireCodec::EncodeChunk(c, routing.exchange_id, part_id, seq_nos[target_idx]++,
-				                                             optional_idx(), routing.compress_chunks);
-				bytes_sent += frame.size();
 				ExchangeDataRequest data_req;
 				data_req.query_id = request.query_id;
 				data_req.exchange_id = routing.exchange_id;
 				data_req.partition_id = part_id;
 				data_req.producer_partition = routing.producer_partition;
-				data_req.chunk_frame_bytes = std::move(frame);
-				auto result = ExchangePushResult::NO_CREDIT;
-				while (result == ExchangePushResult::NO_CREDIT) {
-					check_stage_deadline();
-					// A failed pipeline interrupts its own query, so only the stream knows whether this is a
-					// cancellation.
-					if (worker_ctx.IsInterrupted() && result_stream.Poll() == QueryResultState::EXECUTION_ERROR) {
-						ThrowStageError(result_stream.GetErrorObject());
+				for (auto &frame :
+				     DataChunkWireCodec::EncodeFrames(c, routing.exchange_id, part_id, seq_nos[target_idx],
+				                                      optional_idx(), routing.compress_chunks)) {
+					bytes_sent += frame.size();
+					data_req.chunk_frame_bytes = std::move(frame);
+					auto result = ExchangePushResult::NO_CREDIT;
+					while (result == ExchangePushResult::NO_CREDIT) {
+						check_stage_deadline();
+						// A failed pipeline interrupts its own query, so only the stream knows whether this is a
+						// cancellation.
+						if (worker_ctx.IsInterrupted() && result_stream.Poll() == QueryResultState::EXECUTION_ERROR) {
+							ThrowStageError(result_stream.GetErrorObject());
+						}
+						result = sender.SendData(routing.target_endpoints[target_idx], data_req);
 					}
-					result = sender.SendData(routing.target_endpoints[target_idx], data_req);
-				}
-				if (result == ExchangePushResult::CONSUMER_FINISHED) {
-					target_finished[target_idx] = true;
-					open_targets--;
+					if (result == ExchangePushResult::CONSUMER_FINISHED) {
+						target_finished[target_idx] = true;
+						open_targets--;
+						return;
+					}
 				}
 			};
 
