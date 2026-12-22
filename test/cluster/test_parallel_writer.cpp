@@ -2542,7 +2542,9 @@ TEST_CASE("Parallel writer Level-3 review regressions: options, lifetime, rollba
 			REQUIRE(replay.committed_bytes == 999);
 		}
 
-		// 3. Trailing garbage on numeric fields (42corrupt) MUST be rejected by u64 parser rather than parsed as 42.
+		// 3. Strict RFC 8259 yyjson receipt validation: malformed numeric syntax (42corrupt), trailing garbage,
+		//    empty/non-object JSON, and nested-object key shadowing are strictly rejected; wrong-typed numeric fields
+		//    on otherwise valid JSON fall back to write-set totals.
 		{
 			const string req_id = "dsk-wr-c34b-garbage";
 			ValidatedWriteSet ws;
@@ -2555,17 +2557,48 @@ TEST_CASE("Parallel writer Level-3 review regressions: options, lifetime, rollba
 			ws.files[1].final_file_name = "part_1_0.parquet";
 			ws.content_id = "garbage_u64_cid";
 
-			const string garbage_json =
+			// Invalid JSON syntax (`42corrupt`) is strictly rejected by yyjson (never trusted as COMMITTED).
+			const string syntax_err_json =
 			    "{\"write_request_id\":\"" + req_id +
 			    "\",\"outcome\":\"COMMITTED\",\"content_id\":\"garbage_u64_cid\",\"affected_rows\":42corrupt,"
 			    "\"committed_files\":9bad,\"committed_bytes\":123xyz}";
-			WriteDummyFile(DirectoryParquetCommitAdapter::BuildReceiptPath(target, req_id), garbage_json);
+			WriteDummyFile(DirectoryParquetCommitAdapter::BuildReceiptPath(target, req_id), syntax_err_json);
+			const auto syntax_res = adapter.Commit(fs, req_id, target, ws);
+			REQUIRE(syntax_res.outcome == WriteOutcomeState::NOT_COMMITTED);
+			REQUIRE(syntax_res.safe_error_message.find("IDEMPOTENCY_REQUEST_CONFLICT") != string::npos);
+			REQUIRE(adapter.LookupOutcome(fs, req_id, target).outcome == WriteOutcomeState::NOT_COMMITTED);
 
-			const auto replay = adapter.Commit(fs, req_id, target, ws);
+			// Valid JSON with non-uint64 numeric types (-5, 1.5, "9bad") falls back to write-set totals.
+			const string bad_type_id = "dsk-wr-c34b-wrong-types";
+			ws.write_request_id = bad_type_id;
+			const string bad_type_json =
+			    "{\"write_request_id\":\"" + bad_type_id +
+			    "\",\"outcome\":\"COMMITTED\",\"content_id\":\"garbage_u64_cid\",\"affected_rows\":-5,"
+			    "\"committed_files\":1.5,\"committed_bytes\":\"123\"}";
+			WriteDummyFile(DirectoryParquetCommitAdapter::BuildReceiptPath(target, bad_type_id), bad_type_json);
+			const auto replay = adapter.Commit(fs, bad_type_id, target, ws);
 			REQUIRE(replay.outcome == WriteOutcomeState::COMMITTED);
 			REQUIRE(replay.affected_rows == 30);
 			REQUIRE(replay.committed_files == 2);
 			REQUIRE(replay.committed_bytes == 400);
+
+			// Nested-object key shadowing, trailing garbage, non-object JSON, and empty receipts must NEVER spoof
+			// COMMITTED.
+			const vector<std::pair<string, string>> spoof_cases = {
+			    {"dsk-wr-c34b-nested",
+			     "{\"nested\":{\"write_request_id\":\"dsk-wr-c34b-nested\",\"outcome\":\"COMMITTED\"},"
+			     "\"write_request_id\":\"dsk-wr-c34b-nested\",\"outcome\":\"NOT_COMMITTED\"}"},
+			    {"dsk-wr-c34b-trailing",
+			     "{\"write_request_id\":\"dsk-wr-c34b-trailing\",\"outcome\":\"COMMITTED\"} trailing"},
+			    {"dsk-wr-c34b-array", "[\"dsk-wr-c34b-array\",\"COMMITTED\"]"},
+			    {"dsk-wr-c34b-empty", ""},
+			    {"dsk-wr-c34b-nonstr", "{\"write_request_id\":\"dsk-wr-c34b-nonstr\",\"outcome\":123}"},
+			};
+			for (const auto &sc : spoof_cases) {
+				WriteDummyFile(DirectoryParquetCommitAdapter::BuildReceiptPath(target, sc.first), sc.second);
+				const auto looked = adapter.LookupOutcome(fs, sc.first, target);
+				REQUIRE(looked.outcome == WriteOutcomeState::NOT_COMMITTED);
+			}
 		}
 
 		// 4. Escaped quotes/slashes, multi-byte \uXXXX UTF-8 (lowercase/uppercase hex), escaped key token skipping,

@@ -1,5 +1,6 @@
 #include "duckskein/execution/distributed_executor.hpp"
 
+#include "duckskein/common/wire_utils.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/aggregate_function_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
@@ -124,47 +125,6 @@ static constexpr uint32_t RUNTIME_FILTER_WAIT_TIMEOUT_MS = 5000U;
 static constexpr uint64_t ADAPTIVE_BYPASS_MIN_ROWS = 16384ULL;
 static constexpr const char *WORKER_OPT_COUNTER_KEY = "duckskein_worker_optimizer_counter";
 static constexpr const char *STAGE_CHECKPOINT_KEY = "duckskein_stage_worker_checkpoint";
-
-// RAII scope exit helper ensuring exception-safe cleanup across threads and ClientContext mutations.
-struct ScopeExit {
-	explicit ScopeExit(std::function<void()> fn_p) : fn(std::move(fn_p)) {
-	}
-	~ScopeExit() {
-		if (fn) {
-			fn();
-		}
-	}
-	ScopeExit(const ScopeExit &) = delete;
-	ScopeExit &operator=(const ScopeExit &) = delete;
-
-	std::function<void()> fn;
-};
-
-// Read-only stream over serialized physical plan bytes without copying.
-class BytesReadStream : public ReadStream {
-public:
-	BytesReadStream(const_data_ptr_t data_p, idx_t size_p) : data(data_p), size(size_p), position(0) {
-	}
-
-	void ReadData(data_ptr_t buffer, idx_t read_size) override {
-		ReadData(QueryContext(), buffer, read_size);
-	}
-
-	void ReadData(QueryContext, data_ptr_t buffer, idx_t read_size) override {
-		if (read_size > size - position) {
-			throw SerializationException("Unexpected end of serialized physical plan buffer");
-		}
-		if (read_size > 0) {
-			std::memcpy(buffer, data + position, read_size);
-			position += read_size;
-		}
-	}
-
-private:
-	const_data_ptr_t data;
-	idx_t size;
-	idx_t position;
-};
 
 uint32_t MakeSpoolSegmentPartitionKey(uint32_t target_partition_id, uint32_t producer_partition) {
 	return target_partition_id * SPOOL_PARTITION_STRIDE + producer_partition;
@@ -1560,7 +1520,12 @@ public:
 		stage.per_worker_plan_bytes.reserve(effective_workers);
 		stage.per_worker_plan_digests.reserve(effective_workers);
 		stage.per_worker_pipeline_digests.reserve(effective_workers);
+		stage.per_worker_envelope_wire_bytes.reserve(effective_workers);
+		stage.per_worker_sealed_pipeline_digests.reserve(effective_workers);
 
+		if (!seal_ctx) {
+			seal_ctx = make_uniq<PlanSealContext>(context, frozen_settings);
+		}
 		for (uint32_t p = 0; p < effective_workers; p++) {
 			for (auto &saved : saved_scans) {
 				saved.mbd->file_list = saved.plan->per_worker_lists[p];
@@ -1573,12 +1538,15 @@ public:
 
 			const string session_id = workers[p].worker_session_id.empty() ? StringUtil::Format("worker-session-%u", p)
 			                                                               : workers[p].worker_session_id;
-			auto envelope =
-			    PlanEnvelopeCodec::SealFromPhysicalPlan(context, query_id, session_id, p, stage_root, stage.metadata,
-			                                            frozen_settings, frozen_settings.max_query_duration_ms);
+			vector<data_t> wire_bytes;
+			auto envelope = PlanEnvelopeCodec::SealFromPhysicalPlan(*seal_ctx, context, query_id, session_id, p,
+			                                                        stage_root, stage.metadata,
+			                                                        frozen_settings.max_query_duration_ms, &wire_bytes);
 			stage.per_worker_plan_bytes.push_back(std::move(envelope.physical_plan_bytes));
 			stage.per_worker_plan_digests.push_back(std::move(envelope.physical_plan_digest));
+			stage.per_worker_sealed_pipeline_digests.push_back(envelope.expected_pipeline_graph_digest);
 			stage.per_worker_pipeline_digests.push_back(std::move(envelope.expected_pipeline_graph_digest));
+			stage.per_worker_envelope_wire_bytes.push_back(std::move(wire_bytes));
 		}
 
 		for (uint32_t in_ex_id : input_exchange_ids) {
@@ -3613,6 +3581,7 @@ private:
 	std::unordered_map<uint32_t, vector<const PhysicalTableScan *>> stage_scan_lists;
 	std::set<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>> attached_cross_stage_rfs;
 	std::set<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>> attached_scan_only_rfs;
+	unique_ptr<PlanSealContext> seal_ctx;
 };
 
 //===--------------------------------------------------------------------===//
@@ -4199,6 +4168,8 @@ public:
 	      write_staging_dir(std::move(write_staging_dir_p)), write_request_id(std::move(write_request_id_p)),
 	      local_profile(ExecutionProfile::CurrentLocal()),
 	      session_semantics(SessionSemanticsManifest::CaptureFromContext(context_p)),
+	      query_deadline(std::chrono::steady_clock::now() +
+	                     SafeChronoMilliseconds(plan_p.frozen_settings.max_query_duration_ms)),
 	      worker_stats(plan_p.workers.size()), stage_rows(plan_p.stages.size(), 0),
 	      stage_bytes(plan_p.stages.size(), 0), exchange_bytes(plan_p.exchanges.size(), 0),
 	      exchange_max_part_bytes(plan_p.exchanges.size(), 0) {
@@ -4281,7 +4252,9 @@ public:
 	                                   std::mutex &done_mu, std::condition_variable &done_cv,
 	                                   const string &cancel_reason) {
 		while (remaining.load(std::memory_order_acquire) > 0) {
-			if (context.IsInterrupted() || hub->IsQueryCancelled(query_id)) {
+			if (CheckAndMarkTimedOut()) {
+				CancelAllWorkers("Query exceeded duckskein_max_query_duration");
+			} else if (context.IsInterrupted() || hub->IsQueryCancelled(query_id)) {
 				MarkExternallyCancelledIfNoFailure();
 				CancelAllWorkers(cancel_reason);
 			}
@@ -4370,6 +4343,11 @@ public:
 			}
 
 			for (uint32_t stage_idx : topo_order) {
+				if (CheckAndMarkTimedOut()) {
+					CancelAllWorkers("Query exceeded duckskein_max_query_duration");
+					ThrowDuckSkeinError(DuckSkeinErrorClass::QUERY_TIMEOUT, "QUERY_TIMEOUT",
+					                    "Distributed query '" + query_id + "' exceeded duckskein_max_query_duration");
+				}
 				if (context.IsInterrupted() || hub->IsQueryCancelled(query_id)) {
 					MarkExternallyCancelledIfNoFailure();
 					CancelAllWorkers("Query cancelled before SHARED_SPOOL wave");
@@ -4397,16 +4375,24 @@ public:
 					JoinThreadsWithInterruptWatch(wave_threads, wave_remaining, wave_done_mu, wave_done_cv,
 					                              "Query cancelled during SHARED_SPOOL wave");
 				}
+				if (WasTimedOut()) {
+					ThrowDuckSkeinError(DuckSkeinErrorClass::QUERY_TIMEOUT, "QUERY_TIMEOUT",
+					                    "Distributed query '" + query_id + "' exceeded duckskein_max_query_duration");
+				}
 				if (context.IsInterrupted() || WasExternallyCancelled()) {
 					ThrowDuckSkeinError(DuckSkeinErrorClass::QUERY_CANCELLED, "QUERY_CANCELLED",
 					                    "Distributed query '" + query_id + "' was cancelled during SHARED_SPOOL wave");
 				}
 				if (any_worker_failed.load(std::memory_order_acquire)) {
-					ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "WORKER_STAGE_FAILED",
-					                    FirstWorkerError());
+					ThrowWorkerFailureError(FirstWorkerError());
 				}
 			}
 		} else {
+			if (CheckAndMarkTimedOut()) {
+				CancelAllWorkers("Query exceeded duckskein_max_query_duration");
+				ThrowDuckSkeinError(DuckSkeinErrorClass::QUERY_TIMEOUT, "QUERY_TIMEOUT",
+				                    "Distributed query '" + query_id + "' exceeded duckskein_max_query_duration");
+			}
 			if (context.IsInterrupted() || hub->IsQueryCancelled(query_id)) {
 				MarkExternallyCancelledIfNoFailure();
 				CancelAllWorkers("Query cancelled before worker stage launch");
@@ -4463,6 +4449,31 @@ public:
 
 	bool WasExternallyCancelled() const {
 		return externally_cancelled.load(std::memory_order_acquire);
+	}
+
+	bool CheckAndMarkTimedOut() {
+		if (timed_out.load(std::memory_order_acquire)) {
+			return true;
+		}
+		if (std::chrono::steady_clock::now() >= query_deadline) {
+			timed_out.store(true, std::memory_order_release);
+			return true;
+		}
+		return false;
+	}
+
+	bool WasTimedOut() const {
+		return timed_out.load(std::memory_order_acquire);
+	}
+
+	[[noreturn]] static void ThrowWorkerFailureError(const string &err) {
+		if (err.find("DuckSkein QUERY_TIMEOUT:") != string::npos) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::QUERY_TIMEOUT, "QUERY_TIMEOUT", err);
+		}
+		if (err.find("DuckSkein WORKER_QUERY_LIMIT:") != string::npos) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::WORKER_QUERY_LIMIT, "WORKER_QUERY_LIMIT", err);
+		}
+		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "WORKER_STAGE_FAILED", err);
 	}
 
 	// Prevents late cancellation callbacks from firing after teardown and waits for any in-flight CancelAllWorkers call
@@ -4593,28 +4604,39 @@ private:
 		const string session_id = plan.workers[worker_pos].worker_session_id.empty()
 		                              ? StringUtil::Format("worker-session-%u", worker_pos)
 		                              : plan.workers[worker_pos].worker_session_id;
-		PlanEnvelope env;
-		env.ir_version = CURRENT_PLAN_IR_VERSION;
-		env.query_id = plan.query_id;
-		env.worker_session_id = session_id;
-		env.worker_position = worker_pos;
-		env.execution_profile = local_profile;
-		env.session_semantics = session_semantics;
-		env.query_settings = plan.frozen_settings;
-		env.frozen_environment_digest = env.ComputeFrozenEnvironmentDigest();
-		env.plan_metadata = stage.metadata;
-		env.physical_plan_bytes = stage.per_worker_plan_bytes[worker_pos];
-		env.physical_plan_digest = stage.per_worker_plan_digests[worker_pos];
-		env.expected_pipeline_graph_digest = stage.per_worker_pipeline_digests[worker_pos];
-		env.remaining_budget_ms = plan.frozen_settings.max_query_duration_ms;
-		env.envelope_checksum = env.ComputeEnvelopeChecksum();
 
 		StartStageRequest req;
 		req.query_id = plan.query_id;
 		req.worker_session_id = session_id;
 		req.stage_id = stage.stage_id;
 		req.worker_position = worker_pos;
-		req.plan_envelope_bytes = PlanEnvelopeCodec::Encode(env);
+
+		// Reuse the sealed PlanEnvelope wire bytes directly unless a caller mutated stage digests after sealing.
+		const bool use_cached_wire =
+		    worker_pos < stage.per_worker_envelope_wire_bytes.size() &&
+		    !stage.per_worker_envelope_wire_bytes[worker_pos].empty() &&
+		    worker_pos < stage.per_worker_sealed_pipeline_digests.size() &&
+		    stage.per_worker_pipeline_digests[worker_pos] == stage.per_worker_sealed_pipeline_digests[worker_pos];
+		if (use_cached_wire) {
+			req.plan_envelope_bytes = stage.per_worker_envelope_wire_bytes[worker_pos];
+		} else {
+			PlanEnvelope env;
+			env.ir_version = CURRENT_PLAN_IR_VERSION;
+			env.query_id = plan.query_id;
+			env.worker_session_id = session_id;
+			env.worker_position = worker_pos;
+			env.execution_profile = local_profile;
+			env.session_semantics = session_semantics;
+			env.query_settings = plan.frozen_settings;
+			env.frozen_environment_digest = env.ComputeFrozenEnvironmentDigest();
+			env.plan_metadata = stage.metadata;
+			env.physical_plan_bytes = stage.per_worker_plan_bytes[worker_pos];
+			env.physical_plan_digest = stage.per_worker_plan_digests[worker_pos];
+			env.expected_pipeline_graph_digest = stage.per_worker_pipeline_digests[worker_pos];
+			env.remaining_budget_ms = plan.frozen_settings.max_query_duration_ms;
+			env.envelope_checksum = env.ComputeEnvelopeChecksum();
+			req.plan_envelope_bytes = PlanEnvelopeCodec::Encode(env);
+		}
 		req.output_routing = stage.output_routing;
 		req.output_routing.producer_partition = worker_pos;
 		if (plan.is_parallel_write && stage.stage_id == plan.parallel_write_stage_id) {
@@ -4823,9 +4845,11 @@ private:
 	string write_request_id;
 	ExecutionProfile local_profile;
 	SessionSemanticsManifest session_semantics;
+	std::chrono::steady_clock::time_point query_deadline;
 
 	std::atomic<bool> cancel_dispatched {false};
 	std::atomic<bool> externally_cancelled {false};
+	std::atomic<bool> timed_out {false};
 	std::mutex cancel_exec_mutex;
 	std::atomic<idx_t> active_worker_threads {0};
 	std::mutex active_done_mu;
@@ -4949,8 +4973,8 @@ public:
 				start_req.retain_result = false;
 				const auto *plan_ptr = &plan;
 				start_req.plan_factory = [plan_ptr](ClientContext &ctx) {
-					BytesReadStream stream(plan_ptr->coordinator_root_plan_bytes.data(),
-					                       plan_ptr->coordinator_root_plan_bytes.size());
+					ConstBytesReadStream stream(plan_ptr->coordinator_root_plan_bytes.data(),
+					                            plan_ptr->coordinator_root_plan_bytes.size());
 					bound_parameter_map_t params;
 					return PhysicalPlanCodec::Deserialize(ctx, stream, params);
 				};
@@ -4993,6 +5017,13 @@ public:
 			return StreamChunkStatus::FINISHED;
 		}
 		try {
+			if (runner && runner->CheckAndMarkTimedOut()) {
+				if (coord_con && coord_con->context) {
+					coord_con->context->Interrupt();
+				}
+				ThrowDuckSkeinError(DuckSkeinErrorClass::QUERY_TIMEOUT, "QUERY_TIMEOUT",
+				                    "Distributed query '" + plan.query_id + "' exceeded duckskein_max_query_duration");
+			}
 			if (context.IsInterrupted()) {
 				if (coord_con && coord_con->context) {
 					coord_con->context->Interrupt();
@@ -5287,7 +5318,7 @@ private:
 		                  finished_cleanly ? "Distributed query cancelled" : "Distributed query terminated early",
 		                  &worker_failed, &first_err, nullptr);
 		if (finished_cleanly && worker_failed && !early_stop_cancelled) {
-			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "WORKER_STAGE_FAILED", first_err);
+			DistributedStageRunner::ThrowWorkerFailureError(first_err);
 		}
 	}
 
@@ -5303,10 +5334,17 @@ private:
 		bool worker_failed = false;
 		string first_err;
 		bool ext_cancelled = false;
-		TeardownResources(/*finished_cleanly=*/false, "Coordinator root execution failed", &worker_failed, &first_err,
-		                  &ext_cancelled);
+		const bool was_timed_out = runner && runner->WasTimedOut();
+		TeardownResources(/*finished_cleanly=*/false,
+		                  was_timed_out ? "Query exceeded duckskein_max_query_duration"
+		                                : "Coordinator root execution failed",
+		                  &worker_failed, &first_err, &ext_cancelled);
+		if (was_timed_out) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::QUERY_TIMEOUT, "QUERY_TIMEOUT",
+			                    "Distributed query '" + plan.query_id + "' exceeded duckskein_max_query_duration");
+		}
 		if (worker_failed && !first_err.empty() && !context.IsInterrupted() && !ext_cancelled) {
-			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "WORKER_STAGE_FAILED", first_err);
+			DistributedStageRunner::ThrowWorkerFailureError(first_err);
 		}
 		throw;
 	}
@@ -5853,9 +5891,20 @@ StartStageResponse DistributedQueryCoordinator::ExecuteStageTaskOnWorker(Databas
 
 	try {
 		const auto local_status = cluster_mgr.GetWorkerStatus();
+		const uint64_t effective_max_active = (worker_settings.worker_max_active_queries > 0)
+		                                          ? worker_settings.worker_max_active_queries
+		                                          : ReadGlobalWorkerSettings(db).worker_max_active_queries;
+		WorkerAdmissionStatus admission_status = WorkerAdmissionStatus::NOT_READY;
 		const uint64_t worker_gen =
-		    (local_status.worker_state == WorkerServiceState::READY) ? cluster_mgr.TryAcquireActiveWorkerQuery() : 0;
+		    (local_status.worker_state == WorkerServiceState::READY)
+		        ? cluster_mgr.TryAcquireActiveWorkerQuery(effective_max_active, &admission_status)
+		        : 0;
 		if (local_status.worker_state != WorkerServiceState::STOPPED && worker_gen == 0) {
+			if (admission_status == WorkerAdmissionStatus::QUERY_LIMIT_EXCEEDED) {
+				ThrowDuckSkeinError(DuckSkeinErrorClass::WORKER_QUERY_LIMIT, "WORKER_QUERY_LIMIT",
+				                    StringUtil::Format("Worker reached duckskein_worker_max_active_queries (%llu)",
+				                                       static_cast<unsigned long long>(effective_max_active)));
+			}
 			ThrowDuckSkeinError(DuckSkeinErrorClass::WORKER_UNAVAILABLE, "WORKER_DRAINING",
 			                    "Worker is draining and not accepting new stage tasks");
 		}
@@ -5879,6 +5928,19 @@ StartStageResponse DistributedQueryCoordinator::ExecuteStageTaskOnWorker(Databas
 		const auto local_profile = ExecutionProfile::CurrentLocal();
 		const auto envelope =
 		    PlanEnvelopeCodec::DecodeAndValidate(request.plan_envelope_bytes, local_profile, expected_session_id);
+		if (envelope.remaining_budget_ms == 0) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::QUERY_TIMEOUT, "QUERY_TIMEOUT",
+			                    "Query '" + request.query_id + "' arrived with zero remaining duration budget");
+		}
+		const auto stage_deadline =
+		    std::chrono::steady_clock::now() + SafeChronoMilliseconds(envelope.remaining_budget_ms);
+		auto check_stage_deadline = [&]() {
+			if (std::chrono::steady_clock::now() >= stage_deadline) {
+				ThrowDuckSkeinError(DuckSkeinErrorClass::QUERY_TIMEOUT, "QUERY_TIMEOUT",
+				                    "Stage task for query '" + request.query_id +
+				                        "' exceeded remaining duration budget");
+			}
+		};
 
 		auto worker_con = Connection::CreateInternal(db);
 		auto &worker_ctx = *worker_con.context;
@@ -5919,25 +5981,22 @@ StartStageResponse DistributedQueryCoordinator::ExecuteStageTaskOnWorker(Databas
 		for (const auto &pf : request.probe_filters) {
 			shared_budget_ms = MaxValue<uint32_t>(shared_budget_ms, pf.wait_timeout_ms);
 		}
-		const auto shared_rf_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(shared_budget_ms);
+		const auto shared_rf_deadline =
+		    std::min(stage_deadline, std::chrono::steady_clock::now() + std::chrono::milliseconds(shared_budget_ms));
 		for (const auto &pf : request.probe_filters) {
 			ActiveProbeFilter apf;
 			apf.spec = pf;
 			apf.stats.filter_id = pf.filter_id;
-			uint32_t remaining_ms = 0;
-			const auto now = std::chrono::steady_clock::now();
-			if (now < shared_rf_deadline) {
-				const auto rem =
-				    std::chrono::duration_cast<std::chrono::milliseconds>(shared_rf_deadline - now).count();
-				remaining_ms = static_cast<uint32_t>(MinValue<int64_t>(rem, static_cast<int64_t>(pf.wait_timeout_ms)));
-			}
-			apf.published = hub->WaitForRuntimeFilter(request.query_id, pf.filter_id, remaining_ms);
+			const auto filter_deadline = std::min(
+			    shared_rf_deadline, std::chrono::steady_clock::now() + std::chrono::milliseconds(pf.wait_timeout_ms));
+			apf.published = hub->WaitForRuntimeFilter(request.query_id, pf.filter_id, filter_deadline);
 			if (apf.published && apf.published->state == FilterPublishState::PUBLISHED &&
 			    pf.key_column_idx != NumericLimits<uint32_t>::Maximum()) {
 				apf.stats.applied = true;
 			}
 			active_probe_filters.push_back(std::move(apf));
 		}
+		check_stage_deadline();
 		if (hub->IsQueryCancelled(request.query_id) || worker_ctx.IsInterrupted()) {
 			ThrowDuckSkeinError(DuckSkeinErrorClass::QUERY_CANCELLED, "QUERY_CANCELLED",
 			                    "Query '" + request.query_id + "' was cancelled before physical plan start");
@@ -6006,6 +6065,7 @@ StartStageResponse DistributedQueryCoordinator::ExecuteStageTaskOnWorker(Databas
 		}
 
 		auto apply_stage_filters = [&](unique_ptr<DataChunk> &chunk) -> bool {
+			check_stage_deadline();
 			if (!chunk || chunk->size() == 0) {
 				return false;
 			}
@@ -6144,6 +6204,18 @@ StartStageResponse DistributedQueryCoordinator::ExecuteStageTaskOnWorker(Databas
 			const uint32_t num_targets = static_cast<uint32_t>(routing.target_endpoints.size());
 			PersistentExchangeSender sender(worker_settings);
 			vector<uint64_t> seq_nos(num_targets, 0);
+			auto send_direct_frame = [&](uint32_t target_idx, uint32_t part_id, const DataChunk &c) {
+				auto frame = DataChunkWireCodec::EncodeChunk(c, routing.exchange_id, part_id, seq_nos[target_idx]++,
+				                                             optional_idx(), routing.compress_chunks);
+				bytes_sent += frame.size();
+				ExchangeDataRequest data_req;
+				data_req.query_id = request.query_id;
+				data_req.exchange_id = routing.exchange_id;
+				data_req.partition_id = part_id;
+				data_req.producer_partition = routing.producer_partition;
+				data_req.chunk_frame_bytes = std::move(frame);
+				sender.SendData(routing.target_endpoints[target_idx], data_req);
+			};
 
 			while (auto chunk = result_stream.Fetch()) {
 				if (!apply_stage_filters(chunk)) {
@@ -6151,46 +6223,18 @@ StartStageResponse DistributedQueryCoordinator::ExecuteStageTaskOnWorker(Databas
 				}
 				rows_produced += chunk->size();
 				if (routing.kind == StageOutputRoutingKind::GATHER) {
-					auto frame = DataChunkWireCodec::EncodeChunk(*chunk, routing.exchange_id, 0, seq_nos[0]++,
-					                                             optional_idx(), routing.compress_chunks);
-					bytes_sent += frame.size();
-					ExchangeDataRequest data_req;
-					data_req.query_id = request.query_id;
-					data_req.exchange_id = routing.exchange_id;
-					data_req.partition_id = 0;
-					data_req.producer_partition = routing.producer_partition;
-					data_req.chunk_frame_bytes = std::move(frame);
-					sender.SendData(routing.target_endpoints[0], data_req);
+					send_direct_frame(0, 0, *chunk);
 				} else if (routing.kind == StageOutputRoutingKind::BROADCAST) {
 					for (uint32_t p = 0; p < num_targets; p++) {
-						auto frame = DataChunkWireCodec::EncodeChunk(*chunk, routing.exchange_id, p, seq_nos[p]++,
-						                                             optional_idx(), routing.compress_chunks);
-						bytes_sent += frame.size();
-						ExchangeDataRequest data_req;
-						data_req.query_id = request.query_id;
-						data_req.exchange_id = routing.exchange_id;
-						data_req.partition_id = p;
-						data_req.producer_partition = routing.producer_partition;
-						data_req.chunk_frame_bytes = std::move(frame);
-						sender.SendData(routing.target_endpoints[p], data_req);
+						send_direct_frame(p, p, *chunk);
 					}
 				} else if (routing.kind == StageOutputRoutingKind::HASH_REPARTITION) {
 					auto parts =
 					    HashPartitionChunk(*chunk, routing.hash_key_columns, num_targets, Allocator::Get(worker_ctx));
 					for (uint32_t p = 0; p < num_targets; p++) {
-						if (!parts[p] || parts[p]->size() == 0) {
-							continue;
+						if (parts[p] && parts[p]->size() > 0) {
+							send_direct_frame(p, p, *parts[p]);
 						}
-						auto frame = DataChunkWireCodec::EncodeChunk(*parts[p], routing.exchange_id, p, seq_nos[p]++,
-						                                             optional_idx(), routing.compress_chunks);
-						bytes_sent += frame.size();
-						ExchangeDataRequest data_req;
-						data_req.query_id = request.query_id;
-						data_req.exchange_id = routing.exchange_id;
-						data_req.partition_id = p;
-						data_req.producer_partition = routing.producer_partition;
-						data_req.chunk_frame_bytes = std::move(frame);
-						sender.SendData(routing.target_endpoints[p], data_req);
 					}
 				}
 			}
@@ -6253,10 +6297,8 @@ DuckSkeinExplainSnapshot DistributedQueryCoordinator::BuildExplainSnapshot(Clien
 	snap.cluster.configured_worker_count = static_cast<uint64_t>(plan.workers.size());
 	snap.cluster.available_worker_count = static_cast<uint64_t>(plan.workers.size());
 
-	PlanEnvelope env_for_digest;
-	env_for_digest.session_semantics = SessionSemanticsManifest::CaptureFromContext(context);
-	env_for_digest.query_settings = plan.frozen_settings;
-	snap.frozen_environment_digest = env_for_digest.ComputeFrozenEnvironmentDigest();
+	snap.frozen_environment_digest = PlanEnvelope::ComputeFrozenEnvironmentDigest(
+	    SessionSemanticsManifest::CaptureFromContext(context), plan.frozen_settings);
 
 	snap.plan.search_mode = "DP";
 	snap.plan.region_count = MaxValue<uint64_t>(1, static_cast<uint64_t>(plan.stages.size()));

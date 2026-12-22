@@ -144,6 +144,9 @@ struct ClusterSelectionResult {
 	vector<ExcludedWorkerInfo> excluded_workers;
 };
 
+// Admission decision returned by LocalClusterManager::TryAcquireActiveWorkerQuery.
+enum class WorkerAdmissionStatus : uint8_t { ADMITTED = 0, NOT_READY = 1, QUERY_LIMIT_EXCEEDED = 2 };
+
 // Coordinator-local cluster configuration manager and local Worker service controller (design doc 08).
 // All state is strictly scoped to one DatabaseInstance; nothing is synchronized across nodes.
 class LocalClusterManager {
@@ -169,10 +172,11 @@ public:
 	// Resets in-memory availability observations to UNKNOWN (mirrors reopening a persistent database).
 	void ClearHealthCache();
 
-	// Tracks active Worker-side queries so StopWorker(drain := true) can enter and exit DRAINING cleanly.
-	// TryAcquireActiveWorkerQuery returns a non-zero generation token iff the Worker is READY (0 otherwise).
+	// Tracks active Worker-side queries so StopWorker(drain := true) can enter and exit DRAINING cleanly
+	// and duckskein_worker_max_active_queries is enforced atomically under the cluster state lock.
+	// Returns a non-zero generation token iff the Worker is READY and below max_active_queries (0 = unlimited).
 	// ReleaseActiveWorkerQuery(generation) ignores stale releases from earlier force-stopped generations.
-	uint64_t TryAcquireActiveWorkerQuery();
+	uint64_t TryAcquireActiveWorkerQuery(uint64_t max_active_queries = 0, WorkerAdmissionStatus *out_status = nullptr);
 	void ReleaseActiveWorkerQuery(uint64_t generation);
 	void AcquireActiveWorkerQuery();
 	void ReleaseActiveWorkerQuery();

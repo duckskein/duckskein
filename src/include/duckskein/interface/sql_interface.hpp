@@ -119,6 +119,8 @@ public:
 
 private:
 	void StoreWriteOutcomeLocked(const WriteOutcomeRow &record);
+	void MirrorToWriteCoordinatorAndConnection(ClientContext &context, WriteOutcomeRow record);
+	WriteOutcomeRow CommitResolvedOutcome(const string &write_request_id, const WriteOutcomeRow &resolved);
 
 	LocalClusterManager cluster_manager;
 	atomic<bool> interface_registered {false};
@@ -139,8 +141,9 @@ private:
 // Returns (creating on demand) the isolated DuckSkeinDatabaseState owned by `db`.
 shared_ptr<DuckSkeinDatabaseState> GetDatabaseState(DatabaseInstance &db);
 
-// Reads the 17 connection-scoped and 6 instance-scoped public DuckSkein settings for a context.
+// Reads the 17 connection-scoped and 6 instance-scoped public DuckSkein settings for a context or database.
 FrozenQuerySettings ReadFrozenQuerySettings(const ClientContext &context);
+GlobalWorkerSettings ReadGlobalWorkerSettings(const DatabaseInstance &db);
 GlobalWorkerSettings ReadGlobalWorkerSettings(const ClientContext &context);
 
 // Registers all 23 settings, 7 CALL procedures, 6 table functions, and 2 EXPLAIN formats (design doc 12).

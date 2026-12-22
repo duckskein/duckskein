@@ -28,9 +28,12 @@
 #include "duckdb/parallel/pipeline_graph_view.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/planner/planner.hpp"
+#include "duckskein/common/wire_utils.hpp"
 #include "duckskein/config.hpp"
 #include "duckskein/core_seam_manifest.hpp"
 #include "duckskein/error.hpp"
+#include "duckskein/interface/explain_snapshot.hpp"
+#include "duckskein/interface/sql_interface.hpp"
 #include "duckskein/plan_ir/plan_envelope.hpp"
 #include "duckskein/statistics/statistics_catalog.hpp"
 #include "duckskein_extension.hpp"
@@ -2327,4 +2330,94 @@ TEST_CASE("BackgroundNdvSketcher never blocks planning, deduplicates 8 concurren
 	}
 
 	sketcher.Shutdown();
+}
+
+TEST_CASE("PR6: PlanSealContext reuse, cached wire bytes, wire_utils, and EXPLAIN frozen digest parity",
+          "[duckskein][plan_ir]") {
+	// 1. Common wire_utils: ConstBytesReadStream, ScopeExit, BytesToLowerHex, SafeChronoMilliseconds.
+	{
+		const data_t raw[] = {0x01, 0xAB, 0xCD, 0xEF};
+		ConstBytesReadStream stream(raw, sizeof(raw));
+		REQUIRE(stream.GetPosition() == 0);
+		REQUIRE(stream.Remaining() == 4);
+
+		data_t buf[2] = {0, 0};
+		stream.ReadData(buf, 0);
+		REQUIRE(stream.GetPosition() == 0);
+		stream.ReadData(buf, 2);
+		REQUIRE(buf[0] == 0x01);
+		REQUIRE(buf[1] == 0xAB);
+		REQUIRE(stream.GetPosition() == 2);
+		REQUIRE(stream.Remaining() == 2);
+		REQUIRE_THROWS_AS(stream.ReadData(buf, 3), SerializationException);
+
+		REQUIRE(BytesToLowerHex(raw, sizeof(raw)) == "01abcdef");
+		REQUIRE(BytesToLowerHex(string("\x00\x0f\xf0\xff", 4)) == "000ff0ff");
+		REQUIRE(SafeChronoMilliseconds(42).count() == 42);
+		REQUIRE(SafeChronoMilliseconds(NumericLimits<uint64_t>::Maximum()).count() == 1000000000000LL);
+
+		int cleaned = 0;
+		{
+			ScopeExit guard([&]() { cleaned++; });
+		}
+		REQUIRE(cleaned == 1);
+	}
+
+	// 2. PlanSealContext reuses one validation ClientContext across multiple plans and emits exact wire bytes.
+	{
+		DuckDB coord_db(nullptr);
+		DuckDB worker_db(nullptr);
+		Connection coord(coord_db);
+		Connection worker(worker_db);
+		ExtensionLoader loader(*coord_db.instance, "duckskein");
+		RegisterDuckSkeinInterface(loader);
+
+		FrozenQuerySettings settings;
+		settings.execution = ExecutionMode::FORCE;
+		settings.cluster = "c_seal";
+		settings.max_query_duration_ms = 60000;
+
+		PlanSealContext seal_ctx(*coord.context, settings);
+		REQUIRE(seal_ctx.GetEffectiveMaxPayloadBytes() == DEFAULT_MAX_START_PAYLOAD_BYTES);
+		const string expected_env_digest =
+		    PlanEnvelope::ComputeFrozenEnvironmentDigest(seal_ctx.GetSessionSemantics(), settings);
+		REQUIRE(seal_ctx.GetFrozenEnvironmentDigest() == expected_env_digest);
+
+		const vector<string> queries = {"SELECT 1 AS a", "SELECT 2 + 3 AS b", "SELECT 'ok' AS c"};
+		for (idx_t i = 0; i < queries.size(); i++) {
+			vector<data_t> wire_bytes;
+			PlanEnvelope sealed;
+			coord.context->RunFunctionInTransaction([&]() {
+				auto planned = BuildPhysicalPlanForSQL(*coord.context, queries[i]);
+				sealed = PlanEnvelopeCodec::SealFromPhysicalPlan(
+				    seal_ctx, *coord.context, "q_reuse_" + std::to_string(i), "sess_reuse", static_cast<uint32_t>(i),
+				    planned.plan->Root(), planned.metadata, 60000, &wire_bytes);
+			});
+			REQUIRE(!wire_bytes.empty());
+			REQUIRE(wire_bytes == PlanEnvelopeCodec::Encode(sealed));
+			REQUIRE(sealed.frozen_environment_digest == expected_env_digest);
+
+			const auto decoded =
+			    PlanEnvelopeCodec::DecodeAndValidate(wire_bytes, ExecutionProfile::CurrentLocal(), "sess_reuse");
+			REQUIRE(decoded.physical_plan_digest == sealed.physical_plan_digest);
+			REQUIRE(decoded.expected_pipeline_graph_digest == sealed.expected_pipeline_graph_digest);
+
+			worker.context->RunFunctionInTransaction([&]() {
+				auto restored = PlanEnvelopeCodec::RestoreAndVerifyPhysicalPlan(*worker.context, decoded);
+				REQUIRE(restored != nullptr);
+			});
+		}
+
+		// 3. EXPLAIN (FORMAT duckskein_json) reports the exact same frozen_environment_digest as PlanEnvelope.
+		const auto exp_res = coord.Query("EXPLAIN (FORMAT duckskein_json) SELECT 42 AS x");
+		REQUIRE(!exp_res->HasError());
+		auto exp_chunk = exp_res->Fetch();
+		REQUIRE(exp_chunk != nullptr);
+		REQUIRE(exp_chunk->size() >= 1);
+		const string json_out = exp_chunk->GetValue(1, 0).ToString();
+		const auto live_settings = ReadFrozenQuerySettings(*coord.context);
+		const string live_env_digest = PlanEnvelope::ComputeFrozenEnvironmentDigest(
+		    SessionSemanticsManifest::CaptureFromContext(*coord.context), live_settings);
+		REQUIRE(json_out.find("\"frozen_environment_digest\":\"" + live_env_digest + "\"") != string::npos);
+	}
 }

@@ -562,12 +562,25 @@ void LocalClusterManager::ClearHealthCache() {
 	health_cache_generation++;
 }
 
-uint64_t LocalClusterManager::TryAcquireActiveWorkerQuery() {
+uint64_t LocalClusterManager::TryAcquireActiveWorkerQuery(uint64_t max_active_queries,
+                                                          WorkerAdmissionStatus *out_status) {
 	lock_guard<mutex> guard(lock);
 	if (worker_state != WorkerServiceState::READY) {
+		if (out_status) {
+			*out_status = WorkerAdmissionStatus::NOT_READY;
+		}
+		return 0;
+	}
+	if (max_active_queries > 0 && active_query_count >= max_active_queries) {
+		if (out_status) {
+			*out_status = WorkerAdmissionStatus::QUERY_LIMIT_EXCEEDED;
+		}
 		return 0;
 	}
 	active_query_count++;
+	if (out_status) {
+		*out_status = WorkerAdmissionStatus::ADMITTED;
+	}
 	return worker_generation;
 }
 

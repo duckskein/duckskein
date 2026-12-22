@@ -75,6 +75,11 @@ using namespace duckdb::duckskein;
 
 namespace {
 
+// Absolute deadline `ms` milliseconds from now, for deadline-based waits.
+std::chrono::steady_clock::time_point DeadlineAfterMs(uint32_t ms) {
+	return std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+}
+
 template <class FN>
 void ExpectThrowsContaining(FN &&fn, const string &expected_substr) {
 	bool threw = false;
@@ -1751,8 +1756,13 @@ TEST_CASE("QueryExchangeHub Runtime Filter storage, wait, cancel, extraction, an
 		ExpectThrowsContaining([&]() { hub.PublishRuntimeFilter(bad_kind); }, "INVALID_RUNTIME_FILTER_KIND");
 
 		// Immediate NO_WAIT miss and short timeout miss both return nullptr (PASS_ALL).
-		REQUIRE(hub.WaitForRuntimeFilter("q_miss", 1, 0) == nullptr);
-		REQUIRE(hub.WaitForRuntimeFilter("q_miss", 1, 15) == nullptr);
+		REQUIRE(hub.WaitForRuntimeFilter("q_miss", 1, DeadlineAfterMs(0)) == nullptr);
+		REQUIRE(hub.WaitForRuntimeFilter("q_miss", 1, DeadlineAfterMs(15)) == nullptr);
+
+		// A sub-millisecond budget must be waited out in full, not truncated to zero.
+		const auto sub_ms_deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(900);
+		REQUIRE(hub.WaitForRuntimeFilter("q_miss", 1, sub_ms_deadline) == nullptr);
+		REQUIRE(std::chrono::steady_clock::now() >= sub_ms_deadline);
 
 		// Publish BLOOM_SET, DISABLED, and complete_empty filters across distinct queries and IDs.
 		PublishRuntimeFilterRequest pub_bloom;
@@ -1780,20 +1790,20 @@ TEST_CASE("QueryExchangeHub Runtime Filter storage, wait, cancel, extraction, an
 		pub_empty.complete_empty = true;
 		hub.PublishRuntimeFilter(pub_empty);
 
-		auto got_bloom = hub.WaitForRuntimeFilter("q_a", 1, 0);
+		auto got_bloom = hub.WaitForRuntimeFilter("q_a", 1, DeadlineAfterMs(0));
 		REQUIRE(got_bloom != nullptr);
 		REQUIRE(got_bloom->state == FilterPublishState::PUBLISHED);
 		REQUIRE(got_bloom->kind == RuntimeFilterKind::BLOOM_SET);
 		REQUIRE(got_bloom->Matches(200));
 		REQUIRE(!got_bloom->Matches(250));
 
-		auto got_disabled = hub.WaitForRuntimeFilter("q_a", 2, 0);
+		auto got_disabled = hub.WaitForRuntimeFilter("q_a", 2, DeadlineAfterMs(0));
 		REQUIRE(got_disabled != nullptr);
 		REQUIRE(got_disabled->state == FilterPublishState::DISABLED);
 		REQUIRE(got_disabled->bloom_keys.empty());
 		REQUIRE(got_disabled->Matches(99999));
 
-		auto got_empty = hub.WaitForRuntimeFilter("q_b", 1, 0);
+		auto got_empty = hub.WaitForRuntimeFilter("q_b", 1, DeadlineAfterMs(0));
 		REQUIRE(got_empty != nullptr);
 		REQUIRE(got_empty->state == FilterPublishState::PUBLISHED);
 		REQUIRE(got_empty->complete_empty);
@@ -1807,7 +1817,7 @@ TEST_CASE("QueryExchangeHub Runtime Filter storage, wait, cancel, extraction, an
 		for (idx_t i = 0; i < WAITER_COUNT; i++) {
 			wait_futures.push_back(std::async(std::launch::async, [&hub, &started_promises, i]() {
 				started_promises[i].set_value();
-				return hub.WaitForRuntimeFilter("q_async_pub", 7, 5000);
+				return hub.WaitForRuntimeFilter("q_async_pub", 7, DeadlineAfterMs(5000));
 			}));
 		}
 		for (auto &p : started_promises) {
@@ -1833,20 +1843,20 @@ TEST_CASE("QueryExchangeHub Runtime Filter storage, wait, cancel, extraction, an
 		std::promise<void> cancel_waiter_started;
 		auto cancel_waiter_fut = std::async(std::launch::async, [&]() {
 			cancel_waiter_started.set_value();
-			return hub.WaitForRuntimeFilter("q_cancel_rf", 9, 5000);
+			return hub.WaitForRuntimeFilter("q_cancel_rf", 9, DeadlineAfterMs(5000));
 		});
 		cancel_waiter_started.get_future().wait();
 		hub.CancelQuery("q_cancel_rf", "query cancelled");
 		REQUIRE(cancel_waiter_fut.get() == nullptr);
 		// Already-cancelled query returns nullptr immediately even if timeout_ms > 0.
-		REQUIRE(hub.WaitForRuntimeFilter("q_cancel_rf", 9, 5000) == nullptr);
+		REQUIRE(hub.WaitForRuntimeFilter("q_cancel_rf", 9, DeadlineAfterMs(5000)) == nullptr);
 
 		// CleanupQuery removes only the target query's filters and cancelled state.
 		hub.CleanupQuery("q_a");
 		hub.CleanupQuery("q_cancel_rf");
-		REQUIRE(hub.WaitForRuntimeFilter("q_a", 1, 0) == nullptr);
-		REQUIRE(hub.WaitForRuntimeFilter("q_a", 2, 0) == nullptr);
-		REQUIRE(hub.WaitForRuntimeFilter("q_b", 1, 0) != nullptr);
+		REQUIRE(hub.WaitForRuntimeFilter("q_a", 1, DeadlineAfterMs(0)) == nullptr);
+		REQUIRE(hub.WaitForRuntimeFilter("q_a", 2, DeadlineAfterMs(0)) == nullptr);
+		REQUIRE(hub.WaitForRuntimeFilter("q_b", 1, DeadlineAfterMs(0)) != nullptr);
 		// After cleanup, q_cancel_rf is no longer marked cancelled and can accept a new filter.
 		PublishRuntimeFilterRequest reused_pub;
 		reused_pub.query_id = "q_cancel_rf";
@@ -1856,7 +1866,7 @@ TEST_CASE("QueryExchangeHub Runtime Filter storage, wait, cancel, extraction, an
 		reused_pub.min_val = 1;
 		reused_pub.max_val = 2;
 		hub.PublishRuntimeFilter(reused_pub);
-		REQUIRE(hub.WaitForRuntimeFilter("q_cancel_rf", 9, 0) != nullptr);
+		REQUIRE(hub.WaitForRuntimeFilter("q_cancel_rf", 9, DeadlineAfterMs(0)) != nullptr);
 	}
 
 	// 3. ExtractRuntimeFilterContribution across all supported integer/date types, NULLs, overflow, and unsupported.
@@ -2228,7 +2238,7 @@ TEST_CASE("Universal-type adaptive Runtime Filter accumulation, promotion, and c
 		pub.string_keys = merger.GetExactStringKeys();
 		pub.bloom_bytes = merger.GetBloomBytes();
 		hub.PublishRuntimeFilter(pub);
-		auto published = hub.WaitForRuntimeFilter(qid, fid, 0);
+		auto published = hub.WaitForRuntimeFilter(qid, fid, DeadlineAfterMs(0));
 		REQUIRE(published != nullptr);
 		return published;
 	};
@@ -3241,7 +3251,7 @@ TEST_CASE("Adaptive Runtime Filter accumulator saturation, PublishedRuntimeFilte
 		no_bloom_with_bounds.min_val = 5;
 		no_bloom_with_bounds.max_val = 15;
 		hub.PublishRuntimeFilter(no_bloom_with_bounds);
-		auto f1 = hub.WaitForRuntimeFilter("q_degrade", 1, 0);
+		auto f1 = hub.WaitForRuntimeFilter("q_degrade", 1, DeadlineAfterMs(0));
 		REQUIRE(f1 != nullptr);
 		REQUIRE(f1->state == FilterPublishState::PUBLISHED);
 		REQUIRE(f1->effective_mode == AdaptiveFilterMode::MIN_MAX);
@@ -3254,7 +3264,7 @@ TEST_CASE("Adaptive Runtime Filter accumulator saturation, PublishedRuntimeFilte
 		no_bloom_no_bounds.effective_mode = static_cast<uint8_t>(AdaptiveFilterMode::SPLIT_BLOCK_BLOOM);
 		no_bloom_no_bounds.has_bounds = false;
 		hub.PublishRuntimeFilter(no_bloom_no_bounds);
-		auto f2 = hub.WaitForRuntimeFilter("q_degrade", 2, 0);
+		auto f2 = hub.WaitForRuntimeFilter("q_degrade", 2, DeadlineAfterMs(0));
 		REQUIRE(f2 != nullptr);
 		REQUIRE(f2->state == FilterPublishState::DISABLED);
 		REQUIRE(f2->effective_mode == AdaptiveFilterMode::DISABLED);

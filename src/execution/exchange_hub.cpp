@@ -1254,7 +1254,8 @@ bool QueryExchangeHub::IsQueryBackpressureBypassed(const string &query_id) const
 }
 
 shared_ptr<const PublishedRuntimeFilter>
-QueryExchangeHub::WaitForRuntimeFilter(const string &query_id, uint32_t filter_id, uint32_t timeout_ms) {
+QueryExchangeHub::WaitForRuntimeFilter(const string &query_id, uint32_t filter_id,
+                                       std::chrono::steady_clock::time_point deadline) {
 	const RuntimeFilterKey key {query_id, filter_id};
 	std::unique_lock<std::mutex> guard(lock);
 
@@ -1269,13 +1270,7 @@ QueryExchangeHub::WaitForRuntimeFilter(const string &query_id, uint32_t filter_i
 		return backpressure_bypassed_queries.find(query_id) != backpressure_bypassed_queries.end();
 	};
 
-	if (!is_ready_or_woken()) {
-		if (timeout_ms == 0) {
-			return nullptr;
-		}
-		const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-		filter_cv.wait_until(guard, deadline, is_ready_or_woken);
-	}
+	filter_cv.wait_until(guard, deadline, is_ready_or_woken);
 
 	if (cancelled_queries.find(query_id) != cancelled_queries.end()) {
 		return nullptr;

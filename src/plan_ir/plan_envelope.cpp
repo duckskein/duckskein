@@ -1,5 +1,6 @@
 #include "duckskein/plan_ir/plan_envelope.hpp"
 
+#include "duckskein/common/wire_utils.hpp"
 #include "duckdb/common/enum_util.hpp"
 #include "duckdb/common/enums/database_modification_type.hpp"
 #include "duckdb/common/enums/order_type.hpp"
@@ -45,36 +46,6 @@ static constexpr uint64_t VALID_MODIFICATION_TYPE_MASK =
     DatabaseModificationType::UPDATE_DATA | DatabaseModificationType::ALTER_TABLE |
     DatabaseModificationType::CREATE_CATALOG_ENTRY | DatabaseModificationType::DROP_CATALOG_ENTRY |
     DatabaseModificationType::SEQUENCE | DatabaseModificationType::CREATE_INDEX;
-
-// Zero-copy read-only ReadStream over an existing immutable byte buffer.
-class ConstBytesReadStream final : public ReadStream {
-public:
-	ConstBytesReadStream(const_data_ptr_t data_p, idx_t size_p) : data(data_p), size(size_p), position(0) {
-	}
-
-	void ReadData(data_ptr_t buffer, idx_t read_size) override {
-		ReadData(QueryContext(), buffer, read_size);
-	}
-
-	void ReadData(QueryContext, data_ptr_t buffer, idx_t read_size) override {
-		if (read_size > size - position) {
-			throw SerializationException("Failed to deserialize: not enough data in buffer to fulfill read request");
-		}
-		if (read_size > 0) {
-			std::memcpy(buffer, data + position, read_size);
-			position += read_size;
-		}
-	}
-
-	idx_t GetPosition() const {
-		return position;
-	}
-
-private:
-	const_data_ptr_t data;
-	idx_t size;
-	idx_t position;
-};
 
 // Bounded little-endian binary writer shared by canonical digest generation and wire encoding.
 class ByteWriter {
@@ -277,6 +248,7 @@ public:
 		LogicalType result;
 		try {
 			BinaryDeserializer deserializer(stream);
+			deserializer.SetMaxNestingLevel(MAX_WIRE_NESTING_LEVEL);
 			deserializer.Begin();
 			result = LogicalType::Deserialize(deserializer);
 			deserializer.End();
@@ -914,12 +886,17 @@ void SessionSemanticsManifest::ApplyAndVerifyOnWorker(ClientContext &context) co
 // PlanEnvelope & SealedQueryExecutionDescriptor
 //===--------------------------------------------------------------------===//
 
-string PlanEnvelope::ComputeFrozenEnvironmentDigest() const {
+string PlanEnvelope::ComputeFrozenEnvironmentDigest(const SessionSemanticsManifest &session_semantics_p,
+                                                    const FrozenQuerySettings &query_settings_p) {
 	ByteWriter writer;
-	writer.WriteString(session_semantics.ComputeDigest());
-	writer.WriteString(query_settings.ToCanonicalString());
+	writer.WriteString(session_semantics_p.ComputeDigest());
+	writer.WriteString(query_settings_p.ToCanonicalString());
 	writer.WriteString(EnumUtil::ToChars(PipelineDependencyMode::FORCE_SATURATION));
 	return ComputeSha256Hex("DUCKSKEIN_FROZEN_ENVIRONMENT", writer.Bytes().data(), writer.Bytes().size());
+}
+
+string PlanEnvelope::ComputeFrozenEnvironmentDigest() const {
+	return ComputeFrozenEnvironmentDigest(session_semantics, query_settings);
 }
 
 string PlanEnvelope::ComputeEnvelopeChecksum() const {
@@ -994,16 +971,36 @@ string SealedQueryExecutionDescriptor::ComputeDescriptorDigest() const {
 }
 
 //===--------------------------------------------------------------------===//
-// PlanEnvelopeCodec
+// PlanSealContext & PlanEnvelopeCodec
 //===--------------------------------------------------------------------===//
 
-PlanEnvelope PlanEnvelopeCodec::SealFromPhysicalPlan(ClientContext &coordinator_ctx, const string &query_id,
-                                                     const string &worker_session_id, uint32_t position,
-                                                     const PhysicalOperator &root,
+PlanSealContext::PlanSealContext(ClientContext &coordinator_ctx, const FrozenQuerySettings &settings,
+                                 uint64_t max_start_payload_bytes)
+    : execution_profile(ExecutionProfile::CurrentLocal()),
+      session_semantics(SessionSemanticsManifest::CaptureFromContext(coordinator_ctx)), query_settings(settings) {
+	query_settings.Validate();
+	// Preserve the node-local ExecutionProfile intact so stricter per-call payload caps remain compatible with Workers.
+	effective_max_payload_bytes = std::min(max_start_payload_bytes, execution_profile.max_start_payload_bytes);
+	frozen_environment_digest = PlanEnvelope::ComputeFrozenEnvironmentDigest(session_semantics, query_settings);
+
+	validation_con = make_uniq<Connection>(Connection::CreateInternal(*coordinator_ctx.db));
+	auto &validation_ctx = *validation_con->context;
+	session_semantics.ApplyAndVerifyOnWorker(validation_ctx);
+	Settings::Set<PipelineDependencyModeSetting>(validation_ctx, SetScope::SESSION,
+	                                             Value(EnumUtil::ToChars(PipelineDependencyMode::FORCE_SATURATION)));
+}
+
+PlanSealContext::~PlanSealContext() = default;
+
+ClientContext &PlanSealContext::GetValidationContext() {
+	return *validation_con->context;
+}
+
+PlanEnvelope PlanEnvelopeCodec::SealFromPhysicalPlan(PlanSealContext &seal_ctx, ClientContext &coordinator_ctx,
+                                                     const string &query_id, const string &worker_session_id,
+                                                     uint32_t position, const PhysicalOperator &root,
                                                      const PhysicalPlanStartMetadata &metadata,
-                                                     const FrozenQuerySettings &settings, uint64_t remaining_budget_ms,
-                                                     uint64_t max_start_payload_bytes) {
-	settings.Validate();
+                                                     uint64_t remaining_budget_ms, vector<data_t> *out_wire_bytes) {
 	if (query_id.empty() || worker_session_id.empty()) {
 		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "EMPTY_ENVELOPE_IDENTITY",
 		                    "query_id and worker_session_id must be non-empty when sealing a PlanEnvelope");
@@ -1019,18 +1016,17 @@ PlanEnvelope PlanEnvelopeCodec::SealFromPhysicalPlan(ClientContext &coordinator_
 		                    "CUSTOM_COLLECTOR function pointers cannot be serialized into a PlanEnvelope");
 	}
 
+	const uint64_t effective_max_payload_bytes = seal_ctx.GetEffectiveMaxPayloadBytes();
+
 	PlanEnvelope envelope;
 	envelope.ir_version = CURRENT_PLAN_IR_VERSION;
 	envelope.query_id = query_id;
 	envelope.worker_session_id = worker_session_id;
 	envelope.worker_position = position;
-	// Preserve the node-local ExecutionProfile intact so stricter per-call payload caps remain compatible with Workers.
-	envelope.execution_profile = ExecutionProfile::CurrentLocal();
-	const uint64_t effective_max_payload_bytes =
-	    std::min(max_start_payload_bytes, envelope.execution_profile.max_start_payload_bytes);
-	envelope.session_semantics = SessionSemanticsManifest::CaptureFromContext(coordinator_ctx);
-	envelope.query_settings = settings;
-	envelope.frozen_environment_digest = envelope.ComputeFrozenEnvironmentDigest();
+	envelope.execution_profile = seal_ctx.GetExecutionProfile();
+	envelope.session_semantics = seal_ctx.GetSessionSemantics();
+	envelope.query_settings = seal_ctx.GetQuerySettings();
+	envelope.frozen_environment_digest = seal_ctx.GetFrozenEnvironmentDigest();
 	envelope.plan_metadata = metadata;
 	envelope.remaining_budget_ms = remaining_budget_ms;
 
@@ -1045,25 +1041,14 @@ PlanEnvelope PlanEnvelopeCodec::SealFromPhysicalPlan(ClientContext &coordinator_
 		                       static_cast<uint64_t>(plan_stream.GetPosition()), effective_max_payload_bytes));
 	}
 	envelope.physical_plan_bytes.assign(plan_stream.GetData(), plan_stream.GetData() + plan_stream.GetPosition());
-	const auto raw_plan_digest = PhysicalPlanCodec::Digest(coordinator_ctx, root);
-	static constexpr char HEX_DIGITS[] = "0123456789abcdef";
-	envelope.physical_plan_digest.clear();
-	envelope.physical_plan_digest.reserve(raw_plan_digest.size() * 2);
-	for (unsigned char ch : raw_plan_digest) {
-		envelope.physical_plan_digest.push_back(HEX_DIGITS[ch >> 4]);
-		envelope.physical_plan_digest.push_back(HEX_DIGITS[ch & 0x0F]);
-	}
+	envelope.physical_plan_digest = BytesToLowerHex(PhysicalPlanCodec::Digest(coordinator_ctx, root));
 
-	// Core Seams #1, #2, #5: validate restoration on an isolated ClientContext with FORCE_SATURATION and
+	// Core Seams #1, #2, #5: validate restoration on the reusable isolated ClientContext with FORCE_SATURATION and
 	// capture expected_pipeline_graph_digest at OnPipelinesBuilt(STOP) with zero scheduled tasks.
-	auto validation_con = Connection::CreateInternal(*coordinator_ctx.db);
-	auto &validation_ctx = *validation_con.context;
-	envelope.session_semantics.ApplyAndVerifyOnWorker(validation_ctx);
-	Settings::Set<PipelineDependencyModeSetting>(validation_ctx, SetScope::SESSION,
-	                                             Value(EnumUtil::ToChars(PipelineDependencyMode::FORCE_SATURATION)));
-
+	auto &validation_ctx = seal_ctx.GetValidationContext();
 	auto checkpoint = make_shared_ptr<ValidationCheckpointState>();
 	validation_ctx.registered_state->Insert(VALIDATION_CHECKPOINT_KEY, checkpoint);
+	ScopeExit remove_checkpoint([&]() { validation_ctx.registered_state->Remove(VALIDATION_CHECKPOINT_KEY); });
 
 	PhysicalPlanStartRequest validation_request;
 	validation_request.metadata = metadata;
@@ -1074,7 +1059,6 @@ PlanEnvelope PlanEnvelopeCodec::SealFromPhysicalPlan(ClientContext &coordinator_
 	};
 
 	auto validation_result = validation_ctx.ExecutePhysicalPlan(std::move(validation_request));
-	validation_ctx.registered_state->Remove(VALIDATION_CHECKPOINT_KEY);
 
 	if (!checkpoint->checkpoint_invoked || checkpoint->captured_digest.empty()) {
 		const string detail =
@@ -1093,7 +1077,24 @@ PlanEnvelope PlanEnvelopeCodec::SealFromPhysicalPlan(ClientContext &coordinator_
 		    StringUtil::Format("encoded PlanEnvelope size (%llu bytes) exceeds max_start_payload_bytes (%llu bytes)",
 		                       static_cast<uint64_t>(wire_size), effective_max_payload_bytes));
 	}
+	if (out_wire_bytes) {
+		ByteWriter writer;
+		writer.Reserve(wire_size);
+		WritePlanEnvelope(writer, envelope);
+		*out_wire_bytes = writer.TakeBytes();
+	}
 	return envelope;
+}
+
+PlanEnvelope PlanEnvelopeCodec::SealFromPhysicalPlan(ClientContext &coordinator_ctx, const string &query_id,
+                                                     const string &worker_session_id, uint32_t position,
+                                                     const PhysicalOperator &root,
+                                                     const PhysicalPlanStartMetadata &metadata,
+                                                     const FrozenQuerySettings &settings, uint64_t remaining_budget_ms,
+                                                     uint64_t max_start_payload_bytes, vector<data_t> *out_wire_bytes) {
+	PlanSealContext seal_ctx(coordinator_ctx, settings, max_start_payload_bytes);
+	return SealFromPhysicalPlan(seal_ctx, coordinator_ctx, query_id, worker_session_id, position, root, metadata,
+	                            remaining_budget_ms, out_wire_bytes);
 }
 
 vector<data_t> PlanEnvelopeCodec::Encode(const PlanEnvelope &envelope) {
@@ -1360,14 +1361,7 @@ unique_ptr<PhysicalPlan> PlanEnvelopeCodec::RestoreAndVerifyPhysicalPlan(ClientC
 		                    "trailing unconsumed bytes in physical_plan_bytes");
 	}
 
-	const auto raw_actual_digest = PhysicalPlanCodec::Digest(worker_ctx, restored->Root());
-	static constexpr char HEX_DIGITS[] = "0123456789abcdef";
-	string actual_digest;
-	actual_digest.reserve(raw_actual_digest.size() * 2);
-	for (unsigned char ch : raw_actual_digest) {
-		actual_digest.push_back(HEX_DIGITS[ch >> 4]);
-		actual_digest.push_back(HEX_DIGITS[ch & 0x0F]);
-	}
+	const string actual_digest = BytesToLowerHex(PhysicalPlanCodec::Digest(worker_ctx, restored->Root()));
 	if (actual_digest != envelope.physical_plan_digest) {
 		ThrowDuckSkeinError(DuckSkeinErrorClass::PHYSICAL_PLAN_MISMATCH, "PHYSICAL_PLAN_MISMATCH",
 		                    StringUtil::Format("restored physical_plan_digest %s does not match sealed %s",

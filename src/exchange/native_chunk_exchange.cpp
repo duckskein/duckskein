@@ -1,5 +1,6 @@
 #include "duckskein/exchange/native_chunk_exchange.hpp"
 
+#include "duckskein/common/wire_utils.hpp"
 #include "duckskein/error.hpp"
 #include "duckdb/common/atomic.hpp"
 #include "duckdb/common/limits.hpp"
@@ -21,36 +22,6 @@ namespace duckdb {
 namespace duckskein {
 
 namespace {
-
-// Read-only view over caller-owned bytes without copying or const_cast.
-class ConstMemoryReadStream : public ReadStream {
-public:
-	ConstMemoryReadStream(const_data_ptr_t data_p, idx_t size_p) : data(data_p), size(size_p), position(0) {
-	}
-
-	void ReadData(data_ptr_t buffer, idx_t read_size) override {
-		ReadData(QueryContext(), buffer, read_size);
-	}
-
-	void ReadData(QueryContext, data_ptr_t buffer, idx_t read_size) override {
-		if (read_size > size - position) {
-			throw SerializationException("Failed to deserialize: not enough data in buffer to fulfill read request");
-		}
-		if (read_size > 0) {
-			std::memcpy(buffer, data + position, read_size);
-			position += read_size;
-		}
-	}
-
-	idx_t Remaining() const {
-		return size - position;
-	}
-
-private:
-	const_data_ptr_t data;
-	idx_t size;
-	idx_t position;
-};
 
 void WriteLeU16(data_t *dst, uint16_t val) {
 	dst[0] = static_cast<data_t>(val & 0xFFU);
@@ -309,8 +280,9 @@ bool DataChunkWireCodec::DecodeFrame(const data_t *frame_data, idx_t frame_len, 
 	// Core Seam #6: deserialize strictly onto `allocator` into a fresh staged chunk so callers may reuse
 	// `out_chunk` across frames and preserve strong exception safety on trailing/corrupt payloads.
 	DataChunk staged;
-	ConstMemoryReadStream read_stream(payload_ptr, header.payload_bytes);
+	ConstBytesReadStream read_stream(payload_ptr, header.payload_bytes);
 	BinaryDeserializer deserializer(read_stream);
+	deserializer.SetMaxNestingLevel(MAX_WIRE_NESTING_LEVEL);
 	try {
 		deserializer.Begin();
 		staged.Deserialize(deserializer, allocator);

@@ -2814,21 +2814,20 @@ index c1298e6cbb8..c617603696e 100644
                                                                               GetPartitionStatsInput &input) {
  	vector<PartitionStatistics> result;
 diff --git a/src/common/serializer/binary_deserializer.cpp b/src/common/serializer/binary_deserializer.cpp
-index 3312a4b802a..e2959ca566e 100644
+index 3312a4b802a..254b2e8ce0d 100644
 --- a/src/common/serializer/binary_deserializer.cpp
 +++ b/src/common/serializer/binary_deserializer.cpp
-@@ -29,6 +29,10 @@ void BinaryDeserializer::OnOptionalPropertyEnd(bool present) {
+@@ -29,6 +29,9 @@ void BinaryDeserializer::OnOptionalPropertyEnd(bool present) {
  }
  
  void BinaryDeserializer::OnObjectBegin() {
-+	static constexpr idx_t MAX_DESERIALIZATION_NESTING_LEVEL = 512;
-+	if (nesting_level >= MAX_DESERIALIZATION_NESTING_LEVEL) {
++	if (nesting_level >= max_nesting_level) {
 +		throw SerializationException("Failed to deserialize: maximum object nesting depth exceeded");
 +	}
  	nesting_level++;
  }
  
-@@ -118,9 +122,22 @@ string BinaryDeserializer::ReadString() {
+@@ -118,9 +121,22 @@ string BinaryDeserializer::ReadString() {
  	if (len == 0) {
  		return string();
  	}
@@ -3435,10 +3434,10 @@ index 5c2c0e0a1dd..13f4c1d7add 100644
  
 diff --git a/src/execution/physical_plan_codec.cpp b/src/execution/physical_plan_codec.cpp
 new file mode 100644
-index 00000000000..3ea33d20aa9
+index 00000000000..40758454be5
 --- /dev/null
 +++ b/src/execution/physical_plan_codec.cpp
-@@ -0,0 +1,2465 @@
+@@ -0,0 +1,2466 @@
 +#include "duckdb/execution/physical_plan_codec.hpp"
 +
 +#include "duckdb/common/error_data.hpp"
@@ -5771,6 +5770,7 @@ index 00000000000..3ea33d20aa9
 +                                                        bound_parameter_map_t &parameters) {
 +	StrictFunctionSerialization strict;
 +	BinaryDeserializer deserializer(stream);
++	deserializer.SetMaxNestingLevel(MAX_NESTING_LEVEL);
 +	deserializer.Set<ClientContext &>(context);
 +	deserializer.Set<bound_parameter_map_t &>(parameters);
 +	deserializer.GetSerializationData().SetCustom(strict);
@@ -9399,6 +9399,35 @@ index cd6f21ef710..607284e804d 100644
  	//! The row groups of a scan that reads a single file, as the wrapped function describes them - the files of a
  	//! scan over several files have not been opened at this point, so their row groups are unknown
  	static vector<PartitionStatistics> GetPartitionStats(ClientContext &context, GetPartitionStatsInput &input);
+diff --git a/src/include/duckdb/common/serializer/binary_deserializer.hpp b/src/include/duckdb/common/serializer/binary_deserializer.hpp
+index 7c2c2b59491..81666f65cc1 100644
+--- a/src/include/duckdb/common/serializer/binary_deserializer.hpp
++++ b/src/include/duckdb/common/serializer/binary_deserializer.hpp
+@@ -8,6 +8,7 @@
+ 
+ #pragma once
+ 
++#include "duckdb/common/limits.hpp"
+ #include "duckdb/common/serializer/deserializer.hpp"
+ #include "duckdb/common/serializer/encoding_util.hpp"
+ #include "duckdb/common/serializer/read_stream.hpp"
+@@ -57,9 +58,16 @@ public:
+ 		return stream;
+ 	}
+ 
++	//! Refuse objects nested deeper than the given level. Reading nested objects recurses, so decoders of bytes that
++	//! DuckDB did not write itself set a limit; there is none by default, as catalogs can hold any depth.
++	void SetMaxNestingLevel(idx_t max_nesting_level_p) {
++		max_nesting_level = max_nesting_level_p;
++	}
++
+ private:
+ 	ReadStream &stream;
+ 	idx_t nesting_level = 0;
++	idx_t max_nesting_level = NumericLimits<idx_t>::Maximum();
+ 
+ 	// Allow peeking 1 field ahead
+ 	bool has_buffered_field = false;
 diff --git a/src/include/duckdb/common/serializer/serialization_data.hpp b/src/include/duckdb/common/serializer/serialization_data.hpp
 index 0178a0e40e6..59610750d3b 100644
 --- a/src/include/duckdb/common/serializer/serialization_data.hpp
@@ -9758,10 +9787,10 @@ index b1ef9956527..e6b11be9668 100644
  	//! Bind data of the function
 diff --git a/src/include/duckdb/execution/physical_plan_codec.hpp b/src/include/duckdb/execution/physical_plan_codec.hpp
 new file mode 100644
-index 00000000000..b74dc313735
+index 00000000000..8928040778b
 --- /dev/null
 +++ b/src/include/duckdb/execution/physical_plan_codec.hpp
-@@ -0,0 +1,46 @@
+@@ -0,0 +1,49 @@
 +//===----------------------------------------------------------------------===//
 +//                         DuckDB
 +//
@@ -9788,6 +9817,9 @@ index 00000000000..b74dc313735
 +//! or planning again. Execution state is never encoded: restored operators start without any state.
 +class PhysicalPlanCodec {
 +public:
++	//! Plans whose expressions or types nest deeper than this are refused when they are restored
++	static constexpr idx_t MAX_NESTING_LEVEL = 512;
++
 +	//! Whether operators of a type can be encoded
 +	static bool HasCodec(PhysicalOperatorType type);
 +	//! Throws a NotImplementedException if an operator or a function in the graph has no codec
@@ -11358,10 +11390,10 @@ index c3b5f3ee449..c55ef670ae9 100644
      test_lifecycle_hooks.cpp
 diff --git a/test/api/test_physical_plan_codec.cpp b/test/api/test_physical_plan_codec.cpp
 new file mode 100644
-index 00000000000..b14855ec71e
+index 00000000000..77224ef9416
 --- /dev/null
 +++ b/test/api/test_physical_plan_codec.cpp
-@@ -0,0 +1,1505 @@
+@@ -0,0 +1,1521 @@
 +#include "catch.hpp"
 +#include "test_config.hpp"
 +#include "test_helpers.hpp"
@@ -12757,7 +12789,7 @@ index 00000000000..b14855ec71e
 +			REQUIRE(restored == large);
 +		}
 +
-+		// 3. Excessive object nesting depth (> 512) throws SerializationException cleanly.
++		// 3. Objects nested deeper than a limit set by the reader throw SerializationException cleanly.
 +		{
 +			MemoryStream stream;
 +			BinarySerializer serializer(stream);
@@ -12772,17 +12804,33 @@ index 00000000000..b14855ec71e
 +			write_nested(520);
 +			serializer.End();
 +
-+			stream.Rewind();
-+			BinaryDeserializer deserializer(stream);
-+			std::function<void(idx_t)> read_nested = [&](idx_t depth) {
-+				if (depth == 0) {
-+					(void)deserializer.ReadProperty<int32_t>(101, "leaf");
-+					return;
-+				}
-+				deserializer.ReadObject(100, "nested", [&](Deserializer &) { read_nested(depth - 1); });
++			auto read_all = [&](BinaryDeserializer &deserializer) {
++				std::function<int32_t(idx_t)> read_nested = [&](idx_t depth) {
++					if (depth == 0) {
++						return deserializer.ReadProperty<int32_t>(101, "leaf");
++					}
++					int32_t leaf = 0;
++					deserializer.ReadObject(100, "nested", [&](Deserializer &) { leaf = read_nested(depth - 1); });
++					return leaf;
++				};
++				deserializer.Begin();
++				auto leaf = read_nested(520);
++				deserializer.End();
++				return leaf;
 +			};
-+			deserializer.Begin();
-+			REQUIRE_THROWS_AS(read_nested(520), SerializationException);
++			// there is no limit unless the reader sets one: catalogs may hold deeper expressions
++			stream.Rewind();
++			BinaryDeserializer unlimited(stream);
++			REQUIRE(read_all(unlimited) == 1);
++			// the outermost object counts as a level
++			stream.Rewind();
++			BinaryDeserializer exact(stream);
++			exact.SetMaxNestingLevel(521);
++			REQUIRE(read_all(exact) == 1);
++			stream.Rewind();
++			BinaryDeserializer limited(stream);
++			limited.SetMaxNestingLevel(520);
++			REQUIRE_THROWS_AS(read_all(limited), SerializationException);
 +		}
 +	}
 +
@@ -12934,3 +12982,37 @@ index e8ee4f3f6bc..44ee5e5eb6a 100644
  # Test Quoted
  query III
  FROM read_csv('{DATA_DIR}/csv/null/multiple_quoted_nulls.csv', auto_detect=false, delim=',', quote='"', escape='"', skip=0, header=true, columns={'name': 'VARCHAR', 'age': 'VARCHAR', 'height': 'VARCHAR'}, nullstr = ['','none','null'], force_not_null = ['height']);
+diff --git a/test/sql/storage/deep_expression_reload.test b/test/sql/storage/deep_expression_reload.test
+new file mode 100644
+index 00000000000..4bc9756ccda
+--- /dev/null
++++ b/test/sql/storage/deep_expression_reload.test
+@@ -0,0 +1,28 @@
++# name: test/sql/storage/deep_expression_reload.test
++# description: A database whose catalog holds a deeply nested expression can be opened again
++# group: [storage]
++
++load __TEST_DIR__/deep_expression_reload.db
++
++statement ok
++CREATE TABLE t AS SELECT 1 AS i;
++
++statement ok
++CREATE VIEW deep AS SELECT i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i+i AS s FROM t;
++
++query I
++SELECT s FROM deep;
++----
++400
++
++restart
++
++query I
++SELECT i FROM t;
++----
++1
++
++query I
++SELECT s FROM deep;
++----
++400

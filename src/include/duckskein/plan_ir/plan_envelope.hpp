@@ -9,6 +9,7 @@
 namespace duckdb {
 
 class ClientContext;
+class Connection;
 class PhysicalOperator;
 class PhysicalPlan;
 
@@ -149,6 +150,8 @@ struct PlanEnvelope {
 	string envelope_checksum;
 
 	// Canonical digest combining SessionSemanticsManifest, FrozenQuerySettings, and FORCE_SATURATION mode.
+	static string ComputeFrozenEnvironmentDigest(const SessionSemanticsManifest &session_semantics,
+	                                             const FrozenQuerySettings &query_settings);
 	string ComputeFrozenEnvironmentDigest() const;
 
 	// Canonical SHA-256 checksum over all semantic PlanEnvelope fields (excluding envelope_checksum itself).
@@ -169,17 +172,59 @@ struct SealedQueryExecutionDescriptor {
 	string ComputeDescriptorDigest() const;
 };
 
+// Reusable per-query sealing context avoiding W x S throwaway validation connections and redundant session captures.
+class PlanSealContext {
+public:
+	PlanSealContext(ClientContext &coordinator_ctx, const FrozenQuerySettings &settings,
+	                uint64_t max_start_payload_bytes = DEFAULT_MAX_START_PAYLOAD_BYTES);
+	~PlanSealContext();
+
+	PlanSealContext(const PlanSealContext &) = delete;
+	PlanSealContext &operator=(const PlanSealContext &) = delete;
+
+	const ExecutionProfile &GetExecutionProfile() const {
+		return execution_profile;
+	}
+	const SessionSemanticsManifest &GetSessionSemantics() const {
+		return session_semantics;
+	}
+	const FrozenQuerySettings &GetQuerySettings() const {
+		return query_settings;
+	}
+	const string &GetFrozenEnvironmentDigest() const {
+		return frozen_environment_digest;
+	}
+	uint64_t GetEffectiveMaxPayloadBytes() const {
+		return effective_max_payload_bytes;
+	}
+	ClientContext &GetValidationContext();
+
+private:
+	unique_ptr<Connection> validation_con;
+	ExecutionProfile execution_profile;
+	SessionSemanticsManifest session_semantics;
+	FrozenQuerySettings query_settings;
+	string frozen_environment_digest;
+	uint64_t effective_max_payload_bytes = DEFAULT_MAX_START_PAYLOAD_BYTES;
+};
+
 // Seals, wire-encodes, validates, and strictly restores PlanEnvelope payloads across Coordinator and Workers.
 class PlanEnvelopeCodec {
 public:
-	// Encodes `root` with PhysicalPlanCodec, validates a restored copy on a fresh ClientContext with
-	// FORCE_SATURATION stopped at OnPipelinesBuilt (zero tasks scheduled) to capture expected_pipeline_graph_digest,
-	// checks payload size bounds, and seals envelope_checksum.
+	// Seals using a reusable PlanSealContext (one validation ClientContext per query) and optionally returns wire
+	// bytes in the same pass so dispatch never re-builds or re-hashes the PlanEnvelope.
+	static PlanEnvelope SealFromPhysicalPlan(PlanSealContext &seal_ctx, ClientContext &coordinator_ctx,
+	                                         const string &query_id, const string &worker_session_id, uint32_t position,
+	                                         const PhysicalOperator &root, const PhysicalPlanStartMetadata &metadata,
+	                                         uint64_t remaining_budget_ms, vector<data_t> *out_wire_bytes = nullptr);
+
+	// Convenience overload creating a single-use PlanSealContext around SealFromPhysicalPlan.
 	static PlanEnvelope SealFromPhysicalPlan(ClientContext &coordinator_ctx, const string &query_id,
 	                                         const string &worker_session_id, uint32_t position,
 	                                         const PhysicalOperator &root, const PhysicalPlanStartMetadata &metadata,
 	                                         const FrozenQuerySettings &settings, uint64_t remaining_budget_ms,
-	                                         uint64_t max_start_payload_bytes = DEFAULT_MAX_START_PAYLOAD_BYTES);
+	                                         uint64_t max_start_payload_bytes = DEFAULT_MAX_START_PAYLOAD_BYTES,
+	                                         vector<data_t> *out_wire_bytes = nullptr);
 
 	// Bounded little-endian binary wire encoding prefixed with magic "DSKP" and wire format version.
 	static vector<data_t> Encode(const PlanEnvelope &envelope);

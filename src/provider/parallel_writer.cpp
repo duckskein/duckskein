@@ -18,6 +18,7 @@
 #include "duckdb/parser/parsed_data/copy_info.hpp"
 #include "duckskein/error.hpp"
 #include "mbedtls_wrapper.hpp"
+#include "yyjson.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -402,167 +403,60 @@ string ReadSmallTextFile(FileSystem &fs, const string &file_path) {
 	return out;
 }
 
-bool IsJsonWhitespace(char ch) {
-	return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
-}
+// Strict RFC 8259 top-level JSON object parser backed by DuckDB's bundled yyjson.
+class ParsedJsonObject {
+public:
+	explicit ParsedJsonObject(const string &json) {
+		if (json.empty()) {
+			return;
+		}
+		doc = duckdb_yyjson::yyjson_read(json.data(), json.size(), 0);
+		if (!doc) {
+			return;
+		}
+		auto *val = duckdb_yyjson::yyjson_doc_get_root(doc);
+		if (val && duckdb_yyjson::yyjson_is_obj(val)) {
+			root = val;
+		}
+	}
 
-bool FindJsonFieldValueStart(const string &json, const string &field_name, idx_t &out_idx) {
-	const string key_token = "\"" + field_name + "\"";
-	idx_t search_pos = 0;
-	while (search_pos < json.size()) {
-		const auto pos = json.find(key_token, search_pos);
-		if (pos == string::npos) {
+	~ParsedJsonObject() {
+		if (doc) {
+			duckdb_yyjson::yyjson_doc_free(doc);
+		}
+	}
+
+	ParsedJsonObject(const ParsedJsonObject &) = delete;
+	ParsedJsonObject &operator=(const ParsedJsonObject &) = delete;
+
+	bool GetString(const char *key, string &out_value) const {
+		if (!root) {
 			return false;
 		}
-		// Skip occurrences whose opening quote is escaped inside a string value.
-		idx_t backslashes = 0;
-		idx_t back = pos;
-		while (back > 0 && json[back - 1] == '\\') {
-			backslashes++;
-			back--;
+		auto *v = duckdb_yyjson::yyjson_obj_get(root, key);
+		if (!v || !duckdb_yyjson::yyjson_is_str(v)) {
+			return false;
 		}
-		if ((backslashes % 2) == 0) {
-			idx_t idx = pos + key_token.size();
-			while (idx < json.size() && IsJsonWhitespace(json[idx])) {
-				idx++;
-			}
-			if (idx < json.size() && json[idx] == ':') {
-				idx++;
-				while (idx < json.size() && IsJsonWhitespace(json[idx])) {
-					idx++;
-				}
-				out_idx = idx;
-				return true;
-			}
-		}
-		search_pos = pos + 1;
-	}
-	return false;
-}
-
-bool ParseHexDigit(char ch, uint32_t &out_nibble) {
-	if (ch >= '0' && ch <= '9') {
-		out_nibble = static_cast<uint32_t>(ch - '0');
+		out_value.assign(duckdb_yyjson::yyjson_get_str(v), duckdb_yyjson::yyjson_get_len(v));
 		return true;
 	}
-	if (ch >= 'a' && ch <= 'f') {
-		out_nibble = static_cast<uint32_t>(ch - 'a' + 10);
+
+	bool GetU64(const char *key, uint64_t &out_value) const {
+		if (!root) {
+			return false;
+		}
+		auto *v = duckdb_yyjson::yyjson_obj_get(root, key);
+		if (!v || !duckdb_yyjson::yyjson_is_uint(v)) {
+			return false;
+		}
+		out_value = duckdb_yyjson::yyjson_get_uint(v);
 		return true;
 	}
-	if (ch >= 'A' && ch <= 'F') {
-		out_nibble = static_cast<uint32_t>(ch - 'A' + 10);
-		return true;
-	}
-	return false;
-}
 
-bool ExtractJsonStringField(const string &json, const string &field_name, string &out_value) {
-	idx_t idx = 0;
-	if (!FindJsonFieldValueStart(json, field_name, idx) || idx >= json.size() || json[idx] != '"') {
-		return false;
-	}
-	idx++;
-	string value;
-	while (idx < json.size()) {
-		const unsigned char raw = static_cast<unsigned char>(json[idx++]);
-		if (raw == '"') {
-			out_value = std::move(value);
-			return true;
-		}
-		if (raw < 0x20U) {
-			return false;
-		}
-		if (raw == '\\') {
-			if (idx >= json.size()) {
-				return false;
-			}
-			const char esc = json[idx++];
-			switch (esc) {
-			case '"':
-				value.push_back('"');
-				break;
-			case '\\':
-				value.push_back('\\');
-				break;
-			case '/':
-				value.push_back('/');
-				break;
-			case 'b':
-				value.push_back('\b');
-				break;
-			case 'f':
-				value.push_back('\f');
-				break;
-			case 'n':
-				value.push_back('\n');
-				break;
-			case 'r':
-				value.push_back('\r');
-				break;
-			case 't':
-				value.push_back('\t');
-				break;
-			case 'u': {
-				if (idx + 4 > json.size()) {
-					return false;
-				}
-				uint32_t cp = 0;
-				for (idx_t k = 0; k < 4; k++) {
-					uint32_t nibble = 0;
-					if (!ParseHexDigit(json[idx++], nibble)) {
-						return false;
-					}
-					cp = (cp << 4U) | nibble;
-				}
-				if (cp >= 0xD800U && cp <= 0xDFFFU) {
-					return false;
-				}
-				if (cp <= 0x7FU) {
-					value.push_back(static_cast<char>(cp));
-				} else if (cp <= 0x7FFU) {
-					value.push_back(static_cast<char>(0xC0U | (cp >> 6U)));
-					value.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
-				} else {
-					value.push_back(static_cast<char>(0xE0U | (cp >> 12U)));
-					value.push_back(static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU)));
-					value.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
-				}
-				break;
-			}
-			default:
-				return false;
-			}
-			continue;
-		}
-		value.push_back(static_cast<char>(raw));
-	}
-	return false;
-}
-
-bool ExtractJsonU64Field(const string &json, const string &field_name, uint64_t &out_value) {
-	idx_t idx = 0;
-	if (!FindJsonFieldValueStart(json, field_name, idx) || idx >= json.size() ||
-	    !std::isdigit(static_cast<unsigned char>(json[idx]))) {
-		return false;
-	}
-	uint64_t parsed = 0;
-	while (idx < json.size() && std::isdigit(static_cast<unsigned char>(json[idx]))) {
-		const uint64_t digit = static_cast<uint64_t>(json[idx] - '0');
-		if (parsed > (NumericLimits<uint64_t>::Maximum() - digit) / 10ULL) {
-			return false;
-		}
-		parsed = parsed * 10ULL + digit;
-		idx++;
-	}
-	if (idx < json.size()) {
-		const char next = json[idx];
-		if (next != ',' && next != '}' && next != ']' && !IsJsonWhitespace(next)) {
-			return false;
-		}
-	}
-	out_value = parsed;
-	return true;
-}
+private:
+	duckdb_yyjson::yyjson_doc *doc = nullptr;
+	duckdb_yyjson::yyjson_val *root = nullptr;
+};
 
 bool TryParseManifestFileNameVersion(const string &file_name, uint64_t &out_version) {
 	if (file_name.size() <= 6 || file_name.front() != 'v' || !StringUtil::EndsWith(file_name, ".json")) {
@@ -598,19 +492,20 @@ struct LakehouseStoredCommitInfo {
 	string content_id;
 };
 
-void ParseLakehouseCommitCounts(const string &json, uint64_t fallback_version, LakehouseStoredCommitInfo &info) {
+void ParseLakehouseCommitCounts(const ParsedJsonObject &obj, uint64_t fallback_version,
+                                LakehouseStoredCommitInfo &info) {
 	info.snapshot_version = fallback_version;
-	if (!ExtractJsonU64Field(json, "snapshot_version", info.snapshot_version)) {
-		(void)ExtractJsonU64Field(json, "version", info.snapshot_version);
+	if (!obj.GetU64("snapshot_version", info.snapshot_version)) {
+		(void)obj.GetU64("version", info.snapshot_version);
 	}
-	if (!ExtractJsonU64Field(json, "affected_rows", info.affected_rows)) {
-		(void)ExtractJsonU64Field(json, "total_rows", info.affected_rows);
+	if (!obj.GetU64("affected_rows", info.affected_rows)) {
+		(void)obj.GetU64("total_rows", info.affected_rows);
 	}
-	(void)ExtractJsonU64Field(json, "committed_files", info.committed_files);
-	if (!ExtractJsonU64Field(json, "committed_bytes", info.committed_bytes)) {
-		(void)ExtractJsonU64Field(json, "total_bytes", info.committed_bytes);
+	(void)obj.GetU64("committed_files", info.committed_files);
+	if (!obj.GetU64("committed_bytes", info.committed_bytes)) {
+		(void)obj.GetU64("total_bytes", info.committed_bytes);
 	}
-	(void)ExtractJsonStringField(json, "content_id", info.content_id);
+	(void)obj.GetString("content_id", info.content_id);
 }
 
 uint64_t DiscoverHighestManifestVersion(FileSystem &fs, const string &metadata_dir) {
@@ -645,16 +540,15 @@ WriteOutcomeRecord LookupOutcomeFromStorage(FileSystem &fs, const LakehouseManif
 
 	if (fs.FileExists(receipt_path)) {
 		try {
-			const string receipt_json = ReadSmallTextFile(fs, receipt_path);
+			const ParsedJsonObject parsed(ReadSmallTextFile(fs, receipt_path));
 			string stored_req_id;
 			string stored_outcome;
-			const bool has_req_id = ExtractJsonStringField(receipt_json, "write_request_id", stored_req_id);
-			const bool has_outcome = ExtractJsonStringField(receipt_json, "outcome", stored_outcome);
-			if (has_req_id && stored_req_id == write_request_id && has_outcome && stored_outcome == "COMMITTED") {
+			if (parsed.GetString("write_request_id", stored_req_id) && stored_req_id == write_request_id &&
+			    parsed.GetString("outcome", stored_outcome) && stored_outcome == "COMMITTED") {
 				if (out_info) {
 					out_info->found = true;
 					out_info->from_receipt = true;
-					ParseLakehouseCommitCounts(receipt_json, 0, *out_info);
+					ParseLakehouseCommitCounts(parsed, 0, *out_info);
 				}
 				rec.outcome = WriteOutcomeState::COMMITTED;
 				rec.terminal = true;
@@ -681,16 +575,15 @@ WriteOutcomeRecord LookupOutcomeFromStorage(FileSystem &fs, const LakehouseManif
 		});
 		std::sort(manifests.begin(), manifests.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
 		for (const auto &entry : manifests) {
-			const string manifest_json = ReadSmallTextFile(fs, entry.second);
+			const ParsedJsonObject parsed(ReadSmallTextFile(fs, entry.second));
 			string manifest_req_id;
 			string manifest_outcome;
-			if (ExtractJsonStringField(manifest_json, "write_request_id", manifest_req_id) &&
-			    manifest_req_id == write_request_id &&
-			    ExtractJsonStringField(manifest_json, "outcome", manifest_outcome) && manifest_outcome == "COMMITTED") {
+			if (parsed.GetString("write_request_id", manifest_req_id) && manifest_req_id == write_request_id &&
+			    parsed.GetString("outcome", manifest_outcome) && manifest_outcome == "COMMITTED") {
 				if (out_info) {
 					out_info->found = true;
 					out_info->from_receipt = false;
-					ParseLakehouseCommitCounts(manifest_json, entry.first, *out_info);
+					ParseLakehouseCommitCounts(parsed, entry.first, *out_info);
 				}
 				rec.outcome = WriteOutcomeState::COMMITTED;
 				rec.terminal = true;
@@ -1279,20 +1172,19 @@ ParallelWriteCommitResult DirectoryParquetCommitAdapter::Commit(FileSystem &fs, 
 
 	const string receipt_path = BuildReceiptPath(norm_target, write_request_id);
 	if (fs.FileExists(receipt_path)) {
-		const string receipt_json = ReadSmallTextFile(fs, receipt_path);
+		const ParsedJsonObject parsed(ReadSmallTextFile(fs, receipt_path));
 		string existing_content_id;
 		ParallelWriteCommitResult idempotent_res;
 		idempotent_res.write_request_id = write_request_id;
 		idempotent_res.target = norm_target;
-		if (ExtractJsonStringField(receipt_json, "content_id", existing_content_id) &&
-		    existing_content_id == write_set.content_id) {
+		if (parsed.GetString("content_id", existing_content_id) && existing_content_id == write_set.content_id) {
 			idempotent_res.outcome = WriteOutcomeState::COMMITTED;
 			idempotent_res.affected_rows = write_set.total_rows;
 			idempotent_res.committed_files = static_cast<uint64_t>(write_set.files.size());
 			idempotent_res.committed_bytes = write_set.total_bytes;
-			(void)ExtractJsonU64Field(receipt_json, "affected_rows", idempotent_res.affected_rows);
-			(void)ExtractJsonU64Field(receipt_json, "committed_files", idempotent_res.committed_files);
-			(void)ExtractJsonU64Field(receipt_json, "committed_bytes", idempotent_res.committed_bytes);
+			(void)parsed.GetU64("affected_rows", idempotent_res.affected_rows);
+			(void)parsed.GetU64("committed_files", idempotent_res.committed_files);
+			(void)parsed.GetU64("committed_bytes", idempotent_res.committed_bytes);
 			return idempotent_res;
 		}
 		idempotent_res.outcome = WriteOutcomeState::NOT_COMMITTED;
@@ -1480,12 +1372,11 @@ WriteOutcomeRecord DirectoryParquetCommitAdapter::LookupOutcome(FileSystem &fs, 
 	rec.target = norm_target;
 	if (fs.FileExists(receipt_path)) {
 		try {
-			const string receipt_json = ReadSmallTextFile(fs, receipt_path);
+			const ParsedJsonObject parsed(ReadSmallTextFile(fs, receipt_path));
 			string stored_req_id;
 			string stored_outcome;
-			if (ExtractJsonStringField(receipt_json, "write_request_id", stored_req_id) &&
-			    stored_req_id == write_request_id && ExtractJsonStringField(receipt_json, "outcome", stored_outcome) &&
-			    stored_outcome == "COMMITTED") {
+			if (parsed.GetString("write_request_id", stored_req_id) && stored_req_id == write_request_id &&
+			    parsed.GetString("outcome", stored_outcome) && stored_outcome == "COMMITTED") {
 				rec.outcome = WriteOutcomeState::COMMITTED;
 				rec.terminal = true;
 				return rec;

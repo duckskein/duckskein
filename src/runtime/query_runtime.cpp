@@ -1,5 +1,6 @@
 #include "duckskein/runtime/query_runtime.hpp"
 
+#include "duckskein/common/wire_utils.hpp"
 #include "duckskein/error.hpp"
 #include "duckdb/common/enum_util.hpp"
 #include "duckdb/common/error_data.hpp"
@@ -24,42 +25,6 @@ namespace duckdb {
 namespace duckskein {
 
 namespace {
-
-// Read-only stream over caller-owned plan bytes without copying or const_cast.
-class PlanBytesReadStream : public ReadStream {
-public:
-	PlanBytesReadStream(const_data_ptr_t data_p, idx_t size_p) : data(data_p), size(size_p), position(0) {
-	}
-
-	void ReadData(data_ptr_t buffer, idx_t read_size) override {
-		ReadData(QueryContext(), buffer, read_size);
-	}
-
-	void ReadData(QueryContext, data_ptr_t buffer, idx_t read_size) override {
-		if (read_size > size - position) {
-			throw SerializationException("Failed to deserialize physical plan: unexpected end of payload");
-		}
-		if (read_size > 0) {
-			std::memcpy(buffer, data + position, read_size);
-			position += read_size;
-		}
-	}
-
-	idx_t Remaining() const {
-		return size - position;
-	}
-
-private:
-	const_data_ptr_t data;
-	idx_t size;
-	idx_t position;
-};
-
-// Clamps caller-supplied uint64_t millisecond timeouts so adding to steady_clock::now() cannot overflow int64_t.
-std::chrono::milliseconds SafeChronoMilliseconds(uint64_t ms) {
-	constexpr uint64_t MAX_SAFE_TIMEOUT_MS = 1000000000000ULL;
-	return std::chrono::milliseconds(static_cast<int64_t>(std::min<uint64_t>(ms, MAX_SAFE_TIMEOUT_MS)));
-}
 
 void AppendCanonicalU8(string &out, uint8_t value) {
 	out.push_back(static_cast<char>(value));
@@ -236,21 +201,6 @@ bool IsTerminalQueryState(const string &state) {
 	return state == "FINISHED" || state == "FAILED";
 }
 
-// RAII scope guard for restoring ClientContext state and settings across direct physical plan starts.
-struct ScopeExitGuard {
-	explicit ScopeExitGuard(std::function<void()> fn_p) : fn(std::move(fn_p)) {
-	}
-	~ScopeExitGuard() {
-		if (fn) {
-			fn();
-		}
-	}
-	ScopeExitGuard(const ScopeExitGuard &) = delete;
-	ScopeExitGuard &operator=(const ScopeExitGuard &) = delete;
-
-	std::function<void()> fn;
-};
-
 // Core Seam #2 ClientContextState enforcing pre-schedule PipelineGraphView digest verification
 // and counting OnScheduleCommitted / OnTaskStart invocations.
 class WorkerCheckpointState : public ClientContextState {
@@ -290,10 +240,10 @@ public:
 };
 
 // Restores `pipeline_dependency_mode` on `ctx` to its prior local setting state on scope exit.
-ScopeExitGuard SavePipelineDependencyMode(ClientContext &ctx) {
+ScopeExit SavePipelineDependencyMode(ClientContext &ctx) {
 	const bool was_set = ctx.config.user_settings.IsSet(PipelineDependencyModeSetting::SettingIndex);
 	const auto prev_mode = Settings::Get<PipelineDependencyModeSetting>(ctx);
-	return ScopeExitGuard([&ctx, was_set, prev_mode]() {
+	return ScopeExit([&ctx, was_set, prev_mode]() {
 		if (was_set) {
 			ctx.config.user_settings.SetUserSetting(PipelineDependencyModeSetting::SettingIndex,
 			                                        Value(EnumUtil::ToString(prev_mode)));
@@ -581,7 +531,7 @@ string WorkerQueryDriverPool::ComputePipelineGraphDigest(ClientContext &validati
 	    ComputeSha256Hex("DUCKSKEIN_VALIDATION_KEY", physical_plan_bytes.data(), physical_plan_bytes.size());
 	auto checkpoint_state = make_shared_ptr<WorkerCheckpointState>("", true);
 	validation_ctx.registered_state->Insert(state_key, checkpoint_state);
-	ScopeExitGuard remove_state_guard([&]() { validation_ctx.registered_state->Remove(state_key); });
+	ScopeExit remove_state_guard([&]() { validation_ctx.registered_state->Remove(state_key); });
 
 	PhysicalPlanStartRequest request;
 	request.metadata = metadata;
@@ -593,7 +543,7 @@ string WorkerQueryDriverPool::ComputePipelineGraphDigest(ClientContext &validati
 		ctx.config.user_settings.SetUserSetting(PipelineDependencyModeSetting::SettingIndex, Value(mode_str));
 	};
 	request.plan_factory = [&physical_plan_bytes](ClientContext &ctx) {
-		PlanBytesReadStream read_stream(physical_plan_bytes.data(), physical_plan_bytes.size());
+		ConstBytesReadStream read_stream(physical_plan_bytes.data(), physical_plan_bytes.size());
 		bound_parameter_map_t parameters;
 		auto plan = PhysicalPlanCodec::Deserialize(ctx, read_stream, parameters);
 		if (read_stream.Remaining() != 0) {
@@ -658,7 +608,7 @@ WorkerPlanExecutionResult WorkerQueryDriverPool::ExecuteWorkerPlan(ClientContext
 			bool admitted = false;
 			bool limit_rejected = false;
 			string limit_detail;
-			ScopeExitGuard admit_rollback([&]() {
+			ScopeExit admit_rollback([&]() {
 				if (admitted) {
 					return;
 				}
@@ -715,7 +665,7 @@ WorkerPlanExecutionResult WorkerQueryDriverPool::ExecuteWorkerPlan(ClientContext
 	// Duplicate Start path (DSK-START-010): attach to the original execution without creating a second Executor.
 	if (existing_entry) {
 		duplicate_waiters.fetch_add(1, std::memory_order_acq_rel);
-		ScopeExitGuard dec_dup_waiters([&]() { duplicate_waiters.fetch_sub(1, std::memory_order_acq_rel); });
+		ScopeExit dec_dup_waiters([&]() { duplicate_waiters.fetch_sub(1, std::memory_order_acq_rel); });
 		std::unique_lock<std::mutex> entry_lock(existing_entry->entry_mutex);
 		existing_entry->entry_cv.wait(entry_lock, [&]() { return existing_entry->completed; });
 		if (existing_entry->has_error) {
@@ -731,7 +681,7 @@ WorkerPlanExecutionResult WorkerQueryDriverPool::ExecuteWorkerPlan(ClientContext
 	}
 
 	ErrorData escaped_error;
-	ScopeExitGuard cleanup_guard([&]() {
+	ScopeExit cleanup_guard([&]() {
 		// Always finalize `owned_entry` even on unexpected exception unwind so duplicate waiters never deadlock.
 		bool finalized_on_unwind = false;
 		{
@@ -784,7 +734,7 @@ WorkerPlanExecutionResult WorkerQueryDriverPool::ExecuteWorkerPlan(ClientContext
 		const string state_key = "duckskein_worker_checkpoint_" + exec_key;
 		auto checkpoint_state = make_shared_ptr<WorkerCheckpointState>(expected_pipeline_graph_digest, false);
 		worker_ctx.registered_state->Insert(state_key, checkpoint_state);
-		ScopeExitGuard remove_state_guard([&]() { worker_ctx.registered_state->Remove(state_key); });
+		ScopeExit remove_state_guard([&]() { worker_ctx.registered_state->Remove(state_key); });
 
 		PhysicalPlanStartRequest request;
 		request.metadata = metadata;
@@ -798,7 +748,7 @@ WorkerPlanExecutionResult WorkerQueryDriverPool::ExecuteWorkerPlan(ClientContext
 		};
 		request.plan_factory = [&physical_plan_bytes](ClientContext &ctx) {
 			// Core Seam #4: restore native physical plan with zero Binder/Optimizer/PhysicalPlanGenerator invocations.
-			PlanBytesReadStream read_stream(physical_plan_bytes.data(), physical_plan_bytes.size());
+			ConstBytesReadStream read_stream(physical_plan_bytes.data(), physical_plan_bytes.size());
 			bound_parameter_map_t parameters;
 			auto plan = PhysicalPlanCodec::Deserialize(ctx, read_stream, parameters);
 			if (read_stream.Remaining() != 0) {
@@ -1039,7 +989,7 @@ bool QueryCompletionLatch::TryClaimWinner(RaceBranch branch) {
 		state_change = std::move(on_state_change);
 		on_state_change = nullptr;
 	}
-	ScopeExitGuard notify_state_change([&]() {
+	ScopeExit notify_state_change([&]() {
 		if (state_change) {
 			state_change();
 		}
@@ -1073,7 +1023,7 @@ bool QueryCompletionLatch::TryCancel() {
 		state_change = std::move(on_state_change);
 		on_state_change = nullptr;
 	}
-	ScopeExitGuard notify_state_change([&]() {
+	ScopeExit notify_state_change([&]() {
 		if (state_change) {
 			state_change();
 		}
@@ -1166,7 +1116,7 @@ RaceResult SpeculativeRaceCoordinator::RunRace(uint64_t race_delay_ms, race_bran
 
 	{
 		std::thread local_thread([shared, latch, fn = std::move(local_fn)]() {
-			ScopeExitGuard mark_finished([shared]() {
+			ScopeExit mark_finished([shared]() {
 				{
 					std::lock_guard<std::mutex> wlock(shared->wait_mutex);
 					shared->local_finished = true;

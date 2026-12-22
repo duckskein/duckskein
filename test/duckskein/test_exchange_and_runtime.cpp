@@ -1,5 +1,6 @@
 #include "catch.hpp"
 
+#include "duckskein/common/wire_utils.hpp"
 #include "duckskein/error.hpp"
 #include "duckskein/exchange/native_chunk_exchange.hpp"
 #include "duckskein/runtime/query_runtime.hpp"
@@ -594,6 +595,24 @@ TEST_CASE("DataChunkWireCodec round-trips primitives, NULLs, strings, nested typ
 		WriteLeU16Test(empty_data.data() + 6, 0);
 		REQUIRE_THROWS_WITH(DataChunkWireCodec::DecodeFrame(empty_data, alloc.Get(), out_chunk, header),
 		                    Catch::Contains("EMPTY_DATA_PAYLOAD"));
+
+		// A chunk whose type nests deeper than MAX_WIRE_NESTING_LEVEL is refused instead of recursing further.
+		{
+			auto deep_type = LogicalType(LogicalType::INTEGER);
+			for (idx_t depth = 0; depth < MAX_WIRE_NESTING_LEVEL; depth++) {
+				deep_type = LogicalType::LIST(deep_type);
+			}
+			DataChunk deep_chunk;
+			deep_chunk.Initialize(Allocator::DefaultAllocator(), {deep_type});
+			deep_chunk.data[0].Append(Value(deep_type));
+			deep_chunk.SetChildCardinality(1);
+			const auto deep_frame = DataChunkWireCodec::EncodeChunk(deep_chunk, 1, 0, 0, optional_idx(), false);
+			DataChunk decoded;
+			DataChunkFrameHeader deep_header;
+			REQUIRE_THROWS_WITH(
+			    DataChunkWireCodec::DecodeFrame(deep_frame, Allocator::DefaultAllocator(), decoded, deep_header),
+			    Catch::Contains("CHUNK_DESERIALIZE_FAILED") && Catch::Contains("nesting depth"));
+		}
 
 		// Truncated serialized DataChunk with recomputed length and CRC32 triggers CHUNK_DESERIALIZE_FAILED.
 		auto forged_truncated = valid_frame;

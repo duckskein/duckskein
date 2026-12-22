@@ -23,6 +23,7 @@
 #include "duckskein/filter/runtime_filter.hpp"
 #include "duckskein/network/worker_rpc.hpp"
 
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <functional>
@@ -191,10 +192,11 @@ public:
 	void NotifyExchangeBackpressure(const string &query_id);
 	bool IsQueryBackpressureBypassed(const string &query_id) const;
 
-	// Waits up to `timeout_ms` for (query_id, filter_id) to transition to PUBLISHED or DISABLED (or query cancel /
+	// Waits until `deadline` for (query_id, filter_id) to transition to PUBLISHED or DISABLED (or query cancel /
 	// exchange backpressure bypass). Returns nullptr on timeout or bypass (caller proceeds safely in PASS_ALL mode).
+	// Takes an absolute deadline so callers sharing one budget never lose its sub-millisecond remainder to rounding.
 	shared_ptr<const PublishedRuntimeFilter> WaitForRuntimeFilter(const string &query_id, uint32_t filter_id,
-	                                                              uint32_t timeout_ms);
+	                                                              std::chrono::steady_clock::time_point deadline);
 
 	// Registers a query-scoped cancellation callback (e.g. ClientContext::Interrupt) returning a token handle.
 	uint64_t RegisterCancelCallback(const string &query_id, std::function<void()> callback);

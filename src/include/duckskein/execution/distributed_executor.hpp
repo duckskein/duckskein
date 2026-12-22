@@ -33,6 +33,9 @@ struct DistributedStageDescriptor {
 	vector<vector<data_t>> per_worker_plan_bytes;
 	vector<string> per_worker_plan_digests;
 	vector<string> per_worker_pipeline_digests;
+	// Cached wire-encoded PlanEnvelopes and sealed pipeline digests avoiding re-encoding on dispatch.
+	vector<vector<data_t>> per_worker_envelope_wire_bytes;
+	vector<string> per_worker_sealed_pipeline_digests;
 	PhysicalPlanStartMetadata metadata;
 	string physical_outline;
 	uint64_t estimated_rows = 0;

@@ -53,7 +53,8 @@ build_loadable_extension(${TARGET_NAME} " " ${EXTENSION_SOURCES})
 set(DUCKSKEIN_INCLUDE_DIRS
     ${CMAKE_CURRENT_LIST_DIR}/src/include
     ${DUCKSKEIN_GENERATED_INCLUDE_DIR}
-    ${CMAKE_CURRENT_LIST_DIR}/third_party/duckdb/third_party/mbedtls/include)
+    ${CMAKE_CURRENT_LIST_DIR}/third_party/duckdb/third_party/mbedtls/include
+    ${CMAKE_CURRENT_LIST_DIR}/third_party/duckdb/third_party/yyjson/include)
 
 target_include_directories(${EXTENSION_NAME} PRIVATE ${DUCKSKEIN_INCLUDE_DIRS})
 target_include_directories(${LOADABLE_EXTENSION_NAME} PRIVATE ${DUCKSKEIN_INCLUDE_DIRS})
@@ -61,6 +62,11 @@ target_include_directories(${LOADABLE_EXTENSION_NAME} PRIVATE ${DUCKSKEIN_INCLUD
 if(TARGET duckdb_mbedtls)
     target_link_libraries(${EXTENSION_NAME} duckdb_mbedtls)
     target_link_libraries(${LOADABLE_EXTENSION_NAME} duckdb_mbedtls)
+endif()
+
+if(TARGET duckdb_yyjson)
+    target_link_libraries(${EXTENSION_NAME} duckdb_yyjson)
+    target_link_libraries(${LOADABLE_EXTENSION_NAME} duckdb_yyjson)
 endif()
 
 if(OpenSSL_FOUND)

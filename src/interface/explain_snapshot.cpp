@@ -12,7 +12,10 @@
 #include "duckdb/main/profiler/profiling_node.hpp"
 #include "duckdb/main/query_profiler.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
+#include "duckskein/common/wire_utils.hpp"
 #include "duckskein/core_seam_manifest.hpp"
+#include "duckskein/interface/sql_interface.hpp"
+#include "duckskein/plan_ir/plan_envelope.hpp"
 
 #include <cmath>
 #include <iomanip>
@@ -492,74 +495,6 @@ void WalkPhysicalOutline(const PhysicalOperator &op, idx_t depth, vector<string>
 	}
 }
 
-string BytesToLowerHex(const string &raw) {
-	static constexpr char HEX_DIGITS[] = "0123456789abcdef";
-	string hex;
-	hex.reserve(raw.size() * 2);
-	for (unsigned char byte : raw) {
-		hex.push_back(HEX_DIGITS[byte >> 4U]);
-		hex.push_back(HEX_DIGITS[byte & 0x0fU]);
-	}
-	return hex;
-}
-
-FrozenQuerySettings ReadQuerySettingsSafe(const ClientContext &context) {
-	FrozenQuerySettings settings;
-	Value val;
-	if (context.TryGetCurrentSetting("duckskein_execution", val) && !val.IsNull()) {
-		settings.execution = ParseExecutionMode(val.ToString());
-	}
-	if (context.TryGetCurrentSetting("duckskein_cluster", val) && !val.IsNull()) {
-		settings.cluster = val.ToString();
-	}
-	if (context.TryGetCurrentSetting("duckskein_max_query_duration", val) && !val.IsNull()) {
-		settings.max_query_duration_ms = val.GetValue<uint64_t>();
-	}
-	if (context.TryGetCurrentSetting("duckskein_owner_loss_timeout", val) && !val.IsNull()) {
-		settings.owner_loss_timeout_ms = val.GetValue<uint64_t>();
-	}
-	if (context.TryGetCurrentSetting("duckskein_planning_sample_rows", val) && !val.IsNull()) {
-		settings.planning_sample_rows = val.GetValue<uint64_t>();
-	}
-	if (context.TryGetCurrentSetting("duckskein_planning_sample_budget_ms", val) && !val.IsNull()) {
-		settings.planning_sample_budget_ms = val.GetValue<uint64_t>();
-	}
-	if (context.TryGetCurrentSetting("duckskein_partitions_per_worker", val) && !val.IsNull()) {
-		settings.partitions_per_worker = val.GetValue<uint64_t>();
-	}
-	if (context.TryGetCurrentSetting("duckskein_recursive_cte_mode", val) && !val.IsNull()) {
-		settings.recursive_cte_mode = ParseRecursiveCTEMode(val.ToString());
-	}
-	if (context.TryGetCurrentSetting("duckskein_recursive_assumed_rounds", val) && !val.IsNull()) {
-		settings.recursive_assumed_rounds = val.GetValue<uint64_t>();
-	}
-	if (context.TryGetCurrentSetting("duckskein_exchange_credit_bytes", val) && !val.IsNull()) {
-		settings.exchange_credit_bytes = val.GetValue<uint64_t>();
-	}
-	if (context.TryGetCurrentSetting("duckskein_exchange_mode", val) && !val.IsNull()) {
-		settings.exchange_mode = ParseExchangeTransportMode(val.ToString());
-	}
-	if (context.TryGetCurrentSetting("duckskein_exchange_spool_uri", val) && !val.IsNull()) {
-		settings.exchange_spool_uri = val.ToString();
-	}
-	if (context.TryGetCurrentSetting("duckskein_race_delay_ms", val) && !val.IsNull()) {
-		settings.race_delay_ms = val.GetValue<uint64_t>();
-	}
-	if (context.TryGetCurrentSetting("duckskein_race_min_rows", val) && !val.IsNull()) {
-		settings.race_min_rows = val.GetValue<uint64_t>();
-	}
-	if (context.TryGetCurrentSetting("duckskein_race_max_rows", val) && !val.IsNull()) {
-		settings.race_max_rows = val.GetValue<uint64_t>();
-	}
-	if (context.TryGetCurrentSetting("duckskein_query_retries", val) && !val.IsNull()) {
-		settings.query_retries = val.GetValue<uint64_t>();
-	}
-	if (context.TryGetCurrentSetting("duckskein_background_ndv_sketch", val) && !val.IsNull()) {
-		settings.background_ndv_sketch = val.GetValue<bool>();
-	}
-	return settings;
-}
-
 void AccumulateProfilerMetrics(const ProfilingNode &node, double &cpu_seconds, uint64_t &spill_bytes,
                                uint64_t &bytes_scanned) {
 	const auto &m = node.GetOperatorMetrics();
@@ -631,9 +566,9 @@ DuckSkeinExplainSnapshot BuildDefaultLocalSnapshot(ClientContext &context, const
 	snap.compute_build.duckdb_commit = core.source_id;
 	snap.compute_build.patch_set_id = core.core_patch_set_id;
 
-	const FrozenQuerySettings settings = ReadQuerySettingsSafe(context);
+	const FrozenQuerySettings settings = ReadFrozenQuerySettings(context);
 	snap.frozen_environment_digest =
-	    ComputeSha256Hex("DUCKSKEIN_FROZEN_ENV", settings.ToCanonicalString() + "|build=" + core.source_id);
+	    PlanEnvelope::ComputeFrozenEnvironmentDigest(SessionSemanticsManifest::CaptureFromContext(context), settings);
 
 	if (settings.execution == ExecutionMode::OFF) {
 		snap.decision_reason = "EXECUTION_OFF";

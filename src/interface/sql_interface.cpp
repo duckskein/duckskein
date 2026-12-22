@@ -981,23 +981,7 @@ void DuckSkeinDatabaseState::StoreWriteOutcomeLocked(const WriteOutcomeRow &reco
 	}
 }
 
-void DuckSkeinDatabaseState::RecordWriteOutcome(ClientContext &context, WriteOutcomeRow record) {
-	if (record.write_request_id.empty()) {
-		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "INVALID_WRITE_REQUEST_ID",
-		                    "write_request_id must not be empty");
-	}
-	record.safe_error_message = WriteCoordinator::SanitizeErrorMessage(record.safe_error_message);
-
-	{
-		lock_guard<mutex> guard(writes_lock);
-		auto it = write_outcomes.find(record.write_request_id);
-		if (it != write_outcomes.end() && it->second.terminal && !record.terminal) {
-			// Enforce terminal monotonicity: refuse to regress a terminal COMMITTED/NOT_COMMITTED outcome.
-			return;
-		}
-		StoreWriteOutcomeLocked(record);
-	}
-
+void DuckSkeinDatabaseState::MirrorToWriteCoordinatorAndConnection(ClientContext &context, WriteOutcomeRow record) {
 	auto wc = WriteCoordinator::Get(context);
 	uint64_t seq = 0;
 
@@ -1020,6 +1004,40 @@ void DuckSkeinDatabaseState::RecordWriteOutcome(ClientContext &context, WriteOut
 	conn_state->has_last_write_outcome = true;
 	conn_state->last_write_seq = seq;
 	conn_state->last_write_outcome = std::move(record);
+}
+
+WriteOutcomeRow DuckSkeinDatabaseState::CommitResolvedOutcome(const string &write_request_id,
+                                                              const WriteOutcomeRow &resolved) {
+	if (!resolved.terminal) {
+		return resolved;
+	}
+	lock_guard<mutex> guard(writes_lock);
+	auto it = write_outcomes.find(write_request_id);
+	if (it != write_outcomes.end() && it->second.terminal) {
+		return it->second;
+	}
+	StoreWriteOutcomeLocked(resolved);
+	return resolved;
+}
+
+void DuckSkeinDatabaseState::RecordWriteOutcome(ClientContext &context, WriteOutcomeRow record) {
+	if (record.write_request_id.empty()) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "INVALID_WRITE_REQUEST_ID",
+		                    "write_request_id must not be empty");
+	}
+	record.safe_error_message = WriteCoordinator::SanitizeErrorMessage(record.safe_error_message);
+
+	{
+		lock_guard<mutex> guard(writes_lock);
+		auto it = write_outcomes.find(record.write_request_id);
+		if (it != write_outcomes.end() && it->second.terminal && !record.terminal) {
+			// Enforce terminal monotonicity: refuse to regress a terminal COMMITTED/NOT_COMMITTED outcome.
+			return;
+		}
+		StoreWriteOutcomeLocked(record);
+	}
+
+	MirrorToWriteCoordinatorAndConnection(context, std::move(record));
 }
 
 bool DuckSkeinDatabaseState::GetLastWriteOutcome(ClientContext &context, WriteOutcomeRow &out) const {
@@ -1061,25 +1079,7 @@ void DuckSkeinDatabaseState::RefreshConnectionLastWriteOutcome(ClientContext &co
 	if (!GetLastWriteOutcome(context, current) || current.write_request_id != resolved.write_request_id) {
 		return;
 	}
-	auto wc = WriteCoordinator::Get(context);
-	uint64_t seq = 0;
-	WriteOutcomeState parsed_state = WriteOutcomeState::UNKNOWN;
-	if (TryParseWriteOutcomeState(resolved.outcome, parsed_state)) {
-		WriteOutcomeRecord wc_rec;
-		wc_rec.write_request_id = resolved.write_request_id;
-		wc_rec.target = resolved.target;
-		wc_rec.outcome = parsed_state;
-		wc_rec.terminal = resolved.terminal;
-		wc_rec.safe_error_message = resolved.safe_error_message;
-		wc->RecordWriteOutcome(context.GetConnectionId(), wc_rec, &seq);
-	} else {
-		seq = wc->AllocateOutcomeSequence();
-	}
-	auto conn_state =
-	    context.registered_state->GetOrCreate<DuckSkeinConnectionState>(DuckSkeinConnectionState::STATE_KEY);
-	conn_state->has_last_write_outcome = true;
-	conn_state->last_write_seq = seq;
-	conn_state->last_write_outcome = resolved;
+	MirrorToWriteCoordinatorAndConnection(context, resolved);
 }
 
 void DuckSkeinDatabaseState::SetWriteResolver(write_resolver_fn_t resolver) {
@@ -1111,30 +1111,13 @@ WriteOutcomeRow DuckSkeinDatabaseState::ResolveWrite(const string &write_request
 				resolved.write_request_id = write_request_id;
 			}
 			resolved.safe_error_message = WriteCoordinator::SanitizeErrorMessage(resolved.safe_error_message);
-			if (resolved.terminal) {
-				lock_guard<mutex> guard(writes_lock);
-				auto it = write_outcomes.find(write_request_id);
-				if (it != write_outcomes.end() && it->second.terminal) {
-					return it->second;
-				}
-				StoreWriteOutcomeLocked(resolved);
-			}
-			return resolved;
+			return CommitResolvedOutcome(write_request_id, resolved);
 		}
 	}
 	if (wc_copy) {
 		try {
 			auto wc_resolved = wc_copy->ResolveWrite(write_request_id);
-			WriteOutcomeRow row = ProjectWriteOutcomeRecord(wc_resolved);
-			if (row.terminal) {
-				lock_guard<mutex> guard(writes_lock);
-				auto it = write_outcomes.find(write_request_id);
-				if (it != write_outcomes.end() && it->second.terminal) {
-					return it->second;
-				}
-				StoreWriteOutcomeLocked(row);
-			}
-			return row;
+			return CommitResolvedOutcome(write_request_id, ProjectWriteOutcomeRecord(wc_resolved));
 		} catch (const InvalidInputException &ex) {
 			if (string(ex.what()).find("[WRITE_RESOLVER_NOT_FOUND]") == string::npos) {
 				throw;
@@ -1231,9 +1214,8 @@ FrozenQuerySettings ReadFrozenQuerySettings(const ClientContext &context) {
 	return settings;
 }
 
-GlobalWorkerSettings ReadGlobalWorkerSettings(const ClientContext &context) {
+GlobalWorkerSettings ReadGlobalWorkerSettings(const DatabaseInstance &db) {
 	// Read strictly from DatabaseInstance global settings (never session overrides).
-	const auto &db = DatabaseInstance::GetDatabase(context);
 	GlobalWorkerSettings settings;
 	Value val;
 	if (db.TryGetCurrentSetting("duckskein_worker_max_active_queries", val) && !val.IsNull()) {
@@ -1255,6 +1237,10 @@ GlobalWorkerSettings ReadGlobalWorkerSettings(const ClientContext &context) {
 		settings.insecure_plaintext = val.GetValue<bool>();
 	}
 	return settings;
+}
+
+GlobalWorkerSettings ReadGlobalWorkerSettings(const ClientContext &context) {
+	return ReadGlobalWorkerSettings(DatabaseInstance::GetDatabase(context));
 }
 
 void RegisterDuckSkeinInterface(ExtensionLoader &loader) {

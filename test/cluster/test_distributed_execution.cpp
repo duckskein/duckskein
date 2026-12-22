@@ -72,6 +72,11 @@ using namespace duckdb::duckskein;
 
 namespace {
 
+// Absolute deadline `ms` milliseconds from now, for deadline-based waits.
+std::chrono::steady_clock::time_point DeadlineAfterMs(uint32_t ms) {
+	return std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+}
+
 struct ScopedTempDir {
 	std::filesystem::path dir;
 
@@ -1482,7 +1487,7 @@ TEST_CASE("Runtime Filter extraction, chunk pruning, and QueryExchangeHub public
 		auto hub = QueryExchangeHub::Get(*db.instance);
 
 		// Timeout without publication returns nullptr cleanly.
-		REQUIRE(hub->WaitForRuntimeFilter("q_rf_timeout", 0, 1) == nullptr);
+		REQUIRE(hub->WaitForRuntimeFilter("q_rf_timeout", 0, DeadlineAfterMs(1)) == nullptr);
 
 		// Waiter thread blocked in WaitForRuntimeFilter wakes cleanly on PublishRuntimeFilter.
 		std::mutex sync_mu;
@@ -1495,7 +1500,7 @@ TEST_CASE("Runtime Filter extraction, chunk pruning, and QueryExchangeHub public
 				waiter_started = true;
 			}
 			sync_cv.notify_all();
-			received_rf = hub->WaitForRuntimeFilter("q_rf_wake", 3, 5000);
+			received_rf = hub->WaitForRuntimeFilter("q_rf_wake", 3, DeadlineAfterMs(5000));
 		});
 		{
 			std::unique_lock<std::mutex> lk(sync_mu);
@@ -1526,7 +1531,7 @@ TEST_CASE("Runtime Filter extraction, chunk pruning, and QueryExchangeHub public
 		dis_req.filter_id = 1;
 		dis_req.disabled = true;
 		hub->PublishRuntimeFilter(dis_req);
-		auto dis_res = hub->WaitForRuntimeFilter("q_rf_disabled", 1, 5000);
+		auto dis_res = hub->WaitForRuntimeFilter("q_rf_disabled", 1, DeadlineAfterMs(5000));
 		REQUIRE(dis_res != nullptr);
 		REQUIRE(dis_res->state == FilterPublishState::DISABLED);
 		hub->CleanupQuery("q_rf_disabled");
@@ -1540,7 +1545,7 @@ TEST_CASE("Runtime Filter extraction, chunk pruning, and QueryExchangeHub public
 				cancel_waiter_started = true;
 			}
 			sync_cv.notify_all();
-			cancel_rf = hub->WaitForRuntimeFilter("q_rf_cancel", 2, 5000);
+			cancel_rf = hub->WaitForRuntimeFilter("q_rf_cancel", 2, DeadlineAfterMs(5000));
 		});
 		{
 			std::unique_lock<std::mutex> lk(sync_mu);
@@ -3261,7 +3266,7 @@ TEST_CASE("PhysicalPlanFragmenter and DistributedQueryCoordinator edge-case and 
 		REQUIRE(saw_not_ready);
 		REQUIRE(saw_disabled);
 
-		// Truncated coordinator_root_plan_bytes triggers BytesReadStream::ReadData EOF SerializationException.
+		// Truncated coordinator_root_plan_bytes triggers ConstBytesReadStream::ReadData EOF SerializationException.
 		DistributedQueryPlan trunc_plan = *spool_plan;
 		trunc_plan.query_id = "q_trunc_root";
 		trunc_plan.runtime_filters.clear();
@@ -3271,7 +3276,7 @@ TEST_CASE("PhysicalPlanFragmenter and DistributedQueryCoordinator edge-case and 
 		trunc_plan.coordinator_root_metadata = spool_plan->stages[0].metadata;
 		ExpectThrowsContaining(
 		    [&]() { (void)DistributedQueryCoordinator::ExecuteDistributedPlan(*con.context, trunc_plan, ""); },
-		    "Unexpected end of serialized physical plan buffer");
+		    "not enough data in buffer");
 
 		// Missing root gather exchange channel in DIRECT_STREAM mode throws MISSING_ROOT_GATHER_CHANNEL.
 		auto direct_phys = build_phys_plan("SELECT e_id FROM u_fact WHERE e_id <= 5");
@@ -4057,7 +4062,7 @@ TEST_CASE("Module 5 deep review hardening regressions (M5-1 through M5-11)",
 		shared_ptr<const PublishedRuntimeFilter> wait_res;
 		std::thread rf_waiter([&]() {
 			waiter_started.store(true, std::memory_order_release);
-			wait_res = hub->WaitForRuntimeFilter(bp_qid, 42, 5000);
+			wait_res = hub->WaitForRuntimeFilter(bp_qid, 42, DeadlineAfterMs(5000));
 		});
 		while (!waiter_started.load(std::memory_order_acquire)) {
 			std::this_thread::yield();
@@ -4838,6 +4843,281 @@ TEST_CASE("Module 5 deep review hardening regressions (M5-1 through M5-11)",
 			REQUIRE(coord_hub->ActiveChannelCount() == 0);
 			REQUIRE(w1_hub->ActiveChannelCount() == 0);
 		}
+	}
+
+	REQUIRE(Cell(*QueryOk(w1_con, "CALL duckskein_stop_worker(drain := true, wait_ms := 5000)"), 0, 0).ToString() ==
+	        "STOPPED");
+	REQUIRE(Cell(*QueryOk(con, "CALL duckskein_stop_worker(drain := true, wait_ms := 5000)"), 0, 0).ToString() ==
+	        "STOPPED");
+}
+
+TEST_CASE("PR6: Live worker_max_active_queries limit, max_query_duration timeout, and cached PlanEnvelope dispatch",
+          "[duckskein][cluster][distributed_execution]") {
+	ScopedTempDir tmp("pr6_limits_timeout");
+	const auto ports = PickFreeLoopbackPorts(2);
+	const string ep_w0 = "127.0.0.1:" + std::to_string(ports[0]);
+	const string ep_w1 = "127.0.0.1:" + std::to_string(ports[1]);
+
+	// 1. LocalClusterManager::TryAcquireActiveWorkerQuery enforces max_active_queries and reports exact status.
+	{
+		LocalClusterManager mgr;
+		WorkerAdmissionStatus st = WorkerAdmissionStatus::ADMITTED;
+		REQUIRE(mgr.TryAcquireActiveWorkerQuery(1, &st) == 0);
+		REQUIRE(st == WorkerAdmissionStatus::NOT_READY);
+
+		GlobalWorkerSettings ws;
+		mgr.StartWorker(ep_w0, ws);
+		const uint64_t g1 = mgr.TryAcquireActiveWorkerQuery(1, &st);
+		REQUIRE(g1 != 0);
+		REQUIRE(st == WorkerAdmissionStatus::ADMITTED);
+
+		// Second concurrent acquire hits QUERY_LIMIT_EXCEEDED while active_query_count == 1.
+		REQUIRE(mgr.TryAcquireActiveWorkerQuery(1, &st) == 0);
+		REQUIRE(st == WorkerAdmissionStatus::QUERY_LIMIT_EXCEEDED);
+		REQUIRE(mgr.GetWorkerStatus().active_query_count == 1);
+
+		// Unlimited (0) still admits; releasing returns capacity.
+		const uint64_t g2 = mgr.TryAcquireActiveWorkerQuery(0, &st);
+		REQUIRE(g2 != 0);
+		REQUIRE(st == WorkerAdmissionStatus::ADMITTED);
+		mgr.ReleaseActiveWorkerQuery(g1);
+		mgr.ReleaseActiveWorkerQuery(g2);
+		REQUIRE(mgr.GetWorkerStatus().active_query_count == 0);
+
+		const uint64_t g3 = mgr.TryAcquireActiveWorkerQuery(1, &st);
+		REQUIRE(g3 != 0);
+		REQUIRE(st == WorkerAdmissionStatus::ADMITTED);
+		mgr.ReleaseActiveWorkerQuery(g3);
+		mgr.StopWorker(false, 1000);
+	}
+
+	// Prepare 2 Parquet shards for end-to-end Worker & Coordinator tests.
+	const auto data_dir = tmp.dir / "data";
+	const auto spool_dir = tmp.dir / "spool";
+	std::filesystem::create_directories(data_dir);
+	std::filesystem::create_directories(spool_dir);
+	{
+		DuckDB gen_db(nullptr);
+		Connection gen_con(gen_db);
+		QueryOk(gen_con, "COPY (SELECT range::BIGINT AS id, (range * 7)::BIGINT AS val FROM range(0, 100)) TO '" +
+		                     EscapeSqlPath(data_dir / "p0.parquet") + "' (FORMAT PARQUET)");
+		QueryOk(gen_con, "COPY (SELECT range::BIGINT AS id, (range * 7)::BIGINT AS val FROM range(100, 200)) TO '" +
+		                     EscapeSqlPath(data_dir / "p1.parquet") + "' (FORMAT PARQUET)");
+	}
+
+	DuckDB coord_db(nullptr);
+	DuckDB w1_db(nullptr);
+	LoadDuckSkeinFull(coord_db);
+	LoadDuckSkeinFull(w1_db);
+	Connection con(coord_db);
+	Connection w1_con(w1_db);
+
+	QueryOk(con, "CALL duckskein_start_worker('" + ep_w0 + "')");
+	QueryOk(w1_con, "CALL duckskein_start_worker('" + ep_w1 + "')");
+	QueryOk(con, "CALL duckskein_create_cluster('pr6_c')");
+	QueryOk(con, "CALL duckskein_add_worker('pr6_c', '" + ep_w1 + "')");
+	QueryOk(con, "SET duckskein_cluster = 'pr6_c'");
+	QueryOk(con, "SET duckskein_execution = 'force'");
+
+	const string glob_path = EscapeSqlPath(data_dir / "*.parquet");
+	const string abs_spool = std::filesystem::weakly_canonical(spool_dir).string();
+	auto &w1_mgr = GetDatabaseState(*w1_db.instance)->GetClusterManager();
+	const string w1_sess = w1_mgr.GetWorkerStatus().worker_session_id;
+	REQUIRE(!w1_sess.empty());
+
+	auto build_phys = [&](Connection &c, const string &sql) {
+		Value prev_exec;
+		const bool had_exec = c.context->TryGetCurrentSetting("duckskein_execution", prev_exec) && !prev_exec.IsNull();
+		if (had_exec) {
+			QueryOk(c, "SET duckskein_execution = 'off'");
+		}
+		Parser parser(*c.context);
+		parser.ParseQuery(sql);
+		unique_ptr<PhysicalPlan> phys;
+		c.context->RunFunctionInTransaction([&]() {
+			Planner planner(*c.context);
+			planner.CreatePlan(std::move(parser.statements[0]));
+			Optimizer optimizer(*planner.binder, *c.context);
+			auto opt = optimizer.Optimize(std::move(planner.plan));
+			PhysicalPlanGenerator gen(*c.context);
+			phys = gen.Plan(std::move(opt));
+		});
+		if (had_exec) {
+			QueryOk(c, "SET duckskein_execution = '" + prev_exec.ToString() + "'");
+		}
+		return phys;
+	};
+
+	// 2. Live Worker WORKER_QUERY_LIMIT via both explicit worker_settings and SET GLOBAL setting on DatabaseInstance.
+	{
+		QueryOk(w1_con, "SET GLOBAL duckskein_worker_max_active_queries = 1");
+		const uint64_t held_gen = w1_mgr.TryAcquireActiveWorkerQuery(1);
+		REQUIRE(held_gen != 0);
+
+		auto scalar_phys = build_phys(w1_con, "SELECT 1::BIGINT AS x");
+		PhysicalPlanStartMetadata meta;
+		meta.query_label = "pr6_limit_test";
+		meta.names = {"x"};
+		meta.types = {LogicalType::BIGINT};
+		const auto frozen = ReadFrozenQuerySettings(*con.context);
+		PlanEnvelope env;
+		w1_con.context->RunFunctionInTransaction([&]() {
+			env = PlanEnvelopeCodec::SealFromPhysicalPlan(*w1_con.context, "q_pr6_limit", w1_sess, 0,
+			                                              scalar_phys->Root(), meta, frozen, 60000);
+		});
+		StartStageRequest req;
+		req.query_id = "q_pr6_limit";
+		req.worker_session_id = w1_sess;
+		req.plan_envelope_bytes = PlanEnvelopeCodec::Encode(env);
+		req.output_routing.kind = StageOutputRoutingKind::SHARED_SPOOL;
+		req.output_routing.exchange_id = 0;
+		req.output_routing.spool_uri = abs_spool;
+
+		// With worker_settings.worker_max_active_queries == 0, Worker reads Global setting (= 1) from db.
+		GlobalWorkerSettings default_ws;
+		const auto resp_from_db =
+		    DistributedQueryCoordinator::ExecuteStageTaskOnWorker(*w1_db.instance, default_ws, req);
+		REQUIRE(!resp_from_db.ok);
+		REQUIRE(resp_from_db.error_message.find("DuckSkein WORKER_QUERY_LIMIT:") != string::npos);
+		REQUIRE(resp_from_db.error_message.find("[WORKER_QUERY_LIMIT]") != string::npos);
+
+		// End-to-end Coordinator query propagates DuckSkein WORKER_QUERY_LIMIT from busy Worker.
+		auto fail_res = con.Query("SELECT COUNT(*) FROM read_parquet('" + glob_path + "')");
+		REQUIRE(fail_res->HasError());
+		REQUIRE(fail_res->GetError().find("WORKER_QUERY_LIMIT") != string::npos);
+
+		w1_mgr.ReleaseActiveWorkerQuery(held_gen);
+		QueryOk(w1_con, "SET GLOBAL duckskein_worker_max_active_queries = 0");
+	}
+
+	// 3. Cached PlanEnvelope wire bytes are populated by PhysicalPlanFragmenter and reused on dispatch.
+	{
+		const auto frozen = ReadFrozenQuerySettings(*con.context);
+		const auto wsettings = ReadGlobalWorkerSettings(*con.context);
+		const auto sel = GetDatabaseState(*coord_db.instance)
+		                     ->GetClusterManager()
+		                     .SelectCluster(frozen.execution, frozen.cluster, wsettings, false);
+		auto phys = build_phys(con, "SELECT id, val FROM read_parquet('" + glob_path + "')");
+		unique_ptr<DistributedQueryPlan> dplan;
+		con.context->RunFunctionInTransaction([&]() {
+			dplan = PhysicalPlanFragmenter::Fragment(*con.context, *phys, {"id", "val"}, "q_pr6_cached_wire", "pr6_c",
+			                                         sel.available_workers, frozen, wsettings);
+		});
+		REQUIRE(dplan != nullptr);
+		REQUIRE(!dplan->stages.empty());
+		REQUIRE(dplan->stages[0].per_worker_envelope_wire_bytes.size() == sel.available_workers.size());
+		REQUIRE(dplan->stages[0].per_worker_sealed_pipeline_digests.size() == sel.available_workers.size());
+		for (idx_t p = 0; p < sel.available_workers.size(); p++) {
+			REQUIRE(!dplan->stages[0].per_worker_envelope_wire_bytes[p].empty());
+			const auto dec = PlanEnvelopeCodec::DecodeAndValidate(dplan->stages[0].per_worker_envelope_wire_bytes[p],
+			                                                      ExecutionProfile::CurrentLocal(),
+			                                                      sel.available_workers[p].worker_session_id);
+			REQUIRE(dec.expected_pipeline_graph_digest == dplan->stages[0].per_worker_sealed_pipeline_digests[p]);
+		}
+		auto chunks = DistributedQueryCoordinator::ExecuteDistributedPlan(*con.context, *dplan, "");
+		idx_t total_rows = 0;
+		for (const auto &ch : chunks) {
+			total_rows += ch->size();
+		}
+		REQUIRE(total_rows == 200);
+	}
+
+	// 4. Live Worker & Coordinator QUERY_TIMEOUT enforcement (zero budget, RF-wait deadline cap, and Coordinator cap).
+	{
+		auto scalar_phys = build_phys(w1_con, "SELECT 1::BIGINT AS x");
+		PhysicalPlanStartMetadata meta;
+		meta.query_label = "pr6_timeout_test";
+		meta.names = {"x"};
+		meta.types = {LogicalType::BIGINT};
+		const auto frozen = ReadFrozenQuerySettings(*con.context);
+		GlobalWorkerSettings default_ws;
+
+		// 4a. Zero remaining_budget_ms fails immediately on Worker with QUERY_TIMEOUT.
+		PlanEnvelope zero_env;
+		w1_con.context->RunFunctionInTransaction([&]() {
+			zero_env = PlanEnvelopeCodec::SealFromPhysicalPlan(*w1_con.context, "q_pr6_zero_budget", w1_sess, 0,
+			                                                   scalar_phys->Root(), meta, frozen, 0);
+		});
+		StartStageRequest zero_req;
+		zero_req.query_id = "q_pr6_zero_budget";
+		zero_req.worker_session_id = w1_sess;
+		zero_req.plan_envelope_bytes = PlanEnvelopeCodec::Encode(zero_env);
+		zero_req.output_routing.kind = StageOutputRoutingKind::SHARED_SPOOL;
+		zero_req.output_routing.exchange_id = 0;
+		zero_req.output_routing.spool_uri = abs_spool;
+		const auto zero_resp =
+		    DistributedQueryCoordinator::ExecuteStageTaskOnWorker(*w1_db.instance, default_ws, zero_req);
+		REQUIRE(!zero_resp.ok);
+		REQUIRE(zero_resp.error_message.find("DuckSkein QUERY_TIMEOUT:") != string::npos);
+
+		// 4b. Short remaining_budget_ms (1ms) caps a 5000ms unpublished probe RF wait and fails fast with
+		// QUERY_TIMEOUT.
+		PlanEnvelope short_env;
+		w1_con.context->RunFunctionInTransaction([&]() {
+			short_env = PlanEnvelopeCodec::SealFromPhysicalPlan(*w1_con.context, "q_pr6_rf_timeout", w1_sess, 0,
+			                                                    scalar_phys->Root(), meta, frozen, 1);
+		});
+		StartStageRequest short_req;
+		short_req.query_id = "q_pr6_rf_timeout";
+		short_req.worker_session_id = w1_sess;
+		short_req.plan_envelope_bytes = PlanEnvelopeCodec::Encode(short_env);
+		short_req.output_routing.kind = StageOutputRoutingKind::SHARED_SPOOL;
+		short_req.output_routing.exchange_id = 0;
+		short_req.output_routing.spool_uri = abs_spool;
+		ProbeRuntimeFilterSpec pf;
+		pf.filter_id = 77;
+		pf.key_column_idx = 0;
+		pf.wait_timeout_ms = 5000;
+		short_req.probe_filters.push_back(pf);
+
+		const auto t0 = std::chrono::steady_clock::now();
+		const auto short_resp =
+		    DistributedQueryCoordinator::ExecuteStageTaskOnWorker(*w1_db.instance, default_ws, short_req);
+		const auto elapsed_ms =
+		    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+		REQUIRE(!short_resp.ok);
+		REQUIRE(short_resp.error_message.find("DuckSkein QUERY_TIMEOUT:") != string::npos);
+		REQUIRE(elapsed_ms < 1000);
+
+		// 4c. Coordinator-side duckskein_max_query_duration=0 on sealed plans triggers deterministic QUERY_TIMEOUT
+		//     in both DIRECT_STREAM and SHARED_SPOOL modes without any sleep-based timing races.
+		const auto wsettings = ReadGlobalWorkerSettings(*con.context);
+		const auto sel = GetDatabaseState(*coord_db.instance)
+		                     ->GetClusterManager()
+		                     .SelectCluster(frozen.execution, frozen.cluster, wsettings, false);
+		auto phys = build_phys(con, "SELECT id FROM read_parquet('" + glob_path + "')");
+		unique_ptr<DistributedQueryPlan> direct_timeout_plan;
+		con.context->RunFunctionInTransaction([&]() {
+			direct_timeout_plan = PhysicalPlanFragmenter::Fragment(*con.context, *phys, {"id"}, "q_pr6_coord_timeout",
+			                                                       "pr6_c", sel.available_workers, frozen, wsettings);
+		});
+		REQUIRE(direct_timeout_plan != nullptr);
+		direct_timeout_plan->frozen_settings.max_query_duration_ms = 0;
+		ExpectThrowsContaining(
+		    [&]() {
+			    (void)DistributedQueryCoordinator::ExecuteDistributedPlan(*con.context, *direct_timeout_plan, "");
+		    },
+		    "QUERY_TIMEOUT");
+
+		QueryOk(con, "SET duckskein_exchange_spool_uri = '" + EscapeSqlPath(spool_dir) + "'");
+		QueryOk(con, "SET duckskein_exchange_mode = 'object_store'");
+		const auto spool_frozen = ReadFrozenQuerySettings(*con.context);
+		auto phys2 = build_phys(con, "SELECT id FROM read_parquet('" + glob_path + "')");
+		unique_ptr<DistributedQueryPlan> spool_timeout_plan;
+		con.context->RunFunctionInTransaction([&]() {
+			spool_timeout_plan =
+			    PhysicalPlanFragmenter::Fragment(*con.context, *phys2, {"id"}, "q_pr6_spool_timeout", "pr6_c",
+			                                     sel.available_workers, spool_frozen, wsettings);
+		});
+		REQUIRE(spool_timeout_plan != nullptr);
+		spool_timeout_plan->frozen_settings.max_query_duration_ms = 0;
+		ExpectThrowsContaining(
+		    [&]() { (void)DistributedQueryCoordinator::ExecuteDistributedPlan(*con.context, *spool_timeout_plan, ""); },
+		    "QUERY_TIMEOUT");
+		QueryOk(con, "SET duckskein_exchange_mode = 'direct'");
+
+		REQUIRE(QueryExchangeHub::Get(*coord_db.instance)->ActiveChannelCount() == 0);
+		REQUIRE(QueryExchangeHub::Get(*w1_db.instance)->ActiveChannelCount() == 0);
 	}
 
 	REQUIRE(Cell(*QueryOk(w1_con, "CALL duckskein_stop_worker(drain := true, wait_ms := 5000)"), 0, 0).ToString() ==
