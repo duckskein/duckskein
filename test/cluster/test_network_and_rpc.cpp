@@ -1402,6 +1402,8 @@ TEST_CASE("WorkerRpcServer, WorkerRpcClient, and PersistentExchangeSender over T
 		handlers.on_exchange_data = [&](const ExchangeDataRequest &req) {
 			std::lock_guard<std::mutex> lk(rec_mutex);
 			recorded_data.push_back(req);
+			// one frame per result, in the order of the enum
+			return static_cast<ExchangePushResult>(req.producer_partition);
 		};
 		handlers.on_exchange_eos = [&](const ExchangeEosRequest &req) {
 			std::lock_guard<std::mutex> lk(rec_mutex);
@@ -1571,8 +1573,9 @@ TEST_CASE("WorkerRpcServer, WorkerRpcClient, and PersistentExchangeSender over T
 			data_req.partition_id = 0;
 			data_req.producer_partition = seq;
 			data_req.chunk_frame_bytes = {static_cast<data_t>(seq), 0xAA, 0xBB, 0xCC};
-			sender.SendData(ep.canonical, data_req);
+			REQUIRE(sender.SendData(ep.canonical, data_req) == static_cast<ExchangePushResult>(seq));
 		}
+		ExpectThrowsContaining([&]() { (void)DecodeExchangePushResult({3}); }, "INVALID_PUSH_RESULT");
 		sender.SendEos(ep.canonical, ExchangeEosRequest {"q-1", 10, 0, 0});
 		sender.SendError(ep.canonical, ExchangeErrorRequest {"q-1", 10, 0, "downstream abort"});
 
@@ -2726,6 +2729,7 @@ TEST_CASE("WorkerConnectionPool socket reuse, stale retry, and WorkerRpcServer d
 		};
 		handlers.on_exchange_data = [&](const ExchangeDataRequest &) {
 			data_count.fetch_add(1, std::memory_order_relaxed);
+			return ExchangePushResult::ACCEPTED;
 		};
 		handlers.on_exchange_eos = [&](const ExchangeEosRequest &) {
 			eos_count.fetch_add(1, std::memory_order_relaxed);
@@ -5003,7 +5007,7 @@ TEST_CASE("Worker drain handoff, IsPeerAlive pool eviction, retry race, AcceptLo
 			DataChunkFrameHeader initial_hdr;
 			REQUIRE(ch.PopChunkAsync(Allocator::DefaultAllocator(), initial_out, initial_hdr, consumer_int) ==
 			        PopStatus::BLOCKED);
-			REQUIRE(ch.PushFrameBlocking(0, frame, 5000));
+			REQUIRE(ch.PushFrameBlocking(0, frame, 5000) == ExchangePushResult::ACCEPTED);
 			REQUIRE(reentrant_task->reschedule_count.load(std::memory_order_acquire) == 1);
 			REQUIRE(cb_pop_status == PopStatus::CHUNK);
 			REQUIRE(popped_in_cb.size() == 4);
@@ -5017,14 +5021,14 @@ TEST_CASE("Worker drain handoff, IsPeerAlive pool eviction, retry race, AcceptLo
 			std::atomic<idx_t> pushed {0};
 			auto p0 = std::async(std::launch::async, [&]() {
 				for (idx_t i = 0; i < PER_PRODUCER; i++) {
-					REQUIRE(ch.PushFrameBlocking(0, frame, 5000));
+					REQUIRE(ch.PushFrameBlocking(0, frame, 5000) == ExchangePushResult::ACCEPTED);
 					pushed.fetch_add(1, std::memory_order_relaxed);
 				}
 				ch.MarkProducerEos(0);
 			});
 			auto p1 = std::async(std::launch::async, [&]() {
 				for (idx_t i = 0; i < PER_PRODUCER; i++) {
-					REQUIRE(ch.PushFrameBlocking(1, frame, 5000));
+					REQUIRE(ch.PushFrameBlocking(1, frame, 5000) == ExchangePushResult::ACCEPTED);
 					pushed.fetch_add(1, std::memory_order_relaxed);
 				}
 				ch.MarkProducerEos(1);
@@ -5061,7 +5065,7 @@ TEST_CASE("Worker drain handoff, IsPeerAlive pool eviction, retry race, AcceptLo
 			vector<data_t> huge_frame(2ULL * 1024ULL * 1024ULL, 0);
 			REQUIRE_THROWS_AS(oom_ch.PushFrameBlocking(0, std::move(huge_frame), 5000), OutOfMemoryException);
 			// Small frame still succeeds immediately afterward (proving pending_push_bytes was rolled back to 0).
-			REQUIRE(oom_ch.PushFrameBlocking(0, frame, 5000));
+			REQUIRE(oom_ch.PushFrameBlocking(0, frame, 5000) == ExchangePushResult::ACCEPTED);
 		}
 	}
 

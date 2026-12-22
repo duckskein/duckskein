@@ -187,6 +187,15 @@ struct StartStageResponse {
 	vector<WrittenFileWire> written_files;
 };
 
+// Answer of the receiving side to one data frame. A failed exchange is reported as an RPC error instead.
+enum class ExchangePushResult : uint8_t {
+	ACCEPTED = 0,
+	// No credit became available in time; the producer sends the same frame again.
+	NO_CREDIT = 1,
+	// The consumer needs no more chunks; the producer stops sending to it without an error.
+	CONSUMER_FINISHED = 2
+};
+
 struct ExchangeDataRequest {
 	string query_id;
 	uint32_t exchange_id = 0;
@@ -248,6 +257,8 @@ StartStageResponse DecodeStartStageResponse(const vector<data_t> &bytes);
 
 vector<data_t> EncodeExchangeDataRequest(const ExchangeDataRequest &req);
 ExchangeDataRequest DecodeExchangeDataRequest(const vector<data_t> &bytes);
+vector<data_t> EncodeExchangePushResult(ExchangePushResult result);
+ExchangePushResult DecodeExchangePushResult(const vector<data_t> &bytes);
 vector<data_t> EncodeExchangeEosRequest(const ExchangeEosRequest &req);
 ExchangeEosRequest DecodeExchangeEosRequest(const vector<data_t> &bytes);
 vector<data_t> EncodeExchangeErrorRequest(const ExchangeErrorRequest &req);
@@ -277,7 +288,7 @@ struct WorkerRpcHandlers {
 	std::function<WorkerProbeResult(const HelloRequest &)> on_hello;
 	std::function<void(const PrepareExchangeRequest &)> on_prepare_exchange;
 	std::function<StartStageResponse(const StartStageRequest &)> on_start_stage;
-	std::function<void(const ExchangeDataRequest &)> on_exchange_data;
+	std::function<ExchangePushResult(const ExchangeDataRequest &)> on_exchange_data;
 	std::function<void(const ExchangeEosRequest &)> on_exchange_eos;
 	std::function<void(const ExchangeErrorRequest &)> on_exchange_error;
 	std::function<void(const CancelQueryRequest &)> on_cancel_query;
@@ -350,7 +361,7 @@ public:
 	PersistentExchangeSender(const PersistentExchangeSender &) = delete;
 	PersistentExchangeSender &operator=(const PersistentExchangeSender &) = delete;
 
-	void SendData(const string &endpoint, const ExchangeDataRequest &req);
+	ExchangePushResult SendData(const string &endpoint, const ExchangeDataRequest &req);
 	void SendEos(const string &endpoint, const ExchangeEosRequest &req);
 	void SendError(const string &endpoint, const ExchangeErrorRequest &req);
 	void CloseAll();
@@ -362,8 +373,8 @@ private:
 		bool from_pool = false;
 	};
 
-	void SendPooledExchangeRpc(const string &endpoint, RpcMessageType req_type, RpcMessageType expected_resp_type,
-	                           const vector<data_t> &payload, bool allow_recv_retry);
+	RpcFrame SendPooledExchangeRpc(const string &endpoint, RpcMessageType req_type, RpcMessageType expected_resp_type,
+	                               const vector<data_t> &payload, bool allow_recv_retry);
 
 	GlobalWorkerSettings settings;
 	uint32_t timeout_ms;

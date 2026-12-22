@@ -1034,6 +1034,23 @@ ExchangeDataRequest DecodeExchangeDataRequest(const vector<data_t> &bytes) {
 	return req;
 }
 
+vector<data_t> EncodeExchangePushResult(ExchangePushResult result) {
+	WireWriter w;
+	w.WriteU8(static_cast<uint8_t>(result));
+	return w.Take();
+}
+
+ExchangePushResult DecodeExchangePushResult(const vector<data_t> &bytes) {
+	WireReader r(bytes);
+	const uint8_t result = r.ReadU8();
+	r.ExpectEnd();
+	if (result > static_cast<uint8_t>(ExchangePushResult::CONSUMER_FINISHED)) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "INVALID_PUSH_RESULT",
+		                    StringUtil::Format("unknown exchange push result %u", static_cast<uint32_t>(result)));
+	}
+	return static_cast<ExchangePushResult>(result);
+}
+
 vector<data_t> EncodeExchangeEosRequest(const ExchangeEosRequest &req) {
 	WireWriter w;
 	w.WriteString(req.query_id);
@@ -1500,8 +1517,9 @@ void WorkerRpcServer::DispatchFrame(TcpStream &stream, const RpcFrame &frame) {
 	case RpcMessageType::EXCHANGE_DATA_REQ: {
 		RequireHandler(static_cast<bool>(handlers.on_exchange_data), "EXCHANGE_DATA");
 		const auto req = DecodeExchangeDataRequest(frame.payload);
-		handlers.on_exchange_data(req);
-		stream.SendRpcFrame(static_cast<uint16_t>(RpcMessageType::EXCHANGE_DATA_RESP), 0, {});
+		const auto result = handlers.on_exchange_data(req);
+		stream.SendRpcFrame(static_cast<uint16_t>(RpcMessageType::EXCHANGE_DATA_RESP), 0,
+		                    EncodeExchangePushResult(result));
 		return;
 	}
 	case RpcMessageType::EXCHANGE_EOS_REQ: {
@@ -1564,9 +1582,9 @@ PersistentExchangeSender::~PersistentExchangeSender() {
 	CloseAll();
 }
 
-void PersistentExchangeSender::SendPooledExchangeRpc(const string &endpoint, RpcMessageType req_type,
-                                                     RpcMessageType expected_resp_type, const vector<data_t> &payload,
-                                                     bool allow_recv_retry) {
+RpcFrame PersistentExchangeSender::SendPooledExchangeRpc(const string &endpoint, RpcMessageType req_type,
+                                                         RpcMessageType expected_resp_type,
+                                                         const vector<data_t> &payload, bool allow_recv_retry) {
 	const auto normalized = ParseAndNormalizeEndpoint(endpoint);
 	auto it = streams.find(normalized.canonical);
 	if (it == streams.end() || !it->second.stream || !it->second.stream->IsOpen()) {
@@ -1599,7 +1617,7 @@ void PersistentExchangeSender::SendPooledExchangeRpc(const string &endpoint, Rpc
 			                        std::to_string(resp_frame.msg_type));
 		}
 		it->second.from_pool = false;
-		return;
+		return resp_frame;
 	} catch (const std::exception &ex) {
 		if (it->second.stream) {
 			it->second.stream->Close();
@@ -1613,24 +1631,20 @@ void PersistentExchangeSender::SendPooledExchangeRpc(const string &endpoint, Rpc
 
 	const uint32_t connect_timeout_ms = WorkerRpcClient::EffectiveConnectTimeoutMs(timeout_ms);
 	auto fresh = TcpClient::Connect(normalized, settings, connect_timeout_ms);
-	try {
-		SendRpcAndExpect(*fresh, req_type, expected_resp_type, payload, timeout_ms);
-	} catch (...) {
-		if (fresh) {
-			fresh->Close();
-		}
-		throw;
-	}
+	auto resp_frame = SendRpcAndExpect(*fresh, req_type, expected_resp_type, payload, timeout_ms);
 	ActiveStreamEntry fresh_entry;
 	fresh_entry.endpoint = normalized;
 	fresh_entry.stream = std::move(fresh);
 	fresh_entry.from_pool = false;
 	streams.insert_or_assign(normalized.canonical, std::move(fresh_entry));
+	return resp_frame;
 }
 
-void PersistentExchangeSender::SendData(const string &endpoint, const ExchangeDataRequest &req) {
-	SendPooledExchangeRpc(endpoint, RpcMessageType::EXCHANGE_DATA_REQ, RpcMessageType::EXCHANGE_DATA_RESP,
-	                      EncodeExchangeDataRequest(req), /*allow_recv_retry=*/false);
+ExchangePushResult PersistentExchangeSender::SendData(const string &endpoint, const ExchangeDataRequest &req) {
+	const auto resp_frame =
+	    SendPooledExchangeRpc(endpoint, RpcMessageType::EXCHANGE_DATA_REQ, RpcMessageType::EXCHANGE_DATA_RESP,
+	                          EncodeExchangeDataRequest(req), /*allow_recv_retry=*/false);
+	return DecodeExchangePushResult(resp_frame.payload);
 }
 
 void PersistentExchangeSender::SendEos(const string &endpoint, const ExchangeEosRequest &req) {

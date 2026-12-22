@@ -1156,6 +1156,19 @@ void CollectStageTableScans(PhysicalOperator &root, vector<PhysicalTableScan *> 
 	});
 }
 
+// Collects the (exchange_id, partition_id) pairs of the streamed exchanges that `root` reads.
+void CollectInputChannels(PhysicalOperator &root, vector<std::pair<uint32_t, uint32_t>> &out_channels) {
+	VisitFragmentOperators(root, [&](PhysicalOperator &node) {
+		if (node.type != PhysicalOperatorType::TABLE_SCAN) {
+			return;
+		}
+		auto *source = dynamic_cast<ExchangeSourceBindData *>(node.Cast<PhysicalTableScan>().bind_data.get());
+		if (source && !source->use_shared_spool) {
+			out_channels.emplace_back(source->exchange_id, source->partition_id);
+		}
+	});
+}
+
 void CollectStageTableScansConst(const PhysicalOperator &root, vector<const PhysicalTableScan *> &out_scans) {
 	VisitFragmentOperatorsConst(root, [&](const PhysicalOperator &node) {
 		if (node.type == PhysicalOperatorType::TABLE_SCAN) {
@@ -1261,7 +1274,7 @@ PhysicalPlanStartMetadata BuildStageMetadata(const string &label, const vector<L
 PhysicalTableScan &CreateExchangeSourceScan(PhysicalPlan &physical_plan, const vector<LogicalType> &types,
                                             idx_t estimated_cardinality, const string &query_id, uint32_t exchange_id,
                                             uint32_t partition_id, uint32_t producer_count, bool use_shared_spool,
-                                            const string &spool_uri) {
+                                            const string &spool_uri, bool ordered = false) {
 	auto bind_data = make_uniq<ExchangeSourceBindData>();
 	bind_data->query_id = query_id;
 	bind_data->exchange_id = exchange_id;
@@ -1271,6 +1284,7 @@ PhysicalTableScan &CreateExchangeSourceScan(PhysicalPlan &physical_plan, const v
 	bind_data->use_shared_spool = use_shared_spool;
 	bind_data->spool_uri = spool_uri;
 	bind_data->producer_count = producer_count;
+	bind_data->ordered = ordered;
 
 	vector<ColumnIndex> column_ids;
 	column_ids.reserve(types.size());
@@ -1280,6 +1294,7 @@ PhysicalTableScan &CreateExchangeSourceScan(PhysicalPlan &physical_plan, const v
 
 	auto fn = CreateExchangeSourceTableFunction();
 	BoundTableFunction bound_fn(fn);
+	bound_fn.order_preservation_type = bind_data->OrderPreservation();
 	auto names_copy = bind_data->column_names;
 	auto types_copy = types;
 	auto returned_types_copy = types;
@@ -1441,7 +1456,7 @@ public:
 	uint32_t EmitStage(PhysicalOperator &stage_root, SubtreeDist stage_dist, StageOutputRoutingKind routing_kind,
 	                   const vector<uint32_t> &hash_key_columns, const vector<uint32_t> &input_exchange_ids,
 	                   const vector<string> &explicit_names = {},
-	                   const vector<PendingScanRuntimeFilter> &pending_scan_filters = {}) {
+	                   const vector<PendingScanRuntimeFilter> &pending_scan_filters = {}, bool ordered = false) {
 		const uint32_t stage_id = static_cast<uint32_t>(stages.size());
 		const uint32_t exchange_id = static_cast<uint32_t>(exchanges.size());
 		// REPLICATED subtrees emit from Worker 0 only so rows are never multiplied by W.
@@ -1502,6 +1517,9 @@ public:
 		stage.input_exchange_ids = input_exchange_ids;
 		stage.metadata =
 		    BuildStageMetadata(StringUtil::Format("duckskein_stage_%u", stage_id), stage_root.types, explicit_names);
+		stage.metadata.collector_mode = ordered && stage_root.AllSourcesSupportBatchIndex()
+		                                    ? PhysicalPlanCollectorMode::DEFAULT_BATCH_ORDERED
+		                                    : PhysicalPlanCollectorMode::DEFAULT_UNORDERED;
 		stage.physical_outline = BuildPhysicalOutline(stage_root);
 		stage.estimated_rows = stage_root.estimated_cardinality;
 
@@ -1566,6 +1584,7 @@ public:
 		ex_desc.names = stage.metadata.names;
 		ex_desc.hash_key_columns = hash_key_columns;
 		ex_desc.use_shared_spool = use_shared_spool;
+		ex_desc.ordered = ordered;
 
 		stages.push_back(std::move(stage));
 		exchanges.push_back(std::move(ex_desc));
@@ -1632,9 +1651,41 @@ public:
 		return exchange_id;
 	}
 
+	// One thread reads such a stage from start to end, so its rows keep their order without batch indexes.
+	static bool HasSequentialSource(const PhysicalOperator &stage_root) {
+		const auto sources = stage_root.GetSources();
+		return sources.size() == 1 && !sources[0].get().ParallelSource();
+	}
+
+	// Returns whether `consumer`, or the result of the query if it is null, must read the rows of `stage_root` in the
+	// order of a local run. DuckDB's own rules decide it: a source of the plan has an order, and nothing on the way to
+	// the consumer drops it. Scans are split into contiguous ranges, so the producers hold that order one after the
+	// other. Sets `order_unavailable` if the stage cannot deliver the order; the query then runs locally.
+	bool MustGatherInOrder(optional_ptr<const PhysicalOperator> consumer, PhysicalOperator &stage_root,
+	                       SubtreeDist stage_dist) {
+		// A parallel sink that emits rows of its own does not care about the order of its input unless it says so.
+		if (consumer && consumer->IsSource() && consumer->ParallelSink() && !consumer->SinkOrderDependent()) {
+			return false;
+		}
+		if (!PhysicalPlanGenerator::PreserveInsertionOrder(context, stage_root)) {
+			return false;
+		}
+		// Every worker reads its ranges of all inputs of a UNION, so no worker holds a contiguous part of the result.
+		bool has_union = false;
+		VisitFragmentOperators(stage_root,
+		                       [&](PhysicalOperator &op) { has_union |= op.type == PhysicalOperatorType::UNION; });
+		if ((has_union && IsPartitioned(stage_dist)) ||
+		    (!stage_root.AllSourcesSupportBatchIndex() && !HasSequentialSource(stage_root))) {
+			order_unavailable = true;
+		}
+		return true;
+	}
+
 	vector<DistributedStageDescriptor> stages;
 	vector<DistributedExchangeDescriptor> exchanges;
 	vector<DistributedRuntimeFilterDescriptor> runtime_filters;
+	// Set if a consumer needs an order that the workers cannot deliver.
+	bool order_unavailable = false;
 
 private:
 	static void AppendExchanges(vector<uint32_t> &dst, const vector<uint32_t> &src) {
@@ -1967,11 +2018,14 @@ private:
 	                            const vector<uint32_t> &child_pending_exchanges,
 	                            const vector<PendingScanRuntimeFilter> &child_pending_scan_filters = {}) {
 		auto &child_op = parent.children[child_idx].get();
+		const bool ordered =
+		    routing_kind == StageOutputRoutingKind::GATHER && MustGatherInOrder(parent, child_op, child_dist);
 		const uint32_t ex_id = EmitStage(child_op, child_dist, routing_kind, hash_keys, child_pending_exchanges, {},
-		                                 child_pending_scan_filters);
+		                                 child_pending_scan_filters, ordered);
 		const uint32_t producer_cnt = exchanges[ex_id].producer_count;
-		auto &ex_scan = CreateExchangeSourceScan(physical_plan, child_op.types, child_op.estimated_cardinality,
-		                                         query_id, ex_id, 0, producer_cnt, use_shared_spool, spool_uri);
+		auto &ex_scan =
+		    CreateExchangeSourceScan(physical_plan, child_op.types, child_op.estimated_cardinality, query_id, ex_id, 0,
+		                             producer_cnt, use_shared_spool, spool_uri, ordered);
 		parent.children[child_idx] = ex_scan;
 		if (parent.type == PhysicalOperatorType::WINDOW) {
 			parent.Cast<PhysicalWindow>().partition_info.partition_columns.clear();
@@ -2402,11 +2456,7 @@ private:
 		bool needs_projection = false;
 
 		for (idx_t i = 0; i < agg.aggregates.size(); i++) {
-			const auto &expr = agg.aggregates[i];
-			if (!expr || expr->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
-				return false;
-			}
-			const auto &aggr = expr->Cast<BoundAggregateExpression>();
+			const auto &aggr = agg.aggregates[i]->Cast<BoundAggregateExpression>();
 			if (aggr.IsDistinct() || aggr.GetOrderBys() != nullptr ||
 			    FunctionBinder::IsSortedAggregate(aggr.Function()) ||
 			    aggr.StateExportMode() != AggregateStateExportMode::NONE) {
@@ -2721,11 +2771,7 @@ private:
 		}
 
 		for (idx_t i = 0; i < orig_aggregates.size(); i++) {
-			const auto &expr = orig_aggregates[i];
-			if (!expr || expr->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
-				return false;
-			}
-			const auto &aggr = expr->Cast<BoundAggregateExpression>();
+			const auto &aggr = orig_aggregates[i]->Cast<BoundAggregateExpression>();
 			if (aggr.IsDistinct() || aggr.GetOrderBys() != nullptr ||
 			    FunctionBinder::IsSortedAggregate(aggr.Function()) ||
 			    aggr.StateExportMode() != AggregateStateExportMode::NONE || !HasOnlyBoundRefChildren(aggr)) {
@@ -3658,7 +3704,8 @@ TableFunction CreateDistributedPlanTableFunction() {
 	fn.filter_prune = false;
 	fn.sampling_pushdown = false;
 	fn.late_materialization = false;
-	fn.order_preservation_type = OrderPreservationType::NO_ORDER;
+	// The rows come in the order that the distributed plan defines.
+	fn.order_preservation_type = OrderPreservationType::FIXED_ORDER;
 	fn.global_initialization = TableFunctionInitialization::INITIALIZE_ON_EXECUTE;
 	return fn;
 }
@@ -4231,7 +4278,8 @@ public:
 					out_coordinator_gather_exchanges->push_back(ex.exchange_id);
 				}
 				hub->PrepareChannel(plan.query_id, ex.exchange_id, 0, ex.producer_count,
-				                    plan.frozen_settings.exchange_credit_bytes, &BufferManager::GetBufferManager(db));
+				                    plan.frozen_settings.exchange_credit_bytes, &BufferManager::GetBufferManager(db),
+				                    ex.ordered);
 			} else {
 				for (uint32_t p = 0; p < ex.consumer_count; p++) {
 					PrepareExchangeRequest prep;
@@ -5494,9 +5542,13 @@ unique_ptr<DistributedQueryPlan> PhysicalPlanFragmenter::Fragment(ClientContext 
 	plan->use_shared_spool = use_shared_spool;
 
 	if (root_res.dist != SubtreeDist::LOCAL_ONLY && IsCodecSupportedSubtree(effective_root)) {
+		const bool ordered = ctx.MustGatherInOrder(nullptr, effective_root, root_res.dist);
+		if (ctx.order_unavailable) {
+			return nullptr;
+		}
 		const uint32_t gather_ex =
 		    ctx.EmitStage(effective_root, root_res.dist, StageOutputRoutingKind::GATHER, {},
-		                  root_res.pending_input_exchanges, plan->output_names, root_res.pending_scan_filters);
+		                  root_res.pending_input_exchanges, plan->output_names, root_res.pending_scan_filters, ordered);
 		plan->has_coordinator_root_plan = false;
 		plan->root_gather_exchange_id = gather_ex;
 		plan->stages = std::move(ctx.stages);
@@ -5506,7 +5558,7 @@ unique_ptr<DistributedQueryPlan> PhysicalPlanFragmenter::Fragment(ClientContext 
 		return plan;
 	}
 
-	if (ctx.stages.empty() || !IsCodecSupportedSubtree(effective_root)) {
+	if (ctx.stages.empty() || ctx.order_unavailable || !IsCodecSupportedSubtree(effective_root)) {
 		return nullptr;
 	}
 
@@ -6007,6 +6059,15 @@ StartStageResponse DistributedQueryCoordinator::ExecuteStageTaskOnWorker(Databas
 			                    "Query '" + request.query_id + "' was cancelled before physical plan start");
 		}
 
+		// The stage may end before it has read all its inputs, for example if the build side of a join is empty. Its
+		// producers would then wait for credit forever, so they are told that it needs no more chunks.
+		vector<std::pair<uint32_t, uint32_t>> input_channels;
+		ScopeExit finish_inputs([&]() {
+			for (const auto &input : input_channels) {
+				hub->FinishConsumer(request.query_id, input.first, input.second);
+			}
+		});
+
 		PhysicalPlanStartRequest start_req;
 		start_req.metadata = envelope.plan_metadata;
 		start_req.retain_result = false;
@@ -6014,8 +6075,11 @@ StartStageResponse DistributedQueryCoordinator::ExecuteStageTaskOnWorker(Databas
 			const string mode_str = force_sat ? "FORCE_SATURATION" : "RESPECT_PARALLELISM";
 			ctx.config.user_settings.SetUserSetting(PipelineDependencyModeSetting::SettingIndex, Value(mode_str));
 		};
-		start_req.plan_factory = [&envelope, &active_probe_filters](ClientContext &ctx) {
+		start_req.plan_factory = [&envelope, &active_probe_filters, &input_channels](ClientContext &ctx) {
 			auto restored = PlanEnvelopeCodec::RestoreAndVerifyPhysicalPlan(ctx, envelope);
+			if (restored) {
+				CollectInputChannels(restored->Root(), input_channels);
+			}
 			if (restored && !active_probe_filters.empty()) {
 				vector<PhysicalTableScan *> scans;
 				CollectStageTableScans(restored->Root(), scans);
@@ -6209,7 +6273,12 @@ StartStageResponse DistributedQueryCoordinator::ExecuteStageTaskOnWorker(Databas
 			const uint32_t num_targets = static_cast<uint32_t>(routing.target_endpoints.size());
 			PersistentExchangeSender sender(worker_settings);
 			vector<uint64_t> seq_nos(num_targets, 0);
+			vector<bool> target_finished(num_targets, false);
+			uint32_t open_targets = num_targets;
 			auto send_direct_frame = [&](uint32_t target_idx, uint32_t part_id, const DataChunk &c) {
+				if (target_finished[target_idx]) {
+					return;
+				}
 				auto frame = DataChunkWireCodec::EncodeChunk(c, routing.exchange_id, part_id, seq_nos[target_idx]++,
 				                                             optional_idx(), routing.compress_chunks);
 				bytes_sent += frame.size();
@@ -6219,10 +6288,26 @@ StartStageResponse DistributedQueryCoordinator::ExecuteStageTaskOnWorker(Databas
 				data_req.partition_id = part_id;
 				data_req.producer_partition = routing.producer_partition;
 				data_req.chunk_frame_bytes = std::move(frame);
-				sender.SendData(routing.target_endpoints[target_idx], data_req);
+				auto result = ExchangePushResult::NO_CREDIT;
+				while (result == ExchangePushResult::NO_CREDIT) {
+					check_stage_deadline();
+					if (worker_ctx.IsInterrupted()) {
+						throw InterruptException();
+					}
+					result = sender.SendData(routing.target_endpoints[target_idx], data_req);
+				}
+				if (result == ExchangePushResult::CONSUMER_FINISHED) {
+					target_finished[target_idx] = true;
+					open_targets--;
+				}
 			};
 
-			while (auto chunk = result_stream.Fetch()) {
+			// Runtime filters cover all rows of the stage, so a stage that builds them runs to its end.
+			while (open_targets > 0 || !active_build_filters.empty()) {
+				auto chunk = result_stream.Fetch();
+				if (!chunk) {
+					break;
+				}
 				if (!apply_stage_filters(chunk)) {
 					continue;
 				}
@@ -6248,6 +6333,9 @@ StartStageResponse DistributedQueryCoordinator::ExecuteStageTaskOnWorker(Databas
 			}
 
 			for (uint32_t p = 0; p < num_targets; p++) {
+				if (target_finished[p]) {
+					continue;
+				}
 				ExchangeEosRequest eos_req;
 				eos_req.query_id = request.query_id;
 				eos_req.exchange_id = routing.exchange_id;
@@ -6459,7 +6547,8 @@ WorkerRpcHandlers DistributedQueryCoordinator::BuildWorkerRpcHandlers(DatabaseIn
 	handlers.on_exchange_data = [lock_live_db](const ExchangeDataRequest &req) {
 		auto db_strong = lock_live_db();
 		auto hub = QueryExchangeHub::Get(*db_strong);
-		hub->PushFrame(req.query_id, req.exchange_id, req.partition_id, req.producer_partition, req.chunk_frame_bytes);
+		return hub->PushFrame(req.query_id, req.exchange_id, req.partition_id, req.producer_partition,
+		                      req.chunk_frame_bytes);
 	};
 	handlers.on_exchange_eos = [lock_live_db](const ExchangeEosRequest &req) {
 		auto db_strong = lock_live_db();

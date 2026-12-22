@@ -104,6 +104,8 @@ struct DistributedExchangeDescriptor {
 	vector<string> names;
 	vector<uint32_t> hash_key_columns;
 	bool use_shared_spool = false;
+	// GATHER only: delivers the rows of the producers one after the other, in the order of a local run.
+	bool ordered = false;
 };
 
 // Complete sealed distributed execution plan ready for dispatch across W Workers over TCP/mTLS or SHARED_SPOOL.

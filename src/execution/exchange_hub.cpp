@@ -21,6 +21,7 @@
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/table_filter_set.hpp"
+#include "duckskein/common/wire_utils.hpp"
 #include "duckskein/error.hpp"
 #include "utf8proc_wrapper.hpp"
 
@@ -123,9 +124,10 @@ void SerializeExchangeSourceBindData(Serializer &serializer, const optional_ptr<
 	serializer.WriteProperty(105, "use_shared_spool", bind_data.use_shared_spool);
 	serializer.WriteProperty(106, "spool_uri", bind_data.spool_uri);
 	serializer.WriteProperty(107, "producer_count", bind_data.producer_count);
+	serializer.WriteProperty(108, "ordered", bind_data.ordered);
 }
 
-unique_ptr<FunctionData> DeserializeExchangeSourceBindData(Deserializer &deserializer, BoundTableFunction &) {
+unique_ptr<FunctionData> DeserializeExchangeSourceBindData(Deserializer &deserializer, BoundTableFunction &function) {
 	auto result = make_uniq<ExchangeSourceBindData>();
 	result->query_id = deserializer.ReadProperty<string>(100, "query_id");
 	result->exchange_id = deserializer.ReadProperty<uint32_t>(101, "exchange_id");
@@ -135,6 +137,8 @@ unique_ptr<FunctionData> DeserializeExchangeSourceBindData(Deserializer &deseria
 	result->use_shared_spool = deserializer.ReadProperty<bool>(105, "use_shared_spool");
 	result->spool_uri = deserializer.ReadProperty<string>(106, "spool_uri");
 	result->producer_count = deserializer.ReadProperty<uint32_t>(107, "producer_count");
+	result->ordered = deserializer.ReadProperty<bool>(108, "ordered");
+	function.order_preservation_type = result->OrderPreservation();
 
 	if (result->query_id.empty()) {
 		throw SerializationException("duckskein_exchange_source deserialized empty query_id");
@@ -791,100 +795,132 @@ std::size_t ExchangeKeyHash::operator()(const ExchangeKey &key) const noexcept {
 //===--------------------------------------------------------------------===//
 
 MultiProducerExchangeChannel::MultiProducerExchangeChannel(uint32_t expected_producers_p, uint64_t credit_limit_bytes_p,
-                                                           optional_ptr<BufferManager> buffer_manager_p)
-    : expected_producers(expected_producers_p), channel(credit_limit_bytes_p, buffer_manager_p) {
+                                                           optional_ptr<BufferManager> buffer_manager_p, bool ordered)
+    : expected_producers(expected_producers_p) {
+	const idx_t lane_count = ordered ? MaxValue<idx_t>(1, expected_producers) : 1;
+	lanes.reserve(lane_count);
+	for (idx_t i = 0; i < lane_count; i++) {
+		lanes.push_back(make_uniq<Lane>(credit_limit_bytes_p, buffer_manager_p));
+	}
 	if (expected_producers == 0) {
-		channel.FinishProducer();
+		lanes[0]->channel.FinishProducer();
 	}
 }
 
-bool MultiProducerExchangeChannel::PushFrameBlocking(uint32_t /*producer_partition*/, vector<data_t> frame_bytes,
-                                                     uint32_t timeout_ms, std::function<void()> on_backpressure) {
+void MultiProducerExchangeChannel::ValidateProducer(uint32_t producer_partition) const {
+	if (producer_partition >= expected_producers) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "INVALID_PRODUCER_PARTITION",
+		                    StringUtil::Format("Producer partition %u is out of range for expected_producers=%u",
+		                                       producer_partition, expected_producers));
+	}
+}
+
+uint64_t MultiProducerExchangeChannel::TotalBytesExchanged() const {
+	uint64_t total = 0;
+	for (auto &lane : lanes) {
+		total += lane->channel.TotalBytesExchanged();
+	}
+	return total;
+}
+
+bool MultiProducerExchangeChannel::IsProducerFinished() const {
+	return std::all_of(lanes.begin(), lanes.end(),
+	                   [](const unique_ptr<Lane> &lane) { return lane->channel.IsProducerFinished(); });
+}
+
+ExchangePushResult MultiProducerExchangeChannel::PushFrameBlocking(uint32_t producer_partition,
+                                                                   vector<data_t> frame_bytes, uint32_t timeout_ms,
+                                                                   const std::function<void()> &on_backpressure) {
+	ValidateProducer(producer_partition);
+	auto &lane = *lanes[IsOrdered() ? producer_partition : 0];
+	auto &channel = lane.channel;
 	// Lock ordering invariant: `state_mutex` is strictly outer to `channel.mutex` and is NEVER held while calling
 	// `channel.PushFrame` or `on_backpressure`, preventing lock-order inversions with TaskScheduler or
 	// QueryExchangeHub.
 	const uint64_t frame_size = static_cast<uint64_t>(frame_bytes.size());
 	const uint64_t credit_limit = channel.CreditLimitBytes();
-	if (frame_size > credit_limit) {
-		// Delegate directly so ExchangeChannel checks terminal state or throws CREDIT_VIOLATION.
-		const PushStatus status = channel.PushFrame(std::move(frame_bytes), InterruptState());
-		return status == PushStatus::ACCEPTED;
-	}
-
 	const auto has_credit_or_terminal = [&]() {
-		if (channel.IsFailed() || channel.IsClosed() || channel.IsProducerFinished()) {
+		// No wait helps a frame that exceeds the limit on its own; PushFrame refuses it.
+		if (channel.IsFailed() || channel.IsClosed() || frame_size > credit_limit) {
 			return true;
 		}
-		const uint64_t committed = channel.InFlightBytes() + pending_push_bytes;
+		const uint64_t committed = channel.InFlightBytes() + lane.pending_push_bytes;
 		return committed == 0 || (committed <= credit_limit && frame_size <= credit_limit - committed);
 	};
 
 	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
 	{
 		std::unique_lock<std::mutex> lock(state_mutex);
+		// A failed channel reports its failure below, even to a producer that has finished.
+		if (!channel.IsFailed() && finished_producers.count(producer_partition) > 0) {
+			ThrowDuckSkeinError(
+			    DuckSkeinErrorClass::EXCHANGE_FAILED, "FRAME_AFTER_END_OF_STREAM",
+			    StringUtil::Format("Producer partition %u sent a frame after its end of stream", producer_partition));
+		}
 		if (!has_credit_or_terminal() && on_backpressure) {
 			lock.unlock();
 			on_backpressure();
 			lock.lock();
 		}
-		const bool ready = producer_cv.wait_until(lock, deadline, has_credit_or_terminal);
-		if (!ready || channel.IsFailed() || channel.IsClosed() || channel.IsProducerFinished()) {
-			return false;
+		if (!producer_cv.wait_until(lock, deadline, has_credit_or_terminal)) {
+			return ExchangePushResult::NO_CREDIT;
 		}
 		// Reserve credit across the unlocked PushFrame call so concurrent producers cannot oversubscribe credit.
-		pending_push_bytes += frame_size;
+		lane.pending_push_bytes += frame_size;
 	}
 
-	PushStatus status = PushStatus::FAILED;
-	try {
-		status = channel.PushFrame(std::move(frame_bytes), InterruptState());
-	} catch (...) {
-		{
-			std::lock_guard<std::mutex> lock(state_mutex);
-			pending_push_bytes -= frame_size;
-		}
-		producer_cv.notify_all();
-		throw;
-	}
-
+	PushStatus status;
 	{
-		std::lock_guard<std::mutex> lock(state_mutex);
-		pending_push_bytes -= frame_size;
+		ScopeExit release_pending([&]() {
+			{
+				std::lock_guard<std::mutex> lock(state_mutex);
+				lane.pending_push_bytes -= frame_size;
+			}
+			// Wake producers that may have waited on our transient pending_push_bytes reservation.
+			producer_cv.notify_all();
+		});
+		status = channel.PushFrame(std::move(frame_bytes), InterruptState());
 	}
-	// Wake producers that may have waited on our transient pending_push_bytes reservation.
-	producer_cv.notify_all();
-	if (status == PushStatus::ACCEPTED) {
+	switch (status) {
+	case PushStatus::ACCEPTED:
 		consumer_cv.notify_all();
-		return true;
+		return ExchangePushResult::ACCEPTED;
+	case PushStatus::BLOCKED:
+		return ExchangePushResult::NO_CREDIT;
+	case PushStatus::CLOSED:
+		return ExchangePushResult::CONSUMER_FINISHED;
+	default:
+		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "CHANNEL_FAILED", channel.FailureReason());
 	}
-	return false;
 }
 
 void MultiProducerExchangeChannel::MarkProducerEos(uint32_t producer_partition) {
-	if (producer_partition >= expected_producers) {
-		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "INVALID_PRODUCER_PARTITION",
-		                    StringUtil::Format("Producer partition %u is out of range for expected_producers=%u",
-		                                       producer_partition, expected_producers));
-	}
+	ValidateProducer(producer_partition);
 	bool all_finished = false;
 	{
 		std::lock_guard<std::mutex> lock(state_mutex);
 		finished_producers.insert(producer_partition);
 		all_finished = finished_producers.size() >= static_cast<idx_t>(expected_producers);
 	}
-	if (all_finished) {
-		channel.FinishProducer();
-		// Acquire/release state_mutex around notification to prevent missed CV wakeups.
-		{
-			std::lock_guard<std::mutex> lock(state_mutex);
-		}
-		consumer_cv.notify_all();
-		producer_cv.notify_all();
+	if (IsOrdered()) {
+		lanes[producer_partition]->channel.FinishProducer();
+	} else if (all_finished) {
+		lanes[0]->channel.FinishProducer();
+	} else {
+		return;
 	}
+	// Acquire/release state_mutex around notification to prevent missed CV wakeups.
+	{
+		std::lock_guard<std::mutex> lock(state_mutex);
+	}
+	consumer_cv.notify_all();
+	producer_cv.notify_all();
 }
 
 void MultiProducerExchangeChannel::Fail(const string &reason) {
-	channel.Fail(reason);
+	for (auto &lane : lanes) {
+		lane->channel.Fail(reason);
+	}
 	{
 		std::lock_guard<std::mutex> lock(state_mutex);
 	}
@@ -893,7 +929,9 @@ void MultiProducerExchangeChannel::Fail(const string &reason) {
 }
 
 void MultiProducerExchangeChannel::Close() {
-	channel.Close();
+	for (auto &lane : lanes) {
+		lane->channel.Close();
+	}
 	{
 		std::lock_guard<std::mutex> lock(state_mutex);
 	}
@@ -901,20 +939,33 @@ void MultiProducerExchangeChannel::Close() {
 	consumer_cv.notify_all();
 }
 
+PopStatus MultiProducerExchangeChannel::PopFromLanes(Allocator &allocator, DataChunk &out_chunk,
+                                                     DataChunkFrameHeader &out_header,
+                                                     const InterruptState &consumer_interrupt) {
+	while (true) {
+		const idx_t lane_idx = current_lane.load();
+		// Deserialize into a fresh DataChunk because DataChunk::Deserialize requires an uninitialized chunk.
+		DataChunk decoded;
+		const PopStatus status = lanes[lane_idx]->channel.PopChunk(allocator, decoded, out_header, consumer_interrupt);
+		if (status == PopStatus::CHUNK) {
+			out_chunk.Move(decoded);
+			{
+				std::lock_guard<std::mutex> lock(state_mutex);
+			}
+			producer_cv.notify_all();
+			return status;
+		}
+		if (status != PopStatus::FINISHED || lane_idx + 1 == lanes.size()) {
+			return status;
+		}
+		current_lane.store(lane_idx + 1);
+	}
+}
+
 PopStatus MultiProducerExchangeChannel::PopChunkAsync(Allocator &allocator, DataChunk &out_chunk,
                                                       DataChunkFrameHeader &out_header,
                                                       const InterruptState &consumer_interrupt) {
-	// Deserialize into a fresh DataChunk because DataChunk::Deserialize requires an uninitialized chunk.
-	DataChunk decoded;
-	const PopStatus status = channel.PopChunk(allocator, decoded, out_header, consumer_interrupt);
-	if (status == PopStatus::CHUNK) {
-		out_chunk.Move(decoded);
-		{
-			std::lock_guard<std::mutex> lock(state_mutex);
-		}
-		producer_cv.notify_all();
-	}
-	return status;
+	return PopFromLanes(allocator, out_chunk, out_header, consumer_interrupt);
 }
 
 PopStatus MultiProducerExchangeChannel::PopChunkBlocking(Allocator &allocator, DataChunk &out_chunk,
@@ -924,25 +975,17 @@ PopStatus MultiProducerExchangeChannel::PopChunkBlocking(Allocator &allocator, D
 		if (context.IsInterrupted()) {
 			throw InterruptException();
 		}
-		DataChunk decoded;
-		const PopStatus status = channel.PopChunk(allocator, decoded, out_header, InterruptState());
-		if (status == PopStatus::CHUNK) {
-			out_chunk.Move(decoded);
-			{
-				std::lock_guard<std::mutex> lock(state_mutex);
-			}
-			producer_cv.notify_all();
-			return PopStatus::CHUNK;
-		}
+		const PopStatus status = PopFromLanes(allocator, out_chunk, out_header, InterruptState());
 		if (status != PopStatus::BLOCKED) {
 			return status;
 		}
 
+		const auto &channel = lanes[current_lane.load()]->channel;
 		std::unique_lock<std::mutex> lock(state_mutex);
 		// Wake immediately on push/EOS/fail/close; periodic 50ms timeout solely re-checks ClientContext::IsInterrupted.
 		consumer_cv.wait_for(lock, std::chrono::milliseconds(50), [&]() {
 			return channel.InFlightBytes() > 0 || channel.IsFailed() || channel.IsClosed() ||
-			       finished_producers.size() >= static_cast<idx_t>(expected_producers) || context.IsInterrupted();
+			       channel.IsProducerFinished() || context.IsInterrupted();
 		});
 	}
 }
@@ -1083,11 +1126,10 @@ shared_ptr<QueryExchangeHub> QueryExchangeHub::Get(ClientContext &context) {
 	return Get(*context.db);
 }
 
-shared_ptr<MultiProducerExchangeChannel> QueryExchangeHub::PrepareChannel(const string &query_id, uint32_t exchange_id,
-                                                                          uint32_t partition_id,
-                                                                          uint32_t expected_producers,
-                                                                          uint64_t credit_limit_bytes,
-                                                                          optional_ptr<BufferManager> buffer_manager) {
+shared_ptr<MultiProducerExchangeChannel>
+QueryExchangeHub::PrepareChannel(const string &query_id, uint32_t exchange_id, uint32_t partition_id,
+                                 uint32_t expected_producers, uint64_t credit_limit_bytes,
+                                 optional_ptr<BufferManager> buffer_manager, bool ordered) {
 	if (query_id.empty()) {
 		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "EMPTY_QUERY_ID",
 		                    "PrepareChannel requires a non-empty query_id");
@@ -1099,7 +1141,7 @@ shared_ptr<MultiProducerExchangeChannel> QueryExchangeHub::PrepareChannel(const 
 		return it->second;
 	}
 	auto channel =
-	    make_shared_ptr<MultiProducerExchangeChannel>(expected_producers, credit_limit_bytes, buffer_manager);
+	    make_shared_ptr<MultiProducerExchangeChannel>(expected_producers, credit_limit_bytes, buffer_manager, ordered);
 	channels.emplace(std::move(key), channel);
 	return channel;
 }
@@ -1112,8 +1154,8 @@ shared_ptr<MultiProducerExchangeChannel> QueryExchangeHub::GetChannel(const stri
 	return it != channels.end() ? it->second : nullptr;
 }
 
-void QueryExchangeHub::PushFrame(const string &query_id, uint32_t exchange_id, uint32_t partition_id,
-                                 uint32_t producer_partition, vector<data_t> frame_bytes) {
+ExchangePushResult QueryExchangeHub::PushFrame(const string &query_id, uint32_t exchange_id, uint32_t partition_id,
+                                               uint32_t producer_partition, vector<data_t> frame_bytes) {
 	auto channel = GetChannel(query_id, exchange_id, partition_id);
 	if (!channel) {
 		ThrowDuckSkeinError(
@@ -1121,15 +1163,14 @@ void QueryExchangeHub::PushFrame(const string &query_id, uint32_t exchange_id, u
 		    StringUtil::Format("Exchange channel (%s, ex=%u, part=%u) was not prepared or was cleaned up", query_id,
 		                       exchange_id, partition_id));
 	}
-	const bool accepted = channel->PushFrameBlocking(producer_partition, std::move(frame_bytes), 30000,
-	                                                 [this, &query_id]() { NotifyExchangeBackpressure(query_id); });
-	if (!accepted) {
-		const char *sub_code = (channel->IsFailed() || channel->IsClosed() || channel->IsProducerFinished())
-		                           ? "CHANNEL_CLOSED_OR_FAILED"
-		                           : "CREDIT_BACKPRESSURE_TIMEOUT";
-		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, sub_code,
-		                    StringUtil::Format("Failed to push frame into exchange channel (%s, ex=%u, part=%u)",
-		                                       query_id, exchange_id, partition_id));
+	return channel->PushFrameBlocking(producer_partition, std::move(frame_bytes), PUSH_CREDIT_WAIT_MS,
+	                                  [this, &query_id]() { NotifyExchangeBackpressure(query_id); });
+}
+
+void QueryExchangeHub::FinishConsumer(const string &query_id, uint32_t exchange_id, uint32_t partition_id) {
+	auto channel = GetChannel(query_id, exchange_id, partition_id);
+	if (channel) {
+		channel->Close();
 	}
 }
 
@@ -1426,6 +1467,7 @@ unique_ptr<FunctionData> ExchangeSourceBindData::Copy() const {
 	copy->use_shared_spool = use_shared_spool;
 	copy->spool_uri = spool_uri;
 	copy->producer_count = producer_count;
+	copy->ordered = ordered;
 	return std::move(copy);
 }
 
@@ -1437,7 +1479,7 @@ bool ExchangeSourceBindData::Equals(const FunctionData &other_p) const {
 	return query_id == other->query_id && exchange_id == other->exchange_id && partition_id == other->partition_id &&
 	       column_names == other->column_names && column_types == other->column_types &&
 	       use_shared_spool == other->use_shared_spool && spool_uri == other->spool_uri &&
-	       producer_count == other->producer_count;
+	       producer_count == other->producer_count && ordered == other->ordered;
 }
 
 TableFunction CreateExchangeSourceTableFunction() {

@@ -112,6 +112,33 @@ class ResultOrder(ArtifactTest):
         inversions = sum(a > b for a, b in zip(keys, keys[1:]))
         self.assertEqual(inversions, 0)
 
+    def test_limit_returns_the_first_rows(self):
+        for sql in (
+            f"SELECT i FROM {self.rows} LIMIT 5;",
+            f"SELECT i FROM {self.rows} WHERE i % 7 = 3 LIMIT 5 OFFSET 2;",
+        ):
+            with self.subTest(sql=sql):
+                self.assert_distributed(sql)
+                self.assert_same_as_local(sql)
+
+
+class EmptyBuildPartition(ArtifactTest):
+    """A join with one distinct build key leaves the build side of most partitions empty.
+
+    Such a partition ends at once, while the producers of its probe side still hold more rows than it has credit for.
+    """
+
+    @classmethod
+    def write_data(cls):
+        # DOUBLE keys get no runtime filter, so all probe rows are sent.
+        cls.probe = cls.write_files("probe", "i::DOUBLE AS k, repeat('x', 100) || i AS pad", rows=500_000)
+        cls.build = cls.write_files("build", "7::DOUBLE AS k, i AS w", rows=20_000)
+
+    def test_join_with_one_build_key(self):
+        sql = f"SELECT count(*), min(pad), max(w) FROM {self.probe} p JOIN {self.build} b ON p.k = b.k;"
+        self.assert_distributed(sql)
+        self.assert_same_as_local(sql)
+
 
 if __name__ == "__main__":
     os.chdir(Path(__file__).parent)

@@ -53,17 +53,20 @@ struct ExchangeKeyHash {
 
 // Multi-producer Exchange receiver built on ExchangeChannel (Core Seam #6) with credit backpressure,
 // non-blocking InterruptState::Callback wakeups, and synchronous CV fallback.
+//
+// The producers share one queue, whose chunks the consumer gets as they arrive. An ordered channel has one queue with
+// its own credit per producer and delivers all chunks of producer k before those of producer k + 1. Producers do not
+// share credit there, because the later ones would use it up while the consumer waits for the first.
 class MultiProducerExchangeChannel {
 public:
 	MultiProducerExchangeChannel(uint32_t expected_producers_p, uint64_t credit_limit_bytes_p,
-	                             optional_ptr<BufferManager> buffer_manager_p = nullptr);
+	                             optional_ptr<BufferManager> buffer_manager_p = nullptr, bool ordered = false);
 
-	// Pushes one framed DataChunk into the channel, waiting cleanly on credit availability if full.
+	// Pushes one framed DataChunk into the channel and waits up to `timeout_ms` for credit if it is full.
 	// When `on_backpressure` is provided and the channel lacks immediate credit, invokes `on_backpressure`
 	// outside `state_mutex` before waiting so callers can wake pre-start Runtime Filter waits fail-open.
-	// Returns false if the channel was closed, failed, or producer-finished before acceptance.
-	bool PushFrameBlocking(uint32_t producer_partition, vector<data_t> frame_bytes, uint32_t timeout_ms = 30000,
-	                       std::function<void()> on_backpressure = nullptr);
+	ExchangePushResult PushFrameBlocking(uint32_t producer_partition, vector<data_t> frame_bytes, uint32_t timeout_ms,
+	                                     const std::function<void()> &on_backpressure = nullptr);
 
 	// Records end-of-stream from one upstream producer partition (idempotent). Transitions channel to
 	// finished once all expected producers have reported EOS.
@@ -72,7 +75,7 @@ public:
 	// Transitions channel to FAILED, drops queued bytes, and wakes all blocked producers and consumers.
 	void Fail(const string &reason);
 
-	// Closes channel cleanly and wakes all blocked producers and consumers.
+	// Records that the consumer needs no more chunks and wakes all blocked producers, which then stop without an error.
 	void Close();
 
 	// Non-blocking consumer pop integrating directly with DuckDB's BLOCKED scheduler + InterruptState::Callback.
@@ -86,29 +89,45 @@ public:
 	uint32_t ExpectedProducers() const {
 		return expected_producers;
 	}
-	uint64_t TotalBytesExchanged() const {
-		return channel.TotalBytesExchanged();
-	}
+	uint64_t TotalBytesExchanged() const;
+	// Fail and Close reach every lane, so any lane tells the state of the channel.
 	bool IsFailed() const {
-		return channel.IsFailed();
+		return lanes[0]->channel.IsFailed();
 	}
 	bool IsClosed() const {
-		return channel.IsClosed();
+		return lanes[0]->channel.IsClosed();
 	}
-	bool IsProducerFinished() const {
-		return channel.IsProducerFinished();
+	bool IsProducerFinished() const;
+
+private:
+	struct Lane {
+		Lane(uint64_t credit_limit_bytes, optional_ptr<BufferManager> buffer_manager)
+		    : channel(credit_limit_bytes, buffer_manager) {
+		}
+
+		ExchangeChannel channel;
+		// Credit reserved by producers currently executing channel.PushFrame outside state_mutex.
+		uint64_t pending_push_bytes = 0;
+	};
+
+	bool IsOrdered() const {
+		return lanes.size() > 1;
 	}
+	void ValidateProducer(uint32_t producer_partition) const;
+	// Pops from the current lane and moves on to the next one when it is drained. Only one consumer thread may call it.
+	PopStatus PopFromLanes(Allocator &allocator, DataChunk &out_chunk, DataChunkFrameHeader &out_header,
+	                       const InterruptState &consumer_interrupt);
 
 private:
 	const uint32_t expected_producers;
-	ExchangeChannel channel;
+	// One lane for all producers, or one per producer if the channel is ordered.
+	vector<unique_ptr<Lane>> lanes;
+	atomic<idx_t> current_lane {0};
 
 	mutable std::mutex state_mutex;
 	std::condition_variable producer_cv;
 	std::condition_variable consumer_cv;
 	unordered_set<uint32_t> finished_producers;
-	// Credit reserved by producers currently executing channel.PushFrame outside state_mutex.
-	uint64_t pending_push_bytes = 0;
 };
 
 // Published immutable distributed Runtime Filter stored per (query_id, filter_id) on a Worker.
@@ -171,18 +190,25 @@ public:
 	shared_ptr<MultiProducerExchangeChannel> PrepareChannel(const string &query_id, uint32_t exchange_id,
 	                                                        uint32_t partition_id, uint32_t expected_producers,
 	                                                        uint64_t credit_limit_bytes,
-	                                                        optional_ptr<BufferManager> buffer_manager = nullptr);
+	                                                        optional_ptr<BufferManager> buffer_manager = nullptr,
+	                                                        bool ordered = false);
 
 	// Returns an existing channel, or nullptr if not yet prepared.
 	shared_ptr<MultiProducerExchangeChannel> GetChannel(const string &query_id, uint32_t exchange_id,
 	                                                    uint32_t partition_id) const;
 
+	// A push waits this long for credit before the producer gets NO_CREDIT and sends the frame again. The wait must
+	// stay below the RPC timeout of the producer, which takes a longer silence for a lost peer.
+	static constexpr uint32_t PUSH_CREDIT_WAIT_MS = 5000;
+
 	// Routes incoming RPC data/EOS/error messages to the prepared channel.
-	void PushFrame(const string &query_id, uint32_t exchange_id, uint32_t partition_id, uint32_t producer_partition,
-	               vector<data_t> frame_bytes);
+	ExchangePushResult PushFrame(const string &query_id, uint32_t exchange_id, uint32_t partition_id,
+	                             uint32_t producer_partition, vector<data_t> frame_bytes);
 	void MarkProducerEos(const string &query_id, uint32_t exchange_id, uint32_t partition_id,
 	                     uint32_t producer_partition);
 	void FailChannel(const string &query_id, uint32_t exchange_id, uint32_t partition_id, const string &reason);
+	// Tells the producers of a channel that its consumer needs no more chunks.
+	void FinishConsumer(const string &query_id, uint32_t exchange_id, uint32_t partition_id);
 
 	// Publishes a merged Runtime Filter artifact and wakes any waiting probe stages (Design Doc 05).
 	void PublishRuntimeFilter(const PublishRuntimeFilterRequest &req);
@@ -235,6 +261,12 @@ struct ExchangeSourceBindData : public TableFunctionData {
 	bool use_shared_spool = false;
 	string spool_uri;
 	uint32_t producer_count = 1;
+	// The chunks arrive in the order of the rows in a local run, producer after producer.
+	bool ordered = false;
+
+	OrderPreservationType OrderPreservation() const {
+		return ordered ? OrderPreservationType::INSERTION_ORDER : OrderPreservationType::NO_ORDER;
+	}
 
 	unique_ptr<FunctionData> Copy() const override;
 	bool Equals(const FunctionData &other_p) const override;

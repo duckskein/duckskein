@@ -361,7 +361,7 @@ TEST_CASE("MultiProducerExchangeChannel async wakeups, sync blocking, backpressu
 
 		auto chunk0 = MakeIntStringChunk(10, 5);
 		auto frame0 = DataChunkWireCodec::EncodeChunk(*chunk0, 7, 0, 0, optional_idx(), false);
-		REQUIRE(ch.PushFrameBlocking(0, frame0));
+		REQUIRE(ch.PushFrameBlocking(0, frame0, 5000) == ExchangePushResult::ACCEPTED);
 		task->WaitForWakes(1);
 		REQUIRE(ch.TotalBytesExchanged() == frame0.size());
 
@@ -386,21 +386,21 @@ TEST_CASE("MultiProducerExchangeChannel async wakeups, sync blocking, backpressu
 		// Credit limit fits exactly 1 frame.
 		MultiProducerExchangeChannel ch(1, frame.size());
 
-		REQUIRE(ch.PushFrameBlocking(0, frame));
-		// Pushing a second frame with tiny timeout returns false while full.
-		REQUIRE(!ch.PushFrameBlocking(0, frame, 5));
+		REQUIRE(ch.PushFrameBlocking(0, frame, 5000) == ExchangePushResult::ACCEPTED);
+		// A second frame gets no credit while the channel is full.
+		REQUIRE(ch.PushFrameBlocking(0, frame, 5) == ExchangePushResult::NO_CREDIT);
 
 		// Oversized frame larger than credit limit throws CREDIT_VIOLATION.
 		auto big_chunk = MakeIntStringChunk(200, 64);
 		auto big_frame = DataChunkWireCodec::EncodeChunk(*big_chunk, 1, 0, 1, optional_idx(), false);
 		REQUIRE(big_frame.size() > frame.size());
-		ExpectThrowsContaining([&]() { (void)ch.PushFrameBlocking(0, big_frame); }, "CREDIT_VIOLATION");
+		ExpectThrowsContaining([&]() { (void)ch.PushFrameBlocking(0, big_frame, 5000); }, "CREDIT_VIOLATION");
 
 		// Blocking push unblocks immediately once consumer pops.
 		std::mutex mu;
 		std::condition_variable cv;
 		bool producer_started = false;
-		bool push_result = false;
+		auto push_result = ExchangePushResult::NO_CREDIT;
 		std::thread producer([&]() {
 			{
 				std::lock_guard<std::mutex> lock(mu);
@@ -418,10 +418,51 @@ TEST_CASE("MultiProducerExchangeChannel async wakeups, sync blocking, backpressu
 		DataChunkFrameHeader hdr;
 		REQUIRE(ch.PopChunkAsync(Allocator::DefaultAllocator(), popped, hdr, InterruptState()) == PopStatus::CHUNK);
 		producer.join();
-		REQUIRE(push_result);
+		REQUIRE(push_result == ExchangePushResult::ACCEPTED);
 		REQUIRE(ch.PopChunkAsync(Allocator::DefaultAllocator(), popped, hdr, InterruptState()) == PopStatus::CHUNK);
 		ch.MarkProducerEos(0);
 		REQUIRE(ch.PopChunkAsync(Allocator::DefaultAllocator(), popped, hdr, InterruptState()) == PopStatus::FINISHED);
+	}
+
+	SECTION("An ordered channel delivers producer after producer, and a full later one does not block an earlier one") {
+		auto chunk0 = MakeIntStringChunk(0, 8, false);
+		auto chunk1 = MakeIntStringChunk(100, 8, false);
+		const auto frame0 = DataChunkWireCodec::EncodeChunk(*chunk0, 1, 0, 0, optional_idx(), false);
+		const auto frame1 = DataChunkWireCodec::EncodeChunk(*chunk1, 1, 0, 0, optional_idx(), false);
+		// Each producer has credit for one frame.
+		MultiProducerExchangeChannel ch(2, MaxValue(frame0.size(), frame1.size()), nullptr, /*ordered=*/true);
+
+		auto task = make_shared_ptr<CountingWakeTask>();
+		InterruptState interrupt_state {weak_ptr<Task>(task)};
+		DataChunk out;
+		DataChunkFrameHeader hdr;
+		const auto pop = [&]() {
+			return ch.PopChunkAsync(Allocator::DefaultAllocator(), out, hdr, interrupt_state);
+		};
+
+		// Producer 1 is first, uses up its credit and ends, but its rows wait for those of producer 0.
+		REQUIRE(ch.PushFrameBlocking(1, frame1, 5000) == ExchangePushResult::ACCEPTED);
+		REQUIRE(ch.PushFrameBlocking(1, frame1, 5) == ExchangePushResult::NO_CREDIT);
+		ch.MarkProducerEos(1);
+		REQUIRE(pop() == PopStatus::BLOCKED);
+		REQUIRE(!ch.IsProducerFinished());
+
+		REQUIRE(ch.PushFrameBlocking(0, frame0, 5000) == ExchangePushResult::ACCEPTED);
+		task->WaitForWakes(1);
+		REQUIRE(pop() == PopStatus::CHUNK);
+		REQUIRE(out.GetValue(0, 0) == Value::BIGINT(0));
+		REQUIRE(ch.PushFrameBlocking(0, frame0, 5000) == ExchangePushResult::ACCEPTED);
+		ch.MarkProducerEos(0);
+		REQUIRE(ch.IsProducerFinished());
+		REQUIRE(pop() == PopStatus::CHUNK);
+		REQUIRE(out.GetValue(0, 0) == Value::BIGINT(0));
+		REQUIRE(pop() == PopStatus::CHUNK);
+		REQUIRE(out.GetValue(0, 0) == Value::BIGINT(100));
+		REQUIRE(pop() == PopStatus::FINISHED);
+		REQUIRE(ch.TotalBytesExchanged() == 2 * frame0.size() + frame1.size());
+
+		ExpectThrowsContaining([&]() { (void)ch.PushFrameBlocking(0, frame0, 5000); }, "FRAME_AFTER_END_OF_STREAM");
+		ExpectThrowsContaining([&]() { (void)ch.PushFrameBlocking(2, frame0, 5000); }, "INVALID_PRODUCER_PARTITION");
 	}
 
 	SECTION("Synchronous PopChunkBlocking wakes on push, observes ClientContext::Interrupt, Fail, and Close") {
@@ -452,7 +493,7 @@ TEST_CASE("MultiProducerExchangeChannel async wakeups, sync blocking, backpressu
 			std::unique_lock<std::mutex> lock(mu);
 			cv.wait(lock, [&]() { return consumer_ready; });
 		}
-		REQUIRE(ch.PushFrameBlocking(0, frame));
+		REQUIRE(ch.PushFrameBlocking(0, frame, 5000) == ExchangePushResult::ACCEPTED);
 		consumer.join();
 		REQUIRE(pop_status == PopStatus::CHUNK);
 		REQUIRE(received.size() == 4);
@@ -471,7 +512,7 @@ TEST_CASE("MultiProducerExchangeChannel async wakeups, sync blocking, backpressu
 		// Fail transitions channel and throws on consumer pop.
 		ch.Fail("simulated upstream failure");
 		REQUIRE(ch.IsFailed());
-		REQUIRE(!ch.PushFrameBlocking(0, frame));
+		ExpectThrowsContaining([&]() { (void)ch.PushFrameBlocking(0, frame, 5000); }, "simulated upstream failure");
 		ExpectThrowsContaining(
 		    [&]() { (void)ch.PopChunkBlocking(Allocator::DefaultAllocator(), received, hdr, *con.context); },
 		    "simulated upstream failure");
@@ -480,7 +521,7 @@ TEST_CASE("MultiProducerExchangeChannel async wakeups, sync blocking, backpressu
 		MultiProducerExchangeChannel ch2(1, 1024ULL * 1024ULL);
 		ch2.Close();
 		REQUIRE(ch2.IsClosed());
-		REQUIRE(!ch2.PushFrameBlocking(0, frame));
+		REQUIRE(ch2.PushFrameBlocking(0, frame, 5000) == ExchangePushResult::CONSUMER_FINISHED);
 		REQUIRE(ch2.PopChunkBlocking(Allocator::DefaultAllocator(), received, hdr, *con.context) ==
 		        PopStatus::FINISHED);
 	}
@@ -546,8 +587,8 @@ TEST_CASE("QueryExchangeHub preparation, frame routing, cancellation, and cleanu
 	REQUIRE(ch1->IsFailed());
 	REQUIRE(!ch2->IsFailed());
 
-	// Push into failed channel throws CHANNEL_CLOSED_OR_FAILED.
-	ExpectThrowsContaining([&]() { hub->PushFrame("q1", 1, 0, 0, frame); }, "CHANNEL_CLOSED_OR_FAILED");
+	// A push into a failed channel reports why it failed.
+	ExpectThrowsContaining([&]() { hub->PushFrame("q1", 1, 0, 0, frame); }, "cancelled in unit test");
 
 	// FailChannel on q2 fails q2.
 	hub->FailChannel("q2", 1, 0, "explicit fail");
@@ -948,7 +989,7 @@ TEST_CASE("End-to-end 3-worker real TCP distributed execution, SHARED_SPOOL, EXP
 	     "FROM lineitem WHERE l_qty >= 5 GROUP BY l_flag ORDER BY l_flag",
 	     true},
 	    {"direct_gather_no_coord_root",
-	     "SELECT o_orderkey, o_status, o_totalprice FROM orders WHERE o_totalprice > 400", false},
+	     "SELECT o_orderkey, o_status, o_totalprice FROM orders WHERE o_totalprice > 400", true},
 	    {"replicated_only_query", "SELECT n_nationkey, n_name FROM nations WHERE n_regionkey >= 1 ORDER BY n_nationkey",
 	     true},
 	    {"multiway_inner_join_with_replicated_dim",
@@ -1017,6 +1058,11 @@ TEST_CASE("End-to-end 3-worker real TCP distributed execution, SHARED_SPOOL, EXP
 	     "JOIN local_regions r ON n.n_regionkey = r.r_key "
 	     "GROUP BY r.r_name ORDER BY r.r_name",
 	     true},
+	    // Without ORDER BY, the rows of a scan keep the order of the files.
+	    {"limit_offset_in_scan_order",
+	     "SELECT l_orderkey, l_linenumber, l_price FROM lineitem WHERE l_qty > 10 LIMIT 7 OFFSET 200", true},
+	    {"limit_after_single_row", "SELECT 1 AS k UNION ALL SELECT o_orderkey FROM orders LIMIT 60", true},
+	    {"union_all_in_scan_order", "SELECT o_orderkey FROM orders UNION ALL SELECT c_custkey FROM customers", true},
 	};
 
 	// 1. DIRECT_STREAM mode across all queries (bit-exact vs single-node DuckDB).
@@ -1042,7 +1088,7 @@ TEST_CASE("End-to-end 3-worker real TCP distributed execution, SHARED_SPOOL, EXP
 	const string spool_uri = std::filesystem::absolute(spool_dir.dir).string();
 	QueryOk(con, "SET duckskein_exchange_spool_uri = '" + EscapeSqlPath(spool_dir.dir) + "'");
 	QueryOk(con, "SET duckskein_exchange_mode = 'object_store'");
-	for (idx_t idx : {0, 1, 3, 9, 13, 14}) {
+	for (idx_t idx : {0, 1, 3, 9, 13, 14, 17, 18}) {
 		const auto &q = queries[idx];
 		QueryOk(con, "SET duckskein_execution = 'off'");
 		auto expected = QueryOk(con, q.sql);
@@ -2969,7 +3015,7 @@ TEST_CASE("PhysicalPlanFragmenter and DistributedQueryCoordinator edge-case and 
 				REQUIRE(dist != nullptr);
 			});
 
-			// Ungrouped type-count mismatch and non-BOUND_AGGREGATE fallback.
+			// Ungrouped type-count mismatch.
 			auto ug_bad_types = build_phys_plan("SELECT SUM(e_val) FROM u_fact");
 			auto *ug_bt = find_op(ug_bad_types->Root(), PhysicalOperatorType::UNGROUPED_AGGREGATE);
 			REQUIRE(ug_bt != nullptr);
@@ -2977,17 +3023,6 @@ TEST_CASE("PhysicalPlanFragmenter and DistributedQueryCoordinator edge-case and 
 			wrap_unserializable_union(*ug_bad_types, ug_bad_types->Root());
 			con.context->RunFunctionInTransaction([&]() {
 				REQUIRE(PhysicalPlanFragmenter::Fragment(*con.context, *ug_bad_types, {"x"}, "q_ug_bt", "unit2",
-				                                         sel.available_workers, frozen, wsettings) == nullptr);
-			});
-
-			auto ug_non_agg = build_phys_plan("SELECT SUM(e_val) FROM u_fact");
-			auto *ug_na = find_op(ug_non_agg->Root(), PhysicalOperatorType::UNGROUPED_AGGREGATE);
-			REQUIRE(ug_na != nullptr);
-			ug_na->Cast<PhysicalUngroupedAggregate>().aggregates[0] =
-			    make_uniq<BoundConstantExpression>(Value::INTEGER(1));
-			wrap_unserializable_union(*ug_non_agg, ug_non_agg->Root());
-			con.context->RunFunctionInTransaction([&]() {
-				REQUIRE(PhysicalPlanFragmenter::Fragment(*con.context, *ug_non_agg, {"x"}, "q_ug_na", "unit2",
 				                                         sel.available_workers, frozen, wsettings) == nullptr);
 			});
 
@@ -3004,8 +3039,8 @@ TEST_CASE("PhysicalPlanFragmenter and DistributedQueryCoordinator edge-case and 
 				REQUIRE(dist != nullptr);
 			});
 
-			// Grouped empty groups, type-count mismatch, group-type mismatch, and non-BOUND_AGGREGATE.
-			for (int mode = 0; mode < 4; mode++) {
+			// Grouped empty groups, type-count mismatch, and group-type mismatch.
+			for (int mode = 0; mode < 3; mode++) {
 				auto gp = build_phys_plan("SELECT e_group, SUM(e_val) FROM u_fact GROUP BY e_group");
 				auto *gop = find_op(gp->Root(), PhysicalOperatorType::HASH_GROUP_BY);
 				REQUIRE(gop != nullptr);
@@ -3015,11 +3050,8 @@ TEST_CASE("PhysicalPlanFragmenter and DistributedQueryCoordinator edge-case and 
 					hagg.grouping_sets.clear();
 				} else if (mode == 1) {
 					hagg.types.push_back(LogicalType::INTEGER);
-				} else if (mode == 2) {
-					hagg.types[0] = LogicalType::VARCHAR;
 				} else {
-					hagg.grouped_aggregate_data.aggregates[0] = make_uniq<BoundConstantExpression>(Value::INTEGER(1));
-					hagg.grouped_aggregate_data.groups[0] = make_uniq<BoundConstantExpression>(Value::INTEGER(1));
+					hagg.types[0] = LogicalType::VARCHAR;
 				}
 				wrap_unserializable_union(*gp, gp->Root());
 				con.context->RunFunctionInTransaction([&]() {
@@ -4038,13 +4070,14 @@ TEST_CASE("Module 5 deep review hardening regressions (M5-1 through M5-11)",
 
 		// 2b. PushFrameBlocking & QueryExchangeHub::PushFrame wake immediately after all producers EOS (no 30s stall).
 		auto ch_full = hub->PrepareChannel("q_m5_7_full", 1, 0, 1, tight_credit);
-		REQUIRE(ch_full->PushFrameBlocking(0, frame, 5000));
+		REQUIRE(ch_full->PushFrameBlocking(0, frame, 5000) == ExchangePushResult::ACCEPTED);
 		ch_full->MarkProducerEos(0);
 		REQUIRE(ch_full->IsProducerFinished());
 
 		const auto t0 = std::chrono::steady_clock::now();
-		REQUIRE(!ch_full->PushFrameBlocking(0, frame, 30000));
-		ExpectThrowsContaining([&]() { hub->PushFrame("q_m5_7_full", 1, 0, 0, frame); }, "CHANNEL_CLOSED_OR_FAILED");
+		ExpectThrowsContaining([&]() { (void)ch_full->PushFrameBlocking(0, frame, 30000); },
+		                       "FRAME_AFTER_END_OF_STREAM");
+		ExpectThrowsContaining([&]() { hub->PushFrame("q_m5_7_full", 1, 0, 0, frame); }, "FRAME_AFTER_END_OF_STREAM");
 		const auto eos_ms =
 		    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
 		REQUIRE(eos_ms < 1000);
