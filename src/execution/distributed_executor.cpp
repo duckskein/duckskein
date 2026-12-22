@@ -91,7 +91,6 @@
 #include "duckskein/network/tcp_transport.hpp"
 #include "duckskein/network/worker_rpc.hpp"
 #include "duckskein/optimizer/distributed_optimizer.hpp"
-#include "duckskein/optimizer/hypergraph_join_order.hpp"
 #include "duckskein/plan_ir/plan_envelope.hpp"
 #include "duckskein/provider/parallel_writer.hpp"
 #include "duckskein/provider/scan_files.hpp"
@@ -6694,30 +6693,6 @@ void RegisterDistributedExecution(ExtensionLoader &loader) {
 	OptimizerExtension opt_ext;
 	opt_ext.optimize_function = DuckSkeinOptimizeFunction;
 	OptimizerExtension::Register(DBConfig::GetConfig(db), std::move(opt_ext));
-
-	// Wire live Distributed Property-Aware DPhyp Join Hypergraph optimizer into Core Seam #8.
-	CoreSeam8HookOptions dphyp_options;
-	dphyp_options.worker_count_provider = [](ClientContext &ctx) -> uint64_t {
-		try {
-			const auto frozen = ReadFrozenQuerySettings(ctx);
-			if (frozen.execution == ExecutionMode::OFF) {
-				return 0;
-			}
-			const auto wsettings = ReadGlobalWorkerSettings(ctx);
-			auto db_state = GetDatabaseState(DatabaseInstance::GetDatabase(ctx));
-			const auto sel =
-			    db_state->GetClusterManager().SelectCluster(frozen.execution, frozen.cluster, wsettings, false);
-			if (frozen.execution == ExecutionMode::AUTO &&
-			    (sel.selection_source == ClusterSelectionSource::NATIVE_LOCAL || sel.available_workers.size() < 2)) {
-				return 0;
-			}
-			return static_cast<uint64_t>(sel.available_workers.size());
-		} catch (...) {
-			return 0;
-		}
-	};
-	DistributedOptimizer::InstallJoinOrderHook(DBConfig::GetConfig(db),
-	                                           BuildCoreSeam8JoinOrderHook(std::move(dphyp_options)));
 
 	auto db_state = GetDatabaseState(db);
 	auto &cluster_mgr = db_state->GetClusterManager();
