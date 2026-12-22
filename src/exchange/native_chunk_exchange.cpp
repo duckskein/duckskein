@@ -443,8 +443,7 @@ PopStatus ExchangeChannel::PopChunk(Allocator &allocator, DataChunk &out_chunk, 
 	{
 		std::lock_guard<std::mutex> lock(mutex);
 		if (failed) {
-			const string reason = failure_reason;
-			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "CHANNEL_FAILED", reason);
+			ThrowRemoteError(failure_reason, "CHANNEL_FAILED");
 		}
 		if (queue.empty()) {
 			if (producer_finished || closed) {

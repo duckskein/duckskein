@@ -368,25 +368,33 @@ struct ActiveStreamRegistry {
 	}
 };
 
-RpcFrame SendRpcAndExpect(TcpStream &stream, RpcMessageType req_type, RpcMessageType expected_resp_type,
-                          const vector<data_t> &payload, uint32_t timeout_ms) {
+// Sends one request and returns its response, which can be an ERROR_RESP.
+RpcFrame Exchange(TcpStream &stream, RpcMessageType req_type, RpcMessageType expected_resp_type,
+                  const vector<data_t> &payload, uint32_t timeout_ms, bool &send_completed) {
 	stream.SendRpcFrame(static_cast<uint16_t>(req_type), 0, payload, timeout_ms);
+	send_completed = true;
 	RpcFrame resp_frame;
 	if (!stream.RecvRpcFrame(resp_frame, DEFAULT_MAX_RPC_PAYLOAD_BYTES, timeout_ms)) {
 		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "UNEXPECTED_EOF",
 		                    "Peer closed connection before sending RPC response");
 	}
-	if (resp_frame.msg_type == static_cast<uint16_t>(RpcMessageType::ERROR_RESP)) {
-		const auto remote_error = DecodeErrorPayload(resp_frame.payload);
-		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "REMOTE_RPC_ERROR", remote_error);
-	}
-	if (resp_frame.msg_type != static_cast<uint16_t>(expected_resp_type)) {
+	if (resp_frame.msg_type != static_cast<uint16_t>(expected_resp_type) &&
+	    resp_frame.msg_type != static_cast<uint16_t>(RpcMessageType::ERROR_RESP)) {
 		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "UNEXPECTED_RPC_RESPONSE",
 		                    "Expected RPC response opcode " +
 		                        std::to_string(static_cast<uint16_t>(expected_resp_type)) + ", got " +
 		                        std::to_string(resp_frame.msg_type));
 	}
 	return resp_frame;
+}
+
+// An error that the peer reports is an answer: the connection works, and the request must not be sent again. This is
+// called after the retry of a request, so the text of the error cannot be taken for an error of the socket.
+RpcFrame UnwrapResponse(RpcFrame frame) {
+	if (frame.msg_type == static_cast<uint16_t>(RpcMessageType::ERROR_RESP)) {
+		ThrowRemoteError(DecodeErrorPayload(frame.payload), "REMOTE_RPC_ERROR");
+	}
+	return frame;
 }
 
 string MakePoolKey(const NormalizedEndpoint &endpoint, const GlobalWorkerSettings &settings) {
@@ -407,11 +415,6 @@ string MakePoolKey(const NormalizedEndpoint &endpoint, const GlobalWorkerSetting
 
 bool IsTransientPoolSocketError(const std::exception &ex) {
 	const string msg = ex.what();
-	// Remote application errors returned in ERROR_RESP frames must never trigger a socket-level retry, even if the
-	// remote error text happens to mention IO_ERROR, UNEXPECTED_EOF, or STREAM_CLOSED.
-	if (msg.find("REMOTE_RPC_ERROR") != string::npos) {
-		return false;
-	}
 	return msg.find("UNEXPECTED_EOF") != string::npos || msg.find("IO_ERROR") != string::npos ||
 	       msg.find("STREAM_CLOSED") != string::npos;
 }
@@ -637,36 +640,17 @@ private:
 	uint64_t pool_evictions = 0;
 };
 
-RpcFrame ExecutePooledRpc(const NormalizedEndpoint &endpoint, const GlobalWorkerSettings &settings,
-                          RpcMessageType req_type, RpcMessageType expected_resp_type, const vector<data_t> &payload,
-                          uint32_t timeout_ms, bool allow_recv_retry) {
+RpcFrame SendPooledRequest(const NormalizedEndpoint &endpoint, const GlobalWorkerSettings &settings,
+                           RpcMessageType req_type, RpcMessageType expected_resp_type, const vector<data_t> &payload,
+                           uint32_t timeout_ms, bool allow_recv_retry) {
 	auto acquired = WorkerConnectionPool::Get().Acquire(endpoint, settings, timeout_ms);
 	bool send_completed = false;
 	try {
-		acquired.stream->SendRpcFrame(static_cast<uint16_t>(req_type), 0, payload, timeout_ms);
-		send_completed = true;
-		RpcFrame resp_frame;
-		if (!acquired.stream->RecvRpcFrame(resp_frame, DEFAULT_MAX_RPC_PAYLOAD_BYTES, timeout_ms)) {
-			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "UNEXPECTED_EOF",
-			                    "Peer closed connection before sending RPC response");
-		}
-		if (resp_frame.msg_type == static_cast<uint16_t>(RpcMessageType::ERROR_RESP)) {
-			const auto remote_error = DecodeErrorPayload(resp_frame.payload);
-			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "REMOTE_RPC_ERROR", remote_error);
-		}
-		if (resp_frame.msg_type != static_cast<uint16_t>(expected_resp_type)) {
-			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "UNEXPECTED_RPC_RESPONSE",
-			                    "Expected RPC response opcode " +
-			                        std::to_string(static_cast<uint16_t>(expected_resp_type)) + ", got " +
-			                        std::to_string(resp_frame.msg_type));
-		}
+		auto resp_frame = Exchange(*acquired.stream, req_type, expected_resp_type, payload, timeout_ms, send_completed);
 		WorkerConnectionPool::Get().Release(endpoint, settings, std::move(acquired.stream));
 		return resp_frame;
 	} catch (const std::exception &ex) {
-		if (acquired.stream) {
-			acquired.stream->Close();
-			acquired.stream.reset();
-		}
+		acquired.stream->Close();
 		const bool can_retry =
 		    acquired.from_pool && IsTransientPoolSocketError(ex) && (!send_completed || allow_recv_retry);
 		if (!can_retry) {
@@ -674,18 +658,17 @@ RpcFrame ExecutePooledRpc(const NormalizedEndpoint &endpoint, const GlobalWorker
 		}
 	}
 
-	const uint32_t connect_timeout_ms = WorkerRpcClient::EffectiveConnectTimeoutMs(timeout_ms);
-	auto fresh = TcpClient::Connect(endpoint, settings, connect_timeout_ms);
-	try {
-		auto resp_frame = SendRpcAndExpect(*fresh, req_type, expected_resp_type, payload, timeout_ms);
-		WorkerConnectionPool::Get().Release(endpoint, settings, std::move(fresh));
-		return resp_frame;
-	} catch (...) {
-		if (fresh) {
-			fresh->Close();
-		}
-		throw;
-	}
+	auto fresh = TcpClient::Connect(endpoint, settings, WorkerRpcClient::EffectiveConnectTimeoutMs(timeout_ms));
+	auto resp_frame = Exchange(*fresh, req_type, expected_resp_type, payload, timeout_ms, send_completed);
+	WorkerConnectionPool::Get().Release(endpoint, settings, std::move(fresh));
+	return resp_frame;
+}
+
+RpcFrame ExecutePooledRpc(const NormalizedEndpoint &endpoint, const GlobalWorkerSettings &settings,
+                          RpcMessageType req_type, RpcMessageType expected_resp_type, const vector<data_t> &payload,
+                          uint32_t timeout_ms, bool allow_recv_retry) {
+	return UnwrapResponse(
+	    SendPooledRequest(endpoint, settings, req_type, expected_resp_type, payload, timeout_ms, allow_recv_retry));
 }
 
 void JoinWorkers(vector<std::thread> &workers) {
@@ -1582,9 +1565,9 @@ PersistentExchangeSender::~PersistentExchangeSender() {
 	CloseAll();
 }
 
-RpcFrame PersistentExchangeSender::SendPooledExchangeRpc(const string &endpoint, RpcMessageType req_type,
-                                                         RpcMessageType expected_resp_type,
-                                                         const vector<data_t> &payload, bool allow_recv_retry) {
+RpcFrame PersistentExchangeSender::SendRequest(const string &endpoint, RpcMessageType req_type,
+                                               RpcMessageType expected_resp_type, const vector<data_t> &payload,
+                                               bool allow_recv_retry) {
 	const auto normalized = ParseAndNormalizeEndpoint(endpoint);
 	auto it = streams.find(normalized.canonical);
 	if (it == streams.end() || !it->second.stream || !it->second.stream->IsOpen()) {
@@ -1599,29 +1582,12 @@ RpcFrame PersistentExchangeSender::SendPooledExchangeRpc(const string &endpoint,
 	const bool was_from_pool = it->second.from_pool;
 	bool send_completed = false;
 	try {
-		it->second.stream->SendRpcFrame(static_cast<uint16_t>(req_type), 0, payload, timeout_ms);
-		send_completed = true;
-		RpcFrame resp_frame;
-		if (!it->second.stream->RecvRpcFrame(resp_frame, DEFAULT_MAX_RPC_PAYLOAD_BYTES, timeout_ms)) {
-			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "UNEXPECTED_EOF",
-			                    "Peer closed connection before sending RPC response");
-		}
-		if (resp_frame.msg_type == static_cast<uint16_t>(RpcMessageType::ERROR_RESP)) {
-			const auto remote_error = DecodeErrorPayload(resp_frame.payload);
-			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "REMOTE_RPC_ERROR", remote_error);
-		}
-		if (resp_frame.msg_type != static_cast<uint16_t>(expected_resp_type)) {
-			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "UNEXPECTED_RPC_RESPONSE",
-			                    "Expected RPC response opcode " +
-			                        std::to_string(static_cast<uint16_t>(expected_resp_type)) + ", got " +
-			                        std::to_string(resp_frame.msg_type));
-		}
+		auto resp_frame =
+		    Exchange(*it->second.stream, req_type, expected_resp_type, payload, timeout_ms, send_completed);
 		it->second.from_pool = false;
 		return resp_frame;
 	} catch (const std::exception &ex) {
-		if (it->second.stream) {
-			it->second.stream->Close();
-		}
+		it->second.stream->Close();
 		streams.erase(it);
 		const bool can_retry = was_from_pool && IsTransientPoolSocketError(ex) && (!send_completed || allow_recv_retry);
 		if (!can_retry) {
@@ -1629,32 +1595,29 @@ RpcFrame PersistentExchangeSender::SendPooledExchangeRpc(const string &endpoint,
 		}
 	}
 
-	const uint32_t connect_timeout_ms = WorkerRpcClient::EffectiveConnectTimeoutMs(timeout_ms);
-	auto fresh = TcpClient::Connect(normalized, settings, connect_timeout_ms);
-	auto resp_frame = SendRpcAndExpect(*fresh, req_type, expected_resp_type, payload, timeout_ms);
-	ActiveStreamEntry fresh_entry;
-	fresh_entry.endpoint = normalized;
-	fresh_entry.stream = std::move(fresh);
-	fresh_entry.from_pool = false;
-	streams.insert_or_assign(normalized.canonical, std::move(fresh_entry));
+	ActiveStreamEntry fresh;
+	fresh.endpoint = normalized;
+	fresh.stream = TcpClient::Connect(normalized, settings, WorkerRpcClient::EffectiveConnectTimeoutMs(timeout_ms));
+	auto resp_frame = Exchange(*fresh.stream, req_type, expected_resp_type, payload, timeout_ms, send_completed);
+	streams.insert_or_assign(normalized.canonical, std::move(fresh));
 	return resp_frame;
 }
 
 ExchangePushResult PersistentExchangeSender::SendData(const string &endpoint, const ExchangeDataRequest &req) {
 	const auto resp_frame =
-	    SendPooledExchangeRpc(endpoint, RpcMessageType::EXCHANGE_DATA_REQ, RpcMessageType::EXCHANGE_DATA_RESP,
-	                          EncodeExchangeDataRequest(req), /*allow_recv_retry=*/false);
+	    UnwrapResponse(SendRequest(endpoint, RpcMessageType::EXCHANGE_DATA_REQ, RpcMessageType::EXCHANGE_DATA_RESP,
+	                               EncodeExchangeDataRequest(req), /*allow_recv_retry=*/false));
 	return DecodeExchangePushResult(resp_frame.payload);
 }
 
 void PersistentExchangeSender::SendEos(const string &endpoint, const ExchangeEosRequest &req) {
-	SendPooledExchangeRpc(endpoint, RpcMessageType::EXCHANGE_EOS_REQ, RpcMessageType::EXCHANGE_EOS_RESP,
-	                      EncodeExchangeEosRequest(req), /*allow_recv_retry=*/true);
+	UnwrapResponse(SendRequest(endpoint, RpcMessageType::EXCHANGE_EOS_REQ, RpcMessageType::EXCHANGE_EOS_RESP,
+	                           EncodeExchangeEosRequest(req), /*allow_recv_retry=*/true));
 }
 
 void PersistentExchangeSender::SendError(const string &endpoint, const ExchangeErrorRequest &req) {
-	SendPooledExchangeRpc(endpoint, RpcMessageType::EXCHANGE_ERROR_REQ, RpcMessageType::EXCHANGE_ERROR_RESP,
-	                      EncodeExchangeErrorRequest(req), /*allow_recv_retry=*/true);
+	UnwrapResponse(SendRequest(endpoint, RpcMessageType::EXCHANGE_ERROR_REQ, RpcMessageType::EXCHANGE_ERROR_RESP,
+	                           EncodeExchangeErrorRequest(req), /*allow_recv_retry=*/true));
 }
 
 void PersistentExchangeSender::CloseAll() {

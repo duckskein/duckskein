@@ -1,6 +1,8 @@
 #include "duckskein/config.hpp"
 #include "duckskein/error.hpp"
 
+#include "duckdb/common/error_data.hpp"
+
 #include "duckdb/common/exception/transaction_exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "mbedtls_wrapper.hpp"
@@ -125,6 +127,16 @@ string FormatDuckSkeinError(DuckSkeinErrorClass error_class, const string &sub_c
 	default:
 		throw InvalidInputException("%s", message);
 	}
+}
+
+[[noreturn]] void ThrowRemoteError(const string &what, const string &sub_code) {
+	const ErrorData error(what);
+	// The text of a DuckDB exception is JSON.
+	const bool is_exception = StringUtil::StartsWith(what, "{");
+	if (!is_exception || error.Type() == ExceptionType::INTERNAL || error.Type() == ExceptionType::FATAL) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, sub_code, error.RawMessage());
+	}
+	error.Throw();
 }
 
 string ComputeSha256Hex(const string &domain, const void *data, idx_t len) {

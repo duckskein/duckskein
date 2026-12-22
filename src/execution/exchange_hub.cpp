@@ -287,10 +287,6 @@ void ExchangeSourceScan(ClientContext &context, TableFunctionInput &data, DataCh
 			output.Reset();
 			data.async_result = AsyncResultType::FINISHED;
 			return;
-		case PopStatus::FAILED:
-			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "EXCHANGE_CHANNEL_FAILED",
-			                    StringUtil::Format("Exchange channel (%s, ex=%u, part=%u) failed", bind_data.query_id,
-			                                       bind_data.exchange_id, bind_data.partition_id));
 		}
 	}
 }
@@ -890,7 +886,7 @@ ExchangePushResult MultiProducerExchangeChannel::PushFrameBlocking(uint32_t prod
 	case PushStatus::CLOSED:
 		return ExchangePushResult::CONSUMER_FINISHED;
 	default:
-		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "CHANNEL_FAILED", channel.FailureReason());
+		ThrowRemoteError(channel.FailureReason(), "CHANNEL_FAILED");
 	}
 }
 

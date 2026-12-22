@@ -5,6 +5,7 @@
 #include "duckdb/common/vector.hpp"
 #include "duckdb/main/physical_plan_start.hpp"
 #include "duckskein/config.hpp"
+#include "duckskein/plan_ir/session_semantics.hpp"
 
 namespace duckdb {
 
@@ -17,14 +18,6 @@ namespace duckskein {
 
 static constexpr uint32_t CURRENT_PLAN_IR_VERSION = 1U;
 static constexpr uint64_t DEFAULT_MAX_START_PAYLOAD_BYTES = 16ULL * 1024ULL * 1024ULL;
-
-// Semantic phase bitmask for SessionSemanticsEntry (design doc 12 section 9.3).
-struct SemanticPhaseMask {
-	static constexpr uint8_t BIND = 1U << 0;
-	static constexpr uint8_t OPTIMIZE = 1U << 1;
-	static constexpr uint8_t EXECUTE = 1U << 2;
-	static constexpr uint8_t RESULT_CONVERSION = 1U << 3;
-};
 
 // Node-local execution compatibility identity recomputed from the installed DuckDB Core seams (design doc 06 §7).
 struct ExecutionProfile {
@@ -44,44 +37,6 @@ struct ExecutionProfile {
 	// Enforces design doc 06 §7.5 check order:
 	//   IR_VERSION_UNSUPPORTED -> DUCKDB_BUILD_MISMATCH -> REQUIRED_CAPABILITY_MISSING -> EXECUTION_PROFILE_MISMATCH.
 	void ValidateCompatibleWith(const ExecutionProfile &local) const;
-};
-
-enum class SemanticSourceKind : uint8_t {
-	CORE_SETTING = 0,
-	EXTENSION_SETTING = 1,
-	STATEMENT_CONSTANT = 2,
-	CLIENT_CONVERSION = 3
-};
-
-enum class SemanticWorkerAction : uint8_t { APPLY_AND_VERIFY = 0, ALREADY_BOUND_IN_PLAN = 1, COORDINATOR_ONLY = 2 };
-
-// One normalized session semantic setting frozen at query begin (design doc 12 §9.3).
-struct SessionSemanticsEntry {
-	string semantic_id;
-	SemanticSourceKind source_kind = SemanticSourceKind::CORE_SETTING;
-	string canonical_type;
-	string canonical_value;
-	uint8_t phase_mask = 0;
-	SemanticWorkerAction worker_action = SemanticWorkerAction::APPLY_AND_VERIFY;
-
-	bool operator==(const SessionSemanticsEntry &other) const;
-	bool operator!=(const SessionSemanticsEntry &other) const;
-};
-
-// Frozen manifest of SQL-affecting session settings shipped to Workers for strict apply-and-verify (doc 12 §9.3).
-struct SessionSemanticsManifest {
-	string duckdb_build_compatibility_id;
-	// Strictly sorted by semantic_id with no duplicates.
-	vector<SessionSemanticsEntry> entries;
-
-	string ComputeDigest() const;
-
-	// Captures the current SQL-affecting core settings and supported temporal extension settings from `context`.
-	static SessionSemanticsManifest CaptureFromContext(ClientContext &context);
-
-	// Applies every APPLY_AND_VERIFY entry to `context` in session scope, reads back and verifies.
-	// Throws STRICT_DESERIALIZATION_REJECTED on unknown, malformed, incomplete, or mismatched entries.
-	void ApplyAndVerifyOnWorker(ClientContext &context) const;
 };
 
 enum class FragmentPlacementKind : uint8_t { COORDINATOR = 0, WORKER_COHORT = 1 };

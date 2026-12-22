@@ -79,7 +79,7 @@ public:
 
 enum class PushStatus : uint8_t { ACCEPTED = 0, BLOCKED = 1, CLOSED = 2, FAILED = 3 };
 
-enum class PopStatus : uint8_t { CHUNK = 0, BLOCKED = 1, FINISHED = 2, FAILED = 3 };
+enum class PopStatus : uint8_t { CHUNK = 0, BLOCKED = 1, FINISHED = 2 };
 
 // Credit-bounded streaming channel pairing DuckDB BLOCKED scheduling with InterruptState::Callback wakeups.
 // Never blocks calling DuckDB worker threads; optional BufferManager tracks in-flight ingress reservations.

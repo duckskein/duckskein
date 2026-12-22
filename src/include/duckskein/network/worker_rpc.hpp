@@ -373,8 +373,8 @@ private:
 		bool from_pool = false;
 	};
 
-	RpcFrame SendPooledExchangeRpc(const string &endpoint, RpcMessageType req_type, RpcMessageType expected_resp_type,
-	                               const vector<data_t> &payload, bool allow_recv_retry);
+	RpcFrame SendRequest(const string &endpoint, RpcMessageType req_type, RpcMessageType expected_resp_type,
+	                     const vector<data_t> &payload, bool allow_recv_retry);
 
 	GlobalWorkerSettings settings;
 	uint32_t timeout_ms;

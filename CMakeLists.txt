@@ -30,6 +30,7 @@ set(EXTENSION_SOURCES
     src/plan_ir/core_seam_manifest.cpp
     src/interface/error_and_config.cpp
     src/plan_ir/plan_envelope.cpp
+    src/plan_ir/session_semantics.cpp
     src/statistics/statistics_catalog.cpp
     src/optimizer/distributed_optimizer.cpp
     src/optimizer/hypergraph_join_order.cpp
@@ -86,6 +87,7 @@ if(DUCKSKEIN_BUILD_CPP_TESTS)
         test/duckskein/test_plan_ir_and_statistics.cpp
         test/duckskein/test_optimizer_filter_provider.cpp
         test/duckskein/test_scan_files.cpp
+        test/duckskein/test_session_semantics.cpp
         test/duckskein/test_hypergraph_join_order.cpp
         test/duckskein/test_exchange.cpp
         test/duckskein/test_cluster_and_interface.cpp

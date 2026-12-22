@@ -4266,6 +4266,18 @@ public:
 	// propagating remote CANCEL_QUERY_REQ promptly without stalling on long-running Worker RPCs.
 	void JoinThreadsWithInterruptWatch(vector<std::thread> &threads, const std::atomic<idx_t> &remaining,
 	                                   std::mutex &done_mu, std::condition_variable &done_cv,
+// Makes a new session compute what the session of the client would compute. The position of an error refers to the
+// statement of the client, which this session does not have. As JSON, an error keeps its position, which would
+// otherwise be applied to the label of the stage.
+void PrepareStageSession(ClientContext &context, const SessionSemanticsManifest &session_semantics) {
+	session_semantics.Apply(context);
+	Settings::Set<ErrorsAsJSONSetting>(context, SetScope::SESSION, Value::BOOLEAN(true));
+}
+
+[[noreturn]] void ThrowStageError(const ErrorData &error) {
+	ErrorData(error.RawMessage()).Throw();
+}
+
 	                                   const string &cancel_reason) {
 		while (remaining.load(std::memory_order_acquire) > 0) {
 			if (CheckAndMarkTimedOut()) {
@@ -4400,7 +4412,7 @@ public:
 					                    "Distributed query '" + query_id + "' was cancelled during SHARED_SPOOL wave");
 				}
 				if (any_worker_failed.load(std::memory_order_acquire)) {
-					ThrowWorkerFailureError(FirstWorkerError());
+					ThrowRemoteError(FirstWorkerError(), "WORKER_STAGE_FAILED");
 				}
 			}
 		} else {
@@ -4458,7 +4470,8 @@ public:
 	}
 
 	void MarkExternallyCancelledIfNoFailure() {
-		if (!any_worker_failed.load(std::memory_order_acquire)) {
+		// CancelAllWorkers also cancels the query in the hub of this process, which is not an external cancellation.
+		if (!any_worker_failed.load(std::memory_order_acquire) && !cancel_dispatched.load(std::memory_order_acquire)) {
 			externally_cancelled.store(true, std::memory_order_release);
 		}
 	}
@@ -4480,16 +4493,6 @@ public:
 
 	bool WasTimedOut() const {
 		return timed_out.load(std::memory_order_acquire);
-	}
-
-	[[noreturn]] static void ThrowWorkerFailureError(const string &err) {
-		if (err.find("DuckSkein QUERY_TIMEOUT:") != string::npos) {
-			ThrowDuckSkeinError(DuckSkeinErrorClass::QUERY_TIMEOUT, "QUERY_TIMEOUT", err);
-		}
-		if (err.find("DuckSkein WORKER_QUERY_LIMIT:") != string::npos) {
-			ThrowDuckSkeinError(DuckSkeinErrorClass::WORKER_QUERY_LIMIT, "WORKER_QUERY_LIMIT", err);
-		}
-		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "WORKER_STAGE_FAILED", err);
 	}
 
 	// Prevents late cancellation callbacks from firing after teardown and waits for any in-flight CancelAllWorkers call
@@ -4713,23 +4716,21 @@ private:
 		}
 	}
 
-	void RecordWorkerError(const string &msg, bool notify_cancel) {
+	void RecordWorkerError(const string &what, bool notify_cancel) {
 		bool first = false;
 		{
 			std::lock_guard<std::mutex> guard(error_mutex);
-			const bool is_cancel_err = msg.find("QUERY_CANCELLED") != string::npos;
-			if (first_worker_error.empty()) {
-				first_worker_error = msg;
-				first = true;
-			} else if (first_worker_error.find("QUERY_CANCELLED") != string::npos && !is_cancel_err) {
-				// Prefer a real worker execution error over a secondary peer cancellation message.
-				first_worker_error = msg;
+			first = first_worker_error.empty();
+			// The other stages are interrupted when one of them fails. The error of that stage is the one to report,
+			// also if it arrives later.
+			if (first || (IsInterrupt(first_worker_error) && !IsInterrupt(what))) {
+				first_worker_error = what;
 			}
 		}
 		any_worker_failed.store(true, std::memory_order_release);
 		DisableUnpublishedFilters(NumericLimits<uint32_t>::Maximum());
 		if (first && notify_cancel) {
-			CancelAllWorkers(msg);
+			CancelAllWorkers(what);
 		}
 	}
 
@@ -4828,6 +4829,10 @@ private:
 						pub_req.disabled = (new_state == FilterPublishState::DISABLED);
 						if (!pub_req.disabled) {
 							pub_req.complete_empty = (eff == AdaptiveFilterMode::COMPLETE_EMPTY);
+	static bool IsInterrupt(const string &what) {
+		return ErrorData(what).Type() == ExceptionType::INTERRUPT;
+	}
+
 							pub_req.has_bounds = lf.merger->GetMinMaxBounds(pub_req.min_val, pub_req.max_val);
 							pub_req.bloom_keys = lf.merger->GetExactIntKeys();
 							pub_req.string_keys = lf.merger->GetExactStringKeys();
@@ -4972,7 +4977,7 @@ public:
 			if (plan.has_coordinator_root_plan) {
 				coord_con = make_uniq<Connection>(Connection::CreateInternal(context));
 				auto &coord_ctx = *coord_con->context;
-				runner->SessionSemantics().ApplyAndVerifyOnWorker(coord_ctx);
+				PrepareStageSession(coord_ctx, runner->SessionSemantics());
 				weak_ptr<ClientContext> weak_coord_ctx = coord_con->context;
 				coord_cancel_handle = hub->RegisterCancelCallback(plan.query_id, [weak_coord_ctx]() {
 					if (auto ctx = weak_coord_ctx.lock()) {
@@ -5001,7 +5006,7 @@ public:
 
 				auto query_result = coord_ctx.SubmitPhysicalPlan(std::move(start_req));
 				if (query_result->HasError()) {
-					query_result->ThrowError();
+					ThrowStageError(query_result->GetErrorObject());
 				}
 				coord_result_stream = make_uniq<QueryResultStream<ChunkFormat>>(std::move(query_result));
 			} else if (plan.use_shared_spool) {
@@ -5055,7 +5060,7 @@ public:
 					auto chunk = coord_result_stream->Fetch();
 					if (!chunk) {
 						if (coord_result_stream->HasError()) {
-							coord_result_stream->GetErrorObject().Throw();
+							ThrowStageError(coord_result_stream->GetErrorObject());
 						}
 						// Detect early-stop roots (e.g. LIMIT) where Coordinator finished before all upstream gather
 						// EOS arrived.
@@ -5338,7 +5343,7 @@ private:
 		                  finished_cleanly ? "Distributed query cancelled" : "Distributed query terminated early",
 		                  &worker_failed, &first_err, nullptr);
 		if (finished_cleanly && worker_failed && !early_stop_cancelled) {
-			DistributedStageRunner::ThrowWorkerFailureError(first_err);
+			ThrowRemoteError(first_err, "WORKER_STAGE_FAILED");
 		}
 	}
 
@@ -5364,7 +5369,7 @@ private:
 			                    "Distributed query '" + plan.query_id + "' exceeded duckskein_max_query_duration");
 		}
 		if (worker_failed && !first_err.empty() && !context.IsInterrupted() && !ext_cancelled) {
-			DistributedStageRunner::ThrowWorkerFailureError(first_err);
+			ThrowRemoteError(first_err, "WORKER_STAGE_FAILED");
 		}
 		throw;
 	}
@@ -5762,8 +5767,7 @@ ParallelWriteCommitResult DistributedQueryCoordinator::ExecuteParallelWritePlan(
 			                    "Parallel write query was cancelled before commit dispatch");
 		}
 		if (runner->HasWorkerFailure()) {
-			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "WORKER_STAGE_FAILED",
-			                    runner->FirstWorkerError());
+			ThrowRemoteError(runner->FirstWorkerError(), "WORKER_STAGE_FAILED");
 		}
 	} catch (const std::exception &ex) {
 		runner->CancelAllWorkers(ex.what());
@@ -5988,7 +5992,7 @@ StartStageResponse DistributedQueryCoordinator::ExecuteStageTaskOnWorker(Databas
 			                    "Query '" + request.query_id + "' was cancelled before stage execution started");
 		}
 
-		envelope.session_semantics.ApplyAndVerifyOnWorker(worker_ctx);
+		PrepareStageSession(worker_ctx, envelope.session_semantics);
 
 		// Wait for all probe-side Runtime Filters BEFORE launching the physical plan so Layer-1 scan pushdown can
 		// inject native TableFilters into PhysicalTableScan before Parquet RowGroups are opened.
@@ -6088,7 +6092,7 @@ StartStageResponse DistributedQueryCoordinator::ExecuteStageTaskOnWorker(Databas
 			                                       envelope.expected_pipeline_graph_digest, checkpoint->actual_digest));
 		}
 		if (query_result->HasError()) {
-			query_result->ThrowError();
+			ThrowStageError(query_result->GetErrorObject());
 		}
 
 		const auto output_types = query_result->GetTypes();
@@ -6174,7 +6178,7 @@ StartStageResponse DistributedQueryCoordinator::ExecuteStageTaskOnWorker(Databas
 					shard_writer.AppendChunk(*chunk);
 				}
 				if (result_stream.HasError()) {
-					result_stream.GetErrorObject().Throw();
+					ThrowStageError(result_stream.GetErrorObject());
 				}
 				const auto manifest = shard_writer.FinalizeAndSeal();
 				resp.written_files.reserve(manifest.entries.size());
@@ -6235,7 +6239,7 @@ StartStageResponse DistributedQueryCoordinator::ExecuteStageTaskOnWorker(Databas
 				}
 			}
 			if (result_stream.HasError()) {
-				result_stream.GetErrorObject().Throw();
+				ThrowStageError(result_stream.GetErrorObject());
 			}
 			for (auto &w : writers) {
 				const auto seal = w->SealSegment();
@@ -6267,8 +6271,10 @@ StartStageResponse DistributedQueryCoordinator::ExecuteStageTaskOnWorker(Databas
 				auto result = ExchangePushResult::NO_CREDIT;
 				while (result == ExchangePushResult::NO_CREDIT) {
 					check_stage_deadline();
-					if (worker_ctx.IsInterrupted()) {
-						throw InterruptException();
+					// A failed pipeline interrupts its own query, so only the stream knows whether this is a
+					// cancellation.
+					if (worker_ctx.IsInterrupted() && result_stream.Poll() == QueryResultState::EXECUTION_ERROR) {
+						ThrowStageError(result_stream.GetErrorObject());
 					}
 					result = sender.SendData(routing.target_endpoints[target_idx], data_req);
 				}
@@ -6305,7 +6311,7 @@ StartStageResponse DistributedQueryCoordinator::ExecuteStageTaskOnWorker(Databas
 				}
 			}
 			if (result_stream.HasError()) {
-				result_stream.GetErrorObject().Throw();
+				ThrowStageError(result_stream.GetErrorObject());
 			}
 
 			for (uint32_t p = 0; p < num_targets; p++) {

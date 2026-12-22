@@ -278,14 +278,6 @@ private:
 	idx_t offset;
 };
 
-static string ComputeLocalBuildCompatibilityId() {
-	const auto &core = CorePatchSet::Get();
-	ByteWriter writer;
-	writer.WriteString(core.source_id);
-	writer.WriteString(core.core_patch_set_id);
-	return ComputeSha256Hex("DUCKSKEIN_BUILD_COMPAT_ID", writer.Bytes().data(), writer.Bytes().size());
-}
-
 static vector<string> NormalizeCapabilities(const vector<string> &caps) {
 	vector<string> normalized = caps;
 	std::sort(normalized.begin(), normalized.end());
@@ -413,15 +405,10 @@ static void WritePlanEnvelope(WRITER &writer, const PlanEnvelope &envelope) {
 	}
 
 	// SessionSemanticsManifest
-	writer.WriteString(envelope.session_semantics.duckdb_build_compatibility_id);
 	writer.WriteU64(static_cast<uint64_t>(envelope.session_semantics.entries.size()));
 	for (const auto &entry : envelope.session_semantics.entries) {
-		writer.WriteString(entry.semantic_id);
-		writer.WriteU8(static_cast<uint8_t>(entry.source_kind));
-		writer.WriteString(entry.canonical_type);
-		writer.WriteString(entry.canonical_value);
-		writer.WriteU8(entry.phase_mask);
-		writer.WriteU8(static_cast<uint8_t>(entry.worker_action));
+		writer.WriteString(entry.name);
+		writer.WriteString(entry.value);
 	}
 
 	// FrozenQuerySettings (all 17 connection-scoped fields)
@@ -459,39 +446,6 @@ static idx_t EncodedWireSize(const PlanEnvelope &envelope) {
 	return counter.Size();
 }
 
-static bool ParseStrictBoolSetting(const SessionSemanticsEntry &entry) {
-	if (entry.canonical_type != "BOOLEAN") {
-		ThrowDuckSkeinError(DuckSkeinErrorClass::STRICT_DESERIALIZATION_REJECTED, "SESSION_SEMANTICS_TYPE_MISMATCH",
-		                    StringUtil::Format("setting '%s' requires BOOLEAN canonical_type, got '%s'",
-		                                       entry.semantic_id, entry.canonical_type));
-	}
-	if (entry.canonical_value == "true") {
-		return true;
-	}
-	if (entry.canonical_value == "false") {
-		return false;
-	}
-	ThrowDuckSkeinError(DuckSkeinErrorClass::STRICT_DESERIALIZATION_REJECTED, "SESSION_SEMANTICS_INVALID_VALUE",
-	                    StringUtil::Format("setting '%s' requires canonical boolean 'true' or 'false', got '%s'",
-	                                       entry.semantic_id, entry.canonical_value));
-}
-
-static void RequireVarcharSettingType(const SessionSemanticsEntry &entry) {
-	if (entry.canonical_type != "VARCHAR") {
-		ThrowDuckSkeinError(DuckSkeinErrorClass::STRICT_DESERIALIZATION_REJECTED, "SESSION_SEMANTICS_TYPE_MISMATCH",
-		                    StringUtil::Format("setting '%s' requires VARCHAR canonical_type, got '%s'",
-		                                       entry.semantic_id, entry.canonical_type));
-	}
-}
-
-static void VerifyReadbackMatches(const string &semantic_id, const string &expected, const string &actual) {
-	if (actual != expected) {
-		ThrowDuckSkeinError(DuckSkeinErrorClass::STRICT_DESERIALIZATION_REJECTED, "SESSION_SEMANTICS_READBACK_MISMATCH",
-		                    StringUtil::Format("setting '%s' readback mismatch: expected '%s', got '%s'", semantic_id,
-		                                       expected, actual));
-	}
-}
-
 // Captures the deterministic PipelineGraphView digest on the validation copy and stops before task scheduling.
 class ValidationCheckpointState final : public ClientContextState {
 public:
@@ -505,62 +459,6 @@ public:
 	string captured_digest;
 	bool checkpoint_invoked = false;
 };
-
-static const vector<string> &RequiredCoreSemanticIds() {
-	static const vector<string> REQUIRED_IDS = {
-	    "default_collation",
-	    "default_null_order",
-	    "default_order",
-	    "disable_timestamptz_casts",
-	    "ieee_floating_point_ops",
-	    "integer_division",
-	    "preserve_insertion_order",
-	    "scalar_subquery_error_on_multiple_rows",
-	};
-	return REQUIRED_IDS;
-}
-
-static bool IsExecutionAppliedCoreSemantic(const string &semantic_id) {
-	return semantic_id == "default_null_order" || semantic_id == "default_order" ||
-	       semantic_id == "disable_timestamptz_casts" || semantic_id == "ieee_floating_point_ops" ||
-	       semantic_id == "integer_division" || semantic_id == "preserve_insertion_order" ||
-	       semantic_id == "scalar_subquery_error_on_multiple_rows";
-}
-
-static bool IsSupportedTemporalExtensionSemantic(const string &semantic_id) {
-	return semantic_id == "calendar" || semantic_id == "timezone";
-}
-
-static void ApplyAndVerifyExtensionVarcharSetting(ClientContext &context, const SessionSemanticsEntry &entry,
-                                                  const char *option_name) {
-	RequireVarcharSettingType(entry);
-	ExtensionOption ext_opt;
-	if (!DBConfig::GetConfig(context).TryGetExtensionOption(option_name, ext_opt) || !ext_opt.setting_index.IsValid()) {
-		ThrowDuckSkeinError(
-		    DuckSkeinErrorClass::STRICT_DESERIALIZATION_REJECTED, "SESSION_SEMANTICS_UNAVAILABLE",
-		    StringUtil::Format("worker does not provide required extension setting '%s'", entry.semantic_id));
-	}
-	Value target_value(entry.canonical_value);
-	try {
-		if (ext_opt.set_function) {
-			ext_opt.set_function(context, SetScope::SESSION, target_value);
-		}
-		if (ext_opt.info) {
-			ext_opt.info->OnSet(context, SetScope::SESSION, target_value, false);
-		}
-	} catch (const std::exception &ex) {
-		ThrowDuckSkeinError(DuckSkeinErrorClass::STRICT_DESERIALIZATION_REJECTED, "SESSION_SEMANTICS_INVALID_VALUE",
-		                    StringUtil::Format("invalid value '%s' for setting '%s': %s", entry.canonical_value,
-		                                       entry.semantic_id, ex.what()));
-	}
-	Settings::Set(context, ext_opt.setting_index.GetIndex(), SetScope::SESSION, std::move(target_value));
-	Value actual_val;
-	if (!context.TryGetCurrentSetting(option_name, actual_val) || actual_val.IsNull()) {
-		ThrowDuckSkeinError(DuckSkeinErrorClass::STRICT_DESERIALIZATION_REJECTED, "SESSION_SEMANTICS_READBACK_MISMATCH",
-		                    StringUtil::Format("failed to read back setting '%s' after apply", entry.semantic_id));
-	}
-	VerifyReadbackMatches(entry.semantic_id, entry.canonical_value, actual_val.ToString());
-}
 
 } // namespace
 
@@ -635,250 +533,6 @@ void ExecutionProfile::ValidateCompatibleWith(const ExecutionProfile &local) con
 		ThrowDuckSkeinError(
 		    DuckSkeinErrorClass::EXECUTION_PROFILE_MISMATCH, "EXECUTION_PROFILE_MISMATCH",
 		    StringUtil::Format("envelope execution_profile_id %s differs from local %s", expected_id, local_id));
-	}
-}
-
-//===--------------------------------------------------------------------===//
-// SessionSemanticsManifest
-//===--------------------------------------------------------------------===//
-
-bool SessionSemanticsEntry::operator==(const SessionSemanticsEntry &other) const {
-	return semantic_id == other.semantic_id && source_kind == other.source_kind &&
-	       canonical_type == other.canonical_type && canonical_value == other.canonical_value &&
-	       phase_mask == other.phase_mask && worker_action == other.worker_action;
-}
-
-bool SessionSemanticsEntry::operator!=(const SessionSemanticsEntry &other) const {
-	return !(*this == other);
-}
-
-string SessionSemanticsManifest::ComputeDigest() const {
-	ByteWriter writer;
-	writer.WriteString(duckdb_build_compatibility_id);
-	writer.WriteU64(static_cast<uint64_t>(entries.size()));
-	for (const auto &entry : entries) {
-		writer.WriteString(entry.semantic_id);
-		writer.WriteU8(static_cast<uint8_t>(entry.source_kind));
-		writer.WriteString(entry.canonical_type);
-		writer.WriteString(entry.canonical_value);
-		writer.WriteU8(entry.phase_mask);
-		writer.WriteU8(static_cast<uint8_t>(entry.worker_action));
-	}
-	return ComputeSha256Hex("DUCKSKEIN_SESSION_SEMANTICS", writer.Bytes().data(), writer.Bytes().size());
-}
-
-SessionSemanticsManifest SessionSemanticsManifest::CaptureFromContext(ClientContext &context) {
-	SessionSemanticsManifest manifest;
-	manifest.duckdb_build_compatibility_id = ComputeLocalBuildCompatibilityId();
-
-	const auto default_collation = Settings::Get<DefaultCollationSetting>(context);
-	const auto default_null_order = EnumUtil::ToChars(Settings::Get<DefaultNullOrderSetting>(context));
-	const auto default_order = EnumUtil::ToChars(Settings::Get<DefaultOrderSetting>(context));
-	const auto disable_tz_casts =
-	    Settings::Get<DisableTimestamptzCastsSetting>(context) ? string("true") : string("false");
-	const auto ieee_fp = Settings::Get<IeeeFloatingPointOpsSetting>(context) ? string("true") : string("false");
-	const auto integer_div = Settings::Get<IntegerDivisionSetting>(context) ? string("true") : string("false");
-	const auto preserve_order =
-	    Settings::Get<PreserveInsertionOrderSetting>(context) ? string("true") : string("false");
-	const auto scalar_subquery_err =
-	    Settings::Get<ScalarSubqueryErrorOnMultipleRowsSetting>(context) ? string("true") : string("false");
-
-	manifest.entries = {
-	    {"default_collation", SemanticSourceKind::CORE_SETTING, "VARCHAR", default_collation,
-	     static_cast<uint8_t>(SemanticPhaseMask::BIND | SemanticPhaseMask::EXECUTE),
-	     SemanticWorkerAction::ALREADY_BOUND_IN_PLAN},
-	    {"default_null_order", SemanticSourceKind::CORE_SETTING, "VARCHAR", default_null_order,
-	     static_cast<uint8_t>(SemanticPhaseMask::BIND | SemanticPhaseMask::EXECUTE),
-	     SemanticWorkerAction::APPLY_AND_VERIFY},
-	    {"default_order", SemanticSourceKind::CORE_SETTING, "VARCHAR", default_order,
-	     static_cast<uint8_t>(SemanticPhaseMask::BIND | SemanticPhaseMask::EXECUTE),
-	     SemanticWorkerAction::APPLY_AND_VERIFY},
-	    {"disable_timestamptz_casts", SemanticSourceKind::CORE_SETTING, "BOOLEAN", disable_tz_casts,
-	     static_cast<uint8_t>(SemanticPhaseMask::BIND | SemanticPhaseMask::EXECUTE),
-	     SemanticWorkerAction::APPLY_AND_VERIFY},
-	    {"ieee_floating_point_ops", SemanticSourceKind::CORE_SETTING, "BOOLEAN", ieee_fp,
-	     static_cast<uint8_t>(SemanticPhaseMask::BIND | SemanticPhaseMask::EXECUTE),
-	     SemanticWorkerAction::APPLY_AND_VERIFY},
-	    {"integer_division", SemanticSourceKind::CORE_SETTING, "BOOLEAN", integer_div,
-	     static_cast<uint8_t>(SemanticPhaseMask::BIND | SemanticPhaseMask::EXECUTE),
-	     SemanticWorkerAction::APPLY_AND_VERIFY},
-	    {"preserve_insertion_order", SemanticSourceKind::CORE_SETTING, "BOOLEAN", preserve_order,
-	     static_cast<uint8_t>(SemanticPhaseMask::OPTIMIZE | SemanticPhaseMask::EXECUTE),
-	     SemanticWorkerAction::APPLY_AND_VERIFY},
-	    {"scalar_subquery_error_on_multiple_rows", SemanticSourceKind::CORE_SETTING, "BOOLEAN", scalar_subquery_err,
-	     SemanticPhaseMask::EXECUTE, SemanticWorkerAction::APPLY_AND_VERIFY},
-	};
-
-	// Capture ICU temporal extension settings whenever registered on this DatabaseInstance.
-	const auto &db_config = DBConfig::GetConfig(context);
-	Value cal_val;
-	if (db_config.HasExtensionOption("Calendar") && context.TryGetCurrentSetting("Calendar", cal_val) &&
-	    !cal_val.IsNull()) {
-		manifest.entries.push_back({"calendar", SemanticSourceKind::EXTENSION_SETTING, "VARCHAR", cal_val.ToString(),
-		                            static_cast<uint8_t>(SemanticPhaseMask::BIND | SemanticPhaseMask::EXECUTE),
-		                            SemanticWorkerAction::APPLY_AND_VERIFY});
-	}
-	Value tz_val;
-	if (db_config.HasExtensionOption("TimeZone") && context.TryGetCurrentSetting("TimeZone", tz_val) &&
-	    !tz_val.IsNull()) {
-		manifest.entries.push_back({"timezone", SemanticSourceKind::EXTENSION_SETTING, "VARCHAR", tz_val.ToString(),
-		                            static_cast<uint8_t>(SemanticPhaseMask::BIND | SemanticPhaseMask::EXECUTE),
-		                            SemanticWorkerAction::APPLY_AND_VERIFY});
-	}
-
-	// Entries are emitted strictly sorted by semantic_id (design doc 12 §9.3).
-	std::sort(manifest.entries.begin(), manifest.entries.end(),
-	          [](const SessionSemanticsEntry &lhs, const SessionSemanticsEntry &rhs) {
-		          return lhs.semantic_id < rhs.semantic_id;
-	          });
-	return manifest;
-}
-
-void SessionSemanticsManifest::ApplyAndVerifyOnWorker(ClientContext &context) const {
-	const auto local_compat_id = ComputeLocalBuildCompatibilityId();
-	if (duckdb_build_compatibility_id != local_compat_id) {
-		ThrowDuckSkeinError(DuckSkeinErrorClass::STRICT_DESERIALIZATION_REJECTED, "SESSION_SEMANTICS_BUILD_MISMATCH",
-		                    StringUtil::Format("manifest build compatibility id '%s' does not match local '%s'",
-		                                       duckdb_build_compatibility_id, local_compat_id));
-	}
-	if (entries.empty()) {
-		ThrowDuckSkeinError(DuckSkeinErrorClass::STRICT_DESERIALIZATION_REJECTED, "SESSION_SEMANTICS_MALFORMED",
-		                    "session semantics manifest must not be empty");
-	}
-
-	unordered_set<string> seen_ids;
-	string previous_id;
-	for (idx_t i = 0; i < entries.size(); i++) {
-		const auto &entry = entries[i];
-		if (entry.semantic_id.empty() || entry.canonical_type.empty()) {
-			ThrowDuckSkeinError(DuckSkeinErrorClass::STRICT_DESERIALIZATION_REJECTED, "SESSION_SEMANTICS_MALFORMED",
-			                    "session semantics entry has empty semantic_id or canonical_type");
-		}
-		if (i > 0 && entry.semantic_id <= previous_id) {
-			ThrowDuckSkeinError(DuckSkeinErrorClass::STRICT_DESERIALIZATION_REJECTED, "SESSION_SEMANTICS_MALFORMED",
-			                    StringUtil::Format("session semantics entries must be strictly sorted without "
-			                                       "duplicates ('%s' after '%s')",
-			                                       entry.semantic_id, previous_id));
-		}
-		previous_id = entry.semantic_id;
-		seen_ids.insert(entry.semantic_id);
-
-		if (static_cast<uint8_t>(entry.source_kind) > static_cast<uint8_t>(SemanticSourceKind::CLIENT_CONVERSION) ||
-		    static_cast<uint8_t>(entry.worker_action) > static_cast<uint8_t>(SemanticWorkerAction::COORDINATOR_ONLY)) {
-			ThrowDuckSkeinError(
-			    DuckSkeinErrorClass::STRICT_DESERIALIZATION_REJECTED, "SESSION_SEMANTICS_MALFORMED",
-			    StringUtil::Format("invalid source_kind or worker_action on setting '%s'", entry.semantic_id));
-		}
-
-		// Prevent forged manifests from downgrading execution-applied settings to COORDINATOR_ONLY/ALREADY_BOUND.
-		if (IsExecutionAppliedCoreSemantic(entry.semantic_id)) {
-			if (entry.worker_action != SemanticWorkerAction::APPLY_AND_VERIFY ||
-			    entry.source_kind != SemanticSourceKind::CORE_SETTING) {
-				ThrowDuckSkeinError(
-				    DuckSkeinErrorClass::STRICT_DESERIALIZATION_REJECTED, "INVALID_SESSION_SEMANTIC_ACTION",
-				    StringUtil::Format("core execution setting '%s' requires CORE_SETTING + APPLY_AND_VERIFY",
-				                       entry.semantic_id));
-			}
-		} else if (IsSupportedTemporalExtensionSemantic(entry.semantic_id)) {
-			if (entry.worker_action != SemanticWorkerAction::APPLY_AND_VERIFY ||
-			    entry.source_kind != SemanticSourceKind::EXTENSION_SETTING) {
-				ThrowDuckSkeinError(
-				    DuckSkeinErrorClass::STRICT_DESERIALIZATION_REJECTED, "INVALID_SESSION_SEMANTIC_ACTION",
-				    StringUtil::Format("temporal extension setting '%s' requires EXTENSION_SETTING + APPLY_AND_VERIFY",
-				                       entry.semantic_id));
-			}
-			const char *option_name = (entry.semantic_id == "timezone") ? "TimeZone" : "Calendar";
-			ApplyAndVerifyExtensionVarcharSetting(context, entry, option_name);
-			continue;
-		}
-
-		if (entry.worker_action == SemanticWorkerAction::COORDINATOR_ONLY) {
-			continue;
-		}
-		if (entry.worker_action == SemanticWorkerAction::ALREADY_BOUND_IN_PLAN) {
-			if (entry.semantic_id == "default_collation") {
-				RequireVarcharSettingType(entry);
-			}
-			continue;
-		}
-
-		if (entry.source_kind != SemanticSourceKind::CORE_SETTING) {
-			ThrowDuckSkeinError(
-			    DuckSkeinErrorClass::STRICT_DESERIALIZATION_REJECTED, "UNKNOWN_SESSION_SEMANTIC",
-			    StringUtil::Format("unsupported non-core APPLY_AND_VERIFY setting '%s'", entry.semantic_id));
-		}
-
-		if (entry.semantic_id == "default_order") {
-			RequireVarcharSettingType(entry);
-			if (entry.canonical_value != "ASCENDING" && entry.canonical_value != "DESCENDING") {
-				ThrowDuckSkeinError(DuckSkeinErrorClass::STRICT_DESERIALIZATION_REJECTED,
-				                    "SESSION_SEMANTICS_INVALID_VALUE",
-				                    StringUtil::Format("invalid default_order value '%s'", entry.canonical_value));
-			}
-			Settings::Set<DefaultOrderSetting>(context, SetScope::SESSION, Value(entry.canonical_value));
-			const string actual = EnumUtil::ToChars(Settings::Get<DefaultOrderSetting>(context));
-			VerifyReadbackMatches(entry.semantic_id, entry.canonical_value, actual);
-		} else if (entry.semantic_id == "default_null_order") {
-			RequireVarcharSettingType(entry);
-			if (entry.canonical_value != "NULLS_FIRST" && entry.canonical_value != "NULLS_LAST" &&
-			    entry.canonical_value != "NULLS_FIRST_ON_ASC_LAST_ON_DESC" &&
-			    entry.canonical_value != "NULLS_LAST_ON_ASC_FIRST_ON_DESC") {
-				ThrowDuckSkeinError(DuckSkeinErrorClass::STRICT_DESERIALIZATION_REJECTED,
-				                    "SESSION_SEMANTICS_INVALID_VALUE",
-				                    StringUtil::Format("invalid default_null_order value '%s'", entry.canonical_value));
-			}
-			Settings::Set<DefaultNullOrderSetting>(context, SetScope::SESSION, Value(entry.canonical_value));
-			const string actual = EnumUtil::ToChars(Settings::Get<DefaultNullOrderSetting>(context));
-			VerifyReadbackMatches(entry.semantic_id, entry.canonical_value, actual);
-		} else if (entry.semantic_id == "disable_timestamptz_casts") {
-			const bool parsed = ParseStrictBoolSetting(entry);
-			Settings::Set<DisableTimestamptzCastsSetting>(context, SetScope::SESSION, Value::BOOLEAN(parsed));
-			const string actual = Settings::Get<DisableTimestamptzCastsSetting>(context) ? "true" : "false";
-			VerifyReadbackMatches(entry.semantic_id, entry.canonical_value, actual);
-		} else if (entry.semantic_id == "preserve_insertion_order") {
-			const bool parsed = ParseStrictBoolSetting(entry);
-			Settings::Set<PreserveInsertionOrderSetting>(context, SetScope::SESSION, Value::BOOLEAN(parsed));
-			const string actual = Settings::Get<PreserveInsertionOrderSetting>(context) ? "true" : "false";
-			VerifyReadbackMatches(entry.semantic_id, entry.canonical_value, actual);
-		} else if (entry.semantic_id == "integer_division") {
-			const bool parsed = ParseStrictBoolSetting(entry);
-			Settings::Set<IntegerDivisionSetting>(context, SetScope::SESSION, Value::BOOLEAN(parsed));
-			const string actual = Settings::Get<IntegerDivisionSetting>(context) ? "true" : "false";
-			VerifyReadbackMatches(entry.semantic_id, entry.canonical_value, actual);
-		} else if (entry.semantic_id == "scalar_subquery_error_on_multiple_rows") {
-			const bool parsed = ParseStrictBoolSetting(entry);
-			Settings::Set<ScalarSubqueryErrorOnMultipleRowsSetting>(context, SetScope::SESSION, Value::BOOLEAN(parsed));
-			const string actual = Settings::Get<ScalarSubqueryErrorOnMultipleRowsSetting>(context) ? "true" : "false";
-			VerifyReadbackMatches(entry.semantic_id, entry.canonical_value, actual);
-		} else if (entry.semantic_id == "ieee_floating_point_ops") {
-			const bool parsed = ParseStrictBoolSetting(entry);
-			Settings::Set<IeeeFloatingPointOpsSetting>(context, SetScope::SESSION, Value::BOOLEAN(parsed));
-			const string actual = Settings::Get<IeeeFloatingPointOpsSetting>(context) ? "true" : "false";
-			VerifyReadbackMatches(entry.semantic_id, entry.canonical_value, actual);
-		} else {
-			ThrowDuckSkeinError(
-			    DuckSkeinErrorClass::STRICT_DESERIALIZATION_REJECTED, "UNKNOWN_SESSION_SEMANTIC",
-			    StringUtil::Format("unknown required APPLY_AND_VERIFY setting '%s'", entry.semantic_id));
-		}
-	}
-
-	vector<string> missing_required;
-	for (const auto &required_id : RequiredCoreSemanticIds()) {
-		if (seen_ids.find(required_id) == seen_ids.end()) {
-			missing_required.push_back(required_id);
-		}
-	}
-	const auto &db_config = DBConfig::GetConfig(context);
-	if (db_config.HasExtensionOption("Calendar") && seen_ids.find("calendar") == seen_ids.end()) {
-		missing_required.push_back("calendar");
-	}
-	if (db_config.HasExtensionOption("TimeZone") && seen_ids.find("timezone") == seen_ids.end()) {
-		missing_required.push_back("timezone");
-	}
-	if (!missing_required.empty()) {
-		ThrowDuckSkeinError(DuckSkeinErrorClass::STRICT_DESERIALIZATION_REJECTED, "SESSION_SEMANTICS_INCOMPLETE",
-		                    StringUtil::Format("session semantics manifest omits required setting(s): %s",
-		                                       StringUtil::Join(missing_required, ", ")));
 	}
 }
 
@@ -985,7 +639,7 @@ PlanSealContext::PlanSealContext(ClientContext &coordinator_ctx, const FrozenQue
 
 	validation_con = make_uniq<Connection>(Connection::CreateInternal(*coordinator_ctx.db));
 	auto &validation_ctx = *validation_con->context;
-	session_semantics.ApplyAndVerifyOnWorker(validation_ctx);
+	session_semantics.Apply(validation_ctx);
 	Settings::Set<PipelineDependencyModeSetting>(validation_ctx, SetScope::SESSION,
 	                                             Value(EnumUtil::ToChars(PipelineDependencyMode::FORCE_SATURATION)));
 }
@@ -1153,28 +807,12 @@ PlanEnvelope PlanEnvelopeCodec::DecodeAndValidate(const vector<data_t> &wire_byt
 	}
 
 	// SessionSemanticsManifest
-	envelope.session_semantics.duckdb_build_compatibility_id =
-	    reader.ReadString("session_semantics.duckdb_build_compatibility_id");
-	const idx_t sem_count = reader.ReadCount("session_semantics.entries", 3 * sizeof(uint64_t) + 3);
-	envelope.session_semantics.entries.reserve(sem_count);
-	for (idx_t i = 0; i < sem_count; i++) {
+	const idx_t setting_count = reader.ReadCount("session_semantics.entries", 2 * sizeof(uint64_t));
+	envelope.session_semantics.entries.reserve(setting_count);
+	for (idx_t i = 0; i < setting_count; i++) {
 		SessionSemanticsEntry entry;
-		entry.semantic_id = reader.ReadString("semantic_id");
-		const uint8_t src_kind = reader.ReadU8("source_kind");
-		if (src_kind > static_cast<uint8_t>(SemanticSourceKind::CLIENT_CONVERSION)) {
-			ThrowDuckSkeinError(DuckSkeinErrorClass::STRICT_DESERIALIZATION_REJECTED, "CORRUPT_ENVELOPE",
-			                    StringUtil::Format("invalid SemanticSourceKind value %u", src_kind));
-		}
-		entry.source_kind = static_cast<SemanticSourceKind>(src_kind);
-		entry.canonical_type = reader.ReadString("canonical_type");
-		entry.canonical_value = reader.ReadString("canonical_value");
-		entry.phase_mask = reader.ReadU8("phase_mask");
-		const uint8_t action = reader.ReadU8("worker_action");
-		if (action > static_cast<uint8_t>(SemanticWorkerAction::COORDINATOR_ONLY)) {
-			ThrowDuckSkeinError(DuckSkeinErrorClass::STRICT_DESERIALIZATION_REJECTED, "CORRUPT_ENVELOPE",
-			                    StringUtil::Format("invalid SemanticWorkerAction value %u", action));
-		}
-		entry.worker_action = static_cast<SemanticWorkerAction>(action);
+		entry.name = reader.ReadString("session_semantics.name");
+		entry.value = reader.ReadString("session_semantics.value");
 		envelope.session_semantics.entries.push_back(std::move(entry));
 	}
 

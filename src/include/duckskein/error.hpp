@@ -49,6 +49,11 @@ string FormatDuckSkeinError(DuckSkeinErrorClass error_class, const string &sub_c
 // Throws the appropriate typed DuckDB exception carrying a formatted DuckSkein diagnostic message.
 [[noreturn]] void ThrowDuckSkeinError(DuckSkeinErrorClass error_class, const string &sub_code, const string &detail);
 
+// Throws the error that another process has reported with the text of its exception. An error of the query, such as a
+// failed cast, is thrown as DuckDB would throw it here. An internal error says that the other process is broken, not
+// this one, so it becomes EXCHANGE_FAILED with `sub_code`. So does a text that is not from a DuckDB exception.
+[[noreturn]] void ThrowRemoteError(const string &what, const string &sub_code);
+
 // Computes a domain-separated 64-character lowercase hex SHA-256 digest over the supplied bytes.
 string ComputeSha256Hex(const string &domain, const void *data, idx_t len);
 string ComputeSha256Hex(const string &domain, const string &payload);
