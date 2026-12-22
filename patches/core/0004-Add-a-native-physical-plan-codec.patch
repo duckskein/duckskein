@@ -1648,7 +1648,7 @@ index 23ddfcaba37..81d63b12066 100644
  
  	ScalarFunction list_fun({}, LogicalType::LIST(LogicalType::TEMPLATE("T")), RepeatListFunction);
 diff --git a/extension/core_functions/scalar/union/union_extract.cpp b/extension/core_functions/scalar/union/union_extract.cpp
-index 7edb6ecc9ed..498c6d2cb27 100644
+index 7edb6ecc9ed..e72064a87a6 100644
 --- a/extension/core_functions/scalar/union/union_extract.cpp
 +++ b/extension/core_functions/scalar/union/union_extract.cpp
 @@ -1,5 +1,7 @@
@@ -1659,7 +1659,7 @@ index 7edb6ecc9ed..498c6d2cb27 100644
  #include "duckdb/common/string_util.hpp"
  #include "duckdb/execution/expression_executor.hpp"
  #include "duckdb/planner/expression/bound_function_expression.hpp"
-@@ -103,6 +105,33 @@ unique_ptr<FunctionData> UnionExtractBind(BindScalarFunctionInput &input) {
+@@ -103,6 +105,34 @@ unique_ptr<FunctionData> UnionExtractBind(BindScalarFunctionInput &input) {
  	return make_uniq<UnionExtractBindData>(key, key_index, return_type);
  }
  
@@ -1678,7 +1678,8 @@ index 7edb6ecc9ed..498c6d2cb27 100644
 +		throw SerializationException("union_extract requires at least one argument");
 +	}
 +	auto &union_type = function.GetArguments()[0];
-+	if (union_type.id() != LogicalTypeId::UNION || index >= UnionType::GetMemberCount(union_type)) {
++	if (union_type.id() != LogicalTypeId::UNION || !union_type.HasParameters() ||
++	    index >= UnionType::GetMemberCount(union_type)) {
 +		throw SerializationException("union_extract extracts member %llu of %s", index, union_type.ToString());
 +	}
 +	auto &return_type = deserializer.Get<const LogicalType &>();
@@ -1693,7 +1694,7 @@ index 7edb6ecc9ed..498c6d2cb27 100644
  } // namespace
  
  ScalarFunction UnionExtractFun::GetFunction() {
-@@ -110,6 +139,8 @@ ScalarFunction UnionExtractFun::GetFunction() {
+@@ -110,6 +140,8 @@ ScalarFunction UnionExtractFun::GetFunction() {
  	ScalarFunction fun({}, LogicalType::ANY, UnionExtractFunction, UnionExtractBind, nullptr, nullptr);
  	fun.GetSignature().AddParameter("union", LogicalTypeId::UNION).AddParameter("tag", LogicalType::VARCHAR);
  	fun.SetResolveTypesCallback(UnionExtractResolveTypes);
@@ -8723,7 +8724,7 @@ index b96c2bedc27..fa97edf0e20 100644
  }
  
 diff --git a/src/function/scalar/struct/struct_extract.cpp b/src/function/scalar/struct/struct_extract.cpp
-index 67037601712..389e5e4414e 100644
+index 67037601712..2cb0e840537 100644
 --- a/src/function/scalar/struct/struct_extract.cpp
 +++ b/src/function/scalar/struct/struct_extract.cpp
 @@ -2,6 +2,7 @@
@@ -8734,7 +8735,7 @@ index 67037601712..389e5e4414e 100644
  #include "duckdb/function/scalar/struct_functions.hpp"
  #include "duckdb/function/scalar/nested_functions.hpp"
  #include "duckdb/planner/expression/bound_function_expression.hpp"
-@@ -136,11 +137,41 @@ unique_ptr<FunctionData> StructExtractAtFun::GetBindData(idx_t index) {
+@@ -136,11 +137,42 @@ unique_ptr<FunctionData> StructExtractAtFun::GetBindData(idx_t index) {
  	return make_uniq<StructExtractBindData>(index);
  }
  
@@ -8750,7 +8751,8 @@ index 67037601712..389e5e4414e 100644
 +		throw SerializationException("struct_extract requires at least one argument");
 +	}
 +	auto &struct_type = function.GetArguments()[0];
-+	if (struct_type.InternalType() != PhysicalType::STRUCT || index >= StructType::GetChildCount(struct_type)) {
++	if (struct_type.InternalType() != PhysicalType::STRUCT || !struct_type.HasParameters() ||
++	    index >= StructType::GetChildCount(struct_type)) {
 +		throw SerializationException("Entry %llu cannot be extracted from %s", index, struct_type);
 +	}
 +	auto &return_type = deserializer.Get<const LogicalType &>();
@@ -8776,7 +8778,7 @@ index 67037601712..389e5e4414e 100644
  	return fun;
  }
  
-@@ -149,6 +180,7 @@ ScalarFunction GetIndexExtractFunction() {
+@@ -149,6 +181,7 @@ ScalarFunction GetIndexExtractFunction() {
  	                   PropagateStructExtractStats);
  	fun.GetSignature().AddParameter("tuple", LogicalTypeId::TUPLE).AddParameter("index", LogicalType::BIGINT);
  	fun.SetResolveTypesCallback(StructExtractResolveTypes<StructExtractKey::INDEX>);
@@ -8784,7 +8786,7 @@ index 67037601712..389e5e4414e 100644
  	return fun;
  }
  
-@@ -157,6 +189,7 @@ ScalarFunction GetExtractAtFunction() {
+@@ -157,6 +190,7 @@ ScalarFunction GetExtractAtFunction() {
  	                   PropagateStructExtractStats);
  	fun.GetSignature().AddParameter("struct", LogicalTypeId::STRUCT).AddParameter("index", LogicalType::BIGINT);
  	fun.SetResolveTypesCallback(StructExtractResolveTypes<StructExtractKey::INDEX_AT>);
@@ -11063,6 +11065,18 @@ index 1771cc97711..5244ddde7fb 100644
  		//	New window function
  		auto entry = FunctionSerializer::Deserialize<BoundWindowFunction, WindowFunctionCatalogEntry>(
  		    deserializer, CatalogType::WINDOW_FUNCTION_ENTRY, children, return_type);
+diff --git a/src/planner/filter/struct_filter.cpp b/src/planner/filter/struct_filter.cpp
+index 83b432bb21c..61e855c3e5f 100644
+--- a/src/planner/filter/struct_filter.cpp
++++ b/src/planner/filter/struct_filter.cpp
+@@ -19,6 +19,7 @@ unique_ptr<Expression> LegacyStructFilter::ToExpression(const Expression &column
+ 	arguments.push_back(make_uniq<BoundConstantExpression>(Value::BIGINT(NumericCast<int64_t>(child_idx + 1))));
+ 
+ 	BoundScalarFunction bound_func(GetExtractAtFunction());
++	bound_func.GetArguments()[0] = column.GetReturnType();
+ 	bound_func.SetReturnType(StructType::GetChildType(column.GetReturnType(), child_idx));
+ 
+ 	auto child = make_uniq<BoundFunctionExpression>(std::move(bound_func), std::move(arguments),
 diff --git a/src/planner/filter/table_filter_dynamic_function.cpp b/src/planner/filter/table_filter_dynamic_function.cpp
 index 4b0a0cbf8fd..a26227e9940 100644
 --- a/src/planner/filter/table_filter_dynamic_function.cpp
@@ -11390,10 +11404,10 @@ index c3b5f3ee449..c55ef670ae9 100644
      test_lifecycle_hooks.cpp
 diff --git a/test/api/test_physical_plan_codec.cpp b/test/api/test_physical_plan_codec.cpp
 new file mode 100644
-index 00000000000..77224ef9416
+index 00000000000..6d659673e1e
 --- /dev/null
 +++ b/test/api/test_physical_plan_codec.cpp
-@@ -0,0 +1,1521 @@
+@@ -0,0 +1,1540 @@
 +#include "catch.hpp"
 +#include "test_config.hpp"
 +#include "test_helpers.hpp"
@@ -11781,6 +11795,7 @@ index 00000000000..77224ef9416
 +	    "COPY (SELECT * FROM t WHERE a >= 1000) TO '" + path("part_2.parquet") + "'",
 +	    "COPY (SELECT a, c FROM t) TO '" + path("narrow.parquet") + "'",
 +	    "COPY t TO '" + path("hive") + "' (FORMAT parquet, PARTITION_BY (b))",
++	    "COPY (SELECT a, {'x': a, 'y': {'z': b}} AS s FROM t) TO '" + path("struct.parquet") + "'",
 +	};
 +	for (auto &copy : copies) {
 +		REQUIRE_NO_FAIL(coordinator.Query(copy));
@@ -11810,9 +11825,15 @@ index 00000000000..77224ef9416
 +	    "SELECT * FROM read_parquet('" + path("t.parquet") +
 +	        "', schema = map {'a': {'name': 'a', 'type': 'DOUBLE', 'default_value': NULL}, 'c': {'name': 'c', 'type': "
 +	        "'VARCHAR', 'default_value': NULL}})",
++	    // pushed down filters on the fields of a struct
++	    "SELECT a, s FROM read_parquet('" + path("struct.parquet") + "') WHERE s.x > 100 AND s.y.z = 3",
 +	};
 +	for (auto &query : queries) {
 +		RequireExactRestore(coordinator, worker, query);
++		// a copy of a logical plan holds the table filters that were restored from the format of older versions
++		RequireExactPlanRestore(coordinator, worker, [&](ClientContext &context) {
++			return PhysicalPlanGenerator(context).Plan(PlanLogical(context, query)->Copy(context));
++		});
 +	}
 +}
 +
@@ -12429,64 +12450,76 @@ index 00000000000..77224ef9416
 +			    LogicalType::INTEGER);
 +			REQUIRE_THROWS_AS(Decode(context, empty_union_extract), SerializationException);
 +
-+			// 5. struct_extract with forged return_type (VARCHAR instead of field type INTEGER).
++			// 5. struct_extract with forged return_type (VARCHAR instead of field type INTEGER), or without the fields.
 +			auto struct_type = LogicalType::STRUCT({{"a", LogicalType::INTEGER}});
-+			auto forged_struct_return = write_projection_with_raw_fn(
-+			    [&](Serializer &e) {
-+				    e.WriteProperty(100, "class", ExpressionClass::BOUND_FUNCTION);
-+				    e.WriteProperty(101, "type", ExpressionType::BOUND_FUNCTION);
-+				    e.WriteProperty(200, "return_type", LogicalType::VARCHAR);
-+				    vector<unique_ptr<Expression>> kids;
-+				    kids.push_back(make_uniq<BoundConstantExpression>(Value::STRUCT(struct_type, {Value::INTEGER(7)})));
-+				    kids.push_back(make_uniq<BoundConstantExpression>(Value("a")));
-+				    e.WriteProperty(201, "children", kids);
-+				    e.WriteProperty<vector<LogicalType>>(501, "arguments", {struct_type, LogicalType::VARCHAR});
-+				    e.WriteProperty(507, "qname",
-+				                    QualifiedName(Identifier::SystemCatalog(), Identifier::DefaultSchema(),
-+				                                  Identifier("struct_extract")));
-+				    e.WriteProperty(503, "has_serialize", true);
-+				    e.WriteProperty<idx_t>(508, "positional_arguments", 2);
-+				    e.WriteProperty<string>(510, "overload", "(struct := STRUCT, entry := VARCHAR)");
-+				    e.WriteProperty(511, "overload_entry",
-+				                    QualifiedName(Identifier::SystemCatalog(), Identifier::DefaultSchema(),
-+				                                  Identifier("struct_extract")));
-+				    e.WriteObject(504, "function_data",
-+				                  [](Serializer &fd) { fd.WriteProperty<idx_t>(100, "index", 0); });
-+				    e.WriteProperty(202, "is_operator", false);
-+			    },
-+			    LogicalType::VARCHAR);
++			auto forge_struct_extract = [&](const LogicalType &argument_type) {
++				return write_projection_with_raw_fn(
++				    [&](Serializer &e) {
++					    e.WriteProperty(100, "class", ExpressionClass::BOUND_FUNCTION);
++					    e.WriteProperty(101, "type", ExpressionType::BOUND_FUNCTION);
++					    e.WriteProperty(200, "return_type", LogicalType::VARCHAR);
++					    vector<unique_ptr<Expression>> kids;
++					    kids.push_back(
++					        make_uniq<BoundConstantExpression>(Value::STRUCT(struct_type, {Value::INTEGER(7)})));
++					    kids.push_back(make_uniq<BoundConstantExpression>(Value("a")));
++					    e.WriteProperty(201, "children", kids);
++					    e.WriteProperty<vector<LogicalType>>(501, "arguments", {argument_type, LogicalType::VARCHAR});
++					    e.WriteProperty(507, "qname",
++					                    QualifiedName(Identifier::SystemCatalog(), Identifier::DefaultSchema(),
++					                                  Identifier("struct_extract")));
++					    e.WriteProperty(503, "has_serialize", true);
++					    e.WriteProperty<idx_t>(508, "positional_arguments", 2);
++					    e.WriteProperty<string>(510, "overload", "(struct := STRUCT, entry := VARCHAR)");
++					    e.WriteProperty(511, "overload_entry",
++					                    QualifiedName(Identifier::SystemCatalog(), Identifier::DefaultSchema(),
++					                                  Identifier("struct_extract")));
++					    e.WriteObject(504, "function_data",
++					                  [](Serializer &fd) { fd.WriteProperty<idx_t>(100, "index", 0); });
++					    e.WriteProperty(202, "is_operator", false);
++				    },
++				    LogicalType::VARCHAR);
++			};
++			auto forged_struct_return = forge_struct_extract(struct_type);
 +			REQUIRE_THROWS_AS(Decode(context, forged_struct_return), SerializationException);
++			auto struct_without_fields = forge_struct_extract(LogicalType(LogicalTypeId::STRUCT));
++			REQUIRE_THROWS_AS(Decode(context, struct_without_fields), SerializationException);
 +
-+			// 6. union_extract with forged return_type (VARCHAR instead of member type INTEGER).
++			// 6. union_extract with forged return_type (VARCHAR instead of member type INTEGER), or without the
++			// members.
 +			auto union_type = LogicalType::UNION({{"a", LogicalType::INTEGER}, {"b", LogicalType::VARCHAR}});
-+			auto forged_union_return = write_projection_with_raw_fn(
-+			    [&](Serializer &e) {
-+				    e.WriteProperty(100, "class", ExpressionClass::BOUND_FUNCTION);
-+				    e.WriteProperty(101, "type", ExpressionType::BOUND_FUNCTION);
-+				    e.WriteProperty(200, "return_type", LogicalType::VARCHAR);
-+				    vector<unique_ptr<Expression>> kids;
-+				    kids.push_back(make_uniq<BoundConstantExpression>(
-+				        Value::UNION(UnionType::CopyMemberTypes(union_type), 0, Value::INTEGER(7))));
-+				    kids.push_back(make_uniq<BoundConstantExpression>(Value("a")));
-+				    e.WriteProperty(201, "children", kids);
-+				    e.WriteProperty<vector<LogicalType>>(501, "arguments", {union_type, LogicalType::VARCHAR});
-+				    e.WriteProperty(507, "qname",
-+				                    QualifiedName(Identifier::SystemCatalog(), Identifier::DefaultSchema(),
-+				                                  Identifier("union_extract")));
-+				    e.WriteProperty(503, "has_serialize", true);
-+				    e.WriteProperty<idx_t>(508, "positional_arguments", 2);
-+				    e.WriteProperty<string>(510, "overload", "(union := UNION, tag := VARCHAR)");
-+				    e.WriteProperty(511, "overload_entry",
-+				                    QualifiedName(Identifier::SystemCatalog(), Identifier::DefaultSchema(),
-+				                                  Identifier("union_extract")));
-+				    e.WriteObject(504, "function_data", [](Serializer &fd) {
-+					    fd.WriteProperty<string>(100, "key", "a");
-+					    fd.WriteProperty<idx_t>(101, "index", 0);
-+				    });
-+				    e.WriteProperty(202, "is_operator", false);
-+			    },
-+			    LogicalType::VARCHAR);
++			auto forge_union_extract = [&](const LogicalType &argument_type) {
++				return write_projection_with_raw_fn(
++				    [&](Serializer &e) {
++					    e.WriteProperty(100, "class", ExpressionClass::BOUND_FUNCTION);
++					    e.WriteProperty(101, "type", ExpressionType::BOUND_FUNCTION);
++					    e.WriteProperty(200, "return_type", LogicalType::VARCHAR);
++					    vector<unique_ptr<Expression>> kids;
++					    kids.push_back(make_uniq<BoundConstantExpression>(
++					        Value::UNION(UnionType::CopyMemberTypes(union_type), 0, Value::INTEGER(7))));
++					    kids.push_back(make_uniq<BoundConstantExpression>(Value("a")));
++					    e.WriteProperty(201, "children", kids);
++					    e.WriteProperty<vector<LogicalType>>(501, "arguments", {argument_type, LogicalType::VARCHAR});
++					    e.WriteProperty(507, "qname",
++					                    QualifiedName(Identifier::SystemCatalog(), Identifier::DefaultSchema(),
++					                                  Identifier("union_extract")));
++					    e.WriteProperty(503, "has_serialize", true);
++					    e.WriteProperty<idx_t>(508, "positional_arguments", 2);
++					    e.WriteProperty<string>(510, "overload", "(union := UNION, tag := VARCHAR)");
++					    e.WriteProperty(511, "overload_entry",
++					                    QualifiedName(Identifier::SystemCatalog(), Identifier::DefaultSchema(),
++					                                  Identifier("union_extract")));
++					    e.WriteObject(504, "function_data", [](Serializer &fd) {
++						    fd.WriteProperty<string>(100, "key", "a");
++						    fd.WriteProperty<idx_t>(101, "index", 0);
++					    });
++					    e.WriteProperty(202, "is_operator", false);
++				    },
++				    LogicalType::VARCHAR);
++			};
++			auto forged_union_return = forge_union_extract(union_type);
 +			REQUIRE_THROWS_AS(Decode(context, forged_union_return), SerializationException);
++			auto union_without_members = forge_union_extract(LogicalType(LogicalTypeId::UNION));
++			REQUIRE_THROWS_AS(Decode(context, union_without_members), SerializationException);
 +		}
 +
 +		SECTION("M6-3: Operator children must form a strict tree without duplicate or shared DAG edges") {
