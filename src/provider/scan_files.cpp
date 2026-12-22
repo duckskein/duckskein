@@ -122,11 +122,16 @@ void VerifyScanFiles(ClientContext &context, const MultiFileBindData &bind_data)
 			                    "the worker has no file '" + file.path +
 			                        "'; local files must be on storage that all workers share");
 		}
-		// The user can state the size of a file, right or wrong. Only the file system also adds the modification time.
+		// The user can state the size of a file, right or wrong, and can turn its validation off. Only the file system
+		// adds both the size and the modification time.
 		idx_t planned_size = 0;
 		timestamp_t planned_time;
 		if (!file.extended_info->TryGetOption("last_modified", planned_time) ||
 		    !file.extended_info->TryGetOption("file_size", planned_size)) {
+			continue;
+		}
+		bool validate = true;
+		if (file.extended_info->TryGetOption("validate_external_file_cache", validate) && !validate) {
 			continue;
 		}
 		if (planned_size != static_cast<idx_t>(fs.GetFileSize(*handle)) ||

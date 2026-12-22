@@ -156,16 +156,19 @@ TEST_CASE("A worker refuses a file that is not the planned one (DSK-SOURCE-003)"
 	});
 }
 
-TEST_CASE("A file size that the user stated is not checked (DSK-SOURCE-003)", "[duckskein][provider]") {
+TEST_CASE("What the user stated about a file is not checked (DSK-SOURCE-003)", "[duckskein][provider]") {
 	ScanFixture fixture;
-	fixture.WithScan("SELECT sum(i) FROM read_parquet([{'filename': 'data/region=EU/f.parquet', 'file_size': 7}])",
-	                 [&](PhysicalTableScan &, MultiFileBindData &data) {
-		                 auto file = data.file_list->GetFirstFile();
-		                 idx_t size = 0;
-		                 REQUIRE(file.extended_info->TryGetOption("file_size", size));
-		                 REQUIRE(size == 7);
-		                 VerifyScanFiles(*fixture.con.context, data);
-	                 });
+	for (const string options : {"'file_size': 7", "'file_size': 7, 'last_modified': '2024-01-01'::TIMESTAMP, "
+	                                               "'validate_external_file_cache': false"}) {
+		fixture.WithScan("SELECT sum(i) FROM read_parquet([{'filename': 'data/region=EU/f.parquet', " + options + "}])",
+		                 [&](PhysicalTableScan &, MultiFileBindData &data) {
+			                 auto file = data.file_list->GetFirstFile();
+			                 idx_t size = 0;
+			                 REQUIRE(file.extended_info->TryGetOption("file_size", size));
+			                 REQUIRE(size == 7);
+			                 VerifyScanFiles(*fixture.con.context, data);
+		                 });
+	}
 }
 
 TEST_CASE("Scans are split into contiguous parts of about equal size (DSK-SOURCE-003)", "[duckskein][provider]") {
