@@ -1,0 +1,338 @@
+name: DuckSkein CI
+
+on:
+  push:
+    branches:
+      - master
+      - main
+  pull_request:
+    branches:
+      - master
+      - main
+      - "feat/*"
+      - "fix/*"
+      - "ci/*"
+  workflow_dispatch:
+
+concurrency:
+  group: duckskein-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  hygiene:
+    name: Hygiene & clang-format
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: false
+
+      - name: Install pinned clang-format (20.1.8) and PyYAML
+        run: python3 -m pip install --quiet --break-system-packages clang-format==20.1.8 pyyaml
+
+      - name: Run repository hygiene checks
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import re
+          import subprocess
+          import sys
+
+          tracked = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+          failures = []
+
+          # 1. Never track local coding-agent state or external design docs in the repository.
+          for path in tracked:
+              if path.startswith(".pi/") or path == ".pi" or "duckskein_design/" in path:
+                  failures.append(f"Forbidden tracked path: {path}")
+
+          def strip_cpp_comments(source: str) -> str:
+              pattern = re.compile(
+                  r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'',
+                  re.DOTALL,
+              )
+              return pattern.sub(
+                  lambda m: "" if m.group(0).startswith("//") or m.group(0).startswith("/*") else m.group(0),
+                  source,
+              )
+
+          # 2. Enforce pure English, zero const_cast, and zero sleep-based synchronization in tests.
+          english_prefixes = ("src/", "test/", "scripts/", ".github/")
+          english_exact = {"CMakeLists.txt", "Makefile", "README.md", "extension_config.cmake"}
+          for path in tracked:
+              p = pathlib.Path(path)
+              if not p.is_file():
+                  continue
+              check_english = path in english_exact or path.startswith(english_prefixes)
+              if not check_english:
+                  continue
+              text = p.read_text(encoding="utf-8", errors="strict")
+              if re.search(r"[\u4e00-\u9fff]", text):
+                  failures.append(f"Non-English CJK characters found in {path}")
+              if path.startswith(("src/", "test/")) and p.suffix in {".hpp", ".cpp", ".h", ".c"}:
+                  code_only = strip_cpp_comments(text)
+                  if re.search(r"\bconst_cast\s*<", code_only):
+                      failures.append(f"Forbidden const_cast found in {path}")
+                  if path.startswith("test/") and re.search(r"\b(sleep_for|usleep|nanosleep|sleep\s*\()", code_only):
+                      failures.append(f"Forbidden sleep call found in test file {path}")
+
+          if failures:
+              for msg in failures:
+                  print(f"ERROR: {msg}", file=sys.stderr)
+              sys.exit(1)
+          print(f"Hygiene audit passed across {len(tracked)} tracked files.")
+          PY
+
+      - name: Check clang-format across src/ and test/
+        run: |
+          mapfile -t cpp_files < <(git ls-files 'src/*.cpp' 'src/*.hpp' 'test/*.cpp' 'test/*.hpp')
+          if [ "${#cpp_files[@]}" -gt 0 ]; then
+            clang-format --dry-run -Werror "${cpp_files[@]}"
+          fi
+
+      - name: Validate workflow YAML syntax
+        run: |
+          python3 -c "import glob, yaml; [yaml.safe_load(open(p)) for p in glob.glob('.github/workflows/*.yml')]; print('Workflow YAML OK')"
+
+  core-seams:
+    name: Core Seam Patches & Manifest
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: false
+
+      - name: Checkout submodules
+        env:
+          SUBMODULE_TOKEN: ${{ secrets.DUCKSKEIN_SUBMODULE_TOKEN }}
+        run: |
+          git submodule sync --recursive
+          if [ -n "$SUBMODULE_TOKEN" ]; then
+            AUTH_HEADER="$(printf "x-access-token:%s" "$SUBMODULE_TOKEN" | base64 | tr -d '\n')"
+            git -c "http.https://github.com/.extraheader=" \
+                -c "http.https://github.com/duckskein/duckdb.extraheader=AUTHORIZATION: basic ${AUTH_HEADER}" \
+                submodule update --init --force
+          else
+            echo "::error::Missing secret DUCKSKEIN_SUBMODULE_TOKEN (fine-grained PAT with Contents:Read on duckskein/duckdb)."
+            exit 1
+          fi
+
+      - name: Verify Core seam commit order, trailers, codec coverage, and patch export parity
+        run: |
+          bash scripts/export_core_patches.sh
+          git diff --exit-code patches/core/
+          if [ -n "$(git status --porcelain patches/core/)" ]; then
+            echo "ERROR: Untracked or modified files remain in patches/core/:"
+            git status --porcelain patches/core/
+            exit 1
+          fi
+          python3 third_party/duckdb/scripts/physical_plan_codec_coverage.py
+
+  linux-coverage-and-release:
+    name: Linux (Clang, Tests, >=95% Diff Coverage, Release)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: false
+
+      - name: Fetch PR base ref for diff coverage
+        if: github.event_name == 'pull_request'
+        run: git fetch --no-tags origin "+refs/heads/${{ github.base_ref }}:refs/remotes/origin/${{ github.base_ref }}"
+
+      - name: Checkout submodules
+        env:
+          SUBMODULE_TOKEN: ${{ secrets.DUCKSKEIN_SUBMODULE_TOKEN }}
+        run: |
+          git submodule sync --recursive
+          if [ -n "$SUBMODULE_TOKEN" ]; then
+            AUTH_HEADER="$(printf "x-access-token:%s" "$SUBMODULE_TOKEN" | base64 | tr -d '\n')"
+            git -c "http.https://github.com/.extraheader=" \
+                -c "http.https://github.com/duckskein/duckdb.extraheader=AUTHORIZATION: basic ${AUTH_HEADER}" \
+                submodule update --init --force
+          else
+            echo "::error::Missing secret DUCKSKEIN_SUBMODULE_TOKEN (fine-grained PAT with Contents:Read on duckskein/duckdb)."
+            exit 1
+          fi
+
+      - name: Install build, OpenSSL, and LLVM coverage toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build clang llvm lld libssl-dev ccache pkg-config
+
+      - name: Configure ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: duckskein-linux-clang-${{ hashFiles('CMakeLists.txt', 'extension_config.cmake') }}
+          max-size: 2G
+
+      - name: Configure & build coverage test targets
+        run: |
+          cmake -G Ninja \
+            -S third_party/duckdb \
+            -B build/coverage \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DEXTENSION_STATIC_BUILD=1 \
+            -DDUCKDB_EXTENSION_CONFIGS="$PWD/extension_config.cmake" \
+            -DDUCKSKEIN_BUILD_CPP_TESTS=ON \
+            -DDUCKSKEIN_ENABLE_COVERAGE=ON \
+            -DENABLE_UNITTEST_CPP_TESTS=FALSE
+
+          targets=(duckskein_unittest)
+          for optional_target in duckskein_worker duckskein_tpch_test duckskein_tpcds_test; do
+            if grep -q "add_executable(${optional_target}" CMakeLists.txt; then
+              targets+=("${optional_target}")
+            fi
+          done
+          echo "Building targets: ${targets[*]}"
+          cmake --build build/coverage --target "${targets[@]}"
+
+      - name: Run C++ test suites and enforce >=95% LLVM diff line coverage
+        run: |
+          ulimit -n 4096 || true
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE_REF="$(git merge-base "origin/${{ github.base_ref }}" HEAD)"
+            MIN_COV=95
+          else
+            BASE_REF="HEAD~1"
+            MIN_COV=0
+            if ! git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+              BASE_REF="HEAD"
+            fi
+          fi
+
+          BIN_DIR="build/coverage/extension/duckskein"
+          python3 scripts/diff_coverage.py \
+            --base "$BASE_REF" --paths src/ --min-line-coverage 0 \
+            -- "${BIN_DIR}/duckskein_unittest"
+
+          if [ -x "${BIN_DIR}/duckskein_tpch_test" ]; then
+            python3 scripts/diff_coverage.py \
+              --base "$BASE_REF" --append --paths src/ --min-line-coverage 0 \
+              -- "${BIN_DIR}/duckskein_tpch_test"
+          fi
+
+          if [ -x "${BIN_DIR}/duckskein_tpcds_test" ]; then
+            python3 scripts/diff_coverage.py \
+              --base "$BASE_REF" --append --paths src/ --min-line-coverage 0 \
+              -- "${BIN_DIR}/duckskein_tpcds_test"
+          fi
+
+          cov_binaries=(--binary "${BIN_DIR}/duckskein_unittest")
+          for extra_bin in duckskein_worker duckskein_tpch_test duckskein_tpcds_test; do
+            if [ -x "${BIN_DIR}/${extra_bin}" ]; then
+              cov_binaries+=(--binary "${BIN_DIR}/${extra_bin}")
+            fi
+          done
+          python3 scripts/diff_coverage.py \
+            --base "$BASE_REF" --no-run --paths src/ \
+            "${cov_binaries[@]}" \
+            --min-line-coverage "$MIN_COV" \
+            --json /tmp/duckskein-diff-coverage.json
+
+          python3 - <<'PY'
+          import json, os, pathlib
+          report = json.loads(pathlib.Path("/tmp/duckskein-diff-coverage.json").read_text(encoding="utf-8"))
+          summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary:
+              with open(summary, "a", encoding="utf-8") as out:
+                  out.write("### Linux LLVM Diff Coverage\n\n")
+                  out.write(f"- **Base**: `{report.get('base', '')}`\n")
+                  out.write(f"- **Changed-line coverage**: **{report.get('line_pct', 100.0):.2f}%** "
+                            f"({report.get('covered_lines', 0)}/{report.get('total_lines', 0)} lines)\n")
+          PY
+
+      - name: Build Release loadable extension & run sqllogictest
+        env:
+          CC: clang
+          CXX: clang++
+          EXT_RELEASE_FLAGS: "-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache"
+        run: |
+          make release
+          make test
+
+  macos-build-and-test:
+    name: macOS ARM64 (AppleClang, Tests, Release)
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: false
+
+      - name: Checkout submodules
+        env:
+          SUBMODULE_TOKEN: ${{ secrets.DUCKSKEIN_SUBMODULE_TOKEN }}
+        run: |
+          git submodule sync --recursive
+          if [ -n "$SUBMODULE_TOKEN" ]; then
+            AUTH_HEADER="$(printf "x-access-token:%s" "$SUBMODULE_TOKEN" | base64 | tr -d '\n')"
+            git -c "http.https://github.com/.extraheader=" \
+                -c "http.https://github.com/duckskein/duckdb.extraheader=AUTHORIZATION: basic ${AUTH_HEADER}" \
+                submodule update --init --force
+          else
+            echo "::error::Missing secret DUCKSKEIN_SUBMODULE_TOKEN (fine-grained PAT with Contents:Read on duckskein/duckdb)."
+            exit 1
+          fi
+
+      - name: Install Ninja, ccache, and OpenSSL 3
+        run: brew install ninja ccache openssl@3
+
+      - name: Configure ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: duckskein-macos-arm64-${{ hashFiles('CMakeLists.txt', 'extension_config.cmake') }}
+          max-size: 2G
+
+      - name: Build & run C++ test suites
+        run: |
+          cmake -G Ninja \
+            -S third_party/duckdb \
+            -B build/reldebug \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DEXTENSION_STATIC_BUILD=1 \
+            -DDUCKDB_EXTENSION_CONFIGS="$PWD/extension_config.cmake" \
+            -DDUCKSKEIN_BUILD_CPP_TESTS=ON \
+            -DENABLE_UNITTEST_CPP_TESTS=FALSE
+
+          targets=(duckskein_unittest)
+          for optional_target in duckskein_worker duckskein_tpch_test duckskein_tpcds_test; do
+            if grep -q "add_executable(${optional_target}" CMakeLists.txt; then
+              targets+=("${optional_target}")
+            fi
+          done
+          cmake --build build/reldebug --target "${targets[@]}"
+
+          ulimit -n 4096 || true
+          BIN_DIR="build/reldebug/extension/duckskein"
+          "${BIN_DIR}/duckskein_unittest"
+          if [ -x "${BIN_DIR}/duckskein_tpch_test" ]; then
+            "${BIN_DIR}/duckskein_tpch_test"
+          fi
+          if [ -x "${BIN_DIR}/duckskein_tpcds_test" ]; then
+            "${BIN_DIR}/duckskein_tpcds_test"
+          fi
+
+      - name: Build Release loadable extension & run sqllogictest
+        env:
+          EXT_RELEASE_FLAGS: "-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache"
+        run: |
+          make release
+          make test
