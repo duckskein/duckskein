@@ -1149,6 +1149,53 @@ TEST_CASE("End-to-end 3-worker real TCP distributed execution, SHARED_SPOOL, EXP
 		AssertResultsEqual(*expected, *actual, true, setting);
 		QueryOk(con, "RESET SESSION " + setting.substr(0, setting.find(' ')));
 	}
+	// Like age(timestamp), this function reads when the transaction started, on a Worker and on the Coordinator.
+	for (auto *db : {&coord_db, &worker1_db, &worker2_db}) {
+		ExtensionLoader loader(*db->instance, "duckskein_test");
+		loader.RegisterFunction(
+		    ScalarFunction("statement_start", {LogicalType::BIGINT}, LogicalType::TIMESTAMP, StatementStart));
+	}
+	for (const string rows : {"orders", "(SELECT count(*) AS o_orderkey FROM orders)"}) {
+		auto starts =
+		    QueryOk(con, "SELECT DISTINCT epoch_us(statement_start(o_orderkey)) - epoch_us(now()) FROM " + rows);
+		REQUIRE(starts->RowCount() == 1);
+		REQUIRE(Cell(*starts, 0, 0) == Value::BIGINT(0));
+	}
+	// A Worker opens the files itself, with the settings of the client.
+	const string binary_file = EscapeSqlPath(data_dir.dir / "binary.parquet");
+	QueryOk(con, "COPY (SELECT ('v' || range)::BLOB AS b FROM range(10)) TO '" + binary_file + "'");
+	QueryOk(con, "SET SESSION binary_as_string = true");
+	REQUIRE(Cell(*QueryOk(con, "SELECT max(upper(b)) FROM read_parquet('" + binary_file + "')"), 0, 0) == Value("V9"));
+	QueryOk(con, "RESET SESSION binary_as_string");
+	// The keys of PRAGMA add_parquet_key are not sent to the Workers.
+	const string encrypted = EscapeSqlPath(data_dir.dir / "encrypted.parquet");
+	QueryOk(con, "SET GLOBAL force_mbedtls_unsafe = 'true'");
+	QueryOk(con, "PRAGMA add_parquet_key('key', '0123456789112345')");
+	QueryOk(con,
+	        "COPY (SELECT range AS i FROM range(10)) TO '" + encrypted + "' (ENCRYPTION_CONFIG {footer_key: 'key'})");
+	RequireRunsLocally(con,
+	                   "SELECT sum(i) FROM read_parquet('" + encrypted + "', encryption_config = {footer_key: 'key'})",
+	                   "the keys of an encrypted file are only known to the Coordinator", "encrypted_file");
+	// A row of more than 64 MiB does not fit the credit of an exchange.
+	QueryOk(con, "SET SESSION duckskein_exchange_credit_bytes = 1048576");
+	REQUIRE(Cell(*QueryOk(con, "SELECT sum(len(names)) FROM (SELECT list(repeat('x', 250000) || o_orderkey) AS names "
+	                           "FROM orders)"),
+	             0, 0) == Value::HUGEINT(300));
+	QueryOk(con, "RESET SESSION duckskein_exchange_credit_bytes");
+	// If the Coordinator fails while the Workers still send, the client sees its error, not that of a stopped Worker.
+	for (idx_t i = 0; i < 20; i++) {
+		QueryExpectError(
+		    con,
+		    "SELECT sum(l_orderkey) FROM lineitem JOIN (SELECT list(o_orderkey) AS keys FROM orders) ON "
+		    "CASE WHEN l_orderkey = 1 THEN error('the join fails') ELSE list_contains(keys, l_orderkey) END",
+		    "the join fails");
+	}
+	// A statement that runs out of its time gets the error of DuckDB, not that of a stopped Worker.
+	QueryOk(con, "SET GLOBAL debug_local_file_system_delay_ms = 50");
+	QueryOk(con, "SET SESSION max_execution_time = 20");
+	QueryExpectError(con, "SELECT sum(l_orderkey) FROM lineitem", "Query exceeded maximum execution time");
+	QueryOk(con, "RESET SESSION max_execution_time");
+	QueryOk(con, "RESET GLOBAL debug_local_file_system_delay_ms");
 	// DuckDB computes the minimum of a collation with another function, and that one cannot be sent to a Worker.
 	RequireRunsLocally(con, "SELECT min(o_status COLLATE NOCASE) FROM orders",
 	                   "Function \"arg_min\" has no catalog overload", "collated_min");

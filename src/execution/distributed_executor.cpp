@@ -3931,7 +3931,7 @@ public:
 					                    "Distributed query '" + query_id + "' was cancelled during SHARED_SPOOL wave");
 				}
 				if (any_worker_failed.load(std::memory_order_acquire)) {
-					ThrowRemoteError(FirstWorkerError(), "WORKER_STAGE_FAILED");
+					ThrowRemoteError(FirstError(), "WORKER_STAGE_FAILED");
 				}
 			}
 		} else {
@@ -4056,9 +4056,18 @@ public:
 		return any_worker_failed.load(std::memory_order_acquire);
 	}
 
-	string FirstWorkerError() const {
+	// Keeps the first error of the stages and of the Coordinator. The rest of the query is interrupted when one part of
+	// it fails, so an interrupt gives way to an error that arrives later.
+	void RecordError(const string &what) {
 		std::lock_guard<std::mutex> guard(error_mutex);
-		return first_worker_error;
+		if (first_error.empty() || (IsInterrupt(first_error) && !IsInterrupt(what))) {
+			first_error = what;
+		}
+	}
+
+	string FirstError() const {
+		std::lock_guard<std::mutex> guard(error_mutex);
+		return first_error;
 	}
 
 	const SessionSemanticsManifest &SessionSemantics() const {
@@ -4119,7 +4128,7 @@ private:
 		try {
 			threads.emplace_back([this, stage_ptr, worker_pos, decrement_and_notify]() {
 				ScopeExit notify_done(decrement_and_notify);
-				RunWorkerTask(*stage_ptr, worker_pos, /*cancel_on_fail=*/true);
+				RunWorkerTask(*stage_ptr, worker_pos);
 			});
 		} catch (...) {
 			decrement_and_notify();
@@ -4235,29 +4244,17 @@ private:
 		}
 	}
 
-	void RecordWorkerError(const string &what, bool notify_cancel) {
-		bool first = false;
-		{
-			std::lock_guard<std::mutex> guard(error_mutex);
-			first = first_worker_error.empty();
-			// The other stages are interrupted when one of them fails. The error of that stage is the one to report,
-			// also if it arrives later.
-			if (first || (IsInterrupt(first_worker_error) && !IsInterrupt(what))) {
-				first_worker_error = what;
-			}
-		}
+	void RecordWorkerError(const string &what) {
+		RecordError(what);
 		any_worker_failed.store(true, std::memory_order_release);
-		DisableUnpublishedFilters(NumericLimits<uint32_t>::Maximum());
-		if (first && notify_cancel) {
-			CancelAllWorkers(what);
-		}
+		CancelAllWorkers(what);
 	}
 
 	static bool IsInterrupt(const string &what) {
 		return ErrorData(what).Type() == ExceptionType::INTERRUPT;
 	}
 
-	void RunWorkerTask(const DistributedStageDescriptor &stage, uint32_t worker_pos, bool cancel_on_fail) {
+	void RunWorkerTask(const DistributedStageDescriptor &stage, uint32_t worker_pos) {
 		try {
 			auto req = BuildStartRequest(stage, worker_pos);
 			const auto target_ep = ParseAndNormalizeEndpoint(plan.workers[worker_pos].endpoint);
@@ -4287,7 +4284,7 @@ private:
 			if (!resp.ok) {
 				DisableUnpublishedFilters(stage.stage_id);
 				const string err = resp.error_message.empty() ? "Worker stage task failed" : resp.error_message;
-				RecordWorkerError(err, cancel_on_fail);
+				RecordWorkerError(err);
 				return;
 			}
 
@@ -4367,7 +4364,7 @@ private:
 			}
 		} catch (const std::exception &ex) {
 			DisableUnpublishedFilters(stage.stage_id);
-			RecordWorkerError(ex.what(), cancel_on_fail);
+			RecordWorkerError(ex.what());
 		}
 	}
 
@@ -4416,7 +4413,7 @@ private:
 	std::atomic<uint64_t> total_worker_opt_invocations {0};
 	std::atomic<bool> any_worker_failed {false};
 	mutable std::mutex error_mutex;
-	string first_worker_error;
+	string first_error;
 };
 
 enum class StreamChunkStatus : uint8_t { CHUNK = 0, BLOCKED = 1, FINISHED = 2 };
@@ -4556,8 +4553,8 @@ public:
 					                    "Coordinator root gather channel was not prepared");
 				}
 			}
-		} catch (...) {
-			HandleConsumerFailureAndRethrow();
+		} catch (std::exception &ex) {
+			HandleConsumerFailureAndRethrow(ex.what());
 		}
 	}
 
@@ -4612,7 +4609,7 @@ public:
 								hub->CancelQuery(plan.query_id, "early_stop");
 							}
 						}
-						FinishAndCleanup(/*finished_cleanly=*/true);
+						FinishAndCleanup();
 						return StreamChunkStatus::FINISHED;
 					}
 					if (chunk->size() > 0) {
@@ -4628,7 +4625,7 @@ public:
 				while (true) {
 					if (!spool_reader) {
 						if (spool_segment_idx >= spool_segments.size()) {
-							FinishAndCleanup(/*finished_cleanly=*/true);
+							FinishAndCleanup();
 							return StreamChunkStatus::FINISHED;
 						}
 						const auto &seg = spool_segments[spool_segment_idx];
@@ -4667,11 +4664,11 @@ public:
 				if (status == PopStatus::BLOCKED) {
 					return StreamChunkStatus::BLOCKED;
 				}
-				FinishAndCleanup(/*finished_cleanly=*/true);
+				FinishAndCleanup();
 				return StreamChunkStatus::FINISHED;
 			}
-		} catch (...) {
-			HandleConsumerFailureAndRethrow();
+		} catch (std::exception &ex) {
+			HandleConsumerFailureAndRethrow(ex.what());
 		}
 	}
 
@@ -4766,8 +4763,7 @@ private:
 		    make_shared_ptr<const DuckSkeinRuntimeProfileOverlay>(std::move(overlay));
 	}
 
-	void TeardownResources(bool finished_cleanly, const char *cancel_reason, bool *out_worker_failed,
-	                       string *out_first_worker_error, bool *out_externally_cancelled) {
+	void TeardownResources(bool finished_cleanly, const string &cancel_reason) {
 		if (!started || finalized) {
 			return;
 		}
@@ -4818,25 +4814,12 @@ private:
 			ephemeral_coord_server.reset();
 		}
 
-		const bool worker_failed = runner && runner->HasWorkerFailure();
-		const string first_err = worker_failed ? runner->FirstWorkerError() : string();
-		const bool ext_cancelled = runner && runner->WasExternallyCancelled();
-		if (out_worker_failed) {
-			*out_worker_failed = worker_failed;
-		}
-		if (out_first_worker_error) {
-			*out_first_worker_error = first_err;
-		}
-		if (out_externally_cancelled) {
-			*out_externally_cancelled = ext_cancelled;
-		}
-
 		if (runner) {
 			final_bytes_exchanged = runner->TotalBytesSent();
 			final_worker_opt_invocations = runner->TotalWorkerOptInvocations();
 		}
 
-		if (finished_cleanly && runner && !(worker_failed && !early_stop_cancelled)) {
+		if (finished_cleanly && runner && (!runner->HasWorkerFailure() || early_stop_cancelled)) {
 			const auto summary = runner->BuildExecutionSummary();
 			runtime_state->RecordExecutionSummary(summary);
 			PopulateExplainAnalyzeOverlayIfApplicable(summary);
@@ -4860,40 +4843,36 @@ private:
 		}
 	}
 
-	void FinishAndCleanup(bool finished_cleanly) {
-		bool worker_failed = false;
-		string first_err;
-		TeardownResources(finished_cleanly,
-		                  finished_cleanly ? "Distributed query cancelled" : "Distributed query terminated early",
-		                  &worker_failed, &first_err, nullptr);
-		if (finished_cleanly && worker_failed && !early_stop_cancelled) {
-			ThrowRemoteError(first_err, "WORKER_STAGE_FAILED");
+	void FinishAndCleanup() {
+		TeardownResources(/*finished_cleanly=*/true, "Distributed query cancelled");
+		if (runner && runner->HasWorkerFailure() && !early_stop_cancelled) {
+			ThrowRemoteError(runner->FirstError(), "WORKER_STAGE_FAILED");
 		}
 	}
 
 	void FinishAndCleanupNoThrow(bool finished_cleanly) noexcept {
 		try {
-			TeardownResources(finished_cleanly, "Distributed query terminated early", nullptr, nullptr, nullptr);
+			TeardownResources(finished_cleanly, "Distributed query terminated early");
 		} catch (...) {
 			// Destructor teardown must never throw.
 		}
 	}
 
-	[[noreturn]] void HandleConsumerFailureAndRethrow() {
-		bool worker_failed = false;
-		string first_err;
-		bool ext_cancelled = false;
+	// Stops the Workers after the Coordinator failed with `error`, and reports what came first.
+	[[noreturn]] void HandleConsumerFailureAndRethrow(const string &error) {
+		if (runner) {
+			runner->RecordError(error);
+		}
 		const bool was_timed_out = runner && runner->WasTimedOut();
 		TeardownResources(/*finished_cleanly=*/false,
-		                  was_timed_out ? "Query exceeded duckskein_max_query_duration"
-		                                : "Coordinator root execution failed",
-		                  &worker_failed, &first_err, &ext_cancelled);
+		                  was_timed_out ? string("Query exceeded duckskein_max_query_duration") : error);
+		context.BlockingInterruptCheck();
 		if (was_timed_out) {
 			ThrowDuckSkeinError(DuckSkeinErrorClass::QUERY_TIMEOUT, "QUERY_TIMEOUT",
 			                    "Distributed query '" + plan.query_id + "' exceeded duckskein_max_query_duration");
 		}
-		if (worker_failed && !first_err.empty() && !context.IsInterrupted() && !ext_cancelled) {
-			ThrowRemoteError(first_err, "WORKER_STAGE_FAILED");
+		if (runner && !runner->WasExternallyCancelled() && runner->FirstError() != error) {
+			ThrowRemoteError(runner->FirstError(), "WORKER_STAGE_FAILED");
 		}
 		throw;
 	}
@@ -5291,7 +5270,7 @@ ParallelWriteCommitResult DistributedQueryCoordinator::ExecuteParallelWritePlan(
 			                    "Parallel write query was cancelled before commit dispatch");
 		}
 		if (runner->HasWorkerFailure()) {
-			ThrowRemoteError(runner->FirstWorkerError(), "WORKER_STAGE_FAILED");
+			ThrowRemoteError(runner->FirstError(), "WORKER_STAGE_FAILED");
 		}
 	} catch (const std::exception &ex) {
 		runner->CancelAllWorkers(ex.what());
