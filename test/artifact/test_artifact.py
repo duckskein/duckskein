@@ -140,6 +140,20 @@ class EmptyBuildPartition(ArtifactTest):
         self.assert_same_as_local(sql)
 
 
+class LocalOnlyStatements(ArtifactTest):
+    """`auto` leaves statements that workers cannot run to DuckDB, and `force` says why."""
+
+    def test_rejected_rows_are_stored_in_the_session(self):
+        path = self.dir / "rejects.csv"
+        path.write_text("a\n1\nx\n3\n")
+        sql = f"SELECT * FROM read_csv('{path}', columns = {{'a': 'INTEGER'}}, header = true, store_rejects = true);"
+        with self.assertRaisesRegex(SqlError, "UNSUPPORTED_STATEMENT.*rejected rows"):
+            self.cluster.execute(sql, "force")
+        self.assertEqual(self.cluster.execute(sql, "auto"), [("1",), ("3",)])
+        rejects = self.cluster.coordinator.execute("SELECT line, csv_line FROM reject_errors;")
+        self.assertEqual(rejects, [("3", "x")])
+
+
 class RelativePaths(unittest.TestCase):
     """Workers run in other directories than the coordinator."""
 
@@ -164,10 +178,15 @@ class RelativePaths(unittest.TestCase):
         for sql in (
             "SELECT sum(k) FROM 'rel/*.parquet';",
             "SELECT sum(k) FROM read_parquet(['rel/0.parquet', 'rel/4.parquet', './rel/2.parquet']);",
-            "SELECT filename, sum(k) FROM 'rel/*.parquet' GROUP BY filename ORDER BY filename;",
         ):
             with self.subTest(sql=sql):
                 self.assertEqual(self.cluster.execute(sql, "force"), self.cluster.execute(sql, "off"))
+
+    def test_relative_names_in_the_result_are_read_locally(self):
+        sql = "SELECT filename, sum(k) FROM 'rel/*.parquet' GROUP BY filename ORDER BY filename;"
+        with self.assertRaisesRegex(SqlError, "UNSUPPORTED_STATEMENT.*names that the statement uses"):
+            self.cluster.execute(sql, "force")
+        self.assertEqual(self.cluster.execute(sql, "auto"), self.cluster.execute(sql, "off"))
 
 
 if __name__ == "__main__":

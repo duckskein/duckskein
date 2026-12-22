@@ -1981,7 +1981,7 @@ TEST_CASE("Real 3-worker multi-process parallel Parquet writes, SHARED_SPOOL, fa
 		                 "FROM read_parquet('" +
 		                     EscapeSqlLiteral(lineitem_glob) + "')) TO '" + EscapeSqlLiteral(out_fail) +
 		                     "/' (FORMAT PARQUET)",
-		                 "WORKER_STAGE_FAILED");
+		                 "Conversion Error: Could not convert string 'not_a_number'");
 
 		REQUIRE(CountRegularFilesRecursive(fs, out_fail + "/.duckskein_staging") == 0);
 		REQUIRE(CountRegularFilesRecursive(fs, out_fail) == 0);
@@ -2213,13 +2213,29 @@ TEST_CASE("Real 3-worker multi-process parallel Parquet writes, SHARED_SPOOL, fa
 		                                          EscapeSqlLiteral(out_single) + "') ORDER BY l_orderkey");
 		AssertResultsBitExact(*expected_single, *actual_single, "Single-file native COPY fallback");
 
-		// Coordinator-root (ORDER BY ... LIMIT 5) fallback.
+		// The Coordinator merges ORDER BY ... LIMIT 5, so DuckDB writes the result: in `auto`, but not in `force`.
 		const string out_topn = (tmp.dir / "out_topn_fallback").string();
 		const string topn_select = "SELECT l_orderkey, l_extendedprice FROM read_parquet('" +
 		                           EscapeSqlLiteral(lineitem_glob) + "') ORDER BY l_orderkey DESC LIMIT 5";
 		auto expected_topn = QueryOk(ref_con, topn_select);
-		QueryOk(con, "COPY (" + topn_select + ") TO '" + EscapeSqlLiteral(out_topn) +
-		                 "' (FORMAT PARQUET, PER_THREAD_OUTPUT true)");
+		const string topn_copy = "COPY (" + topn_select + ") TO '" + EscapeSqlLiteral(out_topn) +
+		                         "' (FORMAT PARQUET, PER_THREAD_OUTPUT true)";
+		QueryExpectError(con, topn_copy, "UNSUPPORTED_STATEMENT: [NO_DISTRIBUTED_PLAN] the Coordinator produces");
+		const auto copy_to_topn = [&](const string &select) {
+			return "COPY (" + select + ") TO '" + EscapeSqlLiteral(out_topn) +
+			       "' (FORMAT PARQUET, PER_THREAD_OUTPUT true)";
+		};
+		QueryOk(con, "CREATE TEMP TABLE local_rows AS SELECT 1 AS i");
+		QueryExpectError(con, copy_to_topn("FROM local_rows"),
+		                 "UNSUPPORTED_STATEMENT: [NO_DISTRIBUTED_PLAN] the statement reads a temporary table");
+		QueryExpectError(con,
+		                 copy_to_topn("SELECT cardinality(MAP {l_orderkey: 1}) AS c FROM read_parquet('" +
+		                              EscapeSqlLiteral(lineitem_glob) + "')"),
+		                 "cannot be restored without binding it again");
+		REQUIRE(!fs.DirectoryExists(out_topn));
+		QueryOk(con, "SET duckskein_execution = 'auto'");
+		QueryOk(con, topn_copy);
+		QueryOk(con, "SET duckskein_execution = 'force'");
 		REQUIRE(!fs.DirectoryExists(out_topn + "/.duckskein_staging"));
 		auto actual_topn =
 		    QueryOk(ref_con, "SELECT l_orderkey, l_extendedprice FROM read_parquet('" +
@@ -2235,7 +2251,7 @@ TEST_CASE("Real 3-worker multi-process parallel Parquet writes, SHARED_SPOOL, fa
 		QueryExpectError(con,
 		                 "COPY (SELECT l_orderkey, l_returnflag FROM read_parquet('" + EscapeSqlLiteral(lineitem_glob) +
 		                     "')) TO '" + EscapeSqlLiteral(out_dead) + "/' (FORMAT PARQUET)",
-		                 "WORKER_STAGE_FAILED");
+		                 "WORKER_UNAVAILABLE: [CONNECT_FAILED]");
 		REQUIRE(CountRegularFilesRecursive(fs, out_dead + "/.duckskein_staging") == 0);
 		REQUIRE(CountRegularFilesRecursive(fs, out_dead) == 0);
 		auto dead_out = QueryOk(con, "SELECT outcome, terminal FROM duckskein_last_write_outcome()");

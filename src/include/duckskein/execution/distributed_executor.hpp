@@ -143,13 +143,14 @@ struct DistributedQueryPlan {
 // Cuts a Coordinator DuckDB PhysicalPlan into a multi-stage distributed DAG using Core Seams #4 and #11.
 class PhysicalPlanFragmenter {
 public:
-	// Fragments `physical_plan` for execution across `workers`. Returns nullptr when the plan contains no
-	// distributable multi-file scans (keeping pure local/metadata queries on native DuckDB).
+	// Fragments `physical_plan` for execution across `workers`. Returns nullptr, and the reason in `refusal`, if no
+	// part of it can run there.
 	static unique_ptr<DistributedQueryPlan> Fragment(ClientContext &context, PhysicalPlan &physical_plan,
 	                                                 const vector<string> &output_names, const string &query_id,
 	                                                 const string &cluster_name, const vector<WorkerCandidate> &workers,
 	                                                 const FrozenQuerySettings &frozen_settings,
-	                                                 const GlobalWorkerSettings &worker_settings);
+	                                                 const GlobalWorkerSettings &worker_settings,
+	                                                 optional_ptr<string> refusal = nullptr);
 
 	// Fragments the input query of a COPY TO directory Parquet statement for parallel multi-Worker shard writing.
 	// Returns nullptr when the top operator requires Coordinator-only execution (falls back cleanly to native COPY).
@@ -159,7 +160,7 @@ public:
 	                         const string &compression, uint64_t row_group_size, bool write_empty_file,
 	                         CopyOverwriteMode overwrite_mode, const string &query_id, const string &cluster_name,
 	                         const vector<WorkerCandidate> &workers, const FrozenQuerySettings &frozen_settings,
-	                         const GlobalWorkerSettings &worker_settings);
+	                         const GlobalWorkerSettings &worker_settings, optional_ptr<string> refusal = nullptr);
 };
 
 // Orchestrates end-to-end distributed query execution across real TCP/mTLS Worker processes and Coordinator gather.

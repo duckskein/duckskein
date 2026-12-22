@@ -230,6 +230,21 @@ void AssertResultsEqual(QueryResult &expected, QueryResult &actual, bool ordered
 	}
 }
 
+// For a statement that only the Coordinator can run: `force` says why, and `auto` returns the same rows as `off`.
+unique_ptr<QueryResult> RequireRunsLocally(Connection &con, const string &sql, const string &refusal,
+                                           const string &label) {
+	QueryOk(con, "SET duckskein_execution = 'force'");
+	QueryExpectError(con, sql, "UNSUPPORTED_STATEMENT: [NO_DISTRIBUTED_PLAN] " + refusal);
+	QueryOk(con, "SET duckskein_execution = 'off'");
+	auto expected = QueryOk(con, sql);
+	QueryOk(con, "SET duckskein_execution = 'auto'");
+	auto actual = QueryOk(con, sql);
+	AssertResultsEqual(*expected, *actual, true, label);
+	return actual;
+}
+
+const string READS_FILE_INDEX = "a scan reads file_index, the position of a file in the list of all files";
+
 unique_ptr<DataChunk> MakeIntStringChunk(int64_t start_id, idx_t row_count, bool with_nulls = true) {
 	auto chunk = make_uniq<DataChunk>();
 	chunk->Initialize(Allocator::DefaultAllocator(), {LogicalType::BIGINT, LogicalType::VARCHAR}, row_count);
@@ -478,7 +493,7 @@ TEST_CASE("MultiProducerExchangeChannel async wakeups, sync blocking, backpressu
 		bool consumer_ready = false;
 		DataChunk received;
 		DataChunkFrameHeader hdr;
-		PopStatus pop_status = PopStatus::FAILED;
+		PopStatus pop_status = PopStatus::FINISHED;
 
 		std::thread consumer([&]() {
 			{
@@ -1060,9 +1075,8 @@ TEST_CASE("End-to-end 3-worker real TCP distributed execution, SHARED_SPOOL, EXP
 	     true},
 	    // Without ORDER BY, the rows of a scan keep the order of the files.
 	    {"limit_offset_in_scan_order",
-	     "SELECT l_orderkey, l_linenumber, l_price FROM lineitem WHERE l_qty > 10 LIMIT 7 OFFSET 200", true},
+	     "SELECT l_orderkey, l_linenumber, l_price FROM lineitem WHERE l_qty > 10 LIMIT 70 OFFSET 200", true},
 	    {"limit_after_single_row", "SELECT 1 AS k UNION ALL SELECT o_orderkey FROM orders LIMIT 60", true},
-	    {"union_all_in_scan_order", "SELECT o_orderkey FROM orders UNION ALL SELECT c_custkey FROM customers", true},
 	};
 
 	// 1. DIRECT_STREAM mode across all queries (bit-exact vs single-node DuckDB).
@@ -1075,6 +1089,41 @@ TEST_CASE("End-to-end 3-worker real TCP distributed execution, SHARED_SPOOL, EXP
 		auto actual = QueryOk(con, q.sql);
 		AssertResultsEqual(*expected, *actual, q.ordered, "DIRECT:" + q.name);
 	}
+
+	// No Worker holds a contiguous part of a UNION ALL, so only the Coordinator can return its rows in order.
+	RequireRunsLocally(con, "SELECT o_orderkey FROM orders UNION ALL SELECT c_custkey FROM customers",
+	                   "the Workers cannot deliver the rows in the order of a local run", "union_all_in_scan_order");
+
+	// Workers compute with the settings of the Coordinator session.
+	for (const string &setting : {"dialect_compatibility_mode = 'SPARK'", "default_collation = 'NOCASE'",
+	                              "default_order = 'DESC'", "TimeZone = 'America/New_York'"}) {
+		const string sql = "SELECT o_orderkey, list_transform([o_custkey, 7], lambda x, i: x * 10 + i), "
+		                   "list_sort(['b', 'A', o_status]), o_totalprice / (o_orderkey % 5), "
+		                   "(to_timestamp(o_orderkey * 3600))::VARCHAR, min(lower(o_status)) "
+		                   "FROM orders GROUP BY ALL ORDER BY o_orderkey ASC";
+		QueryOk(con, "SET duckskein_execution = 'off'");
+		auto unset = QueryOk(con, sql);
+		QueryOk(con, "SET SESSION " + setting);
+		auto expected = QueryOk(con, sql);
+		REQUIRE(FormatRowKey(MaterializeRows(*unset)[4]) != FormatRowKey(MaterializeRows(*expected)[4]));
+		QueryOk(con, "SET duckskein_execution = 'force'");
+		QueryOk(con, "SET duckskein_cluster = 'exec3'");
+		auto actual = QueryOk(con, sql);
+		AssertResultsEqual(*expected, *actual, true, setting);
+		QueryOk(con, "RESET SESSION " + setting.substr(0, setting.find(' ')));
+	}
+	// The client sees an error of a Worker as DuckDB reports it locally, with its place in the statement.
+	QueryOk(con, "SET SESSION ieee_floating_point_ops = false");
+	const string divide = "SELECT o_totalprice / (o_orderkey % 5) FROM orders";
+	QueryOk(con, "SET duckskein_execution = 'off'");
+	const auto local_error = con.Query(divide)->GetError();
+	REQUIRE(StringUtil::StartsWith(local_error, "Invalid Input Error: Division by zero"));
+	QueryOk(con, "SET duckskein_execution = 'force'");
+	REQUIRE(con.Query(divide)->GetError() == local_error);
+	QueryOk(con, "SET SESSION error_on_division_by_zero = false");
+	REQUIRE(QueryOk(con, divide)->RowCount() == 300);
+	QueryOk(con, "RESET SESSION error_on_division_by_zero");
+	QueryOk(con, "RESET SESSION ieee_floating_point_ops");
 
 	// Early-stop plain LIMIT query completes cleanly without deadlocking upstream Workers.
 	{
@@ -2387,8 +2436,17 @@ TEST_CASE("Distributed execution operator, aggregation, adaptive RF bypass, and 
 		                     "FROM (SELECT e_key, COUNT(*) AS cnt FROM fact_events GROUP BY e_key) g "
 		                     "WHERE g.e_key <= 20 ORDER BY g.e_key, u",
 		                     true, "unnest_over_hash_partitioned", summary);
-		run_and_compare_exact("SELECT COUNT(*) FROM fact_events e CROSS JOIN duckskein_clusters() c WHERE e.e_id <= 10",
-		                      false, "non_serializable_table_function_fallback");
+		RequireRunsLocally(
+		    con, "SELECT COUNT(*) FROM fact_events e CROSS JOIN duckskein_clusters() c WHERE e.e_id <= 10",
+		    "table function \"duckskein_clusters\" cannot be sent to a Worker", "function_without_codec");
+
+		// A filter on a struct field travels in the scan, with the struct type of its function.
+		const string struct_path = EscapeSqlPath(data_dir.dir / "struct_rows.parquet");
+		QueryOk(con, "SET duckskein_execution = 'off'");
+		QueryOk(con, "COPY (SELECT i AS id, {'a': i % 50, 'b': 21} AS s FROM range(100) t(i)) TO '" + struct_path +
+		                 "' (FORMAT PARQUET)");
+		run_and_compare_dist("SELECT * FROM read_parquet('" + struct_path + "') WHERE s.a = 42 ORDER BY id", true,
+		                     "struct_field_filter", summary);
 
 		// WINDOW: REPLICATED, co-partitioned 0-shuffle, hash-repartitioned, global fallback, expression PARTITION BY,
 		// non-binary collation PARTITION BY, and multi-window with different PARTITION BY keys.
@@ -2438,9 +2496,8 @@ TEST_CASE("Distributed execution operator, aggregation, adaptive RF bypass, and 
 		auto star_lim_res = QueryOk(con, "SELECT * FROM fact_events LIMIT 5");
 		REQUIRE(star_lim_res->RowCount() == 5);
 
-		run_and_compare_exact("SELECT * FROM read_parquet(['" + fact_part0 + "', '" + fact_part0 +
-		                          "']) ORDER BY e_price DESC, e_id ASC LIMIT 5",
-		                      true, "late_mat_duplicate_file_path_fallback");
+		RequireRunsLocally(con, "SELECT COUNT(e_id) FROM read_parquet(['" + fact_part0 + "', '" + fact_part0 + "'])",
+		                   "a scan reads the same file more than once", "duplicate_file_path");
 		run_and_compare_dist("SELECT a.e_id, a.e_val FROM fact_events a "
 		                     "SEMI JOIN (SELECT e_id FROM fact_events ORDER BY e_id LIMIT 5) b "
 		                     "ON a.e_id = b.e_id ORDER BY a.e_id, a.e_val",
@@ -2624,7 +2681,7 @@ TEST_CASE("Distributed execution operator, aggregation, adaptive RF bypass, and 
 		QueryExpectError(con,
 		                 "SELECT COUNT(*) FROM fact_events e JOIN dim_keys d ON e.e_key = d.d_key "
 		                 "WHERE CAST(d.d_str_key AS INTEGER) > 0",
-		                 "WORKER_STAGE_FAILED");
+		                 "Conversion Error: Could not convert string 'k_");
 		REQUIRE(CountFilesRecursive(spool_dir.dir) == 0);
 
 		// Worker stage runtime error in DIRECT_STREAM mode (single-RF and multi-RF partial producer disable).
@@ -2632,13 +2689,71 @@ TEST_CASE("Distributed execution operator, aggregation, adaptive RF bypass, and 
 		QueryExpectError(con,
 		                 "SELECT COUNT(*) FROM fact_events e JOIN dim_keys d ON e.e_key = d.d_key "
 		                 "WHERE CAST(d.d_str_key AS INTEGER) > 0",
-		                 "WORKER_STAGE_FAILED");
+		                 "Conversion Error: Could not convert string 'k_");
 		QueryExpectError(con,
 		                 "SELECT COUNT(*) FROM fact_events e "
 		                 "JOIN dim_keys d1 ON e.e_key = d1.d_key "
 		                 "JOIN dim_keys d2 ON e.e_key = d2.d_key "
 		                 "WHERE d1.d_score < 20 AND CAST(d2.d_str_key AS INTEGER) > 0",
-		                 "WORKER_STAGE_FAILED");
+		                 "Conversion Error: Could not convert string 'k_");
+
+		// Each EXECUTE plans the statement again, with its own list of files, and runs it on the cluster.
+		const auto last_query_id = [&]() {
+			DistributedQueryExecutionSummary summary;
+			REQUIRE(DistributedQueryCoordinator::GetLastExecutionSummary(*coord_db.instance, summary));
+			return summary.query_id;
+		};
+		QueryOk(con, "PREPARE by_key AS SELECT COUNT(*) FROM fact_events WHERE e_key <= $1");
+		QueryOk(con, "PREPARE first_rows AS SELECT e_key FROM fact_events WHERE e_val >= 0 LIMIT 3");
+		for (int64_t bound : {10, 500}) {
+			const string plain = "SELECT COUNT(*) FROM fact_events WHERE e_key <= " + std::to_string(bound);
+			const auto before = last_query_id();
+			const auto count = Cell(*QueryOk(con, "EXECUTE by_key(" + std::to_string(bound) + ")"), 0, 0);
+			REQUIRE(last_query_id() != before);
+			QueryOk(con, "SET duckskein_execution = 'off'");
+			REQUIRE(count == Cell(*QueryOk(con, plain), 0, 0));
+			QueryOk(con, "SET duckskein_execution = 'force'");
+			const auto by_key_id = last_query_id();
+			REQUIRE(QueryOk(con, "EXECUTE first_rows")->RowCount() == 3);
+			REQUIRE(last_query_id() != by_key_id);
+		}
+
+		// The failed pipeline interrupts the stage while it still sends rows, and the coordinator cancels the other
+		// stages. None of this may hide the error of the statement.
+		const string bad_csv = EscapeSqlPath(data_dir.dir / "late_error.csv");
+		QueryOk(con, "SET duckskein_execution = 'off'");
+		QueryOk(con, "COPY (SELECT CASE WHEN i = 2900 THEN 'bad' ELSE '2024-01-01' END, i FROM range(3000) r(i)) TO '" +
+		                 bad_csv + "' (HEADER false)");
+		QueryOk(con, "SET duckskein_execution = 'force'");
+		for (idx_t run = 0; run < 40; run++) {
+			auto result = con.Query("SELECT * FROM read_csv('" + bad_csv +
+			                        "', columns = {'d': 'DATE', 'i': 'INTEGER'}, header = false, buffer_size = 100)");
+			REQUIRE(result->HasError());
+			INFO("run " << run << ": " << result->GetError());
+			REQUIRE(StringUtil::StartsWith(result->GetError(), "Conversion Error: CSV Error on Line: 2901"));
+		}
+
+		const string read_bad_csv = "SELECT * FROM read_csv('" + bad_csv +
+		                            "', header = false, columns = "
+		                            "{'d': 'DATE', 'i': 'INTEGER'}, ";
+		REQUIRE(RequireRunsLocally(con, read_bad_csv + "store_rejects = true)", "read_csv stores rejected rows",
+		                           "store_rejects")
+		            ->RowCount() == 2999);
+		REQUIRE(QueryOk(con, read_bad_csv + "store_rejects = false, ignore_errors = true)")->RowCount() == 2999);
+		QueryOk(con, "SET duckskein_execution = 'force'");
+		for (const string option : {"rejects_table = 'csv_errors'", "rejects_scan = 'csv_scans'"}) {
+			QueryExpectError(con, read_bad_csv + option + ")", "read_csv stores rejected rows");
+		}
+		RequireRunsLocally(con, "SELECT COUNT(e_key), COUNT(d_key) FROM fact_events POSITIONAL JOIN dim_keys",
+		                   "no scan of the physical plan can run on a Worker", "positional_join");
+		RequireRunsLocally(con, "SELECT SUM(cardinality(MAP {e_key: e_val})) FROM fact_events",
+		                   "Function \"cardinality\" cannot be restored without binding it again",
+		                   "function_without_codec");
+		const string relative_path =
+		    EscapeSqlPath(std::filesystem::relative(data_dir.dir / "fact_events_part_0.parquet"));
+		RequireRunsLocally(con, "SELECT DISTINCT filename FROM '" + relative_path + "'",
+		                   "Workers cannot open the files of a scan under the names that the statement uses",
+		                   "relative_filename");
 
 		// Optimizer guards: AUTO with 1-worker cluster falls back locally for both EXPLAIN and SELECT;
 		// OFF mode, DML/DDL, local-only SELECT, and duplicate-path EXPLAIN fall back cleanly.
@@ -2654,10 +2769,18 @@ TEST_CASE("Distributed execution operator, aggregation, adaptive RF bypass, and 
 
 		QueryOk(con, "SET duckskein_execution = 'force'");
 		QueryOk(con, "SET duckskein_cluster = 'cov3'");
-		QueryOk(con, "CREATE TEMP TABLE tmp_cov_dml AS SELECT e_id FROM fact_events WHERE e_id <= 5");
+		const string create_table = "CREATE TEMP TABLE tmp_cov_dml AS SELECT e_id FROM fact_events WHERE e_id <= 5";
+		QueryExpectError(con, create_table, "the statement changes data, metadata or the state of the session");
+		QueryOk(con, "SET duckskein_execution = 'auto'");
+		QueryOk(con, create_table);
 		QueryOk(con, "INSERT INTO tmp_cov_dml SELECT e_id FROM fact_events WHERE e_id = 6");
 		REQUIRE(Cell(*QueryOk(con, "SELECT COUNT(*) FROM tmp_cov_dml"), 0, 0).GetValue<int64_t>() == 6);
-		REQUIRE(Cell(*QueryOk(con, "SELECT COUNT(*) FROM local_keys"), 0, 0).GetValue<int64_t>() == 10);
+		RequireRunsLocally(con, "SELECT COUNT(k) FROM local_keys WHERE k <> 3",
+		                   "the statement reads no files that Workers can read", "local_table");
+		// Statements without any data to read are not refused.
+		QueryOk(con, "SET duckskein_execution = 'force'");
+		QueryOk(con, "SELECT 1");
+		QueryOk(con, "SELECT COUNT(*) FROM duckdb_tables()");
 		auto dup_ex = QueryOk(con, "EXPLAIN (FORMAT duckskein) SELECT COUNT(*) FROM read_parquet(['" + fact_part0 +
 		                               "', '" + fact_part0 + "'])");
 		REQUIRE(dup_ex->RowCount() == 1);
@@ -3327,7 +3450,7 @@ TEST_CASE("PhysicalPlanFragmenter and DistributedQueryCoordinator edge-case and 
 		    [&]() { (void)DistributedQueryCoordinator::ExecuteDistributedPlan(*con.context, missing_ch_plan, ""); },
 		    "MISSING_ROOT_GATHER_CHANNEL");
 
-		// Coordinator root completes while a worker stage fails concurrently -> throws WORKER_STAGE_FAILED at L4265.
+		// A Worker fails after the plan of the Coordinator has already returned its rows.
 		auto scalar_phys = build_phys_plan("SELECT 42 AS v");
 		MemoryStream scalar_stream;
 		con.context->RunFunctionInTransaction(
@@ -3344,7 +3467,7 @@ TEST_CASE("PhysicalPlanFragmenter and DistributedQueryCoordinator edge-case and 
 		worker_fail_plan.stages[0].per_worker_pipeline_digests[0] = string(64, '0');
 		ExpectThrowsContaining(
 		    [&]() { (void)DistributedQueryCoordinator::ExecuteDistributedPlan(*con.context, worker_fail_plan, ""); },
-		    "WORKER_STAGE_FAILED");
+		    "PIPELINE_GRAPH_DIGEST_MISMATCH");
 
 		// ExecuteStageTaskOnWorker: MISSING_TARGET_ENDPOINTS, unreachable notify_downstream_error catch, and
 		// ProbeRuntimeFilterSpec DISABLED / out-of-range target_scan_ordinal handling.
@@ -3682,11 +3805,12 @@ TEST_CASE("Adversarial review regressions: drain self-join, Hive partition_info,
 		                      true, "c14_hive_asof_join", &asof_summary);
 		REQUIRE(asof_summary.total_stages >= 2);
 
-		// 2d. Hive-partitioned PhysicalPartitionedAggregate stays intact (local fallback) with zero OOB crash.
-		run_and_compare_exact("SELECT part, SUM(val) AS s, COUNT(*) AS c "
-		                      "FROM read_parquet('" +
-		                          hive_l_glob + "', hive_partitioning = true) GROUP BY part ORDER BY part",
-		                      true, "c14_hive_partitioned_aggregate_fallback");
+		// 2d. An aggregate over the hive partitions needs the partition of every batch, which no exchange carries.
+		RequireRunsLocally(con,
+		                   "SELECT part, SUM(val) AS s, COUNT(*) AS c FROM read_parquet('" + hive_l_glob +
+		                       "', hive_partitioning = true) GROUP BY part ORDER BY part",
+		                   "operator PARTITIONED_AGGREGATE has no distributed algorithm",
+		                   "c14_hive_partitioned_aggregate");
 	}
 
 	// 3. C-1-5: HandleOrder LateMaterialization false-match rejection vs genuine LateMaterialization TopN.
@@ -3706,73 +3830,81 @@ TEST_CASE("Adversarial review regressions: drain self-join, Hive partition_info,
 		const string file_list = "['" + w0_path + "', '" + w1_path + "']";
 
 		// 3a. Single file_index SEMI JOIN + mismatched ORDER BY must return all 1000 rows (NOT truncated to 600).
-		auto res_1000 = run_and_compare_exact("SELECT p.id, p.col_b FROM read_parquet(" + file_list +
-		                                          ") p "
-		                                          "SEMI JOIN (SELECT file_index FROM read_parquet(" +
-		                                          file_list +
-		                                          ") ORDER BY file_index LIMIT 600) k "
-		                                          "ON p.file_index = k.file_index ORDER BY p.col_b, p.id",
-		                                      true, "c15_file_index_semi_join_1000_rows");
+		auto res_1000 = RequireRunsLocally(con,
+		                                   "SELECT p.id, p.col_b FROM read_parquet(" + file_list +
+		                                       ") p "
+		                                       "SEMI JOIN (SELECT file_index FROM read_parquet(" +
+		                                       file_list +
+		                                       ") ORDER BY file_index LIMIT 600) k "
+		                                       "ON p.file_index = k.file_index ORDER BY p.col_b, p.id",
+		                                   READS_FILE_INDEX, "c15_file_index_semi_join_1000_rows");
 		REQUIRE(res_1000->RowCount() == 1000);
 
 		// 3b. Single file_index SEMI JOIN with LIMIT 100 must return all 500 rows of file 0 (NOT truncated to 100).
-		auto res_500 = run_and_compare_exact("SELECT p.id, p.col_b FROM read_parquet(" + file_list +
-		                                         ") p "
-		                                         "SEMI JOIN (SELECT file_index FROM read_parquet(" +
-		                                         file_list +
-		                                         ") ORDER BY file_index LIMIT 100) k "
-		                                         "ON p.file_index = k.file_index ORDER BY p.col_b",
-		                                     true, "c15_file_index_semi_join_500_rows");
+		auto res_500 = RequireRunsLocally(con,
+		                                  "SELECT p.id, p.col_b FROM read_parquet(" + file_list +
+		                                      ") p "
+		                                      "SEMI JOIN (SELECT file_index FROM read_parquet(" +
+		                                      file_list +
+		                                      ") ORDER BY file_index LIMIT 100) k "
+		                                      "ON p.file_index = k.file_index ORDER BY p.col_b",
+		                                  READS_FILE_INDEX, "c15_file_index_semi_join_500_rows");
 		REQUIRE(res_500->RowCount() == 500);
 
 		// 3c. Two-key SEMI JOINs that do NOT match LateMaterialization's exact (file_index, file_row_number)
 		//     equality keys must reject LateMaterialization cleanly (project only join keys on RHS so TOP_N sits
 		//     directly under the SEMI HASH_JOIN with no intervening PROJECTION).
 		auto res_wrong_pair =
-		    run_and_compare_exact("SELECT p.id, p.col_a, p.col_b FROM read_parquet(" + file_list +
-		                              ") p "
-		                              "SEMI JOIN (SELECT file_index, col_a FROM read_parquet(" +
-		                              file_list +
-		                              ") ORDER BY col_a ASC LIMIT 100) k "
-		                              "ON p.file_index = k.file_index AND p.col_a = k.col_a ORDER BY p.col_a ASC",
-		                          true, "c15_wrong_two_key_semi_join");
+		    RequireRunsLocally(con,
+		                       "SELECT p.id, p.col_a, p.col_b FROM read_parquet(" + file_list +
+		                           ") p "
+		                           "SEMI JOIN (SELECT file_index, col_a FROM read_parquet(" +
+		                           file_list +
+		                           ") ORDER BY col_a ASC LIMIT 100) k "
+		                           "ON p.file_index = k.file_index AND p.col_a = k.col_a ORDER BY p.col_a ASC",
+		                       READS_FILE_INDEX, "c15_wrong_two_key_semi_join");
 		REQUIRE(res_wrong_pair->RowCount() == 100);
 
 		auto res_non_eq =
-		    run_and_compare_exact("SELECT p.id, p.col_a, p.col_b FROM read_parquet(" + file_list +
-		                              ") p "
-		                              "SEMI JOIN (SELECT file_index, file_row_number FROM read_parquet(" +
-		                              file_list +
-		                              ") ORDER BY file_index ASC LIMIT 100) k "
-		                              "ON p.file_index = k.file_index AND p.file_row_number <= k.file_row_number "
-		                              "ORDER BY p.col_a ASC",
-		                          true, "c15_non_eq_two_key_semi_join");
+		    RequireRunsLocally(con,
+		                       "SELECT p.id, p.col_a, p.col_b FROM read_parquet(" + file_list +
+		                           ") p "
+		                           "SEMI JOIN (SELECT file_index, file_row_number FROM read_parquet(" +
+		                           file_list +
+		                           ") ORDER BY file_index ASC LIMIT 100) k "
+		                           "ON p.file_index = k.file_index AND p.file_row_number <= k.file_row_number "
+		                           "ORDER BY p.col_a ASC",
+		                       READS_FILE_INDEX, "c15_non_eq_two_key_semi_join");
 		REQUIRE(res_non_eq->RowCount() >= 100);
 
 		auto res_swapped =
-		    run_and_compare_exact("SELECT p.id, p.col_a, p.col_b FROM read_parquet(" + file_list +
-		                              ") p "
-		                              "SEMI JOIN (SELECT file_index, file_row_number FROM read_parquet(" +
-		                              file_list +
-		                              ") ORDER BY file_index ASC LIMIT 100) k "
-		                              "ON p.file_index = k.file_row_number AND p.file_row_number = k.file_index "
-		                              "ORDER BY p.col_a ASC",
-		                          true, "c15_swapped_row_id_semi_join");
+		    RequireRunsLocally(con,
+		                       "SELECT p.id, p.col_a, p.col_b FROM read_parquet(" + file_list +
+		                           ") p "
+		                           "SEMI JOIN (SELECT file_index, file_row_number FROM read_parquet(" +
+		                           file_list +
+		                           ") ORDER BY file_index ASC LIMIT 100) k "
+		                           "ON p.file_index = k.file_row_number AND p.file_row_number = k.file_index "
+		                           "ORDER BY p.col_a ASC",
+		                       READS_FILE_INDEX, "c15_swapped_row_id_semi_join");
 		REQUIRE(res_swapped->RowCount() <= 4);
 
 		// 3d. Explicit (file_index, file_row_number) SEMI JOIN with mismatched ORDER BY keys (col_b vs file_index)
 		//     must fall back safely instead of selecting top-K by col_b instead of global top-K by file_index.
 		auto res_mismatch =
-		    run_and_compare_exact("SELECT p.id, p.col_a, p.col_b FROM read_parquet(" + file_list +
-		                              ") p "
-		                              "SEMI JOIN (SELECT file_index, file_row_number FROM read_parquet(" +
-		                              file_list +
-		                              ") "
-		                              "ORDER BY file_index ASC LIMIT 100) k "
-		                              "ON p.file_index = k.file_index AND p.file_row_number = k.file_row_number "
-		                              "ORDER BY p.col_b ASC",
-		                          true, "c15_row_id_semi_join_order_key_mismatch");
+		    RequireRunsLocally(con,
+		                       "SELECT p.id, p.col_a, p.col_b FROM read_parquet(" + file_list +
+		                           ") p "
+		                           "SEMI JOIN (SELECT file_index, file_row_number FROM read_parquet(" +
+		                           file_list +
+		                           ") "
+		                           "ORDER BY file_index ASC LIMIT 100) k "
+		                           "ON p.file_index = k.file_index AND p.file_row_number = k.file_row_number "
+		                           "ORDER BY p.col_b ASC",
+		                       READS_FILE_INDEX, "c15_row_id_semi_join_order_key_mismatch");
 		REQUIRE(res_mismatch->RowCount() == 100);
+
+		QueryOk(con, "SET duckskein_execution = 'off'");
 
 		// 3e. Genuine DuckDB LateMaterialization TopN (both simple and expression ORDER BY) still optimizes cleanly.
 		DistributedQueryExecutionSummary lm_simple_summary;
@@ -4481,6 +4613,11 @@ TEST_CASE("Module 5 deep review hardening regressions (M5-1 through M5-11)",
 		REQUIRE(DistributedQueryCoordinator::GetLastExecutionSummary(*db0.instance, before_tx));
 
 		QueryOk(con, "BEGIN TRANSACTION");
+		QueryExpectError(con, "SELECT COUNT(*) FROM read_parquet(" + p_list + ")",
+		                 "[NO_DISTRIBUTED_PLAN] the statement is part of an explicit transaction");
+		QueryOk(con, "ROLLBACK");
+		QueryOk(con, "SET duckskein_execution = 'auto'");
+		QueryOk(con, "BEGIN TRANSACTION");
 		QueryOk(con, "INSERT INTO m5_tx_local VALUES (2, 'uncommitted_2')");
 		auto tx_res = QueryOk(con, "SELECT p.id, l.tag FROM read_parquet(" + p_list +
 		                               ") p JOIN m5_tx_local l ON p.id = l.id ORDER BY p.id");
@@ -4502,9 +4639,10 @@ TEST_CASE("Module 5 deep review hardening regressions (M5-1 through M5-11)",
 		// TEMP table joined with Parquet on both SELECT and EXPLAIN ANALYZE falls back locally bit-exact.
 		QueryOk(con, "CREATE TEMP TABLE m5_tmp_tbl(id BIGINT, note VARCHAR)");
 		QueryOk(con, "INSERT INTO m5_tmp_tbl VALUES (3, 'tmp3'), (700, 'tmp700')");
-		auto tmp_res = run_compare_exact("SELECT p.id, t.note FROM read_parquet(" + p_list +
-		                                     ") p JOIN m5_tmp_tbl t ON p.id = t.id ORDER BY p.id",
-		                                 true, "m5_1_temp_table_select");
+		auto tmp_res = RequireRunsLocally(con,
+		                                  "SELECT p.id, t.note FROM read_parquet(" + p_list +
+		                                      ") p JOIN m5_tmp_tbl t ON p.id = t.id ORDER BY p.id",
+		                                  "the statement reads a temporary table", "m5_1_temp_table_select");
 		REQUIRE(tmp_res->RowCount() == 2);
 		QueryOk(con, "SET duckskein_execution = 'force'");
 		QueryOk(con, "SET duckskein_cluster = 'm5_2node'");
@@ -4533,6 +4671,9 @@ TEST_CASE("Module 5 deep review hardening regressions (M5-1 through M5-11)",
 
 		DistributedQueryExecutionSummary before_seq;
 		REQUIRE(DistributedQueryCoordinator::GetLastExecutionSummary(*db0.instance, before_seq));
+		QueryExpectError(con, "SELECT nextval('m5_seq') AS nv, COUNT(*) AS cnt FROM read_parquet(" + p_list + ")",
+		                 "[NO_DISTRIBUTED_PLAN] the statement changes data, metadata or the state of the session");
+		QueryOk(con, "SET duckskein_execution = 'auto'");
 		auto seq_res =
 		    QueryOk(con, "SELECT nextval('m5_seq') AS nv, COUNT(*) AS cnt FROM read_parquet(" + p_list + ")");
 		REQUIRE(seq_res->RowCount() == 1);
@@ -4547,6 +4688,7 @@ TEST_CASE("Module 5 deep review hardening regressions (M5-1 through M5-11)",
 		DistributedQueryExecutionSummary after_seq;
 		REQUIRE(DistributedQueryCoordinator::GetLastExecutionSummary(*db0.instance, after_seq));
 		REQUIRE(after_seq.query_id == before_seq.query_id);
+		QueryOk(con, "SET duckskein_execution = 'force'");
 
 		// Volatile expressions in single-row DUMMY_SCAN / EXPRESSION_SCAN / small REPLICATED scan must NOT replicate
 		// across W workers (every joined row must see ONE identical uuid()/random()/current_query_id() value).
@@ -4562,11 +4704,14 @@ TEST_CASE("Module 5 deep review hardening regressions (M5-1 through M5-11)",
 		REQUIRE(Cell(*rand_res, 0, 0).GetValue<int64_t>() == 1000);
 		REQUIRE(Cell(*rand_res, 1, 0).GetValue<int64_t>() == 1);
 
-		auto qid_res = QueryOk(con, "SELECT COUNT(*) AS cnt, COUNT(DISTINCT v.qid) AS distinct_q "
-		                            "FROM read_parquet(" +
-		                                p_list + ") p CROSS JOIN (SELECT current_query_id() AS qid) v");
+		auto qid_res = RequireRunsLocally(
+		    con,
+		    "SELECT COUNT(*) AS cnt, COUNT(DISTINCT v.qid) AS distinct_q FROM read_parquet(" + p_list +
+		        ") p CROSS JOIN (SELECT current_query_id() AS qid) v",
+		    "the statement changes data, metadata or the state of the session", "m5_3_current_query_id");
 		REQUIRE(Cell(*qid_res, 0, 0).GetValue<int64_t>() == 1000);
 		REQUIRE(Cell(*qid_res, 1, 0).GetValue<int64_t>() == 1);
+		QueryOk(con, "SET duckskein_execution = 'force'");
 
 		auto vals_res = QueryOk(con, "SELECT COUNT(*) AS cnt, COUNT(DISTINCT v.u) AS distinct_u "
 		                             "FROM read_parquet(" +
@@ -4634,9 +4779,9 @@ TEST_CASE("Module 5 deep review hardening regressions (M5-1 through M5-11)",
 	//    table_filters, and join.predicate).
 	{
 		// Exposed virtual file_index in SELECT list MUST return global file_index (0 and 1), never re-indexed 0s.
-		auto fi_proj = run_compare_exact("SELECT id, file_index, col_b FROM read_parquet(" + p_list +
-		                                     ") ORDER BY col_b DESC, id ASC LIMIT 20",
-		                                 true, "m5_6_exposed_file_index");
+		auto fi_proj = RequireRunsLocally(
+		    con, "SELECT id, file_index, col_b FROM read_parquet(" + p_list + ") ORDER BY col_b DESC, id ASC LIMIT 20",
+		    READS_FILE_INDEX, "m5_6_exposed_file_index");
 		REQUIRE(fi_proj->RowCount() == 20);
 		bool saw_fi_0 = false;
 		bool saw_fi_1 = false;
@@ -4652,22 +4797,25 @@ TEST_CASE("Module 5 deep review hardening regressions (M5-1 through M5-11)",
 		REQUIRE(saw_fi_1);
 
 		// Derived expression on file_index in SELECT list.
-		(void)run_compare_exact("SELECT id, file_index + 10 AS fi10, col_b FROM read_parquet(" + p_list +
-		                            ") ORDER BY col_b DESC, id ASC LIMIT 20",
-		                        true, "m5_6_derived_file_index");
+		(void)RequireRunsLocally(con,
+		                         "SELECT id, file_index + 10 AS fi10, col_b FROM read_parquet(" + p_list +
+		                             ") ORDER BY col_b DESC, id ASC LIMIT 20",
+		                         READS_FILE_INDEX, "m5_6_derived_file_index");
 
 		// Ordered by file_index.
-		(void)run_compare_exact("SELECT id, col_b FROM read_parquet(" + p_list +
-		                            ") ORDER BY file_index DESC, id ASC LIMIT 20",
-		                        true, "m5_6_order_by_file_index");
+		(void)RequireRunsLocally(
+		    con, "SELECT id, col_b FROM read_parquet(" + p_list + ") ORDER BY file_index DESC, id ASC LIMIT 20",
+		    READS_FILE_INDEX, "m5_6_order_by_file_index");
 
 		// Filtered on file_index (direct table filter and post-scan FILTER expression).
-		(void)run_compare_exact("SELECT id, col_b FROM read_parquet(" + p_list +
-		                            ") WHERE file_index = 1 ORDER BY col_b DESC, id ASC LIMIT 10",
-		                        true, "m5_6_filter_on_file_index");
-		(void)run_compare_exact("SELECT id, col_b FROM read_parquet(" + p_list +
-		                            ") WHERE (file_index + 1) = 2 ORDER BY col_b DESC, id ASC LIMIT 10",
-		                        true, "m5_6_post_scan_filter_on_file_index");
+		(void)RequireRunsLocally(con,
+		                         "SELECT id, col_b FROM read_parquet(" + p_list +
+		                             ") WHERE file_index = 1 ORDER BY col_b DESC, id ASC LIMIT 10",
+		                         READS_FILE_INDEX, "m5_6_filter_on_file_index");
+		(void)RequireRunsLocally(con,
+		                         "SELECT id, col_b FROM read_parquet(" + p_list +
+		                             ") WHERE (file_index + 1) = 2 ORDER BY col_b DESC, id ASC LIMIT 10",
+		                         READS_FILE_INDEX, "m5_6_post_scan_filter_on_file_index");
 
 		// Genuine DuckDB LateMaterialization where TopN pushes a dynamic filter onto the same column as WHERE
 		// (exercises CONJUNCTION_AND matching in KeyFilterContainsExpr).
@@ -4677,22 +4825,24 @@ TEST_CASE("Module 5 deep review hardening regressions (M5-1 through M5-11)",
 		REQUIRE(lm_conj->RowCount() == 10);
 
 		// Mandatory payload_scan table_filter on explicit row-id SEMI JOIN.
-		(void)run_compare_exact("SELECT p.id, p.col_b FROM read_parquet(" + p_list +
-		                            ") p SEMI JOIN (SELECT file_index, file_row_number, col_b FROM read_parquet(" +
-		                            p_list +
-		                            ") ORDER BY col_b DESC LIMIT 40) k "
-		                            "ON p.file_index = k.file_index AND p.file_row_number = k.file_row_number "
-		                            "WHERE p.id > 500 ORDER BY p.col_b DESC, p.id ASC",
-		                        true, "m5_6_mandatory_payload_table_filter");
+		(void)RequireRunsLocally(con,
+		                         "SELECT p.id, p.col_b FROM read_parquet(" + p_list +
+		                             ") p SEMI JOIN (SELECT file_index, file_row_number, col_b FROM read_parquet(" +
+		                             p_list +
+		                             ") ORDER BY col_b DESC LIMIT 40) k "
+		                             "ON p.file_index = k.file_index AND p.file_row_number = k.file_row_number "
+		                             "WHERE p.id > 500 ORDER BY p.col_b DESC, p.id ASC",
+		                         READS_FILE_INDEX, "m5_6_mandatory_payload_table_filter");
 
 		// Non-null join.predicate on explicit row-id SEMI JOIN.
-		(void)run_compare_exact("SELECT p.id, p.col_b FROM read_parquet(" + p_list +
-		                            ") p SEMI JOIN (SELECT file_index, file_row_number, col_b, id FROM read_parquet(" +
-		                            p_list +
-		                            ") ORDER BY col_b DESC LIMIT 40) k "
-		                            "ON p.file_index = k.file_index AND p.file_row_number = k.file_row_number "
-		                            "AND (p.id + k.id) > 1000 ORDER BY p.col_b DESC, p.id ASC",
-		                        true, "m5_6_non_null_join_predicate");
+		(void)RequireRunsLocally(con,
+		                         "SELECT p.id, p.col_b FROM read_parquet(" + p_list +
+		                             ") p SEMI JOIN (SELECT file_index, file_row_number, col_b, id FROM read_parquet(" +
+		                             p_list +
+		                             ") ORDER BY col_b DESC LIMIT 40) k "
+		                             "ON p.file_index = k.file_index AND p.file_row_number = k.file_row_number "
+		                             "AND (p.id + k.id) > 1000 ORDER BY p.col_b DESC, p.id ASC",
+		                         READS_FILE_INDEX, "m5_6_non_null_join_predicate");
 
 		// Genuine DuckDB LateMaterialization with WHERE predicate still distributes across workers cleanly.
 		auto lm_ok = run_compare_exact("SELECT id, col_a, col_b, payload FROM read_parquet(" + p_list +

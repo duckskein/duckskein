@@ -58,6 +58,7 @@
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/main/query_result.hpp"
 #include "duckdb/main/query_result_stream.hpp"
+#include "duckdb/logging/logger.hpp"
 #include "duckdb/main/settings.hpp"
 #include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/optimizer/optimizer_extension.hpp"
@@ -1073,28 +1074,33 @@ bool HasNonBinaryCollation(const LogicalType &type) {
 	}
 }
 
-bool IsCodecSupportedSubtree(const PhysicalOperator &op) {
+// Describes the first operator that cannot be sent to a Worker, or returns an empty string if all of them can.
+string FindOperatorWithoutCodec(const PhysicalOperator &op) {
 	if (!PhysicalPlanCodec::HasCodec(op.type)) {
-		return false;
+		return StringUtil::Format("operator %s cannot be sent to a Worker", PhysicalOperatorToString(op.type));
 	}
 	if (op.type == PhysicalOperatorType::TABLE_SCAN) {
-		const auto &scan = op.Cast<PhysicalTableScan>();
-		if (!scan.function.HasSerializationCallbacks()) {
-			return false;
+		const auto &function = op.Cast<PhysicalTableScan>().function;
+		if (!function.HasSerializationCallbacks()) {
+			return StringUtil::Format("table function %s cannot be sent to a Worker", function.GetName());
 		}
 	}
+	string found;
 	if (op.type == PhysicalOperatorType::LEFT_DELIM_JOIN || op.type == PhysicalOperatorType::RIGHT_DELIM_JOIN) {
 		const auto &delim = op.Cast<PhysicalDelimJoin>();
-		if (!IsCodecSupportedSubtree(delim.join) || !IsCodecSupportedSubtree(delim.distinct)) {
-			return false;
+		found = FindOperatorWithoutCodec(delim.join);
+		if (found.empty()) {
+			found = FindOperatorWithoutCodec(delim.distinct);
 		}
 	}
-	for (const auto &child : op.children) {
-		if (!IsCodecSupportedSubtree(child.get())) {
-			return false;
-		}
+	for (idx_t i = 0; found.empty() && i < op.children.size(); i++) {
+		found = FindOperatorWithoutCodec(op.children[i].get());
 	}
-	return true;
+	return found;
+}
+
+bool IsCodecSupportedSubtree(const PhysicalOperator &op) {
+	return FindOperatorWithoutCodec(op).empty();
 }
 
 bool ContainsDistributableMultiFileScan(const PhysicalOperator &op) {
@@ -1385,6 +1391,16 @@ public:
 	}
 
 	FragmentWalkResult Walk(PhysicalOperator &op) {
+		const bool reads_files = ContainsDistributableMultiFileScan(op);
+		auto result = WalkOperator(op);
+		if (reads_files && result.dist == SubtreeDist::LOCAL_ONLY && stages.empty()) {
+			KeepLocal(
+			    StringUtil::Format("operator %s has no distributed algorithm", PhysicalOperatorToString(op.type)));
+		}
+		return result;
+	}
+
+	FragmentWalkResult WalkOperator(PhysicalOperator &op) {
 		switch (op.type) {
 		case PhysicalOperatorType::TABLE_SCAN:
 			return HandleTableScan(op.Cast<PhysicalTableScan>());
@@ -1686,7 +1702,26 @@ public:
 	// Set if a consumer needs an order that the workers cannot deliver.
 	bool order_unavailable = false;
 
+	string DescribeRefusal(const PhysicalOperator &root) const {
+		if (order_unavailable) {
+			return "the Workers cannot deliver the rows in the order of a local run";
+		}
+		const auto without_codec = FindOperatorWithoutCodec(root);
+		return without_codec.empty() ? local_reason : without_codec;
+	}
+
 private:
+	// Why the scans stay on the Coordinator, if no stage was cut. The walk goes from the scans to the root, so the
+	// first reason is the one that matters.
+	string local_reason;
+
+	FragmentWalkResult KeepLocal(const string &reason) {
+		if (local_reason.empty()) {
+			local_reason = reason;
+		}
+		return {SubtreeDist::LOCAL_ONLY, {}, {}};
+	}
+
 	static void AppendExchanges(vector<uint32_t> &dst, const vector<uint32_t> &src) {
 		dst.insert(dst.end(), src.begin(), src.end());
 	}
@@ -2043,13 +2078,13 @@ private:
 
 		vector<ScanFile> files;
 		if (!ResolveScanFiles(context, scan, *mbd, files) || files.empty()) {
-			return {SubtreeDist::LOCAL_ONLY, {}, {}};
+			return KeepLocal("Workers cannot open the files of a scan under the names that the statement uses");
 		}
 
 		// Multi-file scans reading `file_index` cannot be independently split across Workers because each Worker's
 		// SealedFileList re-indexes local files from 0 (co-located LateMaterialization TopN is handled in HandleOrder).
 		if (files.size() > 1 && ScanUsesFileIndexVirtualColumn(scan)) {
-			return {SubtreeDist::LOCAL_ONLY, {}, {}};
+			return KeepLocal("a scan reads file_index, the position of a file in the list of all files");
 		}
 
 		// A sealed file list cannot hold the same file twice.
@@ -2057,13 +2092,13 @@ private:
 		seen_paths.reserve(files.size());
 		for (const auto &f : files) {
 			if (!seen_paths.insert(f.file.path).second) {
-				return {SubtreeDist::LOCAL_ONLY, {}, {}};
+				return KeepLocal("a scan reads the same file more than once");
 			}
 		}
 
 		if (files.size() == 1 && scan.estimated_cardinality <= REPLICATED_SCAN_ROW_THRESHOLD) {
 			if (PhysicalOperatorHasVolatileExpression(scan)) {
-				return {SubtreeDist::LOCAL_ONLY, {}, {}};
+				return KeepLocal("a scan of one small file evaluates a volatile expression");
 			}
 			ScanSplitPlan plan;
 			plan.is_replicated = true;
@@ -3822,32 +3857,66 @@ bool LogicalPlanHasTempTableScan(const LogicalOperator &op) {
 	return false;
 }
 
-bool HasExplicitTransactionOrTempTable(ClientContext &context, const LogicalOperator &op) {
-	if (!context.transaction.IsAutoCommit()) {
+const MultiFileBindData *GetScannedFiles(const LogicalOperator &op) {
+	if (op.type != LogicalOperatorType::LOGICAL_GET) {
+		return nullptr;
+	}
+	return dynamic_cast<const MultiFileBindData *>(op.Cast<LogicalGet>().bind_data.get());
+}
+
+// Whether `op` is a scan that stores the rows it rejects in temporary tables. On a Worker, the client could not see
+// them.
+bool StoresRejects(const LogicalOperator &op) {
+	if (op.type != LogicalOperatorType::LOGICAL_GET) {
+		return false;
+	}
+	const auto &options = op.Cast<LogicalGet>().named_parameters;
+	const auto store_rejects = options.find("store_rejects");
+	// naming one of the tables turns the option on
+	return options.contains("rejects_table") || options.contains("rejects_scan") ||
+	       (store_rejects != options.end() && BooleanValue::Get(store_rejects->second));
+}
+
+template <class PRED>
+bool AnyLogicalOperator(const LogicalOperator &op, PRED &&matches) {
+	if (matches(op)) {
 		return true;
 	}
-	return LogicalPlanHasTempTableScan(op);
+	return std::any_of(op.children.begin(), op.children.end(), [&](const unique_ptr<LogicalOperator> &child) {
+		return child && AnyLogicalOperator(*child, matches);
+	});
 }
 
-bool LogicalPlanHasDistributableMultiFileGet(const LogicalOperator &op) {
-	if (op.type == LogicalOperatorType::LOGICAL_GET) {
-		const auto &get = op.Cast<LogicalGet>();
-		const auto *mbd = dynamic_cast<const MultiFileBindData *>(get.bind_data.get());
-		if (mbd && mbd->file_list && mbd->file_list->GetTotalFileCount() >= 1 &&
-		    get.function.HasSerializationCallbacks()) {
-			return true;
-		}
-	}
-	for (const auto &child : op.children) {
-		if (child && LogicalPlanHasDistributableMultiFileGet(*child)) {
-			return true;
-		}
-	}
-	return false;
+// Whether a statement reads files or tables, that is, whether there is any work for a cluster. System functions and
+// constants always belong to the Coordinator.
+bool ReadsData(const LogicalOperator &plan) {
+	return AnyLogicalOperator(plan, [](const LogicalOperator &op) {
+		return op.type == LogicalOperatorType::LOGICAL_GET && (op.Cast<LogicalGet>().GetTable() || GetScannedFiles(op));
+	});
 }
 
-bool IsDistributableReadOnlyLogicalPlan(const LogicalOperator &op) {
-	return IsReadOnlyLogicalNode(op) && LogicalPlanHasDistributableMultiFileGet(op);
+// Returns why the Workers cannot take part in `query`, or an empty string if nothing in the logical plan prevents it.
+string FindRefusal(ClientContext &context, const LogicalOperator &query) {
+	if (!context.transaction.IsAutoCommit()) {
+		return "the statement is part of an explicit transaction";
+	}
+	if (!IsReadOnlyLogicalNode(query)) {
+		return "the statement changes data, metadata or the state of the session";
+	}
+	if (LogicalPlanHasTempTableScan(query)) {
+		return "the statement reads a temporary table";
+	}
+	if (AnyLogicalOperator(query, StoresRejects)) {
+		return "read_csv stores rejected rows in temporary tables";
+	}
+	if (!AnyLogicalOperator(query, [](const LogicalOperator &op) {
+		    const auto *files = GetScannedFiles(op);
+		    return files && files->file_list && files->file_list->GetTotalFileCount() > 0 &&
+		           op.Cast<LogicalGet>().function.HasSerializationCallbacks();
+	    })) {
+		return "the statement reads no files that Workers can read";
+	}
+	return string();
 }
 
 // Runs PhysicalPlanGenerator on a cloned logical plan without disturbing DuckSkeinExplainState.
@@ -3927,25 +3996,41 @@ void CleanupQueryOnRemoteWorkers(const DistributedQueryPlan &plan, const string 
 	}
 }
 
-void DuckSkeinOptimizeFunction(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
+using fragment_function_t = std::function<unique_ptr<DistributedQueryPlan>(PhysicalPlan &, string &refusal)>;
+
+// Plans `query` for the Workers and leaves the logical plan as it is. Returns nullptr and sets `refusal` if it has to
+// run locally. Some reasons are found only while the physical plan is encoded, such as a function that cannot be sent.
+unique_ptr<DistributedQueryPlan> TryPlanForWorkers(ClientContext &context, LogicalOperator &query,
+                                                   const fragment_function_t &fragment, string &refusal) {
+	try {
+		auto physical_plan = BuildTemporaryPhysicalPlan(context, query.Copy(context));
+		return fragment(*physical_plan, refusal);
+	} catch (const std::exception &ex) {
+		const ErrorData error(ex);
+		if (error.Type() == ExceptionType::INTERRUPT || error.Type() == ExceptionType::INTERNAL ||
+		    error.Type() == ExceptionType::FATAL) {
+			throw;
+		}
+		refusal = error.RawMessage();
+		return nullptr;
+	}
+}
+
+// Leaves a statement to DuckDB. The user asked for the cluster in `force` mode, so there it is an error.
+void RunLocally(ClientContext &context, const FrozenQuerySettings &settings, const string &refusal) {
+	if (settings.execution == ExecutionMode::FORCE) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::UNSUPPORTED_STATEMENT, "NO_DISTRIBUTED_PLAN", refusal);
+	}
+	DUCKDB_LOG_INFO(context, "DuckSkein runs the statement locally: %s", refusal);
+}
+
+// Replaces a statement, or the part of it that Workers can run, with a scan of the distributed plan.
+void PlaceStatement(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	auto &context = input.context;
 
-	// If this context is executing a Worker direct physical-plan start, record and exit immediately.
-	if (auto worker_counter = context.registered_state->Get<WorkerOptimizerCountState>(WORKER_OPT_COUNTER_KEY)) {
-		worker_counter->invocations.fetch_add(1, std::memory_order_relaxed);
+	if (!ReadsData(*plan)) {
 		return;
 	}
-
-	if (!plan) {
-		return;
-	}
-
-	static thread_local bool in_duckskein_optimizer = false;
-	if (in_duckskein_optimizer) {
-		return;
-	}
-	in_duckskein_optimizer = true;
-	ScopeExit reset_guard([]() { in_duckskein_optimizer = false; });
 
 	const auto frozen = ReadFrozenQuerySettings(context);
 	if (frozen.execution == ExecutionMode::OFF) {
@@ -3962,9 +4047,7 @@ void DuckSkeinOptimizeFunction(OptimizerExtensionInput &input, unique_ptr<Logica
 		if (fmt != "duckskein" && fmt != "duckskein_json") {
 			return;
 		}
-		if (explain.children.empty() || !explain.children[0] ||
-		    HasExplicitTransactionOrTempTable(context, *explain.children[0]) ||
-		    !IsDistributableReadOnlyLogicalPlan(*explain.children[0])) {
+		if (explain.children.empty() || !explain.children[0] || !FindRefusal(context, *explain.children[0]).empty()) {
 			return;
 		}
 		auto selection =
@@ -3984,22 +4067,20 @@ void DuckSkeinOptimizeFunction(OptimizerExtensionInput &input, unique_ptr<Logica
 			return;
 		}
 
-		unique_ptr<LogicalOperator> cloned_child;
-		try {
-			cloned_child = explain.children[0]->Copy(context);
-		} catch (...) {
-			return;
-		}
-
-		auto phys_plan = BuildTemporaryPhysicalPlan(context, std::move(cloned_child));
 		// Static EXPLAIN uses a deterministic query_id so repeated EXPLAIN calls yield identical snapshot_digest.
 		const string query_id = (explain.explain_type == ExplainType::EXPLAIN_ANALYZE)
 		                            ? GenerateDistributedQueryId()
 		                            : string("duckskein_static_explain");
 		auto output_names = MakeSyntheticColumnNames(child_output_types.size());
-		auto dist_plan =
-		    PhysicalPlanFragmenter::Fragment(context, *phys_plan, output_names, query_id, selection.cluster_name,
-		                                     selection.available_workers, frozen, worker_settings);
+		string refusal;
+		auto dist_plan = TryPlanForWorkers(
+		    context, *explain.children[0],
+		    [&](PhysicalPlan &physical_plan, string &reason) {
+			    return PhysicalPlanFragmenter::Fragment(context, physical_plan, output_names, query_id,
+			                                            selection.cluster_name, selection.available_workers, frozen,
+			                                            worker_settings, reason);
+		    },
+		    refusal);
 		if (!dist_plan) {
 			return;
 		}
@@ -4046,14 +4127,15 @@ void DuckSkeinOptimizeFunction(OptimizerExtensionInput &input, unique_ptr<Logica
 		                                            copy.per_thread_output, copy.partition_output, fs)) {
 			return;
 		}
-		if (HasExplicitTransactionOrTempTable(context, *copy.children[0]) ||
-		    !IsDistributableReadOnlyLogicalPlan(*copy.children[0])) {
+		string refusal = FindRefusal(context, *copy.children[0]);
+		if (!refusal.empty()) {
+			RunLocally(context, frozen, refusal);
 			return;
 		}
 		auto selection =
 		    cluster_mgr.SelectCluster(frozen.execution, frozen.cluster, worker_settings, /*refresh_probes=*/false);
-		if (selection.selection_source == ClusterSelectionSource::NATIVE_LOCAL ||
-		    selection.available_workers.size() < 2) {
+		if (selection.available_workers.size() < 2) {
+			RunLocally(context, frozen, "a distributed COPY needs at least two Workers");
 			return;
 		}
 
@@ -4095,20 +4177,18 @@ void DuckSkeinOptimizeFunction(OptimizerExtensionInput &input, unique_ptr<Logica
 			}
 		}
 
-		unique_ptr<LogicalOperator> cloned_child;
-		try {
-			cloned_child = copy.children[0]->Copy(context);
-		} catch (...) {
-			return;
-		}
-
-		auto phys_plan = BuildTemporaryPhysicalPlan(context, std::move(cloned_child));
 		const string query_id = GenerateDistributedQueryId();
-		auto dist_plan = PhysicalPlanFragmenter::FragmentForParallelWrite(
-		    context, *phys_plan, write_column_names, copy.file_path, compression, row_group_size, copy.write_empty_file,
-		    copy.overwrite_mode, query_id, selection.cluster_name, selection.available_workers, frozen,
-		    worker_settings);
+		auto dist_plan = TryPlanForWorkers(
+		    context, *copy.children[0],
+		    [&](PhysicalPlan &physical_plan, string &reason) {
+			    return PhysicalPlanFragmenter::FragmentForParallelWrite(
+			        context, physical_plan, write_column_names, copy.file_path, compression, row_group_size,
+			        copy.write_empty_file, copy.overwrite_mode, query_id, selection.cluster_name,
+			        selection.available_workers, frozen, worker_settings, reason);
+		    },
+		    refusal);
 		if (!dist_plan) {
+			RunLocally(context, frozen, refusal);
 			return;
 		}
 
@@ -4118,11 +4198,11 @@ void DuckSkeinOptimizeFunction(OptimizerExtensionInput &input, unique_ptr<Logica
 		return;
 	}
 
-	// Normal read-only SELECT plan path.
-	if (HasExplicitTransactionOrTempTable(context, *plan) || !IsDistributableReadOnlyLogicalPlan(*plan)) {
+	string refusal = FindRefusal(context, *plan);
+	if (!refusal.empty()) {
+		RunLocally(context, frozen, refusal);
 		return;
 	}
-
 	auto selection =
 	    cluster_mgr.SelectCluster(frozen.execution, frozen.cluster, worker_settings, /*refresh_probes=*/false);
 	if (frozen.execution == ExecutionMode::AUTO &&
@@ -4136,29 +4216,44 @@ void DuckSkeinOptimizeFunction(OptimizerExtensionInput &input, unique_ptr<Logica
 
 	plan->ResolveOperatorTypes();
 	const auto output_types = plan->types;
-	if (output_types.empty()) {
-		return;
-	}
-
-	unique_ptr<LogicalOperator> cloned_plan;
-	try {
-		cloned_plan = plan->Copy(context);
-	} catch (...) {
-		return;
-	}
-
-	auto phys_plan = BuildTemporaryPhysicalPlan(context, std::move(cloned_plan));
-	const string query_id = GenerateDistributedQueryId();
-	auto output_names = MakeSyntheticColumnNames(output_types.size());
-	auto dist_plan =
-	    PhysicalPlanFragmenter::Fragment(context, *phys_plan, output_names, query_id, selection.cluster_name,
-	                                     selection.available_workers, frozen, worker_settings);
+	auto dist_plan = TryPlanForWorkers(
+	    context, *plan,
+	    [&](PhysicalPlan &physical_plan, string &reason) {
+		    return PhysicalPlanFragmenter::Fragment(
+		        context, physical_plan, MakeSyntheticColumnNames(output_types.size()), GenerateDistributedQueryId(),
+		        selection.cluster_name, selection.available_workers, frozen, worker_settings, reason);
+	    },
+	    refusal);
 	if (!dist_plan) {
+		RunLocally(context, frozen, refusal);
 		return;
 	}
 
 	shared_ptr<DistributedQueryPlan> shared_plan(std::move(dist_plan));
 	plan = MakeDistributedPlanLogicalGet(input.optimizer.binder, std::move(shared_plan), output_types);
+}
+
+void DuckSkeinOptimizeFunction(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
+	auto &context = input.context;
+
+	// If this context is executing a Worker direct physical-plan start, record and exit immediately.
+	if (auto worker_counter = context.registered_state->Get<WorkerOptimizerCountState>(WORKER_OPT_COUNTER_KEY)) {
+		worker_counter->invocations.fetch_add(1, std::memory_order_relaxed);
+		return;
+	}
+
+	static thread_local bool in_duckskein_optimizer = false;
+	if (in_duckskein_optimizer) {
+		return;
+	}
+	in_duckskein_optimizer = true;
+	ScopeExit reset_guard([]() { in_duckskein_optimizer = false; });
+
+	if (plan->type == LogicalOperatorType::LOGICAL_PREPARE) {
+		// DuckDB plans a prepared statement that reads files again in every EXECUTE
+		return;
+	}
+	PlaceStatement(input, plan->type == LogicalOperatorType::LOGICAL_EXECUTE ? plan->children[0] : plan);
 }
 
 NormalizedEndpoint MakeEphemeralLoopbackEndpoint() {
@@ -4169,6 +4264,18 @@ NormalizedEndpoint MakeEphemeralLoopbackEndpoint() {
 	ep.is_ipv6 = false;
 	ep.is_loopback = true;
 	return ep;
+}
+
+// Makes a new session compute what the session of the client would compute. The position of an error refers to the
+// statement of the client, which this session does not have. As JSON, an error keeps its position, which would
+// otherwise be applied to the label of the stage.
+void PrepareStageSession(ClientContext &context, const SessionSemanticsManifest &session_semantics) {
+	session_semantics.Apply(context);
+	Settings::Set<ErrorsAsJSONSetting>(context, SetScope::SESSION, Value::BOOLEAN(true));
+}
+
+[[noreturn]] void ThrowStageError(const ErrorData &error) {
+	ErrorData(error.RawMessage()).Throw();
 }
 
 // Coordinates Worker stage dispatch, upstream exchange preparation, adaptive Runtime Filter merging & publication,
@@ -4266,18 +4373,6 @@ public:
 	// propagating remote CANCEL_QUERY_REQ promptly without stalling on long-running Worker RPCs.
 	void JoinThreadsWithInterruptWatch(vector<std::thread> &threads, const std::atomic<idx_t> &remaining,
 	                                   std::mutex &done_mu, std::condition_variable &done_cv,
-// Makes a new session compute what the session of the client would compute. The position of an error refers to the
-// statement of the client, which this session does not have. As JSON, an error keeps its position, which would
-// otherwise be applied to the label of the stage.
-void PrepareStageSession(ClientContext &context, const SessionSemanticsManifest &session_semantics) {
-	session_semantics.Apply(context);
-	Settings::Set<ErrorsAsJSONSetting>(context, SetScope::SESSION, Value::BOOLEAN(true));
-}
-
-[[noreturn]] void ThrowStageError(const ErrorData &error) {
-	ErrorData(error.RawMessage()).Throw();
-}
-
 	                                   const string &cancel_reason) {
 		while (remaining.load(std::memory_order_acquire) > 0) {
 			if (CheckAndMarkTimedOut()) {
@@ -4734,6 +4829,10 @@ private:
 		}
 	}
 
+	static bool IsInterrupt(const string &what) {
+		return ErrorData(what).Type() == ExceptionType::INTERRUPT;
+	}
+
 	void RunWorkerTask(const DistributedStageDescriptor &stage, uint32_t worker_pos, bool cancel_on_fail) {
 		try {
 			auto req = BuildStartRequest(stage, worker_pos);
@@ -4829,10 +4928,6 @@ private:
 						pub_req.disabled = (new_state == FilterPublishState::DISABLED);
 						if (!pub_req.disabled) {
 							pub_req.complete_empty = (eff == AdaptiveFilterMode::COMPLETE_EMPTY);
-	static bool IsInterrupt(const string &what) {
-		return ErrorData(what).Type() == ExceptionType::INTERRUPT;
-	}
-
 							pub_req.has_bounds = lf.merger->GetMinMaxBounds(pub_req.min_val, pub_req.max_val);
 							pub_req.bloom_keys = lf.merger->GetExactIntKeys();
 							pub_req.string_keys = lf.merger->GetExactStringKeys();
@@ -5466,18 +5561,24 @@ void DistributedPlanScan(ClientContext &, TableFunctionInput &data, DataChunk &o
 // PhysicalPlanFragmenter
 //===--------------------------------------------------------------------===//
 
-unique_ptr<DistributedQueryPlan> PhysicalPlanFragmenter::Fragment(ClientContext &context, PhysicalPlan &physical_plan,
-                                                                  const vector<string> &output_names,
-                                                                  const string &query_id, const string &cluster_name,
-                                                                  const vector<WorkerCandidate> &workers,
-                                                                  const FrozenQuerySettings &frozen_settings,
-                                                                  const GlobalWorkerSettings &worker_settings) {
+static void SetRefusal(optional_ptr<string> refusal, string reason) {
+	if (refusal) {
+		*refusal = std::move(reason);
+	}
+}
+
+unique_ptr<DistributedQueryPlan>
+PhysicalPlanFragmenter::Fragment(ClientContext &context, PhysicalPlan &physical_plan,
+                                 const vector<string> &output_names, const string &query_id, const string &cluster_name,
+                                 const vector<WorkerCandidate> &workers, const FrozenQuerySettings &frozen_settings,
+                                 const GlobalWorkerSettings &worker_settings, optional_ptr<string> refusal) {
 	if (workers.empty() || query_id.empty()) {
 		return nullptr;
 	}
 
 	auto &root = physical_plan.Root();
 	if (root.types.empty() || !ContainsDistributableMultiFileScan(root)) {
+		SetRefusal(refusal, "no scan of the physical plan can run on a Worker");
 		return nullptr;
 	}
 
@@ -5516,6 +5617,7 @@ unique_ptr<DistributedQueryPlan> PhysicalPlanFragmenter::Fragment(ClientContext 
 	if (root_res.dist != SubtreeDist::LOCAL_ONLY && IsCodecSupportedSubtree(effective_root)) {
 		const bool ordered = ctx.MustGatherInOrder(nullptr, effective_root, root_res.dist);
 		if (ctx.order_unavailable) {
+			SetRefusal(refusal, ctx.DescribeRefusal(effective_root));
 			return nullptr;
 		}
 		const uint32_t gather_ex =
@@ -5531,6 +5633,7 @@ unique_ptr<DistributedQueryPlan> PhysicalPlanFragmenter::Fragment(ClientContext 
 	}
 
 	if (ctx.stages.empty() || ctx.order_unavailable || !IsCodecSupportedSubtree(effective_root)) {
+		SetRefusal(refusal, ctx.DescribeRefusal(effective_root));
 		return nullptr;
 	}
 
@@ -5569,7 +5672,7 @@ unique_ptr<DistributedQueryPlan> PhysicalPlanFragmenter::FragmentForParallelWrit
     const string &target_dir, const string &compression, uint64_t row_group_size, bool write_empty_file,
     CopyOverwriteMode overwrite_mode, const string &query_id, const string &cluster_name,
     const vector<WorkerCandidate> &workers, const FrozenQuerySettings &frozen_settings,
-    const GlobalWorkerSettings &worker_settings) {
+    const GlobalWorkerSettings &worker_settings, optional_ptr<string> refusal) {
 	if (target_dir.empty()) {
 		return nullptr;
 	}
@@ -5579,8 +5682,12 @@ unique_ptr<DistributedQueryPlan> PhysicalPlanFragmenter::FragmentForParallelWrit
 	}
 
 	auto dist_plan = PhysicalPlanFragmenter::Fragment(context, input_physical_plan, write_column_names, query_id,
-	                                                  cluster_name, workers, frozen_settings, worker_settings);
-	if (!dist_plan || dist_plan->has_coordinator_root_plan || dist_plan->stages.empty()) {
+	                                                  cluster_name, workers, frozen_settings, worker_settings, refusal);
+	if (!dist_plan) {
+		return nullptr;
+	}
+	if (dist_plan->has_coordinator_root_plan || dist_plan->stages.empty()) {
+		SetRefusal(refusal, "the Coordinator produces the last rows of the query, so Workers cannot write them");
 		return nullptr;
 	}
 
