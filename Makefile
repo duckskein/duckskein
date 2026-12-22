@@ -22,3 +22,8 @@ test_artifact:
 test_native:
 	python3 ${PROJ_DIR}test/native/run.py off
 	python3 ${PROJ_DIR}test/native/run.py on
+
+# Compares random statements on a cluster of the release build with local runs. FUZZ_ARGS are the options of the program.
+.PHONY: test_fuzz
+test_fuzz:
+	python3 ${PROJ_DIR}test/fuzz/run.py ${FUZZ_ARGS}
