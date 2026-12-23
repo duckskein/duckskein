@@ -113,6 +113,7 @@ private:
 	PhysicalPlan &physical_plan;
 	DistributedPlan &plan;
 	const idx_t worker_count;
+	const double max_broadcast_bytes;
 	PlanChanges changes;
 	string refusal;
 	// The root operators of the stages, and the exchange sources that read their rows

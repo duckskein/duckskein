@@ -385,8 +385,11 @@ PhysicalOperator &WorkerQuery::RestorePlan(ClientContext &context, const StageTa
 		auto &copy = root->Cast<PhysicalCopyToFile>();
 		copy_directory = copy.file_path;
 		CopyListener::Attach(context, copy, [this](const string &path) {
-			std::lock_guard<std::mutex> guard(lock);
-			written_files.push_back(path);
+			{
+				std::lock_guard<std::mutex> guard(lock);
+				written_files.push_back(path);
+			}
+			exchanges.GetLink(Coordinator()).Send(MessageType::FILE_CREATED, EncodeMessage(FileCreatedMessage {path}));
 		});
 	}
 	WaitForStart(task.stage);
@@ -433,9 +436,16 @@ PhysicalOperator &WorkerQuery::ApplyRuntimeFilters(PhysicalPlan &plan, PhysicalO
 				keys = filters.at(filter.id);
 			}
 			if (!target.scan.IsValid()) {
+				if (target.column >= root.get().types.size()) {
+					throw SerializationException("a runtime filter targets a column that the stage does not have");
+				}
 				root = JoinKeyFilter::PutAbove(keys, plan, root, target.column);
 			} else if (target.scan.GetIndex() < scans.size()) {
-				JoinKeyFilter::PushInto(keys, scans[target.scan.GetIndex()].get(), target.column);
+				auto &scan = scans[target.scan.GetIndex()].get();
+				if (target.column >= scan.column_ids.size()) {
+					throw SerializationException("a runtime filter targets a column that the scan does not have");
+				}
+				JoinKeyFilter::PushInto(keys, scan, target.column);
 			} else {
 				throw SerializationException("a runtime filter is for a scan that the stage does not have");
 			}

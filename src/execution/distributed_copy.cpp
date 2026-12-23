@@ -42,9 +42,9 @@ vector<LogicalType> DistributedCopy::ReportTypes() {
 	return GetCopyFunctionReturnLogicalTypes(CopyFunctionReturnType::CHANGED_ROWS_AND_FILE_LIST);
 }
 
-DistributedCopy::DistributedCopy(PhysicalPlan &plan, const PhysicalCopyToFile &copy)
+DistributedCopy::DistributedCopy(PhysicalPlan &plan, const PhysicalCopyToFile &copy, string file_tag_p)
     : PhysicalOperator(plan, TYPE, copy.types, copy.estimated_cardinality), directory(copy.file_path),
-      overwrite_mode(copy.overwrite_mode) {
+      overwrite_mode(copy.overwrite_mode), file_tag(std::move(file_tag_p)) {
 }
 
 InsertionOrderPreservingMap<string> DistributedCopy::ParamsToString() const {
@@ -55,7 +55,7 @@ InsertionOrderPreservingMap<string> DistributedCopy::ParamsToString() const {
 
 unique_ptr<GlobalSinkState> DistributedCopy::GetGlobalSinkState(ClientContext &context) const {
 	// The Workers start when the exchange below is opened, which comes after this.
-	CoordinatorState::Get(context)->BeginCopy(context, directory, overwrite_mode);
+	CoordinatorState::Get(context)->BeginCopy(context, directory, overwrite_mode, file_tag);
 	return make_uniq<DistributedCopyState>();
 }
 

@@ -32,6 +32,9 @@ public:
 	idx_t Remaining() const {
 		return size;
 	}
+	optional_idx RemainingBytes() const override {
+		return size;
+	}
 
 private:
 	const_data_ptr_t data;

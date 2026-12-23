@@ -305,6 +305,40 @@ TEST_CASE("A distributed COPY that is stopped leaves nothing behind (DSK-WRITE-0
 	fixture.CheckTarget();
 }
 
+TEST_CASE("A lost Worker leaves no orphaned files in a pre-existing OVERWRITE directory (DSK-WRITE-018)", "[copy]") {
+	CopyFixture fixture;
+	auto &connection = fixture.cluster.Coordinator();
+	Connection observer(fixture.cluster.Instance(0));
+	// Pre-populate target directory so CopyOutputLifecycle cannot remove the directory wholesale.
+	const auto old_file = fixture.directory.Path("target/old.parquet");
+	std::filesystem::create_directories(fixture.Target());
+	Run(connection, "COPY (SELECT 1 AS i, 1 AS p, 'old' AS s) TO '" + old_file + "'");
+
+	string options;
+	SECTION("Default filename pattern cleaned by query copy tag") {
+		options = "PER_THREAD_OUTPUT, OVERWRITE, ROW_GROUP_SIZE 2048, FILE_SIZE_BYTES '1MB'";
+	}
+	SECTION("Custom FILENAME_PATTERN cleaned via reported paths") {
+		options = "PER_THREAD_OUTPUT, OVERWRITE, FILENAME_PATTERN 'part_{uuid}', ROW_GROUP_SIZE 2048, "
+		          "FILE_SIZE_BYTES '1MB'";
+	}
+	const auto copy =
+	    fixture.CopyTo(options, "SELECT x.i, y.s FROM source x JOIN source y USING (p) JOIN source z USING (p)");
+	Run(connection, "SET duckskein_execution = 'force'");
+	BackgroundQuery running(connection, copy);
+	while (running.IsRunning() && fixture.Files(fixture.Target()).size() < 7) {
+		std::this_thread::yield();
+	}
+	// Stopping Worker 1 aborts its query without STOP_QUERY cleanup, mimicking SIGKILL.
+	Connection remote(fixture.cluster.Instance(1));
+	Run(remote, "CALL duckskein_stop_worker()");
+	REQUIRE_THAT(running.WaitForError(), Catch::Matchers::Contains("WORKER_LOST"));
+	while (GetText(observer, "SELECT sum(active_queries) FROM duckskein_workers()") != "0") {
+	}
+	// Every partial file created by the lost Worker must be gone, while old.parquet remains intact.
+	REQUIRE(fixture.Files(fixture.Target()) == vector<string> {old_file});
+}
+
 TEST_CASE("The key of an encrypted COPY stays on the Coordinator (DSK-WRITE-019)", "[copy]") {
 	CopyFixture fixture;
 	Run(fixture.cluster.Coordinator(), "PRAGMA add_parquet_key('key', '0123456789012345')");

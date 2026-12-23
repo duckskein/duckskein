@@ -64,7 +64,9 @@ string ClusterManager::StartWorker(const string &text) {
 		                    "this process already runs a Worker on " + server->BoundEndpoint().ToString());
 	}
 	server = make_shared_ptr<WorkerServer>(db, endpoint);
-	return server->BoundEndpoint().ToString();
+	const auto bound = server->BoundEndpoint().ToString();
+	replies.erase(bound);
+	return bound;
 }
 
 bool ClusterManager::StopWorker(ClientContext &context, uint32_t wait_ms) {
@@ -76,11 +78,13 @@ bool ClusterManager::StopWorker(ClientContext &context, uint32_t wait_ms) {
 	if (!stopped) {
 		return false;
 	}
+	const auto endpoint = stopped->BoundEndpoint().ToString();
 	stopped->Drain(context, wait_ms);
 	std::lock_guard<std::mutex> guard(lock);
 	if (server.get() == stopped.get()) {
 		server.reset();
 	}
+	replies.erase(endpoint);
 	return true;
 }
 
@@ -131,6 +135,7 @@ Cluster ClusterManager::AddWorker(const string &name, const string &text) {
 		                    "cannot use the Worker " + endpoint + ": " + status.problem);
 	}
 	cluster.workers.push_back(endpoint);
+	replies[endpoint] = {true, std::chrono::steady_clock::now()};
 	return cluster;
 }
 
@@ -218,6 +223,11 @@ vector<string> ClusterManager::FindAvailableWorkers(const Cluster &cluster) {
 		}
 	}
 	return result;
+}
+
+void ClusterManager::MarkUnavailable(const string &endpoint) {
+	std::lock_guard<std::mutex> guard(lock);
+	replies[endpoint] = {false, std::chrono::steady_clock::now()};
 }
 
 } // namespace duckskein

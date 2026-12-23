@@ -57,6 +57,8 @@ public:
 	vector<WorkerStatus> AskWorkers(const Cluster &cluster);
 	// Returns the endpoints of the Workers that can take part in a query. Replies that are not old count.
 	vector<string> FindAvailableWorkers(const Cluster &cluster);
+	// Marks a Worker unavailable right away when a query loses contact with it, avoiding stale cached availability.
+	void MarkUnavailable(const string &endpoint);
 
 	static string ObjectType() {
 		return "duckskein_cluster_manager";

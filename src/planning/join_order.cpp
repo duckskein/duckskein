@@ -101,9 +101,10 @@ JoinType GetJoinType(const DPJoinNode &node) {
 class ClusterPlanEnumerator : public PlanEnumerator {
 public:
 	ClusterPlanEnumerator(QueryGraphManager &query_graph_manager, CostModel &cost_model,
-	                      const QueryGraphEdges &query_graph, const StatementInfo &statement_p, idx_t worker_count_p)
+	                      const QueryGraphEdges &query_graph, const StatementInfo &statement_p, idx_t worker_count_p,
+	                      double max_broadcast_bytes_p)
 	    : PlanEnumerator(query_graph_manager, cost_model, query_graph), statement(statement_p),
-	      worker_count(worker_count_p) {
+	      worker_count(worker_count_p), max_broadcast_bytes(max_broadcast_bytes_p) {
 		CollectColumns();
 		for (const auto &equality_class : query_graph_manager.GetPredicateModel().GetEqualityClasses()) {
 			const auto bit = NextKeyBit();
@@ -235,11 +236,11 @@ private:
 		add(alone * (join_cost + CostOfMoving(gathered_bytes)), Placement {true, 0});
 
 		// DuckDB may still swap the sides of an inner join, so that the Coordinator can send either of them.
-		if (!left_on_coordinator && CanReplicate(type, JoinSide::RIGHT)) {
+		if (!left_on_coordinator && CanReplicate(type, JoinSide::RIGHT) && right_bytes <= max_broadcast_bytes) {
 			const double bytes = right_on_coordinator ? alone * right_bytes : right_bytes;
 			add(join_cost + CostOfCopying(right_rows, bytes, worker_count), left.placement);
 		}
-		if (!right_on_coordinator && CanReplicate(type, JoinSide::LEFT)) {
+		if (!right_on_coordinator && CanReplicate(type, JoinSide::LEFT) && left_bytes <= max_broadcast_bytes) {
 			const double bytes = left_on_coordinator ? alone * left_bytes : left_bytes;
 			add(join_cost + CostOfCopying(left_rows, bytes, worker_count), right.placement);
 		}
@@ -349,6 +350,7 @@ private:
 
 	const StatementInfo &statement;
 	const idx_t worker_count;
+	const double max_broadcast_bytes;
 	vector<Column> columns;
 	column_binding_map_t<KeySet> key_bits;
 	KeySet next_key_bit = 1;
@@ -357,13 +359,15 @@ private:
 
 class ClusterJoinOrderSearch : public JoinOrderSearch {
 public:
-	ClusterJoinOrderSearch(const LogicalOperator &plan, idx_t worker_count_p) : worker_count(worker_count_p) {
+	ClusterJoinOrderSearch(const LogicalOperator &plan, idx_t worker_count_p, double max_broadcast_bytes_p)
+	    : worker_count(worker_count_p), max_broadcast_bytes(max_broadcast_bytes_p) {
 		ReadStatement(plan);
 	}
 
 	unique_ptr<PlanEnumerator> CreateEnumerator(QueryGraphManager &query_graph_manager, CostModel &cost_model,
 	                                            const QueryGraphEdges &query_graph) override {
-		return make_uniq<ClusterPlanEnumerator>(query_graph_manager, cost_model, query_graph, statement, worker_count);
+		return make_uniq<ClusterPlanEnumerator>(query_graph_manager, cost_model, query_graph, statement, worker_count,
+		                                        max_broadcast_bytes);
 	}
 
 private:
@@ -404,13 +408,15 @@ private:
 	}
 
 	const idx_t worker_count;
+	const double max_broadcast_bytes;
 	StatementInfo statement;
 };
 
 } // namespace
 
-unique_ptr<JoinOrderSearch> MakeJoinOrderSearch(const LogicalOperator &statement, idx_t worker_count) {
-	return make_uniq<ClusterJoinOrderSearch>(statement, worker_count);
+unique_ptr<JoinOrderSearch> MakeJoinOrderSearch(const LogicalOperator &statement, idx_t worker_count,
+                                                double max_broadcast_bytes) {
+	return make_uniq<ClusterJoinOrderSearch>(statement, worker_count, max_broadcast_bytes);
 }
 
 } // namespace duckskein

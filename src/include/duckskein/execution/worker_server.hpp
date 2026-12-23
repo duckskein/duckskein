@@ -16,7 +16,11 @@ namespace duckskein {
 // thread, and its first message says what it is for.
 class WorkerServer {
 public:
-	WorkerServer(DatabaseInstance &db, const Endpoint &endpoint);
+	static constexpr idx_t DEFAULT_MAX_CONNECTIONS = 1024;
+	static constexpr uint32_t DEFAULT_HANDSHAKE_TIMEOUT_MS = Link::DEFAULT_TIMEOUT_MS;
+
+	WorkerServer(DatabaseInstance &db, const Endpoint &endpoint, idx_t max_connections = DEFAULT_MAX_CONNECTIONS,
+	             uint32_t handshake_timeout_ms = DEFAULT_HANDSHAKE_TIMEOUT_MS);
 	// Ends all queries.
 	~WorkerServer();
 
@@ -53,6 +57,8 @@ private:
 
 	DatabaseInstance &db;
 	const TransportSettings settings;
+	const idx_t max_connections;
+	const uint32_t handshake_timeout_ms;
 	TcpListener listener;
 
 	mutable std::mutex lock;

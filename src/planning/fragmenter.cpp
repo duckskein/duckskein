@@ -2,6 +2,7 @@
 
 #include "duckdb/common/local_file_system.hpp"
 #include "duckdb/common/multi_file/multi_file_states.hpp"
+#include "duckdb/common/types/uuid.hpp"
 #include "duckdb/execution/operator/aggregate/physical_hash_aggregate.hpp"
 #include "duckdb/execution/operator/aggregate/physical_limited_distinct.hpp"
 #include "duckdb/execution/operator/aggregate/physical_partitioned_aggregate.hpp"
@@ -186,7 +187,8 @@ Aggregation DescribeAggregation(const PhysicalOperator &op) {
 } // namespace
 
 Fragmenter::Fragmenter(ClientContext &context_p, PhysicalPlan &physical_plan_p, DistributedPlan &plan_p)
-    : context(context_p), physical_plan(physical_plan_p), plan(plan_p), worker_count(plan.workers.size()) {
+    : context(context_p), physical_plan(physical_plan_p), plan(plan_p), worker_count(plan.workers.size()),
+      max_broadcast_bytes(MaxBroadcastBytes(context_p)) {
 }
 
 PhysicalOperator &Fragmenter::Cut(PhysicalOperator &root) {
@@ -375,9 +377,29 @@ Fragment Fragmenter::PlaceFileScan(PhysicalTableScan &scan) {
 		reads_local_files = reads_local_files || !FileSystem::IsRemoteFile(file.file.path);
 	}
 	const bool is_small = files.size() <= 1 && EstimateRowsBeforeFilters(context, scan) <= MAX_REPLICATED_ROWS;
-	result.distribution = is_small ? Distribution::REPLICATED : Distribution::PARTITIONED;
-	scan_files[scan] = SplitScanFiles(files, is_small ? 1 : NumericCast<uint32_t>(worker_count),
-	                                  [&](const OpenFileInfo &file) { return CountRowGroups(context, scan, file); });
+	if (is_small) {
+		result.distribution = Distribution::REPLICATED;
+		scan_files[scan] =
+		    SplitScanFiles(files, 1, [&](const OpenFileInfo &file) { return CountRowGroups(context, scan, file); });
+		return result;
+	}
+	auto split = SplitScanFiles(files, NumericCast<uint32_t>(worker_count),
+	                            [&](const OpenFileInfo &file) { return CountRowGroups(context, scan, file); });
+	const auto active_parts = std::count_if(split.begin(), split.end(),
+	                                        [](const shared_ptr<MultiFileList> &part) { return !part->IsEmpty(); });
+	if (active_parts <= 1) {
+		// Only one Worker would read anything (e.g., a single CSV or single-row-group Parquet file).
+		result.distribution = Distribution::SINGLE;
+		vector<OpenFileInfo> all;
+		all.reserve(files.size());
+		for (const auto &file : files) {
+			all.push_back(file.file);
+		}
+		scan_files[scan] = {make_shared_ptr<SimpleMultiFileList>(std::move(all))};
+		return result;
+	}
+	result.distribution = Distribution::PARTITIONED;
+	scan_files[scan] = std::move(split);
 	return result;
 }
 
@@ -445,7 +467,7 @@ bool Fragmenter::CollocateJoinSides(const PhysicalOperator &join, Fragment &left
 		// Otherwise, the Coordinator gets the rows of the left side and joins them itself. It cannot send a left side,
 		// which the Workers would read only while somebody takes their rows. See CoordinatorStage.
 		if (left.distribution != Distribution::PARTITIONED || !CanReplicate(type, JoinSide::RIGHT) ||
-		    right_bytes * static_cast<double>(worker_count) >= left_bytes) {
+		    right_bytes > max_broadcast_bytes || right_bytes * static_cast<double>(worker_count) >= left_bytes) {
 			return false;
 		}
 		right = CutStage(right, ExchangeKind::BROADCAST);
@@ -455,8 +477,14 @@ bool Fragmenter::CollocateJoinSides(const PhysicalOperator &join, Fragment &left
 		if (other.distribution != Distribution::PARTITIONED || !CanReplicate(type, side)) {
 			return IMPOSSIBLE;
 		}
+		if (copied.distribution == Distribution::REPLICATED) {
+			return 0.0;
+		}
+		if (bytes > max_broadcast_bytes) {
+			return IMPOSSIBLE;
+		}
 		const auto rows = static_cast<double>(copied.root.get().estimated_cardinality);
-		return copied.distribution == Distribution::REPLICATED ? 0 : CostOfCopying(rows, bytes, worker_count);
+		return CostOfCopying(rows, bytes, worker_count);
 	};
 	// An AsOf join finds the best match of a row on the left, so it needs all candidates in one place.
 	const double copy_left = is_asof ? IMPOSSIBLE : cost_of_copying(left, JoinSide::LEFT, left_bytes, right);
@@ -693,16 +721,18 @@ Fragment Fragmenter::PlaceCopy(PhysicalCopyToFile &copy) {
 	if (child.distribution != Distribution::PARTITIONED || !is_shared || !CanSplitCopy(copy)) {
 		return PlaceOnOne(copy, {child}, false);
 	}
-	auto &result = physical_plan.Make<DistributedCopy>(copy);
+	string file_tag;
+	if (!copy.filename_pattern.HasUUID()) {
+		file_tag = UUID::ToString(UUID::GenerateRandomUUID());
+		FilenamePattern unique_names;
+		unique_names.SetFilenamePattern("data_" + file_tag + "_{uuid}");
+		changes.Set(copy.filename_pattern, std::move(unique_names));
+	}
+	auto &result = physical_plan.Make<DistributedCopy>(copy, std::move(file_tag));
 	Attach(copy.children[0], child);
 	LocalFileSystem local_fs;
 	if (!FileSystem::IsRemoteFile(copy.file_path)) {
 		changes.Set(copy.file_path, local_fs.MakePathAbsolute(copy.file_path, ClientData::Get(context).file_opener));
-	}
-	if (!copy.filename_pattern.HasUUID()) {
-		FilenamePattern unique_names;
-		unique_names.SetFilenamePattern("data_{uuid}");
-		changes.Set(copy.filename_pattern, std::move(unique_names));
 	}
 	// The Coordinator has checked the directory, and other Workers may already have written to it.
 	changes.Set(copy.overwrite_mode, CopyOverwriteMode::COPY_OVERWRITE_OR_IGNORE);

@@ -83,6 +83,11 @@ TEST_CASE("A Bloom filter that would let most keys pass is dropped (DSK-FILTER-0
 	target->Merge(into_small ? *filter : *small);
 	REQUIRE_FALSE(target->HasBloomFilter());
 	REQUIRE_FALSE(target->IsEmpty());
+	// Estimating or shrinking an already-dropped Bloom filter must not divide by zero or overflow.
+	REQUIRE(target->EstimateKeyCount() == 0);
+	target->Shrink(1);
+	target->Shrink(NumericLimits<idx_t>::Maximum());
+	REQUIRE_FALSE(target->HasBloomFilter());
 }
 
 TEST_CASE("Runtime filters of the same join are merged (DSK-FILTER-012)", "[runtime_filter]") {

@@ -17,9 +17,9 @@ namespace {
 }
 
 // A slice would not do: DuckDB serializes the whole child vector of a list, also for a part of its rows.
-unique_ptr<DataChunk> CopyRows(const DataChunk &chunk, idx_t begin, idx_t end) {
+unique_ptr<DataChunk> CopyRows(const DataChunk &chunk, idx_t begin, idx_t end, Allocator &allocator) {
 	auto result = make_uniq<DataChunk>();
-	result->Initialize(Allocator::DefaultAllocator(), chunk.GetTypes(), end - begin);
+	result->Initialize(allocator, chunk.GetTypes(), end - begin);
 	chunk.Copy(*result, *FlatVector::IncrementalSelectionVector(), end, begin);
 	return result;
 }
@@ -47,7 +47,7 @@ vector<shared_ptr<const MemoryStream>> ChunkCodec::Encode(uint32_t exchange, con
 	}
 	stream.reset();
 	const idx_t middle = chunk.size() / 2;
-	for (const auto &half : {CopyRows(chunk, 0, middle), CopyRows(chunk, middle, chunk.size())}) {
+	for (const auto &half : {CopyRows(chunk, 0, middle, allocator), CopyRows(chunk, middle, chunk.size(), allocator)}) {
 		for (auto &message : Encode(exchange, *half, compressed, allocator, max_message_bytes)) {
 			result.push_back(std::move(message));
 		}
@@ -62,7 +62,8 @@ uint32_t ChunkCodec::DecodeExchange(const_data_ptr_t message, idx_t size) {
 	return Load<uint32_t>(message);
 }
 
-void ChunkCodec::DecodeRows(const_data_ptr_t message, idx_t size, const vector<LogicalType> &types, DataChunk &result) {
+void ChunkCodec::DecodeRows(const_data_ptr_t message, idx_t size, const vector<LogicalType> &types, DataChunk &result,
+                            Allocator &allocator) {
 	DecodeExchange(message, size);
 	BytesReadStream stream(message + HEADER_BYTES, size - HEADER_BYTES);
 	try {
@@ -73,7 +74,7 @@ void ChunkCodec::DecodeRows(const_data_ptr_t message, idx_t size, const vector<L
 		if (rows > STANDARD_VECTOR_SIZE) {
 			throw SerializationException("too many rows");
 		}
-		result.Initialize(Allocator::DefaultAllocator(), types);
+		result.Initialize(allocator, types);
 		idx_t columns = 0;
 		deserializer.ReadList(101, "columns", [&](Deserializer::List &list, idx_t column) {
 			if (column >= types.size()) {

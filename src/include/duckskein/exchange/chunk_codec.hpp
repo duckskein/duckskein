@@ -21,7 +21,8 @@ struct ChunkCodec {
 
 	static uint32_t DecodeExchange(const_data_ptr_t message, idx_t size);
 	// Fails if the message, which comes from another process, does not hold exactly one chunk.
-	static void DecodeRows(const_data_ptr_t message, idx_t size, const vector<LogicalType> &types, DataChunk &result);
+	static void DecodeRows(const_data_ptr_t message, idx_t size, const vector<LogicalType> &types, DataChunk &result,
+	                       Allocator &allocator = Allocator::DefaultAllocator());
 };
 
 } // namespace duckskein

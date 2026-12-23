@@ -31,6 +31,7 @@ enum class MessageType : uint16_t {
 	QUERY_FAILED = 15,
 	STOP_QUERY = 16,
 	QUERY_STOPPED = 17,
+	FILE_CREATED = 18,
 
 	// The first message of a link between two Workers.
 	JOIN_QUERY = 20,

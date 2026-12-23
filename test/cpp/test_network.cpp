@@ -220,6 +220,78 @@ TEST_CASE("Nodes only talk to nodes that their authority has certified", "[netwo
 		const auto server = listener.Accept();
 		RequireError([&]() { server->AcceptTls(TIMEOUT_MS); }, "SSL routines");
 	}
+	SECTION("the client closes before the TLS handshake finishes") {
+		TcpListener listener(Endpoint::Parse("127.0.0.1:0"), certificates.Node());
+		RawClient client(listener.BoundEndpoint());
+		client.Finish();
+		const auto server = listener.Accept();
+		RequireError([&]() { server->AcceptTls(TIMEOUT_MS); }, "TLS handshake did not finish");
+	}
+	SECTION("a slow peer hits the total handshake deadline") {
+		TcpListener listener(Endpoint::Parse("127.0.0.1:0"), certificates.Node());
+		RawClient client(listener.BoundEndpoint());
+		const auto server = listener.Accept();
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+		RequireError([&]() { server->AcceptTls(deadline); }, "handshake timed out");
+	}
+}
+
+TEST_CASE("Full-duplex TLS links handle concurrent writes and closes without corrupting state", "[network]") {
+	TestCertificates certificates;
+	auto &allocator = Allocator::DefaultAllocator();
+	for (idx_t iteration = 0; iteration < 10; iteration++) {
+		TestConnection connection(certificates.Node());
+		REQUIRE(connection.client_error.empty());
+		REQUIRE(connection.server_error.empty());
+		// Drain the initial handshake probe frame sent by TestConnection.
+		REQUIRE(Receive(*connection.server).type == 1);
+
+		Link left(allocator, TIMEOUT_MS);
+		Link right(allocator, TIMEOUT_MS);
+		constexpr idx_t CHUNKS = 32;
+		const string payload(65536, 'a');
+		for (idx_t i = 0; i < CHUNKS; i++) {
+			left.Send(MessageType::EXCHANGE_ROWS, Message(payload));
+			right.Send(MessageType::EXCHANGE_ROWS, Message(payload));
+		}
+		std::atomic<idx_t> left_received {0};
+		std::atomic<idx_t> right_received {0};
+		const bool cancel_early = (iteration % 2 == 1);
+		auto left_task = std::async(std::launch::async, [&]() {
+			try {
+				left.Run(std::move(connection.client), [&](MessageType, AllocatedData data) {
+					REQUIRE(data.GetSize() == payload.size());
+					const auto count = ++left_received;
+					if (cancel_early && count == 4) {
+						left.Close();
+					} else if (!cancel_early && count == CHUNKS && right_received.load() == CHUNKS) {
+						left.Close();
+					}
+				});
+			} catch (const std::exception &) {
+				REQUIRE(cancel_early);
+			}
+		});
+		auto right_task = std::async(std::launch::async, [&]() {
+			try {
+				right.Run(std::move(connection.server), [&](MessageType, AllocatedData data) {
+					REQUIRE(data.GetSize() == payload.size());
+					const auto count = ++right_received;
+					if (!cancel_early && count == CHUNKS && left_received.load() == CHUNKS) {
+						right.Close();
+					}
+				});
+			} catch (const std::exception &) {
+				REQUIRE(cancel_early);
+			}
+		});
+		left_task.get();
+		right_task.get();
+		if (!cancel_early) {
+			REQUIRE(left_received == CHUNKS);
+			REQUIRE(right_received == CHUNKS);
+		}
+	}
 }
 
 TEST_CASE("Connections report what is wrong", "[network]") {

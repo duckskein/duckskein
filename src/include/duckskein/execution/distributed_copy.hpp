@@ -19,7 +19,7 @@ public:
 	// What each Worker reports: the number of rows, and the files
 	static vector<LogicalType> ReportTypes();
 
-	DistributedCopy(PhysicalPlan &plan, const PhysicalCopyToFile &copy);
+	DistributedCopy(PhysicalPlan &plan, const PhysicalCopyToFile &copy, string file_tag = string());
 
 	string GetName() const override {
 		return "DISTRIBUTED_COPY_TO_FILE";
@@ -43,6 +43,7 @@ public:
 private:
 	const string directory;
 	const CopyOverwriteMode overwrite_mode;
+	const string file_tag;
 };
 
 } // namespace duckskein

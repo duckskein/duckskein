@@ -191,6 +191,58 @@ TEST_CASE("The user decides whether statements use a cluster (DSK-OPT-023)", "[s
 	REQUIRE(!is_distributed(read_few));
 	Run(coordinator, "SET duckskein_execution = 'force'");
 	REQUIRE(is_distributed(read_few));
+
+	// Single unsplittable files (CSV or single-row-group Parquet) stay local in 'on' mode and use 1 Worker in 'force'.
+	const auto single_csv = directory.Path("single.csv");
+	const auto single_rg = directory.Path("single_rg.parquet");
+	Run(coordinator, "SET duckskein_execution = 'off'");
+	Run(coordinator, "SET threads = 1");
+	Run(coordinator, "COPY (SELECT range AS i, range % 50 AS g FROM range(20000)) TO '" + single_csv + "' (HEADER)");
+	Run(coordinator,
+	    "COPY (SELECT range AS i, range % 50 AS g FROM range(20000)) TO '" + single_rg + "' (ROW_GROUP_SIZE 100000)");
+	REQUIRE(GetText(coordinator, "SELECT count(DISTINCT row_group_id) FROM parquet_metadata('" + single_rg + "')") ==
+	        "1");
+	Run(coordinator, "RESET threads");
+	Run(coordinator, "RESET duckskein_execution");
+	for (const auto &path : {single_csv, single_rg}) {
+		Run(coordinator, "RESET duckskein_execution");
+		const auto scan_sql = "SELECT g, count(*) FROM '" + path + "' GROUP BY g";
+		INFO(path);
+		REQUIRE(!is_distributed(scan_sql));
+		Run(coordinator, "SET duckskein_execution = 'force'");
+		const auto forced_plan = Rows(*Run(coordinator, "EXPLAIN " + scan_sql))[0];
+		INFO(forced_plan);
+		REQUIRE(StringUtil::Contains(forced_plan, "Workers: 1"));
+		REQUIRE(!StringUtil::Contains(forced_plan, "Workers: 3"));
+		Run(coordinator, "RESET duckskein_execution");
+		// Joined with a multi-file partitioned view, the query still distributes across 3 Workers.
+		const auto join_sql = "SELECT count(*), sum(a.i) FROM numbers a JOIN '" + path + "' b USING (i)";
+		REQUIRE(is_distributed(join_sql));
+		cluster.Compare(join_sql);
+	}
+}
+
+TEST_CASE("Relative exchange spool URIs resolve against the Coordinator working directory (DSK-EXCHANGE-009)",
+          "[statements]") {
+	TestCluster cluster;
+	TestDirectory directory;
+	auto &coordinator = cluster.Coordinator();
+	for (idx_t file = 0; file < 3; file++) {
+		Run(coordinator, StringUtil::Format("COPY (SELECT range AS i, range %% 50 AS g FROM range(2000)) TO '%s'",
+		                                    directory.Path(StringUtil::Format("%d.parquet", file))));
+	}
+	const auto previous = std::filesystem::current_path();
+	std::filesystem::current_path(directory.Path(""));
+	try {
+		Run(coordinator, "SET duckskein_exchange_spool_uri = 'rel_spool'");
+		cluster.Compare("SELECT g, sum(i) FROM '" + directory.Path("*.parquet") + "' GROUP BY g");
+		REQUIRE(std::filesystem::exists(directory.Path("rel_spool")));
+		REQUIRE(std::filesystem::is_empty(directory.Path("rel_spool")));
+	} catch (...) {
+		std::filesystem::current_path(previous);
+		throw;
+	}
+	std::filesystem::current_path(previous);
 }
 
 TEST_CASE("EXPLAIN shows the stages and runs nothing (DSK-IFACE-002, DSK-IFACE-010)", "[statements]") {

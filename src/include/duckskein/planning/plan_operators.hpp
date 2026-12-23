@@ -53,6 +53,8 @@ double EstimateBytes(const PhysicalOperator &op);
 double CostOfMoving(double bytes);
 // Every Worker gets all rows, and has to build a hash table of all of them instead of its share.
 double CostOfCopying(double rows, double bytes, idx_t worker_count);
+// Largest estimated side that may be broadcast to every Worker instead of hash-repartitioned.
+double MaxBroadcastBytes(ClientContext &context);
 
 enum class JoinSide : uint8_t { LEFT, RIGHT };
 

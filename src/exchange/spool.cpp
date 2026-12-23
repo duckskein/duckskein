@@ -96,7 +96,7 @@ bool SpoolReader::ReadBlock(Allocator &allocator, AllocatedData &block, uint64_t
 	const auto size = Load<uint64_t>(header);
 	checksum = Load<uint64_t>(header + sizeof(uint64_t));
 	if (size == 0) {
-		if (checksum != block_count) {
+		if (checksum != block_count || offset != file_size) {
 			ThrowDamaged();
 		}
 		return false;
@@ -147,10 +147,18 @@ bool SpoolInput::Read(Position &position, const vector<LogicalType> &types, Data
 			return false;
 		}
 	}
-	// The checksum of the block was right, so the size is too.
+	const auto remaining = position.block.GetSize() - position.offset;
+	if (remaining < sizeof(uint64_t)) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "SPOOL_FILE_DAMAGED",
+		                    "a message header in an exchange file is truncated");
+	}
 	const auto message = position.block.get() + position.offset;
 	const auto size = Load<uint64_t>(message);
-	ChunkCodec::DecodeRows(message + sizeof(uint64_t), size, types, rows);
+	if (size > remaining - sizeof(uint64_t)) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "SPOOL_FILE_DAMAGED",
+		                    "a message in an exchange file exceeds the block size");
+	}
+	ChunkCodec::DecodeRows(message + sizeof(uint64_t), size, types, rows, allocator);
 	position.offset += sizeof(uint64_t) + size;
 	return true;
 }

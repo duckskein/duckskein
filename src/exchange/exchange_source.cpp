@@ -8,6 +8,7 @@
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/main/profiler/profiling_node.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
+#include "duckdb/storage/buffer_manager.hpp"
 #include "duckskein/exchange/chunk_codec.hpp"
 
 namespace duckdb {
@@ -57,7 +58,7 @@ unique_ptr<LocalTableFunctionState> InitExchangeSourceThread(ExecutionContext &,
 	return make_uniq<ExchangeSourceLocalState>();
 }
 
-void ScanExchange(ClientContext &, TableFunctionInput &data, DataChunk &output) {
+void ScanExchange(ClientContext &context, TableFunctionInput &data, DataChunk &output) {
 	auto &global = data.global_state->Cast<ExchangeSourceGlobalState>();
 	auto &local = data.local_state->Cast<ExchangeSourceLocalState>();
 	const auto &types = data.bind_data->Cast<ExchangeSourceData>().types;
@@ -81,7 +82,8 @@ void ScanExchange(ClientContext &, TableFunctionInput &data, DataChunk &output) 
 	} else {
 		local.batch_index = rows.sequence;
 		if (!rows.chunk) {
-			ChunkCodec::DecodeRows(rows.message.get(), rows.message.GetSize(), types, decoded);
+			ChunkCodec::DecodeRows(rows.message.get(), rows.message.GetSize(), types, decoded,
+			                       BufferAllocator::Get(context));
 		}
 	}
 	output.Reference(rows.chunk ? *rows.chunk : decoded);

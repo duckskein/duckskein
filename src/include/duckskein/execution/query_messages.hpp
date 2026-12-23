@@ -103,6 +103,14 @@ struct StopQueryMessage {
 	static StopQueryMessage Deserialize(Deserializer &deserializer);
 };
 
+struct FileCreatedMessage {
+	// Path that a Worker is about to create for a distributed COPY, so the Coordinator can clean it up on Worker crash.
+	string path;
+
+	void Serialize(Serializer &serializer) const;
+	static FileCreatedMessage Deserialize(Deserializer &deserializer);
+};
+
 [[noreturn]] void ThrowMalformedMessage(const std::exception &error);
 
 template <class T>

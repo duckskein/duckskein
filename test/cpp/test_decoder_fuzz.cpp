@@ -218,6 +218,24 @@ TEST_CASE("Damaged messages about a query are errors (DSK-IR-009)", "[fuzz]") {
 	failed.error = ErrorData(ExceptionType::CONVERSION, "error");
 	FuzzMessage("QueryFailedMessage", failed);
 	FuzzMessage("StopQueryMessage", StopQueryMessage());
+
+	// Explicit field bounds on StartQueryMessage: position and task/filter stage indices.
+	auto bad_position = MakeStartMessage(connection);
+	bad_position.position = bad_position.workers.size();
+	{
+		const auto bytes = ToString(*EncodeMessage(bad_position));
+		auto payload = Allocator::DefaultAllocator().Allocate(bytes.size());
+		memcpy(payload.get(), bytes.data(), bytes.size());
+		REQUIRE_THROWS_WITH(DecodeMessage<StartQueryMessage>(payload), Catch::Matchers::Contains("MALFORMED_MESSAGE"));
+	}
+	auto bad_task = MakeStartMessage(connection);
+	bad_task.tasks[0].stage = 99;
+	{
+		const auto bytes = ToString(*EncodeMessage(bad_task));
+		auto payload = Allocator::DefaultAllocator().Allocate(bytes.size());
+		memcpy(payload.get(), bytes.data(), bytes.size());
+		REQUIRE_THROWS_WITH(DecodeMessage<StartQueryMessage>(payload), Catch::Matchers::Contains("MALFORMED_MESSAGE"));
+	}
 }
 
 TEST_CASE("Damaged runtime filters are errors (DSK-IR-009)", "[fuzz]") {
@@ -261,6 +279,60 @@ TEST_CASE("Damaged rows are errors or other rows (DSK-IR-009)", "[fuzz]") {
 			const auto messages = ChunkCodec::Encode(7, *chunk, compressed, Allocator::DefaultAllocator());
 			Fuzz(query + (compressed ? ", compressed" : ""), ToString(*messages[0]), decode);
 		}
+	}
+
+	// Targeted attack payloads: 10,000-layer nested CONSTANT_VECTOR (~30 KB) and 4 GiB claimed string/byte_data sizes.
+	{
+		MemoryStream stream;
+		stream.Write<uint32_t>(7);
+		BinarySerializer serializer(stream);
+		serializer.Begin();
+		serializer.WriteProperty<idx_t>(100, "rows", 1);
+		serializer.WriteList(101, "columns", 1, [&](Serializer::List &list, idx_t) {
+			list.WriteObject([&](Serializer &) {
+				for (idx_t i = 0; i < 10000; i++) {
+					stream.Write<field_id_t>(90);
+					stream.Write<uint8_t>(static_cast<uint8_t>(VectorType::CONSTANT_VECTOR));
+				}
+			});
+		});
+		serializer.End();
+		DataChunk rows;
+		REQUIRE_THROWS_WITH(
+		    ChunkCodec::DecodeRows(stream.GetData(), stream.GetPosition(), {LogicalType::INTEGER}, rows),
+		    Catch::Matchers::Contains("MALFORMED_ROWS"));
+	}
+	{
+		// Claim a 4 GiB VARCHAR byte_data_length in a tiny payload.
+		MemoryStream stream;
+		stream.Write<uint32_t>(7);
+		BinarySerializer serializer(stream);
+		serializer.Begin();
+		serializer.WriteProperty<idx_t>(100, "rows", 1);
+		serializer.WriteList(101, "columns", 1, [&](Serializer::List &list, idx_t) {
+			list.WriteObject([&](Serializer &obj) {
+				obj.WriteProperty(100, "has_validity_mask", false);
+				obj.WriteProperty<optional_idx>(107, "byte_data_length", optional_idx(idx_t(1ULL << 32)));
+				uint32_t len = 1;
+				obj.WriteProperty(108, "length_data", reinterpret_cast<const_data_ptr_t>(&len), sizeof(len));
+			});
+		});
+		serializer.End();
+		DataChunk rows;
+		REQUIRE_THROWS_WITH(
+		    ChunkCodec::DecodeRows(stream.GetData(), stream.GetPosition(), {LogicalType::VARCHAR}, rows),
+		    Catch::Matchers::Contains("MALFORMED_ROWS"));
+	}
+	{
+		// Claim a 4 GiB string length in a tiny HelloReply message.
+		MemoryStream stream;
+		stream.Write<field_id_t>(100);
+		const uint8_t varint_4gib[5] = {0xFF, 0xFF, 0xFF, 0xFF, 0x0F};
+		stream.WriteData(varint_4gib, sizeof(varint_4gib));
+		stream.WriteData(const_data_ptr_cast("abcd"), 4);
+		auto payload = Allocator::DefaultAllocator().Allocate(stream.GetPosition());
+		memcpy(payload.get(), stream.GetData(), stream.GetPosition());
+		REQUIRE_THROWS_WITH(DecodeMessage<HelloReply>(payload), Catch::Matchers::Contains("MALFORMED_MESSAGE"));
 	}
 }
 
@@ -320,7 +392,13 @@ TEST_CASE("Damaged plans are errors or other plans (DSK-IR-009)", "[fuzz]") {
 	connection.BeginTransaction();
 	for (const auto &query : queries) {
 		const auto plan = PhysicalPlanGenerator(context).Plan(connection.ExtractPlan(query));
-		Fuzz(query, EncodePlan(context, plan->Root()), [&](const string &bytes) {
+		const auto encoded = EncodePlan(context, plan->Root());
+		// Trailing bytes after a valid physical plan must be rejected.
+		{
+			PhysicalPlan restored(Allocator::Get(context));
+			REQUIRE_THROWS_AS(DecodePlan(context, encoded + "extra", restored), SerializationException);
+		}
+		Fuzz(query, encoded, [&](const string &bytes) {
 			PhysicalPlan restored(Allocator::Get(context));
 			DecodePlan(context, bytes, restored);
 		});

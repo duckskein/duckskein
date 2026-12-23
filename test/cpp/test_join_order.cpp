@@ -134,3 +134,25 @@ TEST_CASE("Without several Workers, DuckDB orders the joins as always (DSK-OPT-0
 	}
 	REQUIRE(Rows(*Run(cluster.Coordinator(), query)) == expected);
 }
+
+TEST_CASE("Large build sides exceed the broadcast memory cap and hash-repartition instead (DSK-OPT-004)",
+          "[join_order]") {
+	TestTables fixture;
+	// probe ~ 240000 rows * 72 bytes (~17.3 MB); build ~ 60000 rows * 72 bytes (~4.3 MB).
+	// Without a broadcast cap, 3 * 4.3 MB < 17.3 MB + 4.3 MB so the cost model broadcasts `build`.
+	// With memory_limit = 24 MiB, MaxBroadcastBytes = 3 MiB < 4.3 MB, forcing hash repartition of both sides.
+	fixture.Create("probe", 240000, "i AS k, 'p' || i AS s1, 'q' || i AS s2");
+	fixture.Create("build", 60000, "i AS k, 'b' || i AS s1, 'c' || i AS s2");
+	const string query =
+	    "SELECT count(*), sum(p.k), max(p.s1), max(p.s2), max(b.s1), max(b.s2) FROM probe p JOIN build b ON p.k = b.k";
+
+	// Under default memory_limit, build is broadcast and probe is scanned without an exchange stage.
+	const auto broadcast_rows = fixture.RowsSent(query);
+	REQUIRE(broadcast_rows.size() == 2);
+
+	// Under a tight memory_limit, build exceeds MaxBroadcastBytes so both sides repartition instead of broadcasting.
+	Run(fixture.Cluster().Coordinator(), "SET memory_limit = '24MB'");
+	const auto repartition_rows = fixture.RowsSent(query);
+	REQUIRE(repartition_rows.size() >= 3);
+	fixture.Cluster().Compare(query);
+}

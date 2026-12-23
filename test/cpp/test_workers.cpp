@@ -5,6 +5,7 @@
 #include "duckdb/main/valid_checker.hpp"
 #include "duckskein/common/core_build.hpp"
 #include "duckskein/execution/query_messages.hpp"
+#include "duckskein/execution/worker_server.hpp"
 #include "duckskein/network/tcp_transport.hpp"
 #include "duckskein_extension.hpp"
 
@@ -619,5 +620,60 @@ TEST_CASE("Clusters belong to one database (DSK-CLUSTER-003, DSK-CLUSTER-015)", 
 	for (idx_t node = 0; node < 2; node++) {
 		Connection connection(cluster.Instance(node));
 		REQUIRE(GetText(connection, "SELECT count(*) FROM duckskein_workers() WHERE available") == "2");
+	}
+}
+
+TEST_CASE("WorkerServer enforces its connection cap and handshake deadline (DSK-NET-008)", "[workers]") {
+	DuckDB db(nullptr);
+	WorkerServer server(*db.instance, Endpoint::Parse("127.0.0.1:0"), /*max_connections=*/2,
+	                    /*handshake_timeout_ms=*/200);
+	const auto endpoint = server.BoundEndpoint().ToString();
+
+	// Hold both connection slots open with silent clients; the third connection must be closed by the server.
+	ManualCoordinator holder1(endpoint);
+	ManualCoordinator holder2(endpoint);
+	bool rejected = false;
+	for (idx_t attempt = 0; attempt < 200; attempt++) {
+		try {
+			ManualCoordinator extra(endpoint);
+			extra.Send(MessageType::HELLO, "");
+			if (extra.HangsUp()) {
+				rejected = true;
+				break;
+			}
+		} catch (const std::exception &) {
+			rejected = true;
+			break;
+		}
+	}
+	REQUIRE(rejected);
+
+	// The silent holders hit the total handshake deadline and are closed by the server, freeing slots.
+	REQUIRE(holder1.HangsUp());
+	REQUIRE(holder2.HangsUp());
+
+	// Once slots are free, a valid HELLO succeeds.
+	ManualCoordinator valid(endpoint);
+	valid.Send(MessageType::HELLO, "");
+	REQUIRE(valid.WaitFor(MessageType::HELLO_REPLY));
+}
+
+TEST_CASE("Stopping a Worker invalidates cached health immediately (DSK-CLUSTER-005)", "[workers]") {
+	WorkerFixture fixture;
+	// Warm the health cache on the Coordinator.
+	fixture.CheckCluster();
+
+	SECTION("Stopping the Coordinator's own Worker takes effect on the very next query") {
+		REQUIRE(GetText(fixture.cluster.Coordinator(), "CALL duckskein_stop_worker()") == "true");
+		// Do not call duckskein_workers() or wait for AVAILABLE_FOR to expire.
+		fixture.CheckCluster();
+	}
+	SECTION("Losing a remote Worker evicts it immediately after the first failed attempt") {
+		Connection remote(fixture.cluster.Instance(1));
+		REQUIRE(GetText(remote, "CALL duckskein_stop_worker()") == "true");
+		// First query against stale cache fails with WORKER_UNAVAILABLE and marks the Worker unavailable immediately.
+		REQUIRE_THAT(fixture.cluster.FailDistributed("SELECT sum(i) FROM source"), Contains("WORKER_UNAVAILABLE"));
+		// The immediately following query succeeds on the remaining 2 Workers without waiting 2 seconds.
+		fixture.CheckCluster();
 	}
 }

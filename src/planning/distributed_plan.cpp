@@ -55,7 +55,11 @@ PhysicalOperator &DecodePlan(ClientContext &context, const string &bytes, Physic
 	BytesReadStream stream(const_data_ptr_cast(bytes.data()), bytes.size());
 	bound_parameter_map_t parameters;
 	try {
-		return PhysicalPlanCodec::Deserialize(context, stream, plan, parameters);
+		auto &root = PhysicalPlanCodec::Deserialize(context, stream, plan, parameters);
+		if (stream.Remaining() != 0) {
+			throw SerializationException("unexpected bytes after the plan");
+		}
+		return root;
 	} catch (const std::exception &ex) {
 		const ErrorData error(ex);
 		if (error.Type() != ExceptionType::INTERNAL) {

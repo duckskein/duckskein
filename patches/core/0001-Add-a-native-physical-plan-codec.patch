@@ -259,19 +259,55 @@ index c1298e6cbb8..39b6c9c18ff 100644
  }
  
 diff --git a/src/common/serializer/binary_deserializer.cpp b/src/common/serializer/binary_deserializer.cpp
-index 3312a4b802a..102021a91e7 100644
+index 3312a4b802a..ff787674846 100644
 --- a/src/common/serializer/binary_deserializer.cpp
 +++ b/src/common/serializer/binary_deserializer.cpp
-@@ -29,6 +29,9 @@ void BinaryDeserializer::OnOptionalPropertyEnd(bool present) {
+@@ -29,7 +29,7 @@ void BinaryDeserializer::OnOptionalPropertyEnd(bool present) {
  }
  
  void BinaryDeserializer::OnObjectBegin() {
-+	if (nesting_level >= max_nesting_level) {
-+		throw SerializationException("Failed to deserialize: maximum object nesting depth exceeded");
-+	}
- 	nesting_level++;
+-	nesting_level++;
++	EnterNesting();
  }
  
+ void BinaryDeserializer::OnObjectEnd() {
+@@ -38,7 +38,7 @@ void BinaryDeserializer::OnObjectEnd() {
+ 		throw SerializationException("Failed to deserialize: expected end of object, but found field id: %d",
+ 		                             next_field);
+ 	}
+-	nesting_level--;
++	ExitNesting();
+ }
+ 
+ idx_t BinaryDeserializer::OnListBegin() {
+@@ -118,9 +118,24 @@ string BinaryDeserializer::ReadString() {
+ 	if (len == 0) {
+ 		return string();
+ 	}
+-	auto buffer = make_unsafe_uniq_array_uninitialized<data_t>(len);
+-	ReadData(buffer.get(), len);
+-	return string(const_char_ptr_cast(buffer.get()), len);
++	CheckRemainingBytes(len);
++	constexpr uint32_t CHUNK_SIZE = 65536;
++	if (len <= CHUNK_SIZE) {
++		auto buffer = make_unsafe_uniq_array_uninitialized<data_t>(len);
++		ReadData(buffer.get(), len);
++		return string(const_char_ptr_cast(buffer.get()), len);
++	}
++	// Read large strings in bounded chunks so streams without a known length do not pre-allocate on malformed sizes.
++	string result;
++	data_t chunk[CHUNK_SIZE];
++	uint32_t remaining = len;
++	while (remaining > 0) {
++		const auto step = MinValue<uint32_t>(remaining, CHUNK_SIZE);
++		ReadData(chunk, step);
++		result.append(const_char_ptr_cast(chunk), step);
++		remaining -= step;
++	}
++	return result;
+ }
+ 
+ hugeint_t BinaryDeserializer::ReadHugeInt() {
 diff --git a/src/common/settings.json b/src/common/settings.json
 index ee353c6245a..3178eac914b 100644
 --- a/src/common/settings.json
@@ -291,6 +327,42 @@ index ee353c6245a..3178eac914b 100644
      {
          "name": "debug_verify_progress",
          "description": "Verify that operators report well-formed, monotonic and complete progress during execution (NONE, LOG or ERROR).",
+diff --git a/src/common/types/vector.cpp b/src/common/types/vector.cpp
+index 95e0a4a559a..daf442da3fb 100644
+--- a/src/common/types/vector.cpp
++++ b/src/common/types/vector.cpp
+@@ -711,6 +711,7 @@ static void CheckDeserializedListCount(idx_t list_count, idx_t count) {
+ }
+ 
+ void Vector::Deserialize(Deserializer &deserializer, idx_t count) {
++	Deserializer::NestingGuard nesting(deserializer);
+ 	auto &logical_type = GetType();
+ 
+ 	const auto vtype = // older versions that only supported flat vectors did not serialize vector_type,
+@@ -791,6 +792,7 @@ void Vector::Deserialize(Deserializer &deserializer, idx_t count) {
+ 				auto length_data = make_unsafe_uniq_array_uninitialized<data_t>(length_data_length);
+ 				deserializer.ReadProperty(108, "length_data", length_data.get(), length_data_length);
+ 
++				deserializer.CheckRemainingBytes(byte_data_length.GetIndex());
+ 				auto byte_data_buffer = make_uniq<StringDeserializeHolder>(byte_data_length.GetIndex());
+ 				// directly read into a string buffer we can glue to the vector
+ 				deserializer.ReadProperty(109, "byte_data", byte_data_buffer->data.get(), byte_data_length.GetIndex());
+diff --git a/src/common/vector/dictionary_vector.cpp b/src/common/vector/dictionary_vector.cpp
+index b50cd446159..fca0d141db0 100644
+--- a/src/common/vector/dictionary_vector.cpp
++++ b/src/common/vector/dictionary_vector.cpp
+@@ -239,6 +239,11 @@ buffer_ptr<VectorBuffer> DictionaryBuffer::Deserialize(Deserializer &deserialize
+ 	SelectionVector sel(count);
+ 	deserializer.ReadProperty(91, "sel_vector", reinterpret_cast<data_ptr_t>(sel.data()), sizeof(sel_t) * count);
+ 	const auto dict_count = deserializer.ReadProperty<idx_t>(92, "dict_count");
++	if (dict_count > count) {
++		throw SerializationException(
++		    "Failed to deserialize dictionary vector: dictionary size %llu exceeds vector size %llu", dict_count,
++		    count);
++	}
+ 	for (idx_t i = 0; i < count; i++) {
+ 		if (sel.get_index(i) >= dict_count) {
+ 			throw SerializationException("Failed to deserialize dictionary vector: selection index %llu is out of "
 diff --git a/src/execution/CMakeLists.txt b/src/execution/CMakeLists.txt
 index 9bd119a2864..8331ec18e7d 100644
 --- a/src/execution/CMakeLists.txt
@@ -637,10 +709,10 @@ index 26426f4edd9..baf9e186033 100644
                                       JoinType join_type, idx_t estimated_cardinality,
 diff --git a/src/execution/physical_plan_codec.cpp b/src/execution/physical_plan_codec.cpp
 new file mode 100644
-index 00000000000..cefc8b339a0
+index 00000000000..2473f3319b5
 --- /dev/null
 +++ b/src/execution/physical_plan_codec.cpp
-@@ -0,0 +1,1274 @@
+@@ -0,0 +1,1282 @@
 +#include "duckdb/execution/physical_plan_codec.hpp"
 +
 +#include "duckdb/catalog/catalog_entry/copy_function_catalog_entry.hpp"
@@ -683,6 +755,7 @@ index 00000000000..cefc8b339a0
 +#include "duckdb/function/function_serialization.hpp"
 +#include "duckdb/function/table/table_scan.hpp"
 +#include "duckdb/main/prepared_statement_data.hpp"
++#include "duckdb/main/settings.hpp"
 +#include "duckdb/optimizer/runtime_filter_cast.hpp"
 +#include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 +#include "duckdb/planner/expression/bound_reference_expression.hpp"
@@ -1396,13 +1469,20 @@ index 00000000000..cefc8b339a0
 +	auto groups = DeserializeExpressions(deserializer, 202, "groups", ExpressionClass::BOUND_REF);
 +	auto group_minima = deserializer.ReadProperty<vector<Value>>(203, "group_minima");
 +	auto required_bits = deserializer.ReadProperty<vector<idx_t>>(204, "required_bits");
-+	if (group_minima.size() != groups.size() || required_bits.size() != groups.size()) {
++	if (groups.empty() || group_minima.size() != groups.size() || required_bits.size() != groups.size()) {
 +		throw SerializationException("Physical plan codec: %llu groups with %llu minima and %llu bit widths",
 +		                             groups.size(), group_minima.size(), required_bits.size());
 +	}
++	auto &context = deserializer.Get<ClientContext &>();
++	const auto max_bits = MinValue<idx_t>(MaxValue<idx_t>(Settings::Get<PerfectHtThresholdSetting>(context), 20), 32);
++	idx_t total_bits = 0;
 +	// the operator takes the minima from statistics
 +	vector<unique_ptr<BaseStatistics>> group_stats;
 +	for (idx_t i = 0; i < groups.size(); i++) {
++		if (required_bits[i] == 0 || required_bits[i] > max_bits - total_bits) {
++			throw SerializationException("Physical plan codec: perfect hash aggregate bit width is out of range");
++		}
++		total_bits += required_bits[i];
 +		auto &type = groups[i]->GetReturnType();
 +		if (!TypeIsIntegral(type.InternalType()) || group_minima[i].IsNull() || group_minima[i].type() != type) {
 +			throw SerializationException("Physical plan codec: group %llu has no minimum", i);
@@ -1411,9 +1491,9 @@ index 00000000000..cefc8b339a0
 +		NumericStats::SetMin(stats, group_minima[i]);
 +		group_stats.push_back(stats.ToUnique());
 +	}
-+	return plan.Make<PhysicalPerfectHashAggregate>(deserializer.Get<ClientContext &>(), std::move(op.types),
-+	                                               std::move(aggregates), std::move(groups), group_stats,
-+	                                               std::move(required_bits), op.estimated_cardinality);
++	return plan.Make<PhysicalPerfectHashAggregate>(context, std::move(op.types), std::move(aggregates),
++	                                               std::move(groups), group_stats, std::move(required_bits),
++	                                               op.estimated_cardinality);
 +}
 +
 +void SerializeWindow(Serializer &serializer, const PhysicalWindow &window) {
@@ -2033,7 +2113,7 @@ index cd6f21ef710..0a229cd5f4d 100644
  	//! scan over several files have not been opened at this point, so their row groups are unknown
  	static vector<PartitionStatistics> GetPartitionStats(ClientContext &context, GetPartitionStatsInput &input);
 diff --git a/src/include/duckdb/common/serializer/binary_deserializer.hpp b/src/include/duckdb/common/serializer/binary_deserializer.hpp
-index 7c2c2b59491..81666f65cc1 100644
+index 7c2c2b59491..fadb071c89d 100644
 --- a/src/include/duckdb/common/serializer/binary_deserializer.hpp
 +++ b/src/include/duckdb/common/serializer/binary_deserializer.hpp
 @@ -8,6 +8,7 @@
@@ -2048,19 +2128,123 @@ index 7c2c2b59491..81666f65cc1 100644
  		return stream;
  	}
  
-+	//! Refuse objects nested deeper than the given level. Reading nested objects recurses, so decoders of bytes that
-+	//! DuckDB did not write itself set a limit; there is none by default, as catalogs can hold any depth.
-+	void SetMaxNestingLevel(idx_t max_nesting_level_p) {
-+		max_nesting_level = max_nesting_level_p;
++	void CheckRemainingBytes(idx_t bytes) const final {
++		const auto remaining = stream.RemainingBytes();
++		if (remaining.IsValid() && bytes > remaining.GetIndex()) {
++			throw SerializationException("Failed to deserialize: data size %llu exceeds remaining stream bytes %llu",
++			                             bytes, remaining.GetIndex());
++		}
 +	}
 +
  private:
  	ReadStream &stream;
- 	idx_t nesting_level = 0;
-+	idx_t max_nesting_level = NumericLimits<idx_t>::Maximum();
+-	idx_t nesting_level = 0;
  
  	// Allow peeking 1 field ahead
  	bool has_buffered_field = false;
+diff --git a/src/include/duckdb/common/serializer/deserializer.hpp b/src/include/duckdb/common/serializer/deserializer.hpp
+index c514d64a402..a29bb76a707 100644
+--- a/src/include/duckdb/common/serializer/deserializer.hpp
++++ b/src/include/duckdb/common/serializer/deserializer.hpp
+@@ -9,6 +9,7 @@
+ #pragma once
+ 
+ #include "duckdb/common/enum_util.hpp"
++#include "duckdb/common/limits.hpp"
+ #include "duckdb/common/optional.hpp"
+ #include "duckdb/common/serializer/deserialization_policy.hpp"
+ #include "duckdb/common/serializer/serialization_data.hpp"
+@@ -29,6 +30,8 @@ class Deserializer {
+ protected:
+ 	bool deserialize_enum_from_string = false;
+ 	SerializationData data;
++	idx_t nesting_level = 0;
++	idx_t max_nesting_level = NumericLimits<idx_t>::Maximum();
+ 
+ private:
+ 	//! Without a policy, no identifiers are blocked.
+@@ -67,6 +70,43 @@ public:
+ 		policy = policy_p;
+ 	}
+ 
++	//! Refuse objects or recursive structures nested deeper than the given level.
++	void SetMaxNestingLevel(idx_t max_nesting_level_p) {
++		max_nesting_level = max_nesting_level_p;
++	}
++
++	void EnterNesting() {
++		if (nesting_level >= max_nesting_level) {
++			throw SerializationException("Failed to deserialize: maximum object nesting depth exceeded");
++		}
++		nesting_level++;
++	}
++
++	void ExitNesting() {
++		D_ASSERT(nesting_level > 0);
++		nesting_level--;
++	}
++
++	class NestingGuard {
++	public:
++		explicit NestingGuard(Deserializer &deserializer_p) : deserializer(deserializer_p) {
++			deserializer.EnterNesting();
++		}
++		~NestingGuard() {
++			deserializer.ExitNesting();
++		}
++		NestingGuard(const NestingGuard &) = delete;
++		NestingGuard &operator=(const NestingGuard &) = delete;
++
++	private:
++		Deserializer &deserializer;
++	};
++
++	//! Validates that at least `bytes` remain in the underlying stream when its length is known.
++	virtual void CheckRemainingBytes(idx_t bytes) const {
++		(void)bytes;
++	}
++
+ 	//! Reject identifiers disallowed by the active policy.
+ 	template <class T>
+ 	void CheckAllowed(T value) const {
+diff --git a/src/include/duckdb/common/serializer/memory_stream.hpp b/src/include/duckdb/common/serializer/memory_stream.hpp
+index b08b344719b..6763805ddc4 100644
+--- a/src/include/duckdb/common/serializer/memory_stream.hpp
++++ b/src/include/duckdb/common/serializer/memory_stream.hpp
+@@ -56,6 +56,9 @@ public:
+ 	//! Throws if the read would exceed the capacity of the stream
+ 	void ReadData(data_ptr_t buffer, idx_t read_size) override;
+ 	void ReadData(QueryContext context, data_ptr_t buffer, idx_t read_size) override;
++	optional_idx RemainingBytes() const override {
++		return position <= capacity ? optional_idx(capacity - position) : optional_idx(0);
++	}
+ 
+ 	//! Rewind the stream to the start, keeping the capacity and the backing buffer intact
+ 	void Rewind();
+diff --git a/src/include/duckdb/common/serializer/read_stream.hpp b/src/include/duckdb/common/serializer/read_stream.hpp
+index 964824050d1..35cfd5b0f61 100644
+--- a/src/include/duckdb/common/serializer/read_stream.hpp
++++ b/src/include/duckdb/common/serializer/read_stream.hpp
+@@ -11,6 +11,7 @@
+ #include "duckdb/common/query_context.hpp"
+ #include "duckdb/common/common.hpp"
+ #include "duckdb/common/exception.hpp"
++#include "duckdb/common/optional_idx.hpp"
+ #include "duckdb/common/vector.hpp"
+ 
+ #include <type_traits>
+@@ -38,6 +39,11 @@ public:
+ 		return value;
+ 	}
+ 
++	//! Returns the remaining bytes if the stream length is known, or an invalid index otherwise.
++	virtual optional_idx RemainingBytes() const {
++		return optional_idx();
++	}
++
+ 	virtual ~ReadStream() {
+ 	}
+ };
 diff --git a/src/include/duckdb/common/serializer/serialization_data.hpp b/src/include/duckdb/common/serializer/serialization_data.hpp
 index 0178a0e40e6..59610750d3b 100644
 --- a/src/include/duckdb/common/serializer/serialization_data.hpp
@@ -3110,16 +3294,17 @@ index 777a56fe732..471ad0e93c3 100644
      test_appender_api.cpp
 diff --git a/test/api/test_physical_plan_codec.cpp b/test/api/test_physical_plan_codec.cpp
 new file mode 100644
-index 00000000000..c09b40b9076
+index 00000000000..dc38025efbf
 --- /dev/null
 +++ b/test/api/test_physical_plan_codec.cpp
-@@ -0,0 +1,636 @@
+@@ -0,0 +1,757 @@
 +#include "catch.hpp"
 +#include "test_helpers.hpp"
 +
 +#include "duckdb/common/serializer/binary_deserializer.hpp"
 +#include "duckdb/common/serializer/binary_serializer.hpp"
 +#include "duckdb/common/serializer/memory_stream.hpp"
++#include "duckdb/execution/operator/aggregate/physical_perfecthash_aggregate.hpp"
 +#include "duckdb/execution/operator/join/physical_hash_join.hpp"
 +#include "duckdb/execution/operator/order/physical_top_n.hpp"
 +#include "duckdb/execution/operator/projection/physical_projection.hpp"
@@ -3749,6 +3934,126 @@ index 00000000000..c09b40b9076
 +	BinaryDeserializer limited(stream);
 +	limited.SetMaxNestingLevel(520);
 +	REQUIRE_THROWS_AS(read_all(limited), SerializationException);
++}
++
++TEST_CASE("Test vector nesting limit and bounded string deserialization", "[api][physical_plan_codec]") {
++	SECTION("deeply nested CONSTANT_VECTOR is rejected by nesting limit") {
++		// Each nested CONSTANT_VECTOR layer is field 90 (uint16_t) + VectorType::CONSTANT_VECTOR (1 byte).
++		constexpr idx_t DEPTH = 10000;
++		MemoryStream stream;
++		for (idx_t i = 0; i < DEPTH; i++) {
++			stream.Write<field_id_t>(90);
++			stream.Write<uint8_t>(static_cast<uint8_t>(VectorType::CONSTANT_VECTOR));
++		}
++		stream.Rewind();
++		BinaryDeserializer deserializer(stream);
++		deserializer.SetMaxNestingLevel(128);
++		Vector vec(LogicalType::INTEGER, 1);
++		REQUIRE_THROWS_AS(vec.Deserialize(deserializer, 1), SerializationException);
++	}
++
++	SECTION("deeply nested DICTIONARY_VECTOR is rejected by nesting limit") {
++		constexpr idx_t DEPTH = 256;
++		MemoryStream stream;
++		BinarySerializer serializer(stream);
++		for (idx_t i = 0; i < DEPTH; i++) {
++			sel_t sel = 0;
++			serializer.WriteProperty(90, "vector_type", VectorType::DICTIONARY_VECTOR);
++			serializer.WriteProperty(91, "sel_vector", reinterpret_cast<const_data_ptr_t>(&sel), sizeof(sel_t));
++			serializer.WriteProperty<idx_t>(92, "dict_count", 1);
++		}
++		stream.Rewind();
++		BinaryDeserializer deserializer(stream);
++		deserializer.SetMaxNestingLevel(64);
++		Vector vec(LogicalType::INTEGER, 1);
++		REQUIRE_THROWS_AS(vec.Deserialize(deserializer, 1), SerializationException);
++	}
++
++	SECTION("dictionary vector with dict_count exceeding count is rejected") {
++		MemoryStream stream;
++		BinarySerializer serializer(stream);
++		serializer.WriteProperty(90, "vector_type", VectorType::DICTIONARY_VECTOR);
++		serializer.WriteProperty(91, "sel_vector", static_cast<const_data_ptr_t>(nullptr), 0);
++		serializer.WriteProperty<idx_t>(92, "dict_count", 1000000);
++		stream.Rewind();
++		BinaryDeserializer deserializer(stream);
++		Vector vec(LogicalType::INTEGER, 1);
++		REQUIRE_THROWS_AS(vec.Deserialize(deserializer, 0), SerializationException);
++	}
++
++	SECTION("truncated huge string length fails without reading past stream") {
++		MemoryStream stream;
++		// Object start, property 100, varint length = 0xFFFFFFFF (4 GiB - 1), only 4 bytes follow.
++		stream.Write<field_id_t>(100);
++		const uint8_t varint_4gib[5] = {0xFF, 0xFF, 0xFF, 0xFF, 0x0F};
++		stream.WriteData(varint_4gib, sizeof(varint_4gib));
++		const data_t tail[4] = {'a', 'b', 'c', 'd'};
++		stream.WriteData(tail, sizeof(tail));
++		const auto written = stream.GetPosition();
++		// Use a non-owning stream restricted to the exact bytes written.
++		MemoryStream exact_stream(stream.GetData(), written);
++		BinaryDeserializer deserializer(exact_stream);
++		deserializer.Begin();
++		REQUIRE_THROWS_AS(deserializer.ReadProperty<string>(100, "s"), SerializationException);
++	}
++
++	SECTION("truncated huge VARCHAR byte_data_length fails before allocating") {
++		MemoryStream stream;
++		BinarySerializer serializer(stream);
++		serializer.WriteProperty(100, "has_validity_mask", false);
++		serializer.WriteProperty<optional_idx>(107, "byte_data_length", optional_idx(idx_t(1ULL << 32)));
++		uint32_t len = 1;
++		serializer.WriteProperty(108, "length_data", reinterpret_cast<const_data_ptr_t>(&len), sizeof(len));
++		const auto written = stream.GetPosition();
++
++		MemoryStream exact_stream(stream.GetData(), written);
++		BinaryDeserializer deserializer(exact_stream);
++		Vector vec(LogicalType::VARCHAR, 1);
++		REQUIRE_THROWS_AS(vec.Deserialize(deserializer, 1), SerializationException);
++	}
++
++	SECTION("large valid string over 64 KiB round-trips intact") {
++		const string large(200000, 'z');
++		MemoryStream stream;
++		BinarySerializer serializer(stream);
++		serializer.Begin();
++		serializer.WriteProperty(100, "s", large);
++		serializer.End();
++		stream.Rewind();
++
++		BinaryDeserializer deserializer(stream);
++		deserializer.Begin();
++		const auto restored = deserializer.ReadProperty<string>(100, "s");
++		deserializer.End();
++		REQUIRE(restored == large);
++	}
++}
++
++TEST_CASE("Test that the physical plan codec validates perfect hash aggregate required_bits",
++          "[api][physical_plan_codec]") {
++	DuckDB db(nullptr);
++	Connection con(db);
++	REQUIRE_NO_FAIL(con.Query("CREATE TABLE t AS SELECT (i % 4)::TINYINT AS g, i AS v FROM range(100) r(i)"));
++	con.context->RunFunctionInTransaction([&]() {
++		auto plan = PlanQuery(*con.context, "SELECT g, sum(v) FROM t GROUP BY g");
++		// Find PhysicalPerfectHashAggregate in the plan and tamper with its required_bits before encoding.
++		optional_ptr<PhysicalOperator> op = &plan->Root();
++		while (op && op->type != PhysicalOperatorType::PERFECT_HASH_GROUP_BY) {
++			op = op->children.empty() ? nullptr : &op->children[0].get();
++		}
++		REQUIRE(op != nullptr);
++		auto &perfect = op->Cast<PhysicalPerfectHashAggregate>();
++		REQUIRE(perfect.required_bits.size() == 1);
++
++		const auto saved = perfect.required_bits;
++		for (const idx_t bad_bits : {idx_t(0), idx_t(33), idx_t(64), idx_t(1000)}) {
++			perfect.required_bits = {bad_bits};
++			const auto bytes = Encode(*con.context, plan->Root());
++			REQUIRE_THROWS_AS(Decode(*con.context, bytes), SerializationException);
++		}
++		perfect.required_bits = saved;
++		REQUIRE_NOTHROW(Decode(*con.context, Encode(*con.context, plan->Root())));
++	});
 +}
 diff --git a/test/configs/verify_physical_plan_codec.json b/test/configs/verify_physical_plan_codec.json
 new file mode 100644

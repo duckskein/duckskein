@@ -25,6 +25,16 @@ StopQueryMessage StopQueryMessage::Deserialize(Deserializer &deserializer) {
 	return result;
 }
 
+void FileCreatedMessage::Serialize(Serializer &serializer) const {
+	serializer.WriteProperty(100, "path", path);
+}
+
+FileCreatedMessage FileCreatedMessage::Deserialize(Deserializer &deserializer) {
+	FileCreatedMessage result;
+	deserializer.ReadProperty(100, "path", result.path);
+	return result;
+}
+
 void ThrowMalformedMessage(const std::exception &error) {
 	ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "MALFORMED_MESSAGE", ErrorData(error).RawMessage());
 }
@@ -95,6 +105,24 @@ StartQueryMessage StartQueryMessage::Deserialize(Deserializer &deserializer) {
 	deserializer.ReadProperty(108, "tasks", result.tasks);
 	deserializer.ReadProperty(109, "exchanges", result.exchanges);
 	deserializer.ReadProperty(110, "filters", result.filters);
+	if (result.workers.empty() || result.position >= result.workers.size()) {
+		throw SerializationException("worker position is out of range");
+	}
+	for (const auto &task : result.tasks) {
+		if (task.stage >= result.exchanges.size()) {
+			throw SerializationException("stage task refers to an unknown exchange");
+		}
+	}
+	for (const auto &filter : result.filters) {
+		if (filter.stage.IsValid() && filter.stage.GetIndex() >= result.exchanges.size()) {
+			throw SerializationException("runtime filter refers to an unknown stage");
+		}
+		for (const auto &target : filter.targets) {
+			if (target.stage >= result.exchanges.size()) {
+				throw SerializationException("runtime filter target refers to an unknown stage");
+			}
+		}
+	}
 	return result;
 }
 

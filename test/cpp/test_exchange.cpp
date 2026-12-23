@@ -1,5 +1,6 @@
 #include "test_cluster.hpp"
 
+#include "duckdb/common/checksum.hpp"
 #include "duckdb/common/serializer/binary_deserializer.hpp"
 #include "duckdb/common/serializer/binary_serializer.hpp"
 #include "duckdb/common/serializer/memory_stream.hpp"
@@ -445,6 +446,67 @@ TEST_CASE("Spooled rows are read back, or an error says that the file is damaged
 	auto changed = bytes;
 	changed[100] = static_cast<char>(changed[100] ^ 1);
 	check(changed);
+
+	// Trailing bytes after the end-of-file footer are rejected.
+	check(bytes + "x");
+
+	// A block with a valid checksum whose inner message header is truncated or exceeds the block size is rejected.
+	const auto make_block_file = [&](const string &body) {
+		string content(BLOCK_HEADER_BYTES, '\0');
+		Store<uint64_t>(body.size(), data_ptr_cast(&content[0]));
+		Store<uint64_t>(Checksum(const_data_ptr_cast(body.data()), body.size()), data_ptr_cast(&content[8]));
+		content += body;
+		string footer(BLOCK_HEADER_BYTES, '\0');
+		Store<uint64_t>(0, data_ptr_cast(&footer[0]));
+		Store<uint64_t>(1, data_ptr_cast(&footer[8]));
+		return content + footer;
+	};
+	check(make_block_file("1234"));
+	string oversized(sizeof(uint64_t) + 4, '\0');
+	Store<uint64_t>(1000, data_ptr_cast(&oversized[0]));
+	check(make_block_file(oversized));
+}
+
+TEST_CASE("ChunkCodec accounts decoded and split chunks to the given allocator (DSK-EXCHANGE-004)", "[exchange]") {
+	struct TrackingData : public PrivateAllocatorData {
+		idx_t allocations = 0;
+	};
+	DuckDB db(nullptr);
+	Connection connection(db);
+	const auto chunk = Chunk(connection, "SELECT i, 'payload_' || i FROM range(200) t(i)");
+	const auto types = chunk->GetTypes();
+	auto data = make_uniq<TrackingData>();
+	auto *tracking_data = data.get();
+	Allocator tracking(
+	    [](PrivateAllocatorData *priv, idx_t size) -> data_ptr_t {
+		    static_cast<TrackingData *>(priv)->allocations++;
+		    return Allocator::DefaultAllocate(priv, size);
+	    },
+	    Allocator::DefaultFree,
+	    [](PrivateAllocatorData *priv, data_ptr_t pointer, idx_t old_size, idx_t size) -> data_ptr_t {
+		    static_cast<TrackingData *>(priv)->allocations++;
+		    return Allocator::DefaultReallocate(priv, pointer, old_size, size);
+	    },
+	    std::move(data));
+
+	// Split encoding uses the caller's allocator for CopyRows halves.
+	const auto split = ChunkCodec::Encode(3, *chunk, false, tracking, /*max_message_bytes=*/512);
+	REQUIRE(split.size() > 1);
+	REQUIRE(tracking_data->allocations > 0);
+
+	// Decoding uses the caller's allocator instead of bypassing memory accounting.
+	const auto encoded = ChunkCodec::Encode(3, *chunk, false, Allocator::DefaultAllocator());
+	const auto before_decode = tracking_data->allocations;
+	DataChunk decoded;
+	ChunkCodec::DecodeRows(encoded[0]->GetData(), encoded[0]->GetPosition(), types, decoded, tracking);
+	REQUIRE(tracking_data->allocations > before_decode);
+	REQUIRE(Dump(decoded) == Dump(*chunk));
+
+	Allocator oom([](PrivateAllocatorData *, idx_t) -> data_ptr_t { throw OutOfMemoryException("limit reached"); },
+	              [](PrivateAllocatorData *, data_ptr_t, idx_t) {}, nullptr, nullptr);
+	DataChunk failed;
+	REQUIRE_THROWS_AS(ChunkCodec::DecodeRows(encoded[0]->GetData(), encoded[0]->GetPosition(), types, failed, oom),
+	                  OutOfMemoryException);
 }
 
 TEST_CASE("Rows wait for each other, but neither the first nor large ones (DSK-EXCHANGE-001)", "[exchange]") {

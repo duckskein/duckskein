@@ -30,6 +30,7 @@
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/storage/buffer_manager.hpp"
 #include "duckskein/exchange/exchange_source.hpp"
 
 namespace duckdb {
@@ -365,6 +366,13 @@ double CostOfMoving(double bytes) {
 double CostOfCopying(double rows, double bytes, idx_t worker_count) {
 	const auto copies = static_cast<double>(worker_count);
 	return (copies - 1) * rows + copies * CostOfMoving(bytes);
+}
+
+double MaxBroadcastBytes(ClientContext &context) {
+	constexpr double HARD_LIMIT_BYTES = 256.0 * 1024.0 * 1024.0;
+	constexpr double MEMORY_FRACTION = 8.0;
+	const auto max_memory = static_cast<double>(BufferManager::GetBufferManager(context).GetMaxMemory());
+	return MinValue(HARD_LIMIT_BYTES, max_memory / MEMORY_FRACTION);
 }
 
 double EstimateBytes(const PhysicalOperator &op) {
