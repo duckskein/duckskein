@@ -5,8 +5,6 @@
 #include "duckskein/common/settings.hpp"
 #include "duckskein/network/endpoint.hpp"
 
-#include <chrono>
-
 namespace duckdb {
 namespace duckskein {
 
@@ -40,13 +38,10 @@ public:
 
 	// The server side of the TLS handshake, which must come before everything else on an accepted connection.
 	void AcceptTls(uint32_t timeout_ms = CONNECT_TIMEOUT_MS);
-	void AcceptTls(std::chrono::steady_clock::time_point deadline);
 
 	void WriteFrame(uint16_t type, const_data_ptr_t payload, idx_t payload_bytes, uint32_t timeout_ms);
 	// Reads the next frame into memory of `allocator`. Returns false if either side has closed the connection.
 	bool ReadFrame(Allocator &allocator, Frame &frame, uint32_t timeout_ms);
-	bool ReadFrame(Allocator &allocator, Frame &frame, uint32_t timeout_ms,
-	               std::chrono::steady_clock::time_point deadline);
 
 	// Any thread may close the connection. Threads that read or write return at once.
 	void Close();

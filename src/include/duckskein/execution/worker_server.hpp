@@ -16,11 +16,13 @@ namespace duckskein {
 // thread, and its first message says what it is for.
 class WorkerServer {
 public:
-	static constexpr idx_t DEFAULT_MAX_CONNECTIONS = 1024;
-	static constexpr uint32_t DEFAULT_HANDSHAKE_TIMEOUT_MS = Link::DEFAULT_TIMEOUT_MS;
+	// Anybody can open connections, and each takes a thread. So only this many may be open that have not sent their
+	// first message yet, which takes a certificate if the cluster uses TLS. More are closed at once.
+	static constexpr idx_t MAX_WAITING_CONNECTIONS = 1024;
 
-	WorkerServer(DatabaseInstance &db, const Endpoint &endpoint, idx_t max_connections = DEFAULT_MAX_CONNECTIONS,
-	             uint32_t handshake_timeout_ms = DEFAULT_HANDSHAKE_TIMEOUT_MS);
+	WorkerServer(DatabaseInstance &db, const Endpoint &endpoint,
+	             idx_t max_waiting_connections = MAX_WAITING_CONNECTIONS,
+	             uint32_t first_message_timeout_ms = Link::DEFAULT_TIMEOUT_MS);
 	// Ends all queries.
 	~WorkerServer();
 
@@ -57,8 +59,8 @@ private:
 
 	DatabaseInstance &db;
 	const TransportSettings settings;
-	const idx_t max_connections;
-	const uint32_t handshake_timeout_ms;
+	const idx_t max_waiting_connections;
+	const uint32_t first_message_timeout_ms;
 	TcpListener listener;
 
 	mutable std::mutex lock;

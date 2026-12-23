@@ -677,39 +677,41 @@ TEST_CASE("Clusters belong to one database (DSK-CLUSTER-003, DSK-CLUSTER-015)", 
 	}
 }
 
-TEST_CASE("WorkerServer enforces its connection cap and handshake deadline (DSK-NET-008)", "[workers]") {
+TEST_CASE("Connections that say nothing do not use up a Worker (DSK-CLUSTER-018)", "[workers]") {
 	DuckDB db(nullptr);
-	WorkerServer server(*db.instance, Endpoint::Parse("127.0.0.1:0"), /*max_connections=*/2,
-	                    /*handshake_timeout_ms=*/200);
-	const auto endpoint = server.BoundEndpoint().ToString();
-
-	// Hold both connection slots open with silent clients; the third connection must be closed by the server.
-	ManualCoordinator holder1(endpoint);
-	ManualCoordinator holder2(endpoint);
-	bool rejected = false;
-	for (idx_t attempt = 0; attempt < 200; attempt++) {
-		try {
-			ManualCoordinator extra(endpoint);
-			extra.Send(MessageType::HELLO, "");
-			if (extra.HangsUp()) {
-				rejected = true;
-				break;
-			}
-		} catch (const std::exception &) {
-			rejected = true;
-			break;
+	SECTION("Only some may wait at the same time") {
+		WorkerServer server(*db.instance, Endpoint::Parse("127.0.0.1:0"), /*max_waiting_connections=*/2);
+		const auto endpoint = server.BoundEndpoint().ToString();
+		// Whoever takes part in a query does not count.
+		vector<unique_ptr<ManualCoordinator>> queries;
+		for (idx_t i = 0; i < 4; i++) {
+			queries.push_back(make_uniq<ManualCoordinator>(endpoint));
+			auto start = ManualCoordinator::StartMessage({endpoint});
+			start.query_id = std::to_string(i);
+			queries.back()->Send(MessageType::START_QUERY, ManualCoordinator::Encode(start));
+			REQUIRE(queries.back()->WaitFor(MessageType::QUERY_READY));
 		}
+		ManualCoordinator first(endpoint);
+		{
+			ManualCoordinator second(endpoint);
+			ManualCoordinator third(endpoint);
+			REQUIRE(third.HangsUp());
+			// The others are still welcome.
+			second.Send(MessageType::HELLO, "");
+			REQUIRE(second.WaitFor(MessageType::HELLO_REPLY));
+		}
+		ManualCoordinator fourth(endpoint);
+		fourth.Send(MessageType::HELLO, "");
+		REQUIRE(fourth.WaitFor(MessageType::HELLO_REPLY));
+		first.Send(MessageType::HELLO, "");
+		REQUIRE(first.WaitFor(MessageType::HELLO_REPLY));
 	}
-	REQUIRE(rejected);
-
-	// The silent holders hit the total handshake deadline and are closed by the server, freeing slots.
-	REQUIRE(holder1.HangsUp());
-	REQUIRE(holder2.HangsUp());
-
-	// Once slots are free, a valid HELLO succeeds.
-	ManualCoordinator valid(endpoint);
-	valid.Send(MessageType::HELLO, "");
-	REQUIRE(valid.WaitFor(MessageType::HELLO_REPLY));
+	SECTION("They are closed after a while") {
+		WorkerServer server(*db.instance, Endpoint::Parse("127.0.0.1:0"), WorkerServer::MAX_WAITING_CONNECTIONS,
+		                    /*first_message_timeout_ms=*/50);
+		ManualCoordinator silent(server.BoundEndpoint().ToString());
+		REQUIRE(silent.HangsUp());
+	}
 }
 
 TEST_CASE("Only the Worker that is lost is left out of the next queries (DSK-CLUSTER-011, DSK-FAIL-008)", "[workers]") {

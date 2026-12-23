@@ -24,9 +24,6 @@ namespace duckskein {
 
 namespace {
 
-using TimePoint = std::chrono::steady_clock::time_point;
-constexpr TimePoint NO_DEADLINE = TimePoint::max();
-
 constexpr uint32_t FRAME_MAGIC = 0x4B534B44U; // "DKSK"
 constexpr uint16_t FRAME_VERSION = 4;
 
@@ -133,6 +130,43 @@ struct SslDeleter {
 using SslContext = std::unique_ptr<SSL_CTX, SslDeleter>;
 using SslConnection = std::unique_ptr<SSL, SslDeleter>;
 
+// The BIO of OpenSSL for sockets would write without SEND_FLAGS. This one belongs to a FileDescriptor.
+int WriteToSocket(BIO *bio, const char *data, int size) {
+	const auto socket = static_cast<const FileDescriptor *>(BIO_get_data(bio));
+	const auto count = UnsafeNumericCast<int>(::send(socket->fd, data, UnsafeNumericCast<size_t>(size), SEND_FLAGS));
+	BIO_clear_retry_flags(bio);
+	if (count <= 0 && BIO_sock_should_retry(count)) {
+		BIO_set_retry_write(bio);
+	}
+	return count;
+}
+
+int ReadFromSocket(BIO *bio, char *data, int size) {
+	const auto socket = static_cast<const FileDescriptor *>(BIO_get_data(bio));
+	const auto count = UnsafeNumericCast<int>(::recv(socket->fd, data, UnsafeNumericCast<size_t>(size), 0));
+	BIO_clear_retry_flags(bio);
+	if (count < 0 && BIO_sock_should_retry(count)) {
+		BIO_set_retry_read(bio);
+	}
+	return count;
+}
+
+long ControlSocket(BIO *, int command, long, void *) {
+	// Nothing is buffered, so that there never is anything to flush.
+	return command == BIO_CTRL_FLUSH ? 1 : 0;
+}
+
+const BIO_METHOD *SocketMethod() {
+	static const auto METHOD = []() {
+		const auto method = BIO_meth_new(BIO_TYPE_SOURCE_SINK, "duckskein socket");
+		BIO_meth_set_read(method, ReadFromSocket);
+		BIO_meth_set_write(method, WriteToSocket);
+		BIO_meth_set_ctrl(method, ControlSocket);
+		return method;
+	}();
+	return METHOD;
+}
+
 string TlsError() {
 	string result;
 	while (const auto code = ERR_get_error()) {
@@ -192,268 +226,126 @@ struct TcpStream::Impl {
 		throw ConnectionException("the connection to " + peer + " failed: " + reason);
 	}
 
-	// Returns false if this side has closed the connection.
-	bool Wait(short events, uint32_t timeout_ms, TimePoint deadline) const {
-		while (true) {
-			if (closed.load(std::memory_order_acquire)) {
-				return false;
-			}
-			int wait_ms = UnsafeNumericCast<int>(timeout_ms);
-			bool capped_by_deadline = false;
-			if (deadline != NO_DEADLINE) {
-				const auto now = std::chrono::steady_clock::now();
-				if (now >= deadline) {
-					Fail("the handshake timed out");
-				}
-				const auto left = std::chrono::ceil<std::chrono::milliseconds>(deadline - now).count();
-				if (left <= static_cast<int64_t>(wait_ms)) {
-					wait_ms = UnsafeNumericCast<int>(MaxValue<int64_t>(left, 1));
-					capped_by_deadline = true;
-				}
-			}
-			pollfd entry {socket.fd, events, 0};
-			const int ready = ::poll(&entry, 1, wait_ms);
-			if (ready < 0) {
-				if (errno == EINTR) {
-					continue;
-				}
-				Fail(SystemError());
-			}
-			if (ready == 0) {
-				if (capped_by_deadline) {
-					if (std::chrono::steady_clock::now() < deadline) {
-						continue;
-					}
-					Fail("the handshake timed out");
-				}
-				Fail(StringUtil::Format("no progress for %u ms", timeout_ms));
-			}
-			return !closed.load(std::memory_order_acquire);
+	void Wait(short events, uint32_t timeout_ms) const {
+		if (!WaitUntil(events, std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms))) {
+			Fail(StringUtil::Format("no progress for %u ms", timeout_ms));
 		}
+	}
+
+	// Returns false if nothing can be read or written until then.
+	bool WaitUntil(short events, std::chrono::steady_clock::time_point end) const {
+		pollfd entry {socket.fd, events, 0};
+		int ready;
+		do {
+			const auto left = std::chrono::ceil<std::chrono::milliseconds>(end - std::chrono::steady_clock::now());
+			ready = ::poll(&entry, 1, UnsafeNumericCast<int>(MaxValue<int64_t>(left.count(), 0)));
+		} while (ready < 0 && errno == EINTR);
+		if (ready < 0) {
+			Fail(SystemError());
+		}
+		return ready > 0;
 	}
 
 	void StartTls(const SslContext &context) {
 		ssl.reset(SSL_new(context.get()));
-		rbio = BIO_new(BIO_s_mem());
-		wbio = BIO_new(BIO_s_mem());
-		if (!ssl || !rbio || !wbio) {
-			BIO_free(rbio);
-			BIO_free(wbio);
-			rbio = nullptr;
-			wbio = nullptr;
+		const auto bio = BIO_new(SocketMethod());
+		if (!ssl || !bio) {
+			BIO_free(bio);
 			Fail(TlsError());
 		}
-		// Empty rbio signals SSL_ERROR_WANT_READ rather than EOF.
-		BIO_set_mem_eof_return(rbio, -1);
-		SSL_set_bio(ssl.get(), rbio, wbio);
+		BIO_set_data(bio, &socket);
+		BIO_set_init(bio, 1);
+		SSL_set_bio(ssl.get(), bio, bio);
 	}
 
-	// Must hold `ssl_lock`.
-	string DrainWbioLocked() const {
-		const int pending = BIO_pending(wbio);
-		if (pending <= 0) {
-			return string();
+	// Nobody knows the peer yet. It must not occupy a thread by sending one byte after the other, so there is a limit
+	// for the whole handshake.
+	void Handshake(uint32_t timeout_ms, int (*function)(SSL *)) {
+		const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+		const auto wait = [&](short events) {
+			if (!WaitUntil(events, end)) {
+				Fail(StringUtil::Format("the TLS handshake did not finish within %u ms", timeout_ms));
+			}
+		};
+		if (CallTls(function, wait) == 0) {
+			Fail("it was closed during the TLS handshake");
 		}
-		string out(UnsafeNumericCast<size_t>(pending), '\0');
-		const int read = BIO_read(wbio, &out[0], pending);
-		out.resize(read > 0 ? UnsafeNumericCast<size_t>(read) : 0);
-		return out;
 	}
 
-	// Returns 0 if either side has closed the connection.
-	idx_t RecvRaw(data_ptr_t target, idx_t bytes, uint32_t timeout_ms, TimePoint deadline) const {
-		const auto limit = UnsafeNumericCast<int>(MinValue<idx_t>(bytes, NumericLimits<int>::Maximum()));
+	// Calls a function of OpenSSL that transfers bytes until it succeeds, and `wait` whenever the socket is not ready.
+	// Returns its result, or 0 if either side has closed the connection.
+	template <class FUNCTION, class WAIT>
+	idx_t CallTls(const FUNCTION &function, const WAIT &wait) {
 		while (true) {
-			if (closed.load(std::memory_order_acquire)) {
-				return 0;
-			}
-			const auto count = ::recv(socket.fd, target, limit, 0);
-			if (count >= 0) {
-				return UnsafeNumericCast<idx_t>(count);
-			}
-			if (errno == EAGAIN || errno == EWOULDBLOCK) {
-				if (!Wait(POLLIN, timeout_ms, deadline)) {
-					return 0;
-				}
-			} else if (errno != EINTR) {
-				if (closed.load(std::memory_order_acquire)) {
-					return 0;
-				}
-				Fail(SystemError());
-			}
-		}
-	}
-
-	void SendRaw(const_data_ptr_t source, idx_t bytes, uint32_t timeout_ms, TimePoint deadline) const {
-		for (idx_t done = 0; done < bytes;) {
-			if (closed.load(std::memory_order_acquire)) {
-				Fail("it is closed");
-			}
-			const auto limit = UnsafeNumericCast<int>(MinValue<idx_t>(bytes - done, NumericLimits<int>::Maximum()));
-			const auto count = ::send(socket.fd, source + done, limit, SEND_FLAGS);
-			if (count > 0) {
-				done += UnsafeNumericCast<idx_t>(count);
-			} else if (errno == EAGAIN || errno == EWOULDBLOCK) {
-				if (!Wait(POLLOUT, timeout_ms, deadline)) {
-					Fail("it is closed");
-				}
-			} else if (errno != EINTR) {
-				Fail(SystemError());
-			}
-		}
-	}
-
-	// Lock order is always write_lock -> ssl_lock so encrypted records reach the socket in OpenSSL's exact order.
-	void FlushWbio(uint32_t timeout_ms, TimePoint deadline) {
-		std::lock_guard<std::mutex> write_guard(write_lock);
-		string outgoing;
-		{
-			std::lock_guard<std::mutex> ssl_guard(ssl_lock);
-			if (closed.load(std::memory_order_acquire)) {
-				return;
-			}
-			outgoing = DrainWbioLocked();
-		}
-		if (!outgoing.empty()) {
-			SendRaw(const_data_ptr_cast(outgoing.data()), outgoing.size(), timeout_ms, deadline);
-		}
-	}
-
-	void RunHandshake(int (*step)(SSL *), uint32_t timeout_ms, TimePoint deadline) {
-		data_t buffer[16384];
-		while (true) {
-			int result = 0;
-			int error = SSL_ERROR_NONE;
-			bool has_outgoing = false;
-			string tls_error;
+			int result;
+			int error;
 			{
-				std::lock_guard<std::mutex> ssl_guard(ssl_lock);
-				if (closed.load(std::memory_order_acquire)) {
-					Fail("it is closed");
-				}
+				std::lock_guard<std::mutex> guard(ssl_lock);
 				ERR_clear_error();
-				result = step(ssl.get());
+				result = function(ssl.get());
 				error = SSL_get_error(ssl.get(), result);
-				has_outgoing = BIO_pending(wbio) > 0;
-				if (result != 1 && error != SSL_ERROR_WANT_READ && error != SSL_ERROR_WANT_WRITE) {
-					tls_error = TlsError();
+				if (closed) {
+					return 0;
+				}
+				if (error != SSL_ERROR_NONE && error != SSL_ERROR_WANT_READ && error != SSL_ERROR_WANT_WRITE &&
+				    error != SSL_ERROR_ZERO_RETURN) {
+					Fail(TlsError());
 				}
 			}
-			if (has_outgoing) {
-				try {
-					FlushWbio(timeout_ms, deadline);
-				} catch (const std::exception &) {
-					if (result == 1 || error == SSL_ERROR_WANT_READ || error == SSL_ERROR_WANT_WRITE) {
-						throw;
-					}
-				}
-			}
-			if (result == 1) {
-				return;
-			}
-			if (error != SSL_ERROR_WANT_READ && error != SSL_ERROR_WANT_WRITE) {
-				Fail(tls_error.empty() ? "the TLS handshake did not finish" : tls_error);
-			}
-			if (error == SSL_ERROR_WANT_READ) {
-				const auto got = RecvRaw(buffer, sizeof(buffer), timeout_ms, deadline);
-				if (got == 0) {
-					Fail("the TLS handshake did not finish");
-				}
-				std::lock_guard<std::mutex> ssl_guard(ssl_lock);
-				BIO_write(rbio, buffer, UnsafeNumericCast<int>(got));
+			switch (error) {
+			case SSL_ERROR_NONE:
+				return UnsafeNumericCast<idx_t>(result);
+			case SSL_ERROR_ZERO_RETURN:
+				return 0;
+			default:
+				wait(error == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT);
 			}
 		}
 	}
 
 	// Returns 0 if the connection is closed.
-	idx_t ReadSome(data_ptr_t target, idx_t bytes, uint32_t timeout_ms, TimePoint deadline) {
-		if (!ssl) {
-			return RecvRaw(target, bytes, timeout_ms, deadline);
-		}
+	idx_t ReadSome(data_ptr_t target, idx_t bytes, uint32_t timeout_ms) {
 		const auto limit = UnsafeNumericCast<int>(MinValue<idx_t>(bytes, NumericLimits<int>::Maximum()));
-		data_t raw[16384];
+		if (ssl) {
+			return CallTls([&](SSL *connection) { return SSL_read(connection, target, limit); },
+			               [&](short events) { Wait(events, timeout_ms); });
+		}
 		while (true) {
-			int result = 0;
-			int error = SSL_ERROR_NONE;
-			bool has_outgoing = false;
-			string tls_error;
-			{
-				std::lock_guard<std::mutex> ssl_guard(ssl_lock);
-				if (closed.load(std::memory_order_acquire)) {
-					return 0;
-				}
-				ERR_clear_error();
-				result = SSL_read(ssl.get(), target, limit);
-				error = SSL_get_error(ssl.get(), result);
-				has_outgoing = BIO_pending(wbio) > 0;
-				if (error != SSL_ERROR_NONE && error != SSL_ERROR_WANT_READ && error != SSL_ERROR_WANT_WRITE &&
-				    error != SSL_ERROR_ZERO_RETURN) {
-					tls_error = TlsError();
-				}
+			const auto count = ::recv(socket.fd, target, limit, 0);
+			if (count >= 0) {
+				return UnsafeNumericCast<idx_t>(count);
 			}
-			if (has_outgoing) {
-				try {
-					FlushWbio(timeout_ms, deadline);
-				} catch (const std::exception &) {
-					if (error == SSL_ERROR_NONE || error == SSL_ERROR_WANT_READ || error == SSL_ERROR_WANT_WRITE) {
-						throw;
-					}
-				}
-			}
-			if (error == SSL_ERROR_NONE) {
-				return UnsafeNumericCast<idx_t>(result);
-			}
-			if (error == SSL_ERROR_ZERO_RETURN) {
-				return 0;
-			}
-			if (error != SSL_ERROR_WANT_READ && error != SSL_ERROR_WANT_WRITE) {
-				Fail(tls_error);
-			}
-			if (error == SSL_ERROR_WANT_READ) {
-				const auto got = RecvRaw(raw, sizeof(raw), timeout_ms, deadline);
-				if (got == 0) {
-					return 0;
-				}
-				std::lock_guard<std::mutex> ssl_guard(ssl_lock);
-				BIO_write(rbio, raw, UnsafeNumericCast<int>(got));
+			if (errno == EAGAIN || errno == EWOULDBLOCK) {
+				Wait(POLLIN, timeout_ms);
+			} else if (errno != EINTR) {
+				Fail(SystemError());
 			}
 		}
 	}
 
-	idx_t WriteSome(const_data_ptr_t source, idx_t bytes, uint32_t timeout_ms, TimePoint deadline) {
-		if (!ssl) {
-			SendRaw(source, bytes, timeout_ms, deadline);
-			return bytes;
+	idx_t WriteSome(const_data_ptr_t source, idx_t bytes, uint32_t timeout_ms) {
+		const auto limit = UnsafeNumericCast<int>(MinValue<idx_t>(bytes, NumericLimits<int>::Maximum()));
+		if (ssl) {
+			return CallTls([&](SSL *connection) { return SSL_write(connection, source, limit); },
+			               [&](short events) { Wait(events, timeout_ms); });
 		}
-		// Encrypt in bounded chunks so wbio stays small while socket backpressure applies cleanly.
-		constexpr idx_t TLS_CHUNK_BYTES = 65536;
-		const auto limit = UnsafeNumericCast<int>(MinValue<idx_t>(bytes, TLS_CHUNK_BYTES));
-		std::lock_guard<std::mutex> write_guard(write_lock);
-		int result = 0;
-		string outgoing;
-		{
-			std::lock_guard<std::mutex> ssl_guard(ssl_lock);
-			if (closed.load(std::memory_order_acquire)) {
-				return 0;
+		while (true) {
+			const auto count = ::send(socket.fd, source, limit, SEND_FLAGS);
+			if (count > 0) {
+				return UnsafeNumericCast<idx_t>(count);
 			}
-			ERR_clear_error();
-			result = SSL_write(ssl.get(), source, limit);
-			const int error = SSL_get_error(ssl.get(), result);
-			if (error != SSL_ERROR_NONE) {
-				Fail(TlsError());
+			if (errno == EAGAIN || errno == EWOULDBLOCK) {
+				Wait(POLLOUT, timeout_ms);
+			} else if (errno != EINTR) {
+				Fail(SystemError());
 			}
-			outgoing = DrainWbioLocked();
 		}
-		if (!outgoing.empty()) {
-			SendRaw(const_data_ptr_cast(outgoing.data()), outgoing.size(), timeout_ms, deadline);
-		}
-		return UnsafeNumericCast<idx_t>(result);
 	}
 
 	// Returns false if the connection was closed before the first byte.
-	bool Read(data_ptr_t target, idx_t bytes, uint32_t timeout_ms, TimePoint deadline) {
+	bool Read(data_ptr_t target, idx_t bytes, uint32_t timeout_ms) {
 		for (idx_t done = 0; done < bytes;) {
-			const auto count = ReadSome(target + done, bytes - done, timeout_ms, deadline);
+			const auto count = ReadSome(target + done, bytes - done, timeout_ms);
 			if (count == 0) {
 				if (done == 0) {
 					return false;
@@ -465,9 +357,9 @@ struct TcpStream::Impl {
 		return true;
 	}
 
-	void Write(const_data_ptr_t source, idx_t bytes, uint32_t timeout_ms, TimePoint deadline) {
+	void Write(const_data_ptr_t source, idx_t bytes, uint32_t timeout_ms) {
 		for (idx_t done = 0; done < bytes;) {
-			const auto count = WriteSome(source + done, bytes - done, timeout_ms, deadline);
+			const auto count = WriteSome(source + done, bytes - done, timeout_ms);
 			if (count == 0) {
 				Fail("it is closed");
 			}
@@ -475,16 +367,13 @@ struct TcpStream::Impl {
 		}
 	}
 
-	const FileDescriptor socket;
+	FileDescriptor socket;
 	const string peer;
-	// Empty without TLS. Memory BIOs decouple OpenSSL record processing from socket I/O so full-duplex threads never
-	// violate OpenSSL's WANT_WRITE retry contract.
+	// Empty without TLS. OpenSSL does not support reading and writing at the same time.
 	SslConnection ssl;
-	BIO *rbio = nullptr;
-	BIO *wbio = nullptr;
-	std::mutex write_lock;
 	std::mutex ssl_lock;
-	std::atomic<bool> closed {false};
+	// Whether this side has closed the TLS connection
+	bool closed = false;
 };
 
 TcpStream::TcpStream(unique_ptr<Impl> impl_p) : impl(std::move(impl_p)) {
@@ -509,14 +398,11 @@ unique_ptr<TcpStream> TcpStream::Connect(const Endpoint &endpoint, const Transpo
 	const auto connected = ::connect(socket.fd, address.Get(), address.size) == 0;
 	const auto connect_error = connected ? 0 : errno;
 
-	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
 	auto impl = make_uniq<Impl>(std::move(socket), endpoint.ToString());
 	if (!connected) {
 		int error = connect_error;
 		if (error == EINPROGRESS) {
-			if (!impl->Wait(POLLOUT, timeout_ms, deadline)) {
-				impl->Fail("it is closed");
-			}
+			impl->Wait(POLLOUT, timeout_ms);
 			socklen_t size = sizeof(error);
 			::getsockopt(impl->socket.fd, SOL_SOCKET, SO_ERROR, &error, &size);
 		}
@@ -530,18 +416,14 @@ unique_ptr<TcpStream> TcpStream::Connect(const Endpoint &endpoint, const Transpo
 		if (X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(impl->ssl.get()), endpoint.host.c_str()) != 1) {
 			impl->Fail(TlsError());
 		}
-		impl->RunHandshake(SSL_connect, timeout_ms, deadline);
+		impl->Handshake(timeout_ms, SSL_connect);
 	}
 	return make_uniq<TcpStream>(std::move(impl));
 }
 
 void TcpStream::AcceptTls(uint32_t timeout_ms) {
-	AcceptTls(std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms));
-}
-
-void TcpStream::AcceptTls(std::chrono::steady_clock::time_point deadline) {
 	if (impl->ssl) {
-		impl->RunHandshake(SSL_accept, CONNECT_TIMEOUT_MS, deadline);
+		impl->Handshake(timeout_ms, SSL_accept);
 	}
 }
 
@@ -562,18 +444,13 @@ void TcpStream::WriteFrame(uint16_t type, const_data_ptr_t payload, idx_t payloa
 	if (copied > 0) {
 		memcpy(start + FRAME_HEADER_BYTES, payload, copied);
 	}
-	impl->Write(start, FRAME_HEADER_BYTES + copied, timeout_ms, NO_DEADLINE);
-	impl->Write(payload + copied, payload_bytes - copied, timeout_ms, NO_DEADLINE);
+	impl->Write(start, FRAME_HEADER_BYTES + copied, timeout_ms);
+	impl->Write(payload + copied, payload_bytes - copied, timeout_ms);
 }
 
 bool TcpStream::ReadFrame(Allocator &allocator, Frame &frame, uint32_t timeout_ms) {
-	return ReadFrame(allocator, frame, timeout_ms, NO_DEADLINE);
-}
-
-bool TcpStream::ReadFrame(Allocator &allocator, Frame &frame, uint32_t timeout_ms,
-                          std::chrono::steady_clock::time_point deadline) {
 	data_t header[FRAME_HEADER_BYTES];
-	if (!impl->Read(header, FRAME_HEADER_BYTES, timeout_ms, deadline)) {
+	if (!impl->Read(header, FRAME_HEADER_BYTES, timeout_ms)) {
 		return false;
 	}
 	const idx_t payload_bytes = Load<uint32_t>(header + 8);
@@ -586,7 +463,7 @@ bool TcpStream::ReadFrame(Allocator &allocator, Frame &frame, uint32_t timeout_m
 	if (payload_bytes > 0) {
 		auto &owner = payload_bytes <= MAX_CONTROL_PAYLOAD_BYTES ? Allocator::DefaultAllocator() : allocator;
 		frame.payload = owner.Allocate(payload_bytes);
-		if (!impl->Read(frame.payload.get(), payload_bytes, timeout_ms, deadline)) {
+		if (!impl->Read(frame.payload.get(), payload_bytes, timeout_ms)) {
 			impl->Fail("it ended in the middle of a message");
 		}
 	}
@@ -598,24 +475,12 @@ bool TcpStream::ReadFrame(Allocator &allocator, Frame &frame, uint32_t timeout_m
 
 void TcpStream::Close() {
 	if (impl->ssl) {
-		// Try to send close_notify without blocking on an active writer; lock order remains write_lock -> ssl_lock.
-		std::unique_lock<std::mutex> write_guard(impl->write_lock, std::try_to_lock);
-		string outgoing;
-		{
-			std::lock_guard<std::mutex> ssl_guard(impl->ssl_lock);
-			if (!impl->closed.exchange(true, std::memory_order_acq_rel) && SSL_is_init_finished(impl->ssl.get())) {
-				SSL_shutdown(impl->ssl.get());
-				if (write_guard.owns_lock()) {
-					outgoing = impl->DrainWbioLocked();
-				}
-			}
+		// tells the peer that nothing is missing
+		std::lock_guard<std::mutex> guard(impl->ssl_lock);
+		if (!impl->closed && SSL_is_init_finished(impl->ssl.get())) {
+			SSL_shutdown(impl->ssl.get());
 		}
-		if (!outgoing.empty()) {
-			const auto sent = ::send(impl->socket.fd, outgoing.data(), outgoing.size(), SEND_FLAGS);
-			(void)sent;
-		}
-	} else {
-		impl->closed.store(true, std::memory_order_release);
+		impl->closed = true;
 	}
 	// This wakes the other threads. The descriptor stays reserved until none of them can use it any more.
 	::shutdown(impl->socket.fd, SHUT_RDWR);

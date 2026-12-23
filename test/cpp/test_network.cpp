@@ -225,14 +225,30 @@ TEST_CASE("Nodes only talk to nodes that their authority has certified", "[netwo
 		RawClient client(listener.BoundEndpoint());
 		client.Finish();
 		const auto server = listener.Accept();
-		RequireError([&]() { server->AcceptTls(TIMEOUT_MS); }, "TLS handshake did not finish");
+		RequireError([&]() { server->AcceptTls(TIMEOUT_MS); }, "the connection was closed");
 	}
-	SECTION("a slow peer hits the total handshake deadline") {
+	SECTION("the client says nothing") {
 		TcpListener listener(Endpoint::Parse("127.0.0.1:0"), certificates.Node());
 		RawClient client(listener.BoundEndpoint());
 		const auto server = listener.Accept();
-		const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
-		RequireError([&]() { server->AcceptTls(deadline); }, "handshake timed out");
+		RequireError([&]() { server->AcceptTls(50); }, "the TLS handshake did not finish within 50 ms");
+	}
+	SECTION("the client always sends a little") {
+		TcpListener listener(Endpoint::Parse("127.0.0.1:0"), certificates.Node());
+		RawClient client(listener.BoundEndpoint());
+		const auto server = listener.Accept();
+		std::atomic<bool> finished {false};
+		auto sender = std::async(std::launch::async, [&]() {
+			// the header of a TLS record of 16 KB, and then far fewer bytes than that until the server gives up
+			client.Send(string("\x16\x03\x01\x40\x00", 5));
+			for (idx_t i = 0; i < 10000 && !finished; i++) {
+				client.Send("x");
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			}
+		});
+		RequireError([&]() { server->AcceptTls(100); }, "the TLS handshake did not finish within 100 ms");
+		finished = true;
+		sender.get();
 	}
 }
 

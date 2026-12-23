@@ -11,10 +11,10 @@
 namespace duckdb {
 namespace duckskein {
 
-WorkerServer::WorkerServer(DatabaseInstance &db_p, const Endpoint &endpoint, idx_t max_connections_p,
-                           uint32_t handshake_timeout_ms_p)
-    : db(db_p), settings(TransportSettings::Read(db)), max_connections(max_connections_p),
-      handshake_timeout_ms(handshake_timeout_ms_p), listener(endpoint, settings) {
+WorkerServer::WorkerServer(DatabaseInstance &db_p, const Endpoint &endpoint, idx_t max_waiting_connections_p,
+                           uint32_t first_message_timeout_ms_p)
+    : db(db_p), settings(TransportSettings::Read(db)), max_waiting_connections(max_waiting_connections_p),
+      first_message_timeout_ms(first_message_timeout_ms_p), listener(endpoint, settings) {
 	// The thread may start when the database is closing already, and could not get a reference to it then.
 	const weak_ptr<DatabaseInstance> weak_db = db.shared_from_this();
 	accept_thread = std::thread([this, weak_db]() { AcceptConnections(weak_db); });
@@ -97,9 +97,9 @@ void WorkerServer::StartConnection(const weak_ptr<DatabaseInstance> &weak_db, un
 		connection.finished = true;
 	};
 	std::lock_guard<std::mutex> guard(lock);
-	if (connections.size() >= max_connections) {
-		// Drop excess connections before spawning another thread.
-		stream->Close();
+	const auto waiting = std::count_if(connections.begin(), connections.end(),
+	                                   [](const Connection &other) { return other.waiting != nullptr; });
+	if (NumericCast<idx_t>(waiting) >= max_waiting_connections) {
 		return;
 	}
 	connection.thread = std::thread(serve, std::move(stream));
@@ -121,9 +121,8 @@ void WorkerServer::DropFinishedConnections() {
 
 void WorkerServer::ServeConnection(Connection &connection, unique_ptr<TcpStream> &stream) {
 	Frame first;
-	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(handshake_timeout_ms);
-	stream->AcceptTls(deadline);
-	if (!stream->ReadFrame(BufferAllocator::Get(db), first, handshake_timeout_ms, deadline)) {
+	stream->AcceptTls(first_message_timeout_ms);
+	if (!stream->ReadFrame(BufferAllocator::Get(db), first, first_message_timeout_ms)) {
 		return;
 	}
 	{
