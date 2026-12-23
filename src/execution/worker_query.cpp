@@ -154,14 +154,21 @@ void WorkerQuery::ServeCoordinator(unique_ptr<TcpStream> connection) {
 	auto &link = exchanges.GetLink(Coordinator());
 	try {
 		link.Run(std::move(connection), [this](MessageType type, AllocatedData payload) {
-			HandleCoordinatorMessage(type, std::move(payload));
+			try {
+				HandleCoordinatorMessage(type, std::move(payload));
+			} catch (const std::exception &ex) {
+				// Stays until the Coordinator stops the query. Otherwise the other Workers would report that they have
+				// lost this one, maybe before its error arrives.
+				ReportError(ErrorData(ex));
+			}
 		});
 	} catch (const std::exception &ex) {
 		const ErrorData error(ex);
 		// Without a connection, there is nobody to tell.
 		if (error.Type() != ExceptionType::CONNECTION) {
-			// Otherwise the Coordinator would take this Worker for lost, and not use it for the next queries.
+			// The Coordinator would take a Worker that just leaves for lost, and not use it for the next queries.
 			ReportError(error);
+			link.Flush();
 			Stop();
 			link.Send(MessageType::QUERY_STOPPED);
 			link.Flush();

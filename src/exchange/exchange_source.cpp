@@ -111,7 +111,7 @@ InsertionOrderPreservingMap<string> DescribeExchangeSource(TableFunctionToString
 }
 
 void DescribeStages(TableFunctionGetMetricsInput &input) {
-	// Below a LIMIT, for example, a thread stops earlier, and the stages may still be running.
+	// A thread that stops earlier, as it can below a LIMIT, has no reason to wait for the stages.
 	if (!input.local_state->Cast<ExchangeSourceLocalState>().finished) {
 		return;
 	}

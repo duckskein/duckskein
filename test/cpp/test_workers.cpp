@@ -543,9 +543,43 @@ TEST_CASE("A Worker reports what goes wrong while it prepares a query (DSK-START
 		REQUIRE(coordinator.WaitFor(MessageType::QUERY_READY));
 		coordinator.Send(MessageType::EXCHANGE_ROWS, string(8, '\0'));
 		REQUIRE_THAT(coordinator.WaitForError(), Contains("UNEXPECTED_MESSAGE"));
+		coordinator.Send(MessageType::STOP_QUERY, coordinator.Encode(StopQueryMessage()));
+		REQUIRE(coordinator.WaitFor(MessageType::QUERY_STOPPED));
+	}
+	SECTION("It has no memory for rows of the Coordinator") {
+		coordinator.Send(MessageType::START_QUERY,
+		                 ManualCoordinator::Encode(ManualCoordinator::StartMessage({endpoint})));
+		REQUIRE(coordinator.WaitFor(MessageType::QUERY_READY));
+		Run(cluster.Coordinator(), "SET memory_limit = '100KB'");
+		coordinator.Send(MessageType::EXCHANGE_ROWS, string(200000, '\0'));
+		REQUIRE_THAT(coordinator.WaitForError(), Contains("Out of Memory"));
 		// Otherwise the Coordinator would think that it has lost the Worker.
 		REQUIRE(coordinator.WaitFor(MessageType::QUERY_STOPPED));
 		REQUIRE(coordinator.HangsUp());
+	}
+	SECTION("Other Workers see no broken connection before the Coordinator knows about the error") {
+		TcpListener peer(Endpoint::Parse("127.0.0.1:0"), TransportSettings());
+		auto start = ManualCoordinator::StartMessage({endpoint, peer.BoundEndpoint().ToString()});
+		Exchange exchange;
+		exchange.kind = ExchangeKind::REPARTITION;
+		exchange.types = {LogicalType::BIGINT};
+		exchange.producers = {0, 1};
+		exchange.consumers = {0, 1};
+		start.exchanges.push_back(std::move(exchange));
+		coordinator.Send(MessageType::START_QUERY, coordinator.Encode(start));
+		REQUIRE(coordinator.WaitFor(MessageType::QUERY_READY));
+		coordinator.Send(MessageType::RUN_QUERY, "");
+		const auto link = peer.Accept();
+		Frame frame;
+		REQUIRE(link->ReadFrame(Allocator::DefaultAllocator(), frame, Link::DEFAULT_TIMEOUT_MS));
+		REQUIRE(static_cast<MessageType>(frame.type) == MessageType::JOIN_QUERY);
+
+		coordinator.Send(MessageType::EXCHANGE_ROWS, "");
+		REQUIRE_THAT(coordinator.WaitForError(), Contains("MALFORMED_ROWS"));
+		REQUIRE_THROWS_WITH(link->ReadFrame(Allocator::DefaultAllocator(), frame, 100), Contains("no progress"));
+		coordinator.Send(MessageType::STOP_QUERY, coordinator.Encode(StopQueryMessage()));
+		REQUIRE(coordinator.WaitFor(MessageType::QUERY_STOPPED));
+		REQUIRE(!link->ReadFrame(Allocator::DefaultAllocator(), frame, Link::DEFAULT_TIMEOUT_MS));
 	}
 	SECTION("Its plan is damaged") {
 		auto start = ManualCoordinator::StartMessage({endpoint});
@@ -696,6 +730,79 @@ TEST_CASE("Clusters belong to one database (DSK-CLUSTER-003, DSK-CLUSTER-015)", 
 		Connection connection(cluster.Instance(node));
 		REQUIRE(GetText(connection, "SELECT count(*) FROM duckskein_workers() WHERE available") == "2");
 	}
+}
+
+TEST_CASE("Several connections change one cluster at once (DSK-CLUSTER-006)", "[workers]") {
+	TestCluster cluster(2);
+	Run(cluster.Coordinator(), "CALL duckskein_remove_worker('test', '" + cluster.Endpoint(1) + "')");
+	const auto run_everywhere = [&](const string &sql) {
+		vector<std::future<string>> clients;
+		for (idx_t client = 0; client < 8; client++) {
+			clients.push_back(std::async(std::launch::async, [&]() {
+				Connection connection(cluster.Instance(0));
+				const auto result = connection.Query(sql);
+				return result->HasError() ? result->GetError() : string();
+			}));
+		}
+		vector<string> errors;
+		for (auto &client : clients) {
+			auto error = client.get();
+			if (!error.empty()) {
+				errors.push_back(std::move(error));
+			}
+		}
+		return errors;
+	};
+
+	// One of them succeeds.
+	auto errors = run_everywhere("CALL duckskein_add_worker('test', '" + cluster.Endpoint(1) + "')");
+	REQUIRE(errors.size() == 7);
+	for (const auto &error : errors) {
+		REQUIRE_THAT(error, Contains("WORKER_ALREADY_EXISTS"));
+	}
+	REQUIRE(GetText(cluster.Coordinator(), "SELECT count(*) FROM duckskein_workers() WHERE available") == "2");
+
+	errors = run_everywhere("CALL duckskein_drop_cluster('test')");
+	REQUIRE(errors.size() == 7);
+	for (const auto &error : errors) {
+		REQUIRE_THAT(error, Contains("CLUSTER_NOT_FOUND"));
+	}
+}
+
+TEST_CASE("Two Coordinators share a Worker (DSK-CLUSTER-010)", "[workers]") {
+	QueryFixture fixture;
+	auto &cluster = fixture.cluster;
+	// The clusters of both have the same name, and Worker 2 is in both.
+	Connection second(cluster.Instance(1));
+	Run(second, "CALL duckskein_create_cluster('test')");
+	Run(second, "CALL duckskein_add_worker('test', '" + cluster.Endpoint(2) + "')");
+	Run(second, "SET duckskein_execution = 'force'");
+	const auto sum = "SELECT sum(i) FROM read_parquet(" + fixture.Files("fact") + ")";
+	const auto expected = Rows(*cluster.RunDistributed(sum));
+
+	std::promise<void> start;
+	const auto started = start.get_future().share();
+	const auto repeat = [&](Connection &connection) {
+		return std::async(std::launch::async, [&]() {
+			started.wait();
+			for (idx_t i = 0; i < 10; i++) {
+				if (Rows(*connection.Query(sum)) != expected) {
+					return false;
+				}
+			}
+			return true;
+		});
+	};
+	auto first_results = repeat(cluster.Coordinator());
+	auto second_results = repeat(second);
+	start.set_value();
+	REQUIRE(first_results.get());
+	REQUIRE(second_results.get());
+
+	Run(second, "CALL duckskein_remove_worker('test', '" + cluster.Endpoint(2) + "')");
+	REQUIRE(GetText(second, "SELECT count(*) FROM duckskein_workers()") == "1");
+	REQUIRE(GetText(cluster.Coordinator(), "SELECT count(*) FROM duckskein_workers() WHERE available") == "3");
+	REQUIRE(Rows(*cluster.RunDistributed(sum)) == expected);
 }
 
 TEST_CASE("Connections that say nothing do not use up a Worker (DSK-CLUSTER-018)", "[workers]") {

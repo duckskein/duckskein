@@ -64,7 +64,8 @@ public:
 
 	// Uses the connection until one side closes the link, and passes every received message to `handler`. Throws if
 	// the connection breaks, or what the handler throws. That does not close the link, so that the peer does not take
-	// an error of this side for a lost connection before the error has been reported.
+	// an error of this side for a lost connection before the error has been reported. Only a link without a thread that
+	// writes is closed at once.
 	void Run(unique_ptr<TcpStream> connection, const handler_t &handler);
 
 	// Waits until all messages are written, or the link is closed. Must not be called before Run().

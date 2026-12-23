@@ -31,7 +31,14 @@ void Link::Run(unique_ptr<TcpStream> connection, const handler_t &handler) {
 			return;
 		}
 		stream = std::move(connection);
-		writer = std::thread([this]() { Write(); });
+		try {
+			writer = std::thread([this]() { Write(); });
+		} catch (...) {
+			// Nobody will ever write to the peer or finish a Flush().
+			closed = true;
+			stream->Close();
+			throw;
+		}
 	}
 	std::exception_ptr error;
 	try {

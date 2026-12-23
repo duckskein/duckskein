@@ -17,6 +17,7 @@
 
 using namespace duckdb;
 using namespace duckdb::duckskein;
+using Catch::Matchers::Contains;
 
 namespace {
 
@@ -59,6 +60,8 @@ TEST_CASE("A statement fails if a node cannot create a thread for it (DSK-START-
 			REQUIRE(Rows(*result) == expected);
 			break;
 		}
+		// The nodes tell each other, instead of waiting until one seems to be lost.
+		REQUIRE_THAT(result->GetError(), !Contains("no progress"));
 		failures++;
 	}
 	// Each node has a thread for every connection and every stage.
