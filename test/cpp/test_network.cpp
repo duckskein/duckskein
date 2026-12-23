@@ -9,6 +9,7 @@
 #include <arpa/inet.h>
 #include <future>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -105,6 +106,11 @@ public:
 	}
 	void Finish() const {
 		::shutdown(fd, SHUT_WR);
+	}
+	// Whether the other side sends something or closes the connection within this time
+	bool HasReply(int timeout_ms) const {
+		pollfd entry {fd, POLLIN, 0};
+		return ::poll(&entry, 1, timeout_ms) > 0;
 	}
 
 private:
@@ -241,9 +247,8 @@ TEST_CASE("Nodes only talk to nodes that their authority has certified", "[netwo
 		auto sender = std::async(std::launch::async, [&]() {
 			// the header of a TLS record of 16 KB, and then far fewer bytes than that until the server gives up
 			client.Send(string("\x16\x03\x01\x40\x00", 5));
-			for (idx_t i = 0; i < 10000 && !finished; i++) {
+			while (!finished && !client.HasReply(1)) {
 				client.Send("x");
-				std::this_thread::sleep_for(std::chrono::milliseconds(1));
 			}
 		});
 		RequireError([&]() { server->AcceptTls(100); }, "the TLS handshake did not finish within 100 ms");
