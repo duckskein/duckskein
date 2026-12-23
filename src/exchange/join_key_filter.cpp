@@ -168,9 +168,6 @@ void JoinKeyFilter::AddBounds(const Value &smallest, const Value &largest) {
 }
 
 idx_t JoinKeyFilter::EstimateKeyCount() const {
-	if (word_count == 0) {
-		return 0;
-	}
 	idx_t bits_set = 0;
 	for (idx_t i = 0; i < word_count; i++) {
 		bits_set += std::bitset<BITS_PER_WORD>(words.get()[i].load(std::memory_order_relaxed)).count();
@@ -179,15 +176,7 @@ idx_t JoinKeyFilter::EstimateKeyCount() const {
 	const double unset = (bits - MinValue(static_cast<double>(bits_set), bits - 1)) / bits;
 	// The part of the bits that a key leaves as they are, if it is in this word
 	const double untouched = std::pow(1 - 1.0 / BITS_PER_WORD, 4);
-	const double estimated = -static_cast<double>(word_count) * std::log(unset) / (1 - untouched);
-	if (!std::isfinite(estimated) || estimated <= 0.0) {
-		return 0;
-	}
-	constexpr idx_t MAX_ESTIMATE = MAX_WORDS * BITS_PER_WORD;
-	if (estimated >= static_cast<double>(MAX_ESTIMATE)) {
-		return MAX_ESTIMATE;
-	}
-	return static_cast<idx_t>(std::ceil(estimated));
+	return static_cast<idx_t>(std::ceil(-static_cast<double>(word_count) * std::log(unset) / (1 - untouched)));
 }
 
 string JoinKeyFilter::Describe() const {
@@ -202,7 +191,7 @@ string JoinKeyFilter::Describe() const {
 }
 
 void JoinKeyFilter::Shrink(idx_t contributors) {
-	if (word_count == 0) {
+	if (!HasBloomFilter()) {
 		return;
 	}
 	const auto keys = EstimateKeyCount();
@@ -210,11 +199,8 @@ void JoinKeyFilter::Shrink(idx_t contributors) {
 		word_count = 0;
 		return;
 	}
-	constexpr idx_t MAX_KEYS = MAX_WORDS * BITS_PER_WORD / BITS_PER_KEY;
-	const auto scaled_keys =
-	    contributors == 0 ? keys : (keys > MAX_KEYS / contributors ? MAX_KEYS : keys * contributors);
 	// Another bit of the hash does not count any more, so that two words become one.
-	for (const auto needed = CountWords(scaled_keys); word_count > needed;) {
+	for (const auto needed = CountWords(keys * contributors); word_count > needed;) {
 		word_count /= 2;
 		for (idx_t i = 0; i < word_count; i++) {
 			words.get()[i].fetch_or(words.get()[i + word_count].load(std::memory_order_relaxed),
