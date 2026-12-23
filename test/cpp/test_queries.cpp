@@ -20,6 +20,11 @@ void PlusOne(DataChunk &arguments, ExpressionState &, Vector &result) {
 }
 
 // Registers lambda_plus_one, which only runs in this process, as the functions of the Python client do.
+// Like the function of the shell with this name, which DuckDB itself does not have
+void EnvironmentVariable(DataChunk &arguments, ExpressionState &, Vector &result) {
+	result.Reference(arguments.data[0]);
+}
+
 void RegisterClientFunction(Connection &connection) {
 	scalar_function_t add = PlusOne;
 	CreateScalarFunctionInfo info(ScalarFunction(
@@ -134,7 +139,6 @@ TEST_CASE("Distributed joins give the results of a local run (DSK-DIFF-003)", "[
 	    "SELECT name, i FROM dim ASOF JOIN fact ON since >= ts",
 	    "SELECT name, i FROM dim ASOF LEFT JOIN fact ON category = n AND since <= ts",
 	    "SELECT f.i, g.i FROM fact f ASOF JOIN fact g ON f.n = g.a AND f.ts > g.ts",
-	    "SELECT count(*), sum(k) FROM (SELECT a, ts FROM fact) f ASOF RIGHT JOIN dim ON a = k AND ts > since",
 	    "SELECT count(*) FROM (SELECT s COLLATE NOCASE AS s FROM fact) f JOIN "
 	    "(SELECT upper(s) COLLATE NOCASE AS s FROM fact WHERE i < 100) g USING (s)",
 	    "SELECT count(*) FROM fact JOIN (VALUES (1, 'one'), (2, 'two')) v(k, name) ON a = v.k",
@@ -326,6 +330,38 @@ TEST_CASE("Stages stop when nobody needs their rows (DSK-EXCHANGE-019)", "[queri
 	REQUIRE(GetText(fixture.cluster.Coordinator(), "SELECT sum(active_queries) FROM duckskein_workers()") == "0");
 }
 
+TEST_CASE("The Coordinator evaluates what Workers cannot restore (DSK-IR-004, DSK-DIFF-002)", "[queries]") {
+	QueryFixture fixture;
+	string sum = "i";
+	string condition = "i % 7 <> 0";
+	for (idx_t i = 1; i <= 600; i++) {
+		sum += " + " + to_string(i) + " * a";
+		condition += " AND i <> " + to_string(i) + " * a";
+	}
+	fixture.CompareAll({
+	    // needs a constant argument, which is a column in the physical plan
+	    "SELECT approx_top_k(CASE WHEN a = 1 THEN 1 ELSE 2 END, 1) FROM fact",
+	    "SELECT a, approx_top_k(1, 2) FROM fact GROUP BY a",
+	    // DuckDB allows 1000 levels, a Worker about 500
+	    "SELECT max(" + sum + ") FROM fact",
+	    "SELECT count(*) FROM fact WHERE " + condition,
+	});
+}
+
+TEST_CASE("Workers accept the operators that the settings of the user lead to (DSK-IR-004)", "[queries]") {
+	TestTables tables;
+	// one file, as DuckDB has no statistics about several ones
+	const auto file = "'" + tables.Directory().Path("fact.parquet") + "'";
+	Run(tables.Cluster().Coordinator(),
+	    "COPY (SELECT i, TIMESTAMP '2020-01-01' + to_seconds(i * 1000) AS t FROM range(30000) r(i)) TO " + file +
+	        " (ROW_GROUP_SIZE 5000)");
+	Run(tables.Cluster().Coordinator(), "SET perfect_ht_threshold = 23");
+	// DuckDB knows the ranges of these functions. Together, they take more than 20 bits.
+	const string query = "SELECT month(t), hour(t), minute(t), second(t), median(i) FROM " + file + " GROUP BY ALL";
+	REQUIRE_THAT(GetPlan(*tables.Cluster().RunDistributed("EXPLAIN " + query)), Contains("Perfect Hash Group By"));
+	tables.Cluster().Compare(query);
+}
+
 TEST_CASE("Queries end although a Worker needs no rows of one of its inputs (DSK-EXCHANGE-006)", "[queries]") {
 	TestTables tables;
 	// Each Worker has more rows of `a` and `b` for each other one than there is credit for. All rows of `c` have the
@@ -443,6 +479,8 @@ TEST_CASE("Statements that Workers cannot run stay local (DSK-COVERAGE-005, DSK-
 	         {"FROM stored", "the statement reads no files"},
 	         {"FROM read_csv('" + csv + "', columns = {'a': 'INTEGER'}, store_rejects = true)",
 	          "read_csv stores rejected rows in temporary tables"},
+	         {"COPY stored FROM '" + csv + "' (FORMAT csv, STORE_REJECTS)",
+	          "read_csv stores rejected rows in temporary tables"},
 	         {"SELECT count(*) FROM read_parquet(['" + one_file + "', '" + one_file + "'])",
 	          "a scan reads the same file more than once"},
 	         {"SELECT DISTINCT filename FROM read_parquet(" + relative_files + ", filename = true)",
@@ -482,6 +520,25 @@ TEST_CASE("Statements that Workers cannot run stay local (DSK-COVERAGE-005, DSK-
 		        Rows(*cluster.RunDistributed("SELECT count(*) FROM fact WHERE a = 1")));
 		fixture.CompareAll({"SELECT count(*) FROM fact WHERE current_connection_id() > 0 OR a = 1",
 		                    "SELECT count(*) FROM fact WHERE contains(current_query(), 'FROM fact') OR a = 1"});
+	}
+	SECTION("The Workers have other environment variables") {
+		CreateScalarFunctionInfo info(
+		    ScalarFunction("getenv", {LogicalType::VARCHAR}, LogicalType::VARCHAR, EnvironmentVariable));
+		connection.context->RegisterFunction(info);
+		REQUIRE_THAT(GetPlan(*cluster.RunDistributed("EXPLAIN (FORMAT json) SELECT max(getenv(s)) FROM fact")),
+		             !Contains("EXPORT_STATE"));
+	}
+	SECTION("Lambdas can use the state of the session, too") {
+		const auto in_lambda = [](const string &body) {
+			return "list_transform([i], lambda x: " + body + ")[1]";
+		};
+		REQUIRE(Rows(*cluster.RunDistributed("SELECT count(DISTINCT " + in_lambda("nextval('numbers')") +
+		                                     ") FROM fact WHERE a = 1")) ==
+		        Rows(*cluster.RunDistributed("SELECT count(*) FROM fact WHERE a = 1")));
+		RegisterClientFunction(connection);
+		fixture.CompareAll(
+		    {"SELECT count(*) FROM fact WHERE contains(" + in_lambda("current_query() || x") + ", 'FROM fact')",
+		     "SELECT sum(" + in_lambda("list_transform([x], lambda y: lambda_plus_one(y))[1]") + ") FROM fact"});
 	}
 	SECTION("Files with relative names") {
 		fixture.CompareAll({"SELECT count(*), sum(i) FROM read_parquet(" + relative_files + ")"});

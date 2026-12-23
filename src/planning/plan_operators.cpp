@@ -21,7 +21,9 @@
 #include "duckdb/execution/operator/scan/physical_column_data_scan.hpp"
 #include "duckdb/execution/operator/scan/physical_expression_scan.hpp"
 #include "duckdb/execution/operator/scan/physical_table_scan.hpp"
+#include "duckdb/execution/physical_plan_codec.hpp"
 #include "duckdb/function/function_serialization.hpp"
+#include "duckdb/function/lambda_functions.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
@@ -148,14 +150,24 @@ string FindLocalState(const Expression &expression) {
 	                                                         "current_connection_id",
 	                                                         "txid_current",
 	                                                         "current_transaction_id",
+	                                                         "getenv",
 	                                                         "write_log"};
 	// The functions that a client registers through the C API carry an object of this process.
 	bool is_registered_here = false;
 	switch (expression.GetExpressionClass()) {
 	case ExpressionClass::BOUND_FUNCTION: {
-		const auto &function = expression.Cast<BoundFunctionExpression>().Function();
+		const auto &call = expression.Cast<BoundFunctionExpression>();
+		const auto &function = call.Function();
 		if (SESSION_FUNCTIONS.count(function.GetName().GetIdentifierName())) {
 			return "a function uses the state of the session";
+		}
+		if (function.HasBindLambdaCallback() && call.BindInfo()) {
+			// The body of a lambda is not a child of the call.
+			const auto body = call.BindInfo()->Cast<LambdaFunctionData>().GetLambdaExpression();
+			const auto local_state = body ? FindLocalState(*body) : string();
+			if (!local_state.empty()) {
+				return local_state;
+			}
 		}
 		is_registered_here = function.HasExtraFunctionInfo();
 		break;
@@ -185,6 +197,8 @@ string FindLocalState(const Expression &expression) {
 
 // Returns why a Worker cannot evaluate an expression, or an empty string if it can.
 string FindWorkerObstacle(ClientContext &context, const Expression &expression) {
+	// The operator around the expression nests, too, but only a few levels.
+	constexpr idx_t MAX_NESTING_LEVEL = PhysicalPlanCodec::MAX_NESTING_LEVEL - 16;
 	const auto local_state = FindLocalState(expression);
 	if (!local_state.empty()) {
 		return local_state;
@@ -206,6 +220,7 @@ string FindWorkerObstacle(ClientContext &context, const Expression &expression) 
 		bound_parameter_map_t parameters;
 		StrictFunctionSerialization restored_functions;
 		BinaryDeserializer deserializer(stream);
+		deserializer.SetMaxNestingLevel(MAX_NESTING_LEVEL);
 		deserializer.Set<ClientContext &>(context);
 		deserializer.Set<bound_parameter_map_t &>(parameters);
 		deserializer.GetSerializationData().SetCustom(restored_functions);

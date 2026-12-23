@@ -595,7 +595,7 @@ PhysicalOperator &Fragmenter::MakeHashAggregate(const PhysicalPartitionedAggrega
 }
 
 Fragment Fragmenter::PlaceAggregate(PhysicalOperator &op, Fragment child) {
-	if (child.distribution != Distribution::PARTITIONED) {
+	if (child.distribution != Distribution::PARTITIONED || !FindWorkerObstacle(context, op).empty()) {
 		return PlaceOnOne(op, {child}, false);
 	}
 	const auto aggregation = DescribeAggregation(op);
@@ -642,7 +642,7 @@ Fragment Fragmenter::PlaceAggregate(PhysicalOperator &op, Fragment child) {
 		states.root = results;
 		return states;
 	}
-	if (group_columns.empty() || !FindWorkerObstacle(context, op).empty()) {
+	if (group_columns.empty()) {
 		return PlaceOnOne(op, {child}, false);
 	}
 	if (partitioned_groups.empty()) {

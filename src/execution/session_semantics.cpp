@@ -48,6 +48,7 @@ const vector<string> &SessionSemanticsManifest::SettingNames() {
 	    "ieee_floating_point_ops",
 	    "max_execution_time",
 	    "old_implicit_casting",
+	    "perfect_ht_threshold",
 	    "preserve_insertion_order",
 	    "scalar_subquery_error_on_multiple_rows",
 	    // ICU

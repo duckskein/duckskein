@@ -345,10 +345,11 @@ TEST_CASE("The files of a lost Worker are deleted from a directory with other fi
 
 TEST_CASE("The key of an encrypted COPY stays on the Coordinator (DSK-WRITE-019)", "[copy]") {
 	CopyFixture fixture;
+	const string refusal = "the keys of an encrypted file are only known to the Coordinator";
 	Run(fixture.cluster.Coordinator(), "PRAGMA add_parquet_key('key', '0123456789012345')");
 	const auto error =
 	    fixture.cluster.FailDistributed(fixture.CopyTo("PER_THREAD_OUTPUT, ENCRYPTION_CONFIG {footer_key: 'key'}"));
-	REQUIRE_THAT(error, Catch::Matchers::Contains("the keys of an encrypted file are only known to the Coordinator"));
+	REQUIRE_THAT(error, Catch::Matchers::Contains(refusal));
 
 	// The crypto library of DuckDB itself is only good enough for tests.
 	Run(fixture.cluster.Coordinator(), "SET GLOBAL force_mbedtls_unsafe = true");
@@ -359,4 +360,12 @@ TEST_CASE("The key of an encrypted COPY stays on the Coordinator (DSK-WRITE-019)
 	        std::to_string(ROW_COUNT));
 	const auto unreadable = fixture.cluster.Coordinator().Query("FROM '" + fixture.Target() + "/*.parquet'");
 	REQUIRE(unreadable->HasError());
+
+	Run(fixture.cluster.Coordinator(), "CREATE TABLE loaded AS FROM source LIMIT 0");
+	const auto load = "COPY loaded FROM '" + fixture.Target() +
+	                  "/*.parquet' (FORMAT parquet, ENCRYPTION_CONFIG {footer_key_value: '0123456789012345'})";
+	REQUIRE_THAT(fixture.cluster.FailDistributed(load), Catch::Matchers::Contains(refusal));
+	Run(fixture.cluster.Coordinator(), "SET duckskein_execution = 'on'");
+	Run(fixture.cluster.Coordinator(), load);
+	REQUIRE(GetText(fixture.cluster.Coordinator(), "SELECT count(*) FROM loaded") == std::to_string(ROW_COUNT));
 }

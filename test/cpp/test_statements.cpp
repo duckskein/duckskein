@@ -267,3 +267,14 @@ TEST_CASE("EXPLAIN shows the stages and runs nothing (DSK-IFACE-002, DSK-IFACE-0
 	REQUIRE(GetText(connection, "SELECT count(*) FROM stored") == "0");
 	REQUIRE(!std::filesystem::exists(target));
 }
+
+TEST_CASE("EXPLAIN shows what the EXECUTE of a prepared statement does (DSK-IFACE-002)", "[statements]") {
+	QueryFixture fixture;
+	auto &connection = fixture.cluster.Coordinator();
+	Run(connection, "PREPARE totals AS SELECT a, sum(i) FROM fact WHERE i < $1 GROUP BY a");
+	REQUIRE_THAT(GetPlan(*fixture.cluster.RunDistributed("EXPLAIN (FORMAT json) EXECUTE totals(5000)")),
+	             Contains("DUCKSKEIN_EXCHANGE") && Contains("\"Workers\": \"3\""));
+	REQUIRE(GetText(connection, "SELECT count(*) FROM duckskein_queries()") == "0");
+	REQUIRE_THAT(Rows(*fixture.cluster.RunDistributed("EXPLAIN (ANALYZE, FORMAT json) EXECUTE totals(5000)"))[0],
+	             Contains("\"Stage 0\": \"3 Workers"));
+}
