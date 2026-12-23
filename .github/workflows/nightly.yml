@@ -29,7 +29,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends ninja-build libssl-dev ccache pkg-config
 
       - name: Configure ccache
-        uses: hendrikmuhs/ccache-action@v1.2
+        uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af # v1.2.28
         with:
           key: duckskein-nightly-release
           max-size: 2G
@@ -51,7 +51,8 @@ jobs:
       matrix:
         include:
           - sanitizer: address
-            flags: -DENABLE_SANITIZER=TRUE -DENABLE_UBSAN=TRUE
+            # DuckDB ignores the sanitizers in optimized builds without FORCE_ASSERT, which also turns D_ASSERT on.
+            flags: -DENABLE_SANITIZER=TRUE -DENABLE_UBSAN=TRUE -DFORCE_ASSERT=TRUE
             fuzz_cases: 100000
           - sanitizer: thread
             flags: -DENABLE_SANITIZER=FALSE -DENABLE_UBSAN=FALSE -DENABLE_THREAD_SANITIZER=TRUE
@@ -69,7 +70,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends ninja-build clang llvm lld libssl-dev ccache pkg-config
 
       - name: Configure ccache
-        uses: hendrikmuhs/ccache-action@v1.2
+        uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af # v1.2.28
         with:
           key: duckskein-nightly-${{ matrix.sanitizer }}
           max-size: 2G
@@ -93,5 +94,7 @@ jobs:
         env:
           DUCKSKEIN_FUZZ_SEED: ${{ github.run_number }}
           DUCKSKEIN_FUZZ_CASES: ${{ matrix.fuzz_cases }}
+          # The tests limit the memory that damaged messages take. By default, 256 MB of freed memory would count.
+          ASAN_OPTIONS: quarantine_size_mb=16
           TSAN_OPTIONS: suppressions=${{ github.workspace }}/test/sanitizers/thread.supp halt_on_error=1
         run: build/sanitizer/extension/duckskein/duckskein_unittest
