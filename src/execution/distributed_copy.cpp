@@ -5,6 +5,8 @@
 #include "duckskein/common/error.hpp"
 #include "duckskein/execution/coordinator_query.hpp"
 
+#include <set>
+
 namespace duckdb {
 namespace duckskein {
 
@@ -38,13 +40,37 @@ bool CanSplitCopy(const PhysicalCopyToFile &copy) {
 	return writes_several_files && returns_counts && has_unique_names && !is_ordered && copy.function.serialize;
 }
 
+void DeleteCopiedFiles(FileSystem &fs, const string &directory, const vector<string> &files) {
+	const auto ignore_errors = [](const std::function<void()> &remove) {
+		try {
+			remove();
+		} catch (const std::exception &) {
+		}
+	};
+	// each one before its parent
+	std::set<string, std::greater<string>> partitions;
+	for (const auto &file : files) {
+		ignore_errors([&]() { fs.TryRemoveFile(file); });
+		if (FileSystem::IsRemoteFile(file)) {
+			continue;
+		}
+		for (auto partition = StringUtil::GetFilePath(file); partition.size() > directory.size();
+		     partition = StringUtil::GetFilePath(partition)) {
+			partitions.insert(partition);
+		}
+	}
+	for (const auto &partition : partitions) {
+		ignore_errors([&]() { fs.RemoveDirectoryExtended(partition, {RemoveDirectoryMode::SINGLE}); });
+	}
+}
+
 vector<LogicalType> DistributedCopy::ReportTypes() {
 	return GetCopyFunctionReturnLogicalTypes(CopyFunctionReturnType::CHANGED_ROWS_AND_FILE_LIST);
 }
 
-DistributedCopy::DistributedCopy(PhysicalPlan &plan, const PhysicalCopyToFile &copy, string file_tag_p)
+DistributedCopy::DistributedCopy(PhysicalPlan &plan, const PhysicalCopyToFile &copy)
     : PhysicalOperator(plan, TYPE, copy.types, copy.estimated_cardinality), directory(copy.file_path),
-      overwrite_mode(copy.overwrite_mode), file_tag(std::move(file_tag_p)) {
+      overwrite_mode(copy.overwrite_mode) {
 }
 
 InsertionOrderPreservingMap<string> DistributedCopy::ParamsToString() const {
@@ -55,7 +81,7 @@ InsertionOrderPreservingMap<string> DistributedCopy::ParamsToString() const {
 
 unique_ptr<GlobalSinkState> DistributedCopy::GetGlobalSinkState(ClientContext &context) const {
 	// The Workers start when the exchange below is opened, which comes after this.
-	CoordinatorState::Get(context)->BeginCopy(context, directory, overwrite_mode, file_tag);
+	CoordinatorState::Get(context)->BeginCopy(context, directory, overwrite_mode);
 	return make_uniq<DistributedCopyState>();
 }
 

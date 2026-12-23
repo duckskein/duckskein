@@ -66,6 +66,11 @@ ErrorData MakeDuckSkeinError(DuckSkeinErrorClass error_class, const string &sub_
 	                                    sub_code.empty() ? "" : "[" + sub_code + "] ", detail));
 }
 
+bool IsDuckSkeinError(const ErrorData &error, DuckSkeinErrorClass error_class) {
+	return StringUtil::StartsWith(error.RawMessage(),
+	                              StringUtil::Format("DuckSkein %s:", ErrorClassToString(error_class)));
+}
+
 void ThrowDuckSkeinError(DuckSkeinErrorClass error_class, const string &sub_code, const string &detail) {
 	MakeDuckSkeinError(error_class, sub_code, detail).Throw();
 }

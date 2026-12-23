@@ -269,7 +269,7 @@ TEST_CASE("A distributed COPY that fails leaves nothing behind (DSK-WRITE-018)",
 	fixture.CheckTarget();
 }
 
-TEST_CASE("A distributed COPY that is stopped leaves nothing behind (DSK-WRITE-002, DSK-WRITE-018)", "[copy]") {
+TEST_CASE("A distributed COPY that is stopped leaves nothing behind (DSK-WRITE-018)", "[copy]") {
 	CopyFixture fixture;
 	auto &connection = fixture.cluster.Coordinator();
 	Connection observer(fixture.cluster.Instance(0));
@@ -305,38 +305,42 @@ TEST_CASE("A distributed COPY that is stopped leaves nothing behind (DSK-WRITE-0
 	fixture.CheckTarget();
 }
 
-TEST_CASE("A lost Worker leaves no orphaned files in a pre-existing OVERWRITE directory (DSK-WRITE-018)", "[copy]") {
+TEST_CASE("The files of a lost Worker are deleted from a directory with other files (DSK-WRITE-018)", "[copy]") {
 	CopyFixture fixture;
 	auto &connection = fixture.cluster.Coordinator();
 	Connection observer(fixture.cluster.Instance(0));
-	// Pre-populate target directory so CopyOutputLifecycle cannot remove the directory wholesale.
+	// The directory stays because of it.
 	const auto old_file = fixture.directory.Path("target/old.parquet");
 	std::filesystem::create_directories(fixture.Target());
 	Run(connection, "COPY (SELECT 1 AS i, 1 AS p, 'old' AS s) TO '" + old_file + "'");
 
 	string options;
-	SECTION("Default filename pattern cleaned by query copy tag") {
-		options = "PER_THREAD_OUTPUT, OVERWRITE, ROW_GROUP_SIZE 2048, FILE_SIZE_BYTES '1MB'";
+	SECTION("Default names") {
+		options = "PER_THREAD_OUTPUT";
 	}
-	SECTION("Custom FILENAME_PATTERN cleaned via reported paths") {
-		options = "PER_THREAD_OUTPUT, OVERWRITE, FILENAME_PATTERN 'part_{uuid}', ROW_GROUP_SIZE 2048, "
-		          "FILE_SIZE_BYTES '1MB'";
+	SECTION("Names of the user") {
+		options = "PER_THREAD_OUTPUT, FILENAME_PATTERN 'part_{uuid}'";
+	}
+	SECTION("Partitions") {
+		options = "PARTITION_BY (p)";
 	}
 	const auto copy =
-	    fixture.CopyTo(options, "SELECT x.i, y.s FROM source x JOIN source y USING (p) JOIN source z USING (p)");
+	    fixture.CopyTo(options + ", OVERWRITE, ROW_GROUP_SIZE 2048",
+	                   "SELECT x.i, y.p, y.s FROM source x JOIN source y USING (p) JOIN source z USING (p)");
 	Run(connection, "SET duckskein_execution = 'force'");
 	BackgroundQuery running(connection, copy);
-	while (running.IsRunning() && fixture.Files(fixture.Target()).size() < 7) {
+	while (running.IsRunning() && fixture.Files(fixture.Target()).size() < 5) {
 		std::this_thread::yield();
 	}
-	// Stopping Worker 1 aborts its query without STOP_QUERY cleanup, mimicking SIGKILL.
+	// It ends its part of the query as if its process had died, and does not delete anything.
 	Connection remote(fixture.cluster.Instance(1));
 	Run(remote, "CALL duckskein_stop_worker()");
 	REQUIRE_THAT(running.WaitForError(), Catch::Matchers::Contains("WORKER_LOST"));
-	while (GetText(observer, "SELECT sum(active_queries) FROM duckskein_workers()") != "0") {
+	vector<string> left;
+	for (const auto &entry : std::filesystem::directory_iterator(fixture.Target())) {
+		left.push_back(entry.path().string());
 	}
-	// Every partial file created by the lost Worker must be gone, while old.parquet remains intact.
-	REQUIRE(fixture.Files(fixture.Target()) == vector<string> {old_file});
+	REQUIRE(left == vector<string> {old_file});
 }
 
 TEST_CASE("The key of an encrypted COPY stays on the Coordinator (DSK-WRITE-019)", "[copy]") {

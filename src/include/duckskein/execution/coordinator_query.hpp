@@ -41,12 +41,11 @@ public:
 	// Adds the keys that a participant has for a runtime filter. The filter goes to the Workers when it is complete.
 	void AddFilterKeys(idx_t participant, RuntimeFilterMessage contribution);
 
-	// Makes the Workers and Coordinator delete the files that a COPY has written when the query ends.
-	void DiscardFiles(string directory, string file_tag) {
+	// Has the files deleted that a COPY has written to the directory, when the query ends.
+	void DiscardFiles(string directory) {
 		std::lock_guard<std::mutex> guard(lock);
 		discard_files = true;
-		copy_directory_path = std::move(directory);
-		copy_file_tag = std::move(file_tag);
+		copy_directory = std::move(directory);
 	}
 
 	// Describes the stages that the rows of an exchange went through, once the last row has arrived.
@@ -75,8 +74,9 @@ private:
 	bool HasFinished(uint32_t stage) const;
 	void SendToWorkers(const vector<idx_t> &participants, MessageType type,
 	                   const shared_ptr<const MemoryStream> &payload = nullptr);
+	bool HasStopped(idx_t worker);
 	void SetStopped(idx_t worker);
-	void Fail(const ErrorData &error, optional_idx worker = optional_idx());
+	void Fail(const ErrorData &error);
 
 	const shared_ptr<const DistributedPlan> plan;
 	const string query_id;
@@ -110,8 +110,7 @@ private:
 	bool failed = false;
 	bool stopping = false;
 	bool discard_files = false;
-	string copy_directory_path;
-	string copy_file_tag;
+	string copy_directory;
 	vector<string> created_files;
 
 	vector<std::thread> threads;
@@ -130,7 +129,7 @@ public:
 
 	// Prepares the directory that the Workers copy to. Unless the COPY is committed, the end of the statement deletes
 	// what the statement has written, and the files that it would have replaced stay.
-	void BeginCopy(ClientContext &context, const string &directory, CopyOverwriteMode overwrite_mode, string file_tag);
+	void BeginCopy(ClientContext &context, const string &directory, CopyOverwriteMode overwrite_mode);
 	void CommitCopy(ClientContext &context);
 
 	void StatementEnd(ClientContext &context) override;
@@ -139,9 +138,8 @@ private:
 	std::mutex lock;
 	shared_ptr<CoordinatorQuery> query;
 	// Until the COPY is committed
-	unique_ptr<CopyOutputLifecycle> copy_directory;
-	string copy_directory_path;
-	string copy_file_tag;
+	unique_ptr<CopyOutputLifecycle> copy_output;
+	string copy_directory;
 	vector<string> replaced_files;
 };
 

@@ -29,6 +29,7 @@ enum class DuckSkeinErrorClass : uint8_t {
 
 // Returns the DuckDB error that fits the class. `sub_code` tells apart the reasons within a class, and may be empty.
 ErrorData MakeDuckSkeinError(DuckSkeinErrorClass error_class, const string &sub_code, const string &detail);
+bool IsDuckSkeinError(const ErrorData &error, DuckSkeinErrorClass error_class);
 [[noreturn]] void ThrowDuckSkeinError(DuckSkeinErrorClass error_class, const string &sub_code, const string &detail);
 
 } // namespace duckskein

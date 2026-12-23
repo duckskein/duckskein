@@ -3,7 +3,9 @@
 
 #include "duckdb/main/query_result_stream.hpp"
 #include "duckdb/main/valid_checker.hpp"
+#include "duckskein/cluster/cluster_manager.hpp"
 #include "duckskein/common/core_build.hpp"
+#include "duckskein/common/error.hpp"
 #include "duckskein/execution/query_messages.hpp"
 #include "duckskein/execution/worker_server.hpp"
 #include "duckskein/network/tcp_transport.hpp"
@@ -112,6 +114,58 @@ public:
 private:
 	unique_ptr<TcpStream> stream;
 	Frame frame;
+};
+
+// Replies like a Worker, but fails every query because it has lost another Worker.
+class WorkerWithLostPeer {
+public:
+	WorkerWithLostPeer() : listener(Endpoint::Parse("127.0.0.1:0"), TransportSettings()) {
+		thread = std::thread([this]() {
+			while (const auto stream = listener.Accept()) {
+				try {
+					Serve(*stream);
+				} catch (const std::exception &) {
+					// The other side has reset the connection.
+				}
+			}
+		});
+	}
+	~WorkerWithLostPeer() {
+		listener.Stop();
+		thread.join();
+	}
+
+	string Endpoint() const {
+		return listener.BoundEndpoint().ToString();
+	}
+
+private:
+	static void Serve(TcpStream &stream) {
+		Frame frame;
+		while (stream.ReadFrame(Allocator::DefaultAllocator(), frame, Link::DEFAULT_TIMEOUT_MS)) {
+			switch (static_cast<MessageType>(frame.type)) {
+			case MessageType::HELLO: {
+				HelloReply reply;
+				reply.build_id = LocalBuildId();
+				WriteMessage(stream, MessageType::HELLO_REPLY, reply);
+				break;
+			}
+			case MessageType::START_QUERY:
+				WriteMessage(stream, MessageType::QUERY_FAILED,
+				             QueryFailedMessage {MakeDuckSkeinError(DuckSkeinErrorClass::WORKER_LOST, "", "a peer")});
+				break;
+			case MessageType::STOP_QUERY:
+				stream.WriteFrame(static_cast<uint16_t>(MessageType::QUERY_STOPPED), nullptr, 0,
+				                  Link::DEFAULT_TIMEOUT_MS);
+				break;
+			default:
+				break;
+			}
+		}
+	}
+
+	TcpListener listener;
+	std::thread thread;
 };
 
 string GetError(Connection &connection, const string &sql) {
@@ -658,22 +712,46 @@ TEST_CASE("WorkerServer enforces its connection cap and handshake deadline (DSK-
 	REQUIRE(valid.WaitFor(MessageType::HELLO_REPLY));
 }
 
-TEST_CASE("Stopping a Worker invalidates cached health immediately (DSK-CLUSTER-005)", "[workers]") {
+TEST_CASE("Only the Worker that is lost is left out of the next queries (DSK-CLUSTER-011, DSK-FAIL-008)", "[workers]") {
 	WorkerFixture fixture;
-	// Warm the health cache on the Coordinator.
+	auto &coordinator = fixture.cluster.Coordinator();
+	const auto manager = ClusterManager::Get(*fixture.cluster.Instance(0).instance);
+	const auto available_workers = [&]() {
+		return manager->FindAvailableWorkers(manager->GetCluster(""));
+	};
 	fixture.CheckCluster();
+	const auto all_workers = available_workers();
+	REQUIRE(all_workers.size() == 3);
 
-	SECTION("Stopping the Coordinator's own Worker takes effect on the very next query") {
-		REQUIRE(GetText(fixture.cluster.Coordinator(), "CALL duckskein_stop_worker()") == "true");
-		// Do not call duckskein_workers() or wait for AVAILABLE_FOR to expire.
+	SECTION("The own Worker of the Coordinator has stopped") {
+		REQUIRE(GetText(coordinator, "CALL duckskein_stop_worker()") == "true");
 		fixture.CheckCluster();
+		REQUIRE(available_workers() == vector<string> {all_workers[1], all_workers[2]});
 	}
-	SECTION("Losing a remote Worker evicts it immediately after the first failed attempt") {
+	SECTION("Another Worker has stopped before a query") {
 		Connection remote(fixture.cluster.Instance(1));
 		REQUIRE(GetText(remote, "CALL duckskein_stop_worker()") == "true");
-		// First query against stale cache fails with WORKER_UNAVAILABLE and marks the Worker unavailable immediately.
+		// The last reply of the Worker still counts, so that one query fails.
 		REQUIRE_THAT(fixture.cluster.FailDistributed("SELECT sum(i) FROM source"), Contains("WORKER_UNAVAILABLE"));
-		// The immediately following query succeeds on the remaining 2 Workers without waiting 2 seconds.
+		REQUIRE(available_workers() == vector<string> {all_workers[0], all_workers[2]});
+		fixture.CheckCluster();
+	}
+	SECTION("Another Worker stops during a query") {
+		Connection client(fixture.cluster.Instance(0));
+		auto result = fixture.StartEndlessQuery(client);
+		Connection remote(fixture.cluster.Instance(1));
+		REQUIRE(GetText(remote, "CALL duckskein_stop_worker()") == "true");
+		REQUIRE_THAT(DrainResult(*result), Contains("WORKER_LOST"));
+		result.reset();
+		REQUIRE(available_workers() == vector<string> {all_workers[0], all_workers[2]});
+		fixture.CheckCluster();
+	}
+	SECTION("A Worker reports that it has lost another one") {
+		WorkerWithLostPeer reporter;
+		Run(coordinator, "CALL duckskein_add_worker('test', '" + reporter.Endpoint() + "')");
+		REQUIRE_THAT(fixture.cluster.FailDistributed("SELECT sum(i) FROM source"), Contains("WORKER_LOST: a peer"));
+		REQUIRE(available_workers().size() == 4);
+		Run(coordinator, "CALL duckskein_remove_worker('test', '" + reporter.Endpoint() + "')");
 		fixture.CheckCluster();
 	}
 }

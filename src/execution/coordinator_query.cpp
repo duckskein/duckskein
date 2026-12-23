@@ -13,6 +13,7 @@
 #include "duckskein/common/error.hpp"
 #include "duckskein/common/settings.hpp"
 #include "duckskein/exchange/spool.hpp"
+#include "duckskein/execution/distributed_copy.hpp"
 #include "duckskein/execution/worker_connection.hpp"
 
 #include <algorithm>
@@ -53,7 +54,7 @@ idx_t Sum(const vector<idx_t> &rows) {
 	return std::accumulate(rows.begin(), rows.end(), idx_t(0));
 }
 
-// Lists the files that a COPY with OVERWRITE replaces or a failed COPY left behind.
+// Lists the files that a COPY with OVERWRITE replaces.
 vector<string> ListAllFiles(FileSystem &fs, const string &directory) {
 	vector<string> files;
 	vector<string> directories {directory};
@@ -65,78 +66,6 @@ vector<string> ListAllFiles(FileSystem &fs, const string &directory) {
 		});
 	}
 	return files;
-}
-
-bool IsWorkerFailure(const ErrorData &error) {
-	return error.Type() == ExceptionType::CONNECTION ||
-	       StringUtil::Contains(error.RawMessage(), "DuckSkein WORKER_UNAVAILABLE") ||
-	       StringUtil::Contains(error.RawMessage(), "DuckSkein WORKER_LOST");
-}
-
-bool IsPathWithinDirectory(const string &path, const string &directory) {
-	if (directory.empty()) {
-		return false;
-	}
-	auto base = directory;
-	while (base.size() > 1 && base.back() == '/') {
-		base.pop_back();
-	}
-	const auto prefix = base.back() == '/' ? base : base + "/";
-	if (!StringUtil::StartsWith(path, prefix)) {
-		return false;
-	}
-	return !StringUtil::Contains(path, "/../") && !StringUtil::EndsWith(path, "/..");
-}
-
-// Removes files that an aborted COPY created (including those left by a killed Worker) and any empty partition
-// directories beneath `copy_directory`.
-void DeleteOrphanedCopyFiles(FileSystem &fs, const string &copy_directory, const string &file_tag,
-                             const vector<string> &reported_files) {
-	if (copy_directory.empty()) {
-		return;
-	}
-	const auto ignore_errors = [](const std::function<void()> &fn) {
-		try {
-			fn();
-		} catch (const std::exception &) {
-		}
-	};
-	std::set<string> files;
-	for (const auto &path : reported_files) {
-		if (IsPathWithinDirectory(path, copy_directory)) {
-			files.insert(path);
-		}
-	}
-	if (!file_tag.empty()) {
-		ignore_errors([&]() {
-			if (!fs.DirectoryExists(copy_directory)) {
-				return;
-			}
-			for (const auto &path : ListAllFiles(fs, copy_directory)) {
-				if (StringUtil::Contains(StringUtil::GetFileName(path), file_tag)) {
-					files.insert(path);
-				}
-			}
-		});
-	}
-	std::set<string, std::greater<string>> directories;
-	for (const auto &file : files) {
-		ignore_errors([&]() { fs.TryRemoveFile(file); });
-		if (FileSystem::IsRemoteFile(file)) {
-			continue;
-		}
-		for (auto directory = StringUtil::GetFilePath(file); IsPathWithinDirectory(directory, copy_directory);) {
-			directories.insert(directory);
-			auto parent = StringUtil::GetFilePath(directory);
-			if (parent == directory) {
-				break;
-			}
-			directory = std::move(parent);
-		}
-	}
-	for (const auto &directory : directories) {
-		ignore_errors([&]() { fs.RemoveDirectoryExtended(directory, {RemoveDirectoryMode::SINGLE}); });
-	}
 }
 
 } // namespace
@@ -176,6 +105,8 @@ CoordinatorQuery::~CoordinatorQuery() {
 		changed.wait_for(guard, std::chrono::milliseconds(STOP_TIMEOUT_MS), [this]() {
 			return std::find(stopped_workers.begin(), stopped_workers.end(), false) == stopped_workers.end();
 		});
+		// Whoever has not replied by now is busy, not lost.
+		std::fill(stopped_workers.begin(), stopped_workers.end(), true);
 	}
 	for (idx_t worker = 0; worker < plan->workers.size(); worker++) {
 		exchanges.GetLink(worker).Close();
@@ -184,9 +115,8 @@ CoordinatorQuery::~CoordinatorQuery() {
 		thread.join();
 	}
 	if (discard_files) {
-		// Clean up any partial files reported by Workers or matching this COPY's unique tag, including files left
-		// behind by a Worker that died before receiving STOP_QUERY.
-		DeleteOrphanedCopyFiles(fs, copy_directory_path, copy_file_tag, created_files);
+		// Workers have deleted their files, except for those that are lost.
+		DeleteCopiedFiles(fs, copy_directory, created_files);
 	}
 	if (!spool_directory.empty()) {
 		try {
@@ -224,17 +154,29 @@ StartQueryMessage CoordinatorQuery::CreateStartMessage(idx_t worker) const {
 
 void CoordinatorQuery::ServeWorker(idx_t worker) {
 	const auto &endpoint = plan->workers[worker];
+	ErrorData error;
 	try {
 		auto connection =
 		    ConnectToWorker(endpoint, settings, MessageType::START_QUERY, *EncodeMessage(CreateStartMessage(worker)));
-		Fail(RunWorkerLink(
-		         exchanges.GetLink(worker), std::move(connection), endpoint,
-		         [&](MessageType type, AllocatedData payload) { HandleMessage(worker, type, std::move(payload)); }),
-		     worker);
+		error = RunWorkerLink(
+		    exchanges.GetLink(worker), std::move(connection), endpoint,
+		    [&](MessageType type, AllocatedData payload) { HandleMessage(worker, type, std::move(payload)); });
 	} catch (const std::exception &ex) {
-		Fail(ErrorData(ex), worker);
+		error = ErrorData(ex);
+	}
+	Fail(error);
+	const bool unreachable = IsDuckSkeinError(error, DuckSkeinErrorClass::WORKER_LOST) ||
+	                         IsDuckSkeinError(error, DuckSkeinErrorClass::WORKER_UNAVAILABLE);
+	if (unreachable && !HasStopped(worker)) {
+		// Only this node's own connection counts. That another Worker has lost this one says nothing about either.
+		ClusterManager::Get(db)->MarkUnavailable(endpoint);
 	}
 	SetStopped(worker);
+}
+
+bool CoordinatorQuery::HasStopped(idx_t worker) {
+	std::lock_guard<std::mutex> guard(lock);
+	return stopped_workers[worker];
 }
 
 void CoordinatorQuery::SetStopped(idx_t worker) {
@@ -245,25 +187,14 @@ void CoordinatorQuery::SetStopped(idx_t worker) {
 	changed.notify_all();
 }
 
-void CoordinatorQuery::Fail(const ErrorData &error, optional_idx worker) {
-	bool notify_unavailable = false;
-	bool first_failure = false;
+void CoordinatorQuery::Fail(const ErrorData &error) {
 	{
 		std::lock_guard<std::mutex> guard(lock);
-		if (!stopping && worker.IsValid() && IsWorkerFailure(error)) {
-			notify_unavailable = true;
-		}
 		// Whatever comes later is a consequence of the first error, or of the end of the query.
-		if (!failed && !stopping) {
-			failed = true;
-			first_failure = true;
+		if (failed || stopping) {
+			return;
 		}
-	}
-	if (notify_unavailable) {
-		ClusterManager::Get(db)->MarkUnavailable(plan->workers[worker.GetIndex()]);
-	}
-	if (!first_failure) {
-		return;
+		failed = true;
 	}
 	exchanges.Fail(error);
 	changed.notify_all();
@@ -288,7 +219,7 @@ void CoordinatorQuery::HandleMessage(idx_t worker, MessageType type, AllocatedDa
 		AddStatistics(DecodeMessage<StageFinishedMessage>(payload));
 		break;
 	case MessageType::QUERY_FAILED:
-		Fail(DecodeMessage<QueryFailedMessage>(payload).error, worker);
+		Fail(DecodeMessage<QueryFailedMessage>(payload).error);
 		break;
 	case MessageType::QUERY_STOPPED:
 		SetStopped(worker);
@@ -444,35 +375,24 @@ InsertionOrderPreservingMap<string> CoordinatorState::DescribeStages(uint32_t ex
 	return running ? running->DescribeStages(exchange) : InsertionOrderPreservingMap<string>();
 }
 
-void CoordinatorState::BeginCopy(ClientContext &context, const string &directory, CopyOverwriteMode overwrite_mode,
-                                 string file_tag) {
+void CoordinatorState::BeginCopy(ClientContext &context, const string &directory, CopyOverwriteMode overwrite_mode) {
 	auto &fs = FileSystem::GetFileSystem(context);
-	auto resolved_directory = directory;
-	if (!FileSystem::IsRemoteFile(resolved_directory) && Path::FromString(resolved_directory).IsLocal()) {
-		LocalFileSystem local_fs;
-		resolved_directory = local_fs.MakePathAbsolute(resolved_directory, ClientData::Get(context).file_opener);
-	}
 	replaced_files.clear();
-	copy_directory_path = resolved_directory;
-	copy_file_tag = std::move(file_tag);
-	if (overwrite_mode == CopyOverwriteMode::COPY_OVERWRITE && fs.DirectoryExists(resolved_directory)) {
+	if (overwrite_mode == CopyOverwriteMode::COPY_OVERWRITE && fs.DirectoryExists(directory)) {
 		// The names that Workers give to files are new, so the old files can stay until the new ones are complete.
 		// Concurrent OVERWRITE statements targeting the same directory are not serialized.
-		replaced_files = ListAllFiles(fs, resolved_directory);
+		replaced_files = ListAllFiles(fs, directory);
 		overwrite_mode = CopyOverwriteMode::COPY_APPEND;
 	}
-	copy_directory = make_uniq<CopyOutputLifecycle>(context);
-	PhysicalCopyToFile::PrepareOutputDirectory(context, resolved_directory, overwrite_mode, *copy_directory);
+	copy_directory = directory;
+	copy_output = make_uniq<CopyOutputLifecycle>(context);
+	PhysicalCopyToFile::PrepareOutputDirectory(context, directory, overwrite_mode, *copy_output);
 }
 
 void CoordinatorState::CommitCopy(ClientContext &context) {
-	copy_directory->MarkSuccessful();
-	copy_directory.reset();
-	copy_directory_path.clear();
-	copy_file_tag.clear();
-	auto to_remove = std::move(replaced_files);
-	replaced_files.clear();
-	FileSystem::GetFileSystem(context).RemoveFiles(to_remove);
+	copy_output->MarkSuccessful();
+	copy_output.reset();
+	FileSystem::GetFileSystem(context).RemoveFiles(replaced_files);
 }
 
 void CoordinatorState::StatementEnd(ClientContext &) {
@@ -482,16 +402,12 @@ void CoordinatorState::StatementEnd(ClientContext &) {
 		ended = std::move(query);
 		query = nullptr;
 	}
-	if (ended && copy_directory) {
-		ended->DiscardFiles(copy_directory_path, copy_file_tag);
+	if (ended && copy_output) {
+		ended->DiscardFiles(copy_directory);
 	}
-	// The Workers delete their files and the Coordinator sweeps any files from killed Workers before the directory
-	// goes.
+	// The files are deleted before the directory goes.
 	ended.reset();
-	copy_directory.reset();
-	copy_directory_path.clear();
-	copy_file_tag.clear();
-	replaced_files.clear();
+	copy_output.reset();
 }
 
 } // namespace duckskein

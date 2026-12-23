@@ -104,7 +104,7 @@ struct StopQueryMessage {
 };
 
 struct FileCreatedMessage {
-	// Path that a Worker is about to create for a distributed COPY, so the Coordinator can clean it up on Worker crash.
+	// A file that a COPY is about to create
 	string path;
 
 	void Serialize(Serializer &serializer) const;

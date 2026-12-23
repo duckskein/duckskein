@@ -18,11 +18,10 @@
 #include "duckskein/common/error.hpp"
 #include "duckskein/exchange/exchange_sink.hpp"
 #include "duckskein/exchange/join_key_tap.hpp"
+#include "duckskein/execution/distributed_copy.hpp"
 #include "duckskein/execution/worker_connection.hpp"
 #include "duckskein/planning/plan_operators.hpp"
 #include "duckskein/planning/scan_files.hpp"
-
-#include <set>
 
 namespace duckdb {
 namespace duckskein {
@@ -190,7 +189,8 @@ void WorkerQuery::HandleCoordinatorMessage(MessageType type, AllocatedData paylo
 	case MessageType::STOP_QUERY:
 		Stop();
 		if (DecodeMessage<StopQueryMessage>(payload).discard_files) {
-			DeleteWrittenFiles();
+			// If the connection breaks instead, the statement may have succeeded.
+			DeleteCopiedFiles(FileSystem::GetFileSystem(db), copy_directory, written_files);
 		}
 		exchanges.GetLink(Coordinator()).Send(MessageType::QUERY_STOPPED);
 		break;
@@ -286,33 +286,6 @@ void WorkerQuery::Stop() {
 	stopped = true;
 }
 
-// Only done when the Coordinator asks for it. If the connection to it breaks instead, the statement may have succeeded.
-void WorkerQuery::DeleteWrittenFiles() {
-	auto &fs = FileSystem::GetFileSystem(db);
-	// The statement has failed already, so whatever cannot be deleted stays.
-	const auto ignore_errors = [](const std::function<void()> &remove) {
-		try {
-			remove();
-		} catch (const std::exception &) {
-		}
-	};
-	// the directories of partitions, each one before its parent
-	std::set<string, std::greater<string>> directories;
-	for (const auto &file : written_files) {
-		ignore_errors([&]() { fs.TryRemoveFile(file); });
-		if (FileSystem::IsRemoteFile(file)) {
-			continue;
-		}
-		for (auto directory = StringUtil::GetFilePath(file); directory.size() > copy_directory.size();
-		     directory = StringUtil::GetFilePath(directory)) {
-			directories.insert(directory);
-		}
-	}
-	for (const auto &directory : directories) {
-		ignore_errors([&]() { fs.RemoveDirectoryExtended(directory, {RemoveDirectoryMode::SINGLE}); });
-	}
-}
-
 void WorkerQuery::RunStage(const StageTask &task) {
 	try {
 		auto connection = Connection::CreateInternal(db);
@@ -389,6 +362,7 @@ PhysicalOperator &WorkerQuery::RestorePlan(ClientContext &context, const StageTa
 				std::lock_guard<std::mutex> guard(lock);
 				written_files.push_back(path);
 			}
+			// Should this process die, the Coordinator deletes the file.
 			exchanges.GetLink(Coordinator()).Send(MessageType::FILE_CREATED, EncodeMessage(FileCreatedMessage {path}));
 		});
 	}

@@ -54,7 +54,6 @@ private:
 	void ConnectToWorkers();
 	void Stop();
 	void ReportError(const ErrorData &error);
-	void DeleteWrittenFiles();
 
 	void RunStage(const StageTask &task);
 	void ExecuteStage(ClientContext &context, const StageTask &task);

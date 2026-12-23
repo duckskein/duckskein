@@ -2,7 +2,6 @@
 
 #include "duckdb/common/local_file_system.hpp"
 #include "duckdb/common/multi_file/multi_file_states.hpp"
-#include "duckdb/common/types/uuid.hpp"
 #include "duckdb/execution/operator/aggregate/physical_hash_aggregate.hpp"
 #include "duckdb/execution/operator/aggregate/physical_limited_distinct.hpp"
 #include "duckdb/execution/operator/aggregate/physical_partitioned_aggregate.hpp"
@@ -722,18 +721,16 @@ Fragment Fragmenter::PlaceCopy(PhysicalCopyToFile &copy) {
 	if (child.distribution != Distribution::PARTITIONED || !is_shared || !CanSplitCopy(copy)) {
 		return PlaceOnOne(copy, {child}, false);
 	}
-	string file_tag;
-	if (!copy.filename_pattern.HasUUID()) {
-		file_tag = UUID::ToString(UUID::GenerateRandomUUID());
-		FilenamePattern unique_names;
-		unique_names.SetFilenamePattern("data_" + file_tag + "_{uuid}");
-		changes.Set(copy.filename_pattern, std::move(unique_names));
-	}
-	auto &result = physical_plan.Make<DistributedCopy>(copy, std::move(file_tag));
 	Attach(copy.children[0], child);
 	LocalFileSystem local_fs;
 	if (!FileSystem::IsRemoteFile(copy.file_path)) {
 		changes.Set(copy.file_path, local_fs.MakePathAbsolute(copy.file_path, ClientData::Get(context).file_opener));
+	}
+	auto &result = physical_plan.Make<DistributedCopy>(copy);
+	if (!copy.filename_pattern.HasUUID()) {
+		FilenamePattern unique_names;
+		unique_names.SetFilenamePattern("data_{uuid}");
+		changes.Set(copy.filename_pattern, std::move(unique_names));
 	}
 	// The Coordinator has checked the directory, and other Workers may already have written to it.
 	changes.Set(copy.overwrite_mode, CopyOverwriteMode::COPY_OVERWRITE_OR_IGNORE);
