@@ -20,9 +20,6 @@ struct ExchangeSourceGlobalState : public GlobalTableFunctionState {
 	ExchangeSourceGlobalState(OpenExchange exchange_p, idx_t threads)
 	    : exchange(std::move(exchange_p)), max_threads(threads) {
 	}
-	~ExchangeSourceGlobalState() override {
-		exchange.input->Close();
-	}
 	idx_t MaxThreads() const override {
 		return max_threads;
 	}
@@ -32,6 +29,16 @@ struct ExchangeSourceGlobalState : public GlobalTableFunctionState {
 };
 
 struct ExchangeSourceLocalState : public LocalTableFunctionState {
+	explicit ExchangeSourceLocalState(shared_ptr<ExchangeInput> input_p) : input(std::move(input_p)) {
+	}
+	// A thread of DuckDB only ends when there are no rows any more, or when nobody needs those that are left, for
+	// example because the other side of a join is empty. The state of the scan would live until the end of the stage.
+	// Until then, the producers would wait for credit, and could not send rows to the other consumers either.
+	~ExchangeSourceLocalState() override {
+		input->Close();
+	}
+
+	const shared_ptr<ExchangeInput> input;
 	// Of the rows that were read last
 	idx_t batch_index = 0;
 	SpoolInput::Position spool_position;
@@ -54,8 +61,8 @@ unique_ptr<GlobalTableFunctionState> InitExchangeSource(ClientContext &context, 
 }
 
 unique_ptr<LocalTableFunctionState> InitExchangeSourceThread(ExecutionContext &, TableFunctionInitInput &,
-                                                             GlobalTableFunctionState *) {
-	return make_uniq<ExchangeSourceLocalState>();
+                                                             GlobalTableFunctionState *global) {
+	return make_uniq<ExchangeSourceLocalState>(global->Cast<ExchangeSourceGlobalState>().exchange.input);
 }
 
 void ScanExchange(ClientContext &context, TableFunctionInput &data, DataChunk &output) {
@@ -67,7 +74,7 @@ void ScanExchange(ClientContext &context, TableFunctionInput &data, DataChunk &o
 	if (!data.interrupt_state) {
 		throw InternalException("an exchange source has to wait for rows without a callback");
 	}
-	const auto result = global.exchange.input->Pop(rows, *data.interrupt_state);
+	const auto result = local.input->Pop(rows, *data.interrupt_state);
 	if (result == ExchangePopResult::BLOCKED) {
 		data.async_result = AsyncResultType::BLOCKED;
 		return;

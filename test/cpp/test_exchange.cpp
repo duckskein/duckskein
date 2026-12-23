@@ -136,6 +136,31 @@ TEST_CASE("An exchange input gives out rows as they arrive", "[exchange]") {
 	REQUIRE(input.Pop(rows, consumer.state) == ExchangePopResult::FINISHED);
 }
 
+TEST_CASE("Every message wakes one consumer (DSK-EXCHANGE-001)", "[exchange]") {
+	vector<ProducerLog> log(2);
+	auto input = MakeInput(log, /*ordered=*/false);
+	vector<WaitingTask> consumers(3);
+	ExchangeRows rows;
+	for (auto &consumer : consumers) {
+		REQUIRE(input.Pop(rows, consumer.state) == ExchangePopResult::BLOCKED);
+	}
+	const auto count_woken = [&]() {
+		return std::count_if(consumers.begin(), consumers.end(),
+		                     [](const WaitingTask &consumer) { return consumer.Woken(); });
+	};
+	input.Push(0, RowsOf(1));
+	REQUIRE(count_woken() == 1);
+	input.Push(1, RowsOf(2));
+	REQUIRE(count_woken() == 2);
+	SECTION("The end of one producer wakes the others") {
+		input.Finish(0);
+	}
+	SECTION("If one of them needs no more rows, nobody has to wait") {
+		input.Close();
+	}
+	REQUIRE(count_woken() == 3);
+}
+
 TEST_CASE("An ordered exchange input gives out the rows of one producer after the other", "[exchange]") {
 	vector<ProducerLog> log(3);
 	auto input = MakeInput(log, /*ordered=*/true);

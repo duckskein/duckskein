@@ -326,6 +326,30 @@ TEST_CASE("Stages stop when nobody needs their rows (DSK-EXCHANGE-019)", "[queri
 	REQUIRE(GetText(fixture.cluster.Coordinator(), "SELECT sum(active_queries) FROM duckskein_workers()") == "0");
 }
 
+TEST_CASE("Queries end although a Worker needs no rows of one of its inputs (DSK-EXCHANGE-006)", "[queries]") {
+	TestTables tables;
+	// Each Worker has more rows of `a` and `b` for each other one than there is credit for. All rows of `c` have the
+	// same key, so only one Worker needs rows of `a`. Until it has all of them, it does not read `b`, and nobody gets
+	// all of `b`. So the stages of the others do not end, although they are done with `a`.
+	tables.Create("a", 30000, "i AS k, i % 1000 AS n, repeat('a', 1000) || i AS s");
+	tables.Create("b", 60000, "i AS k, repeat('b', 500) || i AS s");
+	tables.Create("c", 20000, "7::BIGINT AS k, i AS n, repeat('c', 100) || i AS s");
+	auto &coordinator = tables.Cluster().Coordinator();
+	Run(coordinator, "SET duckskein_exchange_credit_bytes = 1048576");
+	// The last condition only makes `c` too wide for copies.
+	const string inner =
+	    "(SELECT a.k, a.s FROM a JOIN c ON a.k = c.k AND a.n = c.n % 1000 AND length(a.s) <> length(c.s)) j USING (k)";
+	const string query = GENERATE_COPY("SELECT count(*), max(b.s), max(j.s) FROM b LEFT JOIN " + inner,
+	                                   "SELECT count(*), max(b.s), max(j.s) FROM b FULL JOIN " + inner,
+	                                   "SELECT count(*), max(b.s) FROM b ANTI JOIN " + inner);
+	INFO(GetPlan(*tables.Cluster().RunDistributed("EXPLAIN " + query)));
+	{
+		BackgroundQuery running(coordinator, query);
+		REQUIRE(running.EndsWithin(std::chrono::seconds(60)));
+	}
+	tables.Cluster().Compare(query);
+}
+
 TEST_CASE("Statements that change the database read files on the Workers (DSK-WRITE-001)", "[queries]") {
 	QueryFixture fixture;
 	auto &cluster = fixture.cluster;

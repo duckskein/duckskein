@@ -16,7 +16,14 @@ void ExchangeInput::Push(idx_t producer, ExchangeRows rows) {
 		return;
 	}
 	producers[producer].queue.push_back(std::move(rows));
-	WakeConsumers(guard);
+	if (blocked_consumers.empty()) {
+		return;
+	}
+	// The others would find nothing. If this one ends without reading, it closes the input.
+	const auto consumer = std::move(blocked_consumers.back());
+	blocked_consumers.pop_back();
+	guard.unlock();
+	consumer.Callback();
 }
 
 void ExchangeInput::Finish(idx_t producer) {
@@ -37,7 +44,6 @@ void ExchangeInput::Fail(ErrorData error_p) {
 	WakeConsumers(guard);
 }
 
-// Wakes all of them, also for one batch of rows: a consumer may end without reading, for example below a LIMIT.
 void ExchangeInput::WakeConsumers(std::unique_lock<std::mutex> &guard) {
 	vector<InterruptState> waiting;
 	waiting.swap(blocked_consumers);
