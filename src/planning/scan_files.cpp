@@ -1,6 +1,7 @@
 #include "duckskein/planning/scan_files.hpp"
 
 #include "duckskein/common/error.hpp"
+#include "duckskein/planning/plan_operators.hpp"
 
 #include "duckdb/common/file_opener.hpp"
 #include "duckdb/common/file_system.hpp"
@@ -97,8 +98,16 @@ void EstimateRowsByFileSize(const LogicalGet &scan) {
 		return;
 	}
 	const auto opened_rows = static_cast<double>(reader->GetCardinality().GetIndex());
-	const auto rows_per_file =
-	    opened_rows * bytes / static_cast<double>(opened_bytes) / static_cast<double>(files.size());
+	double row_bytes = 0;
+	if (opened_rows > 0) {
+		row_bytes = static_cast<double>(opened_bytes) / opened_rows;
+	} else {
+		// An empty file says nothing about the others.
+		for (const auto &type : bind_data.types) {
+			row_bytes += EstimateValueBytes(type);
+		}
+	}
+	const auto rows_per_file = bytes / row_bytes / static_cast<double>(files.size());
 	bind_data.bind_data->Cast<TableFunctionMultiFileData>().cardinality = static_cast<idx_t>(std::round(rows_per_file));
 }
 

@@ -265,6 +265,26 @@ TEST_CASE("Scans are split into contiguous parts of about equal size (DSK-SOURCE
 	}
 }
 
+namespace {
+
+idx_t EstimateRowsPerFile(ScanFixture &fixture, const string &files) {
+	const auto plan = fixture.con.ExtractPlan("FROM read_parquet(" + files + ")");
+	idx_t rows = 0;
+	fixture.con.context->RunFunctionInTransaction([&]() {
+		reference<LogicalOperator> op = *plan;
+		while (op.get().type != LogicalOperatorType::LOGICAL_GET) {
+			op = *op.get().children[0];
+		}
+		auto &get = op.get().Cast<LogicalGet>();
+		EstimateRowsByFileSize(get);
+		const auto &scan = get.bind_data->Cast<MultiFileBindData>();
+		rows = scan.bind_data->Cast<TableFunctionMultiFileData>().cardinality.GetIndex();
+	});
+	return rows;
+}
+
+} // namespace
+
 TEST_CASE("The rows of files with the same size are estimated exactly (DSK-OPT-004)", "[duckskein][provider]") {
 	ScanFixture fixture;
 	for (idx_t rows = 1; rows <= 50; rows++) {
@@ -277,17 +297,22 @@ TEST_CASE("The rows of files with the same size are estimated exactly (DSK-OPT-0
 		write("b.parquet");
 		for (const string files : {"'a.parquet'", "['a.parquet', 'b.parquet']"}) {
 			INFO(rows << " rows in each of " << files);
-			const auto plan = fixture.con.ExtractPlan("FROM read_parquet(" + files + ")");
-			fixture.con.context->RunFunctionInTransaction([&]() {
-				reference<LogicalOperator> op = *plan;
-				while (op.get().type != LogicalOperatorType::LOGICAL_GET) {
-					op = *op.get().children[0];
-				}
-				auto &get = op.get().Cast<LogicalGet>();
-				EstimateRowsByFileSize(get);
-				const auto &scan = get.bind_data->Cast<MultiFileBindData>();
-				REQUIRE(scan.bind_data->Cast<TableFunctionMultiFileData>().cardinality.GetIndex() == rows);
-			});
+			REQUIRE(EstimateRowsPerFile(fixture, files) == rows);
 		}
 	}
+}
+
+TEST_CASE("An empty first file does not make a scan look empty (DSK-OPT-004)", "[duckskein][provider]") {
+	ScanFixture fixture;
+	for (const string rows : {"0", "1000000"}) {
+		REQUIRE_FALSE(fixture.con
+		                  .Query("COPY (SELECT hash(range) AS k, 'v' || range AS v FROM range(" + rows + ")) TO '" +
+		                         rows + ".parquet' (COMPRESSION uncompressed)")
+		                  ->HasError());
+	}
+	// DuckDB has only opened the first file. The estimate for one of two files is half of the rows.
+	const auto estimate = EstimateRowsPerFile(fixture, "['0.parquet', '1000000.parquet']");
+	REQUIRE(estimate > 500000 / 4);
+	REQUIRE(estimate < 500000 * 4);
+	REQUIRE(EstimateRowsPerFile(fixture, "'0.parquet'") < 1000);
 }
