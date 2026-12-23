@@ -7,6 +7,8 @@ GEN ?= ninja
 # The loadable binary resolves DuckDB symbols from the process that loads it. With its own static copy, functions and
 # types would exist twice, and plans that mix both cannot be serialized; the extension refuses to load that way.
 EXTENSION_STATIC_BUILD ?= 0
+# On Linux, executables keep their symbols to themselves by default. The shell has to share those of DuckDB.
+EXT_FLAGS += -DEXPORT_DYNAMIC_SYMBOLS=1
 # The other SQL files are parts of test/native.
 TESTS_BASE_DIRECTORY ?= test/sql/
 
