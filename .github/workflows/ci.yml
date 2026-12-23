@@ -153,8 +153,9 @@ jobs:
 
       - name: Build DuckDB without the extension, with its C++ tests
         run: |
+          # Without debug information, because the disk of the runner is too small for it.
           cmake -G Ninja -S third_party/duckdb -B build/core \
-            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DBUILD_EXTENSIONS="parquet;json;icu"
