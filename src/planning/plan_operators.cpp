@@ -11,6 +11,7 @@
 #include "duckdb/execution/operator/aggregate/physical_ungrouped_aggregate.hpp"
 #include "duckdb/execution/operator/aggregate/physical_window.hpp"
 #include "duckdb/execution/operator/filter/physical_filter.hpp"
+#include "duckdb/execution/operator/helper/physical_limit.hpp"
 #include "duckdb/execution/operator/helper/physical_streaming_limit.hpp"
 #include "duckdb/execution/operator/join/physical_blockwise_nl_join.hpp"
 #include "duckdb/execution/operator/join/physical_hash_join.hpp"
@@ -55,6 +56,10 @@ bool AnyOf(const vector<unique_ptr<Expression>> &expressions, const ExpressionPr
 bool AnyOf(const vector<BoundOrderByNode> &orders, const ExpressionPredicate &matches) {
 	return std::any_of(orders.begin(), orders.end(),
 	                   [&](const BoundOrderByNode &order) { return matches(*order.expression); });
+}
+
+bool AnyOf(const BoundLimitNode &limit, const ExpressionPredicate &matches) {
+	return limit.GetExpression() && matches(*limit.GetExpression());
 }
 
 bool AnyOf(const TableFilterSet &filters, const ExpressionPredicate &matches) {
@@ -124,6 +129,14 @@ bool AnyExpressionOf(const PhysicalOperator &op, const ExpressionPredicate &matc
 		return AnyOf(op.Cast<PhysicalTopN>().orders, matches);
 	case PhysicalOperatorType::ORDER_BY:
 		return AnyOf(op.Cast<PhysicalOrder>().orders, matches);
+	case PhysicalOperatorType::LIMIT: {
+		const auto &limit = op.Cast<PhysicalLimit>();
+		return AnyOf(limit.limit_val, matches) || AnyOf(limit.offset_val, matches);
+	}
+	case PhysicalOperatorType::STREAMING_LIMIT: {
+		const auto &limit = op.Cast<PhysicalStreamingLimit>();
+		return AnyOf(limit.limit_val, matches) || AnyOf(limit.offset_val, matches);
+	}
 	case PhysicalOperatorType::WINDOW:
 		return AnyOf(op.Cast<PhysicalWindow>().select_list, matches);
 	case PhysicalOperatorType::STREAMING_WINDOW:

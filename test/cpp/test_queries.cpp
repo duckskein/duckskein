@@ -19,12 +19,12 @@ void PlusOne(DataChunk &arguments, ExpressionState &, Vector &result) {
 	                                         [](int64_t value) { return value + 1; });
 }
 
-// Registers lambda_plus_one, which only runs in this process, as the functions of the Python client do.
 // Like the function of the shell with this name, which DuckDB itself does not have
 void EnvironmentVariable(DataChunk &arguments, ExpressionState &, Vector &result) {
 	result.Reference(arguments.data[0]);
 }
 
+// Registers lambda_plus_one, which only runs in this process, as the functions of the Python client do.
 void RegisterClientFunction(Connection &connection) {
 	scalar_function_t add = PlusOne;
 	CreateScalarFunctionInfo info(ScalarFunction(
@@ -437,6 +437,69 @@ TEST_CASE("Statements that change the database read files on the Workers (DSK-WR
 	}
 }
 
+TEST_CASE("All types of statements and files give what they give locally (DSK-COVERAGE-008)", "[queries]") {
+	QueryFixture fixture;
+	auto &connection = fixture.cluster.Coordinator();
+	const auto csv = "'" + fixture.directory.Path("copied.csv") + "'";
+	const auto json = "'" + fixture.directory.Path("copied.json") + "'";
+	const auto database = "'" + fixture.directory.Path("other.duckdb") + "'";
+	Run(connection, "COPY (SELECT i, a, s FROM fact WHERE i < 3000) TO " + csv);
+	Run(connection, "COPY (SELECT i, a, s FROM fact WHERE i < 3000) TO " + json);
+	Run(connection, "ATTACH " + database + " AS other");
+	Run(connection, "CREATE TABLE other.numbers AS SELECT range AS i FROM range(10)");
+	Run(connection, "DETACH other");
+
+	struct Case {
+		string statement;
+		// Shows what the statement has done.
+		string check;
+	};
+	for (const auto &test : vector<Case> {
+	         {"CREATE TABLE t AS SELECT * FROM fact WHERE i < 50", "FROM t"},
+	         {"CREATE VIEW v AS SELECT a, count(*) AS c FROM fact GROUP BY a", "FROM v"},
+	         {"CREATE MACRO m(x) AS TABLE SELECT count(*) FROM fact WHERE a = x", "FROM m(1)"},
+	         {"CREATE TYPE names AS ENUM (SELECT DISTINCT name FROM dim ORDER BY name)",
+	          "SELECT enum_range(NULL::names)"},
+	         {"SET VARIABLE largest = (SELECT max(i) FROM fact)", "SELECT getvariable('largest')"},
+	         {"CREATE TABLE k(i BIGINT PRIMARY KEY, s VARCHAR); INSERT INTO k SELECT i, 'old' FROM range(100) r(i); "
+	          "INSERT INTO k BY NAME SELECT s, i FROM fact WHERE i < 200 ON CONFLICT DO UPDATE SET s = excluded.s",
+	          "FROM k"},
+	         {"CREATE TABLE q AS SELECT i, a FROM fact WHERE i < 300; CREATE INDEX q_i ON q(i)", "FROM q WHERE i = 7"},
+	         {"CREATE TABLE c(i BIGINT, a BIGINT, s VARCHAR); COPY c FROM " + csv, "FROM c"},
+	         {"CREATE TABLE j(i BIGINT, a BIGINT, s VARCHAR); COPY j FROM " + json + " (FORMAT json)", "FROM j"},
+	         {"", "SUMMARIZE SELECT i FROM fact WHERE i < 10"},
+	         {"", "DESCRIBE SELECT * FROM fact"},
+	         {"", "UNPIVOT (SELECT a, sum(i) AS i, sum(b) AS b FROM fact GROUP BY a) ON i, b"},
+	         {"", "PIVOT (SELECT a, b FROM fact) ON b USING count(*) GROUP BY a"},
+	         {"", "SELECT a, count(*) FROM read_csv(" + csv + ") GROUP BY a"},
+	         {"", "SELECT a, count(*) FROM read_json(" + json + ") GROUP BY a"},
+	         {"", "SELECT count(*) FROM read_json_objects(" + json + ") JOIN fact ON (json->>'i')::BIGINT = i"},
+	         {"", "SELECT count(*) FROM read_text(" + csv + ") JOIN fact ON size > i"},
+	         {"", "SELECT count(*) FROM read_blob(" + csv + ") JOIN fact ON size > i"},
+	         {"", "SELECT count(*) FROM read_duckdb(" + database + ") JOIN fact USING (i)"},
+	         {"", "SELECT delimiter FROM sniff_csv(" + csv + ")"},
+	         {"", "SELECT count(*) FROM parquet_metadata(" + fixture.Files("fact") + ") JOIN fact ON row_group_id = i"},
+	         {"", "SELECT count(*) FROM glob(" + fixture.Files("fact") + ") JOIN fact ON length(file) = i"},
+	     }) {
+		INFO(test.statement + "; " + test.check);
+		vector<string> results[2];
+		for (const auto *mode : {"off", "on"}) {
+			Run(connection, string("SET duckskein_execution = '") + mode + "'");
+			Run(connection, "BEGIN");
+			if (!test.statement.empty()) {
+				Run(connection, test.statement);
+			}
+			auto &result = results[mode == string("on")];
+			result = Rows(*Run(connection, test.check));
+			std::sort(result.begin(), result.end());
+			Run(connection, "ROLLBACK");
+			Run(connection, "RESET VARIABLE largest");
+		}
+		REQUIRE(!results[0].empty());
+		REQUIRE(results[1] == results[0]);
+	}
+}
+
 TEST_CASE("Prepared statements run on the Workers each time (DSK-DIFF-003)", "[queries]") {
 	QueryFixture fixture;
 	auto &connection = fixture.cluster.Coordinator();
@@ -518,6 +581,8 @@ TEST_CASE("Statements that Workers cannot run stay local (DSK-COVERAGE-005, DSK-
 	SECTION("Functions with session state run above the scans") {
 		REQUIRE(Rows(*cluster.RunDistributed("SELECT count(DISTINCT nextval('numbers')) FROM fact WHERE a = 1")) ==
 		        Rows(*cluster.RunDistributed("SELECT count(*) FROM fact WHERE a = 1")));
+		REQUIRE(GetText(connection, "SELECT count(*) > 0 FROM fact JOIN (SELECT i FROM fact LIMIT nextval('numbers')) "
+		                            "USING (i)") == "true");
 		fixture.CompareAll({"SELECT count(*) FROM fact WHERE current_connection_id() > 0 OR a = 1",
 		                    "SELECT count(*) FROM fact WHERE contains(current_query(), 'FROM fact') OR a = 1"});
 	}
@@ -580,6 +645,29 @@ TEST_CASE("Statements that Workers cannot run stay local (DSK-COVERAGE-005, DSK-
 		REQUIRE_THAT(cluster.FailDistributed("SET duckskein_execution = 'maybe'"), Contains("INVALID_SETTING_VALUE"));
 		REQUIRE_THAT(cluster.FailDistributed("SET duckskein_exchange_credit_bytes = 5"),
 		             Contains("INVALID_SETTING_VALUE"));
+	}
+}
+
+TEST_CASE("Workers join the files that only the Coordinator can read (DSK-COVERAGE-005)", "[queries]") {
+	QueryFixture fixture;
+	auto &connection = fixture.cluster.Coordinator();
+	const auto text = fixture.directory.Path("text.txt");
+	const auto database = fixture.directory.Path("other.duckdb");
+	Run(connection, "COPY (SELECT 7) TO '" + text + "' (FORMAT csv, HEADER false)");
+	Run(connection, "ATTACH '" + database + "' AS other");
+	Run(connection, "CREATE TABLE other.numbers AS SELECT range AS i FROM range(10)");
+	Run(connection, "DETACH other");
+	const vector<string> sources = {
+	    "SELECT size AS i FROM read_text('" + text + "')",
+	    "SELECT size AS i FROM read_blob('" + text + "')",
+	    "SELECT i FROM read_duckdb('" + database + "')",
+	};
+	for (const auto &source : sources) {
+		INFO(source);
+		REQUIRE_THAT(fixture.cluster.FailDistributed(source), Contains("DuckSkein UNSUPPORTED_STATEMENT"));
+		Run(connection, "SET duckskein_execution = 'on'");
+		Run(connection, source);
+		fixture.cluster.Compare("SELECT count(*), sum(a) FROM fact JOIN (" + source + ") USING (i)");
 	}
 }
 

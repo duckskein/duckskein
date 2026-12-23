@@ -41,33 +41,32 @@ bool ReadsTable(const LogicalOperator &op) {
 	return op.type == LogicalOperatorType::LOGICAL_GET && op.Cast<LogicalGet>().GetTable();
 }
 
-// Returns the options that the user has given to a scan of files. Those of COPY FROM are only in its bind data.
-const named_argument_map_t &GetFileOptions(const LogicalOperator &scan) {
-	const auto &bind_data = scan.Cast<LogicalGet>().bind_data->Cast<MultiFileBindData>();
-	return bind_data.bind_data->Cast<TableFunctionMultiFileData>().options.named_parameters;
+// Returns the options that the user has given to a scan of files that Workers can read. Those of COPY FROM are only in
+// its bind data.
+optional_ptr<const named_argument_map_t> GetFileOptions(const LogicalOperator &op) {
+	if (op.type != LogicalOperatorType::LOGICAL_GET) {
+		return nullptr;
+	}
+	// The bind data of read_text, read_duckdb and others has another class.
+	const auto bind_data = op.Cast<LogicalGet>().bind_data.get();
+	if (!TableFunctionMultiFileWrapper::CanSerializeBindData(bind_data)) {
+		return nullptr;
+	}
+	return bind_data->Cast<MultiFileBindData>().bind_data->Cast<TableFunctionMultiFileData>().options.named_parameters;
 }
 
 // Whether a scan stores the rows that it rejects in temporary tables, which the client could not see on a Worker
 bool StoresRejects(const LogicalOperator &op) {
-	if (!ReadsFiles(op)) {
+	const auto options = GetFileOptions(op);
+	if (!options) {
 		return false;
 	}
-	const auto &options = GetFileOptions(op);
-	const auto store_rejects = options.find("store_rejects");
-	if (store_rejects == options.end()) {
-		// naming one of the tables turns the option on
-		return options.contains("rejects_table") || options.contains("rejects_scan");
+	const auto store_rejects = options->find("store_rejects");
+	if (store_rejects != options->end()) {
+		return BooleanValue::Get(store_rejects->second);
 	}
-	reference<const Value> value = store_rejects->second;
-	if (value.get().type().id() == LogicalTypeId::LIST) {
-		// from COPY, where the value can be left out
-		const auto &values = ListValue::GetChildren(value);
-		if (values.empty()) {
-			return true;
-		}
-		value = values[0];
-	}
-	return BooleanValue::Get(value.get().DefaultCastAs(LogicalType::BOOLEAN));
+	// naming one of the tables turns the option on
+	return options->contains("rejects_table") || options->contains("rejects_scan");
 }
 
 // Whether a file is encrypted. Its key is not sent over the network.
@@ -77,7 +76,8 @@ bool IsEncrypted(const LogicalOperator &op) {
 		const auto &copy_info = op.Cast<LogicalCopyToFile>().copy_info;
 		return copy_info && copy_info->options.count(OPTION) > 0;
 	}
-	return ReadsFiles(op) && GetFileOptions(op).contains(OPTION);
+	const auto options = GetFileOptions(op);
+	return options && options->contains(OPTION);
 }
 
 // Returns why Workers cannot run any part of a statement, or an empty string if nothing in its logical plan tells so.
@@ -279,7 +279,8 @@ void PlaceStatement(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> 
 		statement = plan->children[0];
 		placement.only_explain = plan->Cast<LogicalExplain>().explain_type == ExplainType::EXPLAIN_STANDARD;
 	}
-	if (statement.get()->type == LogicalOperatorType::LOGICAL_EXECUTE) {
+	if (statement.get()->type == LogicalOperatorType::LOGICAL_EXECUTE && !statement.get()->children.empty()) {
+		// DuckDB has planned the statement again, as it does for all that read files.
 		statement = statement.get()->children[0];
 	}
 	auto &root = *statement.get();

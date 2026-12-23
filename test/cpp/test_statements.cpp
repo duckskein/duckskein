@@ -277,4 +277,13 @@ TEST_CASE("EXPLAIN shows what the EXECUTE of a prepared statement does (DSK-IFAC
 	REQUIRE(GetText(connection, "SELECT count(*) FROM duckskein_queries()") == "0");
 	REQUIRE_THAT(Rows(*fixture.cluster.RunDistributed("EXPLAIN (ANALYZE, FORMAT json) EXECUTE totals(5000)"))[0],
 	             Contains("\"Stage 0\": \"3 Workers"));
+
+	// Statements that DuckDB does not plan again
+	Run(connection, "SET duckskein_execution = 'on'");
+	Run(connection, "CREATE TABLE names(id INTEGER, name VARCHAR)");
+	Run(connection, "PREPARE add_name AS INSERT INTO names VALUES ($1, $2)");
+	REQUIRE_THAT(GetPlan(*Run(connection, "EXPLAIN EXECUTE add_name(1, 'a')")), Contains("Insert"));
+	REQUIRE(GetText(connection, "SELECT count(*) FROM names") == "0");
+	Run(connection, "EXPLAIN ANALYZE EXECUTE add_name(1, 'a')");
+	REQUIRE(GetText(connection, "SELECT name FROM names") == "a");
 }
