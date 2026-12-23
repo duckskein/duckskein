@@ -95,16 +95,6 @@ CALL duckskein_start_worker('10.0.0.1:7400');
 
 </details>
 
-## Status
-
-DuckSkein is young. CI runs DuckDB's own SQL tests, TPC-H and TPC-DS on a cluster, but only on one machine. **Large clusters, slow networks and object storage have not been tested yet.**
-
-- If a Worker is lost, the query fails. Nothing is repeated automatically.
-- It works only in the DuckDB that is built with it, which has three small additions.
-- There is no Python package yet, and tables of lakehouse formats are not distributed.
-
-To work on DuckSkein, read [AGENTS.md](AGENTS.md).
-
 ## License
 
 [Apache-2.0](LICENSE); MIT for DuckDB and the patches (`third_party/duckdb`, `patches/core/`).
