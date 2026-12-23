@@ -5,6 +5,7 @@
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/multi_file/multi_file_list.hpp"
 #include "duckdb/common/multi_file/multi_file_states.hpp"
+#include "duckdb/common/multi_file/table_function_multi_file.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/execution/operator/scan/physical_table_scan.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
@@ -13,6 +14,7 @@
 #include "duckdb/main/database.hpp"
 #include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/parser/parser.hpp"
+#include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/planner.hpp"
 
 #include <chrono>
@@ -260,5 +262,32 @@ TEST_CASE("Scans are split into contiguous parts of about equal size (DSK-SOURCE
 			REQUIRE(part_bytes <= total / WORKERS + largest);
 		}
 		REQUIRE(next == FILE_COUNT);
+	}
+}
+
+TEST_CASE("The rows of files with the same size are estimated exactly (DSK-OPT-004)", "[duckskein][provider]") {
+	ScanFixture fixture;
+	for (idx_t rows = 1; rows <= 50; rows++) {
+		const auto write = [&](const string &name) {
+			const auto sql =
+			    StringUtil::Format("COPY (SELECT 'key_' || range AS k FROM range(%d)) TO '%s'", rows, name);
+			REQUIRE_FALSE(fixture.con.Query(sql)->HasError());
+		};
+		write("a.parquet");
+		write("b.parquet");
+		for (const string files : {"'a.parquet'", "['a.parquet', 'b.parquet']"}) {
+			INFO(rows << " rows in each of " << files);
+			const auto plan = fixture.con.ExtractPlan("FROM read_parquet(" + files + ")");
+			fixture.con.context->RunFunctionInTransaction([&]() {
+				reference<LogicalOperator> op = *plan;
+				while (op.get().type != LogicalOperatorType::LOGICAL_GET) {
+					op = *op.get().children[0];
+				}
+				auto &get = op.get().Cast<LogicalGet>();
+				EstimateRowsByFileSize(get);
+				const auto &scan = get.bind_data->Cast<MultiFileBindData>();
+				REQUIRE(scan.bind_data->Cast<TableFunctionMultiFileData>().cardinality.GetIndex() == rows);
+			});
+		}
 	}
 }

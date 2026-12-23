@@ -96,10 +96,10 @@ void EstimateRowsByFileSize(const LogicalGet &scan) {
 	if (opened_bytes == 0) {
 		return;
 	}
-	const auto rows_per_byte =
-	    static_cast<double>(reader->GetCardinality().GetIndex()) / static_cast<double>(opened_bytes);
-	const auto rows_per_file = std::ceil(bytes * rows_per_byte / static_cast<double>(files.size()));
-	bind_data.bind_data->Cast<TableFunctionMultiFileData>().cardinality = static_cast<idx_t>(rows_per_file);
+	const auto opened_rows = static_cast<double>(reader->GetCardinality().GetIndex());
+	const auto rows_per_file =
+	    opened_rows * bytes / static_cast<double>(opened_bytes) / static_cast<double>(files.size());
+	bind_data.bind_data->Cast<TableFunctionMultiFileData>().cardinality = static_cast<idx_t>(std::round(rows_per_file));
 }
 
 idx_t CountRowGroups(ClientContext &context, const PhysicalTableScan &scan, const OpenFileInfo &file) {
