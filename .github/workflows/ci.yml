@@ -107,12 +107,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          submodules: false
-
-      - name: Checkout submodules
-        uses: ./.github/actions/checkout-submodules
-        with:
-          token: ${{ secrets.DUCKSKEIN_SUBMODULE_TOKEN }}
+          submodules: true
 
       - name: Verify Core seam commit order, trailers, and patch export parity
         run: |
@@ -132,12 +127,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          submodules: false
-
-      - name: Checkout submodules
-        uses: ./.github/actions/checkout-submodules
-        with:
-          token: ${{ secrets.DUCKSKEIN_SUBMODULE_TOKEN }}
+          submodules: true
 
       - name: Install build toolchain
         run: |
@@ -204,16 +194,11 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          submodules: false
+          submodules: true
 
       - name: Fetch PR base ref for diff coverage
         if: github.event_name == 'pull_request'
         run: git fetch --no-tags origin "+refs/heads/${{ github.base_ref }}:refs/remotes/origin/${{ github.base_ref }}"
-
-      - name: Checkout submodules
-        uses: ./.github/actions/checkout-submodules
-        with:
-          token: ${{ secrets.DUCKSKEIN_SUBMODULE_TOKEN }}
 
       - name: Install build, OpenSSL, and LLVM coverage toolchain
         run: |
@@ -297,12 +282,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          submodules: false
-
-      - name: Checkout submodules
-        uses: ./.github/actions/checkout-submodules
-        with:
-          token: ${{ secrets.DUCKSKEIN_SUBMODULE_TOKEN }}
+          submodules: true
 
       - name: Install Ninja, ccache, and OpenSSL 3
         run: brew install ninja ccache openssl@3

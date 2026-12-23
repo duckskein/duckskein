@@ -21,12 +21,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          submodules: false
-
-      - name: Checkout submodules
-        uses: ./.github/actions/checkout-submodules
-        with:
-          token: ${{ secrets.DUCKSKEIN_SUBMODULE_TOKEN }}
+          submodules: true
 
       - name: Install build toolchain and OpenSSL
         run: |
@@ -66,12 +61,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          submodules: false
-
-      - name: Checkout submodules
-        uses: ./.github/actions/checkout-submodules
-        with:
-          token: ${{ secrets.DUCKSKEIN_SUBMODULE_TOKEN }}
+          submodules: true
 
       - name: Install build toolchain and OpenSSL
         run: |
