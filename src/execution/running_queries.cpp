@@ -37,13 +37,15 @@ vector<RunningQuery> RunningQueries::List() const {
 }
 
 bool RunningQueries::Cancel(const string &id) {
+	// Released after the lock. If this is the last reference, the end of the query calls Remove().
+	shared_ptr<ClientContext> context;
 	// A query is removed before its statement ends, so with the lock this cannot hit the next statement.
 	std::lock_guard<std::mutex> guard(lock);
 	const auto query = queries.find(id);
 	if (query == queries.end()) {
 		return false;
 	}
-	const auto context = query->second.context.lock();
+	context = query->second.context.lock();
 	if (!context) {
 		return false;
 	}
