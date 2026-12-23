@@ -1,5 +1,7 @@
 #include "test_cluster.hpp"
 
+#include "duckdb/common/local_file_system.hpp"
+
 #include <algorithm>
 #include <filesystem>
 #include <thread>
@@ -60,6 +62,28 @@ public:
 
 	TestCluster cluster;
 	TestDirectory directory;
+};
+
+// The local storage of another machine: files of `directory` are really in `other_directory`.
+class OtherMachine : public LocalFileSystem {
+public:
+	OtherMachine(string directory_p, string other_directory_p)
+	    : directory(std::move(directory_p)), other_directory(std::move(other_directory_p)) {
+	}
+
+	unique_ptr<FileHandle> OpenFile(const string &path, FileOpenFlags flags, optional_ptr<FileOpener> opener) override {
+		return LocalFileSystem::OpenFile(other_directory + path.substr(directory.size()), flags, opener);
+	}
+	bool CanHandleFile(const string &path) override {
+		return StringUtil::StartsWith(path, directory + "/");
+	}
+	string GetName() const override {
+		return "OtherMachine";
+	}
+
+private:
+	const string directory;
+	const string other_directory;
 };
 
 } // namespace
@@ -269,6 +293,36 @@ TEST_CASE("A distributed COPY that fails leaves nothing behind (DSK-WRITE-018)",
 	fixture.CheckTarget();
 }
 
+TEST_CASE("Workers must write to storage that the Coordinator can see (DSK-WRITE-018)", "[copy]") {
+	CopyFixture fixture;
+	const auto other_machine = fixture.directory.Path("other machine");
+	std::filesystem::create_directories(other_machine);
+	FileSystem::GetFileSystem(*fixture.cluster.Instance(1).instance)
+	    .RegisterSubSystem(make_uniq<OtherMachine>(fixture.Target(), other_machine));
+
+	REQUIRE_THAT(fixture.cluster.FailDistributed(fixture.CopyTo("PER_THREAD_OUTPUT")),
+	             Catch::Matchers::Contains("FILE_NOT_FOUND"));
+	REQUIRE(!fixture.Files(other_machine).empty());
+	REQUIRE(!std::filesystem::exists(fixture.Target()));
+}
+
+TEST_CASE("A distributed COPY that fails keeps the directories of others (DSK-WRITE-018)", "[copy]") {
+	CopyFixture fixture;
+	const vector<string> partitions {"p=0", "p=1/nested"};
+	for (const auto &partition : partitions) {
+		std::filesystem::create_directories(fixture.directory.Path("target/" + partition));
+	}
+	const auto last = std::to_string(ROW_COUNT - 1);
+	const auto error = fixture.cluster.FailDistributed(
+	    fixture.CopyTo("PARTITION_BY (p), APPEND", "SELECT i, p, CASE WHEN i = " + last +
+	                                                   " THEN error('the last row') ELSE s END AS s FROM source"));
+	REQUIRE_THAT(error, Catch::Matchers::Contains("the last row"));
+	REQUIRE(fixture.Files(fixture.Target()).empty());
+	for (const auto &partition : partitions) {
+		REQUIRE(std::filesystem::exists(fixture.directory.Path("target/" + partition)));
+	}
+}
+
 TEST_CASE("A distributed COPY that is stopped leaves nothing behind (DSK-WRITE-018)", "[copy]") {
 	CopyFixture fixture;
 	auto &connection = fixture.cluster.Coordinator();
@@ -336,11 +390,8 @@ TEST_CASE("The files of a lost Worker are deleted from a directory with other fi
 	Connection remote(fixture.cluster.Instance(1));
 	Run(remote, "CALL duckskein_stop_worker()");
 	REQUIRE_THAT(running.WaitForError(), Catch::Matchers::Contains("WORKER_LOST"));
-	vector<string> left;
-	for (const auto &entry : std::filesystem::directory_iterator(fixture.Target())) {
-		left.push_back(entry.path().string());
-	}
-	REQUIRE(left == vector<string> {old_file});
+	// Empty directories of partitions may be left, as the directory is older than the statement.
+	REQUIRE(fixture.Files(fixture.Target()) == vector<string> {old_file});
 }
 
 TEST_CASE("The key of an encrypted COPY stays on the Coordinator (DSK-WRITE-019)", "[copy]") {

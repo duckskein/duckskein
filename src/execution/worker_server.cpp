@@ -50,14 +50,14 @@ void WorkerServer::Drain(ClientContext &context, uint32_t wait_ms) {
 	constexpr std::chrono::milliseconds CHECK_INTERVAL(100);
 	const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
 	std::unique_lock<std::mutex> guard(lock);
-	draining = true;
+	draining++;
 	try {
 		while (!queries.empty() && std::chrono::steady_clock::now() < end) {
 			query_ended.wait_until(guard, MinValue(end, std::chrono::steady_clock::now() + CHECK_INTERVAL));
 			context.BlockingInterruptCheck();
 		}
 	} catch (const std::exception &) {
-		draining = false;
+		draining--;
 		throw;
 	}
 }
@@ -203,7 +203,7 @@ shared_ptr<WorkerQuery> WorkerServer::FindQuery(const string &query_id) const {
 }
 
 string WorkerServer::FindProblem() const {
-	if (draining || stopping) {
+	if (draining > 0 || stopping) {
 		return "it is stopping";
 	}
 	return ValidChecker::IsInvalidated(db) ? ValidChecker::InvalidatedMessage(db) : string();

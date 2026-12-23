@@ -401,6 +401,17 @@ TEST_CASE("A Worker that stops gives its queries time to end (DSK-CLUSTER-005)",
 		REQUIRE(Rows(*stopped.get()) == vector<string> {"true"});
 		REQUIRE(silent.HangsUp());
 	}
+	SECTION("One of two users does not wait for them") {
+		Connection impatient(fixture.cluster.Instance(1));
+		impatient.Interrupt();
+		REQUIRE_THROWS_WITH(ClusterManager::Get(*impatient.context->db)->StopWorker(*impatient.context, 60000),
+		                    Contains("Interrupted"));
+		REQUIRE(GetText(observer, problem) == "it is stopping");
+		REQUIRE(result->Fetch());
+		result.reset();
+		Run(client, "SELECT 1");
+		REQUIRE(Rows(*stopped.get()) == vector<string> {"true"});
+	}
 	SECTION("The user does not wait for them") {
 		stopping.Interrupt();
 		REQUIRE_THAT(stopped.get()->GetError(), Contains("Interrupted"));
@@ -421,7 +432,7 @@ TEST_CASE("A Worker whose database is not valid any more gets no queries (DSK-CL
 	fixture.CheckCluster();
 }
 
-TEST_CASE("The time limit of a statement also holds for the Workers (DSK-FAIL-003)", "[workers]") {
+TEST_CASE("The time limit of a statement stops the Workers (DSK-FAIL-005)", "[workers]") {
 	WorkerFixture fixture;
 	Run(fixture.cluster.Coordinator(), "SET max_execution_time = 100");
 	// All the work is on the Workers.
@@ -432,7 +443,7 @@ TEST_CASE("The time limit of a statement also holds for the Workers (DSK-FAIL-00
 	fixture.CheckCluster();
 }
 
-TEST_CASE("A database without external access has no cluster (DSK-IFACE-005)", "[workers]") {
+TEST_CASE("A database without external access has no cluster", "[workers]") {
 	WorkerFixture fixture;
 	auto &connection = fixture.cluster.Coordinator();
 	const string sql = "SELECT count(*) FROM source";
@@ -525,6 +536,16 @@ TEST_CASE("A Worker reports what goes wrong while it prepares a query (DSK-START
 		}
 		// waits for the end of the query
 		REQUIRE(GetText(cluster.Coordinator(), "CALL duckskein_stop_worker(60000)") == "true");
+	}
+	SECTION("The Coordinator sends rows that it does not expect") {
+		coordinator.Send(MessageType::START_QUERY,
+		                 ManualCoordinator::Encode(ManualCoordinator::StartMessage({endpoint})));
+		REQUIRE(coordinator.WaitFor(MessageType::QUERY_READY));
+		coordinator.Send(MessageType::EXCHANGE_ROWS, string(8, '\0'));
+		REQUIRE_THAT(coordinator.WaitForError(), Contains("UNEXPECTED_MESSAGE"));
+		// Otherwise the Coordinator would think that it has lost the Worker.
+		REQUIRE(coordinator.WaitFor(MessageType::QUERY_STOPPED));
+		REQUIRE(coordinator.HangsUp());
 	}
 	SECTION("Its plan is damaged") {
 		auto start = ManualCoordinator::StartMessage({endpoint});

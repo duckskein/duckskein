@@ -34,7 +34,7 @@ public:
 	}
 
 	// Refuses new queries from now on, and waits for the others, but not longer than `wait_ms`. If the statement that
-	// waits is interrupted, the Worker goes on as before.
+	// waits is interrupted, the Worker goes on as before, unless another one waits, too.
 	void Drain(ClientContext &context, uint32_t wait_ms);
 
 private:
@@ -67,7 +67,8 @@ private:
 	std::condition_variable query_ended;
 	unordered_map<string, shared_ptr<WorkerQuery>> queries;
 	std::list<Connection> connections;
-	bool draining = false;
+	// How many statements want the Worker to stop
+	idx_t draining = 0;
 	bool stopping = false;
 
 	std::thread accept_thread;

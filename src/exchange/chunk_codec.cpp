@@ -88,10 +88,13 @@ void ChunkCodec::DecodeRows(const_data_ptr_t message, idx_t size, const vector<L
 		}
 		result.SetChildCardinality(rows);
 		deserializer.End();
-	} catch (const OutOfMemoryException &) {
-		throw;
 	} catch (const std::exception &ex) {
-		ThrowMalformed(ErrorData(ex).RawMessage());
+		const ErrorData error(ex);
+		// The loadable extension has a class of its own for this exception, so it cannot be caught by its class.
+		if (error.Type() == ExceptionType::OUT_OF_MEMORY) {
+			throw;
+		}
+		ThrowMalformed(error.RawMessage());
 	}
 	if (stream.Remaining() != 0) {
 		ThrowMalformed("unexpected bytes after the rows");

@@ -21,7 +21,7 @@ void Link::Send(MessageType type, shared_ptr<const MemoryStream> payload) {
 		}
 		outbox.push_back({type, std::move(payload)});
 	}
-	changed.notify_one();
+	changed.notify_all();
 }
 
 void Link::Run(unique_ptr<TcpStream> connection, const handler_t &handler) {
@@ -70,6 +70,7 @@ void Link::Write() {
 			message = std::move(outbox.front());
 			outbox.pop_front();
 		}
+		writing = true;
 		guard.unlock();
 		try {
 			const_data_ptr_t data = message.payload ? message.payload->GetData() : nullptr;
@@ -85,14 +86,21 @@ void Link::Write() {
 			return;
 		}
 		guard.lock();
+		writing = false;
+		changed.notify_all();
 	}
+}
+
+void Link::Flush() {
+	std::unique_lock<std::mutex> guard(lock);
+	changed.wait(guard, [this]() { return closed || (outbox.empty() && !writing); });
 }
 
 void Link::Close() {
 	std::lock_guard<std::mutex> guard(lock);
 	closed = true;
 	outbox.clear();
-	changed.notify_one();
+	changed.notify_all();
 	if (stream) {
 		stream->Close();
 	}

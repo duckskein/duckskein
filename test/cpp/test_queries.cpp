@@ -619,6 +619,8 @@ TEST_CASE("The errors of a distributed query are those of a local run (DSK-DIFF-
 	         "SELECT s::INTEGER FROM fact WHERE i = 7000",
 	         "SELECT a, max((s || i)::DATE) FROM fact WHERE i = 7000 GROUP BY a",
 	         "SELECT i FROM fact WHERE i = 7000 AND s::INTEGER = 1 ORDER BY i",
+	         // looks like an error in the format that the Workers use
+	         "SELECT sum(CASE WHEN i = 7000 THEN error('{\"code\": 5}') ELSE i END) FROM fact",
 	     }) {
 		Run(connection, "SET duckskein_execution = 'off'");
 		const auto expected = connection.Query(sql);

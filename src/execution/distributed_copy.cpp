@@ -40,7 +40,7 @@ bool CanSplitCopy(const PhysicalCopyToFile &copy) {
 	return writes_several_files && returns_counts && has_unique_names && !is_ordered && copy.function.serialize;
 }
 
-void DeleteCopiedFiles(FileSystem &fs, const string &directory, const vector<string> &files) {
+void DeleteCopiedFiles(FileSystem &fs, const vector<string> &files, const string &new_directory) {
 	const auto ignore_errors = [](const std::function<void()> &remove) {
 		try {
 			remove();
@@ -51,10 +51,10 @@ void DeleteCopiedFiles(FileSystem &fs, const string &directory, const vector<str
 	std::set<string, std::greater<string>> partitions;
 	for (const auto &file : files) {
 		ignore_errors([&]() { fs.TryRemoveFile(file); });
-		if (FileSystem::IsRemoteFile(file)) {
+		if (new_directory.empty() || FileSystem::IsRemoteFile(file)) {
 			continue;
 		}
-		for (auto partition = StringUtil::GetFilePath(file); partition.size() > directory.size();
+		for (auto partition = StringUtil::GetFilePath(file); partition.size() > new_directory.size();
 		     partition = StringUtil::GetFilePath(partition)) {
 			partitions.insert(partition);
 		}

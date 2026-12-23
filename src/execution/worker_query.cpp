@@ -106,11 +106,13 @@ private:
 	listener_t on_create;
 };
 
-// Throws the error of a session with the setting errors_as_json, where the message is the whole error as JSON.
+// Throws the error of a session with the setting errors_as_json, where the message is the whole error as JSON. DuckDB
+// leaves an error as it is if its own text looks like JSON.
 template <class RESULT>
 void ThrowIfFailed(const RESULT &result) {
 	if (result.HasError()) {
-		ErrorData(result.GetErrorObject().Message()).Throw();
+		const auto &error = result.GetErrorObject();
+		(StringUtil::StartsWith(error.Message(), "{") ? ErrorData(error.Message()) : error).Throw();
 	}
 }
 
@@ -149,12 +151,21 @@ void WorkerQuery::ServeCoordinator(unique_ptr<TcpStream> connection) {
 	for (const auto &task : message.tasks) {
 		StartThread([this, &task]() { RunStage(task); });
 	}
+	auto &link = exchanges.GetLink(Coordinator());
 	try {
-		exchanges.GetLink(Coordinator()).Run(std::move(connection), [this](MessageType type, AllocatedData payload) {
+		link.Run(std::move(connection), [this](MessageType type, AllocatedData payload) {
 			HandleCoordinatorMessage(type, std::move(payload));
 		});
-	} catch (const std::exception &) {
-		// Without the Coordinator, there is nobody to tell.
+	} catch (const std::exception &ex) {
+		const ErrorData error(ex);
+		// Without a connection, there is nobody to tell.
+		if (error.Type() != ExceptionType::CONNECTION) {
+			// Otherwise the Coordinator would take this Worker for lost, and not use it for the next queries.
+			ReportError(error);
+			Stop();
+			link.Send(MessageType::QUERY_STOPPED);
+			link.Flush();
+		}
 	}
 	Stop();
 }
@@ -186,14 +197,16 @@ void WorkerQuery::HandleCoordinatorMessage(MessageType type, AllocatedData paylo
 		changed.notify_all();
 		break;
 	}
-	case MessageType::STOP_QUERY:
+	case MessageType::STOP_QUERY: {
 		Stop();
-		if (DecodeMessage<StopQueryMessage>(payload).discard_files) {
+		const auto stop = DecodeMessage<StopQueryMessage>(payload);
+		if (stop.discard_files) {
 			// If the connection breaks instead, the statement may have succeeded.
-			DeleteCopiedFiles(FileSystem::GetFileSystem(db), copy_directory, written_files);
+			DeleteCopiedFiles(FileSystem::GetFileSystem(db), written_files, stop.new_directory);
 		}
 		exchanges.GetLink(Coordinator()).Send(MessageType::QUERY_STOPPED);
 		break;
+	}
 	default:
 		exchanges.HandleMessage(Coordinator(), type, std::move(payload));
 	}
@@ -355,9 +368,7 @@ PhysicalOperator &WorkerQuery::RestorePlan(ClientContext &context, const StageTa
 		}
 	}
 	if (root->type == PhysicalOperatorType::COPY_TO_FILE) {
-		auto &copy = root->Cast<PhysicalCopyToFile>();
-		copy_directory = copy.file_path;
-		CopyListener::Attach(context, copy, [this](const string &path) {
+		CopyListener::Attach(context, root->Cast<PhysicalCopyToFile>(), [this](const string &path) {
 			{
 				std::lock_guard<std::mutex> guard(lock);
 				written_files.push_back(path);

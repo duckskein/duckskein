@@ -67,6 +67,8 @@ public:
 	// an error of this side for a lost connection before the error has been reported.
 	void Run(unique_ptr<TcpStream> connection, const handler_t &handler);
 
+	// Waits until all messages are written, or the link is closed. Must not be called before Run().
+	void Flush();
 	// Drops the messages that are not written yet.
 	void Close();
 
@@ -84,6 +86,7 @@ private:
 	std::mutex lock;
 	std::condition_variable changed;
 	deque<OutgoingMessage> outbox;
+	bool writing = false;
 	unique_ptr<TcpStream> stream;
 	bool closed = false;
 	std::exception_ptr write_error;

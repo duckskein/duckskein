@@ -17,11 +17,13 @@ string LocalBuildId() {
 
 void StopQueryMessage::Serialize(Serializer &serializer) const {
 	serializer.WriteProperty(100, "discard_files", discard_files);
+	serializer.WriteProperty(101, "new_directory", new_directory);
 }
 
 StopQueryMessage StopQueryMessage::Deserialize(Deserializer &deserializer) {
 	StopQueryMessage result;
 	deserializer.ReadProperty(100, "discard_files", result.discard_files);
+	deserializer.ReadProperty(101, "new_directory", result.new_directory);
 	return result;
 }
 

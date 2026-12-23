@@ -371,14 +371,18 @@ TEST_CASE("Damaged rows are errors (DSK-EXCHANGE-017)", "[exchange]") {
 		RequireError([&]() { ChunkCodec::DecodeRows(message->GetData(), length, types, decoded); }, "MALFORMED_ROWS");
 	}
 	auto longer = string(const_char_ptr_cast(message->GetData()), size) + "x";
-	DataChunk decoded;
-	RequireError([&]() { ChunkCodec::DecodeRows(const_data_ptr_cast(longer.data()), longer.size(), types, decoded); },
-	             "MALFORMED_ROWS");
+	const auto require_error = [&](const string &bytes, const string &expected) {
+		DataChunk decoded;
+		RequireError([&]() { ChunkCodec::DecodeRows(const_data_ptr_cast(bytes.data()), bytes.size(), types, decoded); },
+		             expected);
+	};
+	require_error(longer, "MALFORMED_ROWS");
+	longer.pop_back();
 	// The sender has another number of columns in mind.
 	types.push_back(LogicalType::INTEGER);
-	RequireError([&]() { ChunkCodec::DecodeRows(message->GetData(), size, types, decoded); }, "too few columns");
+	require_error(longer, "too few columns");
 	types.resize(1);
-	RequireError([&]() { ChunkCodec::DecodeRows(message->GetData(), size, types, decoded); }, "too many columns");
+	require_error(longer, "too many columns");
 }
 
 TEST_CASE("Spooled rows are read back, or an error says that the file is damaged", "[exchange]") {
@@ -527,11 +531,17 @@ TEST_CASE("ChunkCodec accounts decoded and split chunks to the given allocator (
 	REQUIRE(tracking_data->allocations > before_decode);
 	REQUIRE(Dump(decoded) == Dump(*chunk));
 
-	Allocator oom([](PrivateAllocatorData *, idx_t) -> data_ptr_t { throw OutOfMemoryException("limit reached"); },
-	              [](PrivateAllocatorData *, data_ptr_t, idx_t) {}, nullptr, nullptr);
+	// The loadable extension does not recognize an OutOfMemoryException of DuckDB by its class, only by its type.
+	Allocator oom([](PrivateAllocatorData *,
+	                 idx_t) -> data_ptr_t { throw Exception(ExceptionType::OUT_OF_MEMORY, "limit reached"); },
+	              [](PrivateAllocatorData *, data_ptr_t, idx_t) {}, Allocator::DefaultReallocate, nullptr);
 	DataChunk failed;
-	REQUIRE_THROWS_AS(ChunkCodec::DecodeRows(encoded[0]->GetData(), encoded[0]->GetPosition(), types, failed, oom),
-	                  OutOfMemoryException);
+	try {
+		ChunkCodec::DecodeRows(encoded[0]->GetData(), encoded[0]->GetPosition(), types, failed, oom);
+		FAIL("there was no memory");
+	} catch (const std::exception &ex) {
+		REQUIRE(ErrorData(ex).Message() == "Out of Memory Error: limit reached");
+	}
 }
 
 TEST_CASE("Rows wait for each other, but neither the first nor large ones (DSK-EXCHANGE-001)", "[exchange]") {

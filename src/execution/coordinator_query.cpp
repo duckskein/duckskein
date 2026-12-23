@@ -98,6 +98,7 @@ CoordinatorQuery::~CoordinatorQuery() {
 		stopping = true;
 		StopQueryMessage stop;
 		stop.discard_files = discard_files;
+		stop.new_directory = new_directory;
 		const auto message = EncodeMessage(stop);
 		for (idx_t worker = 0; worker < plan->workers.size(); worker++) {
 			exchanges.GetLink(worker).Send(MessageType::STOP_QUERY, message);
@@ -116,7 +117,7 @@ CoordinatorQuery::~CoordinatorQuery() {
 	}
 	if (discard_files) {
 		// Workers have deleted their files, except for those that are lost.
-		DeleteCopiedFiles(fs, copy_directory, created_files);
+		DeleteCopiedFiles(fs, created_files, new_directory);
 	}
 	if (!spool_directory.empty()) {
 		try {
@@ -378,13 +379,14 @@ InsertionOrderPreservingMap<string> CoordinatorState::DescribeStages(uint32_t ex
 void CoordinatorState::BeginCopy(ClientContext &context, const string &directory, CopyOverwriteMode overwrite_mode) {
 	auto &fs = FileSystem::GetFileSystem(context);
 	replaced_files.clear();
-	if (overwrite_mode == CopyOverwriteMode::COPY_OVERWRITE && fs.DirectoryExists(directory)) {
+	const bool exists = fs.DirectoryExists(directory);
+	if (overwrite_mode == CopyOverwriteMode::COPY_OVERWRITE && exists) {
 		// The names that Workers give to files are new, so the old files can stay until the new ones are complete.
 		// Concurrent OVERWRITE statements targeting the same directory are not serialized.
 		replaced_files = ListAllFiles(fs, directory);
 		overwrite_mode = CopyOverwriteMode::COPY_APPEND;
 	}
-	copy_directory = directory;
+	new_directory = exists ? string() : directory;
 	copy_output = make_uniq<CopyOutputLifecycle>(context);
 	PhysicalCopyToFile::PrepareOutputDirectory(context, directory, overwrite_mode, *copy_output);
 }
@@ -403,7 +405,7 @@ void CoordinatorState::StatementEnd(ClientContext &) {
 		query = nullptr;
 	}
 	if (ended && copy_output) {
-		ended->DiscardFiles(copy_directory);
+		ended->DiscardFiles(new_directory);
 	}
 	// The files are deleted before the directory goes.
 	ended.reset();

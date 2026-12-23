@@ -520,7 +520,7 @@ TEST_CASE("Links carry messages until one side closes them", "[network]") {
 	}
 	SECTION("small messages arrive although there is no memory for rows") {
 		Allocator full([](PrivateAllocatorData *, idx_t) -> data_ptr_t { throw OutOfMemoryException("full"); },
-		               [](PrivateAllocatorData *, data_ptr_t, idx_t) {}, nullptr, nullptr);
+		               [](PrivateAllocatorData *, data_ptr_t, idx_t) {}, Allocator::DefaultReallocate, nullptr);
 		Link left(full);
 		SendText(*connection.server, static_cast<uint16_t>(MessageType::STOP_QUERY), "x");
 		SendText(*connection.server, static_cast<uint16_t>(MessageType::EXCHANGE_ROWS), string(5000, 'x'));

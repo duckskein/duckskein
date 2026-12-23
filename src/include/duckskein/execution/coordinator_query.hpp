@@ -41,11 +41,11 @@ public:
 	// Adds the keys that a participant has for a runtime filter. The filter goes to the Workers when it is complete.
 	void AddFilterKeys(idx_t participant, RuntimeFilterMessage contribution);
 
-	// Has the files deleted that a COPY has written to the directory, when the query ends.
+	// Has the files deleted that a COPY has written, when the query ends. See StopQueryMessage.
 	void DiscardFiles(string directory) {
 		std::lock_guard<std::mutex> guard(lock);
 		discard_files = true;
-		copy_directory = std::move(directory);
+		new_directory = std::move(directory);
 	}
 
 	// Describes the stages that the rows of an exchange went through, once the last row has arrived.
@@ -73,7 +73,7 @@ private:
 	void AddStatistics(const StageFinishedMessage &finished);
 	bool HasFinished(uint32_t stage) const;
 	void SendToWorkers(const vector<idx_t> &participants, MessageType type,
-	                   const shared_ptr<const MemoryStream> &payload = nullptr);
+	                   const shared_ptr<const MemoryStream> &payload);
 	bool HasStopped(idx_t worker);
 	void SetStopped(idx_t worker);
 	void Fail(const ErrorData &error);
@@ -110,7 +110,7 @@ private:
 	bool failed = false;
 	bool stopping = false;
 	bool discard_files = false;
-	string copy_directory;
+	string new_directory;
 	vector<string> created_files;
 
 	vector<std::thread> threads;
@@ -139,7 +139,7 @@ private:
 	shared_ptr<CoordinatorQuery> query;
 	// Until the COPY is committed
 	unique_ptr<CopyOutputLifecycle> copy_output;
-	string copy_directory;
+	string new_directory;
 	vector<string> replaced_files;
 };
 

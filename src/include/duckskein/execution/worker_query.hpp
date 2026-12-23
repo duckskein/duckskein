@@ -75,8 +75,7 @@ private:
 	bool running = false;
 	unordered_map<uint32_t, shared_ptr<const JoinKeyFilter>> filters;
 	vector<shared_ptr<ClientContext>> contexts;
-	// What a COPY has written, and where
-	string copy_directory;
+	// What a COPY has written
 	vector<string> written_files;
 	// The Workers that have been connected to this one, and how many of them still are
 	unordered_set<idx_t> joined_workers;

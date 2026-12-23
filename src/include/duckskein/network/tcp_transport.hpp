@@ -18,7 +18,7 @@ struct Frame {
 };
 
 // A TCP connection, with mutual TLS if the settings ask for it. One thread may read while another one writes. A timeout
-// is the longest time without any progress. Failures of the connection are exceptions of the type NETWORK.
+// is the longest time without any progress. Failures of the connection are exceptions of the type CONNECTION.
 class TcpStream {
 public:
 	struct Impl;
