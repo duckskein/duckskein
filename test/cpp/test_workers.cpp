@@ -116,10 +116,13 @@ private:
 	Frame frame;
 };
 
-// Replies like a Worker, but fails every query because it has lost another Worker.
-class WorkerWithLostPeer {
+// Replies like a Worker, but does not run queries. It answers each of them with one message.
+class ImitatedWorker {
 public:
-	WorkerWithLostPeer() : listener(Endpoint::Parse("127.0.0.1:0"), TransportSettings()) {
+	using answer_t = std::function<void(TcpStream &)>;
+
+	explicit ImitatedWorker(answer_t answer_p)
+	    : answer(std::move(answer_p)), listener(Endpoint::Parse("127.0.0.1:0"), TransportSettings()) {
 		thread = std::thread([this]() {
 			while (const auto stream = listener.Accept()) {
 				try {
@@ -130,7 +133,7 @@ public:
 			}
 		});
 	}
-	~WorkerWithLostPeer() {
+	~ImitatedWorker() {
 		listener.Stop();
 		thread.join();
 	}
@@ -140,7 +143,7 @@ public:
 	}
 
 private:
-	static void Serve(TcpStream &stream) {
+	void Serve(TcpStream &stream) {
 		Frame frame;
 		while (stream.ReadFrame(Allocator::DefaultAllocator(), frame, Link::DEFAULT_TIMEOUT_MS)) {
 			switch (static_cast<MessageType>(frame.type)) {
@@ -151,8 +154,7 @@ private:
 				break;
 			}
 			case MessageType::START_QUERY:
-				WriteMessage(stream, MessageType::QUERY_FAILED,
-				             QueryFailedMessage {MakeDuckSkeinError(DuckSkeinErrorClass::WORKER_LOST, "", "a peer")});
+				answer(stream);
 				break;
 			case MessageType::STOP_QUERY:
 				stream.WriteFrame(static_cast<uint16_t>(MessageType::QUERY_STOPPED), nullptr, 0,
@@ -164,6 +166,7 @@ private:
 		}
 	}
 
+	const answer_t answer;
 	TcpListener listener;
 	std::thread thread;
 };
@@ -877,11 +880,31 @@ TEST_CASE("Only the Worker that is lost is left out of the next queries (DSK-CLU
 		fixture.CheckCluster();
 	}
 	SECTION("A Worker reports that it has lost another one") {
-		WorkerWithLostPeer reporter;
+		ImitatedWorker reporter([](TcpStream &stream) {
+			WriteMessage(stream, MessageType::QUERY_FAILED,
+			             QueryFailedMessage {MakeDuckSkeinError(DuckSkeinErrorClass::WORKER_LOST, "", "a peer")});
+		});
 		Run(coordinator, "CALL duckskein_add_worker('test', '" + reporter.Endpoint() + "')");
 		REQUIRE_THAT(fixture.cluster.FailDistributed("SELECT sum(i) FROM source"), Contains("WORKER_LOST: a peer"));
 		REQUIRE(available_workers().size() == 4);
 		Run(coordinator, "CALL duckskein_remove_worker('test', '" + reporter.Endpoint() + "')");
 		fixture.CheckCluster();
+	}
+	SECTION("A Worker sends what the Coordinator cannot handle") {
+		const auto file = fixture.directory.Path("copied.parquet");
+		ImitatedWorker sender([&](TcpStream &stream) {
+			stream.WriteFrame(static_cast<uint16_t>(MessageType::EXCHANGE_ROWS), nullptr, 0, Link::DEFAULT_TIMEOUT_MS);
+			FileCreatedMessage created;
+			created.path = file;
+			WriteMessage(stream, MessageType::FILE_CREATED, created);
+		});
+		Run(coordinator, "COPY (SELECT 1) TO '" + file + "'");
+		Run(coordinator, "CALL duckskein_add_worker('test', '" + sender.Endpoint() + "')");
+		REQUIRE_THAT(fixture.cluster.FailDistributed("COPY (FROM source) TO '" + fixture.directory.Path("copy") +
+		                                             "' (FORMAT parquet, PER_THREAD_OUTPUT)"),
+		             Contains("MALFORMED_ROWS"));
+		// The Coordinator still hears of the files of the statement, all of which it deletes.
+		REQUIRE(Rows(*coordinator.Query("FROM glob('" + file + "')")).empty());
+		REQUIRE(available_workers().size() == 4);
 	}
 }

@@ -159,9 +159,15 @@ void CoordinatorQuery::ServeWorker(idx_t worker) {
 	try {
 		auto connection =
 		    ConnectToWorker(endpoint, settings, MessageType::START_QUERY, *EncodeMessage(CreateStartMessage(worker)));
-		error = RunWorkerLink(
-		    exchanges.GetLink(worker), std::move(connection), endpoint,
-		    [&](MessageType type, AllocatedData payload) { HandleMessage(worker, type, std::move(payload)); });
+		error = RunWorkerLink(exchanges.GetLink(worker), std::move(connection), endpoint,
+		                      [&](MessageType type, AllocatedData payload) {
+			                      try {
+				                      HandleMessage(worker, type, std::move(payload));
+			                      } catch (const std::exception &ex) {
+				                      // The Worker still has to stop, and to report the files that it has written.
+				                      Fail(ErrorData(ex));
+			                      }
+		                      });
 	} catch (const std::exception &ex) {
 		error = ErrorData(ex);
 	}
