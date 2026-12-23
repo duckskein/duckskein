@@ -35,7 +35,7 @@ extern "C" int pthread_create(pthread_t *thread, const pthread_attr_t *attribute
 	return left == 0 ? EAGAIN : CREATE(thread, attributes, run, argument);
 }
 
-TEST_CASE("A statement fails if a node cannot create a thread for it (DSK-FAIL-006)", "[workers]") {
+TEST_CASE("A statement fails if a node cannot create a thread for it (DSK-START-012)", "[workers]") {
 	TestCluster cluster(2);
 	auto &coordinator = cluster.Coordinator();
 	TestDirectory directory;

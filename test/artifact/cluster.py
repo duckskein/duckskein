@@ -157,7 +157,3 @@ class Cluster:
     def kill(self):
         for session in self.sessions:
             session.kill()
-
-    def close(self):
-        """Closes the coordinator first, then the workers, and returns all exit codes."""
-        return [session.close() for session in self.sessions]

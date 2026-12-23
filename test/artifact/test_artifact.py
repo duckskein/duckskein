@@ -6,6 +6,8 @@ Results of distributed execution are compared, in order, with `duckskein_executi
 
 import os
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -149,6 +151,73 @@ class LocalOnlyStatements(ArtifactTest):
         self.assertEqual(self.cluster.execute(sql, "on"), [("1",), ("3",)])
         rejects = self.cluster.coordinator.execute("SELECT line, csv_line FROM reject_errors;")
         self.assertEqual(rejects, [("3", "x")])
+
+
+class KilledProcesses(ArtifactTest):
+    """Processes that end without a word in the middle of a query. The cluster of the class only observes."""
+
+    # More rows than anybody can join
+    ENDLESS = "SELECT count(*) FROM {rows} a JOIN {rows} b USING (g) JOIN {rows} c USING (g) WHERE a.i + b.i <> c.i;"
+
+    @classmethod
+    def write_data(cls):
+        cls.rows = cls.write_files("rows", "i, i % 3 AS g")
+
+    def setUp(self):
+        self.victims = Cluster()
+        self.addCleanup(self.victims.kill)
+        self.observer = self.cluster.coordinator
+        self.observer.execute("CALL duckskein_create_cluster('victims');")
+        self.addCleanup(self.observer.execute, "CALL duckskein_drop_cluster('victims');")
+        for session in self.victims.sessions:
+            self.observer.execute(f"CALL duckskein_add_worker('victims', '{session.endpoint}');")
+        self.errors = []
+        self.query = threading.Thread(target=self.run_endless_query)
+        self.query.start()
+        self.wait_for_active_queries({session.endpoint: "1" for session in self.victims.sessions}, 30)
+
+    def run_endless_query(self):
+        try:
+            self.victims.execute(self.ENDLESS.format(rows=self.rows), "force")
+        except SqlError as error:
+            self.errors.append(str(error))
+
+    def wait_for_active_queries(self, expected, limit_s):
+        """Waits until exactly the workers in `expected` are available, with so many queries."""
+        end = time.monotonic() + limit_s
+        # The process that observes is a worker of all its clusters.
+        expected = {**expected, self.observer.endpoint: "0"}
+        while True:
+            rows = self.observer.execute(
+                "SELECT endpoint, active_queries FROM duckskein_workers('victims') WHERE available;"
+            )
+            if dict(rows) == expected:
+                return
+            self.assertLess(time.monotonic(), end, f"{rows} instead of {expected}")
+
+    def test_worker(self):
+        """DSK-FAIL-008"""
+        coordinator, killed, other = self.victims.sessions
+        killed.kill()
+        self.query.join(timeout=5)
+        self.assertFalse(self.query.is_alive())
+        self.assertRegex(self.errors[0], f"WORKER_LOST.*{killed.endpoint}")
+        self.wait_for_active_queries({coordinator.endpoint: "0", other.endpoint: "0"}, 5)
+        workers = coordinator.execute("SELECT endpoint, available FROM duckskein_workers();")
+        self.assertCountEqual(
+            workers, [(coordinator.endpoint, "true"), (killed.endpoint, "false"), (other.endpoint, "true")]
+        )
+
+    def test_coordinator(self):
+        """DSK-FAIL-006"""
+        coordinator, *workers = self.victims.sessions
+        coordinator.kill()
+        self.query.join()
+        self.wait_for_active_queries({worker.endpoint: "0" for worker in workers}, 5)
+        self.observer.execute(f"CALL duckskein_remove_worker('victims', '{coordinator.endpoint}');")
+        self.observer.execute("SET duckskein_cluster = 'victims';")
+        self.addCleanup(self.observer.execute, "SET duckskein_cluster = 'artifact';")
+        self.assert_same_as_local(f"SELECT g, count(*), sum(i) FROM {self.rows} GROUP BY g ORDER BY g;")
 
 
 class RelativePaths(unittest.TestCase):

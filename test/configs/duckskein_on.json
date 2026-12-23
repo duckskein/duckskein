@@ -21,22 +21,17 @@
       "paths": [
         "test/optimizer/pushdown/parquet_or_pushdown.test",
         "test/parquet/timens_parquet.test",
-        "test/parquet/utf8_validation_page_index.test",
         "test/sql/copy/parquet/bloom_filter_interval.test",
         "test/sql/copy/parquet/bloom_filter_pruned_row_groups.test",
         "test/sql/copy/parquet/bloom_filters.test",
         "test/sql/copy/parquet/list_contains_row_group_pruning.test",
         "test/sql/copy/parquet/map_extract_row_group_pruning.test",
         "test/sql/copy/parquet/multi_file/adaptive_filter_carryover.test",
-        "test/sql/copy/parquet/page_index/page_index_cache.test",
         "test/sql/copy/parquet/page_index/page_index_cache_disabled.test",
         "test/sql/copy/parquet/page_index/page_index_prefetch.test",
         "test/sql/copy/parquet/page_index/page_index_read.test",
         "test/sql/copy/parquet/page_index/page_index_reference.test",
-        "test/sql/copy/parquet/page_index/page_index_robustness.test",
         "test/sql/copy/parquet/parquet_expression_filter_pruning.test",
-        "test/sql/copy/parquet/parquet_glob_cache.test",
-        "test/sql/copy/parquet/parquet_glob_cache_list.test",
         "test/sql/copy/parquet/parquet_prefetch_cost_model.test",
         "test/sql/copy/parquet/parquet_prefetch_first_group_cost.test",
         "test/sql/copy/parquet/parquet_prefetch_metrics_multifile.test",
@@ -44,7 +39,6 @@
         "test/sql/copy/parquet/parquet_prefetch_row_group_outcome.test",
         "test/sql/copy/parquet/parquet_prefetch_shared_column_chunks.test",
         "test/sql/copy/parquet/parquet_prefetch_strategy_option.test",
-        "test/sql/copy/parquet/parquet_prefetch_tracked_memory.test",
         "test/sql/copy/parquet/parquet_virtual_file_row_group_number.test",
         "test/sql/copy/parquet/read_ahead/readahead_budget_growth.test",
         "test/sql/copy/parquet/read_ahead/readahead_depth_learning.test",
@@ -55,36 +49,17 @@
         "test/sql/copy/parquet/read_ahead/recheck_prefetch_log.test",
         "test/sql/copy/parquet/variant_array_row_group_pruning.test",
         "test/sql/copy/partitioned/hive_partition_join_pushdown.test",
-        "test/sql/logging/logging_csv.test",
-        "test/sql/logging/logging_types.test",
         "test/sql/multi_file/multi_file_schema_filter_casts.test",
-        "test/sql/parallelism/async_task_schedule_pool.test",
-        "test/sql/pragma/profiling/test_custom_profiling_rows_scanned_parquet.test",
         "test/sql/pragma/profiling/test_profiling_bytes_scanned.test",
         "test/sql/pragma/profiling/test_profiling_bytes_scanned_csv.test",
         "test/sql/pragma/profiling/test_profiling_bytes_scanned_secure_view.test",
-        "test/sql/storage/external_file_cache/external_file_cache_metadata_memory.test",
         "test/sql/types/geo/geometry_parquet_pushdown.test"
-      ]
-    },
-    {
-      "reason": "Slows down the file system of this process to exceed a time limit, but the Workers read the files",
-      "paths": [
-        "test/sql/copy/parquet/read_ahead/readahead_waiting_consumers.test"
       ]
     },
     {
       "reason": "Expects an operator of a local plan that a distributed one does not have in this place",
       "paths": [
-        "test/optimizer/pushdown/join_filter_pushdown_any_join.test",
         "test/sql/copy/partitioned/partitioned_group_by.test"
-      ]
-    },
-    {
-      "reason": "Reads the log file that this process appends to, which the check of file versions refuses",
-      "paths": [
-        "test/sql/logging/logging_file_bind_replace.test",
-        "test/sql/logging/logging_file_truncate_rewrite.test"
       ]
     }
   ]
