@@ -596,6 +596,26 @@ TEST_CASE("Rows wait for each other, but neither the first nor large ones (DSK-E
 		batch.Append(*chunk, all, chunk->size(), send);
 		REQUIRE(batches == vector<idx_t>(16, 256));
 	}
+	SECTION("rows with many columns") {
+		// Every thread has a batch for every consumer.
+		constexpr idx_t MAX_BATCH_BYTES = 512ULL * 1024ULL;
+		string columns = "i";
+		for (idx_t column = 1; column < 200; column++) {
+			columns += ", i + " + std::to_string(column);
+		}
+		const auto chunk = Chunk(connection, "SELECT " + columns + " FROM range(2048) t(i)");
+		const auto types = chunk->GetTypes();
+		RowBatch batch(allocator, types);
+		idx_t largest = 0;
+		const RowBatch::send_t measure = [&](unique_ptr<DataChunk> &sent) {
+			largest = MaxValue(largest, sent->GetAllocationSize());
+			send(sent);
+		};
+		batch.Append(*chunk, all, chunk->size(), measure);
+		batch.Flush(measure);
+		REQUIRE(rows == Dump(*chunk));
+		REQUIRE(largest <= MAX_BATCH_BYTES);
+	}
 	SECTION("no rows") {
 		const auto chunk = Chunk(connection, "SELECT 1");
 		const auto types = chunk->GetTypes();

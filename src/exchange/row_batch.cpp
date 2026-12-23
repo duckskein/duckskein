@@ -12,18 +12,28 @@ constexpr idx_t MAX_BYTES = 1024ULL * 1024ULL;
 // How many rows with such values are appended before the size is checked
 constexpr idx_t ROWS_PER_CHECK = 256;
 
+// Every thread has a batch for every consumer. So a table with hundreds of columns gets batches with fewer rows.
+idx_t GetCapacity(const vector<LogicalType> &types) {
+	constexpr idx_t MAX_EMPTY_BYTES = 256ULL * 1024ULL;
+	constexpr idx_t MIN_ROWS = 128;
+	idx_t row_bytes = 1;
+	for (const auto &type : types) {
+		row_bytes += GetTypeIdSize(type.InternalType());
+	}
+	return MinValue<idx_t>(MaxValue(MAX_EMPTY_BYTES / row_bytes, MIN_ROWS), STANDARD_VECTOR_SIZE);
+}
+
 } // namespace
 
 RowBatch::RowBatch(Allocator &allocator_p, const vector<LogicalType> &types_p)
-    : allocator(allocator_p), types(types_p),
+    : allocator(allocator_p), types(types_p), capacity(GetCapacity(types)),
       has_constant_size(std::all_of(types.begin(), types.end(),
                                     [](const LogicalType &type) { return TypeIsConstantSize(type.InternalType()); })) {
 }
 
 // The first batches are small: the consumer may only want a few rows, and stop the stage once it has them.
 bool RowBatch::IsFull() const {
-	return batch->size() >= MinValue<idx_t>(rows_sent, STANDARD_VECTOR_SIZE) ||
-	       batch->GetAllocationSize() - empty_bytes >= MAX_BYTES;
+	return batch->size() >= MinValue(rows_sent, capacity) || batch->GetAllocationSize() - empty_bytes >= MAX_BYTES;
 }
 
 void RowBatch::Append(const DataChunk &chunk, const SelectionVector &rows, idx_t count, const send_t &send) {
@@ -32,10 +42,10 @@ void RowBatch::Append(const DataChunk &chunk, const SelectionVector &rows, idx_t
 	for (idx_t done = 0; done < count;) {
 		if (!batch) {
 			batch = make_uniq<DataChunk>();
-			batch->Initialize(allocator, types);
+			batch->Initialize(allocator, types, capacity);
 			empty_bytes = batch->GetAllocationSize();
 		}
-		auto step = MinValue<idx_t>(count - done, STANDARD_VECTOR_SIZE - batch->size());
+		auto step = MinValue(count - done, capacity - batch->size());
 		if (!has_constant_size) {
 			step = MinValue(step, ROWS_PER_CHECK);
 		}

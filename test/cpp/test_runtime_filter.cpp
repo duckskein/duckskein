@@ -234,6 +234,19 @@ TEST_CASE("A scan sends the rows that match the build side of a join (DSK-FILTER
 	}
 }
 
+TEST_CASE("A runtime filter that lets many rows pass is still worth it (DSK-FILTER-016)", "[runtime_filter]") {
+	TestTables tables;
+	// Three quarters of the rows have a match, which the scans notice after a few thousand rows.
+	tables.Create("probe", 100000, "i AS k, i % 100 AS v");
+	tables.Create("build", 300000, "i AS k");
+	const string query = "SELECT count(*), sum(p.v) FROM probe p JOIN (FROM build WHERE k % 4 <> 0) b USING (k)";
+	tables.Cluster().Compare(query);
+	REQUIRE(StringUtil::Contains(tables.Analyze(query), "Runtime Filter 0"));
+	const auto sent = tables.RowsSent(query)[0];
+	REQUIRE(sent >= 75000);
+	REQUIRE(sent <= 78000);
+}
+
 TEST_CASE("A runtime filter reduces the rows behind another one (DSK-FILTER-016)", "[runtime_filter]") {
 	LargeTables tables;
 	// Nothing but the filter for `middle` tells that it lacks most keys of `probe`.
@@ -256,13 +269,7 @@ TEST_CASE("Joins that keep rows without a match do not filter them (DSK-FILTER-0
 	                                   "SELECT count(*) FROM probe WHERE k IN (SELECT k FROM " + build + ") OR v = 3");
 	INFO(query);
 	tables.Cluster().Compare(query);
-	for (const auto &filter : {"Runtime Filter 0", "Runtime Filter 1"}) {
-		const auto text = tables.Analyze(query);
-		// DuckDB may swap the sides. Then the filter is for the side that loses its rows without a match.
-		if (StringUtil::Contains(text, filter)) {
-			REQUIRE(std::count(tables.RowsSent(query).begin(), tables.RowsSent(query).end(), 30000) > 0);
-		}
-	}
+	REQUIRE_FALSE(StringUtil::Contains(tables.Analyze(query), "Runtime Filter"));
 }
 
 TEST_CASE("NULL and NaN are join keys like in DuckDB (DSK-FILTER-001)", "[runtime_filter]") {

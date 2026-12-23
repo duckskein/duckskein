@@ -286,13 +286,14 @@ vector<unique_ptr<Expression>> JoinKeyFilter::CreateConditions(const shared_ptr<
 	conditions.push_back(BoundComparisonExpression::Create(ExpressionType::COMPARE_LESSTHANOREQUALTO, reference(),
 	                                                       make_uniq<BoundConstantExpression>(highest)));
 	if (filter->HasBloomFilter()) {
-		// DuckDB stops testing rows if the filter lets most of them pass.
-		float selectivity_threshold;
-		idx_t vectors_to_check;
-		GetThresholdAndVectorsToCheck(SelectivityOptionalFilterType::BF, selectivity_threshold, vectors_to_check);
+		// DuckDB stops testing rows if the first ones show that the filter lets too many pass. For its own filters,
+		// that is more than a half. A row that this one lets pass is not only probed: it is copied, sent and decoded
+		// first.
+		constexpr float MAX_PASSING_ROWS = 0.9F;
+		constexpr idx_t VECTORS_TO_CHECK = 6;
 		// Its condition is an expression of its own, about its only argument.
 		auto condition = CreateSelectivityOptionalFilterExpression(MakeMayContainKey(filter, key(0)), type,
-		                                                           selectivity_threshold, vectors_to_check);
+		                                                           MAX_PASSING_ROWS, VECTORS_TO_CHECK);
 		condition->Cast<BoundFunctionExpression>().GetChildrenMutable()[0] = reference();
 		conditions.push_back(std::move(condition));
 	}

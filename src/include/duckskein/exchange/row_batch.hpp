@@ -24,6 +24,8 @@ private:
 
 	Allocator &allocator;
 	const vector<LogicalType> &types;
+	// How many rows fit into a batch
+	const idx_t capacity;
 	const bool has_constant_size;
 	unique_ptr<DataChunk> batch;
 	// The memory of a batch without rows
