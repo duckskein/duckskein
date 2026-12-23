@@ -1,5 +1,5 @@
 # name: test/sql/duckskein/duckskein_interface.test
-# description: DSK-IFACE-001..005, DSK-CLUSTER-001..017: settings, functions and errors of the loadable extension
+# description: DSK-IFACE-001..005, DSK-CLUSTER-001, 002, 005: settings, functions and errors of the loadable extension
 # group: [duckskein]
 
 require parquet

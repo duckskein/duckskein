@@ -5,6 +5,7 @@ Results of distributed execution are compared, in order, with `duckskein_executi
 """
 
 import os
+import signal
 import tempfile
 import threading
 import time
@@ -158,10 +159,12 @@ class KilledProcesses(ArtifactTest):
 
     # More rows than anybody can join
     ENDLESS = "SELECT count(*) FROM {rows} a JOIN {rows} b USING (g) JOIN {rows} c USING (g) WHERE a.i + b.i <> c.i;"
+    SUMS = "SELECT g, count(*), sum(i) FROM {rows} GROUP BY g ORDER BY g;"
 
     @classmethod
     def write_data(cls):
         cls.rows = cls.write_files("rows", "i, i % 3 AS g")
+        cls.sums = cls.cluster.execute(cls.SUMS.format(rows=cls.rows), "off")
 
     def setUp(self):
         self.victims = Cluster()
@@ -198,7 +201,7 @@ class KilledProcesses(ArtifactTest):
     def test_worker(self):
         """DSK-FAIL-008"""
         coordinator, killed, other = self.victims.sessions
-        killed.kill()
+        os.kill(killed.pid, signal.SIGKILL)
         self.query.join(timeout=5)
         self.assertFalse(self.query.is_alive())
         self.assertRegex(self.errors[0], f"WORKER_LOST.*{killed.endpoint}")
@@ -207,17 +210,18 @@ class KilledProcesses(ArtifactTest):
         self.assertCountEqual(
             workers, [(coordinator.endpoint, "true"), (killed.endpoint, "false"), (other.endpoint, "true")]
         )
+        self.assertEqual(self.victims.execute(self.SUMS.format(rows=self.rows), "force"), self.sums)
 
     def test_coordinator(self):
         """DSK-FAIL-006"""
         coordinator, *workers = self.victims.sessions
-        coordinator.kill()
+        os.kill(coordinator.pid, signal.SIGKILL)
         self.query.join()
         self.wait_for_active_queries({worker.endpoint: "0" for worker in workers}, 5)
         self.observer.execute(f"CALL duckskein_remove_worker('victims', '{coordinator.endpoint}');")
         self.observer.execute("SET duckskein_cluster = 'victims';")
         self.addCleanup(self.observer.execute, "SET duckskein_cluster = 'artifact';")
-        self.assert_same_as_local(f"SELECT g, count(*), sum(i) FROM {self.rows} GROUP BY g ORDER BY g;")
+        self.assertEqual(self.cluster.execute(self.SUMS.format(rows=self.rows), "force"), self.sums)
 
 
 class RelativePaths(unittest.TestCase):

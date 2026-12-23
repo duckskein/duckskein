@@ -16,6 +16,7 @@ jobs:
   fuzz:
     name: Random Statements
     runs-on: ubuntu-24.04
+    timeout-minutes: 240
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -46,6 +47,7 @@ jobs:
   sanitizers:
     name: C++ Tests (${{ matrix.sanitizer }} sanitizer)
     runs-on: ubuntu-24.04
+    timeout-minutes: 300
     strategy:
       fail-fast: false
       matrix:

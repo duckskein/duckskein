@@ -19,7 +19,7 @@ from cluster import BUILD_DIR, EXTENSION, Session, start_worker  # noqa: E402
 
 DUCKDB = ROOT / "third_party" / "duckdb"
 # The build of DuckDB also registers the SQL tests of DuckSkein, which start a cluster of their own.
-FAST_TESTS = ("~[.]", "~*/duckskein/test/sql/*")
+FAST_TESTS = ("~[.]", "~*/test/sql/duckskein/*")
 # Upstream DuckDB tests that require >= 3 threads (fail on 2-core runners with default threads,
 # whereas overriding max_threads globally breaks test/sql/settings/reset/reset_threads.test).
 MULTI_THREAD_TESTS = (

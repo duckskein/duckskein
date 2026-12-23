@@ -28,7 +28,8 @@ Examples:
 
 Exit codes:
   0  Coverage meets --min-line-coverage (and all test commands succeeded, unless --ignore-test-failures).
-  1  Coverage is below --min-line-coverage or uncovered changed lines exist (when --fail-on-uncovered is set).
+  1  Coverage is below --min-line-coverage, a changed source file is not part of the binaries, or uncovered changed
+     lines exist (when --fail-on-uncovered is set).
   2  Coverage toolchain unavailable or no instrumented profile data found.
   3  Test command or git diff failed.
 """
@@ -335,6 +336,12 @@ def main():
             encoding="utf-8",
         )
 
+    # Headers may have no code of their own, but a source file without any is not part of the binary.
+    not_built = [os.path.relpath(path, repo_root) for path in sorted(changed)
+                 if path not in file_lines and Path(path).suffix.lower() in {".c", ".cc", ".cpp", ".cxx"}]
+    if not_built:
+        sys.stderr.write(f"FAILED: the binaries contain nothing of {', '.join(not_built)}\n")
+        sys.exit(1)
     if total_lines > 0 and line_pct < args.min_line_coverage:
         sys.stderr.write(
             f"FAILED: changed-line coverage {line_pct:.2f}% is below threshold {args.min_line_coverage:.2f}%\n"

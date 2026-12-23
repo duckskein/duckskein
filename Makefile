@@ -11,6 +11,8 @@ EXTENSION_STATIC_BUILD ?= 0
 EXT_FLAGS += -DEXPORT_DYNAMIC_SYMBOLS=1
 # The other SQL files are parts of test/native.
 TESTS_BASE_DIRECTORY ?= test/sql/
+# A test that fails now and then is a failure. By default, the test runner repeats it in CI.
+T ?= "$(TESTS_BASE_DIRECTORY)*" --max-retries 0
 
 include third_party/extension-ci-tools/makefiles/duckdb_extension.Makefile
 
