@@ -63,15 +63,15 @@ TEST_CASE("Distributed TPC-H gives the results of a local run (DSK-DIFF-004)", "
 	TestDirectory directory;
 	ExportTables(cluster, directory, "CALL dbgen(sf = 0.05)");
 	SECTION("rows go through the network") {
-		// Every TPC-H query must distribute across all 3 Workers, and selective star joins must push runtime filters.
+		// Every query runs on all Workers, and the keys of selective joins filter the scans of other stages.
 		CheckDistributedPlans(cluster, "SELECT query_nr, query FROM tpch_queries() ORDER BY query_nr", 22);
-		for (const int32_t query_nr : {3, 5, 10, 12}) {
+		for (const int32_t query_nr : {5, 7, 8, 9, 18, 21}) {
 			const auto sql =
 			    GetText(cluster.Coordinator(),
 			            StringUtil::Format("SELECT query FROM tpch_queries() WHERE query_nr = %d", query_nr));
 			const auto analyze = Rows(*cluster.RunDistributed("EXPLAIN ANALYZE " + sql))[0];
 			INFO("TPC-H Q" << query_nr << "\n" << analyze);
-			REQUIRE(StringUtil::Contains(analyze, "Stage 0"));
+			REQUIRE(StringUtil::Contains(analyze, "Runtime Filter 0"));
 		}
 	}
 	SECTION("rows go through files") {

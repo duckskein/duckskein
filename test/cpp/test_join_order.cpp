@@ -135,24 +135,48 @@ TEST_CASE("Without several Workers, DuckDB orders the joins as always (DSK-OPT-0
 	REQUIRE(Rows(*Run(cluster.Coordinator(), query)) == expected);
 }
 
-TEST_CASE("Large build sides exceed the broadcast memory cap and hash-repartition instead (DSK-OPT-004)",
-          "[join_order]") {
+TEST_CASE("Workers get no copy of a large side if they can divide it (DSK-OPT-004)", "[join_order]") {
 	TestTables fixture;
-	// probe ~ 240000 rows * 72 bytes (~17.3 MB); build ~ 60000 rows * 72 bytes (~4.3 MB).
-	// Without a broadcast cap, 3 * 4.3 MB < 17.3 MB + 4.3 MB so the cost model broadcasts `build`.
-	// With memory_limit = 24 MiB, MaxBroadcastBytes = 3 MiB < 4.3 MB, forcing hash repartition of both sides.
+	auto &coordinator = fixture.Cluster().Coordinator();
 	fixture.Create("probe", 240000, "i AS k, 'p' || i AS s1, 'q' || i AS s2");
-	fixture.Create("build", 60000, "i AS k, 'b' || i AS s1, 'c' || i AS s2");
-	const string query =
-	    "SELECT count(*), sum(p.k), max(p.s1), max(p.s2), max(b.s1), max(b.s2) FROM probe p JOIN build b ON p.k = b.k";
+	fixture.Create("build", 90000, "i AS k, 'b' || i AS s1, 'c' || i AS s2");
+	fixture.Create("other", 90000, "i AS k, 'o' || i AS s1, 'r' || i AS s2");
+	const string columns = "count(*), max(p.s1), max(p.s2), max(b.s1), max(b.s2)";
+	const auto limit_memory = [&]() {
+		// A copy may take an eighth of it, which is less than the bytes of any of the tables.
+		Run(coordinator, "SET memory_limit = '48MB'");
+	};
+	// The last stage has a row of each Worker, unless the Coordinator does the join.
+	const vector<idx_t> only_build_moves {90000, 3};
+	const vector<idx_t> all_rows_move {240000, 90000, 3};
 
-	// Under default memory_limit, build is broadcast and probe is scanned without an exchange stage.
-	const auto broadcast_rows = fixture.RowsSent(query);
-	REQUIRE(broadcast_rows.size() == 2);
-
-	// Under a tight memory_limit, build exceeds MaxBroadcastBytes so both sides repartition instead of broadcasting.
-	Run(fixture.Cluster().Coordinator(), "SET memory_limit = '24MB'");
-	const auto repartition_rows = fixture.RowsSent(query);
-	REQUIRE(repartition_rows.size() >= 3);
-	fixture.Cluster().Compare(query);
+	SECTION("Both sides are divided by an equal key") {
+		const auto query = "SELECT " + columns + " FROM probe p JOIN build b USING (k)";
+		// By the bytes on the network alone, the copies would be better.
+		REQUIRE(fixture.RowsSent(query) == only_build_moves);
+		limit_memory();
+		REQUIRE(fixture.RowsSent(query) == all_rows_move);
+		fixture.Cluster().Compare(query);
+	}
+	// In the other cases, the Coordinator would need the same memory, and would have to join all rows alone.
+	SECTION("NOT IN depends on every row of the right side") {
+		const string query = "SELECT count(*), max(s1) FROM build WHERE (s1, s2) NOT IN (SELECT (s1, s2) FROM probe)";
+		limit_memory();
+		REQUIRE(fixture.RowsSent(query) == vector<idx_t> {240000, 3});
+		fixture.Cluster().Compare(query);
+	}
+	SECTION("Ranges have no equal keys") {
+		const auto query = "SELECT " + columns + " FROM probe p JOIN build b ON p.k BETWEEN b.k - 1 AND b.k";
+		limit_memory();
+		REQUIRE(fixture.RowsSent(query) == only_build_moves);
+		fixture.Cluster().Compare(query);
+	}
+	SECTION("The order of several joins") {
+		const auto query = "SELECT " + columns +
+		                   ", max(o.s1), max(o.s2) FROM probe p JOIN other o USING (k) "
+		                   "JOIN build b ON o.k BETWEEN b.k - 1 AND b.k";
+		limit_memory();
+		REQUIRE(fixture.RowsSent(query) == vector<idx_t> {240000, 90000, 90000, 3});
+		fixture.Cluster().Compare(query);
+	}
 }

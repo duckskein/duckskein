@@ -235,16 +235,20 @@ private:
 		const double gathered_bytes = (left_on_coordinator ? 0 : left_bytes) + (right_on_coordinator ? 0 : right_bytes);
 		add(alone * (join_cost + CostOfMoving(gathered_bytes)), Placement {true, 0});
 
+		const bool can_partition = keys.found && !left_on_coordinator && !right_on_coordinator;
+		const auto may_copy = [&](double bytes) {
+			return !can_partition || bytes <= max_broadcast_bytes;
+		};
 		// DuckDB may still swap the sides of an inner join, so that the Coordinator can send either of them.
-		if (!left_on_coordinator && CanReplicate(type, JoinSide::RIGHT) && right_bytes <= max_broadcast_bytes) {
+		if (!left_on_coordinator && CanReplicate(type, JoinSide::RIGHT) && may_copy(right_bytes)) {
 			const double bytes = right_on_coordinator ? alone * right_bytes : right_bytes;
 			add(join_cost + CostOfCopying(right_rows, bytes, worker_count), left.placement);
 		}
-		if (!right_on_coordinator && CanReplicate(type, JoinSide::LEFT) && left_bytes <= max_broadcast_bytes) {
+		if (!right_on_coordinator && CanReplicate(type, JoinSide::LEFT) && may_copy(left_bytes)) {
 			const double bytes = left_on_coordinator ? alone * left_bytes : left_bytes;
 			add(join_cost + CostOfCopying(left_rows, bytes, worker_count), right.placement);
 		}
-		if (!keys.found || left_on_coordinator || right_on_coordinator) {
+		if (!can_partition) {
 			return;
 		}
 		// The rows go to the Worker that the hash of their keys selects. A side that is there already can stay.

@@ -467,12 +467,14 @@ bool Fragmenter::CollocateJoinSides(const PhysicalOperator &join, Fragment &left
 		// Otherwise, the Coordinator gets the rows of the left side and joins them itself. It cannot send a left side,
 		// which the Workers would read only while somebody takes their rows. See CoordinatorStage.
 		if (left.distribution != Distribution::PARTITIONED || !CanReplicate(type, JoinSide::RIGHT) ||
-		    right_bytes > max_broadcast_bytes || right_bytes * static_cast<double>(worker_count) >= left_bytes) {
+		    right_bytes * static_cast<double>(worker_count) >= left_bytes) {
 			return false;
 		}
 		right = CutStage(right, ExchangeKind::BROADCAST);
 		return true;
 	}
+	const auto keys = GetJoinKeys(join);
+	const bool has_keys = !keys.left.empty();
 	const auto cost_of_copying = [&](const Fragment &copied, JoinSide side, double bytes, const Fragment &other) {
 		if (other.distribution != Distribution::PARTITIONED || !CanReplicate(type, side)) {
 			return IMPOSSIBLE;
@@ -480,7 +482,7 @@ bool Fragmenter::CollocateJoinSides(const PhysicalOperator &join, Fragment &left
 		if (copied.distribution == Distribution::REPLICATED) {
 			return 0.0;
 		}
-		if (bytes > max_broadcast_bytes) {
+		if (has_keys && bytes > max_broadcast_bytes) {
 			return IMPOSSIBLE;
 		}
 		const auto rows = static_cast<double>(copied.root.get().estimated_cardinality);
@@ -490,8 +492,7 @@ bool Fragmenter::CollocateJoinSides(const PhysicalOperator &join, Fragment &left
 	const double copy_left = is_asof ? IMPOSSIBLE : cost_of_copying(left, JoinSide::LEFT, left_bytes, right);
 	const double copy_right = cost_of_copying(right, JoinSide::RIGHT, right_bytes, left);
 
-	const auto keys = GetJoinKeys(join);
-	const double move_both = keys.left.empty() ? IMPOSSIBLE : CostOfMoving(left_bytes + right_bytes);
+	const double move_both = has_keys ? CostOfMoving(left_bytes + right_bytes) : IMPOSSIBLE;
 	// A side that is partitioned by some of the keys can stay where it is.
 	const auto left_partner = MapColumns(right.hash_columns, keys.right, keys.left);
 	const auto right_partner = MapColumns(left.hash_columns, keys.left, keys.right);
