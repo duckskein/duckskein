@@ -1,5 +1,8 @@
 #include "duckskein/network/link.hpp"
 
+#include "duckdb/common/string_util.hpp"
+#include "duckskein/common/error.hpp"
+
 namespace duckdb {
 namespace duckskein {
 
@@ -14,6 +17,14 @@ Link::~Link() {
 }
 
 void Link::Send(MessageType type, shared_ptr<const MemoryStream> payload) {
+	if (payload && payload->GetPosition() > TcpStream::MAX_FRAME_PAYLOAD_BYTES) {
+		// An error of the connection would look like a lost node.
+		ThrowDuckSkeinError(
+		    DuckSkeinErrorClass::EXCHANGE_FAILED, "MESSAGE_TOO_LARGE",
+		    StringUtil::Format("a row or a message has %s, but at most %s can be sent",
+		                       StringUtil::BytesToHumanReadableString(payload->GetPosition()),
+		                       StringUtil::BytesToHumanReadableString(TcpStream::MAX_FRAME_PAYLOAD_BYTES)));
+	}
 	{
 		std::lock_guard<std::mutex> guard(lock);
 		if (closed) {

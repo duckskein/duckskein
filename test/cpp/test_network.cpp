@@ -536,6 +536,17 @@ TEST_CASE("Links carry messages until one side closes them", "[network]") {
 	}
 }
 
+TEST_CASE("A message that is too large fails its sender, not the connection (DSK-EXCHANGE-017)", "[network]") {
+	Link link(Allocator::DefaultAllocator());
+	data_t byte = 0;
+	// Nobody reads the bytes that this stream does not have.
+	auto message = make_shared_ptr<MemoryStream>(&byte, TcpStream::MAX_FRAME_PAYLOAD_BYTES + 1);
+	message->SetPosition(TcpStream::MAX_FRAME_PAYLOAD_BYTES);
+	REQUIRE_NOTHROW(link.Send(MessageType::EXCHANGE_ROWS, message));
+	message->SetPosition(TcpStream::MAX_FRAME_PAYLOAD_BYTES + 1);
+	RequireError([&]() { link.Send(MessageType::EXCHANGE_ROWS, message); }, "MESSAGE_TOO_LARGE");
+}
+
 TEST_CASE("A Worker is lost however its connection breaks (DSK-FAIL-007, DSK-FAIL-008)", "[network]") {
 	TcpListener listener(Endpoint::Parse("127.0.0.1:0"), TransportSettings());
 	RawClient worker(listener.BoundEndpoint());
