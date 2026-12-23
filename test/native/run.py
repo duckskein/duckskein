@@ -20,6 +20,23 @@ from cluster import BUILD_DIR, EXTENSION, Session, start_worker  # noqa: E402
 DUCKDB = ROOT / "third_party" / "duckdb"
 # The build of DuckDB also registers the SQL tests of DuckSkein, which start a cluster of their own.
 FAST_TESTS = ("~[.]", "~*/duckskein/test/sql/*")
+# Upstream DuckDB tests that require >= 3 threads (fail on 2-core runners with default threads,
+# whereas overriding max_threads globally breaks test/sql/settings/reset/reset_threads.test).
+MULTI_THREAD_TESTS = (
+    "test/sql/settings/operator_memory_limit.test",
+    "test/sql/storage/test_eviction_queue_dead_nodes_underflow.test",
+    "test/sql/aggregate/grouping_sets/many_duplicate_grouping_sets.test",
+)
+
+
+def run_batch(selection, config, args, temp, env):
+    command = [
+        *(sys.executable, "scripts/ci/run_tests.py", str(BUILD_DIR / "test/unittest"), *selection),
+        *("--test-config", str(config), "--workers", args.jobs, "--max-retries", "0"),
+        *("--batch-size", args.batch_size),
+        *("--max-failures", "1000000", "--test-flags", f"--test-dir {DUCKDB} --temp-dir-root {temp}/tests"),
+    ]
+    return subprocess.run(command, cwd=DUCKDB, env=env, check=False).returncode
 
 
 def main():
@@ -45,14 +62,16 @@ def main():
                     sessions.append(Session(cwd=DUCKDB, env=env))
                     env[f"DUCKSKEIN_WORKER_{i}"] = start_worker(sessions[-1])
             # Catch wants tests that match one of the patterns in one argument, and all of them in several arguments.
+            if not args.patterns and (os.cpu_count() or 1) < 4:
+                main_selection = (*FAST_TESTS, *(f"~{t}" for t in MULTI_THREAD_TESTS))
+                rc = run_batch(main_selection, config, args, temp, env)
+                if rc != 0:
+                    return rc
+                mt_config = Path(temp, "four_threads.json")
+                mt_config.write_text(json.dumps({"extends": [str(config.resolve())], "max_threads": 4}))
+                return run_batch([",".join(MULTI_THREAD_TESTS)], mt_config, args, temp, env)
             selection = [",".join(args.patterns)] if args.patterns else FAST_TESTS
-            command = [
-                *(sys.executable, "scripts/ci/run_tests.py", str(BUILD_DIR / "test/unittest"), *selection),
-                *("--test-config", str(config), "--workers", args.jobs, "--max-retries", "0"),
-                *("--batch-size", args.batch_size),
-                *("--max-failures", "1000000", "--test-flags", f"--test-dir {DUCKDB} --temp-dir-root {temp}/tests"),
-            ]
-            return subprocess.run(command, cwd=DUCKDB, env=env, check=False).returncode
+            return run_batch(selection, config, args, temp, env)
         finally:
             for session in sessions:
                 session.kill()

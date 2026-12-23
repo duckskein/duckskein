@@ -142,13 +142,13 @@ jobs:
       - name: Install build toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ninja-build ccache
+          sudo apt-get install -y --no-install-recommends ninja-build clang lld ccache
 
       - name: Configure ccache
         uses: hendrikmuhs/ccache-action@v1.2
         with:
-          key: duckskein-linux-core-${{ hashFiles('patches/core/*') }}
-          restore-keys: duckskein-linux-core-
+          key: duckskein-linux-clang-core-${{ hashFiles('patches/core/*') }}
+          restore-keys: duckskein-linux-clang-core-
           max-size: 2G
 
       - name: Build DuckDB without the extension, with its C++ tests
@@ -156,8 +156,13 @@ jobs:
           # Without debug information, because the disk of the runner is too small for it.
           cmake -G Ninja -S third_party/duckdb -B build/core \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld \
+            -DCMAKE_SHARED_LINKER_FLAGS=-fuse-ld=lld \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DBUILD_SHELL=0 \
             -DBUILD_EXTENSIONS="parquet;json;icu"
           # The SQL tests also load the extensions that belong to the tests.
           cmake --build build/core
@@ -172,9 +177,24 @@ jobs:
 
       - name: Run the SQL tests with every plan encoded and restored
         working-directory: third_party/duckdb
-        run: >
-          python3 scripts/ci/run_tests.py ../../build/core/test/unittest "~[.]"
-          --test-config test/configs/verify_physical_plan_codec.json
+        run: |
+          MULTI_THREAD_TESTS=(
+            test/sql/settings/operator_memory_limit.test
+            test/sql/storage/test_eviction_queue_dead_nodes_underflow.test
+            test/sql/aggregate/grouping_sets/many_duplicate_grouping_sets.test
+          )
+          if [ "$(nproc)" -lt 4 ]; then
+            python3 scripts/ci/run_tests.py ../../build/core/test/unittest "~[.]" \
+              "~${MULTI_THREAD_TESTS[0]}" "~${MULTI_THREAD_TESTS[1]}" "~${MULTI_THREAD_TESTS[2]}" \
+              --test-config test/configs/verify_physical_plan_codec.json
+            printf '{"extends": ["%s/test/configs/verify_physical_plan_codec.json"], "max_threads": 4}\n' "$PWD" > /tmp/verify_codec_4threads.json
+            python3 scripts/ci/run_tests.py ../../build/core/test/unittest \
+              "$(IFS=,; echo "${MULTI_THREAD_TESTS[*]}")" \
+              --test-config /tmp/verify_codec_4threads.json
+          else
+            python3 scripts/ci/run_tests.py ../../build/core/test/unittest "~[.]" \
+              --test-config test/configs/verify_physical_plan_codec.json
+          fi
 
   linux-coverage-and-release:
     name: Linux (Clang, Tests, >=95% Diff Coverage, Release)
