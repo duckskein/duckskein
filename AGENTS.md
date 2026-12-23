@@ -108,8 +108,18 @@ third_party/duckdb/build/reldebug/test/unittest --test-config third_party/duckdb
 Every production change MUST achieve **>= 95% line coverage** (and high branch coverage) on changed/added production C++ lines, verified with LLVM source-based coverage (`scripts/diff_coverage.py`):
 
 ```bash
-# Measure diff coverage against merge-base (fails if changed-line coverage < 95%)
-python3 scripts/diff_coverage.py --base <base_sha> --min-line-coverage 95 -- <test command>
+# Build the C++ tests with coverage
+export CC=clang CXX=clang++
+cmake -G Ninja -S third_party/duckdb -B build/coverage \
+  -DEXTENSION_STATIC_BUILD=0 -DDUCKDB_EXTENSION_CONFIGS="$PWD/extension_config.cmake" \
+  -DDUCKSKEIN_BUILD_CPP_TESTS=ON -DDUCKSKEIN_ENABLE_COVERAGE=ON \
+  -DENABLE_UNITTEST_CPP_TESTS=FALSE -DCMAKE_BUILD_TYPE=RelWithDebInfo
+cmake --build build/coverage --target duckskein_unittest
+
+# Run them, and measure the coverage of the lines changed since the merge-base (fails below 95%)
+python3 scripts/diff_coverage.py --base origin/main --paths src/ --min-line-coverage 95 \
+  --binary build/coverage/extension/duckskein/duckskein_unittest \
+  -- build/coverage/extension/duckskein/duckskein_unittest
 ```
 
 Test quality rules:
