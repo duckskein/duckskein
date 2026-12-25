@@ -94,9 +94,9 @@ private:
 	unordered_map<uint32_t, IncomingWindowHalo> window_halo_data;
 	unordered_set<uint32_t> completed_window_halos;
 	vector<shared_ptr<ClientContext>> contexts;
-	// What a COPY has written, and where it reports that
+	// What a COPY has written, and where each COPY stage reports that
 	vector<string> written_files;
-	shared_ptr<ExchangeOutput> copy_report;
+	vector<shared_ptr<ExchangeOutput>> copy_reports;
 	// The Workers that have been connected to this one, and how many of them still are
 	unordered_set<idx_t> joined_workers;
 	idx_t connected_workers = 0;

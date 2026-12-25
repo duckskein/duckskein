@@ -36,6 +36,9 @@ string FindExpressionObstacle(ClientContext &context, const PhysicalOperator &op
 // Returns why a Worker cannot evaluate `expression`, or an empty string if it can.
 string FindExpressionObstacle(ClientContext &context, const Expression &expression);
 
+// Whether a function name depends on Coordinator-local session state and must not execute on Workers.
+bool IsSessionFunction(const string &name);
+
 // Returns true if the given serialization callback emits a non-null `encryption_config` property.
 bool HasSerializedEncryptionConfig(const std::function<void(Serializer &)> &serialize_fn);
 

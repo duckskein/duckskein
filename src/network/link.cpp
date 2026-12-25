@@ -16,7 +16,7 @@ Link::~Link() {
 	}
 }
 
-void Link::Send(MessageType type, shared_ptr<const MemoryStream> payload) {
+bool Link::Send(MessageType type, shared_ptr<const MemoryStream> payload) {
 	if (payload && payload->GetPosition() > TcpStream::MAX_FRAME_PAYLOAD_BYTES) {
 		// An error of the connection would look like a lost node.
 		ThrowDuckSkeinError(
@@ -28,11 +28,12 @@ void Link::Send(MessageType type, shared_ptr<const MemoryStream> payload) {
 	{
 		std::lock_guard<std::mutex> guard(lock);
 		if (closed) {
-			return;
+			return false;
 		}
 		outbox.push_back({type, std::move(payload)});
 	}
 	changed.notify_all();
+	return true;
 }
 
 void Link::Run(unique_ptr<TcpStream> connection, const handler_t &handler) {

@@ -245,9 +245,15 @@ void WorkerQuery::ServeCoordinator(unique_ptr<TcpStream> connection) {
 		}
 	}
 	Stop();
-	// If the connection has broken, the statement may have succeeded, but only if this Worker finished sending its full
+	// If the connection has broken, the statement may have succeeded, but only if this Worker finished sending every
 	// COPY report (including EXCHANGE_END).
-	if (copy_report && !copy_report->HasFinished()) {
+	bool incomplete_copy = false;
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		incomplete_copy = std::any_of(copy_reports.begin(), copy_reports.end(),
+		                              [](const shared_ptr<ExchangeOutput> &report) { return !report->HasFinished(); });
+	}
+	if (incomplete_copy) {
 		DiscardFiles();
 	}
 }
@@ -779,7 +785,11 @@ PhysicalOperator &WorkerQuery::RestorePlan(ClientContext &context, const StageTa
 		}
 	}
 	if (root->type == PhysicalOperatorType::COPY_TO_FILE) {
-		copy_report = exchanges.GetOutput(task.stage);
+		auto report = exchanges.GetOutput(task.stage);
+		{
+			std::lock_guard<std::mutex> guard(lock);
+			copy_reports.push_back(std::move(report));
+		}
 		CopyListener::Attach(context, root->Cast<PhysicalCopyToFile>(), [this](const string &path) {
 			{
 				std::lock_guard<std::mutex> guard(lock);

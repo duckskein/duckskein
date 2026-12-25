@@ -148,30 +148,13 @@ bool AnyExpressionOf(const PhysicalOperator &op, const ExpressionPredicate &matc
 
 // Returns what an expression needs that only the Coordinator has, or an empty string.
 string FindLocalState(const Expression &expression) {
-	static const case_insensitive_set_t SESSION_FUNCTIONS = {"nextval",
-	                                                         "currval",
-	                                                         "setval",
-	                                                         "setseed",
-	                                                         "getvariable",
-	                                                         "current_setting",
-	                                                         "current_database",
-	                                                         "current_schema",
-	                                                         "current_schemas",
-	                                                         "in_search_path",
-	                                                         "current_query",
-	                                                         "current_query_id",
-	                                                         "current_connection_id",
-	                                                         "txid_current",
-	                                                         "current_transaction_id",
-	                                                         "getenv",
-	                                                         "write_log"};
 	// The functions that a client registers through the C API carry an object of this process.
 	bool is_registered_here = false;
 	switch (expression.GetExpressionClass()) {
 	case ExpressionClass::BOUND_FUNCTION: {
 		const auto &call = expression.Cast<BoundFunctionExpression>();
 		const auto &function = call.Function();
-		if (SESSION_FUNCTIONS.count(function.GetName().GetIdentifierName())) {
+		if (IsSessionFunction(function.GetName().GetIdentifierName())) {
 			return "a function uses the state of the session";
 		}
 		if (function.HasBindLambdaCallback() && call.BindInfo()) {
@@ -463,6 +446,27 @@ private:
 };
 
 } // namespace
+
+bool IsSessionFunction(const string &name) {
+	static const case_insensitive_set_t SESSION_FUNCTIONS = {"nextval",
+	                                                         "currval",
+	                                                         "setval",
+	                                                         "setseed",
+	                                                         "getvariable",
+	                                                         "current_setting",
+	                                                         "current_database",
+	                                                         "current_schema",
+	                                                         "current_schemas",
+	                                                         "in_search_path",
+	                                                         "current_query",
+	                                                         "current_query_id",
+	                                                         "current_connection_id",
+	                                                         "txid_current",
+	                                                         "current_transaction_id",
+	                                                         "getenv",
+	                                                         "write_log"};
+	return SESSION_FUNCTIONS.count(name) > 0;
+}
 
 bool HasSerializedEncryptionConfig(const std::function<void(Serializer &)> &serialize_fn) {
 	EncryptionPropertyDetector detector;

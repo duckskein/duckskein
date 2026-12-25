@@ -222,6 +222,36 @@ pair<string, string> SplitUriPathAndQuery(const string &raw) {
 	return {raw, string()};
 }
 
+string LowercaseUriScheme(const string &raw) {
+	const auto scheme = raw.find("://");
+	if (scheme == string::npos) {
+		return raw;
+	}
+	string result = raw;
+	for (idx_t i = 0; i < scheme; i++) {
+		result[i] = StringUtil::CharacterToLower(result[i]);
+	}
+	return result;
+}
+
+bool HasUnsafeRemoteRelativeSegment(const string &rel) {
+	if (rel.empty()) {
+		return true;
+	}
+	idx_t start = 0;
+	for (idx_t i = 0; i <= rel.size(); i++) {
+		if (i == rel.size() || rel[i] == '/') {
+			const idx_t len = i - start;
+			if (len == 0 || (len == 1 && rel[start] == '.') ||
+			    (len == 2 && rel[start] == '.' && rel[start + 1] == '.')) {
+				return true;
+			}
+			start = i + 1;
+		}
+	}
+	return false;
+}
+
 bool HasParentTraversalSegment(const string &raw) {
 	idx_t start = 0;
 	for (idx_t i = 0; i <= raw.size(); i++) {
@@ -341,44 +371,81 @@ bool IsPathWithinDirectory(const string &path, const string &directory) {
 	if (directory.empty() || path.empty()) {
 		return false;
 	}
-	const auto split_path = SplitUriPathAndQuery(path);
-	const auto split_dir = SplitUriPathAndQuery(directory);
-	if (split_path.second != split_dir.second) {
-		return false;
-	}
-	const bool remote_dir = IsRemotePath(split_dir.first);
-	if (remote_dir != IsRemotePath(split_path.first)) {
-		return false;
-	}
-	// Backslashes are literal filename characters on POSIX and in remote URIs, whereas Path::FromString treats them
-	// as separators everywhere; reject them unless comparing Windows local paths.
-	const bool allow_backslash = !remote_dir &&
-#ifdef _WIN32
-	                             true;
-#else
-	                             IsWindowsDriveOrUncPath(split_dir.first);
-#endif
-	if (!allow_backslash && split_path.first.find('\\') != string::npos) {
-		return false;
-	}
-	// Reject parent-directory traversal in the Worker-supplied path. When the trusted target directory itself was
-	// written with un-normalized segments (e.g. `s3://bucket/a/../out`) and `path` starts with that exact prefix,
-	// validate only the relative tail below `directory` so legitimate rollback cleanup still matches.
-	string dir_raw = split_dir.first;
-	while (dir_raw.size() > 1 && (dir_raw.back() == '/' || (allow_backslash && dir_raw.back() == '\\'))) {
-		dir_raw.pop_back();
-	}
-	const bool has_literal_dir_prefix =
-	    split_path.first.size() > dir_raw.size() + 1 && StringUtil::StartsWith(split_path.first, dir_raw) &&
-	    (split_path.first[dir_raw.size()] == '/' || (allow_backslash && split_path.first[dir_raw.size()] == '\\'));
-	const auto traversal_check =
-	    has_literal_dir_prefix ? split_path.first.substr(dir_raw.size() + 1) : split_path.first;
-	if (HasParentTraversalSegment(traversal_check)) {
-		return false;
-	}
 	try {
+		const auto split_path = SplitUriPathAndQuery(path);
+		const auto split_dir = SplitUriPathAndQuery(directory);
+		if (split_path.second != split_dir.second) {
+			return false;
+		}
+		const bool remote_dir = IsRemotePath(split_dir.first);
+		if (remote_dir != IsRemotePath(split_path.first)) {
+			return false;
+		}
+		// Backslashes are literal filename characters on POSIX and in remote URIs, whereas Path::FromString treats
+		// them as separators everywhere; reject them unless comparing Windows local paths.
+		const bool allow_backslash = !remote_dir &&
+#ifdef _WIN32
+		                             true;
+#else
+		                             IsWindowsDriveOrUncPath(split_dir.first);
+#endif
+		if (!allow_backslash && split_path.first.find('\\') != string::npos) {
+			return false;
+		}
 		auto base = Path::FromString(split_dir.first).ToString();
 		auto normalized_path = Path::FromString(split_path.first).ToString();
+		if (remote_dir) {
+			// Object-store keys are literal strings: never let `/./` or `//` in a Worker-reported URI normalize into
+			// the target directory prefix. Accept only a literal prefix matching either the user-supplied target
+			// directory or its Path-normalized base (with scheme lowercased) followed by clean relative segments.
+			const auto dir_lower = LowercaseUriScheme(split_dir.first);
+			const auto path_lower = LowercaseUriScheme(split_path.first);
+			const auto dir_scheme = dir_lower.find("://");
+			const idx_t min_len = dir_scheme != string::npos ? dir_scheme + 3 : 1;
+			string dir_raw = dir_lower;
+			while (dir_raw.size() > min_len && dir_raw.back() == '/') {
+				dir_raw.pop_back();
+			}
+			string base_raw = LowercaseUriScheme(base);
+			while (base_raw.size() > min_len && base_raw.back() == '/') {
+				base_raw.pop_back();
+			}
+			if (dir_scheme != string::npos && base_raw.size() <= min_len) {
+				return false;
+			}
+			const auto match_prefix = [&](const string &prefix_base, string &tail_out) {
+				if (path_lower.size() > prefix_base.size() + 1 && StringUtil::StartsWith(path_lower, prefix_base) &&
+				    path_lower[prefix_base.size()] == '/') {
+					tail_out = path_lower.substr(prefix_base.size() + 1);
+					return true;
+				}
+				return false;
+			};
+			string relative_tail;
+			if (!match_prefix(dir_raw, relative_tail) && !match_prefix(base_raw, relative_tail)) {
+				return false;
+			}
+			if (HasUnsafeRemoteRelativeSegment(relative_tail)) {
+				return false;
+			}
+			const auto prefix = base_raw + "/";
+			return normalized_path.size() > prefix.size() && StringUtil::StartsWith(normalized_path, prefix);
+		}
+		// Reject parent-directory traversal in the Worker-supplied local path. When the trusted target directory
+		// itself was written with un-normalized segments and `path` starts with that exact prefix, validate only the
+		// relative tail below `directory` so legitimate rollback cleanup still matches.
+		string dir_raw = split_dir.first;
+		while (dir_raw.size() > 1 && (dir_raw.back() == '/' || (allow_backslash && dir_raw.back() == '\\'))) {
+			dir_raw.pop_back();
+		}
+		const bool has_literal_dir_prefix =
+		    split_path.first.size() > dir_raw.size() + 1 && StringUtil::StartsWith(split_path.first, dir_raw) &&
+		    (split_path.first[dir_raw.size()] == '/' || (allow_backslash && split_path.first[dir_raw.size()] == '\\'));
+		const auto traversal_check =
+		    has_literal_dir_prefix ? split_path.first.substr(dir_raw.size() + 1) : split_path.first;
+		if (HasParentTraversalSegment(traversal_check)) {
+			return false;
+		}
 		if (allow_backslash) {
 			std::replace(base.begin(), base.end(), '\\', '/');
 			std::replace(normalized_path.begin(), normalized_path.end(), '\\', '/');
@@ -456,15 +523,15 @@ CoordinatorQuery::~CoordinatorQuery() {
 		// Workers have deleted their files, except for those that are lost. Clean up any partial files reported by
 		// Workers or matching each COPY's unique tag.
 		for (const auto &copy : discard_copies) {
-			if (IsRemotePath(copy.directory) && !serialized_secrets.empty()) {
-				try {
+			try {
+				if (IsRemotePath(copy.directory) && !serialized_secrets.empty()) {
 					QuerySecretSession secret_session(db, settings, serialized_secrets);
 					DeleteOrphanedCopyFiles(secret_session.GetFileSystem(), copy.directory, copy.file_tag,
 					                        copy.new_directory, created_files);
-				} catch (const std::exception &) {
+				} else {
+					DeleteOrphanedCopyFiles(fs, copy.directory, copy.file_tag, copy.new_directory, created_files);
 				}
-			} else {
-				DeleteOrphanedCopyFiles(fs, copy.directory, copy.file_tag, copy.new_directory, created_files);
+			} catch (const std::exception &) {
 			}
 		}
 	}

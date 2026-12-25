@@ -72,7 +72,8 @@ public:
 	Link(const Link &) = delete;
 	Link &operator=(const Link &) = delete;
 
-	void Send(MessageType type, shared_ptr<const MemoryStream> payload = nullptr);
+	// Enqueues a message for delivery. Returns false if the link is already closed.
+	bool Send(MessageType type, shared_ptr<const MemoryStream> payload = nullptr);
 
 	// Uses the connection until one side closes the link, and passes every received message to `handler`. Throws if
 	// the connection breaks, or what the handler throws. That does not close the link, so that the peer does not take

@@ -143,6 +143,7 @@ void ExchangeOutput::Finish() {
 	}
 	auto end = make_shared_ptr<MemoryStream>();
 	end->Write(exchange);
+	bool delivered = true;
 	for (auto &consumer : consumers) {
 		auto &target = consumer.target;
 		if (target.input) {
@@ -150,11 +151,11 @@ void ExchangeOutput::Finish() {
 		} else if (target.spool) {
 			target.spool->Finish();
 		} else {
-			target.link->Send(MessageType::EXCHANGE_END, end);
+			delivered &= target.link->Send(MessageType::EXCHANGE_END, end);
 		}
 	}
 	std::lock_guard<std::mutex> guard(lock);
-	if (!cancelled) {
+	if (delivered && !cancelled) {
 		finished = true;
 	}
 }
