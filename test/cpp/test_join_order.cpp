@@ -215,6 +215,16 @@ TEST_CASE("Join order search prefers co-located Hive-partitioned joins (DSK-OPT-
 	std::multiset<idx_t> sent(rows.begin(), rows.end());
 	REQUIRE(sent == std::multiset<idx_t> {3, 45000, 60000});
 
+	// A surviving single-table LogicalProjection over a Hive scan (computed column referenced in WHERE) must still
+	// expose its projected Hive partition key in InitLeafPlans.
+	const string projected_query =
+	    "SELECT sum(a.x + y + w), max(sa), max(sb), max(sd), max(pa), max(pb), max(pd), max(qa), max(qb), max(qd) "
+	    "FROM d JOIN (SELECT i, k, m, x + 1 AS x, sa, pa, qa FROM ha) a ON d.m = a.m AND d.i = a.i "
+	    "JOIN hb ON a.k = hb.k AND a.i = hb.i WHERE a.x >= 0";
+	fixture.Cluster().Compare(projected_query);
+	const auto proj_rows = fixture.RowsSent(projected_query);
+	REQUIRE(std::multiset<idx_t>(proj_rows.begin(), proj_rows.end()) == std::multiset<idx_t> {3, 45000, 60000});
+
 	// Composite non-reorderable relation (FULL OUTER JOIN kept non-simplifiable via COALESCE) must not be falsely
 	// credited as Hive-partitioned on `k`: `hc` is Hive-partitioned on `m` with a selective filter (`z < 30000`), so
 	// `(j JOIN hc)` first moves `j` (60k) into local `hc` and then 30k into local `hb` (2x 60k + 1x 30k), whereas
@@ -238,9 +248,26 @@ TEST_CASE("Join order search prefers co-located Hive-partitioned joins (DSK-OPT-
 	std::multiset<idx_t> comp_sent(comp_rows.begin(), comp_rows.end());
 	REQUIRE(comp_sent == std::multiset<idx_t> {3, 30000, 30000, 45000, 60000});
 
-	// Joining without referencing the Hive partition column `k`, and joining a LIMIT-sliced subquery over `ha`,
-	// both preserve exact results without false co-location.
+	// Composite relation combining a Hive scan with a surviving LogicalProjection (ASOF JOIN) must also NOT be
+	// credited as Hive-partitioned on `k`.
+	const string asof_composite =
+	    "SELECT sum(ha.x + hb.y + hc.z), max(sa), max(sb), max(sc), max(pa), max(pb), max(pc), max(qa), max(qb), "
+	    "max(qc) FROM ha ASOF JOIN (SELECT i, m, w + 1 AS w, sd, pd, qd FROM d) d2 ON ha.m = d2.m AND ha.i >= d2.i "
+	    "JOIN hb ON ha.k = hb.k AND ha.i = hb.i JOIN hc ON d2.m = hc.m AND ha.x = hc.z WHERE hc.z < 30000";
+	fixture.Cluster().Compare(asof_composite);
+
+	// Joining without referencing the Hive partition column `k`, and joining ORDER BY / LIMIT / DISTINCT subqueries
+	// over `ha`, preserve exact results and do not falsely credit the subquery as Hive-partitioned.
 	fixture.Cluster().Compare("SELECT count(*), sum(x + w) FROM ha JOIN d ON ha.m = d.m AND ha.i = d.i");
+	const string ordered_limit =
+	    "SELECT sum(s.x + hb.y + hc.z), max(sa), max(sb), max(sc), max(pa), max(pb), max(pc), max(qa), max(qb), "
+	    "max(qc) FROM (SELECT i, k, m, x, sa, pa, qa FROM ha ORDER BY i LIMIT 50000) s "
+	    "JOIN hb ON s.k = hb.k AND s.i = hb.i JOIN hc ON s.m = hc.m AND s.x = hc.z WHERE hc.z < 30000";
+	fixture.Cluster().Compare(ordered_limit);
+	const auto ord_rows = fixture.RowsSent(ordered_limit);
+	// `s` is not Hive-partitioned after ORDER BY + LIMIT, so `(s JOIN hc)` runs before `hb` (30k, not 50k).
+	REQUIRE(std::count(ord_rows.begin(), ord_rows.end(), idx_t(30000)) >= 1);
+	REQUIRE(std::count(ord_rows.begin(), ord_rows.end(), idx_t(50000)) <= 1);
 	fixture.Cluster().Compare(
-	    "SELECT count(*), sum(x + y) FROM (SELECT i, k, x FROM ha ORDER BY i LIMIT 5000) s JOIN hb USING (k, i)");
+	    "SELECT count(*), sum(s.x + hb.y) FROM (SELECT DISTINCT i, k, x FROM ha) s JOIN hb USING (k, i)");
 }

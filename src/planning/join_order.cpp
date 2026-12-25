@@ -25,8 +25,6 @@ struct StatementInfo {
 	unordered_set<TableIndex> on_coordinator;
 	// Balanced Hive partition key sets available at zero extra cost for each single-table scan or passthrough view.
 	unordered_map<TableIndex, vector<vector<ColumnBinding>>> partition_keys;
-	// LogicalProjection table indices that strictly pass rows through from a single child without combining relations.
-	unordered_set<TableIndex> passthrough_projections;
 };
 
 // Join keys that must have equal values in the result have the same bit.
@@ -127,11 +125,9 @@ public:
 			result.candidates.emplace_back();
 			result.candidates[0].node = make_uniq<DPJoinNode>(*plan.second);
 		}
-		unordered_map<idx_t, idx_t> non_passthrough_counts;
+		unordered_map<idx_t, idx_t> relation_table_counts;
 		for (const auto &entry : query_graph_manager.relation_manager.relation_mapping) {
-			if (!statement.passthrough_projections.count(entry.first)) {
-				non_passthrough_counts[entry.second.index]++;
-			}
+			relation_table_counts[entry.second.index]++;
 		}
 		for (const auto &entry : query_graph_manager.relation_manager.relation_mapping) {
 			auto &relation = query_graph_manager.set_manager.GetJoinRelation(entry.second);
@@ -140,9 +136,10 @@ public:
 				result.candidates[0].placement.on_coordinator = true;
 				continue;
 			}
-			// Composite relations (e.g. non-reorderable FULL/RIGHT/ASOF joins, aggregates, unions) have more than one
-			// non-passthrough table index and do not preserve a child scan's file partitioning as a leaf placement.
-			if (non_passthrough_counts[entry.second.index] != 1) {
+			// Composite relations (e.g. non-reorderable ASOF/RIGHT/FULL joins, windows, aggregates, unions) map
+			// multiple TableIndexes to the same relation; a bare LogicalGet or surviving single-table
+			// LogicalProjection maps exactly one TableIndex.
+			if (relation_table_counts[entry.second.index] != 1) {
 				continue;
 			}
 			const auto part_it = statement.partition_keys.find(entry.first);
@@ -483,22 +480,22 @@ private:
 			}
 			break;
 		case LogicalOperatorType::LOGICAL_PROJECTION:
-			if (child_infos.size() == 1) {
+			if (child_infos.size() == 1 && !child_infos[0].partition_keys.empty()) {
 				const auto &proj = op.Cast<LogicalProjection>();
-				statement.passthrough_projections.insert(proj.table_index);
-				if (!child_infos[0].partition_keys.empty()) {
-					info.partition_keys = ProjectPartitionKeys(proj, child_infos[0].partition_keys);
-					if (!info.partition_keys.empty()) {
-						statement.partition_keys.emplace(proj.table_index, info.partition_keys);
-					}
-					info.tables.push_back(proj.table_index);
+				info.partition_keys = ProjectPartitionKeys(proj, child_infos[0].partition_keys);
+				if (!info.partition_keys.empty()) {
+					statement.partition_keys.emplace(proj.table_index, info.partition_keys);
 				}
+				info.tables.push_back(proj.table_index);
 			}
 			break;
 		case LogicalOperatorType::LOGICAL_LIMIT:
 		case LogicalOperatorType::LOGICAL_SAMPLE:
 		case LogicalOperatorType::LOGICAL_TOP_N:
-			// A row-slicing operator directly over a single scan (not over a join) breaks its file partitioning.
+		case LogicalOperatorType::LOGICAL_ORDER_BY:
+		case LogicalOperatorType::LOGICAL_DISTINCT:
+			// An ordering, deduplicating, or row-slicing operator directly over a single scan (not over a join)
+			// breaks its file partitioning.
 			if (child_infos.size() == 1 && !child_infos[0].partition_keys.empty()) {
 				for (const auto &table : child_infos[0].tables) {
 					statement.partition_keys.erase(table);
