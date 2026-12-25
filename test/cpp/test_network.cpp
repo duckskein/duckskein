@@ -101,8 +101,11 @@ public:
 	~RawClient() {
 		::close(fd);
 	}
+	// Several threads must not use the assertions of Catch at the same time, so this throws.
 	void Send(const string &bytes) const {
-		REQUIRE(::send(fd, bytes.data(), bytes.size(), 0) == static_cast<ssize_t>(bytes.size()));
+		if (::send(fd, bytes.data(), bytes.size(), 0) != static_cast<ssize_t>(bytes.size())) {
+			throw IOException("the client could not send its bytes");
+		}
 	}
 	void Finish() const {
 		::shutdown(fd, SHUT_WR);
@@ -277,11 +280,14 @@ TEST_CASE("Full-duplex TLS links handle concurrent writes and closes without cor
 		}
 		std::atomic<idx_t> left_received {0};
 		std::atomic<idx_t> right_received {0};
+		std::atomic<bool> payloads_are_complete {true};
 		const bool cancel_early = (iteration % 2 == 1);
 		auto left_task = std::async(std::launch::async, [&]() {
-			try {
+			return ErrorOf([&]() {
 				left.Run(std::move(connection.client), [&](MessageType, AllocatedData data) {
-					REQUIRE(data.GetSize() == payload.size());
+					if (data.GetSize() != payload.size()) {
+						payloads_are_complete = false;
+					}
 					const auto count = ++left_received;
 					if (cancel_early && count == 4) {
 						left.Close();
@@ -289,26 +295,27 @@ TEST_CASE("Full-duplex TLS links handle concurrent writes and closes without cor
 						left.Close();
 					}
 				});
-			} catch (const std::exception &) {
-				REQUIRE(cancel_early);
-			}
+			});
 		});
 		auto right_task = std::async(std::launch::async, [&]() {
-			try {
+			return ErrorOf([&]() {
 				right.Run(std::move(connection.server), [&](MessageType, AllocatedData data) {
-					REQUIRE(data.GetSize() == payload.size());
+					if (data.GetSize() != payload.size()) {
+						payloads_are_complete = false;
+					}
 					const auto count = ++right_received;
 					if (!cancel_early && count == CHUNKS && left_received.load() == CHUNKS) {
 						right.Close();
 					}
 				});
-			} catch (const std::exception &) {
-				REQUIRE(cancel_early);
-			}
+			});
 		});
-		left_task.get();
-		right_task.get();
+		const auto left_error = left_task.get();
+		const auto right_error = right_task.get();
+		REQUIRE(payloads_are_complete);
 		if (!cancel_early) {
+			REQUIRE(left_error.empty());
+			REQUIRE(right_error.empty());
 			REQUIRE(left_received == CHUNKS);
 			REQUIRE(right_received == CHUNKS);
 		}
