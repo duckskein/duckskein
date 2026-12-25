@@ -1150,10 +1150,11 @@ CoordinatorQuery::CoordinatorQuery(ClientContext &context, shared_ptr<const Dist
       new_directory(std::move(new_directory_p)),
       serialized_secrets(CollectQuerySecrets(context, settings, *plan, spool_directory)),
       spool_session(MaybeCreateSpoolSession(*context.db, settings, spool_directory, serialized_secrets)),
-      exchanges(*context.db, plan->Coordinator(), plan->Coordinator() + 1, plan->exchanges, exchange_credit_bytes,
-                spool_directory, spool_session ? optional_ptr<FileSystem>(spool_session->GetFileSystem()) : nullptr),
       running_queries(RunningQueries::Get(*context.db)), db(*context.db), stopped_workers(plan->workers.size(), true),
-      statistics(plan->stages.size()), filters(plan->filters.size()) {
+      statistics(plan->stages.size()), filters(plan->filters.size()),
+      exchanges(*context.db, plan->Coordinator(), plan->Coordinator() + 1, plan->exchanges, exchange_credit_bytes,
+                spool_directory, spool_session ? optional_ptr<FileSystem>(spool_session->GetFileSystem()) : nullptr,
+                [this](idx_t worker, uint32_t exchange) { SendExchangeClose(worker, exchange); }) {
 }
 
 void CoordinatorQuery::Start(ClientContext &context) {
@@ -1186,6 +1187,8 @@ void CoordinatorQuery::Stop() {
 		std::unique_lock<std::mutex> guard(lock);
 		stopping = true;
 		ready_waiters.clear();
+		pending_filters.clear();
+		pending_closes.clear();
 		StopQueryMessage stop;
 		stop.discard_files = discard_files;
 		const auto message = EncodeMessage(stop);
@@ -1328,6 +1331,8 @@ void CoordinatorQuery::ServeWorker(idx_t worker) {
 			failure_error = error;
 			first_failure = true;
 			waiters.swap(ready_waiters);
+			pending_filters.clear();
+			pending_closes.clear();
 		}
 		stopped_workers[worker] = true;
 	}
@@ -1361,6 +1366,8 @@ void CoordinatorQuery::Fail(const ErrorData &error) {
 		failed = true;
 		failure_error = error;
 		waiters.swap(ready_waiters);
+		pending_filters.clear();
+		pending_closes.clear();
 	}
 	exchanges.Fail(error);
 	WakeWaiters(waiters);
@@ -1371,15 +1378,39 @@ void CoordinatorQuery::HandleMessage(idx_t worker, MessageType type, AllocatedDa
 	switch (type) {
 	case MessageType::QUERY_READY: {
 		vector<InterruptState> waiters;
+		idx_t flushed_filter_count = 0;
+		idx_t flushed_filter_bytes = 0;
 		{
 			std::lock_guard<std::mutex> guard(lock);
+			if (failed || stopping) {
+				break;
+			}
 			ready_workers++;
 			if (ready_workers == plan->workers.size()) {
 				for (idx_t i = 0; i < plan->workers.size(); i++) {
 					exchanges.GetLink(i).Send(MessageType::RUN_QUERY);
 				}
+				vector<PendingFilter> filters_to_send;
+				filters_to_send.swap(pending_filters);
+				for (const auto &pending : filters_to_send) {
+					const auto sent = SendToWorkers(pending.receivers, MessageType::RUNTIME_FILTER, pending.message);
+					flushed_filter_count++;
+					flushed_filter_bytes += sent * pending.message->GetPosition();
+				}
+				vector<PendingClose> closes_to_send;
+				closes_to_send.swap(pending_closes);
+				for (const auto &pending : closes_to_send) {
+					SendExchangeCloseLocked(pending.worker, pending.exchange);
+				}
 				waiters.swap(ready_waiters);
 			}
+		}
+		if (flushed_filter_count > 0) {
+			const auto metrics = MetricsRegistry::Get(db);
+			for (idx_t i = 0; i < flushed_filter_count; i++) {
+				metrics->RecordRuntimeFilterBuilt();
+			}
+			metrics->AddRuntimeFilterBytesSent(flushed_filter_bytes);
 		}
 		WakeWaiters(waiters);
 		break;
@@ -1805,6 +1836,25 @@ idx_t CoordinatorQuery::SendToWorkers(const vector<idx_t> &participants, Message
 	return sent;
 }
 
+void CoordinatorQuery::SendExchangeClose(idx_t worker, uint32_t exchange) {
+	std::lock_guard<std::mutex> guard(lock);
+	if (failed || stopping) {
+		return;
+	}
+	if (ready_workers < plan->workers.size()) {
+		pending_closes.push_back({worker, exchange});
+		return;
+	}
+	SendExchangeCloseLocked(worker, exchange);
+}
+
+// Must hold the lock.
+void CoordinatorQuery::SendExchangeCloseLocked(idx_t worker, uint32_t exchange) {
+	auto close = make_shared_ptr<MemoryStream>();
+	close->Write(exchange);
+	exchanges.GetLink(worker).Send(MessageType::EXCHANGE_CLOSE, std::move(close));
+}
+
 void CoordinatorQuery::AddFilterKeys(idx_t participant, RuntimeFilterMessage contribution) {
 	const auto &filter = plan->filters.at(contribution.id);
 	auto &state = filters[contribution.id];
@@ -1832,9 +1882,6 @@ void CoordinatorQuery::AddFilterKeys(idx_t participant, RuntimeFilterMessage con
 	guard.unlock();
 	contribution.filter->Shrink(/*contributors=*/1);
 	auto description = contribution.filter->Describe();
-	guard.lock();
-	state.description = std::move(description);
-	guard.unlock();
 	const auto message = EncodeMessage(contribution, BufferAllocator::Get(db));
 	std::set<uint32_t> stages;
 	for (const auto &target : filter.targets) {
@@ -1844,8 +1891,18 @@ void CoordinatorQuery::AddFilterKeys(idx_t participant, RuntimeFilterMessage con
 	for (const auto stage : stages) {
 		receivers.insert(plan->stages[stage].participants.begin(), plan->stages[stage].participants.end());
 	}
-	const auto sent =
-	    SendToWorkers(vector<idx_t>(receivers.begin(), receivers.end()), MessageType::RUNTIME_FILTER, message);
+	vector<idx_t> receiver_list(receivers.begin(), receivers.end());
+	guard.lock();
+	state.description = std::move(description);
+	if (failed || stopping) {
+		return;
+	}
+	if (ready_workers < plan->workers.size()) {
+		pending_filters.push_back({std::move(receiver_list), std::move(message)});
+		return;
+	}
+	const auto sent = SendToWorkers(receiver_list, MessageType::RUNTIME_FILTER, message);
+	guard.unlock();
 	const auto metrics = MetricsRegistry::Get(db);
 	metrics->RecordRuntimeFilterBuilt();
 	metrics->AddRuntimeFilterBytesSent(sent * message->GetPosition());

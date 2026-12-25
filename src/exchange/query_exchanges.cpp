@@ -30,9 +30,9 @@ optional_idx FindPosition(const vector<idx_t> &participants, idx_t participant) 
 
 QueryExchanges::QueryExchanges(DatabaseInstance &db_p, idx_t position_p, idx_t participant_count,
                                const vector<Exchange> &exchanges, idx_t credit_bytes, string spool_directory_p,
-                               optional_ptr<FileSystem> spool_fs_p)
+                               optional_ptr<FileSystem> spool_fs_p, close_sender_t send_close_p)
     : db(db_p), spool_fs(spool_fs_p ? *spool_fs_p : FileSystem::GetFileSystem(db_p)), position(position_p),
-      spool_directory(std::move(spool_directory_p)) {
+      spool_directory(std::move(spool_directory_p)), send_close(std::move(send_close_p)) {
 	for (idx_t i = 0; i < participant_count; i++) {
 		links.push_back(i == position ? nullptr : make_shared_ptr<Link>(BufferAllocator::Get(db)));
 	}
@@ -130,11 +130,17 @@ void QueryExchanges::CreateInput(State &state, idx_t window_bytes) {
 				credit->Write<uint64_t>(bytes);
 				link->Send(MessageType::EXCHANGE_CREDIT, std::move(credit));
 			};
-			producer.close = [link, id]() {
-				auto close = make_shared_ptr<MemoryStream>();
-				close->Write(id);
-				link->Send(MessageType::EXCHANGE_CLOSE, std::move(close));
-			};
+			if (send_close) {
+				producer.close = [send_close = send_close, participant, id]() {
+					send_close(participant, id);
+				};
+			} else {
+				producer.close = [link, id]() {
+					auto close = make_shared_ptr<MemoryStream>();
+					close->Write(id);
+					link->Send(MessageType::EXCHANGE_CLOSE, std::move(close));
+				};
+			}
 		}
 		producers.push_back(std::move(producer));
 	}

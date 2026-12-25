@@ -55,6 +55,8 @@ public:
 	ReadyState WaitUntilReady(const InterruptState &interrupt_state);
 	// Adds the keys that a participant has for a runtime filter. The filter goes to the Workers when it is complete.
 	void AddFilterKeys(idx_t participant, RuntimeFilterMessage contribution);
+	// Sends EXCHANGE_CLOSE to a Worker once all Workers reached QUERY_READY, or drops it if the query failed/stopped.
+	void SendExchangeClose(idx_t worker, uint32_t exchange);
 
 	// Has the files deleted that a COPY has written, when the query ends. See StopQueryMessage.
 	void DiscardFiles(string directory, string file_tag, string copy_new_directory) {
@@ -106,6 +108,7 @@ private:
 	bool HasFinished(uint32_t stage) const;
 	idx_t SendToWorkers(const vector<idx_t> &participants, MessageType type,
 	                    const shared_ptr<const MemoryStream> &payload = nullptr);
+	void SendExchangeCloseLocked(idx_t worker, uint32_t exchange);
 	void SetStopped(idx_t worker);
 	void Fail(const ErrorData &error);
 
@@ -122,7 +125,6 @@ private:
 	const vector<string> serialized_secrets;
 	// Declared before `exchanges` so the authenticated spool FileSystem outlives all SpoolWriters/SpoolInputs.
 	unique_ptr<QuerySecretSession> spool_session;
-	QueryExchanges exchanges;
 	const shared_ptr<RunningQueries> running_queries;
 	DatabaseInstance &db;
 
@@ -183,10 +185,22 @@ private:
 		idx_t accumulated_bytes = 0;
 	};
 
+	struct PendingFilter {
+		vector<idx_t> receivers;
+		shared_ptr<const MemoryStream> message;
+	};
+
+	struct PendingClose {
+		idx_t worker;
+		uint32_t exchange;
+	};
+
 	std::mutex lock;
 	std::condition_variable changed;
 	idx_t ready_workers = 0;
 	vector<InterruptState> ready_waiters;
+	vector<PendingFilter> pending_filters;
+	vector<PendingClose> pending_closes;
 	// Whether nothing has to be awaited from the Worker any more: it has stopped the query, or is gone, or has never
 	// been asked
 	vector<bool> stopped_workers;
@@ -212,6 +226,9 @@ private:
 	vector<DiscardCopyTarget> discard_copies;
 	vector<string> created_files;
 
+	// Declared after spool_session and lock/pending state so spool inputs and close callbacks never outlive the spool
+	// FileSystem, mutex, or queues during teardown.
+	QueryExchanges exchanges;
 	vector<std::thread> threads;
 };
 

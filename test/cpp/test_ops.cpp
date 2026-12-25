@@ -2355,6 +2355,651 @@ TEST_CASE("CoordinatorStage ready gate and FinishStage send zero frames when Wor
 	}
 }
 
+TEST_CASE("Runtime filter frames wait for QUERY_READY and do not blacklist rejecting Workers (DSK-FAIL-014)",
+          "[ops][admission]") {
+	SECTION("Coordinator RIGHT JOIN runtime filter waits for QUERY_READY on delayed-rejection and overloaded Workers") {
+		OpsFixture fixture(3);
+		auto &coord = fixture.cluster.Coordinator();
+		const auto manager = ClusterManager::Get(*fixture.cluster.Instance(0).instance);
+
+		Connection contender(fixture.cluster.Instance(0));
+		Run(contender, "CREATE TEMP TABLE local_keys AS SELECT range AS i FROM range(200)");
+		Run(contender, "SET duckskein_execution = 'force'");
+
+		const string rf_sql = "SELECT count(*) FROM fact f RIGHT JOIN (SELECT i FROM local_keys WHERE i < 100) s "
+		                      "ON f.i = s.i";
+		const auto explain = GetText(contender, "EXPLAIN " + rf_sql);
+		REQUIRE_THAT(explain, Contains("Exchange: 0") && Contains("RIGHT") && Contains("local_keys"));
+
+		// Verify the query runs cleanly on the healthy cluster and builds a Coordinator-side runtime filter.
+		{
+			const auto before = ReadMetrics(coord);
+			REQUIRE(GetText(contender, rf_sql) == "100");
+			const auto after = ReadMetrics(coord);
+			REQUIRE(after.at("runtime_filters_built").value == before.at("runtime_filters_built").value + 1);
+			REQUIRE(after.at("runtime_filter_bytes_sent").value > before.at("runtime_filter_bytes_sent").value);
+		}
+
+		// Delayed-rejection mock Worker: waits until real Worker 0 admits START_QUERY (giving the Coordinator's local
+		// build pipeline time to build the runtime filter), checks that zero frames arrive before QUERY_READY, then
+		// rejects with RESOURCE_EXHAUSTED and closes immediately.
+		{
+			std::atomic<bool> saw_unexpected_frame {false};
+			std::atomic<uint16_t> unexpected_type {0};
+			TcpListener mock_listener(Endpoint::Parse("127.0.0.1:0"), TransportSettings());
+			const auto mock_ep = mock_listener.BoundEndpoint().ToString();
+			std::thread mock_thread([&]() {
+				while (auto stream = mock_listener.Accept()) {
+					try {
+						Frame frame;
+						if (!stream->ReadFrame(Allocator::DefaultAllocator(), frame, Link::DEFAULT_TIMEOUT_MS)) {
+							continue;
+						}
+						const auto type = static_cast<MessageType>(frame.type);
+						if (type == MessageType::HELLO) {
+							HelloReply reply;
+							reply.build_id = LocalBuildId();
+							WriteMessage(*stream, MessageType::HELLO_REPLY, reply);
+						} else if (type == MessageType::START_QUERY) {
+							while (ClusterManager::Get(*fixture.cluster.Instance(0).instance)->ActiveWorkerQueries() ==
+							       0) {
+								std::this_thread::yield();
+							}
+							Frame extra;
+							try {
+								if (stream->ReadFrame(Allocator::DefaultAllocator(), extra, /*timeout_ms=*/50)) {
+									unexpected_type.store(extra.type);
+									saw_unexpected_frame.store(true);
+								}
+							} catch (const ConnectionException &) {
+								// Expected: no premature RUNTIME_FILTER arrived before QUERY_READY.
+							}
+							const auto err = MakeDuckSkeinError(DuckSkeinErrorClass::RESOURCE_EXHAUSTED,
+							                                    "MAX_CONCURRENT_QUERIES_EXCEEDED", "busy");
+							WriteMessage(*stream, MessageType::QUERY_FAILED, QueryFailedMessage {err});
+						}
+					} catch (const std::exception &) {
+					}
+				}
+			});
+			struct ListenerGuard {
+				TcpListener &listener;
+				std::thread &thread;
+				~ListenerGuard() {
+					listener.Stop();
+					if (thread.joinable()) {
+						thread.join();
+					}
+				}
+			} mock_guard {mock_listener, mock_thread};
+
+			Run(coord, "CALL duckskein_add_worker('test', '" + mock_ep + "')");
+			REQUIRE(manager->FindAvailableWorkers(manager->GetCluster("test")).size() == 4);
+			const auto before = ReadMetrics(coord);
+			const auto err = GetError(contender, rf_sql);
+			const auto after = ReadMetrics(coord);
+			INFO("err=" << err << " unexpected_type=" << unexpected_type.load());
+			REQUIRE_THAT(err,
+			             Contains("DuckSkein RESOURCE_EXHAUSTED:") && Contains("[MAX_CONCURRENT_QUERIES_EXCEEDED]"));
+			REQUIRE_THAT(err, !Contains("WORKER_LOST"));
+			REQUIRE(!saw_unexpected_frame.load());
+			REQUIRE(after.at("runtime_filters_built").value == before.at("runtime_filters_built").value);
+			REQUIRE(after.at("runtime_filter_bytes_sent").value == before.at("runtime_filter_bytes_sent").value);
+			REQUIRE(manager->FindAvailableWorkers(manager->GetCluster("test")).size() == 4);
+			Run(coord, "CALL duckskein_remove_worker('test', '" + mock_ep + "')");
+		}
+
+		// Live 3-Worker admission test: Worker 1 at limit 1 holding a slow query must reject the RIGHT JOIN
+		// runtime-filter query with RESOURCE_EXHAUSTED, never WORKER_LOST, and keep all 3 Workers available.
+		Connection w1(fixture.cluster.Instance(1));
+		Run(w1, "SET GLOBAL duckskein_max_concurrent_queries = 1");
+		Connection holder(fixture.cluster.Instance(0));
+		auto endless = fixture.StartEndlessQuery(holder);
+		REQUIRE(fixture.ActiveQueries(1) == "1");
+
+		for (idx_t iter = 0; iter < 15; iter++) {
+			const auto err = GetError(contender, rf_sql);
+			INFO("live right join runtime filter iter=" << iter << " err=" << err);
+			REQUIRE_THAT(err,
+			             Contains("DuckSkein RESOURCE_EXHAUSTED:") && Contains("[MAX_CONCURRENT_QUERIES_EXCEEDED]"));
+			REQUIRE_THAT(err, !Contains("WORKER_LOST"));
+			REQUIRE(manager->FindAvailableWorkers(manager->GetCluster("test")).size() == 3);
+		}
+
+		endless.reset();
+		Run(holder, "SELECT 1");
+		REQUIRE(GetText(contender, rf_sql) == "100");
+	}
+
+	SECTION("CoordinatorQuery AddFilterKeys queues before QUERY_READY, drops on failure, and flushes on QUERY_READY") {
+		std::mutex gate_lock;
+		std::condition_variable gate_cv;
+		bool start_received = false;
+		bool send_failure = false;
+		bool send_ready = false;
+		bool send_late_ready_after_failure = false;
+		bool done_reading = false;
+		vector<MessageType> received_after_start;
+
+		TcpListener mock_listener(Endpoint::Parse("127.0.0.1:0"), TransportSettings());
+		const auto mock_ep = mock_listener.BoundEndpoint().ToString();
+		std::thread mock_thread([&]() {
+			while (auto stream = mock_listener.Accept()) {
+				try {
+					Frame frame;
+					if (!stream->ReadFrame(Allocator::DefaultAllocator(), frame, Link::DEFAULT_TIMEOUT_MS)) {
+						continue;
+					}
+					if (static_cast<MessageType>(frame.type) != MessageType::START_QUERY) {
+						continue;
+					}
+					bool reject = false;
+					bool late_ready = false;
+					{
+						std::unique_lock<std::mutex> lk(gate_lock);
+						start_received = true;
+						gate_cv.notify_all();
+						gate_cv.wait(lk, [&]() { return send_failure || send_ready; });
+						reject = send_failure;
+						late_ready = send_late_ready_after_failure;
+					}
+					if (reject) {
+						const auto err = MakeDuckSkeinError(DuckSkeinErrorClass::RESOURCE_EXHAUSTED,
+						                                    "MAX_CONCURRENT_QUERIES_EXCEEDED", "busy");
+						WriteMessage(*stream, MessageType::QUERY_FAILED, QueryFailedMessage {err});
+						if (late_ready) {
+							stream->WriteFrame(static_cast<uint16_t>(MessageType::QUERY_READY), nullptr, 0,
+							                   Link::DEFAULT_TIMEOUT_MS);
+						}
+					} else {
+						stream->WriteFrame(static_cast<uint16_t>(MessageType::QUERY_READY), nullptr, 0,
+						                   Link::DEFAULT_TIMEOUT_MS);
+					}
+					while (stream->ReadFrame(Allocator::DefaultAllocator(), frame, Link::DEFAULT_TIMEOUT_MS)) {
+						const auto msg_type = static_cast<MessageType>(frame.type);
+						{
+							std::lock_guard<std::mutex> lk(gate_lock);
+							received_after_start.push_back(msg_type);
+						}
+						if (msg_type == MessageType::STOP_QUERY) {
+							stream->WriteFrame(static_cast<uint16_t>(MessageType::QUERY_STOPPED), nullptr, 0,
+							                   Link::DEFAULT_TIMEOUT_MS);
+							break;
+						}
+					}
+					{
+						std::lock_guard<std::mutex> lk(gate_lock);
+						done_reading = true;
+					}
+					gate_cv.notify_all();
+				} catch (const std::exception &) {
+				}
+			}
+		});
+		struct ListenerGuard {
+			std::mutex &lock;
+			std::condition_variable &cv;
+			bool &send_failure;
+			TcpListener &listener;
+			std::thread &thread;
+			~ListenerGuard() {
+				{
+					std::lock_guard<std::mutex> lk(lock);
+					send_failure = true;
+				}
+				cv.notify_all();
+				listener.Stop();
+				if (thread.joinable()) {
+					thread.join();
+				}
+			}
+		} guard {gate_lock, gate_cv, send_failure, mock_listener, mock_thread};
+
+		DuckDB db(nullptr);
+		db.LoadStaticExtension<DuckskeinExtension>();
+		Connection conn(db);
+		Connection metrics_conn(db);
+		auto &ctx = *conn.context;
+		auto state = CoordinatorState::Get(ctx);
+
+		auto plan = make_shared_ptr<DistributedPlan>();
+		plan->cluster_name = "unit";
+		plan->workers = {mock_ep};
+		Stage stage;
+		stage.id = 0;
+		stage.participants = {0};
+		stage.plans = {""};
+		plan->stages.push_back(std::move(stage));
+		Exchange exchange;
+		exchange.id = 0;
+		exchange.producers = {0};
+		exchange.consumers = {plan->Coordinator()};
+		exchange.types = {LogicalType::BIGINT};
+		plan->exchanges.push_back(std::move(exchange));
+		for (uint32_t fid = 0; fid < 2; fid++) {
+			RuntimeFilter rf;
+			rf.id = fid;
+			rf.targets.push_back({0, optional_idx(), 0});
+			plan->filters.push_back(std::move(rf));
+		}
+
+		auto make_filter = [](int64_t key) {
+			auto f = make_shared_ptr<JoinKeyFilter>(Allocator::DefaultAllocator(), LogicalType::BIGINT, 1);
+			f->AddBounds(Value::BIGINT(key), Value::BIGINT(key));
+			return f;
+		};
+
+		// Query 1: AddFilterKeys before QUERY_READY queues without sending or recording metrics; rejecting before
+		// QUERY_READY discards pending_filters, ignores a late QUERY_READY, and drops post-failure AddFilterKeys.
+		{
+			const auto before = ReadMetrics(metrics_conn);
+			ResultStream active_stmt(conn.Submit("SELECT 1"));
+			auto query = state->GetQuery(ctx, plan);
+			{
+				std::unique_lock<std::mutex> lk(gate_lock);
+				gate_cv.wait(lk, [&]() { return start_received; });
+			}
+			auto signal = make_shared_ptr<InterruptDoneSignalState>();
+			InterruptState waiter(signal);
+			REQUIRE(query->WaitUntilReady(waiter) == CoordinatorQuery::ReadyState::BLOCKED);
+
+			query->AddFilterKeys(plan->Coordinator(), RuntimeFilterMessage {0, make_filter(7)});
+			{
+				const auto mid = ReadMetrics(metrics_conn);
+				REQUIRE(mid.at("runtime_filters_built").value == before.at("runtime_filters_built").value);
+				REQUIRE(mid.at("runtime_filter_bytes_sent").value == before.at("runtime_filter_bytes_sent").value);
+			}
+
+			{
+				std::lock_guard<std::mutex> lk(gate_lock);
+				send_late_ready_after_failure = true;
+				send_failure = true;
+			}
+			gate_cv.notify_all();
+			signal->Await();
+			REQUIRE(query->WaitUntilReady(waiter) == CoordinatorQuery::ReadyState::FAILED);
+
+			// Post-failure AddFilterKeys must drop cleanly without sending or incrementing metrics.
+			query->AddFilterKeys(plan->Coordinator(), RuntimeFilterMessage {1, make_filter(9)});
+
+			query.reset();
+			state->StatementEnd(ctx, nullptr);
+			active_stmt.Close();
+
+			{
+				std::unique_lock<std::mutex> lk(gate_lock);
+				gate_cv.wait(lk, [&]() { return done_reading; });
+				for (const auto msg : received_after_start) {
+					REQUIRE(msg != MessageType::RUNTIME_FILTER);
+					REQUIRE(msg != MessageType::RUN_QUERY);
+				}
+			}
+			const auto after = ReadMetrics(metrics_conn);
+			REQUIRE(after.at("runtime_filters_built").value == before.at("runtime_filters_built").value);
+			REQUIRE(after.at("runtime_filter_bytes_sent").value == before.at("runtime_filter_bytes_sent").value);
+		}
+
+		// Query 2: AddFilterKeys before QUERY_READY flushes right after RUN_QUERY once QUERY_READY arrives, and a
+		// subsequent AddFilterKeys after QUERY_READY sends immediately.
+		{
+			{
+				std::lock_guard<std::mutex> lk(gate_lock);
+				start_received = false;
+				send_failure = false;
+				send_ready = false;
+				send_late_ready_after_failure = false;
+				done_reading = false;
+				received_after_start.clear();
+			}
+			const auto before = ReadMetrics(metrics_conn);
+			ResultStream active_stmt(conn.Submit("SELECT 1"));
+			auto query = state->GetQuery(ctx, plan);
+			{
+				std::unique_lock<std::mutex> lk(gate_lock);
+				gate_cv.wait(lk, [&]() { return start_received; });
+			}
+			auto signal = make_shared_ptr<InterruptDoneSignalState>();
+			InterruptState waiter(signal);
+			REQUIRE(query->WaitUntilReady(waiter) == CoordinatorQuery::ReadyState::BLOCKED);
+
+			query->AddFilterKeys(plan->Coordinator(), RuntimeFilterMessage {0, make_filter(11)});
+			{
+				const auto mid = ReadMetrics(metrics_conn);
+				REQUIRE(mid.at("runtime_filters_built").value == before.at("runtime_filters_built").value);
+			}
+
+			{
+				std::lock_guard<std::mutex> lk(gate_lock);
+				send_ready = true;
+			}
+			gate_cv.notify_all();
+			signal->Await();
+			REQUIRE(query->WaitUntilReady(waiter) == CoordinatorQuery::ReadyState::READY);
+
+			const auto after_flush = ReadMetrics(metrics_conn);
+			REQUIRE(after_flush.at("runtime_filters_built").value == before.at("runtime_filters_built").value + 1);
+			REQUIRE(after_flush.at("runtime_filter_bytes_sent").value > before.at("runtime_filter_bytes_sent").value);
+
+			// Second filter after QUERY_READY sends immediately and updates metrics.
+			query->AddFilterKeys(plan->Coordinator(), RuntimeFilterMessage {1, make_filter(13)});
+			const auto after_second = ReadMetrics(metrics_conn);
+			REQUIRE(after_second.at("runtime_filters_built").value == before.at("runtime_filters_built").value + 2);
+			REQUIRE(after_second.at("runtime_filter_bytes_sent").value >
+			        after_flush.at("runtime_filter_bytes_sent").value);
+
+			query.reset();
+			state->StatementEnd(ctx, nullptr);
+			active_stmt.Close();
+
+			{
+				std::unique_lock<std::mutex> lk(gate_lock);
+				gate_cv.wait(lk, [&]() { return done_reading; });
+				REQUIRE(received_after_start.size() >= 3);
+				REQUIRE(received_after_start[0] == MessageType::RUN_QUERY);
+				REQUIRE(received_after_start[1] == MessageType::RUNTIME_FILTER);
+				REQUIRE(received_after_start[2] == MessageType::RUNTIME_FILTER);
+			}
+		}
+	}
+}
+
+TEST_CASE("Exchange close frames wait for QUERY_READY and do not blacklist rejecting Workers (DSK-FAIL-014)",
+          "[ops][admission]") {
+	SECTION("Coordinator UNION ALL failure with UnorderedExchangeInput sends zero EXCHANGE_CLOSE before QUERY_READY") {
+		OpsFixture fixture(3);
+		auto &coord = fixture.cluster.Coordinator();
+		const auto manager = ClusterManager::Get(*fixture.cluster.Instance(0).instance);
+
+		Connection contender(fixture.cluster.Instance(0));
+		Run(contender, "SET preserve_insertion_order = false");
+		Run(contender, "SET duckskein_execution = 'force'");
+		Run(contender, "SET threads = 4");
+
+		const string union_sql = "SELECT ('x' || range)::INTEGER FROM range(1) UNION ALL SELECT i FROM fact";
+
+		// Delayed-rejection mock Worker: accepts START_QUERY, waits briefly to observe any premature EXCHANGE_CLOSE
+		// frame sent while the Coordinator's local UNION ALL branch fails, then rejects with RESOURCE_EXHAUSTED (or
+		// acknowledges STOP_QUERY if teardown already began). Must observe zero EXCHANGE_CLOSE frames and remain
+		// available.
+		std::atomic<bool> saw_exchange_close {false};
+		std::atomic<idx_t> starts_seen {0};
+		TcpListener mock_listener(Endpoint::Parse("127.0.0.1:0"), TransportSettings());
+		const auto mock_ep = mock_listener.BoundEndpoint().ToString();
+		std::thread mock_thread([&]() {
+			while (auto stream = mock_listener.Accept()) {
+				try {
+					Frame frame;
+					if (!stream->ReadFrame(Allocator::DefaultAllocator(), frame, Link::DEFAULT_TIMEOUT_MS)) {
+						continue;
+					}
+					const auto type = static_cast<MessageType>(frame.type);
+					if (type == MessageType::HELLO) {
+						HelloReply reply;
+						reply.build_id = LocalBuildId();
+						WriteMessage(*stream, MessageType::HELLO_REPLY, reply);
+					} else if (type == MessageType::START_QUERY) {
+						starts_seen.fetch_add(1);
+						bool saw_stop = false;
+						while (true) {
+							Frame extra;
+							try {
+								if (!stream->ReadFrame(Allocator::DefaultAllocator(), extra, /*timeout_ms=*/50)) {
+									break;
+								}
+							} catch (const ConnectionException &) {
+								break;
+							}
+							const auto extra_type = static_cast<MessageType>(extra.type);
+							if (extra_type == MessageType::EXCHANGE_CLOSE) {
+								saw_exchange_close.store(true);
+							} else if (extra_type == MessageType::STOP_QUERY) {
+								saw_stop = true;
+								stream->WriteFrame(static_cast<uint16_t>(MessageType::QUERY_STOPPED), nullptr, 0,
+								                   Link::DEFAULT_TIMEOUT_MS);
+								break;
+							}
+						}
+						if (!saw_stop) {
+							const auto err = MakeDuckSkeinError(DuckSkeinErrorClass::RESOURCE_EXHAUSTED,
+							                                    "MAX_CONCURRENT_QUERIES_EXCEEDED", "busy");
+							WriteMessage(*stream, MessageType::QUERY_FAILED, QueryFailedMessage {err});
+						}
+					}
+				} catch (const std::exception &) {
+				}
+			}
+		});
+		struct ListenerGuard {
+			TcpListener &listener;
+			std::thread &thread;
+			~ListenerGuard() {
+				listener.Stop();
+				if (thread.joinable()) {
+					thread.join();
+				}
+			}
+		} mock_guard {mock_listener, mock_thread};
+
+		Run(coord, "CALL duckskein_add_worker('test', '" + mock_ep + "')");
+		REQUIRE(manager->FindAvailableWorkers(manager->GetCluster("test")).size() == 4);
+
+		for (idx_t iter = 0; iter < 5; iter++) {
+			const auto err = GetError(contender, union_sql);
+			INFO("iter=" << iter << " err=" << err);
+			REQUIRE_THAT(err, !Contains("WORKER_LOST"));
+			REQUIRE(!saw_exchange_close.load());
+			REQUIRE(manager->FindAvailableWorkers(manager->GetCluster("test")).size() == 4);
+		}
+		REQUIRE(starts_seen.load() > 0);
+		Run(coord, "CALL duckskein_remove_worker('test', '" + mock_ep + "')");
+	}
+
+	SECTION("CoordinatorQuery gates UnorderedExchangeInput::Close before QUERY_READY and flushes on QUERY_READY") {
+		std::mutex gate_lock;
+		std::condition_variable gate_cv;
+		bool start_received = false;
+		bool send_failure = false;
+		bool send_ready = false;
+		bool done_reading = false;
+		vector<pair<MessageType, uint32_t>> received_after_start;
+
+		TcpListener mock_listener(Endpoint::Parse("127.0.0.1:0"), TransportSettings());
+		const auto mock_ep = mock_listener.BoundEndpoint().ToString();
+		std::thread mock_thread([&]() {
+			while (auto stream = mock_listener.Accept()) {
+				try {
+					Frame frame;
+					if (!stream->ReadFrame(Allocator::DefaultAllocator(), frame, Link::DEFAULT_TIMEOUT_MS)) {
+						continue;
+					}
+					if (static_cast<MessageType>(frame.type) != MessageType::START_QUERY) {
+						continue;
+					}
+					bool reject = false;
+					{
+						std::unique_lock<std::mutex> lk(gate_lock);
+						start_received = true;
+						gate_cv.notify_all();
+						gate_cv.wait(lk, [&]() { return send_failure || send_ready; });
+						reject = send_failure;
+					}
+					if (reject) {
+						const auto err = MakeDuckSkeinError(DuckSkeinErrorClass::RESOURCE_EXHAUSTED,
+						                                    "MAX_CONCURRENT_QUERIES_EXCEEDED", "busy");
+						WriteMessage(*stream, MessageType::QUERY_FAILED, QueryFailedMessage {err});
+					} else {
+						stream->WriteFrame(static_cast<uint16_t>(MessageType::QUERY_READY), nullptr, 0,
+						                   Link::DEFAULT_TIMEOUT_MS);
+					}
+					while (stream->ReadFrame(Allocator::DefaultAllocator(), frame, Link::DEFAULT_TIMEOUT_MS)) {
+						const auto msg_type = static_cast<MessageType>(frame.type);
+						uint32_t ex_id = NumericLimits<uint32_t>::Maximum();
+						if (msg_type == MessageType::EXCHANGE_CLOSE && frame.payload.GetSize() == sizeof(uint32_t)) {
+							ex_id = Load<uint32_t>(frame.payload.get());
+						}
+						{
+							std::lock_guard<std::mutex> lk(gate_lock);
+							received_after_start.emplace_back(msg_type, ex_id);
+						}
+						if (msg_type == MessageType::STOP_QUERY) {
+							stream->WriteFrame(static_cast<uint16_t>(MessageType::QUERY_STOPPED), nullptr, 0,
+							                   Link::DEFAULT_TIMEOUT_MS);
+							break;
+						}
+					}
+					{
+						std::lock_guard<std::mutex> lk(gate_lock);
+						done_reading = true;
+					}
+					gate_cv.notify_all();
+				} catch (const std::exception &) {
+				}
+			}
+		});
+		struct ListenerGuard {
+			std::mutex &lock;
+			std::condition_variable &cv;
+			bool &send_failure;
+			TcpListener &listener;
+			std::thread &thread;
+			~ListenerGuard() {
+				{
+					std::lock_guard<std::mutex> lk(lock);
+					send_failure = true;
+				}
+				cv.notify_all();
+				listener.Stop();
+				if (thread.joinable()) {
+					thread.join();
+				}
+			}
+		} guard {gate_lock, gate_cv, send_failure, mock_listener, mock_thread};
+
+		DuckDB db(nullptr);
+		db.LoadStaticExtension<DuckskeinExtension>();
+		Connection conn(db);
+		Connection metrics_conn(db);
+		auto &ctx = *conn.context;
+		auto state = CoordinatorState::Get(ctx);
+
+		auto plan = make_shared_ptr<DistributedPlan>();
+		plan->cluster_name = "unit";
+		plan->workers = {mock_ep};
+		for (uint32_t id = 0; id < 2; id++) {
+			Stage stage;
+			stage.id = id;
+			stage.participants = {0};
+			stage.plans = {""};
+			plan->stages.push_back(std::move(stage));
+			Exchange exchange;
+			exchange.id = id;
+			exchange.producers = {0};
+			exchange.consumers = {plan->Coordinator()};
+			exchange.ordered = false;
+			exchange.types = {LogicalType::BIGINT};
+			plan->exchanges.push_back(std::move(exchange));
+		}
+
+		// Query 1: closing UnorderedExchangeInput before QUERY_READY sends zero EXCHANGE_CLOSE frames when the Worker
+		// rejects with RESOURCE_EXHAUSTED.
+		{
+			ResultStream active_stmt(conn.Submit("SELECT 1"));
+			auto query = state->GetQuery(ctx, plan);
+			{
+				std::unique_lock<std::mutex> lk(gate_lock);
+				gate_cv.wait(lk, [&]() { return start_received; });
+			}
+			auto signal = make_shared_ptr<InterruptDoneSignalState>();
+			InterruptState waiter(signal);
+			REQUIRE(query->WaitUntilReady(waiter) == CoordinatorQuery::ReadyState::BLOCKED);
+
+			auto opened = query->OpenInput(0);
+			ExchangeReader reader;
+			opened.input->Close(reader);
+
+			{
+				std::lock_guard<std::mutex> lk(gate_lock);
+				send_failure = true;
+			}
+			gate_cv.notify_all();
+			signal->Await();
+			REQUIRE(query->WaitUntilReady(waiter) == CoordinatorQuery::ReadyState::FAILED);
+
+			// Post-failure SendExchangeClose must drop silently without emitting a frame.
+			query->SendExchangeClose(0, 1);
+
+			opened.input.reset();
+			query.reset();
+			state->StatementEnd(ctx, nullptr);
+			active_stmt.Close();
+
+			{
+				std::unique_lock<std::mutex> lk(gate_lock);
+				gate_cv.wait(lk, [&]() { return done_reading; });
+				for (const auto &entry : received_after_start) {
+					REQUIRE(entry.first != MessageType::EXCHANGE_CLOSE);
+					REQUIRE(entry.first != MessageType::RUN_QUERY);
+				}
+			}
+		}
+
+		// Query 2: closing exchange 0 before QUERY_READY queues pending_closes and flushes right after RUN_QUERY once
+		// QUERY_READY arrives; closing exchange 1 after QUERY_READY sends EXCHANGE_CLOSE immediately.
+		{
+			{
+				std::lock_guard<std::mutex> lk(gate_lock);
+				start_received = false;
+				send_failure = false;
+				send_ready = false;
+				done_reading = false;
+				received_after_start.clear();
+			}
+			ResultStream active_stmt(conn.Submit("SELECT 1"));
+			auto query = state->GetQuery(ctx, plan);
+			{
+				std::unique_lock<std::mutex> lk(gate_lock);
+				gate_cv.wait(lk, [&]() { return start_received; });
+			}
+			auto signal = make_shared_ptr<InterruptDoneSignalState>();
+			InterruptState waiter(signal);
+			REQUIRE(query->WaitUntilReady(waiter) == CoordinatorQuery::ReadyState::BLOCKED);
+
+			auto open0 = query->OpenInput(0);
+			auto open1 = query->OpenInput(1);
+			ExchangeReader reader0;
+			open0.input->Close(reader0);
+
+			{
+				std::lock_guard<std::mutex> lk(gate_lock);
+				send_ready = true;
+			}
+			gate_cv.notify_all();
+			signal->Await();
+			REQUIRE(query->WaitUntilReady(waiter) == CoordinatorQuery::ReadyState::READY);
+
+			ExchangeReader reader1;
+			open1.input->Close(reader1);
+
+			open0.input.reset();
+			open1.input.reset();
+			query.reset();
+			state->StatementEnd(ctx, nullptr);
+			active_stmt.Close();
+
+			{
+				std::unique_lock<std::mutex> lk(gate_lock);
+				gate_cv.wait(lk, [&]() { return done_reading; });
+				REQUIRE(received_after_start.size() >= 3);
+				REQUIRE(received_after_start[0].first == MessageType::RUN_QUERY);
+				REQUIRE(received_after_start[1].first == MessageType::EXCHANGE_CLOSE);
+				REQUIRE(received_after_start[1].second == 0);
+				REQUIRE(received_after_start[2].first == MessageType::EXCHANGE_CLOSE);
+				REQUIRE(received_after_start[2].second == 1);
+			}
+		}
+	}
+}
+
 TEST_CASE("Streaming completion metrics handle large TopN, GROUPING SETS, CTE hash join, and undecided race "
           "(DSK-IFACE-015)",
           "[ops][streaming]") {
@@ -2727,7 +3372,7 @@ TEST_CASE("Streaming completion metrics handle large TopN, GROUPING SETS, CTE ha
 		OpsFixture fixture(3);
 		auto &coord = fixture.cluster.Coordinator();
 
-		// Probe 1 (deterministic): threads = 1, 100,000-row probe table, 64MB streaming buffer.
+		// Abandoned 100k-row buffered CTE (deterministic): threads = 1, 100,000-row probe table, 64MB streaming buffer.
 		// Fetching 32 chunks (65,536 rows < 100,000) stalls P_probe at PIPELINE_BROADCAST_HIGH_WATERMARK_CHUNKS while
 		// MP_build has already completed (completed + 2 == total). Closing mid-probe must count as cancelled.
 		Run(coord, "SET threads = 1");
@@ -2757,8 +3402,8 @@ TEST_CASE("Streaming completion metrics handle large TopN, GROUPING SETS, CTE ha
 			        before.at("coordinator_queries_succeeded").value);
 		}
 
-		// Case B: reading all 10 rows of a small INNER JOIN inside MATERIALIZED CTE without a trailing EOF fetch still
-		// counts as succeeded at both threads = 1 and threads = 4.
+		// Completed small buffered CTE: reading all 10 rows of a small INNER JOIN inside MATERIALIZED CTE without a
+		// trailing EOF fetch still counts as succeeded at both threads = 1 and threads = 4.
 		for (const idx_t threads : {idx_t(1), idx_t(4)}) {
 			Run(coord, StringUtil::Format("SET threads = %llu", threads));
 			{
@@ -2781,8 +3426,8 @@ TEST_CASE("Streaming completion metrics handle large TopN, GROUPING SETS, CTE ha
 			}
 		}
 
-		// Probe 2: threads = 4, tiny streaming buffer, distributed ExchangeSource probe JOIN local build inside
-		// MATERIALIZED CTE. Fetching 1 chunk and closing must always count as cancelled.
+		// Parallel abandoned buffered CTE: threads = 4, tiny streaming buffer, distributed ExchangeSource probe JOIN
+		// local build inside MATERIALIZED CTE. Fetching 1 chunk and closing must always count as cancelled.
 		Run(coord, "SET threads = 4");
 		for (idx_t iter = 0; iter < 5; iter++) {
 			const auto before = ReadMetrics(coord);
@@ -2798,7 +3443,7 @@ TEST_CASE("Streaming completion metrics handle large TopN, GROUPING SETS, CTE ha
 			REQUIRE(chunk->size() < 30000);
 			stream.Close();
 			const auto after = ReadMetrics(coord);
-			INFO("Probe 2 iter=" << iter);
+			INFO("Parallel abandoned buffered CTE iter=" << iter);
 			REQUIRE(after.at("coordinator_queries_started").value ==
 			        before.at("coordinator_queries_started").value + 1);
 			REQUIRE(after.at("coordinator_queries_cancelled").value ==
