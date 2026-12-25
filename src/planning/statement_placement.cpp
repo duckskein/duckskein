@@ -283,11 +283,9 @@ void PlaceStatement(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> 
 		statement = plan->children[0];
 		placement.only_explain = plan->Cast<LogicalExplain>().explain_type == ExplainType::EXPLAIN_STANDARD;
 	}
-	if (statement.get()->type == LogicalOperatorType::LOGICAL_EXECUTE && !statement.get()->children.empty()) {
-		// DuckDB has planned the statement again, as it does for all that read files.
-		statement = statement.get()->children[0];
-	}
-	auto &root = *statement.get();
+	const bool is_rebound_execute =
+	    statement.get()->type == LogicalOperatorType::LOGICAL_EXECUTE && !statement.get()->children.empty();
+	auto &root = *(is_rebound_execute ? statement.get()->children[0] : statement.get());
 	if (!AnyOperator(root, ReadsFiles) && !AnyOperator(root, ReadsTable)) {
 		return;
 	}
@@ -303,7 +301,11 @@ void PlaceStatement(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> 
 		RunLocally(context, placement.settings, refusal);
 		return;
 	}
-	statement.get() = make_uniq<LogicalDistributedStatement>(std::move(statement.get()), std::move(placement));
+	// Unwrap rebound LogicalExecute so PhysicalExecute does not sit above the distributed root: PhysicalExecute keeps
+	// its child outside `children` and does not override GetSources(), so DuckDB's result collector misses FIXED_ORDER
+	// and BatchIndex support on the underlying ExchangeSource (scrambling rows when preserve_insertion_order = false).
+	auto inner = is_rebound_execute ? std::move(statement.get()->children[0]) : std::move(statement.get());
+	statement.get() = make_uniq<LogicalDistributedStatement>(std::move(inner), std::move(placement));
 }
 
 } // namespace

@@ -146,6 +146,132 @@ TEST_CASE("Distributed global ORDER BY uses RANGE exchange and preserves order (
 	}
 }
 
+TEST_CASE(
+    "Prepared EXECUTE and single-Worker ordered queries preserve FIXED_ORDER under preserve_insertion_order=false "
+    "(DSK-OPT-029, DSK-OPT-030, DSK-EXCHANGE-021)",
+    "[range_order][execute_order]") {
+	auto check_ordered_batch_plan = [](Connection &conn, const string &sql) {
+		Run(conn, "SET duckskein_execution = 'force'");
+		conn.BeginTransaction();
+		auto logical = conn.ExtractPlan(sql);
+		auto plan = PhysicalPlanGenerator(*conn.context).Plan(std::move(logical));
+		const bool preserves = PhysicalPlanGenerator::PreserveInsertionOrder(*conn.context, plan->Root());
+		const bool batched = PhysicalPlanGenerator::UseBatchIndex(*conn.context, plan->Root());
+		conn.Rollback();
+		INFO(sql);
+		REQUIRE(preserves);
+		REQUIRE(batched);
+	};
+
+	SECTION("Prepared EXECUTE preserves global ORDER BY and ordered window order with preserve_insertion_order=false") {
+		TestCluster cluster(3, 4);
+		TestDirectory dir;
+		auto &conn = cluster.Coordinator();
+		for (idx_t file = 0; file < 6; file++) {
+			Run(conn,
+			    StringUtil::Format(
+			        "COPY (SELECT i, i %% 13 AS a, TIMESTAMP '2024-01-01' + to_minutes((hash(i, 7) %% 600000)::BIGINT) "
+			        "AS ts, 's' || (i %% 50) AS s FROM range(%d * 500, %d * 500 + 500) r(i)) TO '%s'",
+			        file, file, dir.Path("fact_" + std::to_string(file) + ".parquet")));
+		}
+		Run(conn, "CREATE VIEW fact AS FROM '" + dir.Path("fact_*.parquet") + "'");
+		Run(conn, "COPY (SELECT i AS id, TIMESTAMP '2024-01-01' + to_minutes((hash(i, 11) % 600000)::BIGINT) AS ts "
+		          "FROM range(3000) r(i)) TO '" +
+		              dir.Path("dim.parquet") + "' (FORMAT parquet, ROW_GROUP_SIZE 512)");
+		Run(conn, "CREATE VIEW dim AS FROM '" + dir.Path("dim.parquet") + "'");
+
+		Run(conn, "SET duckskein_exchange_credit_bytes = 1048576");
+		Run(conn, "SET preserve_insertion_order = false");
+		Run(conn, "SET debug_force_external = true");
+
+		Run(conn, "PREPARE q_order AS FROM (SELECT t0.ts AS c1 FROM fact t0 LEFT JOIN dim t1 ON t0.i = t1.id "
+		          "WHERE t1.ts NOT BETWEEN $p1 AND $p2 GROUP BY ALL) ORDER BY ALL");
+		Run(conn, "PREPARE q_class_b AS SELECT i, ts, row_number() OVER (ORDER BY ts ASC, i ASC) AS rn, "
+		          "sum(a) OVER (ORDER BY ts ASC, i ASC) AS rs FROM fact WHERE i >= $1");
+		Run(conn, "PREPARE q_class_c AS SELECT i, ts, lag(i, 2) OVER (ORDER BY ts ASC, i ASC) AS prev_i "
+		          "FROM fact WHERE i >= $1");
+		Run(conn, "PREPARE q_cte_order AS WITH sorted AS (SELECT i, ts FROM fact WHERE i >= $1 ORDER BY ts ASC, i ASC) "
+		          "SELECT i, ts FROM sorted");
+
+		const string exec_order =
+		    "EXECUTE q_order(p1 := TIMESTAMP '2024-10-15 12:00:00', p2 := TIMESTAMP '2024-03-15 12:00:00')";
+		const string exec_order_2 =
+		    "EXECUTE q_order(p1 := TIMESTAMP '2024-06-01 00:00:00', p2 := TIMESTAMP '2024-02-01 00:00:00')";
+		const string exec_b = "EXECUTE q_class_b(100)";
+		const string exec_c = "EXECUTE q_class_c(100)";
+		const string exec_cte = "EXECUTE q_cte_order(200)";
+
+		check_ordered_batch_plan(conn, exec_order);
+		check_ordered_batch_plan(conn, exec_b);
+		check_ordered_batch_plan(conn, exec_c);
+		check_ordered_batch_plan(conn, exec_cte);
+
+		// Verify end-to-end ordered results against single-node DuckDB with preserve_insertion_order=true.
+		const vector<string> exec_queries = {exec_order, exec_order_2, exec_b, exec_c, exec_cte};
+		for (const auto &sql : exec_queries) {
+			Run(conn, "SET duckskein_execution = 'off'");
+			Run(conn, "SET preserve_insertion_order = true");
+			const auto expected = Rows(*Run(conn, sql));
+			REQUIRE_FALSE(expected.empty());
+
+			Run(conn, "SET preserve_insertion_order = false");
+			const auto actual = Rows(*cluster.RunDistributed(sql));
+			INFO(sql);
+			REQUIRE(actual == expected);
+		}
+
+		// EXPLAIN and EXPLAIN ANALYZE on EXECUTE still work and report distributed stages.
+		REQUIRE_THAT(GetPlan(*cluster.RunDistributed("EXPLAIN (FORMAT json) " + exec_order)),
+		             Contains("DUCKSKEIN_EXCHANGE") && Contains("RANGE"));
+		REQUIRE_THAT(Rows(*cluster.RunDistributed("EXPLAIN (ANALYZE, FORMAT json) " + exec_order))[0],
+		             Contains("\"Stage 0\":"));
+	}
+
+	SECTION("Single-Worker cluster preserves FIXED_ORDER across multiple exchange batches under "
+	        "preserve_insertion_order=false") {
+		TestCluster single(1, 4);
+		TestDirectory dir;
+		auto &conn = single.Coordinator();
+		// 1200 wide rows (~2.4 MiB) exceed OrderedExchangeInput's per-batch limit under 1 MiB credit, forcing multiple
+		// concurrent batches from the single Worker.
+		Run(conn, "COPY (SELECT i, lpad(((i * 997) % 1200)::VARCHAR, 4, '0') || '_' || repeat('x', 2000) AS payload "
+		          "FROM range(1200) r(i)) TO '" +
+		              dir.Path("wide.parquet") + "' (FORMAT parquet)");
+		Run(conn, "CREATE VIEW wide AS FROM '" + dir.Path("wide.parquet") + "'");
+
+		Run(conn, "SET duckskein_exchange_credit_bytes = 1048576");
+		Run(conn, "SET preserve_insertion_order = false");
+		Run(conn, "SET debug_force_external = true");
+
+		const vector<string> single_worker_queries = {
+		    // PhysicalOrder fallback on 1 Worker
+		    "SELECT i, payload FROM wide ORDER BY payload ASC, i ASC",
+		    // PhysicalTopN fallback on 1 Worker
+		    "SELECT i, payload FROM wide ORDER BY payload ASC, i ASC LIMIT 1100",
+		    // PhysicalLimit over PhysicalOrder fallback on 1 Worker
+		    "SELECT i, payload FROM (SELECT i, payload FROM wide ORDER BY payload ASC, i ASC) LIMIT 1100 OFFSET 50",
+		    // PhysicalStreamingLimit(parallel=false) over PhysicalOrder fallback on 1 Worker (> 10000 limit)
+		    "SELECT i, payload FROM (SELECT i, payload FROM wide ORDER BY payload ASC, i ASC) LIMIT 15000",
+		    // PhysicalProjection over PhysicalOrder fallback on 1 Worker
+		    "SELECT i + 1 AS j, payload FROM (SELECT i, payload FROM wide ORDER BY payload ASC, i ASC)",
+		    // PhysicalWindow (unpartitioned ORDER BY) fallback on 1 Worker
+		    "SELECT i, payload, row_number() OVER (ORDER BY payload ASC, i ASC) AS rn FROM wide",
+		};
+		for (const auto &sql : single_worker_queries) {
+			check_ordered_batch_plan(conn, sql);
+			Run(conn, "SET duckskein_execution = 'off'");
+			Run(conn, "SET preserve_insertion_order = true");
+			const auto expected = Rows(*Run(conn, sql));
+			REQUIRE_FALSE(expected.empty());
+
+			Run(conn, "SET preserve_insertion_order = false");
+			const auto actual = Rows(*single.RunDistributed(sql));
+			INFO(sql);
+			REQUIRE(actual == expected);
+		}
+	}
+}
+
 TEST_CASE("Range partition helpers validate splitters and handle boundary cases (DSK-EXCHANGE-021)", "[range_order]") {
 	REQUIRE(AreValidRangeSplitters({}, 1, false));
 	REQUIRE_FALSE(AreValidRangeSplitters({"a"}, 1, false));

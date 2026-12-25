@@ -313,6 +313,22 @@ Aggregation DescribeAggregation(const PhysicalOperator &op) {
 	}
 }
 
+// Whether a single-participant operator's output has a fixed order that must survive preserve_insertion_order = false.
+bool HasFixedOrder(const PhysicalOperator &op, const vector<Fragment> &children) {
+	if (op.IsSource()) {
+		if (op.SourceOrder() == OrderPreservationType::FIXED_ORDER) {
+			return true;
+		}
+		// PhysicalLimit preserves its input's fixed order (its SourceOrder() defaults to INSERTION_ORDER because
+		// locally ParallelSource() is false, which does not hold across an exchange).
+		return op.type == PhysicalOperatorType::LIMIT && !children.empty() && children[0].fixed_order;
+	}
+	if (op.type == PhysicalOperatorType::STREAMING_LIMIT) {
+		return !op.Cast<PhysicalStreamingLimit>().parallel && !children.empty() && children[0].fixed_order;
+	}
+	return op.OperatorOrder() != OrderPreservationType::NO_ORDER && children.size() == 1 && children[0].fixed_order;
+}
+
 } // namespace
 
 Fragmenter::Fragmenter(ClientContext &context_p, PhysicalPlan &physical_plan_p, DistributedPlan &plan_p)
@@ -666,6 +682,7 @@ Fragment Fragmenter::PlaceOnOne(PhysicalOperator &op, vector<Fragment> children,
 	if (result.coordinator_only.empty()) {
 		result.coordinator_only = FindWorkerObstacle(context, op);
 	}
+	result.fixed_order = HasFixedOrder(op, children);
 	return result;
 }
 
