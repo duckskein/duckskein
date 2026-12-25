@@ -177,8 +177,8 @@ private:
 	Fragment Repartition(Fragment fragment, const vector<unique_ptr<Expression>> &keys, NullKeys null_keys);
 	// Must be called before something relies on `fragment.hash_columns` for rows with NULL.
 	void KeepNullKeysTogether(const Fragment &fragment);
-	// Brings all rows to one participant, in the order of a local run if `ordered`.
-	void Gather(Fragment &fragment, bool ordered);
+	// Brings all rows to one participant, in the order of a local run if `ordered` (or always when `force_ordered`).
+	void Gather(Fragment &fragment, bool ordered, bool force_ordered = false);
 	vector<string> EncodePlans(PhysicalOperator &root, const vector<idx_t> &participants);
 	// Lets `op` work without the partitions of the files that it was planned with, which an exchange does not keep.
 	void ForgetFilePartitions(PhysicalOperator &op);

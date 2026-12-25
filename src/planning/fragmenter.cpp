@@ -679,9 +679,15 @@ Fragment Fragmenter::PlaceOnOne(PhysicalOperator &op, bool order_matters) {
 
 Fragment Fragmenter::PlaceOnOne(PhysicalOperator &op, vector<Fragment> children, bool order_matters) {
 	Fragment result(op);
+	// Preserve INSERTION_ORDER on UNION children before a FIXED_ORDER branch under preserve_insertion_order = false so
+	// Gather does not downgrade them to NO_ORDER and clear the UNION's FIXED_ORDER.
+	const bool keep_union_order =
+	    op.type == PhysicalOperatorType::UNION && order_matters && HasFixedOrder(op, children);
 	for (idx_t i = 0; i < children.size(); i++) {
 		auto &child = children[i];
-		Gather(child, NeedsOrderedInput(op, i, order_matters));
+		const bool force_ordered = keep_union_order && PhysicalPlanGenerator::OrderPreservationRecursive(child.root) !=
+		                                                   OrderPreservationType::NO_ORDER;
+		Gather(child, NeedsOrderedInput(op, i, order_matters), force_ordered);
 		Attach(op.children[i], child);
 		result.inputs.insert(result.inputs.end(), child.inputs.begin(), child.inputs.end());
 		if (result.coordinator_only.empty()) {
@@ -1435,13 +1441,13 @@ Fragment Fragmenter::PlaceCopy(PhysicalCopyToFile &copy) {
 	return rest;
 }
 
-void Fragmenter::Gather(Fragment &fragment, bool ordered) {
+void Fragmenter::Gather(Fragment &fragment, bool ordered, bool force_ordered) {
 	if (fragment.distribution == Distribution::PARTITIONED ||
 	    (fragment.distribution == Distribution::REPLICATED && !fragment.inputs.empty())) {
 		Exchange exchange;
 		const bool keep_fixed = ordered && fragment.fixed_order;
-		exchange.ordered =
-		    keep_fixed || (ordered && PhysicalPlanGenerator::PreserveInsertionOrder(context, fragment.root));
+		exchange.ordered = keep_fixed || force_ordered ||
+		                   (ordered && PhysicalPlanGenerator::PreserveInsertionOrder(context, fragment.root));
 		exchange.fixed_order = keep_fixed;
 		fragment = CutStage(fragment, std::move(exchange));
 	}

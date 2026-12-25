@@ -247,15 +247,24 @@ string SelectWorkers(ClientContext &context, StatementPlacement &placement) {
 
 // Whether DuckDB makes a physical plan of `plan` to run or to explain it.
 bool HasPhysicalPlan(const LogicalOperator &plan) {
-	switch (plan.type) {
-	case LogicalOperatorType::LOGICAL_PREPARE:
-		// DuckDB plans a prepared statement that reads files again in every EXECUTE.
-		return false;
-	case LogicalOperatorType::LOGICAL_EXPLAIN:
-		// DuckDB turns the logical plan into SQL.
-		return plan.Cast<LogicalExplain>().explain_type != ExplainType::EXPLAIN_SQL;
-	default:
-		return true;
+	reference<const LogicalOperator> cursor(plan);
+	while (true) {
+		const auto &op = cursor.get();
+		if (op.type == LogicalOperatorType::LOGICAL_PREPARE) {
+			// DuckDB plans a prepared statement that reads files again in every EXECUTE.
+			return false;
+		}
+		if (op.type == LogicalOperatorType::LOGICAL_EXPLAIN) {
+			// DuckDB turns the logical plan into SQL.
+			if (op.Cast<LogicalExplain>().explain_type == ExplainType::EXPLAIN_SQL) {
+				return false;
+			}
+			cursor = *op.children[0];
+		} else if (op.type == LogicalOperatorType::LOGICAL_EXECUTE && !op.children.empty()) {
+			cursor = *op.children[0];
+		} else {
+			return true;
+		}
 	}
 }
 
@@ -273,14 +282,14 @@ unique_ptr<JoinOrderSearch> SearchJoinOrder(OptimizerExtensionInput &input, cons
 }
 
 void PlaceStatement(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
+	if (!HasPhysicalPlan(*plan)) {
+		return;
+	}
 	auto &context = input.context;
 	reference<unique_ptr<LogicalOperator>> statement(plan);
 	reference<unique_ptr<LogicalOperator>> cursor(plan);
 	StatementPlacement placement;
 	while (true) {
-		if (!HasPhysicalPlan(*cursor.get())) {
-			return;
-		}
 		if (cursor.get()->type == LogicalOperatorType::LOGICAL_EXPLAIN) {
 			placement.only_explain = placement.only_explain ||
 			                         cursor.get()->Cast<LogicalExplain>().explain_type == ExplainType::EXPLAIN_STANDARD;

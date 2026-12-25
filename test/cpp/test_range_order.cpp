@@ -14,6 +14,7 @@
 #include "duckskein/execution/query_messages.hpp"
 #include "duckskein/execution/window_exchange.hpp"
 #include "duckskein/network/tcp_transport.hpp"
+#include "duckskein_extension.hpp"
 
 #include <atomic>
 #include <filesystem>
@@ -287,6 +288,191 @@ TEST_CASE(
 			INFO(outer_plan);
 			REQUIRE_THAT(outer_plan, Contains("COLUMN_DATA_SCAN"));
 		}
+
+		// Multi-Worker UNION ALL with an INSERTION_ORDER first branch and a FIXED_ORDER second branch preserves
+		// FIXED_ORDER across multiple batches under preserve_insertion_order = false.
+		Run(conn, "SET preserve_insertion_order = false");
+		const vector<pair<string, idx_t>> union_ordered_cases = {
+		    {"(SELECT i, ts FROM fact WHERE i % 100 = 0) UNION ALL "
+		     "(SELECT i, ts FROM fact ORDER BY ts DESC, i DESC LIMIT 600)",
+		     30},
+		    {"(SELECT i, ts FROM fact WHERE i % 100 = 0) UNION ALL "
+		     "(SELECT i, ts FROM fact ORDER BY ts DESC, i DESC)",
+		     30},
+		    {"(SELECT i, ts, lpad(i::VARCHAR, 5, '0') || '_' || repeat('a', 2000) AS p FROM fact WHERE i % 100 = 0) "
+		     "UNION ALL "
+		     "(SELECT i, ts, lpad(i::VARCHAR, 5, '0') || '_' || repeat('b', 2000) AS p FROM fact ORDER BY ts DESC, "
+		     "i DESC)",
+		     30},
+		    {"(SELECT i, ts FROM ((SELECT i, ts FROM fact WHERE i % 100 = 0) UNION ALL "
+		     "(SELECT i, ts FROM fact WHERE i % 100 = 1)) WHERE i >= 0) UNION ALL "
+		     "(SELECT i, ts FROM fact ORDER BY ts DESC, i DESC LIMIT 600)",
+		     60},
+		};
+		for (const auto &test_case : union_ordered_cases) {
+			const auto &sql = test_case.first;
+			const idx_t branch0_count = test_case.second;
+			Run(conn, "SET preserve_insertion_order = false");
+			check_ordered_batch_plan(conn, sql);
+
+			Run(conn, "SET duckskein_execution = 'off'");
+			Run(conn, "SET preserve_insertion_order = true");
+			const auto expected = Rows(*Run(conn, sql));
+			REQUIRE(expected.size() > branch0_count);
+
+			Run(conn, "SET preserve_insertion_order = false");
+			const auto actual = Rows(*cluster.RunDistributed(sql));
+			INFO(sql);
+			REQUIRE(actual.size() == expected.size());
+
+			vector<string> expected_b0(expected.begin(), expected.begin() + static_cast<ptrdiff_t>(branch0_count));
+			vector<string> actual_b0(actual.begin(), actual.begin() + static_cast<ptrdiff_t>(branch0_count));
+			std::sort(expected_b0.begin(), expected_b0.end());
+			std::sort(actual_b0.begin(), actual_b0.end());
+			REQUIRE(actual_b0 == expected_b0);
+
+			vector<string> expected_b1(expected.begin() + static_cast<ptrdiff_t>(branch0_count), expected.end());
+			vector<string> actual_b1(actual.begin() + static_cast<ptrdiff_t>(branch0_count), actual.end());
+			REQUIRE(actual_b1 == expected_b1);
+		}
+
+		// Multi-Worker UNION ALL with FIXED_ORDER branch 0 + NO_ORDER branch 1 keeps branch 0 strictly ordered and
+		// avoids forcing ordered gather on the NO_ORDER branch.
+		{
+			const string fixed_then_unordered = "(SELECT i, ts FROM fact ORDER BY ts DESC, i DESC LIMIT 600) UNION ALL "
+			                                    "(SELECT min(i) AS i, ts FROM fact GROUP BY ts)";
+			Run(conn, "SET preserve_insertion_order = false");
+			check_ordered_batch_plan(conn, fixed_then_unordered);
+
+			Run(conn, "SET duckskein_execution = 'off'");
+			Run(conn, "SET preserve_insertion_order = true");
+			const auto expected = Rows(*Run(conn, fixed_then_unordered));
+			REQUIRE(expected.size() > 600);
+
+			Run(conn, "SET preserve_insertion_order = false");
+			const auto actual = Rows(*cluster.RunDistributed(fixed_then_unordered));
+			REQUIRE(actual.size() == expected.size());
+
+			vector<string> expected_b0(expected.begin(), expected.begin() + 600);
+			vector<string> actual_b0(actual.begin(), actual.begin() + 600);
+			REQUIRE(actual_b0 == expected_b0);
+
+			vector<string> expected_b1(expected.begin() + 600, expected.end());
+			vector<string> actual_b1(actual.begin() + 600, actual.end());
+			std::sort(expected_b1.begin(), expected_b1.end());
+			std::sort(actual_b1.begin(), actual_b1.end());
+			REQUIRE(actual_b1 == expected_b1);
+		}
+
+		// Multi-Worker UNION ALL with a genuine NO_ORDER first branch (HASH_GROUP_BY) followed by a FIXED_ORDER branch
+		// matches DuckDB Core (PreserveInsertionOrder == false), and UNION ALL under an order-insensitive parent runs
+		// cleanly.
+		{
+			const string unordered_first = "(SELECT min(i) AS i, ts FROM fact GROUP BY ts) UNION ALL "
+			                               "(SELECT i, ts FROM fact ORDER BY ts DESC, i DESC LIMIT 600)";
+			Run(conn, "SET preserve_insertion_order = false");
+			Run(conn, "SET duckskein_execution = 'off'");
+			conn.BeginTransaction();
+			auto local_plan = PhysicalPlanGenerator(*conn.context).Plan(conn.ExtractPlan(unordered_first));
+			const bool local_preserves =
+			    PhysicalPlanGenerator::PreserveInsertionOrder(*conn.context, local_plan->Root());
+			conn.Rollback();
+			REQUIRE_FALSE(local_preserves);
+
+			Run(conn, "SET duckskein_execution = 'force'");
+			conn.BeginTransaction();
+			auto dist_plan = PhysicalPlanGenerator(*conn.context).Plan(conn.ExtractPlan(unordered_first));
+			const bool dist_preserves = PhysicalPlanGenerator::PreserveInsertionOrder(*conn.context, dist_plan->Root());
+			conn.Rollback();
+			REQUIRE_FALSE(dist_preserves);
+			cluster.Compare(unordered_first, /*ordered=*/false);
+
+			cluster.Compare("SELECT count(*) FROM ((SELECT i, ts FROM fact ORDER BY ts DESC, i DESC LIMIT 600) "
+			                "UNION ALL (SELECT i, ts FROM fact WHERE i % 100 = 0))",
+			                /*ordered=*/false);
+		}
+
+		// Prepared EXPLAIN (SQL) on a multi-table join skips SearchJoinOrder so EXECUTE matches local DuckDB
+		// identically.
+		{
+			Run(conn, "SET duckskein_execution = 'off'");
+			for (idx_t file = 0; file < 3; file++) {
+				const idx_t start = file * 20000;
+				const idx_t end = start + 20000;
+				Run(conn, StringUtil::Format("COPY (SELECT i AS k, i AS m, i AS x FROM range(%llu, %llu) r(i)) TO '%s'",
+				                             start, end, dir.Path("ja_" + std::to_string(file) + ".parquet")));
+				Run(conn, StringUtil::Format("COPY (SELECT i AS k, i AS y FROM range(%llu, %llu) r(i)) TO '%s'", start,
+				                             end, dir.Path("jb_" + std::to_string(file) + ".parquet")));
+				Run(conn, StringUtil::Format("COPY (SELECT i AS k, i AS z FROM range(%llu, %llu) r(i)) TO '%s'", start,
+				                             end, dir.Path("jc_" + std::to_string(file) + ".parquet")));
+				Run(conn, StringUtil::Format("COPY (SELECT i AS m, i AS w FROM range(%llu, %llu) r(i)) TO '%s'", start,
+				                             end, dir.Path("jd_" + std::to_string(file) + ".parquet")));
+			}
+			Run(conn, "CREATE VIEW ja AS FROM '" + dir.Path("ja_*.parquet") + "'");
+			Run(conn, "CREATE VIEW jb AS FROM '" + dir.Path("jb_*.parquet") + "'");
+			Run(conn, "CREATE VIEW jc AS FROM '" + dir.Path("jc_*.parquet") + "'");
+			Run(conn, "CREATE VIEW jd AS FROM '" + dir.Path("jd_*.parquet") + "'");
+
+			auto p_join_sql = conn.Prepare("EXPLAIN (SQL) SELECT sum(x + y + z + w) FROM ja JOIN jd USING (m) "
+			                               "JOIN jb USING (k) JOIN jc USING (k) HAVING sum(x + y + z + w) >= $1");
+			INFO(p_join_sql->GetError());
+			REQUIRE_FALSE(p_join_sql->HasError());
+
+			Run(conn, "SET duckskein_execution = 'off'");
+			auto expected_res = p_join_sql->Execute(10);
+			INFO(expected_res->GetError());
+			REQUIRE_FALSE(expected_res->HasError());
+			const auto expected = Rows(*expected_res);
+			REQUIRE(expected.size() == 1);
+			REQUIRE(StringUtil::StartsWith(expected[0], "sql | "));
+
+			Run(conn, "SET duckskein_execution = 'force'");
+			auto actual_res = p_join_sql->Execute(10);
+			INFO(actual_res->GetError());
+			REQUIRE_FALSE(actual_res->HasError());
+			const auto actual = Rows(*actual_res);
+			REQUIRE(actual == expected);
+		}
+	}
+
+	SECTION("Prepared EXPLAIN (SQL) skips JoinOrderSearch when no cluster exists under force") {
+		DuckDB fresh_db(nullptr);
+		fresh_db.LoadStaticExtension<DuckskeinExtension>();
+		Connection fresh_conn(fresh_db);
+		TestDirectory dir;
+		const string file_path = dir.Path("solo.parquet");
+		Run(fresh_conn, "SET duckskein_execution = 'off'");
+		Run(fresh_conn, "COPY (SELECT range AS i FROM range(200)) TO '" + file_path + "'");
+
+		auto p_sql = fresh_conn.Prepare("EXPLAIN (SQL) SELECT i FROM '" + file_path + "' WHERE i >= $1");
+		INFO(p_sql->GetError());
+		REQUIRE_FALSE(p_sql->HasError());
+
+		Run(fresh_conn, "SET duckskein_execution = 'off'");
+		auto expected_res = p_sql->Execute(100);
+		INFO(expected_res->GetError());
+		REQUIRE_FALSE(expected_res->HasError());
+		const auto expected = Rows(*expected_res);
+		REQUIRE(expected.size() == 1);
+		REQUIRE(StringUtil::StartsWith(expected[0], "sql | "));
+
+		Run(fresh_conn, "SET duckskein_execution = 'force'");
+		auto actual_res = p_sql->Execute(100);
+		INFO(actual_res->GetError());
+		REQUIRE_FALSE(actual_res->HasError());
+		const auto actual = Rows(*actual_res);
+		REQUIRE(actual == expected);
+
+		// EXPLAIN wrapping EXECUTE of prepared EXPLAIN (SQL), EXPLAIN PREPARE, and EXPLAIN over non-rebound EXECUTE
+		// also skip JoinOrderSearch without requiring a cluster.
+		const auto explain_exec = Rows(*Run(fresh_conn, "EXPLAIN EXECUTE \"" + p_sql->GetName() + "\"(100)"));
+		REQUIRE_FALSE(explain_exec.empty());
+		const auto explain_prepare =
+		    Rows(*Run(fresh_conn, "EXPLAIN PREPARE p_unused AS SELECT i FROM '" + file_path + "' WHERE i >= $1"));
+		REQUIRE_FALSE(explain_prepare.empty());
+		Run(fresh_conn, "PREPARE p_const AS SELECT 1");
+		const auto explain_const_exec = Rows(*Run(fresh_conn, "EXPLAIN EXECUTE p_const"));
+		REQUIRE_FALSE(explain_const_exec.empty());
 	}
 
 	SECTION("Single-Worker cluster preserves FIXED_ORDER across multiple exchange batches under "
