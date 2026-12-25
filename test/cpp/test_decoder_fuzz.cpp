@@ -1,14 +1,17 @@
 #include "test_cluster.hpp"
 
+#include "duckdb/common/logical_type_info.hpp"
 #include "duckdb/common/serializer/binary_deserializer.hpp"
 #include "duckdb/common/serializer/binary_serializer.hpp"
 #include "duckdb/common/serializer/memory_stream.hpp"
 #include "duckdb/common/types/blob.hpp"
 #include "duckdb/execution/operator/scan/physical_table_scan.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
+#include "duckdb/parser/expression/type_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckskein/exchange/chunk_codec.hpp"
 #include "duckskein/exchange/exchange_source.hpp"
+#include "duckskein/exchange/query_exchanges.hpp"
 #include "duckskein/exchange/spool.hpp"
 #include "duckskein/execution/query_messages.hpp"
 #include "duckskein/execution/window_exchange.hpp"
@@ -604,6 +607,256 @@ TEST_CASE("Damaged messages about a query are errors (DSK-IR-009)", "[fuzz]") {
 		BinaryDeserializer deserializer(stream);
 		deserializer.Begin();
 		REQUIRE_THROWS_AS(scan.function.deserialize(deserializer, scan.function), SerializationException);
+	}
+}
+
+TEST_CASE("Wire LogicalType validation rejects malformed nested and special types (DSK-IR-009)", "[fuzz][wire_types]") {
+	DuckDB db(nullptr);
+	Connection connection(db);
+
+	const auto make_nested_list = [](idx_t depth) {
+		LogicalType t = LogicalType::INTEGER;
+		for (idx_t i = 0; i < depth; i++) {
+			t = LogicalType::LIST(t);
+		}
+		return t;
+	};
+	const auto make_oversized_union = []() {
+		child_list_t<LogicalType> members;
+		members.emplace_back("", LogicalType::UTINYINT);
+		for (idx_t i = 0; i < UnionType::MAX_UNION_MEMBERS + 1; i++) {
+			members.emplace_back(StringUtil::Format("m%llu", i), LogicalType::INTEGER);
+		}
+		return LogicalType(LogicalTypeId::UNION, make_uniq<StructTypeInfo>(std::move(members)));
+	};
+
+	const vector<pair<string, LogicalType>> malformed_types = {
+	    {"parameterless LIST", LogicalType(LogicalTypeId::LIST)},
+	    {"LIST with GENERIC_TYPE_INFO", LogicalType(LogicalTypeId::LIST).WithAlias("fake_list")},
+	    {"parameterless STRUCT", LogicalType(LogicalTypeId::STRUCT)},
+	    {"parameterless TUPLE", LogicalType(LogicalTypeId::TUPLE)},
+	    {"parameterless MAP", LogicalType(LogicalTypeId::MAP)},
+	    {"parameterless UNION", LogicalType(LogicalTypeId::UNION)},
+	    {"parameterless VARIANT", LogicalType(LogicalTypeId::VARIANT)},
+	    {"parameterless ARRAY", LogicalType(LogicalTypeId::ARRAY)},
+	    {"parameterless ENUM", LogicalType(LogicalTypeId::ENUM)},
+	    {"parameterless DECIMAL", LogicalType(LogicalTypeId::DECIMAL)},
+	    {"nested LIST(parameterless DECIMAL)", LogicalType::LIST(LogicalType(LogicalTypeId::DECIMAL))},
+	    {"nested STRUCT(parameterless LIST)", LogicalType::STRUCT({{"a", LogicalType(LogicalTypeId::LIST)}})},
+	    {"nested TUPLE(parameterless DECIMAL)",
+	     LogicalType::TUPLE(vector<LogicalType> {LogicalType(LogicalTypeId::DECIMAL)})},
+	    {"nested ARRAY(parameterless LIST, 2)", LogicalType::ARRAY(LogicalType(LogicalTypeId::LIST), 2)},
+	    {"nested MAP(parameterless DECIMAL, INT)",
+	     LogicalType::MAP(LogicalType(LogicalTypeId::DECIMAL), LogicalType::INTEGER)},
+	    {"nested MAP(VARCHAR, parameterless LIST)",
+	     LogicalType::MAP(LogicalType::VARCHAR, LogicalType(LogicalTypeId::LIST))},
+	    {"nested UNION(parameterless DECIMAL)", LogicalType::UNION({{"a", LogicalType(LogicalTypeId::DECIMAL)}})},
+	    {"ARRAY size 0", LogicalType::ARRAY(LogicalType::INTEGER, optional_idx())},
+	    {"ARRAY size > MAX_ARRAY_SIZE",
+	     LogicalType(
+	         LogicalTypeId::ARRAY,
+	         make_uniq<ArrayTypeInfo>(LogicalType::INTEGER, static_cast<uint32_t>(ArrayType::MAX_ARRAY_SIZE + 1)))},
+	    {"MAP non-struct child", LogicalType(LogicalTypeId::MAP, make_uniq<ListTypeInfo>(LogicalType::INTEGER))},
+	    {"MAP tuple child",
+	     LogicalType(LogicalTypeId::MAP, make_uniq<ListTypeInfo>(LogicalType::TUPLE(
+	                                         vector<LogicalType> {LogicalType::INTEGER, LogicalType::INTEGER})))},
+	    {"MAP parameterless struct child",
+	     LogicalType(LogicalTypeId::MAP, make_uniq<ListTypeInfo>(LogicalType(LogicalTypeId::STRUCT)))},
+	    {"MAP 1-field struct child", LogicalType(LogicalTypeId::MAP, make_uniq<ListTypeInfo>(LogicalType::STRUCT(
+	                                                                     {{"key", LogicalType::INTEGER}})))},
+	    {"MAP 3-field struct child",
+	     LogicalType(
+	         LogicalTypeId::MAP,
+	         make_uniq<ListTypeInfo>(LogicalType::STRUCT(
+	             {{"key", LogicalType::INTEGER}, {"value", LogicalType::INTEGER}, {"extra", LogicalType::INTEGER}})))},
+	    {"MAP wrong field names",
+	     LogicalType(LogicalTypeId::MAP, make_uniq<ListTypeInfo>(LogicalType::STRUCT(
+	                                         {{"k", LogicalType::INTEGER}, {"v", LogicalType::VARCHAR}})))},
+	    {"MAP wrong value field name",
+	     LogicalType(LogicalTypeId::MAP, make_uniq<ListTypeInfo>(LogicalType::STRUCT(
+	                                         {{"key", LogicalType::INTEGER}, {"v", LogicalType::VARCHAR}})))},
+	    {"MAP wrong case field names",
+	     LogicalType(LogicalTypeId::MAP, make_uniq<ListTypeInfo>(LogicalType::STRUCT(
+	                                         {{"KEY", LogicalType::INTEGER}, {"VALUE", LogicalType::VARCHAR}})))},
+	    {"UNION 0 children",
+	     LogicalType(LogicalTypeId::UNION, make_uniq<StructTypeInfo>(child_list_t<LogicalType> {}))},
+	    {"UNION 1 child", LogicalType(LogicalTypeId::UNION, make_uniq<StructTypeInfo>(child_list_t<LogicalType> {
+	                                                            {"", LogicalType::UTINYINT}}))},
+	    {"UNION wrong tag type",
+	     LogicalType(LogicalTypeId::UNION, make_uniq<StructTypeInfo>(child_list_t<LogicalType> {
+	                                           {"", LogicalType::INTEGER}, {"a", LogicalType::INTEGER}}))},
+	    {"UNION too many members", make_oversized_union()},
+	    {"VARIANT wrong struct layout",
+	     LogicalType(LogicalTypeId::VARIANT,
+	                 make_uniq<StructTypeInfo>(child_list_t<LogicalType> {{"a", LogicalType::INTEGER}}))},
+	    {"UNBOUND with type expression", LogicalType::UNBOUND(make_uniq<TypeExpression>(
+	                                         string("no_such_user_type"), vector<unique_ptr<ParsedExpression>>()))},
+	    {"VALIDITY", LogicalType(LogicalTypeId::VALIDITY)},
+	    {"INVALID", LogicalType::INVALID},
+	    {"UNKNOWN", LogicalType::UNKNOWN},
+	    {"ANY", LogicalType::ANY},
+	    {"TEMPLATE", LogicalType::TEMPLATE("T")},
+	    {"TABLE", LogicalType::TABLE},
+	    {"STRING_LITERAL", LogicalType(LogicalTypeId::STRING_LITERAL)},
+	    {"INTEGER_LITERAL", LogicalType::INTEGER_LITERAL(Value::INTEGER(1))},
+	    {"excessive nesting depth", make_nested_list(MAX_WIRE_TYPE_DEPTH + 1)},
+	};
+
+	const auto enum_type = Run(connection, "SELECT 'a'::ENUM('a', 'b')")->Fetch()->GetTypes()[0];
+	const vector<pair<string, LogicalType>> valid_types = {
+	    {"SQLNULL", LogicalType::SQLNULL},
+	    {"LIST(INT)", LogicalType::LIST(LogicalType::INTEGER)},
+	    {"MAP(VARCHAR, INT)", LogicalType::MAP(LogicalType::VARCHAR, LogicalType::INTEGER)},
+	    {"STRUCT(a INT)", LogicalType::STRUCT({{"a", LogicalType::INTEGER}})},
+	    {"empty STRUCT", LogicalType::STRUCT({})},
+	    {"TUPLE(INT, VARCHAR)", LogicalType::TUPLE(vector<LogicalType> {LogicalType::INTEGER, LogicalType::VARCHAR})},
+	    {"empty TUPLE", LogicalType::TUPLE(vector<LogicalType> {})},
+	    {"UNION(a INT, b VARCHAR)", LogicalType::UNION({{"a", LogicalType::INTEGER}, {"b", LogicalType::VARCHAR}})},
+	    {"VARIANT", LogicalType::VARIANT()},
+	    {"ARRAY(INT, 3)", LogicalType::ARRAY(LogicalType::INTEGER, 3)},
+	    {"DECIMAL(10, 2)", LogicalType::DECIMAL(10, 2)},
+	    {"ENUM", enum_type},
+	    {"BIT", LogicalType::BIT},
+	    {"VARCHAR_COLLATION", LogicalType::VARCHAR_COLLATION("nocase")},
+	    {"GEOMETRY", LogicalType::GEOMETRY()},
+	    {"JSON", LogicalType::JSON()},
+	    {"max-depth nested LIST", make_nested_list(MAX_WIRE_TYPE_DEPTH)},
+	};
+
+	PhysicalPlan plan(Allocator::DefaultAllocator());
+	Exchange dummy_ex;
+	dummy_ex.types = {LogicalType::BIGINT};
+	auto &scan = CreateExchangeSource(plan, dummy_ex, 1);
+
+	for (const auto &entry : malformed_types) {
+		INFO("malformed wire type: " << entry.first);
+		REQUIRE_THROWS_AS(ValidateWireType(entry.second), SerializationException);
+		// 1. Exchange::Deserialize via StartQueryMessage wire decode.
+		{
+			auto start = MakeStartMessage(connection);
+			start.exchanges[1].types = {entry.second};
+			const auto stream = EncodeMessage(start);
+			auto payload = Allocator::DefaultAllocator().Allocate(stream->GetPosition());
+			memcpy(payload.get(), stream->GetData(), stream->GetPosition());
+			REQUIRE_THROWS_WITH(DecodeMessage<StartQueryMessage>(payload),
+			                    Catch::Matchers::Contains("MALFORMED_MESSAGE"));
+		}
+		// 2. QueryExchanges constructor.
+		{
+			Exchange ex;
+			ex.id = 0;
+			ex.kind = ExchangeKind::GATHER;
+			ex.types = {entry.second};
+			ex.producers = {0};
+			ex.consumers = {1};
+			REQUIRE_THROWS_WITH(QueryExchanges(*db.instance, 0, 2, {ex}, 1024 * 1024, ""),
+			                    Catch::Matchers::Contains("MALFORMED_MESSAGE"));
+		}
+		// 3. WindowPatchSpec::Validate (both exchange_types and stage_types).
+		{
+			WindowPatchSpec patch;
+			patch.enabled = true;
+			patch.input_column_count = 1;
+			patch.stage_types = {entry.second};
+			REQUIRE_THROWS_AS(patch.Validate({entry.second}), SerializationException);
+
+			WindowPatchSpec bad_stage;
+			bad_stage.enabled = true;
+			bad_stage.input_column_count = 1;
+			bad_stage.stage_types = {LogicalType::BIGINT, entry.second};
+			REQUIRE_THROWS_AS(bad_stage.Validate({LogicalType::BIGINT}), SerializationException);
+		}
+		// 4. WindowHaloSpec::Validate.
+		{
+			WindowHaloSpec halo;
+			halo.enabled = true;
+			halo.input_types = {entry.second};
+			REQUIRE_THROWS_AS(halo.Validate({entry.second, LogicalType::BOOLEAN, LogicalType::BIGINT}),
+			                  SerializationException);
+		}
+		// 5. DeserializeExchangeSource.
+		{
+			MemoryStream stream;
+			BinarySerializer serializer(stream);
+			serializer.Begin();
+			serializer.WriteProperty<uint32_t>(100, "exchange", 0);
+			serializer.WriteProperty(101, "ordered", false);
+			serializer.WriteProperty(102, "types", vector<LogicalType> {entry.second});
+			serializer.WriteProperty(103, "fixed_order", false);
+			serializer.WriteProperty<uint8_t>(104, "kind", static_cast<uint8_t>(ExchangeKind::GATHER));
+			serializer.End();
+			stream.Rewind();
+			BinaryDeserializer deserializer(stream);
+			deserializer.Begin();
+			REQUIRE_THROWS_AS(scan.function.deserialize(deserializer, scan.function), SerializationException);
+		}
+	}
+
+	// Parameterless UNBOUND is also rejected directly in QueryExchanges and over the wire.
+	{
+		Exchange ex;
+		ex.id = 0;
+		ex.kind = ExchangeKind::GATHER;
+		ex.types = {LogicalType(LogicalTypeId::UNBOUND)};
+		ex.producers = {0};
+		ex.consumers = {1};
+		REQUIRE_THROWS_WITH(QueryExchanges(*db.instance, 0, 2, {ex}, 1024 * 1024, ""),
+		                    Catch::Matchers::Contains("MALFORMED_MESSAGE"));
+
+		MemoryStream stream;
+		BinarySerializer serializer(stream);
+		serializer.Begin();
+		serializer.WriteProperty<uint32_t>(100, "exchange", 0);
+		serializer.WriteProperty(101, "ordered", false);
+		serializer.WriteList(102, "types", 1, [](Serializer::List &list, idx_t) {
+			list.WriteObject(
+			    [](Serializer &obj) { obj.WriteProperty<LogicalTypeId>(100, "id", LogicalTypeId::UNBOUND); });
+		});
+		serializer.WriteProperty(103, "fixed_order", false);
+		serializer.WriteProperty<uint8_t>(104, "kind", static_cast<uint8_t>(ExchangeKind::GATHER));
+		serializer.End();
+		stream.Rewind();
+		BinaryDeserializer deserializer(stream);
+		deserializer.Begin();
+		REQUIRE_THROWS_AS(scan.function.deserialize(deserializer, scan.function), SerializationException);
+	}
+
+	// All legitimate DuckDB types (including SQLNULL, empty STRUCT/TUPLE, UNION, VARIANT, ARRAY, DECIMAL, ENUM) pass.
+	for (const auto &entry : valid_types) {
+		INFO("valid wire type: " << entry.first);
+		REQUIRE_NOTHROW(ValidateWireType(entry.second));
+		{
+			auto start = MakeStartMessage(connection);
+			start.exchanges[1].types = {entry.second};
+			const auto stream = EncodeMessage(start);
+			auto payload = Allocator::DefaultAllocator().Allocate(stream->GetPosition());
+			memcpy(payload.get(), stream->GetData(), stream->GetPosition());
+			REQUIRE_NOTHROW(DecodeMessage<StartQueryMessage>(payload));
+		}
+		{
+			Exchange ex;
+			ex.id = 0;
+			ex.kind = ExchangeKind::GATHER;
+			ex.types = {entry.second};
+			ex.producers = {0};
+			ex.consumers = {1};
+			REQUIRE_NOTHROW(QueryExchanges(*db.instance, 0, 2, {ex}, 1024 * 1024, ""));
+		}
+		{
+			MemoryStream stream;
+			BinarySerializer serializer(stream);
+			serializer.Begin();
+			serializer.WriteProperty<uint32_t>(100, "exchange", 0);
+			serializer.WriteProperty(101, "ordered", false);
+			serializer.WriteProperty(102, "types", vector<LogicalType> {entry.second});
+			serializer.WriteProperty(103, "fixed_order", false);
+			serializer.WriteProperty<uint8_t>(104, "kind", static_cast<uint8_t>(ExchangeKind::GATHER));
+			serializer.End();
+			stream.Rewind();
+			BinaryDeserializer deserializer(stream);
+			deserializer.Begin();
+			REQUIRE_NOTHROW(scan.function.deserialize(deserializer, scan.function));
+		}
 	}
 }
 

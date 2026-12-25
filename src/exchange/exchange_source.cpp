@@ -10,6 +10,7 @@
 #include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
 #include "duckskein/exchange/chunk_codec.hpp"
+#include "duckskein/exchange/exchange.hpp"
 
 namespace duckdb {
 namespace duckskein {
@@ -167,6 +168,7 @@ unique_ptr<FunctionData> DeserializeExchangeSource(Deserializer &deserializer, B
 	deserializer.ReadProperty(100, "exchange", source->exchange);
 	deserializer.ReadProperty(101, "ordered", source->ordered);
 	deserializer.ReadProperty(102, "types", source->types);
+	ValidateWireTypes(source->types);
 	deserializer.ReadPropertyWithDefault(103, "fixed_order", source->fixed_order);
 	uint8_t raw_kind = static_cast<uint8_t>(ExchangeKind::GATHER);
 	deserializer.ReadPropertyWithDefault(104, "kind", raw_kind);

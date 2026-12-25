@@ -24,6 +24,90 @@ const char *ExchangeKindName(ExchangeKind kind) {
 	}
 }
 
+void ValidateWireType(const LogicalType &type, idx_t depth) {
+	if (depth > MAX_WIRE_TYPE_DEPTH) {
+		throw SerializationException("wire type nesting depth exceeds limit");
+	}
+	const auto internal = type.InternalType();
+	if (internal == PhysicalType::INVALID || internal == PhysicalType::UNKNOWN || internal == PhysicalType::BIT) {
+		throw SerializationException("invalid physical type in wire message");
+	}
+	const auto info_type = type.GetTypeInfo().type;
+	switch (type.id()) {
+	case LogicalTypeId::LIST:
+		if (info_type != LogicalTypeInfoType::LIST_TYPE_INFO) {
+			throw SerializationException("LIST wire type is missing child type info");
+		}
+		ValidateWireType(ListType::GetChildType(type), depth + 1);
+		break;
+	case LogicalTypeId::MAP: {
+		if (info_type != LogicalTypeInfoType::LIST_TYPE_INFO) {
+			throw SerializationException("MAP wire type is missing child type info");
+		}
+		const auto &child = ListType::GetChildType(type);
+		if (child.id() != LogicalTypeId::STRUCT || child.GetTypeInfo().type != LogicalTypeInfoType::STRUCT_TYPE_INFO) {
+			throw SerializationException("MAP wire type child must be a STRUCT");
+		}
+		const auto &child_types = StructType::GetChildTypes(child);
+		if (child_types.size() != 2 || child_types[0].first.GetIdentifierName() != "key" ||
+		    child_types[1].first.GetIdentifierName() != "value") {
+			throw SerializationException("MAP wire type child must have key and value fields");
+		}
+		ValidateWireType(child_types[0].second, depth + 1);
+		ValidateWireType(child_types[1].second, depth + 1);
+		break;
+	}
+	case LogicalTypeId::STRUCT:
+	case LogicalTypeId::TUPLE:
+		if (info_type != LogicalTypeInfoType::STRUCT_TYPE_INFO) {
+			throw SerializationException("STRUCT wire type is missing child type info");
+		}
+		for (const auto &child : StructType::GetChildTypes(type)) {
+			ValidateWireType(child.second, depth + 1);
+		}
+		break;
+	case LogicalTypeId::UNION: {
+		if (info_type != LogicalTypeInfoType::STRUCT_TYPE_INFO) {
+			throw SerializationException("UNION wire type is missing member type info");
+		}
+		const auto &child_types = StructType::GetChildTypes(type);
+		if (child_types.size() < 2 || child_types.size() > UnionType::MAX_UNION_MEMBERS + 1 ||
+		    child_types[0].second != LogicalType::UTINYINT) {
+			throw SerializationException("UNION wire type has invalid member layout");
+		}
+		for (idx_t i = 1; i < child_types.size(); i++) {
+			ValidateWireType(child_types[i].second, depth + 1);
+		}
+		break;
+	}
+	case LogicalTypeId::VARIANT:
+		if (info_type != LogicalTypeInfoType::STRUCT_TYPE_INFO ||
+		    StructType::GetChildTypes(type) != StructType::GetChildTypes(LogicalType::VARIANT())) {
+			throw SerializationException("VARIANT wire type has invalid layout");
+		}
+		break;
+	case LogicalTypeId::ARRAY: {
+		if (info_type != LogicalTypeInfoType::ARRAY_TYPE_INFO) {
+			throw SerializationException("ARRAY wire type is missing array type info");
+		}
+		const auto size = ArrayType::GetSize(type);
+		if (size == 0 || size > ArrayType::MAX_ARRAY_SIZE) {
+			throw SerializationException("ARRAY wire type has invalid size");
+		}
+		ValidateWireType(ArrayType::GetChildType(type), depth + 1);
+		break;
+	}
+	default:
+		break;
+	}
+}
+
+void ValidateWireTypes(const vector<LogicalType> &types) {
+	for (const auto &type : types) {
+		ValidateWireType(type, 0);
+	}
+}
+
 idx_t Exchange::GetBatchIndex(idx_t producer, idx_t producer_count, idx_t batch) {
 	// A pipeline has this many numbers.
 	return producer * (PipelineBuildState::BATCH_INCREMENT / (producer_count + 1)) + batch;
@@ -77,11 +161,7 @@ Exchange Exchange::Deserialize(Deserializer &deserializer) {
 	if (!result.hash_columns.empty() && result.kind != ExchangeKind::REPARTITION) {
 		throw SerializationException("hash columns require a REPARTITION exchange");
 	}
-	for (const auto &type : result.types) {
-		if (type.InternalType() == PhysicalType::INVALID) {
-			throw SerializationException("invalid physical type in exchange");
-		}
-	}
+	ValidateWireTypes(result.types);
 	if (result.window_patch.enabled && result.window_halo.enabled) {
 		throw SerializationException("an exchange cannot enable both window patch and window halo");
 	}

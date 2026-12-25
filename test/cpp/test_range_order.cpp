@@ -408,6 +408,13 @@ public:
 		} while (static_cast<MessageType>(frame.type) != type);
 		return true;
 	}
+	MessageType ReadNext() {
+		REQUIRE(stream->ReadFrame(Allocator::DefaultAllocator(), frame, Link::DEFAULT_TIMEOUT_MS));
+		return static_cast<MessageType>(frame.type);
+	}
+	const AllocatedData &LastPayload() const {
+		return frame.payload;
+	}
 
 private:
 	unique_ptr<TcpStream> stream;
@@ -622,6 +629,19 @@ TEST_CASE("Worker rejects malformed or duplicate range and window control messag
 			client.Send(MessageType::START_QUERY, start);
 			REQUIRE(client.WaitFor(MessageType::QUERY_FAILED));
 		}
+	}
+
+	// Parameterless LogicalTypeId::LIST in window_halo.input_types is rejected cleanly at START_QUERY with
+	// MALFORMED_MESSAGE rather than reaching WINDOW_HALO_DATA ColumnDataCollection construction.
+	{
+		auto start = MakeProtocolStart(coord, endpoint, "q_halo_bare_list");
+		start.exchanges[4].types = {LogicalType(LogicalTypeId::LIST), LogicalType::BOOLEAN, LogicalType::BIGINT};
+		start.exchanges[4].window_halo.input_types = {LogicalType(LogicalTypeId::LIST)};
+		ProtocolClient client(endpoint);
+		client.Send(MessageType::START_QUERY, start);
+		REQUIRE(client.ReadNext() == MessageType::QUERY_FAILED);
+		const auto failed = DecodeMessage<QueryFailedMessage>(client.LastPayload());
+		REQUIRE_THAT(failed.error.Message(), Contains("MALFORMED_MESSAGE"));
 	}
 
 	// ExchangeSource type mismatch against exchange descriptor fails cleanly in WorkerExchangeProvider::Open.

@@ -23,6 +23,7 @@
 #include "duckdb/storage/buffer_manager.hpp"
 #include "duckskein/common/bytes_read_stream.hpp"
 #include "duckskein/exchange/chunk_codec.hpp"
+#include "duckskein/exchange/exchange.hpp"
 #include "duckskein/exchange/range_partition.hpp"
 
 #include <cstring>
@@ -688,16 +689,8 @@ void WindowPatchSpec::Validate(const vector<LogicalType> &exchange_types) const 
 	if (!enabled) {
 		return;
 	}
-	for (const auto &type : exchange_types) {
-		if (type.InternalType() == PhysicalType::INVALID) {
-			throw SerializationException("invalid physical type in window patch specification");
-		}
-	}
-	for (const auto &type : stage_types) {
-		if (type.InternalType() == PhysicalType::INVALID) {
-			throw SerializationException("invalid physical type in window patch specification");
-		}
-	}
+	ValidateWireTypes(exchange_types);
+	ValidateWireTypes(stage_types);
 	if (ops.size() > MAX_PATCH_OPS || input_column_count > exchange_types.size() ||
 	    ops.size() != exchange_types.size() - input_column_count || input_column_count > stage_types.size()) {
 		throw SerializationException("invalid window patch specification");
@@ -1236,11 +1229,7 @@ void WindowHaloSpec::Validate(const vector<LogicalType> &exchange_types) const {
 	if (!enabled) {
 		return;
 	}
-	for (const auto &type : input_types) {
-		if (type.InternalType() == PhysicalType::INVALID) {
-			throw SerializationException("invalid physical type in window halo specification");
-		}
-	}
+	ValidateWireTypes(input_types);
 	if (exchange_types.size() != input_types.size() + 2 || exchange_types[input_types.size()] != LogicalType::BOOLEAN ||
 	    exchange_types[input_types.size() + 1] != LogicalType::BIGINT) {
 		throw SerializationException("invalid window halo output types");

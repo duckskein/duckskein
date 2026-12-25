@@ -46,6 +46,11 @@ QueryExchanges::QueryExchanges(DatabaseInstance &db_p, idx_t position_p, idx_t p
 		    !std::all_of(exchange.consumers.begin(), exchange.consumers.end(), is_participant)) {
 			ThrowUnexpectedMessage("the description of an exchange is not valid");
 		}
+		try {
+			ValidateWireTypes(exchange.types);
+		} catch (const std::exception &ex) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "MALFORMED_MESSAGE", ErrorData(ex).RawMessage());
+		}
 		if (exchange.kind != ExchangeKind::REPARTITION && !exchange.hash_columns.empty()) {
 			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "MALFORMED_MESSAGE",
 			                    "hash columns require a REPARTITION exchange");

@@ -104,11 +104,11 @@ inline bool ShouldFlushHaloBatch(idx_t batch_chunks, idx_t batch_bytes, idx_t ne
 	        (next_chunk_bytes > max_batch_bytes || batch_bytes > max_batch_bytes - next_chunk_bytes));
 }
 
-// Checks cumulative halo chunk and byte quotas without unsigned subtraction underflow when `max_bytes` is lowered.
+// Checks cumulative halo chunk and byte quotas without unsigned subtraction underflow.
 inline bool ExceedsHaloQuota(idx_t current_chunks, idx_t add_chunks, idx_t current_bytes, idx_t add_bytes,
                              idx_t max_bytes) {
-	return add_chunks > MAX_HALO_TOTAL_CHUNKS - current_chunks || current_bytes > max_bytes ||
-	       add_bytes > max_bytes - current_bytes;
+	return current_chunks > MAX_HALO_TOTAL_CHUNKS || add_chunks > MAX_HALO_TOTAL_CHUNKS - current_chunks ||
+	       current_bytes > max_bytes || add_bytes > max_bytes - current_bytes;
 }
 
 // Validates per-frame halo chunk counts, non-emptiness, and byte limits (a single unsplittable wide-row chunk may be

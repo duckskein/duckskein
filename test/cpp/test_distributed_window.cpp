@@ -1149,5 +1149,7 @@ TEST_CASE("WindowPatch and WindowHalo helpers validate specs, handle overflows, 
 		REQUIRE(ExceedsHaloQuota(0, 1, 200, 1, 100));
 		REQUIRE(ExceedsHaloQuota(0, 1, 200, 0, 100));
 		REQUIRE(ExceedsHaloQuota(MAX_HALO_TOTAL_CHUNKS, 1, 0, 0, 100));
+		REQUIRE(ExceedsHaloQuota(MAX_HALO_TOTAL_CHUNKS + 1, 0, 0, 0, 100));
+		REQUIRE(ExceedsHaloQuota(MAX_HALO_TOTAL_CHUNKS + 1, 1, 0, 0, 100));
 	}
 }
