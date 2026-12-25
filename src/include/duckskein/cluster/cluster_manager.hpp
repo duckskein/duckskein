@@ -43,8 +43,16 @@ public:
 	string StartWorker(const string &endpoint, const TransportSettings &settings);
 	// Lets the running queries continue for `wait_ms`, then ends them. Returns whether there was a Worker.
 	bool StopWorker(ClientContext &context, uint32_t wait_ms);
+	// Snapshot of this process's local Worker endpoint and stopping state.
+	struct LocalWorkerState {
+		string endpoint;
+		bool stopping = false;
+	};
+
 	// Active Worker endpoint of this process, or empty if none is running.
 	string WorkerEndpoint() const;
+	// Atomic snapshot of the local Worker endpoint and whether it is draining or stopping.
+	LocalWorkerState GetLocalWorkerState() const;
 	// Active queries currently running on this process's Worker.
 	idx_t ActiveWorkerQueries() const;
 

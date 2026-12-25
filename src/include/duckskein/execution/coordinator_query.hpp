@@ -12,6 +12,7 @@
 #include "duckskein/execution/window_exchange.hpp"
 
 #include <condition_variable>
+#include <functional>
 #include <mutex>
 #include <set>
 #include <thread>
@@ -47,6 +48,8 @@ public:
 	}
 	// Must be called when the Coordinator has sent all rows of a stage that it runs itself.
 	void FinishStage(uint32_t stage);
+	// Returns false and registers `interrupt_state` until all Workers send QUERY_READY or the query ends/fails.
+	bool WaitUntilReady(const InterruptState &interrupt_state);
 	// Adds the keys that a participant has for a runtime filter. The filter goes to the Workers when it is complete.
 	void AddFilterKeys(idx_t participant, RuntimeFilterMessage contribution);
 
@@ -180,6 +183,7 @@ private:
 	std::mutex lock;
 	std::condition_variable changed;
 	idx_t ready_workers = 0;
+	vector<InterruptState> ready_waiters;
 	// Whether nothing has to be awaited from the Worker any more: it has stopped the query, or is gone, or has never
 	// been asked
 	vector<bool> stopped_workers;
@@ -212,6 +216,8 @@ private:
 // statement.
 class CoordinatorState : public ExchangeProvider {
 public:
+	using CompletionCheck = std::function<bool(ClientContext &, idx_t, idx_t)>;
+
 	static shared_ptr<CoordinatorState> Get(ClientContext &context);
 
 	// Returns the running query of the statement, which has this plan.
@@ -219,6 +225,7 @@ public:
 	// Installs a one-shot result sink wrapper to observe root pipeline Combine() completion on streaming results.
 	void InstallResultCollector(ClientContext &context);
 	void SetResultBuffer(weak_ptr<BufferedData> buffer);
+	void SetCompletionCheck(weak_ptr<const CompletionCheck> check);
 	void OnRootPipelinesCombined(ClientContext &context);
 	OpenExchange Open(ClientContext &context, const ExchangeSourceData &source) override;
 	void OnExchangeClose(ClientContext &context) override;
@@ -270,6 +277,7 @@ private:
 	std::mutex lock;
 	shared_ptr<CoordinatorQuery> query;
 	weak_ptr<BufferedData> result_buffer;
+	weak_ptr<const CompletionCheck> completion_check;
 	bool result_collector_installed = false;
 	vector<PendingCopy> active_copies;
 	vector<PendingCopy> pending_commits;

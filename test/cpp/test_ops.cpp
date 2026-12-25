@@ -1078,7 +1078,7 @@ TEST_CASE("Metrics accurately classify abandoned streams, LIMIT stops, broadcast
 
 TEST_CASE(
     "Streaming completion metrics under single-thread, TryFetch, tiny buffer, and ordered streams (DSK-IFACE-015)",
-    "[ops][r2]") {
+    "[ops][streaming]") {
 	OpsFixture fixture(3);
 	auto &coord = fixture.cluster.Coordinator();
 
@@ -1239,7 +1239,7 @@ TEST_CASE(
 }
 
 TEST_CASE("Cluster config file reading handles directories, short reads, and worker limits (DSK-CLUSTER-019)",
-          "[ops][r2]") {
+          "[ops][persistence]") {
 	TestDirectory dir;
 
 	SECTION("Directory path is rejected with INVALID_CLUSTER_CONFIG instead of raw IOException") {
@@ -1456,7 +1456,7 @@ TEST_CASE("Cluster config file reading handles directories, short reads, and wor
 }
 
 TEST_CASE("Streaming completion metrics handle CTE, joins, parallel limit, and union limit (DSK-IFACE-015)",
-          "[ops][r3]") {
+          "[ops][streaming]") {
 	OpsFixture fixture(3);
 	auto &coord = fixture.cluster.Coordinator();
 
@@ -1825,8 +1825,8 @@ TEST_CASE("Streaming completion metrics handle CTE, joins, parallel limit, and u
 				                 ReadMetrics(coord));
 			}
 			{
-				// R5-10-01: Unordered UNION ALL with a genuinely spilling Coordinator LEFT JOIN (sink.external = 1
-				// via debug_force_external + ~45 MiB build side > 32 MiB probe_side_requirement) must never probe
+				// Unordered UNION ALL with a genuinely spilling Coordinator LEFT JOIN (sink.external = 1 via
+				// debug_force_external + ~45 MiB build side > 32 MiB probe_side_requirement) must never probe
 				// GetProgress() concurrently with the spill pipeline's PrepareExternalFinalize(), and must classify
 				// both full drain (succeeded) and early abandon (cancelled) accurately.
 				const auto before = ReadMetrics(coord);
@@ -1875,7 +1875,7 @@ TEST_CASE("Streaming completion metrics handle CTE, joins, parallel limit, and u
 
 TEST_CASE("DUCKSKEIN_CLUSTER_CONFIG startup auto-load merges env overrides before validation and binding "
           "(DSK-CLUSTER-019)",
-          "[ops][r3]") {
+          "[ops][persistence]") {
 	TestDirectory dir;
 	const TestCertificates certs;
 	const auto node_tls = certs.Node();
@@ -2011,5 +2011,745 @@ TEST_CASE("DUCKSKEIN_CLUSTER_CONFIG startup auto-load merges env overrides befor
 			Run(conn, "CALL duckskein_load_cluster('" + cfg_path + "', false)");
 			REQUIRE(GetText(conn, "SELECT current_setting('duckskein_max_concurrent_queries')") == "3");
 		}
+	}
+}
+
+TEST_CASE("CoordinatorStage broadcast join hitting Worker admission limit reports RESOURCE_EXHAUSTED without "
+          "blacklisting (DSK-FAIL-014)",
+          "[ops][admission]") {
+	OpsFixture fixture(3);
+	auto &coord = fixture.cluster.Coordinator();
+	Connection w1(fixture.cluster.Instance(1));
+	Run(w1, "SET GLOBAL duckskein_max_concurrent_queries = 1");
+
+	Connection holder(fixture.cluster.Instance(0));
+	auto endless = fixture.StartEndlessQuery(holder);
+	REQUIRE(fixture.ActiveQueries(1) == "1");
+
+	Connection contender(fixture.cluster.Instance(0));
+	Run(contender, "CREATE TEMP TABLE local_bcast AS SELECT range AS i, repeat('v', 512) AS pad FROM range(3000)");
+	Run(contender, "SET duckskein_execution = 'force'");
+
+	// Verify the broadcast join plan broadcasts local_bcast from the Coordinator (Exchange 0) to Workers (Exchange 1).
+	const string bcast_sql = "SELECT count(*) FROM dim d JOIN local_bcast b ON d.i = b.i AND length(b.pad) > 0";
+	const string empty_sql = "SELECT count(*) FROM dim d JOIN local_bcast b ON d.i = b.i AND hash(b.i) = 0";
+	const auto explain = GetText(contender, "EXPLAIN " + bcast_sql);
+	REQUIRE_THAT(explain, Contains("Exchange: 0") && Contains("Exchange: 1") && Contains("local_bcast"));
+	const auto empty_explain = GetText(contender, "EXPLAIN " + empty_sql);
+	REQUIRE_THAT(empty_explain, Contains("Exchange: 0") && Contains("Exchange: 1") && Contains("local_bcast"));
+
+	const auto manager = ClusterManager::Get(*fixture.cluster.Instance(0).instance);
+	for (idx_t iter = 0; iter < 15; iter++) {
+		const auto err = GetError(contender, bcast_sql);
+		INFO("non-empty broadcast iter=" << iter << " err=" << err);
+		REQUIRE_THAT(err, Contains("DuckSkein RESOURCE_EXHAUSTED:") && Contains("[MAX_CONCURRENT_QUERIES_EXCEEDED]"));
+		REQUIRE_THAT(err, !Contains("WORKER_LOST"));
+		REQUIRE(manager->FindAvailableWorkers(manager->GetCluster("test")).size() == 3);
+	}
+	for (idx_t iter = 0; iter < 5; iter++) {
+		const auto err = GetError(contender, empty_sql);
+		INFO("empty broadcast iter=" << iter << " err=" << err);
+		REQUIRE_THAT(err, Contains("DuckSkein RESOURCE_EXHAUSTED:") && Contains("[MAX_CONCURRENT_QUERIES_EXCEEDED]"));
+		REQUIRE_THAT(err, !Contains("WORKER_LOST"));
+		REQUIRE(manager->FindAvailableWorkers(manager->GetCluster("test")).size() == 3);
+	}
+
+	endless.reset();
+	Run(holder, "SELECT 1");
+	REQUIRE(GetText(contender, bcast_sql) == "3000");
+
+	// Deterministic delayed-rejection peer: waits until the sibling real Worker admits START_QUERY before rejecting
+	// with RESOURCE_EXHAUSTED and closing its socket. Because CoordinatorStage waits for QUERY_READY before sending
+	// EXCHANGE_ROWS, no unread bytes remain in the peer's receive buffer (preventing kernel TCP RST / WORKER_LOST).
+	{
+		std::atomic<bool> saw_unexpected_frame {false};
+		TcpListener mock_listener(Endpoint::Parse("127.0.0.1:0"), TransportSettings());
+		const auto mock_ep = mock_listener.BoundEndpoint().ToString();
+		std::thread mock_thread([&]() {
+			while (auto stream = mock_listener.Accept()) {
+				try {
+					Frame frame;
+					if (!stream->ReadFrame(Allocator::DefaultAllocator(), frame, Link::DEFAULT_TIMEOUT_MS)) {
+						continue;
+					}
+					const auto type = static_cast<MessageType>(frame.type);
+					if (type == MessageType::HELLO) {
+						HelloReply reply;
+						reply.build_id = LocalBuildId();
+						WriteMessage(*stream, MessageType::HELLO_REPLY, reply);
+					} else if (type == MessageType::START_QUERY) {
+						// Wait until real Worker 0 has admitted the query (so CoordinatorStage has had time to run),
+						// then reject with RESOURCE_EXHAUSTED and immediately close without reading more frames.
+						while (ClusterManager::Get(*fixture.cluster.Instance(0).instance)->ActiveWorkerQueries() == 0) {
+							std::this_thread::yield();
+						}
+						Frame extra;
+						try {
+							if (stream->ReadFrame(Allocator::DefaultAllocator(), extra, /*timeout_ms=*/20)) {
+								saw_unexpected_frame.store(true);
+							}
+						} catch (const ConnectionException &) {
+							// Expected: no premature EXCHANGE_ROWS arrived before QUERY_READY.
+						}
+						const auto err = MakeDuckSkeinError(DuckSkeinErrorClass::RESOURCE_EXHAUSTED,
+						                                    "MAX_CONCURRENT_QUERIES_EXCEEDED", "busy");
+						WriteMessage(*stream, MessageType::QUERY_FAILED, QueryFailedMessage {err});
+					}
+				} catch (const std::exception &) {
+				}
+			}
+		});
+		struct ListenerGuard {
+			TcpListener &listener;
+			std::thread &thread;
+			~ListenerGuard() {
+				listener.Stop();
+				if (thread.joinable()) {
+					thread.join();
+				}
+			}
+		} mock_guard {mock_listener, mock_thread};
+
+		Run(coord, "CALL duckskein_add_worker('test', '" + mock_ep + "')");
+		REQUIRE(manager->FindAvailableWorkers(manager->GetCluster("test")).size() == 4);
+		const auto err = GetError(contender, bcast_sql);
+		REQUIRE_THAT(err, Contains("DuckSkein RESOURCE_EXHAUSTED:") && Contains("[MAX_CONCURRENT_QUERIES_EXCEEDED]"));
+		REQUIRE_THAT(err, !Contains("WORKER_LOST"));
+		REQUIRE(!saw_unexpected_frame.load());
+		REQUIRE(manager->FindAvailableWorkers(manager->GetCluster("test")).size() == 4);
+		Run(coord, "CALL duckskein_remove_worker('test', '" + mock_ep + "')");
+	}
+}
+
+TEST_CASE("Streaming completion metrics handle large TopN, GROUPING SETS, CTE hash join, and undecided race "
+          "(DSK-IFACE-015)",
+          "[ops][streaming]") {
+	auto fetch_one_chunk_via_try_fetch = [](ResultStream &stream) -> unique_ptr<DataChunk> {
+		while (true) {
+			unique_ptr<DataChunk> chunk;
+			auto state = stream.TryFetch(chunk);
+			if (chunk) {
+				return chunk;
+			}
+			REQUIRE(state != QueryResultState::EXECUTION_ERROR);
+			if (state == QueryResultState::FINISHED) {
+				return nullptr;
+			}
+			state = stream.ExecuteTask();
+			if (state == QueryResultState::BLOCKED || state == QueryResultState::NO_TASKS_AVAILABLE) {
+				stream.WaitForTask();
+			}
+		}
+	};
+
+	SECTION("Parallel BATCH_INDEX_ORDERED TopN abandoned after first batch counts as cancelled") {
+		TestCluster cluster(3, 2);
+		TestDirectory dir;
+		auto &coord = cluster.Coordinator();
+		for (idx_t f = 0; f < 3; f++) {
+			Run(coord, StringUtil::Format("COPY (SELECT range AS i FROM range(%llu, %llu)) TO '%s'", f * 100000ULL,
+			                              (f + 1) * 100000ULL, dir.Path(StringUtil::Format("big_%llu.parquet", f))));
+		}
+		Run(coord, "CREATE VIEW big AS FROM '" + dir.Path("big_*.parquet") + "'");
+		Run(coord, "SET threads = 2");
+
+		// PhysicalTopN TUPLES_PER_BATCH is 122880; LIMIT 250000 schedules 2 parallel batch-ordered tasks.
+		// Using unnest(range(1000)) with (i % 1000) = 0 keeps actual rows at 300,000 while estimated cardinality
+		// exceeds the TopN optimizer's 0.7% threshold (~35.7M), ensuring a real PhysicalTopN operator.
+		// With a large streaming buffer, batch 1+2 buffer in BatchedBufferedData::buffer without blocking sinks.
+		// Abandoning after reading only the first batch must count as cancelled, never succeeded.
+		const string topn_sql = "SELECT b.i * 1000 + r.range AS id FROM big b CROSS JOIN range(1000) r "
+		                        "WHERE (b.i % 1000) = 0 ORDER BY id LIMIT 250000";
+		{
+			const auto before = ReadMetrics(coord);
+			Connection client(cluster.Instance(0));
+			Run(client, "SET duckskein_execution = 'force'");
+			Run(client, "SET preserve_insertion_order = true");
+			Run(client, "SET max_streaming_buffer_size = '64MB'");
+			REQUIRE_THAT(GetText(client, "EXPLAIN " + topn_sql), Contains("Top N"));
+			ResultStream stream(client.Submit(topn_sql));
+			idx_t fetched = 0;
+			while (fetched < 122880) {
+				auto chunk = stream.Fetch();
+				REQUIRE(chunk);
+				fetched += chunk->size();
+			}
+			REQUIRE(fetched < 250000);
+			stream.Close();
+			const auto after = ReadMetrics(coord);
+			REQUIRE(after.at("coordinator_queries_started").value ==
+			        before.at("coordinator_queries_started").value + 1);
+			REQUIRE(after.at("coordinator_queries_cancelled").value ==
+			        before.at("coordinator_queries_cancelled").value + 1);
+			REQUIRE(after.at("coordinator_queries_succeeded").value ==
+			        before.at("coordinator_queries_succeeded").value);
+		}
+		// Draining all 250000 rows counts as succeeded.
+		{
+			const auto before = ReadMetrics(coord);
+			Connection client(cluster.Instance(0));
+			Run(client, "SET duckskein_execution = 'force'");
+			Run(client, "SET preserve_insertion_order = true");
+			Run(client, "SET max_streaming_buffer_size = '64MB'");
+			ResultStream stream(client.Submit(topn_sql));
+			idx_t fetched = 0;
+			while (auto chunk = stream.Fetch()) {
+				fetched += chunk->size();
+			}
+			REQUIRE(fetched == 250000);
+			stream.Close();
+			const auto after = ReadMetrics(coord);
+			REQUIRE(after.at("coordinator_queries_succeeded").value ==
+			        before.at("coordinator_queries_succeeded").value + 1);
+			REQUIRE(after.at("coordinator_queries_cancelled").value ==
+			        before.at("coordinator_queries_cancelled").value);
+		}
+	}
+
+	SECTION("Two-stage GROUPING SETS at threads = 4 classifies succeeded and cancelled cleanly") {
+		OpsFixture fixture(3);
+		auto &coord = fixture.cluster.Coordinator();
+		Run(coord, "SET threads = 4");
+		const string gs_sql =
+		    "SELECT i % 64 AS a, k, count(*) AS c FROM fact GROUP BY GROUPING SETS ((i % 64, k), (i % 64), (k), ())";
+
+		{
+			const auto before = ReadMetrics(coord);
+			Connection client(fixture.cluster.Instance(0));
+			Run(client, "SET duckskein_execution = 'force'");
+			ResultStream stream(client.Submit(gs_sql));
+			idx_t rows = 0;
+			while (auto chunk = stream.Fetch()) {
+				rows += chunk->size();
+			}
+			REQUIRE(rows > 0);
+			stream.Close();
+			const auto after = ReadMetrics(coord);
+			REQUIRE(after.at("coordinator_queries_succeeded").value ==
+			        before.at("coordinator_queries_succeeded").value + 1);
+			REQUIRE(after.at("coordinator_queries_cancelled").value ==
+			        before.at("coordinator_queries_cancelled").value);
+		}
+		{
+			const auto before = ReadMetrics(coord);
+			Connection client(fixture.cluster.Instance(0));
+			Run(client, "SET duckskein_execution = 'force'");
+			Run(client, "SET max_streaming_buffer_size = '1B'");
+			ResultStream stream(client.Submit(gs_sql));
+			auto chunk = stream.Fetch();
+			REQUIRE(chunk);
+			REQUIRE(chunk->size() > 0);
+			stream.Close();
+			const auto after = ReadMetrics(coord);
+			REQUIRE(after.at("coordinator_queries_cancelled").value ==
+			        before.at("coordinator_queries_cancelled").value + 1);
+			REQUIRE(after.at("coordinator_queries_succeeded").value ==
+			        before.at("coordinator_queries_succeeded").value);
+		}
+		// Streaming Coordinator-side CTE direct fanout over GROUPING SETS at threads = 4 also records exact metrics.
+		{
+			const auto before = ReadMetrics(coord);
+			Connection client(fixture.cluster.Instance(0));
+			Run(client, "SET duckskein_execution = 'force'");
+			ResultStream stream(
+			    client.Submit("WITH g AS MATERIALIZED (SELECT * FROM (" + gs_sql +
+			                  ") s WHERE in_search_path(CASE WHEN c IS NULL THEN '' ELSE '' END, 'main')) "
+			                  "SELECT * FROM g"));
+			idx_t rows = 0;
+			while (auto chunk = stream.Fetch()) {
+				rows += chunk->size();
+			}
+			REQUIRE(rows > 0);
+			stream.Close();
+			const auto after = ReadMetrics(coord);
+			REQUIRE(after.at("coordinator_queries_succeeded").value ==
+			        before.at("coordinator_queries_succeeded").value + 1);
+			REQUIRE(after.at("coordinator_queries_cancelled").value ==
+			        before.at("coordinator_queries_cancelled").value);
+		}
+		Run(coord, "SET threads = 2");
+	}
+
+	SECTION("Streaming LIMIT 4096 with tiny buffer and threads = 2 has zero false cancellations") {
+		OpsFixture fixture(3);
+		auto &coord = fixture.cluster.Coordinator();
+		Run(coord, "SET threads = 2");
+
+		const auto before = ReadMetrics(coord);
+		Connection client(fixture.cluster.Instance(0));
+		Run(client, "SET duckskein_execution = 'force'");
+		Run(client, "SET preserve_insertion_order = false");
+		Run(client, "SET max_streaming_buffer_size = '1B'");
+
+		constexpr idx_t ITERATIONS = 30;
+		for (idx_t iter = 0; iter < ITERATIONS; iter++) {
+			ResultStream stream(client.Submit("SELECT i FROM fact LIMIT 4096"));
+			idx_t total_rows = 0;
+			while (total_rows < 4096) {
+				auto chunk = stream.Fetch();
+				REQUIRE(chunk);
+				total_rows += chunk->size();
+			}
+			REQUIRE(total_rows == 4096);
+			stream.Close();
+		}
+		const auto after = ReadMetrics(coord);
+		REQUIRE(after.at("coordinator_queries_started").value ==
+		        before.at("coordinator_queries_started").value + ITERATIONS);
+		REQUIRE(after.at("coordinator_queries_succeeded").value ==
+		        before.at("coordinator_queries_succeeded").value + ITERATIONS);
+		REQUIRE(after.at("coordinator_queries_cancelled").value == before.at("coordinator_queries_cancelled").value);
+	}
+
+	SECTION("Streaming CTE over non-spilled hash join detects empty spill pipeline") {
+		OpsFixture fixture(3);
+		auto &coord = fixture.cluster.Coordinator();
+
+		for (const idx_t threads : {idx_t(1), idx_t(4)}) {
+			DYNAMIC_SECTION("threads = " << threads) {
+				Run(coord, StringUtil::Format("SET threads = %llu", threads));
+
+				{
+					const auto before = ReadMetrics(coord);
+					Connection client(fixture.cluster.Instance(0));
+					Run(client, "CREATE TEMP TABLE local_t AS SELECT 0 AS i");
+					Run(client, "SET duckskein_execution = 'force'");
+					ResultStream stream(
+					    client.Submit("WITH c AS MATERIALIZED (SELECT l.i, s.c FROM local_t l INNER JOIN "
+					                  "(SELECT 0 AS i, count(*) AS c FROM fact) s ON l.i = s.i) SELECT * FROM c"));
+					auto chunk = fetch_one_chunk_via_try_fetch(stream);
+					REQUIRE(chunk);
+					REQUIRE(chunk->size() == 1);
+					stream.Close();
+					const auto after = ReadMetrics(coord);
+					REQUIRE(after.at("coordinator_queries_succeeded").value ==
+					        before.at("coordinator_queries_succeeded").value + 1);
+					REQUIRE(after.at("coordinator_queries_cancelled").value ==
+					        before.at("coordinator_queries_cancelled").value);
+				}
+				// Non-flipped LEFT JOIN (distributed aggregate probe JOIN local_t build) inside MATERIALIZED CTE:
+				// closing immediately after reading the final row (no trailing EOF fetch) completes cleanly.
+				{
+					const auto before = ReadMetrics(coord);
+					Connection client(fixture.cluster.Instance(0));
+					Run(client, "CREATE TEMP TABLE local_t AS SELECT 0 AS i");
+					Run(client, "SET duckskein_execution = 'force'");
+					ResultStream stream(
+					    client.Submit("WITH c AS MATERIALIZED (SELECT s.i, s.c, l.i AS li FROM "
+					                  "(SELECT 0 AS i, count(*) AS c FROM fact) s LEFT JOIN local_t l ON s.i = l.i) "
+					                  "SELECT * FROM c"));
+					auto chunk = fetch_one_chunk_via_try_fetch(stream);
+					REQUIRE(chunk);
+					REQUIRE(chunk->size() == 1);
+					stream.Close();
+					const auto after = ReadMetrics(coord);
+					REQUIRE(after.at("coordinator_queries_succeeded").value ==
+					        before.at("coordinator_queries_succeeded").value + 1);
+					REQUIRE(after.at("coordinator_queries_cancelled").value ==
+					        before.at("coordinator_queries_cancelled").value);
+				}
+				// Multi-chunk INNER JOIN inside CTE abandoned after 1 chunk still counts as cancelled.
+				{
+					const auto before = ReadMetrics(coord);
+					Connection client(fixture.cluster.Instance(0));
+					Run(client, "CREATE TEMP TABLE local_many AS SELECT 0 AS i FROM range(5000)");
+					Run(client, "SET duckskein_execution = 'force'");
+					Run(client, "SET max_streaming_buffer_size = '1B'");
+					ResultStream stream(
+					    client.Submit("WITH c AS MATERIALIZED (SELECT l.i, s.c FROM local_many l INNER JOIN "
+					                  "(SELECT 0 AS i, count(*) AS c FROM fact) s ON l.i = s.i) SELECT * FROM c"));
+					auto chunk = fetch_one_chunk_via_try_fetch(stream);
+					REQUIRE(chunk);
+					REQUIRE(chunk->size() < 5000);
+					stream.Close();
+					const auto after = ReadMetrics(coord);
+					REQUIRE(after.at("coordinator_queries_cancelled").value ==
+					        before.at("coordinator_queries_cancelled").value + 1);
+					REQUIRE(after.at("coordinator_queries_succeeded").value ==
+					        before.at("coordinator_queries_succeeded").value);
+				}
+				// Flipped LEFT JOIN inside CTE with an unmatched build row still counts as cancelled when abandoned.
+				{
+					const auto before = ReadMetrics(coord);
+					Connection client(fixture.cluster.Instance(0));
+					Run(client, "CREATE TEMP TABLE local_two AS SELECT * FROM (VALUES (0), (999999)) t(i)");
+					Run(client, "SET duckskein_execution = 'force'");
+					Run(client, "SET max_streaming_buffer_size = '1B'");
+					ResultStream stream(client.Submit(
+					    "WITH c AS MATERIALIZED (SELECT l.i, f.i AS fi FROM local_two l LEFT JOIN fact f ON l.i = f.i) "
+					    "SELECT * FROM c"));
+					auto chunk = fetch_one_chunk_via_try_fetch(stream);
+					REQUIRE(chunk);
+					REQUIRE(chunk->size() == 1);
+					stream.Close();
+					const auto after = ReadMetrics(coord);
+					REQUIRE(after.at("coordinator_queries_cancelled").value ==
+					        before.at("coordinator_queries_cancelled").value + 1);
+					REQUIRE(after.at("coordinator_queries_succeeded").value ==
+					        before.at("coordinator_queries_succeeded").value);
+				}
+				// Single-producer Coordinator-side buffered CTE closed before fetching any row or abandoned after 1
+				// chunk counts as cancelled.
+				{
+					const auto before = ReadMetrics(coord);
+					Connection client(fixture.cluster.Instance(0));
+					Run(client, "SET duckskein_execution = 'force'");
+					Run(client, "SET preserve_insertion_order = false");
+					Run(client, "SET max_streaming_buffer_size = '1B'");
+					ResultStream stream(client.Submit("WITH c AS MATERIALIZED (SELECT CASE WHEN in_search_path(CASE "
+					                                  "WHEN i IS NULL THEN '' ELSE '' END, "
+					                                  "'main') THEN i ELSE i + 1 END AS i FROM fact) SELECT i FROM c"));
+					auto chunk = fetch_one_chunk_via_try_fetch(stream);
+					REQUIRE(chunk);
+					REQUIRE(chunk->size() > 0);
+					stream.Close();
+					const auto after = ReadMetrics(coord);
+					REQUIRE(after.at("coordinator_queries_cancelled").value ==
+					        before.at("coordinator_queries_cancelled").value + 1);
+					REQUIRE(after.at("coordinator_queries_succeeded").value ==
+					        before.at("coordinator_queries_succeeded").value);
+				}
+			}
+		}
+		// Unordered parallel UNION ALL with an eagerly initialized table scan exercises concurrent parallel-pool
+		// pipeline tracking, and a 0-row filtered batch-ordered scan exercises UpdateMinBatchIndex().
+		Run(coord, "SET threads = 4");
+		{
+			const auto before = ReadMetrics(coord);
+			Connection client(fixture.cluster.Instance(0));
+			Run(client, "SET duckskein_execution = 'force'");
+			Run(client, "SET preserve_insertion_order = false");
+			ResultStream stream(client.Submit("SELECT i FROM fact UNION ALL SELECT range AS i FROM range(500)"));
+			idx_t rows = 0;
+			while (auto chunk = stream.Fetch()) {
+				rows += chunk->size();
+			}
+			REQUIRE(rows == 30500);
+			stream.Close();
+			const auto after = ReadMetrics(coord);
+			REQUIRE(after.at("coordinator_queries_succeeded").value ==
+			        before.at("coordinator_queries_succeeded").value + 1);
+			REQUIRE(after.at("coordinator_queries_cancelled").value ==
+			        before.at("coordinator_queries_cancelled").value);
+		}
+		{
+			const auto before = ReadMetrics(coord);
+			Connection client(fixture.cluster.Instance(0));
+			Run(client, "SET duckskein_execution = 'force'");
+			Run(client, "SET preserve_insertion_order = true");
+			ResultStream stream(client.Submit("SELECT i FROM fact WHERE i < 0"));
+			REQUIRE(stream.Fetch() == nullptr);
+			stream.Close();
+			const auto after = ReadMetrics(coord);
+			REQUIRE(after.at("coordinator_queries_succeeded").value ==
+			        before.at("coordinator_queries_succeeded").value + 1);
+			REQUIRE(after.at("coordinator_queries_cancelled").value ==
+			        before.at("coordinator_queries_cancelled").value);
+		}
+		{
+			const auto before = ReadMetrics(coord);
+			Connection client(fixture.cluster.Instance(0));
+			Run(client, "SET duckskein_execution = 'force'");
+			Run(client, "SET preserve_insertion_order = true");
+			ResultStream stream(client.Submit(
+			    "WITH c AS MATERIALIZED (SELECT CASE WHEN in_search_path(CASE WHEN i IS NULL THEN '' ELSE '' END, "
+			    "'main') THEN i ELSE i + 1 END AS i FROM fact WHERE (i % 1000) = 0) SELECT i FROM c"));
+			idx_t rows = 0;
+			while (auto chunk = stream.Fetch()) {
+				rows += chunk->size();
+			}
+			REQUIRE(rows == 30);
+			stream.Close();
+			const auto after = ReadMetrics(coord);
+			REQUIRE(after.at("coordinator_queries_succeeded").value ==
+			        before.at("coordinator_queries_succeeded").value + 1);
+			REQUIRE(after.at("coordinator_queries_cancelled").value ==
+			        before.at("coordinator_queries_cancelled").value);
+		}
+		{
+			const auto before = ReadMetrics(coord);
+			Connection client(fixture.cluster.Instance(0));
+			Run(client, "SET duckskein_execution = 'force'");
+			Run(client, "SET preserve_insertion_order = false");
+			Run(client, "SET max_streaming_buffer_size = '1B'");
+			ResultStream stream(
+			    client.Submit("WITH c AS MATERIALIZED (SELECT i % 5000 AS k, count(*) AS c FROM fact GROUP BY 1 "
+			                  "HAVING in_search_path(CASE WHEN count(*) IS NULL THEN '' ELSE '' END, 'main')) "
+			                  "SELECT k, c FROM c"));
+			auto chunk = fetch_one_chunk_via_try_fetch(stream);
+			REQUIRE(chunk);
+			REQUIRE(chunk->size() < 5000);
+			stream.Close();
+			const auto after = ReadMetrics(coord);
+			REQUIRE(after.at("coordinator_queries_cancelled").value ==
+			        before.at("coordinator_queries_cancelled").value + 1);
+			REQUIRE(after.at("coordinator_queries_succeeded").value ==
+			        before.at("coordinator_queries_succeeded").value);
+		}
+		Run(coord, "SET threads = 2");
+	}
+}
+
+TEST_CASE("Cluster config save/load honors session filesystem, non-seekable writes, draining state, strict JSON keys, "
+          "and lock_configuration re-check (DSK-CLUSTER-019)",
+          "[ops][persistence]") {
+	TestDirectory dir;
+
+	SECTION("SaveClusterConfig uses session FileSystem (home_directory) and sequential non-seekable Write") {
+		TestCluster cluster(1);
+		auto &conn = cluster.Coordinator();
+		const auto session_home = dir.Path("session_home");
+		FileSystem::GetFileSystem(*cluster.Instance(0).instance).CreateDirectory(session_home);
+		Run(conn, "SET home_directory = '" + session_home + "'");
+		REQUIRE(GetText(conn, "CALL duckskein_save_cluster('~/cluster.json')") == "~/cluster.json | 1");
+		REQUIRE(FileSystem::GetFileSystem(*cluster.Instance(0).instance).FileExists(session_home + "/cluster.json"));
+		REQUIRE(Rows(*Run(conn, "CALL duckskein_load_cluster('~/cluster.json', false)")).size() == 1);
+
+		// Non-seekable FileSystem that forbids positional Write(..., location) and performs short sequential writes.
+		class NonSeekHandle : public FileHandle {
+		public:
+			NonSeekHandle(FileSystem &fs, string path, FileOpenFlags flags, string &backing_p, idx_t max_write_p)
+			    : FileHandle(fs, std::move(path), flags), backing(backing_p), max_write(max_write_p) {
+			}
+			bool CanSeek() override {
+				return false;
+			}
+			void Close() override {
+			}
+			string &backing;
+			idx_t read_offset = 0;
+			idx_t max_write;
+		};
+
+		class NonSeekFileSystem : public FileSystem {
+		public:
+			unordered_map<string, string> files;
+
+			bool CanHandleFile(const string &fpath) override {
+				return StringUtil::StartsWith(fpath, "nonseek://");
+			}
+			string GetName() const override {
+				return "NonSeekFileSystem";
+			}
+			bool CanSeek() override {
+				return false;
+			}
+			unique_ptr<FileHandle> OpenFile(const string &path, FileOpenFlags flags,
+			                                optional_ptr<FileOpener>) override {
+				if (flags.OpenForWriting()) {
+					files[path].clear();
+					return make_uniq<NonSeekHandle>(*this, path, flags, files[path], 13);
+				}
+				auto it = files.find(path);
+				if (it == files.end()) {
+					throw IOException("missing virtual file " + path);
+				}
+				return make_uniq<NonSeekHandle>(*this, path, flags, it->second, 13);
+			}
+			void Write(FileHandle &, void *, int64_t, idx_t) override {
+				throw NotImplementedException("positional Write(location) is not supported on non-seekable filesystem");
+			}
+			int64_t Write(FileHandle &handle, void *buffer, int64_t nr_bytes) override {
+				auto &nh = handle.Cast<NonSeekHandle>();
+				const auto take = MinValue<idx_t>(static_cast<idx_t>(nr_bytes), nh.max_write);
+				nh.backing.append(static_cast<const char *>(buffer), take);
+				return static_cast<int64_t>(take);
+			}
+			int64_t Read(FileHandle &handle, void *buffer, int64_t nr_bytes) override {
+				auto &nh = handle.Cast<NonSeekHandle>();
+				if (nh.read_offset >= nh.backing.size() || nr_bytes <= 0) {
+					return 0;
+				}
+				const auto take = MinValue<idx_t>(nh.backing.size() - nh.read_offset, static_cast<idx_t>(nr_bytes));
+				std::memcpy(buffer, nh.backing.data() + nh.read_offset, take);
+				nh.read_offset += take;
+				return static_cast<int64_t>(take);
+			}
+			int64_t GetFileSize(FileHandle &handle) override {
+				return static_cast<int64_t>(handle.Cast<NonSeekHandle>().backing.size());
+			}
+		};
+
+		auto vfs = make_uniq<NonSeekFileSystem>();
+		auto *vfs_ptr = vfs.get();
+		cluster.Instance(0).GetFileSystem().RegisterSubSystem(std::move(vfs));
+		REQUIRE(GetText(conn, "CALL duckskein_save_cluster('nonseek://cluster.json')") == "nonseek://cluster.json | 1");
+		REQUIRE(!vfs_ptr->files["nonseek://cluster.json"].empty());
+		REQUIRE(Rows(*Run(conn, "CALL duckskein_load_cluster('nonseek://cluster.json', false)")).size() == 1);
+	}
+
+	SECTION("LoadClusterConfig and SaveClusterConfig reject a draining local Worker with WORKER_UNAVAILABLE") {
+		OpsFixture fixture(2);
+		auto &coord = fixture.cluster.Coordinator();
+		const auto local_ep = fixture.cluster.Endpoint(0);
+		const auto cfg_path = dir.Path("draining_cfg.json");
+		WriteTextFile(cfg_path, StringUtil::Format(R"({
+			"version": 1,
+			"worker_endpoint": "%s",
+			"clusters": [{"name": "reloaded", "workers": ["%s"]}]
+		})",
+		                                           local_ep, local_ep));
+
+		Connection holder(fixture.cluster.Instance(0));
+		auto endless = fixture.StartEndlessQuery(holder);
+		REQUIRE(fixture.ActiveQueries(0) == "1");
+
+		Connection stopper(fixture.cluster.Instance(0));
+		auto stop_future =
+		    std::async(std::launch::async, [&]() { return stopper.Query("CALL duckskein_stop_worker(60000)"); });
+		struct StopperGuard {
+			Connection &stopper;
+			std::future<unique_ptr<QueryResult>> &future;
+			bool done = false;
+			~StopperGuard() {
+				if (!done) {
+					stopper.Interrupt();
+					if (future.valid()) {
+						future.wait();
+					}
+				}
+			}
+		} stopper_guard {stopper, stop_future};
+		const auto problem_sql = "SELECT problem FROM duckskein_workers() WHERE endpoint = '" + local_ep + "'";
+		while (GetText(coord, problem_sql) != "it is stopping") {
+			std::this_thread::yield();
+		}
+
+		REQUIRE_THAT(GetError(coord, "CALL duckskein_load_cluster('" + cfg_path + "', false)"),
+		             Contains("DuckSkein WORKER_UNAVAILABLE:") && Contains("stopping"));
+		REQUIRE(GetText(coord, "SELECT cluster_name FROM duckskein_clusters()") == "test");
+
+		const auto save_out = dir.Path("should_not_exist.json");
+		REQUIRE_THAT(GetError(coord, "CALL duckskein_save_cluster('" + save_out + "')"),
+		             Contains("DuckSkein WORKER_UNAVAILABLE:") && Contains("stopping"));
+		REQUIRE(!FileSystem::GetFileSystem(*fixture.cluster.Instance(0).instance).FileExists(save_out));
+
+		stopper.Interrupt();
+		stopper_guard.done = true;
+		REQUIRE_THAT(stop_future.get()->GetError(), Contains("Interrupted"));
+		endless.reset();
+		Run(holder, "SELECT 1");
+	}
+
+	SECTION("ParseClusterConfig rejects duplicate JSON keys and port-0 worker endpoints") {
+		DuckDB db(nullptr);
+		db.LoadStaticExtension<DuckskeinExtension>();
+		Connection conn(db);
+
+		const vector<string> bad_payloads = {
+		    R"({"version":1,"version":1,"clusters":[]})",
+		    R"({"version":1,"worker_endpoint":"127.0.0.1:7400","worker_endpoint":"127.0.0.1:7401","clusters":[]})",
+		    R"({"version":1,"tls":{"insecure_plaintext":false,"insecure_plaintext":true},"clusters":[]})",
+		    R"({"version":1,"clusters":[{"name":"a","name":"b","workers":[]}]})",
+		    R"({"version":1,"clusters":[{"name":"a","workers":["127.0.0.1:0"]}]})",
+		    R"({"version":1,"clusters":[{"name":"a","workers":["[::1]:0"]}]})",
+		};
+		for (idx_t i = 0; i < bad_payloads.size(); i++) {
+			const auto path = dir.Path(StringUtil::Format("dup_or_port0_%llu.json", i));
+			WriteTextFile(path, bad_payloads[i]);
+			INFO("case " << i << ": " << bad_payloads[i]);
+			REQUIRE_THAT(GetError(conn, "CALL duckskein_load_cluster('" + path + "', false)"),
+			             Contains("DuckSkein INVALID_ARGUMENT: [INVALID_CLUSTER_CONFIG]"));
+		}
+	}
+
+	SECTION("LoadClusterConfig re-checks lock_configuration after VerifyWorkers with zero side effects") {
+		std::mutex gate_lock;
+		std::condition_variable gate_cv;
+		bool probe_arrived = false;
+		bool release_probe = false;
+		bool load_done = false;
+
+		TcpListener listener(Endpoint::Parse("127.0.0.1:0"), TransportSettings());
+		const auto mock_ep = listener.BoundEndpoint().ToString();
+		std::thread mock_worker([&]() {
+			while (auto stream = listener.Accept()) {
+				try {
+					Frame frame;
+					if (!stream->ReadFrame(Allocator::DefaultAllocator(), frame, Link::DEFAULT_TIMEOUT_MS)) {
+						continue;
+					}
+					if (static_cast<MessageType>(frame.type) == MessageType::HELLO) {
+						{
+							std::unique_lock<std::mutex> lk(gate_lock);
+							probe_arrived = true;
+							gate_cv.notify_all();
+							gate_cv.wait(lk, [&]() { return release_probe; });
+						}
+						HelloReply reply;
+						reply.build_id = LocalBuildId();
+						WriteMessage(*stream, MessageType::HELLO_REPLY, reply);
+					}
+				} catch (const std::exception &) {
+				}
+			}
+		});
+
+		struct MockCleanup {
+			std::mutex &lock;
+			std::condition_variable &cv;
+			bool &release;
+			TcpListener &listener;
+			std::thread &thread;
+			~MockCleanup() {
+				{
+					std::lock_guard<std::mutex> lk(lock);
+					release = true;
+				}
+				cv.notify_all();
+				listener.Stop();
+				if (thread.joinable()) {
+					thread.join();
+				}
+			}
+		} mock_cleanup {gate_lock, gate_cv, release_probe, listener, mock_worker};
+
+		const auto cfg_path = dir.Path("toctou_lock.json");
+		WriteTextFile(cfg_path, StringUtil::Format(R"({
+			"version": 1,
+			"tls": {"insecure_plaintext": true},
+			"worker_endpoint": "127.0.0.1:0",
+			"max_concurrent_queries": 77,
+			"clusters": [{"name": "raced", "workers": ["%s"]}]
+		})",
+		                                           mock_ep));
+
+		DuckDB db(nullptr);
+		db.LoadStaticExtension<DuckskeinExtension>();
+		Connection loader_conn(db);
+		Connection locker_conn(db);
+
+		auto load_future = std::async(std::launch::async, [&]() {
+			auto res = loader_conn.Query("CALL duckskein_load_cluster('" + cfg_path + "', true)");
+			{
+				std::lock_guard<std::mutex> lk(gate_lock);
+				load_done = true;
+			}
+			gate_cv.notify_all();
+			return res;
+		});
+
+		{
+			std::unique_lock<std::mutex> lk(gate_lock);
+			gate_cv.wait(lk, [&]() { return probe_arrived || load_done; });
+		}
+		REQUIRE(probe_arrived);
+		Run(locker_conn, "SET lock_configuration = true");
+		{
+			std::lock_guard<std::mutex> lk(gate_lock);
+			release_probe = true;
+		}
+		gate_cv.notify_all();
+
+		auto load_res = load_future.get();
+		listener.Stop();
+		mock_worker.join();
+
+		REQUIRE(load_res->HasError());
+		REQUIRE_THAT(load_res->GetError(), Contains("locked"));
+		REQUIRE(GetText(locker_conn, "SELECT current_setting('duckskein_insecure_plaintext')") == "false");
+		REQUIRE(GetText(locker_conn, "SELECT current_setting('duckskein_max_concurrent_queries')") == "0");
+		REQUIRE(GetText(locker_conn, "SELECT count(*) FROM duckskein_clusters()") == "0");
+		REQUIRE(ClusterManager::Get(*db.instance)->WorkerEndpoint().empty());
 	}
 }

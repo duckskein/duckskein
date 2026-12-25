@@ -30,7 +30,7 @@ jobs:
             runner: ubuntu-24.04-arm
             os: linux
           - platform: macos-arm64
-            runner: macos-14
+            runner: macos-15
             os: macos
     steps:
       - name: Checkout repository
@@ -54,11 +54,11 @@ jobs:
         env:
           CC: ${{ matrix.os == 'linux' && 'clang' || '' }}
           CXX: ${{ matrix.os == 'linux' && 'clang++' || '' }}
-          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.os == 'macos' && '14.0' || '' }}
+          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.os == 'macos' && '15.0' || '' }}
           EXT_RELEASE_FLAGS: >-
             -DCMAKE_C_COMPILER_LAUNCHER=ccache
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-            ${{ matrix.os == 'macos' && '-DOPENSSL_USE_STATIC_LIBS=ON -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0' || '' }}
+            ${{ matrix.os == 'macos' && '-DOPENSSL_USE_STATIC_LIBS=ON -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0' || '' }}
         run: |
           make release
           if [ "${{ matrix.os }}" = "macos" ]; then
@@ -70,8 +70,8 @@ jobs:
               fi
               minos="$(otool -l "$bin" | awk '/LC_BUILD_VERSION/{f=1} f && /minos/{print $2; exit}')"
               echo "$bin minos=${minos}"
-              if [ -n "$minos" ] && [ "$(printf '%s\n14.0\n' "$minos" | sort -V | tail -n1)" != "14.0" ]; then
-                echo "ERROR: $bin requires macOS ${minos} (> 14.0)" >&2
+              if [ -n "$minos" ] && python3 -c "import sys; a=[int(x) for x in sys.argv[1].split('.')]; b=[int(x) for x in sys.argv[2].split('.')]; n=max(len(a),len(b)); sys.exit(0 if a+[0]*(n-len(a)) > b+[0]*(n-len(b)) else 1)" "$minos" "15.0"; then
+                echo "ERROR: $bin requires macOS ${minos} (> 15.0)" >&2
                 exit 1
               fi
             done
@@ -137,7 +137,7 @@ jobs:
       - name: Test repaired Linux wheel end to end
         run: |
           /opt/python/cp312-cp312/bin/python3 -m venv /tmp/duckskein-wheel-test
-          /tmp/duckskein-wheel-test/bin/pip install --upgrade pip pytest pyarrow pandas numpy
+          /tmp/duckskein-wheel-test/bin/pip install --upgrade pip pytest pyarrow pandas numpy fsspec
           /tmp/duckskein-wheel-test/bin/pip install dist/wheels/duckdb-*.whl
           /tmp/duckskein-wheel-test/bin/pytest -v test/python/
 
@@ -149,7 +149,7 @@ jobs:
 
   build-wheels-macos:
     name: Compute Build Wheel (macos-arm64)
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -167,15 +167,15 @@ jobs:
 
       - name: Build portable macOS Compute Build wheel
         env:
-          MACOSX_DEPLOYMENT_TARGET: "14.0"
+          MACOSX_DEPLOYMENT_TARGET: "15.0"
         run: |
           python3 -m pip install --upgrade pip
-          python3 scripts/build_python_wheel.py --deployment-target 14.0 --output-dir dist/wheels
+          python3 scripts/build_python_wheel.py --deployment-target 15.0 --output-dir dist/wheels
 
       - name: Test built macOS wheel end to end
         run: |
           python3 -m venv /tmp/duckskein-wheel-test
-          /tmp/duckskein-wheel-test/bin/pip install --upgrade pip pytest pyarrow pandas numpy
+          /tmp/duckskein-wheel-test/bin/pip install --upgrade pip pytest pyarrow pandas numpy fsspec
           /tmp/duckskein-wheel-test/bin/pip install dist/wheels/duckdb-*.whl
           /tmp/duckskein-wheel-test/bin/pytest -v test/python/
 
@@ -209,6 +209,11 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Normalize container image name
+        id: meta
+        run: |
+          echo "repo_lower=$(printf '%s' "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+
       - name: Build and push Worker container image
         uses: docker/build-push-action@v6
         with:
@@ -217,7 +222,7 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: ${{ github.event_name == 'push' }}
           tags: |
-            ghcr.io/${{ github.repository }}:${{ github.event_name == 'push' && github.ref_name || 'dev' }}
+            ghcr.io/${{ steps.meta.outputs.repo_lower }}:${{ github.event_name == 'push' && github.ref_name || 'dev' }}
 
   publish-release:
     name: Publish GitHub Release

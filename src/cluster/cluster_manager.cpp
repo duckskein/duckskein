@@ -158,6 +158,14 @@ string ClusterManager::WorkerEndpoint() const {
 	return server ? server->BoundEndpoint().ToString() : string();
 }
 
+ClusterManager::LocalWorkerState ClusterManager::GetLocalWorkerState() const {
+	std::lock_guard<std::mutex> guard(lock);
+	if (!server) {
+		return {};
+	}
+	return {server->BoundEndpoint().ToString(), server->IsStopping()};
+}
+
 idx_t ClusterManager::ActiveWorkerQueries() const {
 	shared_ptr<WorkerServer> active;
 	{

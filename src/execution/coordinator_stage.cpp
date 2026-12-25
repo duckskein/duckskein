@@ -64,7 +64,11 @@ public:
 		return make_uniq<CoordinatorStageLocalState>(context.client, children[0].get().types);
 	}
 	SinkResultType Sink(ExecutionContext &, DataChunk &chunk, OperatorSinkInput &input) const override {
-		auto &output = input.global_state.Cast<CoordinatorStageGlobalState>().output;
+		auto &state = input.global_state.Cast<CoordinatorStageGlobalState>();
+		if (!state.query->WaitUntilReady(input.interrupt_state)) {
+			return SinkResultType::BLOCKED;
+		}
+		auto &output = state.output;
 		if (!output.CanSend(input.interrupt_state)) {
 			return SinkResultType::BLOCKED;
 		}
@@ -77,7 +81,14 @@ public:
 		return SinkResultType::NEED_MORE_INPUT;
 	}
 	SinkCombineResultType Combine(ExecutionContext &, OperatorSinkCombineInput &input) const override {
-		auto &output = input.global_state.Cast<CoordinatorStageGlobalState>().output;
+		auto &state = input.global_state.Cast<CoordinatorStageGlobalState>();
+		if (!state.query->WaitUntilReady(input.interrupt_state)) {
+			return SinkCombineResultType::BLOCKED;
+		}
+		auto &output = state.output;
+		if (output.IsClosed()) {
+			return SinkCombineResultType::FINISHED;
+		}
 		input.local_state.Cast<CoordinatorStageLocalState>().batch.Flush(
 		    [&](unique_ptr<DataChunk> &rows) { output.SendToAll(rows); });
 		return SinkCombineResultType::FINISHED;

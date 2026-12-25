@@ -3,6 +3,7 @@
 #include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/file_system.hpp"
+#include "duckdb/common/path.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/uuid.hpp"
 #include "duckdb/common/unordered_set.hpp"
@@ -62,6 +63,21 @@ Endpoint ParseConfigEndpoint(const string &text) {
 	}
 }
 
+void CheckUniqueObjectKeys(yyjson_val *obj, const string &context_name) {
+	unordered_set<string> seen_keys;
+	idx_t idx = 0;
+	idx_t max = 0;
+	yyjson_val *key = nullptr;
+	yyjson_val *val = nullptr;
+	yyjson_obj_foreach(obj, idx, max, key, val) {
+		(void)val;
+		const string key_str(yyjson_get_str(key), yyjson_get_len(key));
+		if (!seen_keys.insert(key_str).second) {
+			ThrowInvalidConfig("duplicate key '" + key_str + "' in " + context_name);
+		}
+	}
+}
+
 bool ReadOptionalString(yyjson_val *obj, const char *key, string &out) {
 	yyjson_val *val = yyjson_obj_get(obj, key);
 	if (!val) {
@@ -112,18 +128,30 @@ string ReadConfigFile(DatabaseInstance &db, optional_ptr<ClientContext> context,
 	}
 }
 
-void WriteFileContent(FileSystem &fs, const string &path, string &content) {
+void WriteAllBytes(FileHandle &handle, ClientContext &context, string &content) {
+	idx_t offset = 0;
+	while (offset < content.size()) {
+		const auto written = handle.Write(QueryContext(context), content.data() + offset, content.size() - offset);
+		if (written <= 0) {
+			throw IOException("failed to write cluster configuration to '" + handle.GetPath() + "'");
+		}
+		offset += static_cast<idx_t>(written);
+	}
+}
+
+void WriteFileContent(ClientContext &context, const string &path, string &content) {
+	auto &fs = FileSystem::GetFileSystem(context);
 	const auto flags = FileFlags::FILE_FLAGS_WRITE | FileFlags::FILE_FLAGS_FILE_CREATE_NEW;
-	if (FileSystem::IsRemoteFile(path)) {
+	if (FileSystem::IsRemoteFile(path) || !Path::FromString(path).IsLocal()) {
 		auto handle = fs.OpenFile(path, flags);
-		handle->Write(QueryContext(), content.data(), content.size(), 0);
+		WriteAllBytes(*handle, context, content);
 		handle->Close();
 		return;
 	}
 	const auto temp_path = path + ".tmp." + UUID::ToString(UUID::GenerateRandomUUID());
 	try {
 		auto handle = fs.OpenFile(temp_path, flags);
-		handle->Write(QueryContext(), content.data(), content.size(), 0);
+		WriteAllBytes(*handle, context, content);
 		handle->Sync();
 		handle->Close();
 		fs.MoveFile(temp_path, path);
@@ -237,6 +265,7 @@ ParsedConfig ParseClusterConfig(string &content, const TransportSettings &curren
 	if (!root || !yyjson_is_obj(root)) {
 		ThrowInvalidConfig("cluster configuration root must be a JSON object");
 	}
+	CheckUniqueObjectKeys(root, "cluster configuration root");
 	yyjson_val *version = yyjson_obj_get(root, "version");
 	if (!version || !yyjson_is_uint(version) || yyjson_get_uint(version) != CONFIG_SCHEMA_VERSION) {
 		ThrowInvalidConfig("cluster configuration requires integer field 'version' equal to 1");
@@ -248,6 +277,7 @@ ParsedConfig ParseClusterConfig(string &content, const TransportSettings &curren
 		if (!yyjson_is_obj(tls_obj)) {
 			ThrowInvalidConfig("field 'tls' must be a JSON object");
 		}
+		CheckUniqueObjectKeys(tls_obj, "field 'tls'");
 		parsed.has_tls = true;
 		parsed.tls = TransportSettings {};
 		ReadOptionalString(tls_obj, "cert_path", parsed.tls.tls_cert_path);
@@ -298,6 +328,7 @@ ParsedConfig ParseClusterConfig(string &content, const TransportSettings &curren
 		if (!yyjson_is_obj(entry)) {
 			ThrowInvalidConfig("each element of 'clusters' must be a JSON object");
 		}
+		CheckUniqueObjectKeys(entry, "cluster entry");
 		string name;
 		if (!ReadOptionalString(entry, "name", name) || name.empty()) {
 			ThrowInvalidConfig("each cluster must have a non-empty string field 'name'");
@@ -319,6 +350,10 @@ ParsedConfig ParseClusterConfig(string &content, const TransportSettings &curren
 				ThrowInvalidConfig("every worker in cluster '" + cluster.name + "' must be a string endpoint");
 			}
 			const auto endpoint = ParseConfigEndpoint(string(yyjson_get_str(worker_val), yyjson_get_len(worker_val)));
+			if (endpoint.port == 0) {
+				ThrowInvalidConfig("worker endpoint '" + endpoint.ToString() + "' in cluster '" + cluster.name +
+				                   "' must have a non-zero port");
+			}
 			UsesTls(endpoint, parsed.tls);
 			const auto normalized = endpoint.ToString();
 			if (!seen_workers.insert(normalized).second) {
@@ -333,6 +368,25 @@ ParsedConfig ParseClusterConfig(string &content, const TransportSettings &curren
 		parsed.clusters.push_back(std::move(cluster));
 	}
 	return parsed;
+}
+
+bool ResolveLocalWorkerForLoad(const ClusterManager &manager, const ParsedConfig &parsed) {
+	if (parsed.worker_endpoint.empty()) {
+		return false;
+	}
+	const auto local_worker = manager.GetLocalWorkerState();
+	if (local_worker.endpoint.empty()) {
+		return true;
+	}
+	if (local_worker.stopping) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::WORKER_UNAVAILABLE, "",
+		                    "cannot use the Worker " + local_worker.endpoint + ": it is stopping");
+	}
+	if (local_worker.endpoint != parsed.worker_endpoint) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::ROLE_ACTIVATION_FAILED, "WORKER_ALREADY_RUNNING",
+		                    "this process already runs a Worker on " + local_worker.endpoint);
+	}
+	return false;
 }
 
 } // namespace
@@ -386,7 +440,12 @@ idx_t SaveClusterConfig(ClientContext &context, const string &path) {
 	const auto max_concurrent = GetMaxConcurrentQueries(db);
 	const auto default_cluster = QuerySettings::Read(context).cluster;
 	const auto manager = ClusterManager::Get(db);
-	const auto worker_endpoint = manager->WorkerEndpoint();
+	const auto local_worker = manager->GetLocalWorkerState();
+	if (local_worker.stopping) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::WORKER_UNAVAILABLE, "",
+		                    "cannot use the Worker " + local_worker.endpoint + ": it is stopping");
+	}
+	const auto &worker_endpoint = local_worker.endpoint;
 	const auto clusters = manager->ListClusters();
 
 	std::unique_ptr<yyjson_mut_doc, YyJsonMutDocDeleter> doc(yyjson_mut_doc_new(nullptr));
@@ -432,7 +491,7 @@ idx_t SaveClusterConfig(ClientContext &context, const string &path) {
 	}
 	string serialized(raw.get(), json_len);
 	serialized.push_back('\n');
-	WriteFileContent(FileSystem::GetFileSystem(db), path, serialized);
+	WriteFileContent(context, path, serialized);
 	return clusters.size();
 }
 
@@ -443,18 +502,13 @@ vector<Cluster> LoadClusterConfig(DatabaseInstance &db, optional_ptr<ClientConte
 	const auto parsed = ParseClusterConfig(content, current_transport, env_overrides);
 
 	const auto manager = ClusterManager::Get(db);
-	const auto existing_worker = manager->WorkerEndpoint();
-	if (!parsed.worker_endpoint.empty() && !existing_worker.empty() && existing_worker != parsed.worker_endpoint) {
-		ThrowDuckSkeinError(DuckSkeinErrorClass::ROLE_ACTIVATION_FAILED, "WORKER_ALREADY_RUNNING",
-		                    "this process already runs a Worker on " + existing_worker);
-	}
+	bool start_local_worker = ResolveLocalWorkerForLoad(*manager, parsed);
 
 	if (context) {
 		CheckConfigLock(db, parsed);
 	}
 
 	const auto target_transport = parsed.has_tls ? parsed.tls : current_transport;
-	const bool start_local_worker = !parsed.worker_endpoint.empty() && existing_worker.empty();
 	if (verify_workers) {
 		// Verify Workers with the target transport settings without mutating DBConfig or the availability cache.
 		vector<string> endpoints_to_verify;
@@ -467,6 +521,13 @@ vector<Cluster> LoadClusterConfig(DatabaseInstance &db, optional_ptr<ClientConte
 			}
 		}
 		manager->VerifyWorkers(endpoints_to_verify, target_transport);
+	}
+
+	// Re-check local Worker state and lock_configuration immediately before mutating state so a concurrent
+	// duckskein_stop_worker() or SET lock_configuration = true during network VerifyWorkers cannot be bypassed.
+	start_local_worker = ResolveLocalWorkerForLoad(*manager, parsed);
+	if (context) {
+		CheckConfigLock(db, parsed);
 	}
 
 	if (start_local_worker) {

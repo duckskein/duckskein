@@ -95,7 +95,7 @@ def default_darwin_deployment_target() -> str:
     if env_target:
         return env_target
     mac_ver = platform.mac_ver()[0]
-    major = mac_ver.split(".", 1)[0] if mac_ver else "14"
+    major = mac_ver.split(".", 1)[0] if mac_ver else "15"
     return f"{major}.0"
 
 
@@ -103,10 +103,16 @@ def parse_version_tuple(version: str) -> tuple[int, ...]:
     return tuple(int(part) for part in version.strip().split(".") if part.isdigit())
 
 
+def version_exceeds(version: str, target: str) -> bool:
+    lhs = parse_version_tuple(version)
+    rhs = parse_version_tuple(target)
+    width = max(len(lhs), len(rhs))
+    return lhs + (0,) * (width - len(lhs)) > rhs + (0,) * (width - len(rhs))
+
+
 def verify_darwin_wheel_portability(wheel_path: Path, max_deployment_target: str | None = None) -> None:
     """Fail if any native binary in the macOS wheel links against non-system dylibs or exceeds deployment target."""
     forbidden_prefixes = ("/opt/homebrew/", "/usr/local/opt/", "/usr/local/Cellar/", "/opt/local/")
-    max_tuple = parse_version_tuple(max_deployment_target) if max_deployment_target else None
     with tempfile.TemporaryDirectory(prefix="duckskein_wheel_verify_") as tmp:
         with zipfile.ZipFile(wheel_path) as zf:
             zf.extractall(tmp)
@@ -125,7 +131,7 @@ def verify_darwin_wheel_portability(wheel_path: Path, max_deployment_target: str
                 raise RuntimeError(
                     f"non-portable dynamic dependencies in {binary.name}: {', '.join(leaked)}"
                 )
-            if max_tuple is not None:
+            if max_deployment_target is not None:
                 load_cmds = subprocess.check_output(["otool", "-l", str(binary)], text=True)
                 in_build_version = False
                 for line in load_cmds.splitlines():
@@ -134,7 +140,7 @@ def verify_darwin_wheel_portability(wheel_path: Path, max_deployment_target: str
                         in_build_version = stripped == "cmd LC_BUILD_VERSION"
                     elif in_build_version and stripped.startswith("minos "):
                         minos = stripped.split()[1]
-                        if parse_version_tuple(minos) > max_tuple:
+                        if version_exceeds(minos, max_deployment_target):
                             raise RuntimeError(
                                 f"{binary.name} requires macOS {minos}, exceeding target {max_deployment_target}"
                             )

@@ -44,7 +44,7 @@ ENV DUCKSKEIN_EXTENSION_PATH=/usr/local/lib/duckskein/duckskein.duckdb_extension
 EXPOSE 7400
 
 HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=3 \
-    CMD bash -c 'ep="${DUCKSKEIN_ENDPOINT:-}"; if [ -z "$ep" ] && [ -n "${DUCKSKEIN_CLUSTER_CONFIG:-}" ] && [ -r "$DUCKSKEIN_CLUSTER_CONFIG" ]; then ep="$(tr -d "\r\n" < "$DUCKSKEIN_CLUSTER_CONFIG" | sed -nE "s/.*\"worker_endpoint\"[[:space:]]*:[[:space:]]*\"([^\"]*)\".*/\1/p")"; fi; ep="${ep:-127.0.0.1:7400}"; host="${ep%:*}"; host="${host#[}"; host="${host%]}"; [ "$host" = "0.0.0.0" ] && host="127.0.0.1"; [ "$host" = "::" ] && host="::1"; port="${ep##*:}"; exec 3<>"/dev/tcp/${host}/${port}"'
+    CMD ["/usr/local/bin/duckskein-worker.sh", "--healthcheck"]
 
 USER duckskein
 WORKDIR /home/duckskein
