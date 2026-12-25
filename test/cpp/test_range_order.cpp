@@ -2,7 +2,13 @@
 
 #include "duckdb/execution/operator/scan/physical_table_scan.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
+#include "duckdb/optimizer/join_order/join_order_search.hpp"
+#include "duckdb/optimizer/optimizer.hpp"
+#include "duckdb/optimizer/optimizer_extension.hpp"
+#include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
+#include "duckdb/planner/operator/logical_dummy_scan.hpp"
+#include "duckdb/planner/operator/logical_explain.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
 #include "duckskein/common/core_build.hpp"
 #include "duckskein/exchange/chunk_codec.hpp"
@@ -308,6 +314,29 @@ TEST_CASE(
 		     "(SELECT i, ts FROM fact WHERE i % 100 = 1)) WHERE i >= 0) UNION ALL "
 		     "(SELECT i, ts FROM fact ORDER BY ts DESC, i DESC LIMIT 600)",
 		     60},
+		    // Nested UNION ALL mixing partitioned + replicated VALUES (COLUMN_DATA_SCAN).
+		    {"((SELECT i, ts FROM fact WHERE i % 100 = 0) UNION ALL "
+		     "(SELECT c0, c1 FROM (VALUES (-1::BIGINT, TIMESTAMP '2024-01-01'::TIMESTAMP)) t(c0, c1))) UNION ALL "
+		     "(SELECT i, ts FROM fact ORDER BY ts DESC, i DESC LIMIT 600)",
+		     31},
+		    // Unpartitioned Class A window before a FIXED_ORDER UNION branch (both over scan and over HASH_GROUP_BY).
+		    {"(SELECT i, sum(a) OVER () AS v FROM fact WHERE i % 100 = 0) UNION ALL "
+		     "(SELECT i, a::HUGEINT AS v FROM fact ORDER BY ts DESC, i DESC LIMIT 600)",
+		     30},
+		    {"(SELECT a::BIGINT AS i, sum(cnt) OVER () AS v FROM (SELECT a, count(*) AS cnt FROM fact GROUP BY a)) "
+		     "UNION ALL "
+		     "(SELECT i, a::HUGEINT AS v FROM fact ORDER BY ts DESC, i DESC LIMIT 600)",
+		     13},
+		    // Broadcast CROSS JOIN before a FIXED_ORDER UNION branch keeps INSERTION_ORDER on its BROADCAST exchange.
+		    {"(SELECT f.i, f.ts FROM (SELECT i, ts FROM fact WHERE i % 100 = 0) f "
+		     "CROSS JOIN (SELECT id FROM dim WHERE id < 2) d) UNION ALL "
+		     "(SELECT i, ts FROM fact ORDER BY ts DESC, i DESC LIMIT 600)",
+		     60},
+		    // Materialized CTE running on Coordinator with FIXED_ORDER consumer as branch 1.
+		    {"(SELECT i, ts FROM fact WHERE i % 100 = 0) UNION ALL "
+		     "(WITH c AS MATERIALIZED (SELECT i::BIGINT AS i, TIMESTAMP '2024-01-01' + to_minutes(i) AS ts "
+		     "FROM range(2000) r(i)) SELECT i, ts FROM c ORDER BY ts DESC, i DESC)",
+		     30},
 		};
 		for (const auto &test_case : union_ordered_cases) {
 			const auto &sql = test_case.first;
@@ -333,6 +362,142 @@ TEST_CASE(
 
 			vector<string> expected_b1(expected.begin() + static_cast<ptrdiff_t>(branch0_count), expected.end());
 			vector<string> actual_b1(actual.begin() + static_cast<ptrdiff_t>(branch0_count), actual.end());
+			REQUIRE(actual_b1 == expected_b1);
+		}
+
+		// Nested UNION ALL mixing partitioned + Coordinator-only/DUMMY_SCAN sources (which do not support BatchIndex
+		// even in local DuckDB Core) must still preserve PreserveInsertionOrder == true and exact branch-1 ordering.
+		const vector<pair<string, idx_t>> union_source_ordered_cases = {
+		    {"((SELECT i, ts FROM fact WHERE i % 100 = 0) UNION ALL "
+		     "(SELECT -1::BIGINT, TIMESTAMP '2024-01-01'::TIMESTAMP)) UNION ALL "
+		     "(SELECT i, ts FROM fact ORDER BY ts DESC, i DESC LIMIT 600)",
+		     31},
+		    {"((SELECT i, ts FROM fact WHERE i % 100 = 0) UNION ALL "
+		     "(SELECT i::BIGINT, TIMESTAMP '2024-01-01'::TIMESTAMP FROM range(5) r(i))) UNION ALL "
+		     "(SELECT i, ts FROM fact ORDER BY ts DESC, i DESC LIMIT 600)",
+		     35},
+		};
+		for (const auto &test_case : union_source_ordered_cases) {
+			const auto &sql = test_case.first;
+			const idx_t branch0_count = test_case.second;
+			Run(conn, "SET preserve_insertion_order = false");
+			Run(conn, "SET duckskein_execution = 'off'");
+			conn.BeginTransaction();
+			auto local_plan = PhysicalPlanGenerator(*conn.context).Plan(conn.ExtractPlan(sql));
+			const bool local_preserves =
+			    PhysicalPlanGenerator::PreserveInsertionOrder(*conn.context, local_plan->Root());
+			const bool local_batched = PhysicalPlanGenerator::UseBatchIndex(*conn.context, local_plan->Root());
+			conn.Rollback();
+			INFO(sql);
+			REQUIRE(local_preserves);
+
+			Run(conn, "SET duckskein_execution = 'force'");
+			conn.BeginTransaction();
+			auto dist_plan = PhysicalPlanGenerator(*conn.context).Plan(conn.ExtractPlan(sql));
+			const bool dist_preserves = PhysicalPlanGenerator::PreserveInsertionOrder(*conn.context, dist_plan->Root());
+			const bool dist_batched = PhysicalPlanGenerator::UseBatchIndex(*conn.context, dist_plan->Root());
+			conn.Rollback();
+			REQUIRE(dist_preserves);
+			REQUIRE(dist_batched == local_batched);
+
+			Run(conn, "SET duckskein_execution = 'off'");
+			Run(conn, "SET preserve_insertion_order = true");
+			const auto expected = Rows(*Run(conn, sql));
+			REQUIRE(expected.size() > branch0_count);
+
+			Run(conn, "SET preserve_insertion_order = false");
+			const auto actual = Rows(*cluster.RunDistributed(sql));
+			REQUIRE(actual.size() == expected.size());
+
+			vector<string> expected_b0(expected.begin(), expected.begin() + static_cast<ptrdiff_t>(branch0_count));
+			vector<string> actual_b0(actual.begin(), actual.begin() + static_cast<ptrdiff_t>(branch0_count));
+			std::sort(expected_b0.begin(), expected_b0.end());
+			std::sort(actual_b0.begin(), actual_b0.end());
+			REQUIRE(actual_b0 == expected_b0);
+
+			vector<string> expected_b1(expected.begin() + static_cast<ptrdiff_t>(branch0_count), expected.end());
+			vector<string> actual_b1(actual.begin() + static_cast<ptrdiff_t>(branch0_count), actual.end());
+			REQUIRE(actual_b1 == expected_b1);
+		}
+
+		// Multi-Worker UNION ALL with PhysicalStreamingLimit(parallel=true) (including over a nested UNION ALL)
+		// before a FIXED_ORDER branch preserves PreserveInsertionOrder and UseBatchIndex under
+		// preserve_insertion_order = false.
+		const vector<pair<string, idx_t>> limit_before_fixed_cases = {
+		    {"(SELECT i, ts FROM fact LIMIT 100) UNION ALL "
+		     "(SELECT i, ts FROM fact ORDER BY ts DESC, i DESC LIMIT 600)",
+		     100},
+		    {"(SELECT i, ts FROM ((SELECT i, ts FROM fact WHERE i % 50 = 0) UNION ALL "
+		     "(SELECT c0, c1 FROM (VALUES (-1::BIGINT, TIMESTAMP '2024-01-01'::TIMESTAMP)) t(c0, c1))) LIMIT 40) "
+		     "UNION ALL (SELECT i, ts FROM fact ORDER BY ts DESC, i DESC LIMIT 600)",
+		     40},
+		};
+		for (const auto &test_case : limit_before_fixed_cases) {
+			const auto &sql = test_case.first;
+			const idx_t branch0_count = test_case.second;
+			Run(conn, "SET preserve_insertion_order = false");
+			check_ordered_batch_plan(conn, sql);
+
+			Run(conn, "SET duckskein_execution = 'off'");
+			Run(conn, "SET preserve_insertion_order = true");
+			const auto expected_b1 = Rows(*Run(conn, "SELECT i, ts FROM fact ORDER BY ts DESC, i DESC LIMIT 600"));
+			REQUIRE(expected_b1.size() == 600);
+
+			Run(conn, "SET preserve_insertion_order = false");
+			const auto actual = Rows(*cluster.RunDistributed(sql));
+			INFO(sql);
+			REQUIRE(actual.size() == branch0_count + 600);
+			vector<string> actual_b1(actual.begin() + static_cast<ptrdiff_t>(branch0_count), actual.end());
+			REQUIRE(actual_b1 == expected_b1);
+		}
+
+		// Multi-Worker UNION ALL with FIXED_ORDER branch 0 + INSERTION_ORDER branch 1 keeps branch 0 strictly ordered
+		// and does NOT force branch 1's GATHER exchange to ordered = true under preserve_insertion_order = false.
+		{
+			const string fixed_then_scan = "(SELECT i, ts FROM fact ORDER BY ts DESC, i DESC LIMIT 600) UNION ALL "
+			                               "(SELECT i, ts FROM fact)";
+			Run(conn, "SET preserve_insertion_order = false");
+			check_ordered_batch_plan(conn, fixed_then_scan);
+
+			Run(conn, "SET duckskein_execution = 'force'");
+			conn.BeginTransaction();
+			auto plan = PhysicalPlanGenerator(*conn.context).Plan(conn.ExtractPlan(fixed_then_scan));
+			auto &root = plan->Root();
+			REQUIRE(root.type == PhysicalOperatorType::UNION);
+			REQUIRE(root.children.size() == 2);
+			optional_ptr<const PhysicalTableScan> branch1_scan;
+			std::function<void(const PhysicalOperator &)> find_exchange = [&](const PhysicalOperator &op) {
+				if (op.type == PhysicalOperatorType::TABLE_SCAN && TryGetExchangeSource(op.Cast<PhysicalTableScan>())) {
+					branch1_scan = op.Cast<PhysicalTableScan>();
+					return;
+				}
+				for (const auto &child : op.children) {
+					find_exchange(child.get());
+				}
+			};
+			find_exchange(root.children[1].get());
+			REQUIRE(branch1_scan != nullptr);
+			const auto source_data = TryGetExchangeSource(*branch1_scan);
+			REQUIRE(source_data != nullptr);
+			REQUIRE_FALSE(source_data->ordered);
+			REQUIRE_FALSE(source_data->fixed_order);
+			conn.Rollback();
+
+			Run(conn, "SET duckskein_execution = 'off'");
+			Run(conn, "SET preserve_insertion_order = true");
+			const auto expected = Rows(*Run(conn, fixed_then_scan));
+			REQUIRE(expected.size() == 3600);
+
+			Run(conn, "SET preserve_insertion_order = false");
+			const auto actual = Rows(*cluster.RunDistributed(fixed_then_scan));
+			REQUIRE(actual.size() == expected.size());
+			vector<string> expected_b0(expected.begin(), expected.begin() + 600);
+			vector<string> actual_b0(actual.begin(), actual.begin() + 600);
+			REQUIRE(actual_b0 == expected_b0);
+			vector<string> expected_b1(expected.begin() + 600, expected.end());
+			vector<string> actual_b1(actual.begin() + 600, actual.end());
+			std::sort(expected_b1.begin(), expected_b1.end());
+			std::sort(actual_b1.begin(), actual_b1.end());
 			REQUIRE(actual_b1 == expected_b1);
 		}
 
@@ -473,6 +638,32 @@ TEST_CASE(
 		Run(fresh_conn, "PREPARE p_const AS SELECT 1");
 		const auto explain_const_exec = Rows(*Run(fresh_conn, "EXPLAIN EXECUTE p_const"));
 		REQUIRE_FALSE(explain_const_exec.empty());
+	}
+
+	SECTION("Statement placement safely ignores LogicalExplain with empty children") {
+		DuckDB fresh_db(nullptr);
+		fresh_db.LoadStaticExtension<DuckskeinExtension>();
+		Connection fresh_conn(fresh_db);
+		fresh_conn.BeginTransaction();
+		auto binder = Binder::CreateBinder(*fresh_conn.context);
+		Optimizer optimizer(*binder, *fresh_conn.context);
+		for (const auto explain_type : {ExplainType::EXPLAIN_STANDARD, ExplainType::EXPLAIN_ANALYZE}) {
+			unique_ptr<LogicalOperator> empty_explain = make_uniq<LogicalExplain>(
+			    make_uniq<LogicalDummyScan>(TableIndex(0)), explain_type, ProfilerPrintFormat::Default());
+			empty_explain->children.clear();
+			for (auto &ext : OptimizerExtension::Iterate(*fresh_conn.context)) {
+				OptimizerExtensionInput input {*fresh_conn.context, optimizer, ext.optimizer_info.get()};
+				if (ext.join_order_search) {
+					REQUIRE(ext.join_order_search(input, *empty_explain) == nullptr);
+				}
+				if (ext.optimize_function) {
+					ext.optimize_function(input, empty_explain);
+				}
+			}
+			REQUIRE(empty_explain->type == LogicalOperatorType::LOGICAL_EXPLAIN);
+			REQUIRE(empty_explain->children.empty());
+		}
+		fresh_conn.Rollback();
 	}
 
 	SECTION("Single-Worker cluster preserves FIXED_ORDER across multiple exchange batches under "

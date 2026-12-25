@@ -256,7 +256,7 @@ bool HasPhysicalPlan(const LogicalOperator &plan) {
 		}
 		if (op.type == LogicalOperatorType::LOGICAL_EXPLAIN) {
 			// DuckDB turns the logical plan into SQL.
-			if (op.Cast<LogicalExplain>().explain_type == ExplainType::EXPLAIN_SQL) {
+			if (op.Cast<LogicalExplain>().explain_type == ExplainType::EXPLAIN_SQL || op.children.empty()) {
 				return false;
 			}
 			cursor = *op.children[0];
@@ -290,7 +290,7 @@ void PlaceStatement(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> 
 	reference<unique_ptr<LogicalOperator>> cursor(plan);
 	StatementPlacement placement;
 	while (true) {
-		if (cursor.get()->type == LogicalOperatorType::LOGICAL_EXPLAIN) {
+		if (cursor.get()->type == LogicalOperatorType::LOGICAL_EXPLAIN && !cursor.get()->children.empty()) {
 			placement.only_explain = placement.only_explain ||
 			                         cursor.get()->Cast<LogicalExplain>().explain_type == ExplainType::EXPLAIN_STANDARD;
 			cursor = cursor.get()->children[0];

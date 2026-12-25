@@ -629,7 +629,7 @@ Fragment Fragmenter::PlaceClassAWindow(const vector<unique_ptr<Expression>> &sel
 	}
 
 	// Materialize input locally on every Worker (zero input shuffle).
-	const bool keep_order = child.fixed_order || PhysicalPlanGenerator::PreserveInsertionOrder(context, child.root);
+	const bool keep_order = child.fixed_order || require_insertion_order || ShouldPreserveOrder(child.root);
 	const uint32_t data_exchange = CutMaterializedStage(child, keep_order, child.fixed_order);
 
 	// Stage 1: local partial aggregate on every Worker -> GATHER to 1 Worker.

@@ -177,8 +177,10 @@ private:
 	Fragment Repartition(Fragment fragment, const vector<unique_ptr<Expression>> &keys, NullKeys null_keys);
 	// Must be called before something relies on `fragment.hash_columns` for rows with NULL.
 	void KeepNullKeysTogether(const Fragment &fragment);
-	// Brings all rows to one participant, in the order of a local run if `ordered` (or always when `force_ordered`).
-	void Gather(Fragment &fragment, bool ordered, bool force_ordered = false);
+	// Whether `root` must preserve insertion order in the current placement context.
+	bool ShouldPreserveOrder(PhysicalOperator &root) const;
+	// Brings all rows to one participant, in the order of a local run if `ordered`.
+	void Gather(Fragment &fragment, bool ordered);
 	vector<string> EncodePlans(PhysicalOperator &root, const vector<idx_t> &participants);
 	// Lets `op` work without the partitions of the files that it was planned with, which an exchange does not keep.
 	void ForgetFilePartitions(PhysicalOperator &op);
@@ -202,6 +204,9 @@ private:
 	// The files that each Worker scans; one list if they all scan the same.
 	reference_map_t<const PhysicalOperator, vector<shared_ptr<MultiFileList>>> scan_files;
 	bool reads_local_files = false;
+	// True while placing UNION branches strictly before the first FIXED_ORDER branch so their INSERTION_ORDER is not
+	// downgraded to NO_ORDER under preserve_insertion_order = false.
+	bool require_insertion_order = false;
 };
 
 } // namespace duckskein
