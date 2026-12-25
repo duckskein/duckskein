@@ -57,7 +57,7 @@ In the example, each Worker reads half of the file and reduces five million rows
 | Scans of Parquet and CSV files | Tables of a database, JSON and other sources |
 | Filters, joins, `GROUP BY`, top-N | The final `ORDER BY` |
 | Window functions with `PARTITION BY` | Window functions without it |
-| `COPY` to a directory | `COPY` to a single file |
+| `COPY` to a directory of Parquet files | `COPY` to a single file or to another format |
 
 ## Several machines
 
