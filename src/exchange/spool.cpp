@@ -164,17 +164,14 @@ bool SpoolInput::SelectFile(Position &position) {
 }
 
 bool SpoolInput::ReadBlock(Position &position) {
-	do {
-		if (!position.file.IsValid()) {
-			continue;
-		}
+	for (bool selected = position.file.IsValid() || SelectFile(position); selected; selected = SelectFile(position)) {
 		const auto file = position.file.GetIndex();
 		const auto number = files[file].reader->ReadBlock(allocator, position.block);
 		if (number.IsValid()) {
 			position.batch_index = Exchange::GetBatchIndex(file, files.size(), number.GetIndex());
 			return true;
 		}
-	} while (SelectFile(position));
+	}
 	return false;
 }
 
