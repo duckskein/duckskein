@@ -1,6 +1,7 @@
 #include "duckskein/execution/worker_query.hpp"
 
 #include "duckdb/common/multi_file/multi_file_function.hpp"
+#include "duckdb/common/path.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
 #include "duckdb/execution/operator/helper/physical_result_collector.hpp"
 #include "duckdb/execution/operator/persistent/physical_copy_to_file.hpp"
@@ -190,12 +191,27 @@ void SendInOrder(ClientContext &context, unique_ptr<QueryResult> result, const v
 	output.Finish();
 }
 
+bool IsRemotePath(const string &path) {
+	return FileSystem::IsRemoteFile(path) || !Path::FromString(path).IsLocal();
+}
+
+unique_ptr<QuerySecretSession> MaybeCreateWorkerSpoolSession(DatabaseInstance &db, const TransportSettings &settings,
+                                                             const StartQueryMessage &message) {
+	if (message.spool_directory.empty() || !IsRemotePath(message.spool_directory) ||
+	    message.serialized_secrets.empty()) {
+		return nullptr;
+	}
+	return make_uniq<QuerySecretSession>(db, settings, message.serialized_secrets);
+}
+
 } // namespace
 
 WorkerQuery::WorkerQuery(DatabaseInstance &db_p, const TransportSettings &settings_p, StartQueryMessage message_p)
     : db(db_p), settings(settings_p), message(std::move(message_p)),
+      spool_session(MaybeCreateWorkerSpoolSession(db, settings, message)),
       exchanges(db, message.position, message.workers.size() + 1, message.exchanges, message.exchange_credit_bytes,
-                message.spool_directory) {
+                message.spool_directory,
+                spool_session ? optional_ptr<FileSystem>(spool_session->GetFileSystem()) : nullptr) {
 }
 
 void WorkerQuery::ServeCoordinator(unique_ptr<TcpStream> connection) {
@@ -488,8 +504,26 @@ void WorkerQuery::Stop() {
 }
 
 void WorkerQuery::DiscardFiles() {
-	DeleteCopiedFiles(FileSystem::GetFileSystem(db), written_files, message.new_directory);
-	written_files.clear();
+	vector<string> files;
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		files = std::move(written_files);
+		written_files.clear();
+	}
+	if (files.empty()) {
+		return;
+	}
+	const bool has_remote =
+	    std::any_of(files.begin(), files.end(), [](const string &path) { return IsRemotePath(path); });
+	if (has_remote && !message.serialized_secrets.empty()) {
+		try {
+			QuerySecretSession secret_session(db, settings, message.serialized_secrets);
+			DeleteCopiedFiles(secret_session.GetFileSystem(), files, message.new_directory);
+		} catch (const std::exception &) {
+		}
+		return;
+	}
+	DeleteCopiedFiles(FileSystem::GetFileSystem(db), files, message.new_directory);
 }
 
 void WorkerQuery::RunStage(const StageTask &task) {
@@ -706,6 +740,7 @@ void WorkerQuery::ExecuteStage(ClientContext &context, const StageTask &task) {
 PhysicalOperator &WorkerQuery::RestorePlan(ClientContext &context, const StageTask &task, PhysicalPlan &plan) {
 	// before functions such as now() are bound again
 	MetaTransaction::Get(context).start_timestamp = message.transaction_start;
+	InstallQuerySecrets(context, settings, message.serialized_secrets);
 	optional_ptr<PhysicalOperator> root;
 	try {
 		root = DecodePlan(context, task.plan, plan);

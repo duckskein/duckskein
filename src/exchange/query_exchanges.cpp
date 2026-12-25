@@ -28,8 +28,10 @@ optional_idx FindPosition(const vector<idx_t> &participants, idx_t participant) 
 } // namespace
 
 QueryExchanges::QueryExchanges(DatabaseInstance &db_p, idx_t position_p, idx_t participant_count,
-                               const vector<Exchange> &exchanges, idx_t credit_bytes, string spool_directory_p)
-    : db(db_p), position(position_p), spool_directory(std::move(spool_directory_p)) {
+                               const vector<Exchange> &exchanges, idx_t credit_bytes, string spool_directory_p,
+                               optional_ptr<FileSystem> spool_fs_p)
+    : db(db_p), spool_fs(spool_fs_p ? *spool_fs_p : FileSystem::GetFileSystem(db_p)), position(position_p),
+      spool_directory(std::move(spool_directory_p)) {
 	for (idx_t i = 0; i < participant_count; i++) {
 		links.push_back(i == position ? nullptr : make_shared_ptr<Link>(BufferAllocator::Get(db)));
 	}
@@ -146,13 +148,13 @@ void QueryExchanges::CreateInput(State &state, idx_t window_bytes) {
 void QueryExchanges::CreateOutput(State &state, idx_t window_bytes) {
 	const auto &exchange = state.exchange;
 	const auto producer = FindPosition(exchange.producers, position).GetIndex();
-	auto &fs = FileSystem::GetFileSystem(db);
 	vector<ExchangeOutput::Consumer> consumers;
 	for (idx_t i = 0; i < exchange.consumers.size(); i++) {
 		ExchangeOutput::Consumer consumer;
 		if (exchange.spooled) {
-			consumer.spool = make_uniq<SpoolWriter>(fs, BufferAllocator::Get(db),
-			                                        Spool::FilePath(fs, spool_directory, exchange.id, producer, i));
+			consumer.spool =
+			    make_uniq<SpoolWriter>(spool_fs, BufferAllocator::Get(db),
+			                           Spool::FilePath(spool_fs, spool_directory, exchange.id, producer, i));
 		} else if (exchange.consumers[i] == position) {
 			consumer.input = state.input;
 			consumer.producer = producer;
@@ -206,12 +208,11 @@ OpenExchange QueryExchanges::OpenInput(uint32_t exchange_id) const {
 	}
 	result.input = state.input;
 	if (state.exchange.spooled) {
-		auto &fs = FileSystem::GetFileSystem(db);
 		vector<string> files;
 		for (idx_t producer = 0; producer < state.exchange.producers.size(); producer++) {
-			files.push_back(Spool::FilePath(fs, spool_directory, exchange_id, producer, consumer.GetIndex()));
+			files.push_back(Spool::FilePath(spool_fs, spool_directory, exchange_id, producer, consumer.GetIndex()));
 		}
-		result.spool = make_uniq<SpoolInput>(fs, BufferAllocator::Get(db), std::move(files));
+		result.spool = make_uniq<SpoolInput>(spool_fs, BufferAllocator::Get(db), std::move(files));
 	}
 	return result;
 }

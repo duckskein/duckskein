@@ -9,6 +9,7 @@
 
 namespace duckdb {
 class DatabaseInstance;
+class FileSystem;
 
 namespace duckskein {
 
@@ -17,7 +18,7 @@ class QueryExchanges {
 public:
 	// Each consumer of an exchange accepts `credit_bytes` under way, divided among the producers.
 	QueryExchanges(DatabaseInstance &db, idx_t position, idx_t participant_count, const vector<Exchange> &exchanges,
-	               idx_t credit_bytes, string spool_directory);
+	               idx_t credit_bytes, string spool_directory, optional_ptr<FileSystem> spool_fs = nullptr);
 
 	QueryExchanges(const QueryExchanges &) = delete;
 	QueryExchanges &operator=(const QueryExchanges &) = delete;
@@ -56,6 +57,7 @@ private:
 	const State &GetState(uint32_t exchange) const;
 
 	DatabaseInstance &db;
+	FileSystem &spool_fs;
 	const idx_t position;
 	const string spool_directory;
 	// Of the other participants

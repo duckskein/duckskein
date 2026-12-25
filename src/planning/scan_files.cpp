@@ -59,9 +59,13 @@ public:
 		auto &bind_data = scan.bind_data->Cast<MultiFileBindData>();
 		auto &options = bind_data.bind_data->Cast<TableFunctionMultiFileData>().options;
 		const auto reader = bind_data.interface->CreateReader(context, file, options, bind_data.file_options);
-		auto &file_reader = reader->Cast<TableFunctionFileReader>();
-		const BoundTableFunction function(file_reader.GetFunction());
-		GetPartitionStatsInput input(function, file_reader.bind_data.get());
+		auto *file_reader = dynamic_cast<TableFunctionFileReader *>(reader.get());
+		if (!file_reader || !file_reader->GetFunction().get_partition_stats) {
+			count = 1;
+			return;
+		}
+		const BoundTableFunction function(file_reader->GetFunction());
+		GetPartitionStatsInput input(function, file_reader->bind_data.get());
 		count = MaxValue<idx_t>(1, function.get_partition_stats(context, input).size());
 	}
 	string TaskType() const override {
@@ -135,13 +139,29 @@ bool ResolveScanFiles(ClientContext &context, const PhysicalTableScan &scan, con
 	return true;
 }
 
-void EstimateRowsByFileSize(const LogicalGet &scan) {
+void EstimateRowsByFileSize(ClientContext &context, const LogicalGet &scan) {
 	auto &bind_data = scan.bind_data->Cast<MultiFileBindData>();
+	auto *tf_data = dynamic_cast<TableFunctionMultiFileData *>(bind_data.bind_data.get());
+	if (!tf_data || !bind_data.file_list) {
+		return;
+	}
+	// Never overwrite catalog-provided or explicitly supplied row counts.
+	if (bind_data.file_list->GetCardinality(context)) {
+		return;
+	}
+	const auto explicit_entry = tf_data->options.named_parameters.find(Identifier("explicit_cardinality"));
+	if (explicit_entry != tf_data->options.named_parameters.end() && !explicit_entry->second.IsNull() &&
+	    explicit_entry->second.DefaultCastAs(LogicalType::UBIGINT).GetValue<uint64_t>() > 0) {
+		return;
+	}
 	const auto reader = dynamic_cast<const TableFunctionFileReader *>(bind_data.initial_reader.get());
 	if (!reader || !reader->GetCardinality().IsValid()) {
 		return;
 	}
 	const auto files = bind_data.file_list->GetAllFiles();
+	if (files.empty()) {
+		return;
+	}
 	uint64_t opened_bytes = 0;
 	double bytes = 0;
 	for (const auto &file : files) {
@@ -168,12 +188,16 @@ void EstimateRowsByFileSize(const LogicalGet &scan) {
 		}
 	}
 	const auto rows_per_file = bytes / row_bytes / static_cast<double>(files.size());
-	bind_data.bind_data->Cast<TableFunctionMultiFileData>().cardinality = static_cast<idx_t>(std::round(rows_per_file));
+	tf_data->cardinality = static_cast<idx_t>(std::round(rows_per_file));
 }
 
 vector<idx_t> CountRowGroups(ClientContext &context, const PhysicalTableScan &scan, const vector<OpenFileInfo> &files) {
 	vector<idx_t> counts(files.size(), 1);
 	if (!scan.function.get_partition_stats) {
+		return counts;
+	}
+	const auto &bind_data = scan.bind_data->Cast<MultiFileBindData>();
+	if (!dynamic_cast<TableFunctionMultiFileData *>(bind_data.bind_data.get()) || !bind_data.interface) {
 		return counts;
 	}
 	TaskExecutor executor(context);

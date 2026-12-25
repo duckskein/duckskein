@@ -41,8 +41,9 @@ bool ResolveScanFiles(ClientContext &context, const PhysicalTableScan &scan, con
                       vector<ScanFile> &files);
 
 // Improves the number of rows that DuckDB expects from a scan of several files. DuckDB takes all files to have as many
-// rows as the one that it has opened, which can be far off. This also takes their sizes into account.
-void EstimateRowsByFileSize(const LogicalGet &scan);
+// rows as the one that it has opened, which can be far off. This also takes their sizes into account, while preserving
+// catalog- or user-supplied cardinalities when present.
+void EstimateRowsByFileSize(ClientContext &context, const LogicalGet &scan);
 
 // Reads the number of row groups of each file from its metadata, of several files at once. It is 1 if the format has no
 // row groups to split by.

@@ -297,7 +297,7 @@ idx_t EstimateRowsPerFile(ScanFixture &fixture, const string &files) {
 			op = *op.get().children[0];
 		}
 		auto &get = op.get().Cast<LogicalGet>();
-		EstimateRowsByFileSize(get);
+		EstimateRowsByFileSize(*fixture.con.context, get);
 		const auto &scan = get.bind_data->Cast<MultiFileBindData>();
 		rows = scan.bind_data->Cast<TableFunctionMultiFileData>().cardinality.GetIndex();
 	});

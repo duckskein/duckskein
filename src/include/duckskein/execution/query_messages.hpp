@@ -6,7 +6,9 @@
 #include "duckdb/common/serializer/binary_serializer.hpp"
 #include "duckdb/common/serializer/memory_stream.hpp"
 #include "duckdb/common/shared_ptr.hpp"
+#include "duckdb/main/connection.hpp"
 #include "duckskein/common/bytes_read_stream.hpp"
+#include "duckskein/common/settings.hpp"
 #include "duckskein/exchange/join_key_filter.hpp"
 #include "duckskein/network/link.hpp"
 #include "duckskein/execution/session_semantics.hpp"
@@ -55,6 +57,8 @@ struct StartQueryMessage {
 	vector<RuntimeFilter> filters;
 	// The directory of a COPY if the statement has created it. If it fails, the directory is deleted, too.
 	string new_directory;
+	// Matching cloud storage secrets serialized for TLS-protected Worker stages (empty unless TLS is enabled).
+	vector<string> serialized_secrets;
 
 	void Serialize(Serializer &serializer) const;
 	static StartQueryMessage Deserialize(Deserializer &deserializer);
@@ -184,6 +188,34 @@ struct WindowHaloDataMessage {
 };
 
 [[noreturn]] void ThrowMalformedMessage(const std::exception &error);
+
+// Collects and serializes matching cloud storage secrets for `plan` and `spool_directory`. Returns empty unless TLS is
+// enabled; never forwards unrelated secrets, database passwords, or file encryption keys.
+vector<string> CollectQuerySecrets(ClientContext &context, const TransportSettings &settings,
+                                   const DistributedPlan &plan, const string &spool_directory);
+
+// Deserializes forwarded secrets and installs them into the active transaction's transaction-scoped secret storage.
+// Rejects non-empty secrets when TLS is not enabled.
+void InstallQuerySecrets(ClientContext &context, const TransportSettings &settings,
+                         const vector<string> &serialized_secrets);
+
+// Holds an internal Connection with an active transaction and forwarded transaction-scoped secrets installed,
+// providing a FileSystem for remote I/O independent of any caller's transaction lifecycle.
+class QuerySecretSession {
+public:
+	QuerySecretSession(DatabaseInstance &db, const TransportSettings &settings,
+	                   const vector<string> &serialized_secrets);
+	~QuerySecretSession();
+
+	QuerySecretSession(const QuerySecretSession &) = delete;
+	QuerySecretSession &operator=(const QuerySecretSession &) = delete;
+
+	FileSystem &GetFileSystem();
+
+private:
+	Connection connection;
+	bool in_transaction = false;
+};
 
 template <class T>
 shared_ptr<const MemoryStream> EncodeMessage(const T &message, Allocator &allocator = Allocator::DefaultAllocator()) {

@@ -1,8 +1,23 @@
 #include "duckskein/execution/query_messages.hpp"
 
+#include "duckdb/catalog/catalog_transaction.hpp"
+#include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/common/error_data.hpp"
+#include "duckdb/common/file_system.hpp"
+#include "duckdb/common/logical_type_info.hpp"
+#include "duckdb/common/path.hpp"
+#include "duckdb/common/string_util.hpp"
+#include "duckdb/common/types/decimal.hpp"
+#include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database.hpp"
+#include "duckdb/main/secret/default_secrets.hpp"
+#include "duckdb/main/secret/secret.hpp"
+#include "duckdb/main/secret/secret_manager.hpp"
 #include "duckskein/common/error.hpp"
+
+#include <map>
+#include <set>
+#include <tuple>
 
 namespace duckdb {
 namespace duckskein {
@@ -241,6 +256,7 @@ void StartQueryMessage::Serialize(Serializer &serializer) const {
 	serializer.WriteProperty(109, "exchanges", exchanges);
 	serializer.WriteProperty(110, "filters", filters);
 	serializer.WriteProperty(111, "new_directory", new_directory);
+	serializer.WritePropertyWithDefault(112, "serialized_secrets", serialized_secrets);
 }
 
 StartQueryMessage StartQueryMessage::Deserialize(Deserializer &deserializer) {
@@ -264,6 +280,7 @@ StartQueryMessage StartQueryMessage::Deserialize(Deserializer &deserializer) {
 	deserializer.ReadProperty(109, "exchanges", result.exchanges);
 	deserializer.ReadProperty(110, "filters", result.filters);
 	deserializer.ReadProperty(111, "new_directory", result.new_directory);
+	deserializer.ReadPropertyWithDefault(112, "serialized_secrets", result.serialized_secrets);
 	if (result.workers.empty() || result.position >= result.workers.size()) {
 		throw SerializationException("worker position is out of range");
 	}
@@ -356,6 +373,691 @@ QueryFailedMessage QueryFailedMessage::Deserialize(Deserializer &deserializer) {
 	default:
 		return {std::move(error)};
 	}
+}
+
+namespace {
+
+const vector<string> &StorageSecretTypes() {
+	static const vector<string> TYPES = {"s3", "gcs", "r2", "aws", "azure", "http", "huggingface"};
+	return TYPES;
+}
+
+// Maps a remote URI scheme to the exact storage secret type(s) that may authenticate it so unrelated default secrets
+// (such as empty-scope `TYPE http` bearer tokens) are never forwarded on `s3://` or other schemes.
+vector<string> SecretTypesForPath(const string &path) {
+	const auto pos = path.find("://");
+	if (pos == string::npos) {
+		return {};
+	}
+	const auto scheme = StringUtil::Lower(path.substr(0, pos));
+	if (scheme == "s3" || scheme == "s3a" || scheme == "s3n") {
+		return {"s3", "aws"};
+	}
+	if (scheme == "gs" || scheme == "gcs") {
+		return {"gcs"};
+	}
+	if (scheme == "r2") {
+		return {"r2"};
+	}
+	if (scheme == "az" || scheme == "abfs" || scheme == "abfss" || scheme == "azure") {
+		return {"azure"};
+	}
+	if (scheme == "http" || scheme == "https") {
+		return {"http"};
+	}
+	if (scheme == "hf") {
+		return {"huggingface"};
+	}
+	return {};
+}
+
+bool IsAllowedStorageSecretType(const Identifier &type) {
+	const auto lower = StringUtil::Lower(type.GetIdentifierName());
+	for (const auto &allowed : StorageSecretTypes()) {
+		if (lower == allowed) {
+			return true;
+		}
+	}
+	return false;
+}
+
+string SerializeSecretBlob(const BaseSecret &secret) {
+	MemoryStream stream;
+	BinarySerializer serializer(stream);
+	serializer.Begin();
+	secret.Serialize(serializer);
+	serializer.End();
+	return string(const_char_ptr_cast(stream.GetData()), stream.GetPosition());
+}
+
+constexpr idx_t MAX_SECRET_STRUCT_FIELDS = 256;
+
+struct StrictSecretType {
+	LogicalType type;
+
+	static StrictSecretType Deserialize(Deserializer &deserializer);
+};
+
+// Strict LogicalTypeInfo wire parser for forwarded KEY_VALUE_SECRET payloads. Only STRING, DECIMAL, LIST, and STRUCT
+// type infos are accepted; deleted tag 102 (modifiers) and tag 103 (extension_info) are never read so
+// BinaryDeserializer's OnObjectEnd() rejects any payload carrying them.
+struct StrictSecretTypeInfo {
+	unique_ptr<LogicalTypeInfo> info;
+
+	static unique_ptr<StrictSecretTypeInfo> Deserialize(Deserializer &deserializer) {
+		const auto info_type = deserializer.ReadProperty<LogicalTypeInfoType>(100, "type");
+		const auto alias = deserializer.ReadPropertyWithDefault<string>(101, "alias");
+		if (!alias.empty()) {
+			throw SerializationException("secret type aliases are not allowed");
+		}
+		auto wrapper = make_uniq<StrictSecretTypeInfo>();
+		switch (info_type) {
+		case LogicalTypeInfoType::STRING_TYPE_INFO: {
+			auto collation = deserializer.ReadPropertyWithDefault<string>(200, "collation");
+			if (!Value::StringIsValid(collation)) {
+				throw SerializationException("secret VARCHAR collation contains invalid UTF-8");
+			}
+			wrapper->info = make_uniq<StringTypeInfo>(std::move(collation));
+			return wrapper;
+		}
+		case LogicalTypeInfoType::DECIMAL_TYPE_INFO: {
+			const auto width = deserializer.ReadPropertyWithDefault<uint8_t>(200, "width");
+			const auto scale = deserializer.ReadPropertyWithDefault<uint8_t>(201, "scale");
+			if (!Decimal::IsValidWidthScale(width, scale)) {
+				throw SerializationException("invalid DECIMAL width/scale in secret");
+			}
+			wrapper->info = make_uniq<DecimalTypeInfo>(width, scale);
+			return wrapper;
+		}
+		case LogicalTypeInfoType::LIST_TYPE_INFO: {
+			auto child = deserializer.ReadProperty<StrictSecretType>(200, "child_type");
+			wrapper->info = make_uniq<ListTypeInfo>(std::move(child.type));
+			return wrapper;
+		}
+		case LogicalTypeInfoType::STRUCT_TYPE_INFO: {
+			child_list_t<LogicalType> child_types;
+			case_insensitive_set_t seen_names;
+			deserializer.ReadOptionalList(200, "child_types", [&](Deserializer::List &list, idx_t i) {
+				if (i >= MAX_SECRET_STRUCT_FIELDS) {
+					throw SerializationException("secret STRUCT exceeds maximum field count");
+				}
+				list.ReadObject([&](Deserializer &elem) {
+					auto field_name = elem.ReadProperty<string>(0, "first");
+					auto field_type = elem.ReadProperty<StrictSecretType>(1, "second");
+					if (field_name.empty() || !Value::StringIsValid(field_name) ||
+					    !seen_names.insert(field_name).second) {
+						throw SerializationException("invalid secret STRUCT field name");
+					}
+					child_types.emplace_back(std::move(field_name), std::move(field_type.type));
+				});
+			});
+			if (child_types.empty()) {
+				throw SerializationException("secret STRUCT must have at least one field");
+			}
+			wrapper->info = make_uniq<StructTypeInfo>(std::move(child_types));
+			return wrapper;
+		}
+		default:
+			throw SerializationException("disallowed LogicalTypeInfo in secret");
+		}
+	}
+};
+
+StrictSecretType StrictSecretType::Deserialize(Deserializer &deserializer) {
+	const auto id = deserializer.ReadProperty<LogicalTypeId>(100, "id");
+	auto type_info_wrapper = deserializer.ReadPropertyWithDefault<unique_ptr<StrictSecretTypeInfo>>(101, "type_info");
+	auto type_info = type_info_wrapper ? std::move(type_info_wrapper->info) : nullptr;
+	switch (id) {
+	case LogicalTypeId::SQLNULL:
+	case LogicalTypeId::BOOLEAN:
+	case LogicalTypeId::TINYINT:
+	case LogicalTypeId::SMALLINT:
+	case LogicalTypeId::INTEGER:
+	case LogicalTypeId::BIGINT:
+	case LogicalTypeId::HUGEINT:
+	case LogicalTypeId::UTINYINT:
+	case LogicalTypeId::USMALLINT:
+	case LogicalTypeId::UINTEGER:
+	case LogicalTypeId::UBIGINT:
+	case LogicalTypeId::UHUGEINT:
+	case LogicalTypeId::FLOAT:
+	case LogicalTypeId::DOUBLE:
+	case LogicalTypeId::BLOB:
+	case LogicalTypeId::BIT:
+	case LogicalTypeId::DATE:
+	case LogicalTypeId::TIME:
+	case LogicalTypeId::TIME_NS:
+	case LogicalTypeId::TIME_TZ:
+	case LogicalTypeId::TIMESTAMP:
+	case LogicalTypeId::TIMESTAMP_SEC:
+	case LogicalTypeId::TIMESTAMP_MS:
+	case LogicalTypeId::TIMESTAMP_NS:
+	case LogicalTypeId::TIMESTAMP_TZ:
+	case LogicalTypeId::TIMESTAMP_TZ_NS:
+	case LogicalTypeId::INTERVAL:
+	case LogicalTypeId::UUID:
+	case LogicalTypeId::ANY:
+		if (type_info) {
+			throw SerializationException("unexpected type_info on scalar secret type");
+		}
+		return StrictSecretType {LogicalType(id)};
+	case LogicalTypeId::VARCHAR:
+		if (type_info && type_info->type != LogicalTypeInfoType::STRING_TYPE_INFO) {
+			throw SerializationException("secret VARCHAR only allows STRING_TYPE_INFO");
+		}
+		return StrictSecretType {type_info ? LogicalType(id, std::move(type_info)) : LogicalType::VARCHAR};
+	case LogicalTypeId::DECIMAL:
+		if (!type_info || type_info->type != LogicalTypeInfoType::DECIMAL_TYPE_INFO) {
+			throw SerializationException("secret DECIMAL requires DECIMAL_TYPE_INFO");
+		}
+		return StrictSecretType {LogicalType(id, std::move(type_info))};
+	case LogicalTypeId::LIST:
+		if (!type_info || type_info->type != LogicalTypeInfoType::LIST_TYPE_INFO) {
+			throw SerializationException("secret LIST requires LIST_TYPE_INFO");
+		}
+		return StrictSecretType {LogicalType(id, std::move(type_info))};
+	case LogicalTypeId::STRUCT:
+		if (!type_info || type_info->type != LogicalTypeInfoType::STRUCT_TYPE_INFO) {
+			throw SerializationException("secret STRUCT requires STRUCT_TYPE_INFO");
+		}
+		return StrictSecretType {LogicalType(id, std::move(type_info))};
+	case LogicalTypeId::MAP: {
+		if (!type_info || type_info->type != LogicalTypeInfoType::LIST_TYPE_INFO) {
+			throw SerializationException("secret MAP requires LIST_TYPE_INFO");
+		}
+		const auto &child = type_info->Cast<ListTypeInfo>().child_type;
+		if (child.id() != LogicalTypeId::STRUCT || child.GetTypeInfo().type != LogicalTypeInfoType::STRUCT_TYPE_INFO) {
+			throw SerializationException("secret MAP child must be STRUCT");
+		}
+		const auto &fields = StructType::GetChildTypes(child);
+		if (fields.size() != 2 || fields[0].first != "key" || fields[1].first != "value") {
+			throw SerializationException("secret MAP child STRUCT must have 'key' and 'value' fields");
+		}
+		return StrictSecretType {LogicalType(id, std::move(type_info))};
+	}
+	default:
+		throw SerializationException("disallowed secret value logical type");
+	}
+}
+
+bool ContainsAny(const LogicalType &type) {
+	switch (type.id()) {
+	case LogicalTypeId::ANY:
+		return true;
+	case LogicalTypeId::LIST:
+	case LogicalTypeId::MAP:
+		return ContainsAny(ListType::GetChildType(type));
+	case LogicalTypeId::STRUCT:
+		for (const auto &child : StructType::GetChildTypes(type)) {
+			if (ContainsAny(child.second)) {
+				return true;
+			}
+		}
+		return false;
+	default:
+		return false;
+	}
+}
+
+Value ReadSecretValue(Deserializer &deserializer, const LogicalType &expected_type) {
+	auto parsed_type = deserializer.ReadPropertyWithExplicitDefault<StrictSecretType>(
+	    100, "type", StrictSecretType {LogicalType::INVALID});
+	const bool has_explicit_type = parsed_type.type.id() != LogicalTypeId::INVALID;
+	const LogicalType &type = has_explicit_type ? parsed_type.type : expected_type;
+	if (has_explicit_type) {
+		if (ContainsAny(type)) {
+			throw SerializationException("secret value has invalid or ANY type");
+		}
+		if (expected_type.id() != LogicalTypeId::ANY && type != expected_type) {
+			throw SerializationException("secret value type does not match schema");
+		}
+	} else if (type.id() == LogicalTypeId::INVALID || type.id() == LogicalTypeId::ANY) {
+		throw SerializationException("secret value requires a concrete type");
+	}
+	if (deserializer.ReadProperty<bool>(101, "is_null")) {
+		return Value(type);
+	}
+	switch (type.id()) {
+	case LogicalTypeId::BOOLEAN:
+		return Value::BOOLEAN(deserializer.ReadProperty<bool>(102, "value"));
+	case LogicalTypeId::TINYINT:
+		return Value::TINYINT(deserializer.ReadProperty<int8_t>(102, "value"));
+	case LogicalTypeId::SMALLINT:
+		return Value::SMALLINT(deserializer.ReadProperty<int16_t>(102, "value"));
+	case LogicalTypeId::INTEGER:
+		return Value::INTEGER(deserializer.ReadProperty<int32_t>(102, "value"));
+	case LogicalTypeId::BIGINT:
+		return Value::BIGINT(deserializer.ReadProperty<int64_t>(102, "value"));
+	case LogicalTypeId::HUGEINT:
+		return Value::HUGEINT(deserializer.ReadProperty<hugeint_t>(102, "value"));
+	case LogicalTypeId::UTINYINT:
+		return Value::UTINYINT(deserializer.ReadProperty<uint8_t>(102, "value"));
+	case LogicalTypeId::USMALLINT:
+		return Value::USMALLINT(deserializer.ReadProperty<uint16_t>(102, "value"));
+	case LogicalTypeId::UINTEGER:
+		return Value::UINTEGER(deserializer.ReadProperty<uint32_t>(102, "value"));
+	case LogicalTypeId::UBIGINT:
+		return Value::UBIGINT(deserializer.ReadProperty<uint64_t>(102, "value"));
+	case LogicalTypeId::UHUGEINT:
+		return Value::UHUGEINT(deserializer.ReadProperty<uhugeint_t>(102, "value"));
+	case LogicalTypeId::FLOAT:
+		return Value::FLOAT(deserializer.ReadProperty<float>(102, "value"));
+	case LogicalTypeId::DOUBLE:
+		return Value::DOUBLE(deserializer.ReadProperty<double>(102, "value"));
+	case LogicalTypeId::VARCHAR: {
+		auto val = Value(deserializer.ReadProperty<string>(102, "value"));
+		return type.HasParameters() ? val.WithType(type) : std::move(val);
+	}
+	case LogicalTypeId::BLOB:
+		return Value::BLOB(deserializer.ReadProperty<string>(102, "value"));
+	case LogicalTypeId::BIT: {
+		const auto bits = deserializer.ReadProperty<string>(102, "value");
+		return Value::BIT(const_data_ptr_cast(bits.data()), bits.size());
+	}
+	case LogicalTypeId::DATE:
+		return Value::DATE(date_t(deserializer.ReadProperty<int32_t>(102, "value")));
+	case LogicalTypeId::TIME:
+		return Value::TIME(dtime_t(deserializer.ReadProperty<int64_t>(102, "value")));
+	case LogicalTypeId::TIME_NS:
+		return Value::TIME_NS(dtime_ns_t(deserializer.ReadProperty<int64_t>(102, "value")));
+	case LogicalTypeId::TIME_TZ: {
+		dtime_tz_t raw;
+		raw.bits = static_cast<uint64_t>(deserializer.ReadProperty<int64_t>(102, "value"));
+		return Value::TIMETZ(raw);
+	}
+	case LogicalTypeId::TIMESTAMP:
+		return Value::TIMESTAMP(timestamp_t(deserializer.ReadProperty<int64_t>(102, "value")));
+	case LogicalTypeId::TIMESTAMP_SEC:
+		return Value::TIMESTAMPSEC(timestamp_sec_t(deserializer.ReadProperty<int64_t>(102, "value")));
+	case LogicalTypeId::TIMESTAMP_MS:
+		return Value::TIMESTAMPMS(timestamp_ms_t(deserializer.ReadProperty<int64_t>(102, "value")));
+	case LogicalTypeId::TIMESTAMP_NS:
+		return Value::TIMESTAMPNS(timestamp_ns_t(deserializer.ReadProperty<int64_t>(102, "value")));
+	case LogicalTypeId::TIMESTAMP_TZ:
+		return Value::TIMESTAMPTZ(timestamp_tz_t(deserializer.ReadProperty<int64_t>(102, "value")));
+	case LogicalTypeId::TIMESTAMP_TZ_NS:
+		return Value::TIMESTAMPTZNS(timestamp_tz_ns_t(deserializer.ReadProperty<int64_t>(102, "value")));
+	case LogicalTypeId::INTERVAL:
+		return Value::INTERVAL(deserializer.ReadProperty<interval_t>(102, "value"));
+	case LogicalTypeId::UUID:
+		return Value::UUID(deserializer.ReadProperty<hugeint_t>(102, "value"));
+	case LogicalTypeId::DECIMAL: {
+		const auto width = DecimalType::GetWidth(type);
+		const auto scale = DecimalType::GetScale(type);
+		switch (type.InternalType()) {
+		case PhysicalType::INT16:
+			return Value::DECIMAL(deserializer.ReadProperty<int16_t>(102, "value"), width, scale);
+		case PhysicalType::INT32:
+			return Value::DECIMAL(deserializer.ReadProperty<int32_t>(102, "value"), width, scale);
+		case PhysicalType::INT64:
+			return Value::DECIMAL(deserializer.ReadProperty<int64_t>(102, "value"), width, scale);
+		default:
+			return Value::DECIMAL(deserializer.ReadProperty<hugeint_t>(102, "value"), width, scale);
+		}
+	}
+	case LogicalTypeId::LIST: {
+		const auto &child_type = ListType::GetChildType(type);
+		vector<Value> children;
+		deserializer.ReadObject(102, "value", [&](Deserializer &obj) {
+			obj.ReadList(100, "children", [&](Deserializer::List &list, idx_t) {
+				list.ReadObject([&](Deserializer &elem) { children.push_back(ReadSecretValue(elem, child_type)); });
+			});
+		});
+		return Value::LIST(child_type, std::move(children));
+	}
+	case LogicalTypeId::STRUCT: {
+		const auto &child_types = StructType::GetChildTypes(type);
+		vector<Value> children;
+		deserializer.ReadObject(102, "value", [&](Deserializer &obj) {
+			obj.ReadList(100, "children", [&](Deserializer::List &list, idx_t i) {
+				if (i >= child_types.size()) {
+					throw SerializationException("too many children for secret STRUCT value");
+				}
+				list.ReadObject(
+				    [&](Deserializer &elem) { children.push_back(ReadSecretValue(elem, child_types[i].second)); });
+			});
+		});
+		if (children.size() != child_types.size()) {
+			throw SerializationException("wrong child count for secret STRUCT value");
+		}
+		return Value::STRUCT(type, std::move(children));
+	}
+	case LogicalTypeId::MAP: {
+		const auto &entry_type = ListType::GetChildType(type);
+		const auto &key_type = MapType::KeyType(type);
+		const auto &val_type = MapType::ValueType(type);
+		vector<Value> keys;
+		vector<Value> vals;
+		deserializer.ReadObject(102, "value", [&](Deserializer &obj) {
+			obj.ReadList(100, "children", [&](Deserializer::List &list, idx_t) {
+				list.ReadObject([&](Deserializer &elem) {
+					auto entry = ReadSecretValue(elem, entry_type);
+					if (entry.IsNull()) {
+						throw SerializationException("secret MAP entry cannot be NULL");
+					}
+					const auto &fields = StructValue::GetChildren(entry);
+					keys.push_back(fields[0]);
+					vals.push_back(fields[1]);
+				});
+			});
+		});
+		return Value::MAP(key_type, val_type, std::move(keys), std::move(vals));
+	}
+	default:
+		throw SerializationException("disallowed non-NULL secret value type");
+	}
+}
+
+void ValidateSecretMapEntrySchema(const LogicalType &entry_type) {
+	if (entry_type.id() != LogicalTypeId::STRUCT ||
+	    entry_type.GetTypeInfo().type != LogicalTypeInfoType::STRUCT_TYPE_INFO) {
+		throw SerializationException("secret map entry type must be STRUCT");
+	}
+	const auto &child_types = StructType::GetChildTypes(entry_type);
+	if (child_types.size() != 2 || child_types[0].first != "key" || child_types[0].second != LogicalType::VARCHAR ||
+	    child_types[1].first != "value") {
+		throw SerializationException("secret map entry must have VARCHAR key and value fields");
+	}
+	if (child_types[1].second.id() != LogicalTypeId::ANY && ContainsAny(child_types[1].second)) {
+		throw SerializationException("secret map value type cannot contain nested ANY");
+	}
+}
+
+// Single-pass strict deserializer for forwarded KEY_VALUE_SECRET payloads. Never invokes Core LogicalType::Deserialize,
+// Value::Deserialize, or SecretManager::DeserializeSecret on untrusted wire bytes.
+unique_ptr<KeyValueSecret> DeserializeValidatedKeyValueSecret(const string &blob) {
+	BytesReadStream stream(const_data_ptr_cast(blob.data()), blob.size());
+	BinaryDeserializer deserializer(stream);
+	deserializer.SetMaxNestingLevel(MAX_WIRE_NESTING_LEVEL);
+	deserializer.Begin();
+	const auto secret_type = deserializer.ReadProperty<Identifier>(100, "type");
+	const auto provider = deserializer.ReadProperty<Identifier>(101, "provider");
+	const auto secret_name = deserializer.ReadProperty<Identifier>(102, "name");
+	vector<string> scope;
+	deserializer.ReadList(103, "scope", [&](Deserializer::List &list, idx_t) {
+		auto prefix = list.ReadElement<string>();
+		if (!Value::StringIsValid(prefix)) {
+			throw SerializationException("secret scope contains invalid UTF-8");
+		}
+		scope.push_back(std::move(prefix));
+	});
+	const auto serialization_type = deserializer.ReadPropertyWithExplicitDefault(
+	    104, "serialization_type", SecretSerializationType::KEY_VALUE_SECRET);
+	if (secret_type.empty() || secret_name.empty() || !Value::StringIsValid(secret_type.GetIdentifierName()) ||
+	    !Value::StringIsValid(provider.GetIdentifierName()) || !Value::StringIsValid(secret_name.GetIdentifierName()) ||
+	    !IsAllowedStorageSecretType(secret_type) || serialization_type != SecretSerializationType::KEY_VALUE_SECRET) {
+		throw SerializationException("disallowed forwarded secret");
+	}
+
+	auto secret = make_uniq<KeyValueSecret>(scope, secret_type, provider, secret_name);
+
+	deserializer.ReadObject(201, "secret_map", [&](Deserializer &map) {
+		const auto stored_type = map.ReadProperty<StrictSecretType>(100, "type").type;
+		if (stored_type.id() != LogicalTypeId::MAP) {
+			throw SerializationException("secret map type must be MAP");
+		}
+		const auto &entry_schema = ListType::GetChildType(stored_type);
+		ValidateSecretMapEntrySchema(entry_schema);
+		if (map.ReadProperty<bool>(101, "is_null")) {
+			throw SerializationException("secret map cannot be NULL");
+		}
+		map.ReadObject(102, "value", [&](Deserializer &obj) {
+			obj.ReadList(100, "children", [&](Deserializer::List &list, idx_t) {
+				list.ReadObject([&](Deserializer &entry) {
+					auto parsed_entry_type = entry.ReadPropertyWithExplicitDefault<StrictSecretType>(
+					    100, "type", StrictSecretType {LogicalType::INVALID});
+					const bool has_explicit_entry_type = parsed_entry_type.type.id() != LogicalTypeId::INVALID;
+					const LogicalType &entry_type = has_explicit_entry_type ? parsed_entry_type.type : entry_schema;
+					if (has_explicit_entry_type) {
+						ValidateSecretMapEntrySchema(entry_type);
+					}
+					if (entry.ReadProperty<bool>(101, "is_null")) {
+						throw SerializationException("secret map entry cannot be NULL");
+					}
+					const auto &entry_fields = StructType::GetChildTypes(entry_type);
+					entry.ReadObject(102, "value", [&](Deserializer &eobj) {
+						Value key_val;
+						Value entry_val;
+						idx_t field_count = 0;
+						eobj.ReadList(100, "children", [&](Deserializer::List &fields, idx_t i) {
+							if (i >= 2) {
+								throw SerializationException("secret map entry must have two fields");
+							}
+							fields.ReadObject([&](Deserializer &field) {
+								if (i == 0) {
+									key_val = ReadSecretValue(field, LogicalType::VARCHAR);
+									if (key_val.IsNull()) {
+										throw SerializationException("secret map key cannot be NULL");
+									}
+								} else {
+									entry_val = ReadSecretValue(field, entry_fields[1].second);
+									if (!entry_val.IsValid()) {
+										throw SerializationException("secret map value is invalid for its type");
+									}
+								}
+							});
+							field_count++;
+						});
+						if (field_count != 2) {
+							throw SerializationException("secret map entry must have two fields");
+						}
+						secret->secret_map[Identifier(StringValue::Get(key_val))] = std::move(entry_val);
+					});
+				});
+			});
+		});
+	});
+
+	deserializer.ReadObject(202, "redact_keys", [&](Deserializer &redact) {
+		const auto redact_type = redact.ReadProperty<StrictSecretType>(100, "type").type;
+		if (redact_type.id() != LogicalTypeId::LIST || ListType::GetChildType(redact_type) != LogicalType::VARCHAR) {
+			throw SerializationException("secret redact_keys must be LIST(VARCHAR)");
+		}
+		if (redact.ReadProperty<bool>(101, "is_null")) {
+			throw SerializationException("secret redact_keys cannot be NULL");
+		}
+		redact.ReadObject(102, "value", [&](Deserializer &obj) {
+			obj.ReadList(100, "children", [&](Deserializer::List &list, idx_t) {
+				list.ReadObject([&](Deserializer &elem) {
+					auto key_val = ReadSecretValue(elem, LogicalType::VARCHAR);
+					if (key_val.IsNull()) {
+						throw SerializationException("secret redact_keys entry cannot be NULL");
+					}
+					secret->redact_keys.insert(Identifier(StringValue::Get(key_val)));
+				});
+			});
+		});
+	});
+
+	deserializer.End();
+	if (stream.Remaining() != 0) {
+		throw SerializationException("unexpected bytes after forwarded secret");
+	}
+	if (secret_type == "http") {
+		const auto keys = CreateHTTPSecretFunctions::GetRedactedKeys();
+		secret->redact_keys.insert(keys.begin(), keys.end());
+	}
+	return secret;
+}
+
+} // namespace
+
+vector<string> CollectQuerySecrets(ClientContext &context, const TransportSettings &settings,
+                                   const DistributedPlan &plan, const string &spool_directory) {
+	if (!settings.HasTls()) {
+		return {};
+	}
+	vector<SecretTarget> targets = plan.secret_targets;
+	if (!spool_directory.empty() &&
+	    (FileSystem::IsRemoteFile(spool_directory) || !Path::FromString(spool_directory).IsLocal())) {
+		targets.push_back({spool_directory, string()});
+	}
+	if (targets.empty()) {
+		return {};
+	}
+
+	auto &secret_manager = SecretManager::Get(context);
+	auto transaction = CatalogTransaction::GetSystemCatalogTransaction(context);
+	const auto all_secrets = secret_manager.AllSecrets(transaction);
+	// Include all allowed-type secrets (even non-serializable or non-KV ones) in `by_type` so Pass 2's cache key
+	// reflects shadowing by non-serializable secrets on narrower scopes.
+	unordered_map<string, vector<const SecretEntry *>> by_type;
+	bool has_serializable_kv = false;
+	for (const auto &entry : all_secrets) {
+		if (!entry.secret || !IsAllowedStorageSecretType(entry.secret->GetType())) {
+			continue;
+		}
+		by_type[StringUtil::Lower(entry.secret->GetType().GetIdentifierName())].push_back(&entry);
+		if (entry.secret->IsSerializable() && dynamic_cast<const KeyValueSecret *>(entry.secret.get())) {
+			has_serializable_kv = true;
+		}
+	}
+	if (!has_serializable_kv) {
+		return {};
+	}
+
+	std::set<std::tuple<string, string, string>> seen_named_entries;
+	std::set<std::tuple<string, string, string>> seen_path_entries;
+	vector<string> blobs;
+
+	const auto maybe_add = [&](const SecretEntry &entry, bool is_path_match, int64_t tie_break_offset) {
+		if (!entry.secret || !entry.secret->IsSerializable() || !IsAllowedStorageSecretType(entry.secret->GetType())) {
+			return;
+		}
+		const auto *kv = dynamic_cast<const KeyValueSecret *>(entry.secret.get());
+		if (!kv) {
+			return;
+		}
+		const auto entry_key =
+		    std::make_tuple(StringUtil::Lower(entry.storage_mode), StringUtil::Lower(kv->GetType().GetIdentifierName()),
+		                    StringUtil::Lower(kv->GetName().GetIdentifierName()));
+		auto &seen = is_path_match ? seen_path_entries : seen_named_entries;
+		if (!seen.insert(entry_key).second) {
+			return;
+		}
+		if (!is_path_match) {
+			blobs.push_back(SerializeSecretBlob(*kv));
+			return;
+		}
+		// Workers install all forwarded secrets into a single TransactionSecretStorage, which breaks equal-prefix ties
+		// by case-insensitive secret name. Prefixing Pass 2 secrets with SOH + monotonic storage tie-break offset
+		// preserves Coordinator storage precedence across storages and avoids same-name collisions.
+		const uint64_t sort_key = static_cast<uint64_t>(tie_break_offset) ^ (uint64_t(1) << 63);
+		const auto ranked_name = StringUtil::Format("\x01%020llu_%s", sort_key, kv->GetName().GetIdentifierName());
+		KeyValueSecret ranked(kv->GetScope(), kv->GetType(), kv->GetProvider(), Identifier(ranked_name));
+		ranked.secret_map = kv->secret_map;
+		ranked.redact_keys = kv->redact_keys;
+		blobs.push_back(SerializeSecretBlob(ranked));
+	};
+
+	// Pass 1: collect explicit named secrets under their exact names so OpenFileInfo["secret"] lookups resolve them.
+	for (const auto &target : targets) {
+		if (target.secret_name.empty()) {
+			continue;
+		}
+		auto entry = secret_manager.GetSecretByName(transaction, target.secret_name);
+		if (entry && entry->secret && entry->secret->MatchScore(target.path) != NumericLimits<int64_t>::Minimum()) {
+			maybe_add(*entry, /*is_path_match=*/false, 0);
+		}
+	}
+
+	// Pass 2: collect scheme-matched secrets, caching LookupSecret per unique (type, MatchScore vector) signature to
+	// avoid O(types * files) locked lookups on large tables.
+	std::map<pair<string, vector<int64_t>>, bool> lookup_cache;
+	for (const auto &target : targets) {
+		if (!target.secret_name.empty()) {
+			continue;
+		}
+		for (const auto &type : SecretTypesForPath(target.path)) {
+			const auto type_it = by_type.find(type);
+			if (type_it == by_type.end()) {
+				continue;
+			}
+			vector<int64_t> scores;
+			scores.reserve(type_it->second.size());
+			bool any_match = false;
+			for (const auto *candidate : type_it->second) {
+				const auto score = candidate->secret->MatchScore(target.path);
+				if (score != NumericLimits<int64_t>::Minimum()) {
+					any_match = true;
+				}
+				scores.push_back(score);
+			}
+			if (!any_match || !lookup_cache.emplace(make_pair(type, std::move(scores)), true).second) {
+				continue;
+			}
+			auto match = secret_manager.LookupSecret(transaction, target.path, type);
+			if (match.HasMatch()) {
+				const int64_t raw_score = match.GetSecret().MatchScore(target.path);
+				const int64_t tie_break_offset = 100 * raw_score - match.score;
+				maybe_add(*match.secret_entry, /*is_path_match=*/true, tie_break_offset);
+			}
+		}
+	}
+	return blobs;
+}
+
+void InstallQuerySecrets(ClientContext &context, const TransportSettings &settings,
+                         const vector<string> &serialized_secrets) {
+	if (serialized_secrets.empty()) {
+		return;
+	}
+	if (!settings.HasTls()) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::EXECUTION_PROFILE_MISMATCH, "TLS_REQUIRED_FOR_SECRETS",
+		                    "forwarded storage secrets require TLS");
+	}
+	auto &secret_manager = SecretManager::Get(context);
+	auto transaction = CatalogTransaction::GetSystemCatalogTransaction(context);
+	for (const auto &blob : serialized_secrets) {
+		unique_ptr<KeyValueSecret> secret;
+		try {
+			secret = DeserializeValidatedKeyValueSecret(blob);
+		} catch (const std::exception &) {
+			// Never include raw payload bytes or secret fields in diagnostics.
+			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "MALFORMED_SECRET",
+			                    "forwarded storage secret payload is malformed");
+		}
+		const auto secret_type = secret->GetType();
+		try {
+			(void)secret_manager.LookupType(secret_type.GetIdentifierName());
+		} catch (const std::exception &) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::EXECUTION_PROFILE_MISMATCH, "MISSING_ON_WORKER",
+			                    "this Worker lacks the storage secret type '" + secret_type.GetIdentifierName() +
+			                        "' required by the query");
+		}
+		secret_manager.RegisterSecret(transaction, std::move(secret), OnCreateConflict::REPLACE_ON_CONFLICT,
+		                              SecretPersistType::TRANSACTION);
+	}
+}
+
+QuerySecretSession::QuerySecretSession(DatabaseInstance &db, const TransportSettings &settings,
+                                       const vector<string> &serialized_secrets)
+    : connection(Connection::CreateInternal(db)) {
+	connection.BeginTransaction();
+	in_transaction = true;
+	try {
+		InstallQuerySecrets(*connection.context, settings, serialized_secrets);
+	} catch (...) {
+		try {
+			connection.Rollback();
+		} catch (const std::exception &) {
+		}
+		in_transaction = false;
+		throw;
+	}
+}
+
+QuerySecretSession::~QuerySecretSession() {
+	if (in_transaction) {
+		try {
+			connection.Rollback();
+		} catch (const std::exception &) {
+		}
+	}
+}
+
+FileSystem &QuerySecretSession::GetFileSystem() {
+	return FileSystem::GetFileSystem(*connection.context);
 }
 
 } // namespace duckskein

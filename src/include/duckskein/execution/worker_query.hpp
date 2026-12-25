@@ -69,6 +69,8 @@ private:
 	DatabaseInstance &db;
 	const TransportSettings &settings;
 	const StartQueryMessage message;
+	// Declared before `exchanges` so the authenticated spool FileSystem outlives all SpoolWriters/SpoolInputs.
+	unique_ptr<QuerySecretSession> spool_session;
 	QueryExchanges exchanges;
 
 	std::mutex lock;

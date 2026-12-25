@@ -11,6 +11,7 @@
 #include "duckskein/network/tcp_transport.hpp"
 #include "duckskein_extension.hpp"
 
+#include <filesystem>
 #include <future>
 
 using namespace duckdb;
@@ -911,20 +912,25 @@ TEST_CASE("Only the Worker that is lost is left out of the next queries (DSK-CLU
 		fixture.CheckCluster();
 	}
 	SECTION("A Worker sends what the Coordinator cannot handle") {
-		const auto file = fixture.directory.Path("copied.parquet");
+		const auto target_dir = fixture.directory.Path("copy");
+		const auto file = target_dir + "/copied.parquet";
+		const auto outside_file = fixture.directory.Path("outside.parquet");
+		std::filesystem::create_directories(target_dir);
 		ImitatedWorker sender([&](TcpStream &stream) {
 			stream.WriteFrame(static_cast<uint16_t>(MessageType::EXCHANGE_ROWS), nullptr, 0, Link::DEFAULT_TIMEOUT_MS);
-			FileCreatedMessage created;
-			created.path = file;
-			WriteMessage(stream, MessageType::FILE_CREATED, created);
+			WriteMessage(stream, MessageType::FILE_CREATED, FileCreatedMessage {file});
+			WriteMessage(stream, MessageType::FILE_CREATED, FileCreatedMessage {outside_file});
 		});
 		Run(coordinator, "COPY (SELECT 1) TO '" + file + "'");
+		Run(coordinator, "COPY (SELECT 1) TO '" + outside_file + "'");
 		Run(coordinator, "CALL duckskein_add_worker('test', '" + sender.Endpoint() + "')");
-		REQUIRE_THAT(fixture.cluster.FailDistributed("COPY (FROM source) TO '" + fixture.directory.Path("copy") +
-		                                             "' (FORMAT parquet, PER_THREAD_OUTPUT)"),
+		REQUIRE_THAT(fixture.cluster.FailDistributed("COPY (FROM source) TO '" + target_dir +
+		                                             "' (FORMAT parquet, PER_THREAD_OUTPUT, APPEND)"),
 		             Contains("MALFORMED_ROWS"));
-		// The Coordinator still hears of the files of the statement, all of which it deletes.
+		// The Coordinator still hears of the files of the statement inside the target directory and deletes them,
+		// while refusing to delete paths outside the COPY target directory.
 		REQUIRE(Rows(*coordinator.Query("FROM glob('" + file + "')")).empty());
+		REQUIRE(Rows(*coordinator.Query("FROM glob('" + outside_file + "')")).size() == 1);
 		REQUIRE(available_workers().size() == 4);
 	}
 }

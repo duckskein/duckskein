@@ -30,15 +30,21 @@ duckskein_drop_cluster
 duckskein_exchange
 duckskein_queries
 duckskein_remove_worker
+duckskein_snapshot_scan
 duckskein_start_worker
 duckskein_stop_worker
 duckskein_workers
 
-# only plans refer to it
+# only plans refer to them
 statement error
 FROM duckskein_exchange();
 ----
 duckskein_exchange
+
+statement error
+FROM duckskein_snapshot_scan();
+----
+cannot be called
 
 # settings
 

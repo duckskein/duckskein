@@ -48,9 +48,18 @@ public:
 	void AddFilterKeys(idx_t participant, RuntimeFilterMessage contribution);
 
 	// Has the files deleted that a COPY has written, when the query ends. See StopQueryMessage.
-	void DiscardFiles() {
+	void DiscardFiles(string directory, string file_tag, string copy_new_directory) {
 		std::lock_guard<std::mutex> guard(lock);
 		discard_files = true;
+		discard_copies.push_back({std::move(directory), std::move(file_tag), std::move(copy_new_directory)});
+	}
+	// Returns all file paths reported by Workers as created during this query.
+	vector<string> CreatedFiles() {
+		std::lock_guard<std::mutex> guard(lock);
+		return created_files;
+	}
+	const vector<string> &SerializedSecrets() const {
+		return serialized_secrets;
 	}
 
 	// Describes the stages that the rows of an exchange went through, once the last row has arrived.
@@ -97,6 +106,9 @@ private:
 	// Empty if no exchange goes through files
 	const string spool_directory;
 	const string new_directory;
+	const vector<string> serialized_secrets;
+	// Declared before `exchanges` so the authenticated spool FileSystem outlives all SpoolWriters/SpoolInputs.
+	unique_ptr<QuerySecretSession> spool_session;
 	QueryExchanges exchanges;
 	const shared_ptr<RunningQueries> running_queries;
 	DatabaseInstance &db;
@@ -171,7 +183,14 @@ private:
 	unordered_map<uint32_t, WindowHaloState> window_halo_states;
 	bool failed = false;
 	bool stopping = false;
+	struct DiscardCopyTarget {
+		string directory;
+		string file_tag;
+		string new_directory;
+	};
+
 	bool discard_files = false;
+	vector<DiscardCopyTarget> discard_copies;
 	vector<string> created_files;
 
 	vector<std::thread> threads;
@@ -188,23 +207,52 @@ public:
 	OpenExchange Open(ClientContext &context, const ExchangeSourceData &source) override;
 	InsertionOrderPreservingMap<string> DescribeStages(uint32_t exchange) override;
 
-	// Prepares the directory that the Workers copy to. Unless the COPY is committed, the end of the statement deletes
-	// what the statement has written, and the files that it would have replaced stay.
-	void BeginCopy(ClientContext &context, const string &directory, CopyOverwriteMode overwrite_mode);
-	void CommitCopy(ClientContext &context);
+	// Prepares the directory that the Workers copy to and returns an opaque handle for MarkCopyProduced. Newly written
+	// files are only committed once the enclosing statement (and transaction, for transactional lakehouse writes)
+	// succeeds; any failure deletes them while leaving pre-existing files intact.
+	idx_t BeginCopy(ClientContext &context, const string &directory, CopyOverwriteMode overwrite_mode, string file_tag,
+	                bool transactional = false);
+	// Records that all Workers finished writing and reported their output files for `copy_id`; actual commit is
+	// deferred until the statement and enclosing commit succeed.
+	void MarkCopyProduced(idx_t copy_id, vector<string> written_files);
 
-	void StatementEnd(ClientContext &context) override;
+	void StatementBegin(ClientContext &context) override;
+	void StatementEnd(ClientContext &context, optional_ptr<ErrorData> error) override;
+	void QueryEnd(ClientContext &context, optional_ptr<ErrorData> error) override;
+	void TransactionCommit(MetaTransaction &transaction, ClientContext &context) override;
+	void TransactionRollback(MetaTransaction &transaction, ClientContext &context,
+	                         optional_ptr<ErrorData> error) override;
 
 private:
-	void BeginCopyLocked(ClientContext &context, const string &directory, CopyOverwriteMode overwrite_mode);
+	struct PendingCopy {
+		unique_ptr<CopyOutputLifecycle> directory;
+		string directory_path;
+		// Normalized local path if this statement created the directory; empty if it existed or is remote.
+		string new_directory;
+		string file_tag;
+		vector<string> replaced_files;
+		vector<string> created_files;
+		TransportSettings settings;
+		vector<string> serialized_secrets;
+		bool produced = false;
+		bool transactional = false;
+		bool from_current_query = true;
+		bool created_directory = false;
+		bool pre_prepared = false;
+	};
+
+	idx_t BeginCopyLocked(ClientContext &context, const string &directory, CopyOverwriteMode overwrite_mode,
+	                      string file_tag, bool transactional, bool pre_prepare);
+	void CommitPending(ClientContext &context, PendingCopy &pending);
+	void DiscardPending(ClientContext &context, PendingCopy &pending);
+	void CommitAllPending(ClientContext &context, bool include_transactional);
+	void DiscardAllPending(ClientContext &context);
+	void DiscardCurrentQueryPending(ClientContext &context);
 
 	std::mutex lock;
 	shared_ptr<CoordinatorQuery> query;
-	// Until the COPY is committed
-	unique_ptr<CopyOutputLifecycle> copy_output;
-	// Its directory if it did not exist before
-	string new_directory;
-	vector<string> replaced_files;
+	vector<PendingCopy> active_copies;
+	vector<PendingCopy> pending_commits;
 };
 
 } // namespace duckskein

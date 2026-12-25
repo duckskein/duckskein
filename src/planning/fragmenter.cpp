@@ -2,7 +2,10 @@
 
 #include "duckdb/common/local_file_system.hpp"
 #include "duckdb/common/multi_file/multi_file_states.hpp"
+#include "duckdb/common/multi_file/table_function_multi_file.hpp"
+#include "duckdb/common/path.hpp"
 #include "duckdb/common/types/column/column_data_collection.hpp"
+#include "duckdb/common/types/uuid.hpp"
 #include "duckdb/common/unordered_set.hpp"
 #include "duckdb/execution/operator/aggregate/physical_hash_aggregate.hpp"
 #include "duckdb/execution/operator/aggregate/physical_limited_distinct.hpp"
@@ -38,6 +41,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <typeinfo>
 
 namespace duckdb {
 namespace duckskein {
@@ -845,24 +849,67 @@ Fragment Fragmenter::PlaceOnOne(PhysicalOperator &op, vector<Fragment> children,
 	return result;
 }
 
+void Fragmenter::RecordSecretTarget(const OpenFileInfo &file) {
+	string secret_name;
+	const bool has_secret_name = file.extended_info && file.extended_info->TryGetSecretName(secret_name);
+	const bool is_remote = FileSystem::IsRemoteFile(file.path) || !Path::FromString(file.path).IsLocal();
+	if (has_secret_name || is_remote) {
+		plan.secret_targets.push_back({file.path, std::move(secret_name)});
+	}
+}
+
 Fragment Fragmenter::PlaceFileScan(PhysicalTableScan &scan, bool order_matters) {
 	Fragment result(scan);
-	result.coordinator_only = FindWorkerObstacle(context, scan);
-	if (!result.coordinator_only.empty()) {
-		return result;
-	}
 	vector<ScanFile> files;
-	if (!ResolveScanFiles(context, scan, scan.bind_data->Cast<MultiFileBindData>(), files)) {
-		result.coordinator_only = "Workers cannot open the files of a scan under the names that the statement uses";
-		return result;
+	std::function<vector<idx_t>(const vector<OpenFileInfo> &)> count_row_groups;
+	FrozenSnapshotScan frozen;
+	bool is_frozen_snapshot = false;
+
+	const auto *multi_file_bind = dynamic_cast<const MultiFileBindData *>(scan.bind_data.get());
+	const auto *multi_file_reader = multi_file_bind ? multi_file_bind->multi_file_reader.get() : nullptr;
+	const bool is_custom_multi_file = !TryGetExchangeSource(scan) && multi_file_reader &&
+	                                  typeid(*multi_file_reader) != typeid(MultiFileReader) &&
+	                                  !TableFunctionMultiFileWrapper::CanSerializeBindData(scan.bind_data.get());
+	if (is_custom_multi_file) {
+		result.coordinator_only = FindExpressionObstacle(context, scan);
+		if (!result.coordinator_only.empty()) {
+			return result;
+		}
+		if (!TryFreezeSnapshotScan(context, scan, frozen, result.coordinator_only)) {
+			return result;
+		}
+		files = frozen.files;
+		is_frozen_snapshot = true;
+		count_row_groups = [&](const vector<OpenFileInfo> &cut) {
+			vector<idx_t> counts;
+			counts.reserve(cut.size());
+			for (const auto &file : cut) {
+				counts.push_back(CountSnapshotFileRowGroups(context, frozen, file));
+			}
+			return counts;
+		};
+	} else {
+		result.coordinator_only = FindWorkerObstacle(context, scan);
+		if (!result.coordinator_only.empty()) {
+			return result;
+		}
+		if (!ResolveScanFiles(context, scan, scan.bind_data->Cast<MultiFileBindData>(), files)) {
+			result.coordinator_only = "Workers cannot open the files of a scan under the names that the statement uses";
+			return result;
+		}
+		count_row_groups = [&](const vector<OpenFileInfo> &cut) {
+			return CountRowGroups(context, scan, cut);
+		};
 	}
+
 	unordered_set<string> paths;
 	for (const auto &file : files) {
 		if (!paths.insert(file.file.path).second) {
 			result.coordinator_only = "a scan reads the same file more than once";
 			return result;
 		}
-		reads_local_files = reads_local_files || !FileSystem::IsRemoteFile(file.file.path);
+		const bool is_local = !FileSystem::IsRemoteFile(file.file.path) && Path::FromString(file.file.path).IsLocal();
+		reads_local_files = reads_local_files || is_local;
 	}
 	const auto read_all = [&](Distribution distribution) {
 		vector<OpenFileInfo> all;
@@ -871,15 +918,18 @@ Fragment Fragmenter::PlaceFileScan(PhysicalTableScan &scan, bool order_matters) 
 			all.push_back(file.file);
 		}
 		scan_files[scan] = {make_shared_ptr<SimpleMultiFileList>(std::move(all))};
+		if (is_frozen_snapshot) {
+			frozen_scans[scan] = std::move(frozen);
+		}
 		result.distribution = distribution;
 		return result;
 	};
-	if (files.size() <= 1 && EstimateRowsBeforeFilters(context, scan) <= MAX_REPLICATED_ROWS) {
+	if (!frozen.has_volatile_expression && files.size() <= 1 &&
+	    EstimateRowsBeforeFilters(context, scan) <= MAX_REPLICATED_ROWS) {
 		return read_all(Distribution::REPLICATED);
 	}
 	const bool ordered = order_matters && ShouldPreserveOrder(scan);
-	auto split = SplitScanFiles(files, NumericCast<uint32_t>(worker_count), ordered,
-	                            [&](const vector<OpenFileInfo> &cut) { return CountRowGroups(context, scan, cut); });
+	auto split = SplitScanFiles(files, NumericCast<uint32_t>(worker_count), ordered, count_row_groups);
 	const auto active_parts = std::count_if(split.begin(), split.end(),
 	                                        [](const shared_ptr<MultiFileList> &part) { return !part->IsEmpty(); });
 	if (active_parts <= 1) {
@@ -888,7 +938,9 @@ Fragment Fragmenter::PlaceFileScan(PhysicalTableScan &scan, bool order_matters) 
 	}
 	result.distribution = Distribution::PARTITIONED;
 	scan_files[scan] = std::move(split);
-	if (!ordered) {
+	if (is_frozen_snapshot) {
+		frozen_scans[scan] = std::move(frozen);
+	} else if (!ordered) {
 		auto hive_columns = FindHivePartitionColumns(context, scan, scan.bind_data->Cast<MultiFileBindData>());
 		if (!hive_columns.empty()) {
 			DeferredPartitionScan deferred {scan, std::move(files), {}};
@@ -1634,30 +1686,40 @@ Fragment Fragmenter::PlaceStreamingWindow(PhysicalStreamingWindow &op) {
 
 Fragment Fragmenter::PlaceCopy(PhysicalCopyToFile &copy) {
 	auto child = PlaceChild(copy, 0, false);
+	const bool is_remote_target =
+	    FileSystem::IsRemoteFile(copy.file_path) || !Path::FromString(copy.file_path).IsLocal();
 	// Local files that the statement reads are on storage that all Workers share. Then the directory may be too.
-	const bool is_shared = FileSystem::IsRemoteFile(copy.file_path) || reads_local_files;
+	const bool is_shared = is_remote_target || reads_local_files;
 	if (child.distribution != Distribution::PARTITIONED || !is_shared || !CanSplitCopy(copy)) {
 		return PlaceOnOne(copy, {child}, false);
 	}
 	Attach(copy.children[0], child);
 	LocalFileSystem local_fs;
-	if (!FileSystem::IsRemoteFile(copy.file_path)) {
+	if (!is_remote_target) {
 		changes.Set(copy.file_path, local_fs.MakePathAbsolute(copy.file_path, ClientData::Get(context).file_opener));
 	}
-	auto &result = physical_plan.Make<DistributedCopy>(copy);
-	plan.copy_directory = copy.file_path;
-	plan.copy_overwrite_mode = copy.overwrite_mode;
+	string file_tag;
 	if (!copy.filename_pattern.HasUUID()) {
+		file_tag = UUID::ToString(UUID::GenerateRandomUUID());
 		FilenamePattern unique_names;
-		unique_names.SetFilenamePattern("data_{uuid}");
+		unique_names.SetFilenamePattern("data_" + file_tag + "_{uuid}");
 		changes.Set(copy.filename_pattern, std::move(unique_names));
 	}
+	const bool returns_file_stats =
+	    GetCopyFunctionBaseReturnType(copy.return_type) == CopyFunctionReturnType::WRITTEN_FILE_STATISTICS;
+	plan.copy_directory = copy.file_path;
+	plan.copy_overwrite_mode = copy.overwrite_mode;
+	plan.copy_file_tag = file_tag;
+	plan.copy_transactional = returns_file_stats;
+	auto &result = physical_plan.Make<DistributedCopy>(copy, std::move(file_tag));
 	// The Coordinator has checked the directory, and other Workers may already have written to it.
 	changes.Set(copy.overwrite_mode, CopyOverwriteMode::COPY_OVERWRITE_OR_IGNORE);
-	changes.Set(copy.return_type, CopyFunctionReturnType::CHANGED_ROWS_AND_FILE_LIST);
-	// one report from each Worker
-	changes.Set(copy.types, DistributedCopy::ReportTypes());
-	changes.Set(copy.estimated_cardinality, worker_count);
+	if (!returns_file_stats) {
+		changes.Set(copy.return_type, CopyFunctionReturnType::CHANGED_ROWS_AND_FILE_LIST);
+		// one report from each Worker
+		changes.Set(copy.types, DistributedCopy::ReportTypes());
+		changes.Set(copy.estimated_cardinality, worker_count);
+	}
 	child.root = copy;
 	const auto reports = CutStage(child, ExchangeKind::GATHER);
 	result.children.push_back(reports.root);
@@ -1936,6 +1998,31 @@ Fragment Fragmenter::CutRangeStage(Fragment fragment, const vector<BoundOrderByN
 vector<string> Fragmenter::EncodePlans(PhysicalOperator &root, const vector<idx_t> &participants) {
 	vector<reference<PhysicalTableScan>> scans;
 	CollectTableScans(root, scans);
+	// Record secret targets strictly from Worker stages so Coordinator-only remote scans never ship secrets.
+	if (root.type == PhysicalOperatorType::COPY_TO_FILE) {
+		const auto &copy = root.Cast<PhysicalCopyToFile>();
+		if (FileSystem::IsRemoteFile(copy.file_path) || !Path::FromString(copy.file_path).IsLocal()) {
+			RecordSecretTarget(OpenFileInfo(copy.file_path));
+		}
+	}
+	for (auto &scan : scans) {
+		const auto entry = scan_files.find(scan.get());
+		if (entry == scan_files.end()) {
+			continue;
+		}
+		const auto &lists = entry->second;
+		if (lists.size() == 1) {
+			for (const auto &file : lists[0]->GetAllFiles()) {
+				RecordSecretTarget(file);
+			}
+		} else {
+			for (const auto participant : participants) {
+				for (const auto &file : lists[participant]->GetAllFiles()) {
+					RecordSecretTarget(file);
+				}
+			}
+		}
+	}
 	vector<string> plans;
 	for (const auto participant : participants) {
 		// Until the plan of this participant is encoded
@@ -1946,8 +2033,15 @@ vector<string> Fragmenter::EncodePlans(PhysicalOperator &root, const vector<idx_
 				continue;
 			}
 			const auto &lists = entry->second;
+			const auto &part_list = lists[lists.size() == 1 ? 0 : participant];
+			const auto frozen = frozen_scans.find(scan.get());
+			if (frozen != frozen_scans.end()) {
+				files_of_participant.Set(scan.get().function, frozen->second.function);
+				files_of_participant.Set(scan.get().bind_data, MakeSnapshotBindData(frozen->second, part_list));
+				continue;
+			}
 			auto &data = scan.get().bind_data->Cast<MultiFileBindData>();
-			files_of_participant.Set(data.file_list, lists[lists.size() == 1 ? 0 : participant]);
+			files_of_participant.Set(data.file_list, part_list);
 			files_of_participant.Set(data.initial_reader, shared_ptr<BaseFileReader>());
 			files_of_participant.Set(data.union_readers, vector<shared_ptr<BaseUnionData>>());
 		}

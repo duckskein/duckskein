@@ -62,6 +62,7 @@ set(EXTENSION_SOURCES
     src/planning/plan_operators.cpp
     src/planning/runtime_filter_planner.cpp
     src/planning/scan_files.cpp
+    src/planning/snapshot_scan.cpp
     src/planning/statement_placement.cpp
     src/planning/two_stage_aggregate.cpp
     src/planning/window_placement.cpp)
