@@ -186,6 +186,54 @@ vector<idx_t> GetJoinedHashColumns(const PhysicalOperator &op, JoinSide side, co
 	return MapColumns(columns, from, to);
 }
 
+// Returns whether every deferred scan in `fragment` exposes `column` as a Hive partition column.
+bool HasDeferredColumn(const Fragment &fragment, idx_t column) {
+	return !fragment.deferred_scans.empty() &&
+	       std::all_of(fragment.deferred_scans.begin(), fragment.deferred_scans.end(),
+	                   [column](const DeferredPartitionScan &ds) {
+		                   return std::any_of(ds.columns.begin(), ds.columns.end(),
+		                                      [column](const pair<idx_t, HivePartitionColumn> &entry) {
+			                                      return entry.first == column;
+		                                      });
+	                   });
+}
+
+// Tries `try_fn` with the full set of `indices`; if that is unbalanced and there are several, tries each single key.
+template <class FN>
+bool TryKeyCombinations(const vector<idx_t> &indices, const FN &try_fn) {
+	if (indices.empty()) {
+		return false;
+	}
+	if (try_fn(indices)) {
+		return true;
+	}
+	return indices.size() > 1 &&
+	       std::any_of(indices.begin(), indices.end(), [&](idx_t idx) { return try_fn(vector<idx_t> {idx}); });
+}
+
+// Remaps fragment output column indices of deferred scans according to (from -> to) pairs. Returns empty if any scan
+// loses all partition columns.
+vector<DeferredPartitionScan> RemapDeferredScans(const vector<DeferredPartitionScan> &scans,
+                                                 const vector<pair<idx_t, idx_t>> &mapping) {
+	vector<DeferredPartitionScan> result;
+	result.reserve(scans.size());
+	for (const auto &ds : scans) {
+		DeferredPartitionScan remapped {ds.scan, ds.files, {}};
+		for (const auto &entry : ds.columns) {
+			for (const auto &map_entry : mapping) {
+				if (map_entry.first == entry.first) {
+					remapped.columns.emplace_back(map_entry.second, entry.second);
+				}
+			}
+		}
+		if (remapped.columns.empty()) {
+			return {};
+		}
+		result.push_back(std::move(remapped));
+	}
+	return result;
+}
+
 // What the aggregate operators of DuckDB have in common
 struct Aggregation {
 	const vector<unique_ptr<Expression>> &groups;
@@ -447,6 +495,17 @@ Fragment Fragmenter::PlaceFileScan(PhysicalTableScan &scan, bool order_matters) 
 	}
 	result.distribution = Distribution::PARTITIONED;
 	scan_files[scan] = std::move(split);
+	if (!ordered) {
+		auto hive_columns = FindHivePartitionColumns(context, scan, scan.bind_data->Cast<MultiFileBindData>());
+		if (!hive_columns.empty()) {
+			DeferredPartitionScan deferred {scan, std::move(files), {}};
+			for (auto &col : hive_columns) {
+				const idx_t out_col = col.output_column;
+				deferred.columns.emplace_back(out_col, std::move(col));
+			}
+			result.deferred_scans.push_back(std::move(deferred));
+		}
+	}
 	return result;
 }
 
@@ -460,17 +519,30 @@ Fragment Fragmenter::PlaceRowWise(PhysicalOperator &op, bool order_matters) {
 	if (op.type == PhysicalOperatorType::PROJECTION) {
 		vector<idx_t> from;
 		vector<idx_t> to;
+		vector<pair<idx_t, idx_t>> deferred_mapping;
 		const auto &select_list = op.Cast<PhysicalProjection>().select_list;
+		const auto &child_types = child.root.get().types;
 		for (idx_t i = 0; i < select_list.size(); i++) {
 			if (select_list[i]->GetExpressionClass() == ExpressionClass::BOUND_REF) {
-				from.push_back(select_list[i]->Cast<BoundReferenceExpression>().Index());
+				const idx_t idx = select_list[i]->Cast<BoundReferenceExpression>().Index();
+				from.push_back(idx);
 				to.push_back(i);
+				deferred_mapping.emplace_back(idx, i);
+			} else if (!child.deferred_scans.empty()) {
+				const auto src = GetSourceColumn(*select_list[i]);
+				if (src.IsValid() && HashAlike(child_types[src.GetIndex()], select_list[i]->GetReturnType())) {
+					deferred_mapping.emplace_back(src.GetIndex(), i);
+				}
 			}
 		}
 		child.hash_columns = MapColumns(child.hash_columns, from, to);
+		if (!child.deferred_scans.empty()) {
+			child.deferred_scans = RemapDeferredScans(child.deferred_scans, deferred_mapping);
+		}
 	} else if (op.type == PhysicalOperatorType::EXPRESSION_SCAN) {
 		// Its columns are not those of its input.
 		child.hash_columns.clear();
+		child.deferred_scans.clear();
 	}
 	child.root = op;
 	return child;
@@ -485,7 +557,9 @@ Fragment Fragmenter::PlaceJoin(PhysicalOperator &op, bool order_matters) {
 	}
 	Attach(op.children[0], left);
 	Attach(op.children[1], right);
-	ForgetFilePartitions(op);
+	if (!left.inputs.empty() || !right.inputs.empty()) {
+		ForgetFilePartitions(op);
+	}
 	Fragment result(op, left.distribution == Distribution::PARTITIONED ? left.distribution : right.distribution);
 	result.inputs = left.inputs;
 	result.inputs.insert(result.inputs.end(), right.inputs.begin(), right.inputs.end());
@@ -493,7 +567,92 @@ Fragment Fragmenter::PlaceJoin(PhysicalOperator &op, bool order_matters) {
 	if (result.hash_columns.empty()) {
 		result.hash_columns = GetJoinedHashColumns(op, JoinSide::RIGHT, right.hash_columns);
 	}
+	const auto propagate_deferred = [&](const Fragment &side_fragment, JoinSide side) {
+		const auto other_side = side == JoinSide::LEFT ? JoinSide::RIGHT : JoinSide::LEFT;
+		if (!result.hash_columns.empty() || !result.deferred_scans.empty() || side_fragment.deferred_scans.empty() ||
+		    !side_fragment.hash_columns.empty() || op.type != PhysicalOperatorType::HASH_JOIN ||
+		    !CanReplicate(GetJoinType(op), other_side)) {
+			return;
+		}
+		vector<pair<idx_t, idx_t>> mapping;
+		for (idx_t i = 0; i < op.types.size(); i++) {
+			const auto source = GetJoinColumn(op.Cast<PhysicalHashJoin>(), i);
+			if (source.side == side && source.column.IsValid()) {
+				mapping.emplace_back(source.column.GetIndex(), i);
+			}
+		}
+		result.deferred_scans = RemapDeferredScans(side_fragment.deferred_scans, mapping);
+	};
+	propagate_deferred(left, JoinSide::LEFT);
+	propagate_deferred(right, JoinSide::RIGHT);
 	return result;
+}
+
+bool Fragmenter::PlanDeferred(const Fragment &fragment, const vector<idx_t> &columns, DeferredPlan &plan_out) const {
+	if (columns.empty() || fragment.distribution != Distribution::PARTITIONED || !fragment.hash_columns.empty() ||
+	    fragment.deferred_scans.empty()) {
+		return false;
+	}
+	vector<vector<shared_ptr<MultiFileList>>> splits;
+	splits.reserve(fragment.deferred_scans.size());
+	vector<uint64_t> worker_bytes(worker_count, 0);
+	for (const auto &ds : fragment.deferred_scans) {
+		vector<HivePartitionColumn> scan_cols;
+		scan_cols.reserve(columns.size());
+		for (const auto col : columns) {
+			const auto entry =
+			    std::find_if(ds.columns.begin(), ds.columns.end(),
+			                 [col](const pair<idx_t, HivePartitionColumn> &e) { return e.first == col; });
+			if (entry == ds.columns.end()) {
+				return false;
+			}
+			scan_cols.push_back(entry->second);
+		}
+		vector<shared_ptr<MultiFileList>> split;
+		const auto &bind_data = ds.scan.get().bind_data->Cast<MultiFileBindData>();
+		if (!SplitScanFilesByPartition(context, bind_data, ds.files, scan_cols, NumericCast<uint32_t>(worker_count),
+		                               split, worker_bytes)) {
+			return false;
+		}
+		splits.push_back(std::move(split));
+	}
+	if (!IsPartitionSplitBalanced(worker_bytes)) {
+		return false;
+	}
+	plan_out.splits = std::move(splits);
+	plan_out.hash_columns = columns;
+	return true;
+}
+
+void Fragmenter::CommitDeferred(Fragment &fragment, DeferredPlan &deferred_plan) {
+	D_ASSERT(deferred_plan.splits.size() == fragment.deferred_scans.size());
+	for (idx_t i = 0; i < fragment.deferred_scans.size(); i++) {
+		scan_files[fragment.deferred_scans[i].scan] = std::move(deferred_plan.splits[i]);
+	}
+	fragment.hash_columns = std::move(deferred_plan.hash_columns);
+	fragment.deferred_scans.clear();
+}
+
+bool Fragmenter::TryCommitDeferredSubset(Fragment &fragment, const vector<idx_t> &columns) {
+	if (fragment.deferred_scans.empty() || !fragment.hash_columns.empty()) {
+		return false;
+	}
+	vector<idx_t> subset;
+	for (const auto col : columns) {
+		if (HasDeferredColumn(fragment, col) && std::find(subset.begin(), subset.end(), col) == subset.end()) {
+			subset.push_back(col);
+		}
+	}
+	if (subset.empty()) {
+		return false;
+	}
+	DeferredPlan deferred_plan;
+	const bool ok = TryKeyCombinations(
+	    subset, [&](const vector<idx_t> &cols) { return PlanDeferred(fragment, cols, deferred_plan); });
+	if (ok) {
+		CommitDeferred(fragment, deferred_plan);
+	}
+	return ok;
 }
 
 bool Fragmenter::CollocateJoinSides(const PhysicalOperator &join, Fragment &left, Fragment &right) {
@@ -543,14 +702,89 @@ bool Fragmenter::CollocateJoinSides(const PhysicalOperator &join, Fragment &left
 	// A side that is partitioned by some of the keys can stay where it is.
 	const auto left_partner = MapColumns(right.hash_columns, keys.right, keys.left);
 	const auto right_partner = MapColumns(left.hash_columns, keys.left, keys.right);
-	const auto cost_of_moving = [](const Fragment &moved, const vector<idx_t> &columns, double bytes) {
-		if (columns.empty()) {
-			return IMPOSSIBLE;
+	DeferredPlan left_partner_plan;
+	const bool left_matches_right_deferred =
+	    !left_partner.empty() && left.hash_columns.empty() && PlanDeferred(left, left_partner, left_partner_plan);
+	DeferredPlan right_partner_plan;
+	const bool right_matches_left_deferred =
+	    !right_partner.empty() && right.hash_columns.empty() && PlanDeferred(right, right_partner, right_partner_plan);
+
+	// Check if both sides can commit deferred Hive scans on a shared subset of join keys for zero network movement.
+	DeferredPlan both_left_plan;
+	DeferredPlan both_right_plan;
+	bool can_colocate_both = false;
+	if (!keys.left.empty() && left.hash_columns.empty() && right.hash_columns.empty() && !left.deferred_scans.empty() &&
+	    !right.deferred_scans.empty()) {
+		vector<idx_t> shared;
+		for (idx_t i = 0; i < keys.left.size(); i++) {
+			if (HasDeferredColumn(left, keys.left[i]) && HasDeferredColumn(right, keys.right[i])) {
+				shared.push_back(i);
+			}
 		}
-		return moved.hash_columns == columns ? 0 : CostOfMoving(bytes);
+		const auto try_shared = [&](const vector<idx_t> &indices) {
+			vector<idx_t> lcols;
+			vector<idx_t> rcols;
+			for (const auto idx : indices) {
+				lcols.push_back(keys.left[idx]);
+				rcols.push_back(keys.right[idx]);
+			}
+			return PlanDeferred(left, lcols, both_left_plan) && PlanDeferred(right, rcols, both_right_plan);
+		};
+		can_colocate_both = TryKeyCombinations(shared, try_shared);
+	}
+
+	// Check one-sided deferred Hive scans: keep the Hive side local and repartition only the other side.
+	const auto plan_one_sided = [&](const Fragment &hive_side, const vector<idx_t> &hive_keys,
+	                                const vector<idx_t> &other_keys, DeferredPlan &plan_out,
+	                                vector<idx_t> &other_cols_out) {
+		if (hive_keys.empty() || !hive_side.hash_columns.empty() || hive_side.deferred_scans.empty()) {
+			return;
+		}
+		vector<idx_t> avail;
+		for (idx_t i = 0; i < hive_keys.size(); i++) {
+			if (HasDeferredColumn(hive_side, hive_keys[i])) {
+				avail.push_back(i);
+			}
+		}
+		TryKeyCombinations(avail, [&](const vector<idx_t> &indices) {
+			vector<idx_t> hcols;
+			vector<idx_t> ocols;
+			for (const auto idx : indices) {
+				hcols.push_back(hive_keys[idx]);
+				ocols.push_back(other_keys[idx]);
+			}
+			if (PlanDeferred(hive_side, hcols, plan_out)) {
+				other_cols_out = std::move(ocols);
+				return true;
+			}
+			return false;
+		});
 	};
-	const double move_left = cost_of_moving(left, left_partner, left_bytes);
-	const double move_right = cost_of_moving(right, right_partner, right_bytes);
+	DeferredPlan one_left_plan;
+	vector<idx_t> one_left_right_cols;
+	if (!can_colocate_both && right_partner.empty()) {
+		plan_one_sided(left, keys.left, keys.right, one_left_plan, one_left_right_cols);
+	}
+	DeferredPlan one_right_plan;
+	vector<idx_t> one_right_left_cols;
+	if (!can_colocate_both && left_partner.empty()) {
+		plan_one_sided(right, keys.right, keys.left, one_right_plan, one_right_left_cols);
+	}
+
+	const double colocate_both = can_colocate_both ? 0.0 : IMPOSSIBLE;
+	double move_left = IMPOSSIBLE;
+	if (!left_partner.empty()) {
+		move_left = (left.hash_columns == left_partner || left_matches_right_deferred) ? 0.0 : CostOfMoving(left_bytes);
+	} else if (!one_right_left_cols.empty()) {
+		move_left = CostOfMoving(left_bytes);
+	}
+	double move_right = IMPOSSIBLE;
+	if (!right_partner.empty()) {
+		move_right =
+		    (right.hash_columns == right_partner || right_matches_left_deferred) ? 0.0 : CostOfMoving(right_bytes);
+	} else if (!one_left_right_cols.empty()) {
+		move_right = CostOfMoving(right_bytes);
+	}
 
 	const auto null_keys = [&](JoinSide side) {
 		if (keys.null_matches) {
@@ -564,7 +798,7 @@ bool Fragmenter::CollocateJoinSides(const PhysicalOperator &join, Fragment &left
 		KeepNullKeysTogether(left);
 		KeepNullKeysTogether(right);
 	}
-	const double best = std::min({copy_right, copy_left, move_right, move_left, move_both});
+	const double best = std::min({copy_right, copy_left, colocate_both, move_right, move_left, move_both});
 	if (best == IMPOSSIBLE) {
 		return false;
 	}
@@ -576,13 +810,30 @@ bool Fragmenter::CollocateJoinSides(const PhysicalOperator &join, Fragment &left
 		if (left.distribution != Distribution::REPLICATED) {
 			left = CutStage(left, ExchangeKind::BROADCAST);
 		}
+	} else if (best == colocate_both) {
+		CommitDeferred(left, both_left_plan);
+		CommitDeferred(right, both_right_plan);
 	} else if (best == move_right) {
-		if (right.hash_columns != right_partner) {
-			right = Repartition(right, right_partner, null_keys(JoinSide::RIGHT));
+		if (right_matches_left_deferred) {
+			CommitDeferred(right, right_partner_plan);
+		} else if (!right_partner.empty()) {
+			if (right.hash_columns != right_partner) {
+				right = Repartition(right, right_partner, null_keys(JoinSide::RIGHT));
+			}
+		} else {
+			CommitDeferred(left, one_left_plan);
+			right = Repartition(right, one_left_right_cols, null_keys(JoinSide::RIGHT));
 		}
 	} else if (best == move_left) {
-		if (left.hash_columns != left_partner) {
-			left = Repartition(left, left_partner, null_keys(JoinSide::LEFT));
+		if (left_matches_right_deferred) {
+			CommitDeferred(left, left_partner_plan);
+		} else if (!left_partner.empty()) {
+			if (left.hash_columns != left_partner) {
+				left = Repartition(left, left_partner, null_keys(JoinSide::LEFT));
+			}
+		} else {
+			CommitDeferred(right, one_right_plan);
+			left = Repartition(left, one_right_left_cols, null_keys(JoinSide::LEFT));
 		}
 	} else if (!keys.left.empty()) {
 		left = Repartition(left, keys.left, null_keys(JoinSide::LEFT));
@@ -634,6 +885,27 @@ Fragment Fragmenter::PlaceUnion(PhysicalOperator &op, bool order_matters) {
 		result.inputs.insert(result.inputs.end(), children[i].inputs.begin(), children[i].inputs.end());
 		if (children[i].hash_columns != result.hash_columns) {
 			result.hash_columns.clear();
+		}
+	}
+	// If every child is an uncut deferred Hive scan (or union of them) with common partition columns, combine them so
+	// an operator above the UNION ALL can partition all scans together.
+	if (partitioned && result.hash_columns.empty() &&
+	    std::all_of(children.begin(), children.end(), [](const Fragment &child) {
+		    return child.hash_columns.empty() && !child.deferred_scans.empty();
+	    })) {
+		vector<pair<idx_t, idx_t>> common_cols;
+		for (idx_t col = 0; col < op.types.size(); col++) {
+			if (std::all_of(children.begin(), children.end(),
+			                [col](const Fragment &child) { return HasDeferredColumn(child, col); })) {
+				common_cols.emplace_back(col, col);
+			}
+		}
+		if (!common_cols.empty()) {
+			for (const auto &child : children) {
+				auto filtered = RemapDeferredScans(child.deferred_scans, common_cols);
+				result.deferred_scans.insert(result.deferred_scans.end(), std::make_move_iterator(filtered.begin()),
+				                             std::make_move_iterator(filtered.end()));
+			}
 		}
 	}
 	return result;
@@ -691,8 +963,12 @@ Fragment Fragmenter::PlaceAggregate(PhysicalOperator &op, Fragment child) {
 		return result;
 	};
 
-	// All rows of a group are on one Worker already if the input is partitioned by some of the groups.
-	const auto partitioned_groups = MapColumns(child.hash_columns, group_columns, groups);
+	// All rows of a group are on one Worker already if the input is partitioned by some of the groups, or its
+	// Hive-partitioned file scan(s) can divide cleanly by some of them.
+	auto partitioned_groups = MapColumns(child.hash_columns, group_columns, groups);
+	if (partitioned_groups.empty() && !group_columns.empty() && TryCommitDeferredSubset(child, group_columns)) {
+		partitioned_groups = MapColumns(child.hash_columns, group_columns, groups);
+	}
 	TwoStageAggregate split;
 	if (partitioned_groups.empty() &&
 	    TrySplitAggregate(context, aggregation.groups, aggregation.aggregates, aggregation.filter_columns, split)) {
@@ -809,12 +1085,14 @@ Fragment Fragmenter::PlaceWindow(PhysicalWindow &op) {
 			keys.push_back(MakeHashKey(*partition));
 		}
 		child = Repartition(child, keys, NullKeys::TOGETHER);
-	} else if (!IsPartitionedBy(child, partition_columns)) {
+	} else if (!IsPartitionedBy(child, partition_columns) && !TryCommitDeferredSubset(child, partition_columns)) {
 		child = Repartition(child, partition_columns);
 	}
 	KeepNullKeysTogether(child);
 	Attach(op.children[0], child);
-	ForgetFilePartitions(op);
+	if (!child.inputs.empty()) {
+		ForgetFilePartitions(op);
+	}
 	child.root = op;
 	return child;
 }

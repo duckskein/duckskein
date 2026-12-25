@@ -368,6 +368,16 @@ bool HashAlike(const LogicalType &left, const LogicalType &right) {
 	       (IsNarrowerInteger(left, LogicalType::BIGINT) && IsNarrowerInteger(right, LogicalType::BIGINT));
 }
 
+bool NeedsWidenedHash(const LogicalType &type) {
+	return type != LogicalType::BIGINT && HashAlike(type, LogicalType::BIGINT);
+}
+
+// The hash tables of the consumer use the low and the high bits of the same hash. If the rows of a consumer agreed on
+// some of these bits, they would collide there.
+idx_t SelectPartitionConsumer(hash_t hash, idx_t consumer_count) {
+	return ((hash * 0x9E3779B97F4A7C15ULL) >> 32) % consumer_count;
+}
+
 optional_idx GetSourceColumn(const Expression &expression) {
 	if (expression.GetExpressionClass() == ExpressionClass::BOUND_REF) {
 		return expression.Cast<BoundReferenceExpression>().Index();

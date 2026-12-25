@@ -1114,3 +1114,281 @@ TEST_CASE("What a Worker has in its own database does not matter (DSK-SOURCE-011
 	    "SELECT max(upper(s)) FROM fact",
 	});
 }
+
+TEST_CASE("Workers divide Hive-partitioned files by partition columns to avoid exchanges (DSK-OPT-038)", "[queries]") {
+	TestTables tables;
+	auto &cluster = tables.Cluster();
+	auto &coordinator = cluster.Coordinator();
+	const auto dir = [&](const string &sub) {
+		return tables.Directory().Path(sub);
+	};
+
+	// Helper to write a Hive-partitioned Parquet directory and create a view with hive_partitioning=true.
+	const auto create_hive = [&](const string &name, const string &select_sql, const string &partition_by,
+	                             const string &extra_copy_opts = "", const string &extra_read_opts = "") {
+		const auto root = dir(name);
+		Run(coordinator, "COPY (" + select_sql + ") TO '" + root + "' (FORMAT PARQUET, PARTITION_BY (" + partition_by +
+		                     ")" + (extra_copy_opts.empty() ? "" : ", " + extra_copy_opts) + ")");
+		Run(coordinator, "CREATE VIEW " + name + " AS SELECT * FROM read_parquet('" + root +
+		                     "/**/*.parquet', hive_partitioning = true" +
+		                     (extra_read_opts.empty() ? "" : ", " + extra_read_opts) + ")");
+	};
+
+	// 12 balanced integer partitions (BIGINT vs INTEGER width), plus DATE, VARCHAR, NULL (__HIVE_DEFAULT_PARTITION__),
+	// multi-level (p1, p2) in both orders, multiple files per partition, and multi-row-group files.
+	create_hive("ha",
+	            "SELECT i, (i % 12)::BIGINT AS p, (i % 7)::INT AS q, i * 2 AS v, 'a' || i AS s FROM range(12000) r(i)",
+	            "p", "", "hive_types = {'p': 'BIGINT'}");
+	create_hive("hb",
+	            "SELECT i, (i % 12)::INTEGER AS p, (i % 5)::INT AS q, i * 3 AS v, 'b' || i AS s FROM range(12000) r(i)",
+	            "p", "", "hive_types = {'p': 'INTEGER'}");
+	tables.Create("unpart", 12000, "i, (i % 12)::BIGINT AS p, i * 5 AS v, 'u' || i AS s");
+
+	SECTION("Two-sided joins of all types and integer widths move zero rows") {
+		for (const string query : {
+		         "SELECT count(*), sum(a.v + b.v) FROM ha a JOIN hb b ON a.p = b.p AND a.i = b.i",
+		         "SELECT count(*), sum(a.v), count(b.v) FROM ha a LEFT JOIN hb b ON a.p = b.p AND a.i = b.i AND b.i < "
+		         "6000",
+		         "SELECT count(*), count(a.v), sum(b.v) FROM ha a RIGHT JOIN hb b ON a.p = b.p AND a.i = b.i AND a.i < "
+		         "6000",
+		         "SELECT count(*), count(a.v), count(b.v) FROM ha a FULL JOIN hb b ON a.p = b.p AND a.i = b.i AND a.i "
+		         "< 6000",
+		         "SELECT count(*), sum(a.v) FROM ha a SEMI JOIN hb b ON a.p = b.p AND a.i = b.i AND b.i < 6000",
+		         "SELECT count(*), sum(a.v) FROM ha a ANTI JOIN hb b ON a.p = b.p AND a.i = b.i AND b.i < 6000",
+		         "SELECT count(*), sum(a.v + b.v) FROM ha a ASOF JOIN hb b ON a.p = b.p AND a.i >= b.i",
+		         "SELECT count(*), sum(a.v), count(b.v) FROM ha a ASOF LEFT JOIN hb b ON a.p = b.p AND a.i >= b.i AND "
+		         "b.i < 6000",
+		         // Self-join uses two independent scans of the same Hive view.
+		         "SELECT count(*), sum(x.v + y.v) FROM ha x JOIN ha y ON x.p = y.p AND x.i = y.i",
+		     }) {
+			INFO(query);
+			cluster.Compare(query);
+			// Single stage: only the 3 partial aggregate rows go to the Coordinator, zero join shuffle!
+			REQUIRE(tables.RowsSent(query) == vector<idx_t> {3});
+		}
+	}
+
+	SECTION("One-sided Hive join repartitions only the unpartitioned side") {
+		for (const string query : {
+		         "SELECT count(*), sum(a.v + u.v) FROM ha a FULL JOIN unpart u ON a.p = u.p AND a.i = u.i",
+		         "SELECT count(*), sum(b.v + u.v) FROM hb b FULL JOIN unpart u ON b.p = u.p AND b.i = u.i",
+		         "SELECT count(*), sum(a.v + u.v) FROM ha a ASOF JOIN unpart u ON a.p = u.p AND a.i >= u.i",
+		     }) {
+			INFO(query);
+			cluster.Compare(query);
+			// Only unpart (12000 rows) is repartitioned; the Hive side stays local!
+			REQUIRE(tables.RowsSent(query) == vector<idx_t> {12000, 3});
+		}
+		// One-sided INNER join when broadcast is disallowed by memory_limit: only the unpartitioned side moves.
+		Run(coordinator, "SET memory_limit = '32MB'");
+		const string inner_q = "SELECT count(*), max(a.s), max(u.s) FROM ha a JOIN unpart u ON a.p = u.p AND a.i = u.i";
+		cluster.Compare(inner_q);
+		const auto sent = tables.RowsSent(inner_q);
+		REQUIRE(sent.size() == 2);
+		REQUIRE(sent[0] == 12000);
+		REQUIRE(sent[1] == 3);
+
+		// Already-hashed upstream output joined with a deferred Hive scan on the same key: Hive scan commits at zero
+		// cost on either side of the join (`right_matches_left_deferred` and `left_matches_right_deferred`).
+		const string hashed_left =
+		    "SELECT count(*), sum(a.v + j.c) "
+		    "FROM (SELECT p, count(*) AS c FROM unpart GROUP BY p) j LEFT JOIN ha a ON j.p = a.p";
+		cluster.Compare(hashed_left);
+		const auto hl_rows = tables.RowsSent(hashed_left);
+		REQUIRE(hl_rows.size() == 2);
+		REQUIRE(hl_rows[0] <= 36); // 2-stage agg states (at most 3 Workers * 12 groups); ha moves 0 rows!
+		REQUIRE(hl_rows[1] == 3);
+
+		const string hashed_right =
+		    "SELECT count(*), sum(a.v + j.c) "
+		    "FROM ha a RIGHT JOIN (SELECT p, count(*) AS c FROM unpart GROUP BY p) j ON a.p = j.p";
+		cluster.Compare(hashed_right);
+		const auto hr_rows = tables.RowsSent(hashed_right);
+		REQUIRE(hr_rows.size() == 2);
+		REQUIRE(hr_rows[0] <= 36);
+		REQUIRE(hr_rows[1] == 3);
+
+		// Grouping by a non-partition column after projecting away the Hive partition column must fall back cleanly.
+		cluster.Compare("SELECT q, median(v) FROM (SELECT q, v FROM ha) GROUP BY q");
+	}
+
+	SECTION("DATE vs DATE, VARCHAR vs VARCHAR, and incompatible DATE vs VARCHAR") {
+		create_hive("hd1", "SELECT i, DATE '2025-01-01' + (i % 12)::INT AS d, i * 2 AS v FROM range(6000) r(i)", "d",
+		            "", "hive_types = {'d': 'DATE'}");
+		create_hive("hd2", "SELECT i, DATE '2025-01-01' + (i % 12)::INT AS d, i * 3 AS v FROM range(6000) r(i)", "d",
+		            "", "hive_types = {'d': 'DATE'}");
+		create_hive(
+		    "hs1",
+		    "SELECT i, '2025-01-' || lpad(((i % 12) + 1)::VARCHAR, 2, '0') AS d, i * 2 AS v FROM range(6000) r(i)", "d",
+		    "", "hive_types = {'d': 'VARCHAR'}");
+		create_hive(
+		    "hs2",
+		    "SELECT i, '2025-01-' || lpad(((i % 12) + 1)::VARCHAR, 2, '0') AS d, i * 3 AS v FROM range(6000) r(i)", "d",
+		    "", "hive_types = {'d': 'VARCHAR'}");
+
+		const string q_date = "SELECT count(*), sum(a.v + b.v) FROM hd1 a FULL JOIN hd2 b ON a.d = b.d AND a.i = b.i";
+		cluster.Compare(q_date);
+		REQUIRE(tables.RowsSent(q_date) == vector<idx_t> {3});
+
+		const string q_str = "SELECT count(*), sum(a.v + b.v) FROM hs1 a FULL JOIN hs2 b ON a.d = b.d AND a.i = b.i";
+		cluster.Compare(q_str);
+		REQUIRE(tables.RowsSent(q_str) == vector<idx_t> {3});
+
+		// Incompatible DATE vs VARCHAR must NOT mis-hash as co-located; must match local result accurately.
+		cluster.Compare("SELECT count(*), sum(a.v + b.v) FROM hd1 a JOIN hs1 b ON a.d = b.d AND a.i = b.i");
+		cluster.Compare(
+		    "SELECT count(*), count(a.v), count(b.v) FROM hd1 a FULL JOIN hs1 b ON a.d = b.d AND a.i = b.i");
+	}
+
+	SECTION("NULL partitions (__HIVE_DEFAULT_PARTITION__) with = and IS NOT DISTINCT FROM") {
+		create_hive(
+		    "hnull_a",
+		    "SELECT i, CASE WHEN i % 13 = 0 THEN NULL ELSE (i % 13)::BIGINT END AS p, i * 2 AS v FROM range(6500) r(i)",
+		    "p", "", "hive_types = {'p': 'BIGINT'}");
+		create_hive(
+		    "hnull_b",
+		    "SELECT i, CASE WHEN i % 13 = 0 THEN NULL ELSE (i % 13)::BIGINT END AS p, i * 3 AS v FROM range(6500) r(i)",
+		    "p", "", "hive_types = {'p': 'BIGINT'}");
+		tables.Create("unpart_null", 6500,
+		              "i, CASE WHEN i % 13 = 0 THEN NULL ELSE (i % 13)::BIGINT END AS p, i * 5 AS v");
+
+		for (const string query : {
+		         "SELECT count(*), sum(a.v), count(b.v) FROM hnull_a a FULL JOIN hnull_b b ON a.p = b.p AND a.i = b.i",
+		         "SELECT count(*), sum(a.v + b.v) FROM hnull_a a JOIN hnull_b b ON a.p IS NOT DISTINCT FROM b.p AND "
+		         "a.i = b.i",
+		         "SELECT count(*), count(a.v), count(b.v) FROM hnull_a a FULL JOIN hnull_b b ON a.p IS NOT DISTINCT "
+		         "FROM b.p AND a.i = b.i",
+		     }) {
+			INFO(query);
+			cluster.Compare(query);
+			REQUIRE(tables.RowsSent(query) == vector<idx_t> {3});
+		}
+		// One-sided IS NOT DISTINCT FROM with NULLs: unpartitioned side hashes NULL identically to Hive scan.
+		const string one_sided_ndf = "SELECT count(*), sum(a.v + u.v) FROM hnull_a a FULL JOIN unpart_null u ON a.p IS "
+		                             "NOT DISTINCT FROM u.p AND a.i = u.i";
+		cluster.Compare(one_sided_ndf);
+		REQUIRE(tables.RowsSent(one_sided_ndf) == vector<idx_t> {6500, 3});
+
+		// GROUP BY and WINDOW on NULL-containing Hive partition stay single-stage.
+		const string null_med = "SELECT p, median(v) FROM hnull_a GROUP BY p";
+		cluster.Compare(null_med);
+		REQUIRE(tables.RowsSent(null_med) == vector<idx_t> {13});
+		const string null_win =
+		    "SELECT count(*), sum(w) FROM (SELECT sum(v) OVER (PARTITION BY p ORDER BY i) AS w FROM hnull_a)";
+		cluster.Compare(null_win);
+		REQUIRE(tables.RowsSent(null_win) == vector<idx_t> {3});
+	}
+
+	SECTION("Multi-level partitions: full keys, reordered keys, and key subsets") {
+		create_hive("hm1", "SELECT i, (i % 4)::INT AS p1, (i % 5)::INT AS p2, i * 2 AS v FROM range(8000) r(i)",
+		            "p1, p2");
+		create_hive("hm2", "SELECT i, (i % 4)::INT AS p1, (i % 5)::INT AS p2, i * 3 AS v FROM range(8000) r(i)",
+		            "p2, p1");
+		for (const string query : {
+		         // Both levels in different directory orders
+		         "SELECT count(*), sum(a.v + b.v) FROM hm1 a FULL JOIN hm2 b ON a.p1 = b.p1 AND a.p2 = b.p2 AND a.i = "
+		         "b.i",
+		         // Subset of partition keys (only p1)
+		         "SELECT count(*), sum(a.v + b.v) FROM hm1 a FULL JOIN hm2 b ON a.p1 = b.p1 AND a.i = b.i",
+		         // Subset (only p2)
+		         "SELECT count(*), sum(a.v + b.v) FROM hm1 a FULL JOIN hm2 b ON a.p2 = b.p2 AND a.i = b.i",
+		     }) {
+			INFO(query);
+			cluster.Compare(query);
+			REQUIRE(tables.RowsSent(query) == vector<idx_t> {3});
+		}
+	}
+
+	SECTION("Multiple files and multiple row groups per partition, plus UNION ALL and broadcast propagation") {
+		// Multiple files per partition (PER_THREAD_OUTPUT / FILE_SIZE_BYTES / ROW_GROUP_SIZE)
+		create_hive("hmulti", "SELECT i, (i % 9)::INT AS p, repeat('x', 40) AS pad, i * 2 AS v FROM range(9000) r(i)",
+		            "p", "ROW_GROUP_SIZE 250, FILE_SIZE_BYTES '16KB'");
+		create_hive("hmulti2", "SELECT i, (i % 9)::INT AS p, i * 3 AS v FROM range(9000) r(i)", "p",
+		            "ROW_GROUP_SIZE 250");
+		const string q_multi =
+		    "SELECT count(*), sum(a.v + b.v) FROM hmulti a FULL JOIN hmulti2 b ON a.p = b.p AND a.i = b.i";
+		cluster.Compare(q_multi);
+		REQUIRE(tables.RowsSent(q_multi) == vector<idx_t> {3});
+
+		// Above UNION ALL of two Hive-partitioned views
+		const string q_union_join =
+		    "SELECT count(*), sum(u.v + b.v) FROM (SELECT i, p, v FROM ha UNION ALL SELECT i, p, v FROM ha) u "
+		    "FULL JOIN hb b ON u.p = b.p AND u.i = b.i";
+		cluster.Compare(q_union_join);
+		REQUIRE(tables.RowsSent(q_union_join) == vector<idx_t> {3});
+
+		const string q_union_agg =
+		    "SELECT p, median(v) FROM (SELECT p, v FROM ha UNION ALL SELECT p, v FROM hb) GROUP BY p";
+		cluster.Compare(q_union_agg);
+		REQUIRE(tables.RowsSent(q_union_agg) == vector<idx_t> {12});
+
+		// Through a broadcast join with a small replicated file
+		tables.Create("tiny", 50, "i AS q, i * 10 AS w", /*files=*/1);
+		const string q_thru_bcast = "SELECT count(*), sum(a.v + b.v + t.w) FROM (ha a JOIN tiny t ON a.q = t.q) "
+		                            "FULL JOIN hb b ON a.p = b.p AND a.i = b.i";
+		cluster.Compare(q_thru_bcast);
+		REQUIRE(tables.RowsSent(q_thru_bcast) == vector<idx_t> {3});
+	}
+
+	SECTION("Aggregations including median and WINDOW functions run without exchange") {
+		const string q_sum = "SELECT p, count(*), sum(v) FROM ha GROUP BY p";
+		cluster.Compare(q_sum);
+		REQUIRE(tables.RowsSent(q_sum) == vector<idx_t> {12});
+
+		const string q_med = "SELECT p, median(v) FROM ha GROUP BY p";
+		cluster.Compare(q_med);
+		REQUIRE(tables.RowsSent(q_med) == vector<idx_t> {12});
+
+		const string q_med_sub = "SELECT p, q, median(v) FROM ha GROUP BY p, q";
+		cluster.Compare(q_med_sub);
+		REQUIRE(tables.RowsSent(q_med_sub) == vector<idx_t> {12 * 7});
+
+		const string q_win =
+		    "SELECT count(*), sum(w) FROM (SELECT sum(v) OVER (PARTITION BY p ORDER BY i) AS w FROM ha)";
+		cluster.Compare(q_win);
+		REQUIRE(tables.RowsSent(q_win) == vector<idx_t> {3});
+
+		const string q_win_sub =
+		    "SELECT count(*), sum(w) FROM (SELECT sum(v) OVER (PARTITION BY p, q ORDER BY i) AS w FROM ha)";
+		cluster.Compare(q_win_sub);
+		REQUIRE(tables.RowsSent(q_win_sub) == vector<idx_t> {3});
+	}
+
+	SECTION("Safe fallback on single partition after filter, few partitions, heavy skew, and ordered scans") {
+		// Filter leaving 1 partition with multiple row groups (> 1 standard vector per group): must fall back to
+		// byte-balanced split across Workers rather than assigning all files of p=1 to a single Worker.
+		create_hive("hfilt", "SELECT i, (i % 4)::INT AS p, i * 2 AS v FROM range(48000) r(i)", "p",
+		            "ROW_GROUP_SIZE 2048");
+		cluster.Compare("SELECT p, median(v) FROM hfilt WHERE p = 1 GROUP BY p");
+		// With 1 surviving partition of 12000 rows across 6 row groups, balanced split distributes across Workers,
+		// so median shuffles 12000 rows then gathers 1 group.
+		REQUIRE(tables.RowsSent("SELECT p, median(v) FROM hfilt WHERE p = 1 GROUP BY p") == vector<idx_t> {12000, 1});
+
+		// Filter leaving 2 partitions: exact results regardless of whether both hash to 2 distinct Workers or 1.
+		cluster.Compare("SELECT a.p, count(*), sum(a.v + b.v) FROM ha a JOIN hb b ON a.p = b.p AND a.i = b.i "
+		                "WHERE a.p IN (1, 2) AND b.p IN (1, 2) GROUP BY a.p");
+
+		// Fewer partitions than Workers (2 equal partitions on 3 Workers).
+		create_hive("htwo_a", "SELECT i, (i % 2)::INT AS p, i * 2 AS v FROM range(6000) r(i)", "p",
+		            "ROW_GROUP_SIZE 2048");
+		create_hive("htwo_b", "SELECT i, (i % 2)::INT AS p, i * 3 AS v FROM range(6000) r(i)", "p",
+		            "ROW_GROUP_SIZE 2048");
+		cluster.Compare("SELECT count(*), sum(a.v + b.v) FROM htwo_a a FULL JOIN htwo_b b ON a.p = b.p AND a.i = b.i");
+
+		// Heavy skew: partition 0 has ~92% of bytes, partitions 1..8 are tiny -> must fall back to byte-balanced split!
+		create_hive("hskew",
+		            "SELECT i, CASE WHEN i < 18000 THEN 0 ELSE 1 + (i % 8) END AS p, repeat('z', 30) AS pad, i AS v "
+		            "FROM range(19600) r(i)",
+		            "p", "ROW_GROUP_SIZE 2048");
+		const string q_skew = "SELECT p, median(v) FROM hskew GROUP BY p";
+		cluster.Compare(q_skew);
+		// Fallback to balanced split means median must shuffle all 19600 rows across Workers, then gather 9 groups.
+		REQUIRE(tables.RowsSent(q_skew) == vector<idx_t> {19600, 9});
+
+		// Order-dependent scan preserves exact order.
+		cluster.Compare("SELECT i, p, v FROM ha LIMIT 25", /*ordered=*/true);
+
+		// UNION ALL mixing Hive-partitioned and unpartitioned inputs must not mis-assume partition alignment.
+		cluster.Compare("SELECT p, median(v) FROM (SELECT p, v FROM ha UNION ALL SELECT p, v FROM unpart) GROUP BY p");
+	}
+}

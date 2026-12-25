@@ -12,11 +12,14 @@
 #include "duckdb/common/multi_file/table_function_multi_file.hpp"
 #include "duckdb/common/path.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/types/data_chunk.hpp"
 #include "duckdb/common/types/timestamp.hpp"
+#include "duckdb/common/vector_operations/vector_operations.hpp"
 #include "duckdb/execution/operator/scan/physical_table_scan.hpp"
 #include "duckdb/main/client_data.hpp"
 #include "duckdb/parallel/task_executor.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/storage/buffer_manager.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -28,6 +31,10 @@ namespace {
 
 // The part of its share by which a Worker may read more or less before a file is cut for it.
 constexpr double MAX_UNEVENNESS = 0.1;
+// Bounds for keeping partition-aligned file assignment balanced across Workers (relative to an equal share, and as a
+// fraction of total bytes so small clusters never assign almost all data to one Worker).
+constexpr double MAX_PARTITION_SKEW = 2.0;
+constexpr double MAX_PARTITION_SHARE = 0.75;
 
 bool IsLocalPath(const string &path) {
 	return !FileSystem::IsRemoteFile(path) && Path::FromString(path).IsLocal();
@@ -67,6 +74,29 @@ private:
 	const OpenFileInfo &file;
 	idx_t &count;
 };
+
+bool TryMakeHivePartitionColumn(ClientContext &context, const BoundTableFunction &function,
+                                const MultiFileBindData &bind_data, const ColumnIndex &col_index, idx_t out_col,
+                                const LogicalType &out_type, HivePartitionColumn &out) {
+	if (!col_index.HasPrimaryIndex() || col_index.HasChildren()) {
+		return false;
+	}
+	const column_t base_col = col_index.GetPrimaryIndex();
+	const auto &hive = bind_data.reader_bind.hive_partitioning_indexes;
+	const auto hp = std::find_if(hive.begin(), hive.end(),
+	                             [base_col](const HivePartitioningIndex &e) { return e.index == base_col; });
+	if (hp == hive.end()) {
+		return false;
+	}
+	const vector<column_t> partition_ids {base_col};
+	TableFunctionPartitionInput input(&bind_data, partition_ids);
+	if (function.get_partition_info(context, input) != TablePartitionInfo::SINGLE_VALUE_PARTITIONS ||
+	    bind_data.file_options.GetHiveLogicalType(hp->value) != out_type) {
+		return false;
+	}
+	out = {out_col, hp->value, out_type};
+	return true;
+}
 
 } // namespace
 
@@ -224,6 +254,181 @@ SplitScanFiles(vector<ScanFile> files, uint32_t worker_count, bool ordered,
 		lists.push_back(make_shared_ptr<SimpleMultiFileList>(std::move(part)));
 	}
 	return lists;
+}
+
+vector<HivePartitionColumn> FindHivePartitionColumns(ClientContext &context, const PhysicalTableScan &scan,
+                                                     const MultiFileBindData &bind_data) {
+	vector<HivePartitionColumn> result;
+	if (!scan.function.get_partition_info || bind_data.reader_bind.hive_partitioning_indexes.empty()) {
+		return result;
+	}
+	for (idx_t out_col = 0; out_col < scan.types.size(); out_col++) {
+		const idx_t col_pos = scan.projection_ids.empty() ? out_col : scan.projection_ids[out_col];
+		D_ASSERT(col_pos < scan.column_ids.size());
+		HivePartitionColumn col;
+		if (TryMakeHivePartitionColumn(context, scan.function, bind_data, scan.column_ids[col_pos], out_col,
+		                               scan.types[out_col], col)) {
+			result.push_back(std::move(col));
+		}
+	}
+	return result;
+}
+
+bool SplitScanFilesByPartition(ClientContext &context, const MultiFileBindData &bind_data,
+                               const vector<ScanFile> &files, const vector<HivePartitionColumn> &columns,
+                               uint32_t worker_count, vector<shared_ptr<MultiFileList>> &split,
+                               vector<uint64_t> &worker_bytes) {
+	D_ASSERT(!columns.empty() && worker_count > 0 && worker_bytes.size() == worker_count);
+	vector<vector<Value>> column_values(columns.size());
+	for (auto &vals : column_values) {
+		vals.reserve(files.size());
+	}
+	for (const auto &file : files) {
+		const auto parsed = HivePartitioning::Parse(file.file.path);
+		for (idx_t c = 0; c < columns.size(); c++) {
+			const auto entry = parsed.find(columns[c].key);
+			if (entry == parsed.end()) {
+				return false;
+			}
+			auto value = bind_data.file_options.GetHivePartitionValue(entry->second, columns[c].key, context);
+			if (value.type() != columns[c].type) {
+				return false;
+			}
+			column_values[c].push_back(std::move(value));
+		}
+	}
+
+	vector<LogicalType> types;
+	vector<bool> widened;
+	types.reserve(columns.size());
+	widened.reserve(columns.size());
+	for (const auto &col : columns) {
+		types.push_back(col.type);
+		widened.push_back(NeedsWidenedHash(col.type));
+	}
+
+	auto &allocator = BufferAllocator::Get(context);
+	DataChunk chunk;
+	chunk.Initialize(allocator, types);
+	DataChunk widened_chunk;
+	widened_chunk.Initialize(allocator, {LogicalType::BIGINT});
+	Vector hashes(LogicalType::HASH);
+
+	vector<vector<OpenFileInfo>> parts(worker_count);
+	for (idx_t offset = 0; offset < files.size(); offset += STANDARD_VECTOR_SIZE) {
+		const idx_t batch_size = MinValue<idx_t>(STANDARD_VECTOR_SIZE, files.size() - offset);
+		chunk.Reset();
+		for (idx_t c = 0; c < columns.size(); c++) {
+			for (idx_t row = 0; row < batch_size; row++) {
+				chunk.data[c].SetValue(row, column_values[c][offset + row]);
+			}
+		}
+		chunk.SetChildCardinality(batch_size);
+
+		for (idx_t c = 0; c < columns.size(); c++) {
+			if (widened[c]) {
+				widened_chunk.Reset();
+				VectorOperations::DefaultCast(chunk.data[c], widened_chunk.data[0], batch_size);
+			}
+			const auto &keys = widened[c] ? widened_chunk.data[0] : chunk.data[c];
+			if (c == 0) {
+				VectorOperations::Hash(keys, hashes, batch_size);
+			} else {
+				VectorOperations::CombineHash(hashes, keys, batch_size);
+			}
+		}
+		UnifiedVectorFormat format;
+		hashes.ToUnifiedFormat(format);
+		const auto hash_data = UnifiedVectorFormat::GetData<hash_t>(format);
+		for (idx_t row = 0; row < batch_size; row++) {
+			const idx_t worker = SelectPartitionConsumer(hash_data[format.sel->get_index(row)], worker_count);
+			parts[worker].push_back(files[offset + row].file);
+			worker_bytes[worker] += files[offset + row].size_bytes;
+		}
+	}
+
+	split.clear();
+	split.reserve(worker_count);
+	for (auto &part : parts) {
+		split.push_back(make_shared_ptr<SimpleMultiFileList>(std::move(part)));
+	}
+	return true;
+}
+
+bool IsPartitionSplitBalanced(const vector<uint64_t> &worker_bytes) {
+	idx_t active_workers = 0;
+	double total_bytes = 0;
+	double max_bytes = 0;
+	for (const auto bytes : worker_bytes) {
+		if (bytes > 0) {
+			active_workers++;
+			total_bytes += static_cast<double>(bytes);
+			max_bytes = MaxValue(max_bytes, static_cast<double>(bytes));
+		}
+	}
+	if (active_workers < 2 || total_bytes <= 0) {
+		return false;
+	}
+	const double share = total_bytes / static_cast<double>(worker_bytes.size());
+	const double limit = MinValue(MAX_PARTITION_SKEW * share, MAX_PARTITION_SHARE * total_bytes);
+	return max_bytes <= limit + 1e-9;
+}
+
+vector<vector<ColumnBinding>> FindBalancedLogicalPartitions(ClientContext &context, const LogicalGet &scan,
+                                                            uint32_t worker_count) {
+	vector<vector<ColumnBinding>> result;
+	if (worker_count < 2 || !scan.function.get_partition_info ||
+	    !TableFunctionMultiFileWrapper::CanSerializeBindData(scan.bind_data.get())) {
+		return result;
+	}
+	const auto &bind_data = scan.bind_data->Cast<MultiFileBindData>();
+	const auto &hive = bind_data.reader_bind.hive_partitioning_indexes;
+	if (hive.empty()) {
+		return result;
+	}
+	vector<ScanFile> files;
+	for (const auto &file : bind_data.file_list->GetAllFiles()) {
+		uint64_t size_bytes = UNKNOWN_FILE_BYTES;
+		if (file.extended_info) {
+			file.extended_info->TryGetOption("file_size", size_bytes);
+		}
+		files.push_back({file, MaxValue<uint64_t>(size_bytes, 1)});
+	}
+	if (files.size() < 2) {
+		return result;
+	}
+
+	vector<pair<ColumnBinding, HivePartitionColumn>> candidates;
+	const auto &column_ids = scan.GetColumnIds();
+	for (idx_t i = 0; i < column_ids.size(); i++) {
+		HivePartitionColumn col;
+		if (TryMakeHivePartitionColumn(context, scan.function, bind_data, column_ids[i], i,
+		                               scan.GetColumnType(column_ids[i]), col)) {
+			candidates.push_back({ColumnBinding(scan.table_index, ProjectionIndex(i)), std::move(col)});
+		}
+	}
+
+	const auto test_set = [&](const vector<pair<ColumnBinding, HivePartitionColumn>> &subset) {
+		vector<HivePartitionColumn> cols;
+		vector<ColumnBinding> bindings;
+		for (const auto &entry : subset) {
+			bindings.push_back(entry.first);
+			cols.push_back(entry.second);
+		}
+		vector<shared_ptr<MultiFileList>> split;
+		vector<uint64_t> worker_bytes(worker_count, 0);
+		if (SplitScanFilesByPartition(context, bind_data, files, cols, worker_count, split, worker_bytes) &&
+		    IsPartitionSplitBalanced(worker_bytes)) {
+			result.push_back(std::move(bindings));
+		}
+	};
+	for (const auto &candidate : candidates) {
+		test_set({candidate});
+	}
+	if (candidates.size() > 1) {
+		test_set(candidates);
+	}
+	return result;
 }
 
 void VerifyScanFiles(ClientContext &context, const MultiFileBindData &bind_data) {

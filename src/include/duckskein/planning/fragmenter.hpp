@@ -5,6 +5,7 @@
 #include "duckskein/planning/distributed_plan.hpp"
 #include "duckskein/planning/plan_changes.hpp"
 #include "duckskein/planning/plan_operators.hpp"
+#include "duckskein/planning/scan_files.hpp"
 
 namespace duckdb {
 class ClientContext;
@@ -27,6 +28,15 @@ enum class Distribution : uint8_t {
 	REPLICATED
 };
 
+// A Hive-partitioned file scan whose files can still be reassigned by a subset of its partition columns before a stage
+// is cut.
+struct DeferredPartitionScan {
+	reference<PhysicalTableScan> scan;
+	vector<ScanFile> files;
+	// Maps each current output column of the fragment to its Hive partition column on `scan`.
+	vector<pair<idx_t, HivePartitionColumn>> columns;
+};
+
 // A part of the plan that is in no stage yet.
 struct Fragment {
 	explicit Fragment(PhysicalOperator &root_p, Distribution distribution_p = Distribution::SINGLE)
@@ -38,6 +48,9 @@ struct Fragment {
 	// If PARTITIONED: the hash of these columns, in this order, selects the Worker that has a row. Empty if that is not
 	// known. Rows with NULL in one of them can be anywhere, see KeepNullKeysTogether.
 	vector<idx_t> hash_columns;
+	// Hive-partitioned file scans below `root` that have not been cut into a stage yet and can still switch from
+	// byte-balanced splitting to partition-aligned splitting.
+	vector<DeferredPartitionScan> deferred_scans;
 	// The exchanges that the fragment reads
 	vector<uint32_t> inputs;
 	// Why no Worker can run the fragment. Then it is SINGLE. Empty if a Worker can run it.
@@ -98,6 +111,18 @@ private:
 	// Moves the rows of the sides of a join, as few as possible, so that the Workers can join their shares of them.
 	// Returns false if one participant has to run the join.
 	bool CollocateJoinSides(const PhysicalOperator &join, Fragment &left, Fragment &right);
+
+	struct DeferredPlan {
+		vector<vector<shared_ptr<MultiFileList>>> splits;
+		vector<idx_t> hash_columns;
+	};
+	// Computes partition-aligned file splits for every deferred scan in `fragment` on `columns`. Returns true only when
+	// every scan covers all `columns` and the combined byte assignment stays balanced across Workers.
+	bool PlanDeferred(const Fragment &fragment, const vector<idx_t> &columns, DeferredPlan &plan_out) const;
+	// Applies a validated DeferredPlan to `scan_files` and marks `fragment` as hashed by `plan.hash_columns`.
+	void CommitDeferred(Fragment &fragment, DeferredPlan &deferred_plan);
+	// Commits `fragment` to a balanced subset of `columns` if all deferred scans cover it.
+	bool TryCommitDeferredSubset(Fragment &fragment, const vector<idx_t> &columns);
 
 	// Makes `fragment` a stage and returns the fragment that reads its rows. `exchange` says how they are sent. If it
 	// has no types, all columns are.

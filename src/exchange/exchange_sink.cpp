@@ -41,12 +41,6 @@ public:
 	idx_t next_consumer = 0;
 };
 
-// The hash tables of the consumer use the low and the high bits of the same hash. If the rows of a consumer agreed on
-// some of these bits, they would collide there.
-idx_t SelectConsumer(hash_t hash, idx_t consumer_count) {
-	return ((hash * 0x9E3779B97F4A7C15ULL) >> 32) % consumer_count;
-}
-
 } // namespace
 
 ExchangeSink::ExchangeSink(PreparedStatementData &statement, const Exchange &exchange,
@@ -54,8 +48,7 @@ ExchangeSink::ExchangeSink(PreparedStatementData &statement, const Exchange &exc
     : PhysicalResultCollector(*statement.physical_plan, statement), kind(exchange.kind),
       hash_columns(exchange.hash_columns), null_keys(exchange.null_keys), output(std::move(output_p)) {
 	for (const auto column : hash_columns) {
-		const auto &type = plan.types[column];
-		widened.push_back(type != LogicalType::BIGINT && HashAlike(type, LogicalType::BIGINT));
+		widened.push_back(NeedsWidenedHash(plan.types[column]));
 	}
 }
 
@@ -140,7 +133,7 @@ SinkResultType ExchangeSink::Sink(ExecutionContext &, DataChunk &chunk, Operator
 	for (idx_t row = 0; row < chunk.size(); row++) {
 		idx_t consumer;
 		if (!has_null_key(row)) {
-			consumer = SelectConsumer(hashes[format.sel->get_index(row)], counts.size());
+			consumer = SelectPartitionConsumer(hashes[format.sel->get_index(row)], counts.size());
 		} else if (null_keys == NullKeys::NOWHERE) {
 			continue;
 		} else {

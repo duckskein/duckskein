@@ -41,6 +41,10 @@ optional_idx GetSourceColumn(const Expression &expression);
 
 // Whether two columns with equal values go to the same consumer when their rows are repartitioned. See ExchangeSink.
 bool HashAlike(const LogicalType &left, const LogicalType &right);
+// Whether a column of `type` is cast to BIGINT before hashing so integer types of different widths hash alike.
+bool NeedsWidenedHash(const LogicalType &type);
+// Maps a DuckDB row hash to one of `consumer_count` consumers. Shared between ExchangeSink and partition-aligned scans.
+idx_t SelectPartitionConsumer(hash_t hash, idx_t consumer_count);
 // Whether every value of the integer type `from` exists in the integer type `to`
 bool IsNarrowerInteger(const LogicalType &from, const LogicalType &to);
 

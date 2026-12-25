@@ -22,6 +22,8 @@ struct StatementInfo {
 	column_binding_map_t<Column> columns;
 	// Tables, and everything made of rows that only the Coordinator can read.
 	unordered_set<TableIndex> on_coordinator;
+	// Balanced Hive partition key sets available at zero extra cost for each file-reading LogicalGet.
+	unordered_map<TableIndex, vector<vector<ColumnBinding>>> partition_keys;
 };
 
 // Join keys that must have equal values in the result have the same bit.
@@ -123,9 +125,31 @@ public:
 			result.candidates[0].node = make_uniq<DPJoinNode>(*plan.second);
 		}
 		for (const auto &entry : query_graph_manager.relation_manager.relation_mapping) {
+			auto &relation = query_graph_manager.set_manager.GetJoinRelation(entry.second);
+			auto &result = results.at(relation);
 			if (statement.on_coordinator.count(entry.first)) {
-				auto &relation = query_graph_manager.set_manager.GetJoinRelation(entry.second);
-				results.at(relation).candidates[0].placement.on_coordinator = true;
+				result.candidates[0].placement.on_coordinator = true;
+				continue;
+			}
+			const auto part_it = statement.partition_keys.find(entry.first);
+			if (part_it == statement.partition_keys.end()) {
+				continue;
+			}
+			for (const auto &bindings : part_it->second) {
+				KeySet bits = 0;
+				bool all_known = true;
+				for (const auto &binding : bindings) {
+					const auto bit_it = key_bits.find(binding);
+					if (bit_it == key_bits.end() || bit_it->second == 0) {
+						all_known = false;
+						break;
+					}
+					bits |= bit_it->second;
+				}
+				if (all_known && bits != 0) {
+					const auto &leaf = *result.candidates[0].node;
+					AddCandidate(result, leaf, Placement {false, bits}, Placement {}, Placement {});
+				}
 			}
 		}
 	}
@@ -363,8 +387,9 @@ private:
 
 class ClusterJoinOrderSearch : public JoinOrderSearch {
 public:
-	ClusterJoinOrderSearch(const LogicalOperator &plan, idx_t worker_count_p, double max_broadcast_bytes_p)
-	    : worker_count(worker_count_p), max_broadcast_bytes(max_broadcast_bytes_p) {
+	ClusterJoinOrderSearch(ClientContext &context_p, const LogicalOperator &plan, idx_t worker_count_p,
+	                       double max_broadcast_bytes_p)
+	    : context(context_p), worker_count(worker_count_p), max_broadcast_bytes(max_broadcast_bytes_p) {
 		ReadStatement(plan);
 	}
 
@@ -382,7 +407,12 @@ private:
 		case LogicalOperatorType::LOGICAL_GET:
 			on_coordinator = !ReadsFiles(op);
 			if (!on_coordinator) {
-				EstimateRowsByFileSize(op.Cast<LogicalGet>());
+				const auto &get = op.Cast<LogicalGet>();
+				EstimateRowsByFileSize(get);
+				auto parts = FindBalancedLogicalPartitions(context, get, NumericCast<uint32_t>(worker_count));
+				if (!parts.empty()) {
+					statement.partition_keys.emplace(get.table_index, std::move(parts));
+				}
 			}
 			break;
 		case LogicalOperatorType::LOGICAL_CTE_REF:
@@ -411,6 +441,7 @@ private:
 		return on_coordinator;
 	}
 
+	ClientContext &context;
 	const idx_t worker_count;
 	const double max_broadcast_bytes;
 	StatementInfo statement;
@@ -418,9 +449,9 @@ private:
 
 } // namespace
 
-unique_ptr<JoinOrderSearch> MakeJoinOrderSearch(const LogicalOperator &statement, idx_t worker_count,
-                                                double max_broadcast_bytes) {
-	return make_uniq<ClusterJoinOrderSearch>(statement, worker_count, max_broadcast_bytes);
+unique_ptr<JoinOrderSearch> MakeJoinOrderSearch(ClientContext &context, const LogicalOperator &statement,
+                                                idx_t worker_count, double max_broadcast_bytes) {
+	return make_uniq<ClusterJoinOrderSearch>(context, statement, worker_count, max_broadcast_bytes);
 }
 
 } // namespace duckskein

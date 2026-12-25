@@ -180,3 +180,31 @@ TEST_CASE("Workers get no copy of a large side if they can divide it (DSK-OPT-00
 		fixture.Cluster().Compare(query);
 	}
 }
+
+TEST_CASE("Join order search prefers co-located Hive-partitioned joins (DSK-OPT-038)", "[join_order]") {
+	TestTables fixture;
+	auto &coordinator = fixture.Cluster().Coordinator();
+	const auto write_hive = [&](const string &name, const string &select_sql) {
+		const auto root = fixture.Directory().Path(name);
+		Run(coordinator, "COPY (" + select_sql + ") TO '" + root + "' (FORMAT PARQUET, PARTITION_BY (k))");
+		Run(coordinator, "CREATE VIEW " + name + " AS SELECT * FROM read_parquet('" + root +
+		                     "/**/*.parquet', hive_partitioning = true)");
+	};
+	// `a` and `b` are Hive-partitioned on `k` (12 balanced partitions); `d` is unpartitioned on `m`.
+	// All three have 60000 rows and 1-to-1 join cardinality. Joining `a` and `b` first moves 0 rows for that join,
+	// whereas joining `a` and `d` first would shuffle both and lose `a`'s Hive partitioning on `k`.
+	write_hive("ha", "SELECT i, (i % 12)::BIGINT AS k, i AS m, i AS x, 'a' || i AS sa FROM range(60000) r(i)");
+	write_hive("hb", "SELECT i, (i % 12)::BIGINT AS k, i AS y, 'b' || i AS sb FROM range(60000) r(i)");
+	fixture.Create("d", 60000, "i AS m, i AS w, 'd' || i AS sd");
+	Run(coordinator, "SET memory_limit = '32MB'");
+
+	const string query = "SELECT sum(x + y + w), max(sa), max(sb), max(sd) FROM ha JOIN d USING (m) JOIN hb ON ha.k = "
+	                     "hb.k AND ha.i = hb.i";
+	fixture.Cluster().Compare(query);
+	const auto rows = fixture.RowsSent(query);
+	// Expected: (ha JOIN hb) has 0 shuffle; then (ha JOIN hb) and d are repartitioned on m (2x 60000), plus 3 partial
+	// aggs.
+	std::multiset<idx_t> sent(rows.begin(), rows.end());
+	REQUIRE(sent.count(60000) == 2);
+	REQUIRE(sent.size() == 3);
+}

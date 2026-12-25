@@ -3,8 +3,10 @@
 #include "duckdb/common/multi_file/multi_file_list.hpp"
 #include "duckdb/common/open_file_info.hpp"
 #include "duckdb/common/shared_ptr.hpp"
+#include "duckdb/common/types.hpp"
 #include "duckdb/common/typedefs.hpp"
 #include "duckdb/common/vector.hpp"
+#include "duckdb/planner/column_binding.hpp"
 
 #include <functional>
 
@@ -21,6 +23,13 @@ struct ScanFile {
 	OpenFileInfo file;
 	// A guess if the file system does not tell it, and never 0
 	uint64_t size_bytes;
+};
+
+// A Hive partition column on a multi-file scan where every file has a single constant value.
+struct HivePartitionColumn {
+	idx_t output_column;
+	string key;
+	LogicalType type;
 };
 
 static constexpr uint64_t UNKNOWN_FILE_BYTES = 1024ULL * 1024ULL;
@@ -48,6 +57,25 @@ vector<idx_t> CountRowGroups(ClientContext &context, const PhysicalTableScan &sc
 vector<shared_ptr<MultiFileList>>
 SplitScanFiles(vector<ScanFile> files, uint32_t worker_count, bool ordered,
                const std::function<vector<idx_t>(const vector<OpenFileInfo> &)> &count_row_groups);
+
+// Returns the output columns of `scan` whose value is a single Hive partition constant per file.
+vector<HivePartitionColumn> FindHivePartitionColumns(ClientContext &context, const PhysicalTableScan &scan,
+                                                     const MultiFileBindData &bind_data);
+
+// Assigns whole files of a Hive-partitioned scan to Workers using the same hash as ExchangeSink on `columns`,
+// accumulating bytes per Worker into `worker_bytes` (must already have size `worker_count`). Returns false if any file
+// lacks a partition key or its value cannot be converted to the column's type.
+bool SplitScanFilesByPartition(ClientContext &context, const MultiFileBindData &bind_data,
+                               const vector<ScanFile> &files, const vector<HivePartitionColumn> &columns,
+                               uint32_t worker_count, vector<shared_ptr<MultiFileList>> &split,
+                               vector<uint64_t> &worker_bytes);
+
+// Whether a partition-aligned byte assignment keeps work balanced across at least two Workers.
+bool IsPartitionSplitBalanced(const vector<uint64_t> &worker_bytes);
+
+// Returns balanced Hive partition key sets of a logical file scan as column bindings, for join-order search.
+vector<vector<ColumnBinding>> FindBalancedLogicalPartitions(ClientContext &context, const LogicalGet &scan,
+                                                            uint32_t worker_count);
 
 // Fails with SNAPSHOT_INVALID if a local file on this worker is not the one that the coordinator planned with. Remote
 // files need no check here: their entity tag travels with the plan, and the file system compares it when it reads.

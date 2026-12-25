@@ -265,7 +265,7 @@ unique_ptr<JoinOrderSearch> SearchJoinOrder(OptimizerExtensionInput &input, cons
 	    placement.workers.size() < 2) {
 		return nullptr;
 	}
-	return MakeJoinOrderSearch(plan, placement.workers.size(), MaxBroadcastBytes(input.context));
+	return MakeJoinOrderSearch(input.context, plan, placement.workers.size(), MaxBroadcastBytes(input.context));
 }
 
 void PlaceStatement(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
