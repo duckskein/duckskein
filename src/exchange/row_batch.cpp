@@ -12,13 +12,27 @@ constexpr idx_t MAX_BYTES = 1024ULL * 1024ULL;
 // How many rows with such values are appended before the size is checked
 constexpr idx_t ROWS_PER_CHECK = 256;
 
-// Every thread has a batch for every consumer. So a table with hundreds of columns gets batches with fewer rows.
+// The bytes that a chunk allocates for each row
+idx_t GetRowBytes(const LogicalType &type) {
+	idx_t bytes = GetTypeIdSize(type.InternalType());
+	if (type.InternalType() == PhysicalType::ARRAY) {
+		bytes = ArrayType::GetSize(type) * GetRowBytes(ArrayType::GetChildType(type));
+	} else if (type.InternalType() == PhysicalType::STRUCT) {
+		for (const auto &child : StructType::GetChildTypes(type)) {
+			bytes += GetRowBytes(child.second);
+		}
+	}
+	return bytes;
+}
+
+// Every thread has a batch for every consumer. So a table with hundreds of columns or with long arrays gets batches
+// with fewer rows.
 idx_t GetCapacity(const vector<LogicalType> &types) {
 	constexpr idx_t MAX_EMPTY_BYTES = 256ULL * 1024ULL;
 	constexpr idx_t MIN_ROWS = 128;
 	idx_t row_bytes = 1;
 	for (const auto &type : types) {
-		row_bytes += GetTypeIdSize(type.InternalType());
+		row_bytes += GetRowBytes(type);
 	}
 	return MinValue<idx_t>(MaxValue(MAX_EMPTY_BYTES / row_bytes, MIN_ROWS), STANDARD_VECTOR_SIZE);
 }
