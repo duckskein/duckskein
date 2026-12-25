@@ -29,7 +29,7 @@ Core architectural pillars that differentiate DuckSkein from SQL-rewriting/objec
 
 ## 3. Repository Layout & Dependency Management
 
-- `third_party/duckdb`: Submodule tracking fork branch `duckskein/core-v2.0.1-slim` (upstream tag `v2.0.1` at `8d78114e90a53823803660bf821f6073ac87da8c` plus one commit for each of the three Core seams, in `scripts/core_seams.txt` order). Relative URL `../duckdb`.
+- `third_party/duckdb`: Submodule tracking fork branch `duckskein/core-v2.0.1-slim` (upstream tag `v2.0.1` at `8d78114e90a53823803660bf821f6073ac87da8c` plus one commit for each of the four Core seams, in `scripts/core_seams.txt` order). Relative URL `../duckdb`.
 - `third_party/duckdb-python`: Upstream `duckdb-python` pinned to tag `v2.0.1`.
 - `third_party/extension-ci-tools`: Upstream DuckDB extension build tooling on `v2.0-cyanoptera`.
 - `patches/core/UPSTREAM_BASE`: Records `<upstream_sha> <upstream_ref>` (currently `v2.0.1`).

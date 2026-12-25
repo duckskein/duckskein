@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: yuanyuanli615-ctrl <yuanyuanli615-ctrl@users.noreply.github.com>
 Date: Tue, 22 Dec 2026 14:26:57 +0000
-Subject: [PATCH 1/3] Add a native physical plan codec
+Subject: [PATCH 1/4] Add a native physical plan codec
 
 PhysicalPlanCodec encodes the operators of a physical plan and restores
 them in a process with the same build, without binding, optimizing or
@@ -28,7 +28,7 @@ plan that the codec supports. The config verify_physical_plan_codec.json
 runs the SQL tests with it.
 
 Seam: NATIVE_PHYSICAL_PLAN_CODEC
-Seam-Tests: DSK-IR-001 to DSK-IR-014, DSK-COVERAGE-009, DSK-OPT-018
+Seam-Tests: DSK-IR-001, DSK-IR-004, DSK-IR-005, DSK-IR-006, DSK-IR-007, DSK-IR-008, DSK-IR-009, DSK-IR-011, DSK-IR-012, DSK-IR-013, DSK-IR-014, DSK-OPT-018
 Seam-Upstream: none
 Seam-Removal: upstream provides an equivalent physical plan codec
 
@@ -259,7 +259,7 @@ index c1298e6cbb8..39b6c9c18ff 100644
  }
  
 diff --git a/src/common/serializer/binary_deserializer.cpp b/src/common/serializer/binary_deserializer.cpp
-index 3312a4b802a..ff787674846 100644
+index 3312a4b802a..574e08ed2d9 100644
 --- a/src/common/serializer/binary_deserializer.cpp
 +++ b/src/common/serializer/binary_deserializer.cpp
 @@ -29,7 +29,7 @@ void BinaryDeserializer::OnOptionalPropertyEnd(bool present) {
@@ -280,34 +280,14 @@ index 3312a4b802a..ff787674846 100644
  }
  
  idx_t BinaryDeserializer::OnListBegin() {
-@@ -118,9 +118,24 @@ string BinaryDeserializer::ReadString() {
+@@ -118,6 +118,7 @@ string BinaryDeserializer::ReadString() {
  	if (len == 0) {
  		return string();
  	}
--	auto buffer = make_unsafe_uniq_array_uninitialized<data_t>(len);
--	ReadData(buffer.get(), len);
--	return string(const_char_ptr_cast(buffer.get()), len);
 +	CheckRemainingBytes(len);
-+	constexpr uint32_t CHUNK_SIZE = 65536;
-+	if (len <= CHUNK_SIZE) {
-+		auto buffer = make_unsafe_uniq_array_uninitialized<data_t>(len);
-+		ReadData(buffer.get(), len);
-+		return string(const_char_ptr_cast(buffer.get()), len);
-+	}
-+	// Read large strings in bounded chunks so streams without a known length do not pre-allocate on malformed sizes.
-+	string result;
-+	data_t chunk[CHUNK_SIZE];
-+	uint32_t remaining = len;
-+	while (remaining > 0) {
-+		const auto step = MinValue<uint32_t>(remaining, CHUNK_SIZE);
-+		ReadData(chunk, step);
-+		result.append(const_char_ptr_cast(chunk), step);
-+		remaining -= step;
-+	}
-+	return result;
- }
- 
- hugeint_t BinaryDeserializer::ReadHugeInt() {
+ 	auto buffer = make_unsafe_uniq_array_uninitialized<data_t>(len);
+ 	ReadData(buffer.get(), len);
+ 	return string(const_char_ptr_cast(buffer.get()), len);
 diff --git a/src/common/settings.json b/src/common/settings.json
 index ee353c6245a..3178eac914b 100644
 --- a/src/common/settings.json
@@ -709,10 +689,10 @@ index 26426f4edd9..baf9e186033 100644
                                       JoinType join_type, idx_t estimated_cardinality,
 diff --git a/src/execution/physical_plan_codec.cpp b/src/execution/physical_plan_codec.cpp
 new file mode 100644
-index 00000000000..2473f3319b5
+index 00000000000..4ce4595b374
 --- /dev/null
 +++ b/src/execution/physical_plan_codec.cpp
-@@ -0,0 +1,1282 @@
+@@ -0,0 +1,1312 @@
 +#include "duckdb/execution/physical_plan_codec.hpp"
 +
 +#include "duckdb/catalog/catalog_entry/copy_function_catalog_entry.hpp"
@@ -860,6 +840,22 @@ index 00000000000..2473f3319b5
 +		object.Set<const LogicalType &>(type);
 +		result = object.ReadProperty<BaseStatistics>(102, "stats").ToUnique();
 +		object.Unset<LogicalType>();
++	});
++	return result;
++}
++
++void SerializeStatisticsList(Serializer &serializer, field_id_t field_id, const char *tag,
++                             const vector<unique_ptr<BaseStatistics>> &stats) {
++	serializer.WriteList(field_id, tag, stats.size(), [&](Serializer::List &list, idx_t i) {
++		list.WriteObject([&](Serializer &object) { SerializeStatistics(object, 100, "stats", stats[i]); });
++	});
++}
++
++vector<unique_ptr<BaseStatistics>> DeserializeStatisticsList(Deserializer &deserializer, field_id_t field_id,
++                                                             const char *tag) {
++	vector<unique_ptr<BaseStatistics>> result;
++	deserializer.ReadList(field_id, tag, [&](Deserializer::List &list, idx_t) {
++		list.ReadObject([&](Deserializer &object) { result.push_back(DeserializeStatistics(object, 100, "stats")); });
 +	});
 +	return result;
 +}
@@ -1500,6 +1496,12 @@ index 00000000000..2473f3319b5
 +	serializer.WriteProperty(200, "select_list", window.select_list);
 +	serializer.WriteObject(201, "partition_info",
 +	                       [&](Serializer &object) { SerializePartitionInfo(object, window.partition_info); });
++	serializer.WriteList(202, "partitions_stats", window.select_list.size(), [&](Serializer::List &list, idx_t i) {
++		list.WriteObject([&](Serializer &object) {
++			SerializeStatisticsList(object, 100, "stats",
++			                        window.select_list[i]->Cast<BoundWindowExpression>().PartitionsStats());
++		});
++	});
 +}
 +
 +PhysicalOperator &DeserializeWindow(Deserializer &deserializer, OperatorFields &op, PhysicalPlan &plan) {
@@ -1507,6 +1509,20 @@ index 00000000000..2473f3319b5
 +	OperatorPartitionInfo partition_info;
 +	deserializer.ReadObject(201, "partition_info",
 +	                        [&](Deserializer &object) { partition_info = DeserializePartitionInfo(object); });
++	deserializer.ReadList(202, "partitions_stats", [&](Deserializer::List &list, idx_t i) {
++		if (i >= select_list.size()) {
++			throw SerializationException("Physical plan codec: window %llu does not exist", i);
++		}
++		auto &window = select_list[i]->Cast<BoundWindowExpression>();
++		list.ReadObject([&](Deserializer &object) {
++			window.PartitionsStatsMutable() = DeserializeStatisticsList(object, 100, "stats");
++		});
++		// there are more if the optimizer has propagated the statistics several times, of which the first ones count
++		if (!window.PartitionsStats().empty() && window.PartitionsStats().size() < window.Partitions().size()) {
++			throw SerializationException("Physical plan codec: statistics of %llu of %llu partition keys",
++			                             window.PartitionsStats().size(), window.Partitions().size());
++		}
++	});
 +	auto &window = plan.Make<PhysicalWindow>(std::move(op.types), std::move(select_list), op.estimated_cardinality,
 +	                                         partition_info.partition_columns)
 +	                   .Cast<PhysicalWindow>();
@@ -1576,10 +1592,7 @@ index 00000000000..2473f3319b5
 +	serializer.WriteProperty(221, "write_partition_columns", copy.write_partition_columns);
 +	serializer.WriteProperty(222, "hive_file_pattern", copy.hive_file_pattern);
 +	serializer.WriteProperty(223, "partition_path_expression", copy.partition_path_expression);
-+	serializer.WriteList(224, "partition_stats", copy.partition_stats.size(), [&](Serializer::List &list, idx_t i) {
-+		list.WriteObject(
-+		    [&](Serializer &object) { SerializeStatistics(object, 100, "stats", copy.partition_stats[i]); });
-+	});
++	SerializeStatisticsList(serializer, 224, "partition_stats", copy.partition_stats);
 +	SerializeOrders(serializer, 225, "order_columns", copy.order_columns);
 +}
 +
@@ -1621,10 +1634,7 @@ index 00000000000..2473f3319b5
 +	copy.hive_file_pattern = deserializer.ReadProperty<bool>(222, "hive_file_pattern");
 +	copy.partition_path_expression =
 +	    deserializer.ReadProperty<unique_ptr<Expression>>(223, "partition_path_expression");
-+	deserializer.ReadList(224, "partition_stats", [&](Deserializer::List &list, idx_t) {
-+		list.ReadObject(
-+		    [&](Deserializer &object) { copy.partition_stats.push_back(DeserializeStatistics(object, 100, "stats")); });
-+	});
++	copy.partition_stats = DeserializeStatisticsList(deserializer, 224, "partition_stats");
 +	copy.order_columns = DeserializeOrders(deserializer, 225, "order_columns");
 +	return copy;
 +}
@@ -2057,6 +2067,34 @@ index 0706b6faa63..87904b7420d 100644
  void FunctionBinder::BindSortedAggregate(ClientContext &context, BoundAggregateExpression &expr,
                                           const vector<unique_ptr<Expression>> &groups,
                                           optional_ptr<vector<GroupingSet>> grouping_sets) {
+diff --git a/src/function/scalar/operator/arithmetic.cpp b/src/function/scalar/operator/arithmetic.cpp
+index 53bc2149c53..6a6a0f3d9d1 100644
+--- a/src/function/scalar/operator/arithmetic.cpp
++++ b/src/function/scalar/operator/arithmetic.cpp
+@@ -1500,6 +1500,23 @@ unique_ptr<BaseStatistics> PropagateIntegerDivideStats(ClientContext &context, F
+ }
+ 
+ } // namespace
++
++void IntegerArithmetic::RemoveChecks(BoundScalarFunction &function) {
++	const auto statistics = function.GetStatisticsCallback();
++	const auto type = function.GetReturnType().InternalType();
++	if (statistics == PropagateNumericStats<TryAddOperator, AddPropagateStatistics, AddOperator>) {
++		function.SetFunctionCallback(GetScalarIntegerFunction<AddOperator>(type));
++	} else if (statistics ==
++	           PropagateNumericStats<TrySubtractOperator, SubtractPropagateStatistics, SubtractOperator>) {
++		function.SetFunctionCallback(GetScalarIntegerFunction<SubtractOperator>(type));
++	} else if (statistics ==
++	           PropagateNumericStats<TryMultiplyOperator, MultiplyPropagateStatistics, MultiplyOperator>) {
++		function.SetFunctionCallback(GetScalarIntegerFunction<MultiplyOperator>(type));
++	} else if (statistics == PropagateIntegerDivideStats) {
++		function.SetFunctionCallback(GetScalarIntegerFunction<DivideOperator>(type));
++	}
++}
++
+ ScalarFunctionSet OperatorFloatDivideFun::GetFunctions() {
+ 	ScalarFunctionSet fp_divide("/");
+ 	fp_divide.AddFunction(ScalarFunction({LogicalType::FLOAT, LogicalType::FLOAT}, LogicalType::FLOAT, nullptr,
 diff --git a/src/include/duckdb/common/multi_file/table_function_multi_file.hpp b/src/include/duckdb/common/multi_file/table_function_multi_file.hpp
 index cd6f21ef710..0a229cd5f4d 100644
 --- a/src/include/duckdb/common/multi_file/table_function_multi_file.hpp
@@ -2113,18 +2151,10 @@ index cd6f21ef710..0a229cd5f4d 100644
  	//! scan over several files have not been opened at this point, so their row groups are unknown
  	static vector<PartitionStatistics> GetPartitionStats(ClientContext &context, GetPartitionStatsInput &input);
 diff --git a/src/include/duckdb/common/serializer/binary_deserializer.hpp b/src/include/duckdb/common/serializer/binary_deserializer.hpp
-index 7c2c2b59491..fadb071c89d 100644
+index 7c2c2b59491..107c3769746 100644
 --- a/src/include/duckdb/common/serializer/binary_deserializer.hpp
 +++ b/src/include/duckdb/common/serializer/binary_deserializer.hpp
-@@ -8,6 +8,7 @@
- 
- #pragma once
- 
-+#include "duckdb/common/limits.hpp"
- #include "duckdb/common/serializer/deserializer.hpp"
- #include "duckdb/common/serializer/encoding_util.hpp"
- #include "duckdb/common/serializer/read_stream.hpp"
-@@ -57,9 +58,16 @@ public:
+@@ -57,9 +57,16 @@ public:
  		return stream;
  	}
  
@@ -2536,7 +2566,7 @@ index 6bc03ded8c3..78c907ef471 100644
  	BindWindowFunction(shared_ptr<const WindowFunction> function, vector<unique_ptr<Expression>> children,
  	                   vector<pair<Identifier, unique_ptr<Expression>>> keyword_args, vector<LogicalType> &order_types,
 diff --git a/src/include/duckdb/function/function_serialization.hpp b/src/include/duckdb/function/function_serialization.hpp
-index b2593883d50..18c500b8863 100644
+index b2593883d50..7efba89061c 100644
 --- a/src/include/duckdb/function/function_serialization.hpp
 +++ b/src/include/duckdb/function/function_serialization.hpp
 @@ -17,6 +17,20 @@
@@ -2609,11 +2639,14 @@ index b2593883d50..18c500b8863 100644
  				// Split children into positional and keyword args expression
  				vector<pair<Identifier, unique_ptr<Expression>>> keyword_args;
  				if (!named_arguments.empty()) {
-@@ -471,12 +516,28 @@ public:
+@@ -470,13 +515,30 @@ public:
+ 				// Resolve function
  				auto [bound_function, bound_data] = binder.ResolveFunction(function, children, keyword_args);
  
- 				if (TypeRequiresAssignment(bound_function.GetReturnType())) {
+-				if (TypeRequiresAssignment(bound_function.GetReturnType())) {
 -					bound_function.SetReturnType(std::move(return_type));
++				const auto bound_type = bound_function.GetReturnType();
++				if (TypeRequiresAssignment(bound_type)) {
 +					bound_function.SetReturnType(return_type);
 +				}
 +				if (IsStrict(deserializer)) {
@@ -2621,7 +2654,7 @@ index b2593883d50..18c500b8863 100644
 +						return left->GetReturnType() == right->GetReturnType();
 +					};
 +					// the caller wires the export of its state onto an aggregate, which changes the return type
-+					if ((!return_type.IsAggregateState() && bound_function.GetReturnType() != return_type) ||
++					if ((!return_type.IsAggregateState() && bound_type != return_type) ||
 +					    !std::equal(children.begin(), children.end(), original_children.begin(),
 +					                original_children.end(), same_type)) {
 +						throw NotImplementedException("the types of its arguments or of its result have changed");
@@ -2639,6 +2672,21 @@ index b2593883d50..18c500b8863 100644
  				throw SerializationException("Error during bind of function in deserialization: %s",
  				                             inner_error.RawMessage());
  			}
+diff --git a/src/include/duckdb/function/scalar/operators.hpp b/src/include/duckdb/function/scalar/operators.hpp
+index f23c5c3bc06..23b7abd16fc 100644
+--- a/src/include/duckdb/function/scalar/operators.hpp
++++ b/src/include/duckdb/function/scalar/operators.hpp
+@@ -24,4 +24,10 @@ struct SubtractFunction {
+ 	static ScalarFunction GetFunction(const LogicalType &left_type, const LogicalType &right_type);
+ };
+ 
++struct IntegerArithmetic {
++	//! Lets +, -, * and // of integers run without checks, for arguments that are known to cause no error. Does not
++	//! change any other function
++	static void RemoveChecks(BoundScalarFunction &function);
++};
++
+ } // namespace duckdb
 diff --git a/src/include/duckdb/main/settings.hpp b/src/include/duckdb/main/settings.hpp
 index 4c640cf3b7e..eced955154a 100644
 --- a/src/include/duckdb/main/settings.hpp
@@ -3042,6 +3090,40 @@ index 07437da74b3..409c6dad8ee 100644
  		// return type mismatch - push a cast
  		auto &context = deserializer.Get<ClientContext &>();
  		return BoundCastExpression::AddCastToType(context, std::move(result), return_type);
+diff --git a/src/planner/expression/bound_function_expression.cpp b/src/planner/expression/bound_function_expression.cpp
+index 0e4e9cdcc84..616a363bd11 100644
+--- a/src/planner/expression/bound_function_expression.cpp
++++ b/src/planner/expression/bound_function_expression.cpp
+@@ -4,6 +4,7 @@
+ #include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
+ #include "duckdb/common/types/hash.hpp"
+ #include "duckdb/function/function_serialization.hpp"
++#include "duckdb/function/scalar/operators.hpp"
+ #include "duckdb/common/serializer/serializer.hpp"
+ #include "duckdb/common/serializer/deserializer.hpp"
+ #include "duckdb/function/lambda_functions.hpp"
+@@ -179,6 +180,9 @@ void BoundFunctionExpression::Serialize(Serializer &serializer) const {
+ 	serializer.WriteProperty(201, "children", children);
+ 	FunctionSerializer::Serialize(serializer, function, bind_info.get());
+ 	serializer.WriteProperty(202, "is_operator", is_operator);
++	if (FunctionSerializer::IsStrict(serializer)) {
++		serializer.WriteProperty(203, "cannot_error", function.GetErrorMode() == FunctionErrors::CANNOT_ERROR);
++	}
+ }
+ 
+ namespace {
+@@ -217,6 +221,11 @@ unique_ptr<Expression> BoundFunctionExpression::Deserialize(Deserializer &deseri
+ 	    deserializer, CatalogType::SCALAR_FUNCTION_ENTRY, children, return_type);
+ 
+ 	auto is_operator = deserializer.ReadProperty<bool>(202, "is_operator");
++	if (FunctionSerializer::IsStrict(deserializer) && deserializer.ReadProperty<bool>(203, "cannot_error")) {
++		// the optimizer knows this from the statistics of the arguments, which binding the function again does not have
++		entry.first.SetErrorMode(FunctionErrors::CANNOT_ERROR);
++		IntegerArithmetic::RemoveChecks(entry.first);
++	}
+ 
+ 	RestoreErasedLambdaChild(entry.first, entry.second.get(), children);
+ 
 diff --git a/src/planner/expression/bound_window_expression.cpp b/src/planner/expression/bound_window_expression.cpp
 index 1771cc97711..b327e970adc 100644
 --- a/src/planner/expression/bound_window_expression.cpp
@@ -3294,10 +3376,10 @@ index 777a56fe732..471ad0e93c3 100644
      test_appender_api.cpp
 diff --git a/test/api/test_physical_plan_codec.cpp b/test/api/test_physical_plan_codec.cpp
 new file mode 100644
-index 00000000000..dc38025efbf
+index 00000000000..a68d63d166f
 --- /dev/null
 +++ b/test/api/test_physical_plan_codec.cpp
-@@ -0,0 +1,757 @@
+@@ -0,0 +1,826 @@
 +#include "catch.hpp"
 +#include "test_helpers.hpp"
 +
@@ -3305,6 +3387,7 @@ index 00000000000..dc38025efbf
 +#include "duckdb/common/serializer/binary_serializer.hpp"
 +#include "duckdb/common/serializer/memory_stream.hpp"
 +#include "duckdb/execution/operator/aggregate/physical_perfecthash_aggregate.hpp"
++#include "duckdb/execution/operator/aggregate/physical_window.hpp"
 +#include "duckdb/execution/operator/join/physical_hash_join.hpp"
 +#include "duckdb/execution/operator/order/physical_top_n.hpp"
 +#include "duckdb/execution/operator/projection/physical_projection.hpp"
@@ -3312,10 +3395,13 @@ index 00000000000..dc38025efbf
 +#include "duckdb/execution/operator/scan/physical_table_scan.hpp"
 +#include "duckdb/execution/physical_plan_codec.hpp"
 +#include "duckdb/execution/physical_plan_generator.hpp"
++#include "duckdb/main/client_config.hpp"
 +#include "duckdb/main/client_context.hpp"
++#include "duckdb/main/extension/extension_loader.hpp"
 +#include "duckdb/optimizer/optimizer.hpp"
 +#include "duckdb/parser/parser.hpp"
 +#include "duckdb/planner/expression/bound_function_expression.hpp"
++#include "duckdb/planner/expression/bound_window_expression.hpp"
 +#include "duckdb/planner/expression_iterator.hpp"
 +#include "duckdb/planner/filter/expression_filter.hpp"
 +#include "duckdb/planner/filter/table_filter_functions.hpp"
@@ -3416,6 +3502,15 @@ index 00000000000..dc38025efbf
 +	REQUIRE_NO_FAIL(*actual);
 +	REQUIRE(SortedRows(*actual) == SortedRows(*expected));
 +	return types;
++}
++
++//! The function returns the type of the variable "type", if there is one
++unique_ptr<FunctionData> BindTypeOfVariable(BindScalarFunctionInput &input) {
++	Value value;
++	if (ClientConfig::GetConfig(input.GetClientContext()).GetUserVariable(Identifier("type"), value)) {
++		input.GetBoundFunction().SetReturnType(value.type());
++	}
++	return nullptr;
 +}
 +
 +void RequireNotImplemented(Connection &con, const string &query, const string &message) {
@@ -3711,6 +3806,53 @@ index 00000000000..dc38025efbf
 +	}
 +}
 +
++TEST_CASE("Test that the physical plan codec restores what the statistics have shown", "[api][physical_plan_codec]") {
++	DuckDB db(nullptr);
++	Connection con(db);
++	REQUIRE_NO_FAIL(con.Query("CREATE TABLE t AS SELECT i AS a, i::UTINYINT AS b, 9223372036854775707 + i AS large "
++	                          "FROM range(100) r(i)"));
++
++	con.context->RunFunctionInTransaction([&]() {
++		using callback_t = void (*)(DataChunk &, ExpressionState &, Vector &);
++		auto plan = PlanQuery(*con.context, "SELECT a + 1, a - b, a * 2, b + b, large + 101, a / 0.5::DOUBLE FROM t");
++		auto restored = Decode(*con.context, Encode(*con.context, plan->Root()));
++		auto expected = SelectedFunctions(*plan);
++		auto actual = SelectedFunctions(*restored);
++		REQUIRE(actual.size() == expected.size());
++		for (idx_t i = 0; i < expected.size(); i++) {
++			INFO(expected[i].get().ToString());
++			// only the sum of large values can leave the range of its type
++			REQUIRE((expected[i].get().Function().GetErrorMode() == FunctionErrors::CANNOT_ERROR) == (i != 4));
++			REQUIRE(actual[i].get().Function().GetProperties() == expected[i].get().Function().GetProperties());
++			auto expected_callback = expected[i].get().Function().GetFunctionCallback();
++			auto actual_callback = actual[i].get().Function().GetFunctionCallback();
++			REQUIRE(*actual_callback.target<callback_t>() == *expected_callback.target<callback_t>());
++		}
++
++		plan = PlanQuery(*con.context, "SELECT sum(a) OVER (PARTITION BY b, a + 1 ORDER BY a) FROM t");
++		restored = Decode(*con.context, Encode(*con.context, plan->Root()));
++		auto &window =
++		    FindOperators<PhysicalWindow>(plan->Root())[0].get().select_list[0]->Cast<BoundWindowExpression>();
++		auto &restored_window =
++		    FindOperators<PhysicalWindow>(restored->Root())[0].get().select_list[0]->Cast<BoundWindowExpression>();
++		REQUIRE(window.PartitionsStats().size() == 2);
++		REQUIRE(restored_window.PartitionsStats().size() == 2);
++		for (idx_t i = 0; i < 2; i++) {
++			REQUIRE(window.PartitionsStats()[i]);
++			REQUIRE(restored_window.PartitionsStats()[i]);
++			REQUIRE(restored_window.PartitionsStats()[i]->ToString() == window.PartitionsStats()[i]->ToString());
++		}
++	});
++	RequireRestore(con, "SELECT a + 1, a - b, a * 2, b + b FROM t");
++	RequireRestore(con, "SELECT sum(a) OVER (PARTITION BY b ORDER BY a), sum(a) OVER (PARTITION BY a) FROM t");
++	// the optimizer propagates the statistics of this window twice
++	RequireRestore(con,
++	               "SELECT a, lag(a) OVER (PARTITION BY b ORDER BY a) AS previous FROM t QUALIFY a - previous <> 2");
++
++	REQUIRE_NO_FAIL(con.Query("SET debug_verify_physical_plan_codec = true"));
++	REQUIRE_THAT(con.Query("SELECT large + 102 FROM t")->GetError(), Catch::Contains("Overflow in addition"));
++}
++
 +TEST_CASE("Test that the physical plan codec keeps shared filters shared", "[api][physical_plan_codec]") {
 +	DuckDB db(nullptr);
 +	Connection con(db);
@@ -3845,12 +3987,21 @@ index 00000000000..dc38025efbf
 +	DuckDB db(nullptr);
 +	Connection con(db);
 +	REQUIRE_NO_FAIL(con.Query("CREATE TABLE t AS SELECT 15::DECIMAL(4, 0) AS d"));
++	REQUIRE_NO_FAIL(con.Query("SET VARIABLE type = 42::DECIMAL(4, 0)"));
++	ExtensionLoader(*db.instance, "test")
++	    .RegisterFunction(ScalarFunction("type_of_variable", {LogicalType::DECIMAL(4, 0)}, LogicalType::ANY,
++	                                     ScalarFunction::NopFunction, BindTypeOfVariable));
 +	con.context->RunFunctionInTransaction([&]() {
 +		auto plan = PlanQuery(*con.context, "SELECT len(l) FROM (VALUES ([1, 2]), ([3])) v(l)");
 +		// as if the function had another return type where the plan was created
 +		SelectedFunctions(*plan)[0].get().SetReturnType(LogicalType::VARCHAR);
 +		const auto bytes = Encode(*con.context, plan->Root());
 +		REQUIRE_THROWS_AS(Decode(*con.context, bytes), NotImplementedException);
++		// as if the function knew the type of its result only where the plan was created
++		plan = PlanQuery(*con.context, "SELECT type_of_variable(d) FROM t");
++		const auto variable = Encode(*con.context, plan->Root());
++		ClientConfig::GetConfig(*con.context).ResetUserVariable("type");
++		REQUIRE_THROWS_AS(Decode(*con.context, variable), NotImplementedException);
 +		// binding a decimal rounding to tens again would widen the argument again
 +		plan = PlanQuery(*con.context, "SELECT round(d, -1) FROM t");
 +		const auto rounding = Encode(*con.context, plan->Root());

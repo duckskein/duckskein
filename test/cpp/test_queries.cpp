@@ -545,6 +545,30 @@ TEST_CASE("All types of statements and files give what they give locally (DSK-CO
 	}
 }
 
+TEST_CASE("The states of an aggregate can be larger than the memory of the Workers (DSK-OPT-031)", "[queries]") {
+	TestCluster cluster(3);
+	auto &connection = cluster.Coordinator();
+	TestDirectory directory;
+	for (idx_t file = 0; file < 3; file++) {
+		// 200000 groups with strings of 800 bytes are 160 MB of states. Each Worker gets a third of them three times.
+		Run(connection,
+		    StringUtil::Format("COPY (SELECT range AS i, repeat(md5(range::VARCHAR), 25) AS s, %llu AS file "
+		                       "FROM range(200000)) TO '%s' (ROW_GROUP_SIZE 10000)",
+		                       file, directory.Path(StringUtil::Format("%llu.parquet", file))));
+	}
+	for (idx_t node = 0; node < 3; node++) {
+		Connection client(cluster.Instance(node));
+		Run(client, "SET temp_directory = '" + directory.Path(StringUtil::Format("temp%llu", node)) + "'");
+		Run(client, "SET memory_limit = '120MB'");
+	}
+	for (const string aggregate : {"max(s)", "any_value(s)", "arg_max(s, file)"}) {
+		const auto result = cluster.RunDistributed(
+		    "SELECT count(*), count(*) FILTER (s = repeat(md5(i::VARCHAR), 25)) FROM (SELECT i, " + aggregate +
+		    " AS s FROM '" + directory.Path("*.parquet") + "' GROUP BY i)");
+		REQUIRE(Rows(*result) == vector<string> {"200000 | 200000"});
+	}
+}
+
 TEST_CASE("Prepared statements run on the Workers each time (DSK-DIFF-003)", "[queries]") {
 	QueryFixture fixture;
 	auto &connection = fixture.cluster.Coordinator();

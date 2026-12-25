@@ -1,0 +1,167 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yuanyuanli615-ctrl <yuanyuanli615-ctrl@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 13:42:16 +0000
+Subject: [PATCH 4/4] Let combined aggregate states spill to disk
+
+combine_aggr merges aggregate states that were exported before. A hash
+aggregate can write its states to disk if it knows their layout, which
+combine_aggr did not tell. So all of its groups had to fit into memory.
+
+The layout is that of the aggregate that has exported the states. This
+is taken over from upstream, which has it after v2.0.1.
+
+Seam: NATIVE_COMBINED_STATE_SPILL
+Seam-Tests: DSK-OPT-031
+Seam-Upstream: https://github.com/duckdb/duckdb/commit/d7ad865177
+Seam-Removal: the DuckDB release that DuckSkein is based on has this commit
+
+diff --git a/src/execution/aggregate_state_spilling.cpp b/src/execution/aggregate_state_spilling.cpp
+index 8d2ab96a029..371d6f50bdb 100644
+--- a/src/execution/aggregate_state_spilling.cpp
++++ b/src/execution/aggregate_state_spilling.cpp
+@@ -1,6 +1,7 @@
+ #include "duckdb/execution/aggregate_state_spilling.hpp"
+ 
+ #include "duckdb/function/aggregate_state_serialization.hpp"
++#include "duckdb/function/scalar/generic_common.hpp"
+ 
+ #include "duckdb/storage/arena_allocator.hpp"
+ #include "duckdb/common/radix_partitioning.hpp"
+@@ -42,20 +43,23 @@ unique_ptr<AggregateStateSpillPlan> AggregateStateSpilling::TryCreateSpillPlan(c
+ 	if (aggregates.empty()) {
+ 		return nullptr;
+ 	}
++	auto plan = make_uniq<AggregateStateSpillPlan>();
++	plan->state_layouts.reserve(aggregates.size());
+ 	for (auto &aggr : aggregates) {
+-		if (!aggr.function.HasGetStateTypeCallback()) {
+-			// the aggregate cannot describe its state
+-			return nullptr;
+-		}
+ 		if (aggr.function.HasStateDestructorCallback()) {
+ 			// the state owns resources beyond the arena
+ 			return nullptr;
+ 		}
+-	}
+-	auto plan = make_uniq<AggregateStateSpillPlan>();
+-	plan->state_layouts.reserve(aggregates.size());
+-	for (auto &aggr : aggregates) {
+-		plan->state_layouts.push_back(aggr.function.GetStateType(aggr.GetFunctionData()));
++		AggregateStateLayout state_layout;
++		if (aggr.function.HasGetStateTypeCallback()) {
++			state_layout = aggr.function.GetStateType(aggr.GetFunctionData());
++		} else if (!ExportAggregateFunction::TryGetCombinedStateLayout(aggr.function, aggr.GetFunctionData(),
++		                                                               state_layout)) {
++			// the aggregate cannot describe its state, and it is not a combine_aggr over states that can: the
++			// states combine_aggr accumulates have the layout of the aggregate that exported them
++			return nullptr;
++		}
++		plan->state_layouts.push_back(std::move(state_layout));
+ 	}
+ 	// only layouts whose states can reference the arena benefit from spilling
+ 	bool arena_backed = false;
+diff --git a/src/function/scalar/system/aggregate_export.cpp b/src/function/scalar/system/aggregate_export.cpp
+index cfb6bec31fb..e4f01cbe2a4 100644
+--- a/src/function/scalar/system/aggregate_export.cpp
++++ b/src/function/scalar/system/aggregate_export.cpp
+@@ -923,6 +923,23 @@ void ExportAggregateFunction::GetSortedStateOrders(const LogicalType &state_type
+ 	ParseOrderBys(order_entry->second, StructType::GetChildTypes(buffer_struct).size(), orders);
+ }
+ 
++bool ExportAggregateFunction::TryGetCombinedStateLayout(const BoundAggregateFunction &function,
++                                                        optional_ptr<FunctionData> bind_data,
++                                                        AggregateStateLayout &layout) {
++	if (!bind_data || function.GetStateCombineCallback() != CombineAggrStateCombine) {
++		return false;
++	}
++	auto &combine_data = bind_data->Cast<ExportAggregateBindData>();
++	auto &aggr = combine_data.aggr;
++	// states with explicit export / import callbacks are not described by their field layout alone
++	if (!aggr.HasGetStateTypeCallback() || aggr.HasExportAggregateStateCallback() ||
++	    aggr.HasImportAggregateStateCallback()) {
++		return false;
++	}
++	layout = aggr.GetStateType(combine_data.bind_data.get());
++	return true;
++}
++
+ void ExportAggregateFunction::SetStateExport(BoundAggregateExpression &aggregate, LogicalType state_layout) {
+ 	auto &bound_function = aggregate.FunctionMutable();
+ 	// functions with an explicit export callback use it as the finalize; others use the field-based serialization
+diff --git a/src/include/duckdb/function/scalar/generic_common.hpp b/src/include/duckdb/function/scalar/generic_common.hpp
+index 6e77374f955..dc957e68af4 100644
+--- a/src/include/duckdb/function/scalar/generic_common.hpp
++++ b/src/include/duckdb/function/scalar/generic_common.hpp
+@@ -15,7 +15,9 @@
+ #include "duckdb/common/serializer/deserializer.hpp"
+ 
+ namespace duckdb {
++class BoundAggregateFunction;
+ class BoundFunctionExpression;
++struct AggregateStateLayout;
+ struct SortedAggregateStateOrder;
+ 
+ struct ConstantOrNull {
+@@ -35,6 +37,10 @@ struct ExportAggregateFunction {
+ 	static unique_ptr<ParsedExpression> StateToSQL(const LogicalType &type, unique_ptr<ParsedExpression> value);
+ 	//! The per-key (column, modifiers) of the AGGREGATE_STATE type of an ordered aggregate
+ 	static void GetSortedStateOrders(const LogicalType &state_type, vector<SortedAggregateStateOrder> &orders);
++	//! The state layout of the aggregate whose states a bound combine_aggr accumulates. Returns false for any other
++	//! function, and for an aggregate whose state the field layout alone does not describe
++	static bool TryGetCombinedStateLayout(const BoundAggregateFunction &function, optional_ptr<FunctionData> bind_data,
++	                                      AggregateStateLayout &layout);
+ };
+ 
+ } // namespace duckdb
+diff --git a/test/sql/aggregate/aggregate_state_export/combine_aggr_spilling.test b/test/sql/aggregate/aggregate_state_export/combine_aggr_spilling.test
+new file mode 100644
+index 00000000000..58240a01224
+--- /dev/null
++++ b/test/sql/aggregate/aggregate_state_export/combine_aggr_spilling.test
+@@ -0,0 +1,46 @@
++# name: test/sql/aggregate/aggregate_state_export/combine_aggr_spilling.test
++# description: The states that combine_aggr accumulates spill like those of the aggregate that exported them
++# group: [aggregate_state_export]
++
++require skip_reload
++
++statement ok
++SET threads=2;
++
++statement ok
++SET temp_directory='{TEST_DIR}/combine_aggr_spilling';
++
++statement ok
++CREATE TABLE states AS
++SELECT i % 100000 AS k,
++       max(repeat(md5((i % 100000)::VARCHAR), 25)) EXPORT_STATE AS largest,
++       arg_max(repeat(md5((i % 100000)::VARCHAR), 25), i) EXPORT_STATE AS latest,
++       count(*) EXPORT_STATE AS counted
++FROM range(200000) t(i)
++GROUP BY k, i % 2;
++
++# 100000 groups with strings of 800 bytes are 80 MB of states
++statement ok
++SET memory_limit='60MB';
++
++query II
++SELECT count(*), count(*) FILTER (w = repeat(md5(k::VARCHAR), 25) AND c = 2)
++FROM (SELECT k, finalize(combine_aggr(largest)) AS w, finalize(combine_aggr(counted)) AS c FROM states GROUP BY k);
++----
++100000	100000
++
++query II
++SELECT count(*), count(*) FILTER (w = repeat(md5(k::VARCHAR), 25))
++FROM (SELECT k, finalize(combine_aggr(latest)) AS w FROM states GROUP BY k);
++----
++100000	100000
++
++# states that own memory outside of the arena stay in memory
++statement ok
++CREATE TABLE sketches AS
++SELECT i % 100 AS k, approx_top_k(i % 7, 3) EXPORT_STATE AS state FROM range(1000) t(i) GROUP BY k, i % 2;
++
++query I
++SELECT count(*) FROM (SELECT k, finalize(combine_aggr(state)) AS top FROM sketches GROUP BY k) WHERE len(top) = 3;
++----
++100

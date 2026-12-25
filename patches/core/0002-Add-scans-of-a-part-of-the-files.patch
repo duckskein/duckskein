@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: yuanyuanli615-ctrl <yuanyuanli615-ctrl@users.noreply.github.com>
 Date: Tue, 22 Dec 2026 14:51:18 +0000
-Subject: [PATCH 2/3] Add scans of a part of the files
+Subject: [PATCH 2/4] Add scans of a part of the files
 
 A scan can be split into scans that each read some of its files, or some
 row groups of a file. The creator of a file list says so in the entries:
@@ -80,7 +80,7 @@ index f4bae0cf3c5..7f474bb247d 100644
  	settings.deserialize_bind_data = DeserializeReadSingleParquetFileData;
  	return settings;
 diff --git a/src/common/multi_file/multi_file_reader.cpp b/src/common/multi_file/multi_file_reader.cpp
-index 685ff1e3e41..d3b774e34cb 100644
+index 685ff1e3e41..d06b319d26c 100644
 --- a/src/common/multi_file/multi_file_reader.cpp
 +++ b/src/common/multi_file/multi_file_reader.cpp
 @@ -772,17 +772,17 @@ void MultiFileReader::GetVirtualColumns(ClientContext &context, MultiFileReaderB
@@ -132,7 +132,21 @@ index 685ff1e3e41..d3b774e34cb 100644
  		                              pre_open_constant)) {
  			reader_data.constant_map.Add(global_idx, pre_open_constant);
  			continue;
-@@ -1226,7 +1225,7 @@ bool MultiFileReader::CanSkipFileFromFilters(ClientContext &context, const OpenF
+@@ -1199,7 +1198,12 @@ shared_ptr<BaseFileReader> MultiFileReader::CreateReader(ClientContext &context,
+ shared_ptr<BaseFileReader> MultiFileReader::CreateReader(ClientContext &context, GlobalTableFunctionState &gstate,
+                                                          const OpenFileInfo &file, idx_t file_idx,
+                                                          const MultiFileBindData &bind_data) {
+-	return bind_data.interface->CreateReader(context, gstate, file, file_idx, bind_data);
++	auto reader = bind_data.interface->CreateReader(context, gstate, file, file_idx, bind_data);
++	if (file.row_groups && !reader->SupportsRowGroupRange()) {
++		throw InvalidInputException("The %s reader cannot read some row groups of file \"%s\"", reader->GetReaderType(),
++		                            file.path);
++	}
++	return reader;
+ }
+ 
+ shared_ptr<BaseFileReader> MultiFileReader::CreateReader(ClientContext &context, const OpenFileInfo &file,
+@@ -1226,7 +1230,7 @@ bool MultiFileReader::CanSkipFileFromFilters(ClientContext &context, const OpenF
  		auto projection_idx = it.GetIndex().GetIndex();
  		D_ASSERT(projection_idx < global_column_ids.size());
  		auto column_id = global_column_ids[projection_idx].GetPrimaryIndex();
@@ -142,17 +156,24 @@ index 685ff1e3e41..d3b774e34cb 100644
  			continue;
  		}
 diff --git a/src/common/multi_file/table_function_multi_file.cpp b/src/common/multi_file/table_function_multi_file.cpp
-index 39b6c9c18ff..3c591561a30 100644
+index 39b6c9c18ff..0fc4ed889db 100644
 --- a/src/common/multi_file/table_function_multi_file.cpp
 +++ b/src/common/multi_file/table_function_multi_file.cpp
-@@ -266,6 +266,11 @@ TableFunctionInitInput TableFunctionFileReader::GetInitInput(TableFunctionFileIn
+@@ -75,6 +75,10 @@ bool TableFunctionFileReader::UseCastMap() const {
+ 	return settings.supports_cast_map;
+ }
+ 
++bool TableFunctionFileReader::SupportsRowGroupRange() const {
++	return settings.supports_row_group_range;
++}
++
+ void TableFunctionFileReader::BindFunction(ClientContext &context, const TableFunctionFileReaderOptions &options,
+                                            const MultiFileOptions &file_options, bool schema_only,
+                                            optional_ptr<const FunctionData> file_bind_data) {
+@@ -266,6 +270,7 @@ TableFunctionInitInput TableFunctionFileReader::GetInitInput(TableFunctionFileIn
  	if (!cast_map.empty()) {
  		file_input.cast_map = cast_map;
  	}
-+	if (file.row_groups && !settings.supports_row_group_range) {
-+		throw InvalidInputException("The %s reader cannot read some row groups of file \"%s\"", GetReaderType(),
-+		                            file.path);
-+	}
 +	file_input.row_groups = file.row_groups;
  	input.multi_file_input = file_input;
  	return input;
@@ -205,8 +226,23 @@ index 39b6c9c18ff..3c591561a30 100644
  	result->file_list = make_shared_ptr<SimpleMultiFileList>(std::move(files));
  	result->multi_file_reader = MultiFileReader::CreateDefault(function.GetName().GetIdentifierName());
  	result->interface = make_uniq<TableFunctionMultiFileWrapper>(info->function, info->settings);
+diff --git a/src/include/duckdb/common/multi_file/base_file_reader.hpp b/src/include/duckdb/common/multi_file/base_file_reader.hpp
+index 41d315b30ac..ac422c221b0 100644
+--- a/src/include/duckdb/common/multi_file/base_file_reader.hpp
++++ b/src/include/duckdb/common/multi_file/base_file_reader.hpp
+@@ -105,6 +105,10 @@ public:
+ 		//! Whether or not to push casts into the cast map
+ 		return false;
+ 	}
++	//! Whether the reader can read some row groups of its file - see OpenFileInfo::row_groups
++	virtual bool SupportsRowGroupRange() const {
++		return false;
++	}
+ 	//! Adds a virtual column to be projected at the end
+ 	virtual void AddVirtualColumn(column_t virtual_column_id) {
+ 		throw InternalException("Reader %s does not support AddVirtualColumn", GetReaderType());
 diff --git a/src/include/duckdb/common/multi_file/table_function_multi_file.hpp b/src/include/duckdb/common/multi_file/table_function_multi_file.hpp
-index 0a229cd5f4d..44d505958ef 100644
+index 0a229cd5f4d..036e5e55ba8 100644
 --- a/src/include/duckdb/common/multi_file/table_function_multi_file.hpp
 +++ b/src/include/duckdb/common/multi_file/table_function_multi_file.hpp
 @@ -89,6 +89,9 @@ struct TableFunctionFileInitInput {
@@ -228,6 +264,14 @@ index 0a229cd5f4d..44d505958ef 100644
  	//! Whether the function counts the bytes it scans, reported as operator.bytes_scanned of the scan
  	bool reports_bytes_scanned = false;
  };
+@@ -257,6 +262,7 @@ public:
+ public:
+ 	string GetReaderType() const override;
+ 	bool UseCastMap() const override;
++	bool SupportsRowGroupRange() const override;
+ 	shared_ptr<BaseUnionData> GetUnionData(idx_t file_idx) override;
+ 	unique_ptr<BaseStatistics> GetStatistics(ClientContext &context, const Identifier &name) override;
+ 	unique_ptr<BaseStatistics> GetVirtualColumnStatistics(ClientContext &context, column_t virtual_column_id) override;
 diff --git a/src/include/duckdb/common/open_file_info.hpp b/src/include/duckdb/common/open_file_info.hpp
 index 29d4088d96a..8f3872a9639 100644
 --- a/src/include/duckdb/common/open_file_info.hpp
@@ -280,10 +324,10 @@ index 471ad0e93c3..2e7975206b8 100644
      test_table_info.cpp
 diff --git a/test/api/test_partial_file_scan.cpp b/test/api/test_partial_file_scan.cpp
 new file mode 100644
-index 00000000000..e9b50acf2b2
+index 00000000000..d7b5c79df9d
 --- /dev/null
 +++ b/test/api/test_partial_file_scan.cpp
-@@ -0,0 +1,134 @@
+@@ -0,0 +1,145 @@
 +#include "catch.hpp"
 +#include "test_helpers.hpp"
 +
@@ -405,8 +449,19 @@ index 00000000000..e9b50acf2b2
 +
 +	const auto csv = TestCreatePath("partial_file_scan.csv");
 +	REQUIRE_NO_FAIL(fixture.con.Query("COPY (FROM range(10)) TO '" + csv + "'"));
-+	REQUIRE_THAT(fixture.Scan("SELECT * FROM '" + csv + "'", {FilePart(csv, 0, 0, 1)})->GetError(),
-+	             Catch::Contains("cannot read some row groups"));
++	const auto database = TestCreatePath("partial_file_scan.db");
++	REQUIRE_NO_FAIL(fixture.con.Query("ATTACH '" + database + "' AS part"));
++	REQUIRE_NO_FAIL(fixture.con.Query("CREATE TABLE part.t AS FROM range(10)"));
++	REQUIRE_NO_FAIL(fixture.con.Query("DETACH part"));
++	const vector<pair<string, string>> readers {
++	    {"read_csv", csv}, {"read_text", csv}, {"read_blob", csv}, {"read_duckdb", database}};
++	for (const auto &reader : readers) {
++		INFO(reader.first);
++		const auto scan = "SELECT * FROM " + reader.first + "('" + reader.second + "')";
++		REQUIRE_NO_FAIL(*fixture.con.Query(scan));
++		REQUIRE_THAT(fixture.Scan(scan, {FilePart(reader.second, 0, 0, 1)})->GetError(),
++		             Catch::Contains("cannot read some row groups"));
++	}
 +}
 +
 +TEST_CASE("Test that a user cannot set the index of a file", "[api][partial_file_scan]") {
