@@ -2003,6 +2003,10 @@ vector<string> Fragmenter::EncodePlans(PhysicalOperator &root, const vector<idx_
 		const auto &copy = root.Cast<PhysicalCopyToFile>();
 		if (FileSystem::IsRemoteFile(copy.file_path) || !Path::FromString(copy.file_path).IsLocal()) {
 			RecordSecretTarget(OpenFileInfo(copy.file_path));
+			const auto dir_probe = DirectorySecretProbeUri(copy.file_path);
+			if (dir_probe != copy.file_path) {
+				RecordSecretTarget(OpenFileInfo(dir_probe));
+			}
 		}
 	}
 	for (auto &scan : scans) {

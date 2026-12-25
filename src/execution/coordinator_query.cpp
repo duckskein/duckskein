@@ -222,28 +222,89 @@ pair<string, string> SplitUriPathAndQuery(const string &raw) {
 	return {raw, string()};
 }
 
-bool IsPathWithinDirectory(const string &path, const string &directory) {
-	if (directory.empty()) {
-		return false;
+bool HasParentTraversalSegment(const string &raw) {
+	idx_t start = 0;
+	for (idx_t i = 0; i <= raw.size(); i++) {
+		if (i == raw.size() || raw[i] == '/' || raw[i] == '\\') {
+			if (i - start == 2 && raw[start] == '.' && raw[start + 1] == '.') {
+				return true;
+			}
+			start = i + 1;
+		}
 	}
-	const auto split_path = SplitUriPathAndQuery(path);
-	const auto split_dir = SplitUriPathAndQuery(directory);
-	if (split_path.second != split_dir.second) {
-		return false;
+	return false;
+}
+
+bool IsWindowsDriveOrUncPath(const string &raw) {
+	if (raw.size() >= 3 && StringUtil::CharacterIsAlpha(raw[0]) && raw[1] == ':' && (raw[2] == '\\' || raw[2] == '/')) {
+		return true;
 	}
-	if (StringUtil::Contains(split_path.first, "/../") || StringUtil::EndsWith(split_path.first, "/..")) {
-		return false;
+	return raw.size() >= 2 && raw[0] == '\\' && raw[1] == '\\';
+}
+
+// Removes empty subdirectories strictly inside `root_dir` deepest-first (using both ancestors of deleted files and a
+// live directory walk so empty partition directories created by later statements in the same transaction are included),
+// followed by `root_dir` itself.
+void RemoveEmptyDirectoriesBottomUp(FileSystem &fs, const string &root_dir, const vector<string> &deleted_files) {
+	if (root_dir.empty()) {
+		return;
+	}
+	const auto split_root = SplitUriPathAndQuery(root_dir);
+	std::set<string> subdirs;
+	for (const auto &file : deleted_files) {
+		if (!IsPathWithinDirectory(file, root_dir)) {
+			continue;
+		}
+		const auto split_file = SplitUriPathAndQuery(file);
+		auto dir = StringUtil::GetFilePath(split_file.first);
+		while (!dir.empty()) {
+			const auto candidate = split_root.second.empty() ? dir : dir + split_root.second;
+			if (!IsPathWithinDirectory(candidate, root_dir)) {
+				break;
+			}
+			subdirs.insert(candidate);
+			auto parent = StringUtil::GetFilePath(dir);
+			if (parent == dir) {
+				break;
+			}
+			dir = std::move(parent);
+		}
+	}
+	vector<string> pending_walk {root_dir};
+	while (!pending_walk.empty()) {
+		const auto current = std::move(pending_walk.back());
+		pending_walk.pop_back();
+		const auto split_current = SplitUriPathAndQuery(current);
+		try {
+			fs.ListFiles(current, [&](const string &name, bool is_directory) {
+				if (!is_directory) {
+					return;
+				}
+				const auto joined = fs.JoinPath(split_current.first, name);
+				const auto child = split_current.second.empty() ? joined : joined + split_current.second;
+				if (IsPathWithinDirectory(child, root_dir) && subdirs.insert(child).second) {
+					pending_walk.push_back(child);
+				}
+			});
+		} catch (const std::exception &) {
+		}
+	}
+	vector<string> sorted(subdirs.begin(), subdirs.end());
+	std::sort(sorted.begin(), sorted.end(), [](const string &left, const string &right) {
+		if (left.size() != right.size()) {
+			return left.size() > right.size();
+		}
+		return left > right;
+	});
+	for (const auto &subdir : sorted) {
+		try {
+			fs.RemoveDirectoryExtended(subdir, {RemoveDirectoryMode::SINGLE});
+		} catch (const std::exception &) {
+		}
 	}
 	try {
-		auto base = Path::FromString(split_dir.first).ToString();
-		while (base.size() > 1 && base.back() == '/') {
-			base.pop_back();
-		}
-		const auto prefix = base.back() == '/' ? base : base + "/";
-		const auto normalized_path = Path::FromString(split_path.first).ToString();
-		return normalized_path.size() > prefix.size() && StringUtil::StartsWith(normalized_path, prefix);
+		fs.RemoveDirectoryExtended(root_dir, {RemoveDirectoryMode::SINGLE});
 	} catch (const std::exception &) {
-		return false;
 	}
 }
 
@@ -276,6 +337,62 @@ void DeleteOrphanedCopyFiles(FileSystem &fs, const string &copy_directory, const
 }
 } // namespace
 
+bool IsPathWithinDirectory(const string &path, const string &directory) {
+	if (directory.empty() || path.empty()) {
+		return false;
+	}
+	const auto split_path = SplitUriPathAndQuery(path);
+	const auto split_dir = SplitUriPathAndQuery(directory);
+	if (split_path.second != split_dir.second) {
+		return false;
+	}
+	const bool remote_dir = IsRemotePath(split_dir.first);
+	if (remote_dir != IsRemotePath(split_path.first)) {
+		return false;
+	}
+	// Backslashes are literal filename characters on POSIX and in remote URIs, whereas Path::FromString treats them
+	// as separators everywhere; reject them unless comparing Windows local paths.
+	const bool allow_backslash = !remote_dir &&
+#ifdef _WIN32
+	                             true;
+#else
+	                             IsWindowsDriveOrUncPath(split_dir.first);
+#endif
+	if (!allow_backslash && split_path.first.find('\\') != string::npos) {
+		return false;
+	}
+	// Reject parent-directory traversal in the Worker-supplied path. When the trusted target directory itself was
+	// written with un-normalized segments (e.g. `s3://bucket/a/../out`) and `path` starts with that exact prefix,
+	// validate only the relative tail below `directory` so legitimate rollback cleanup still matches.
+	string dir_raw = split_dir.first;
+	while (dir_raw.size() > 1 && (dir_raw.back() == '/' || (allow_backslash && dir_raw.back() == '\\'))) {
+		dir_raw.pop_back();
+	}
+	const bool has_literal_dir_prefix =
+	    split_path.first.size() > dir_raw.size() + 1 && StringUtil::StartsWith(split_path.first, dir_raw) &&
+	    (split_path.first[dir_raw.size()] == '/' || (allow_backslash && split_path.first[dir_raw.size()] == '\\'));
+	const auto traversal_check =
+	    has_literal_dir_prefix ? split_path.first.substr(dir_raw.size() + 1) : split_path.first;
+	if (HasParentTraversalSegment(traversal_check)) {
+		return false;
+	}
+	try {
+		auto base = Path::FromString(split_dir.first).ToString();
+		auto normalized_path = Path::FromString(split_path.first).ToString();
+		if (allow_backslash) {
+			std::replace(base.begin(), base.end(), '\\', '/');
+			std::replace(normalized_path.begin(), normalized_path.end(), '\\', '/');
+		}
+		while (base.size() > 1 && base.back() == '/') {
+			base.pop_back();
+		}
+		const auto prefix = base.back() == '/' ? base : base + "/";
+		return normalized_path.size() > prefix.size() && StringUtil::StartsWith(normalized_path, prefix);
+	} catch (const std::exception &) {
+		return false;
+	}
+}
+
 CoordinatorQuery::CoordinatorQuery(ClientContext &context, shared_ptr<const DistributedPlan> plan_p,
                                    string new_directory_p)
     : plan(std::move(plan_p)), query_id(UUID::ToString(UUID::GenerateRandomUUID())),
@@ -301,7 +418,14 @@ void CoordinatorQuery::Start(ClientContext &context) {
 	}
 }
 
-CoordinatorQuery::~CoordinatorQuery() {
+void CoordinatorQuery::Stop() {
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		if (threads_stopped) {
+			return;
+		}
+		threads_stopped = true;
+	}
 	running_queries->Remove(query_id);
 	{
 		std::unique_lock<std::mutex> guard(lock);
@@ -324,6 +448,10 @@ CoordinatorQuery::~CoordinatorQuery() {
 	for (auto &thread : threads) {
 		thread.join();
 	}
+}
+
+CoordinatorQuery::~CoordinatorQuery() {
+	Stop();
 	if (discard_files) {
 		// Workers have deleted their files, except for those that are lost. Clean up any partial files reported by
 		// Workers or matching each COPY's unique tag.
@@ -992,6 +1120,10 @@ idx_t CoordinatorState::BeginCopyLocked(ClientContext &context, const string &di
 	if (IsRemotePath(resolved_directory)) {
 		DistributedPlan target_plan;
 		target_plan.secret_targets.push_back({resolved_directory, string()});
+		const auto dir_probe = DirectorySecretProbeUri(resolved_directory);
+		if (dir_probe != resolved_directory) {
+			target_plan.secret_targets.push_back({dir_probe, string()});
+		}
 		pending.serialized_secrets = CollectQuerySecrets(context, pending.settings, target_plan, string());
 	}
 	const bool existed_before = fs.DirectoryExists(resolved_directory);
@@ -1067,17 +1199,14 @@ void CoordinatorState::CommitPending(ClientContext &context, PendingCopy &pendin
 void CoordinatorState::DiscardPending(ClientContext &context, PendingCopy &pending) {
 	const bool remote_dir = IsRemotePath(pending.directory_path);
 	try {
-		RunWithRemoteSecrets(
-		    context, pending.settings, pending.serialized_secrets, pending.directory_path, [&](FileSystem &fs) {
-			    DeleteOrphanedCopyFiles(fs, pending.directory_path, pending.file_tag, pending.new_directory,
-			                            pending.created_files);
-			    if (remote_dir && pending.created_directory) {
-				    try {
-					    fs.RemoveDirectoryExtended(pending.directory_path, {RemoveDirectoryMode::SINGLE});
-				    } catch (const std::exception &) {
-				    }
-			    }
-		    });
+		RunWithRemoteSecrets(context, pending.settings, pending.serialized_secrets, pending.directory_path,
+		                     [&](FileSystem &fs) {
+			                     DeleteOrphanedCopyFiles(fs, pending.directory_path, pending.file_tag,
+			                                             pending.new_directory, pending.created_files);
+			                     if (pending.created_directory) {
+				                     RemoveEmptyDirectoriesBottomUp(fs, pending.directory_path, pending.created_files);
+			                     }
+		                     });
 	} catch (const std::exception &) {
 	}
 	if (remote_dir && pending.directory) {
@@ -1109,21 +1238,27 @@ void CoordinatorState::CommitAllPending(ClientContext &context, bool include_tra
 void CoordinatorState::DiscardAllPending(ClientContext &context) {
 	auto to_discard = std::move(pending_commits);
 	pending_commits.clear();
-	for (auto &pending : to_discard) {
-		DiscardPending(context, pending);
+	// Discard in reverse (LIFO) order so later statements delete files/subdirectories inside a directory created by
+	// an earlier statement before the creator removes that directory.
+	for (auto it = to_discard.rbegin(); it != to_discard.rend(); ++it) {
+		DiscardPending(context, *it);
 	}
 }
 
 void CoordinatorState::DiscardCurrentQueryPending(ClientContext &context) {
+	vector<PendingCopy> to_discard;
 	vector<PendingCopy> remaining;
 	for (auto &pending : pending_commits) {
 		if (pending.from_current_query) {
-			DiscardPending(context, pending);
+			to_discard.push_back(std::move(pending));
 		} else {
 			remaining.push_back(std::move(pending));
 		}
 	}
 	pending_commits = std::move(remaining);
+	for (auto it = to_discard.rbegin(); it != to_discard.rend(); ++it) {
+		DiscardPending(context, *it);
+	}
 }
 
 void CoordinatorState::StatementBegin(ClientContext &context) {
@@ -1148,47 +1283,51 @@ void CoordinatorState::StatementEnd(ClientContext &context, optional_ptr<ErrorDa
 	vector<string> worker_files;
 	vector<string> query_secrets;
 	if (ended) {
-		worker_files = ended->CreatedFiles();
 		query_secrets = ended->SerializedSecrets();
 		for (const auto &copy : copies) {
 			if (error || !copy.produced) {
 				ended->DiscardFiles(copy.directory_path, copy.file_tag, copy.new_directory);
 			}
 		}
+		// Stop Workers and join receiver threads before capturing CreatedFiles() so late FILE_CREATED notices from
+		// failing Workers are included before CoordinatorState sweeps stragglers or commits.
+		ended->Stop();
+		worker_files = ended->CreatedFiles();
 	}
-	// Stop Workers and let them delete their own files before CoordinatorState sweeps any stragglers or commits.
 	ended.reset();
 	for (auto &copy : copies) {
 		if (copy.serialized_secrets.empty() && !query_secrets.empty()) {
 			copy.serialized_secrets = query_secrets;
-		}
-		if (error || !copy.produced) {
-			DiscardPending(context, copy);
-			continue;
 		}
 		for (const auto &path : worker_files) {
 			if (IsPathWithinDirectory(path, copy.directory_path)) {
 				copy.created_files.push_back(path);
 			}
 		}
+		if (error || !copy.produced) {
+			DiscardPending(context, copy);
+			continue;
+		}
 		pending_commits.push_back(std::move(copy));
 	}
 }
 
 void CoordinatorState::QueryEnd(ClientContext &context, optional_ptr<ErrorData> error) {
-	if (error) {
+	// An abandoned streaming query inside an explicit transaction invalidates the transaction while passing
+	// error == nullptr to QueryEnd; check transaction validity unconditionally before committing.
+	const bool has_active_tx = context.transaction.HasActiveTransaction();
+	const bool tx_invalidated = has_active_tx && ValidChecker::IsInvalidated(context.transaction.ActiveTransaction());
+	if (error || tx_invalidated) {
 		// Preserve pending transactional COPYs from earlier statements when the error did not invalidate the active
 		// transaction (e.g., SYNTACTIC_ERRORS_DO_NOT_INVALIDATE).
-		const bool tx_invalidated = !context.transaction.HasActiveTransaction() ||
-		                            ValidChecker::IsInvalidated(context.transaction.ActiveTransaction());
-		if (tx_invalidated) {
+		if (!has_active_tx || tx_invalidated) {
 			DiscardAllPending(context);
 		} else {
 			DiscardCurrentQueryPending(context);
 		}
 		return;
 	}
-	const bool include_transactional = !context.transaction.HasActiveTransaction();
+	const bool include_transactional = !has_active_tx;
 	CommitAllPending(context, include_transactional);
 	for (auto &pending : pending_commits) {
 		pending.from_current_query = false;

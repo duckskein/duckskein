@@ -891,6 +891,10 @@ vector<string> CollectQuerySecrets(ClientContext &context, const TransportSettin
 	if (!spool_directory.empty() &&
 	    (FileSystem::IsRemoteFile(spool_directory) || !Path::FromString(spool_directory).IsLocal())) {
 		targets.push_back({spool_directory, string()});
+		const auto dir_probe = DirectorySecretProbeUri(spool_directory);
+		if (dir_probe != spool_directory) {
+			targets.push_back({dir_probe, string()});
+		}
 	}
 	if (targets.empty()) {
 		return {};

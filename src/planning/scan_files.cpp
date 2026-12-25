@@ -159,7 +159,7 @@ void EstimateRowsByFileSize(ClientContext &context, const LogicalGet &scan) {
 		return;
 	}
 	const auto files = bind_data.file_list->GetAllFiles();
-	if (files.empty()) {
+	if (files.size() <= 1) {
 		return;
 	}
 	uint64_t opened_bytes = 0;
@@ -187,8 +187,15 @@ void EstimateRowsByFileSize(ClientContext &context, const LogicalGet &scan) {
 			row_bytes += EstimateValueBytes(type);
 		}
 	}
-	const auto rows_per_file = bytes / row_bytes / static_cast<double>(files.size());
-	tf_data->cardinality = static_cast<idx_t>(std::round(rows_per_file));
+	const double rows_per_file = row_bytes > 0 ? (bytes / row_bytes / static_cast<double>(files.size())) : -1.0;
+	if (rows_per_file <= 0 || !std::isfinite(rows_per_file)) {
+		return;
+	}
+	const double rounded = std::round(rows_per_file);
+	// 2^64 is exact in IEEE 754 double; any value >= 2^64 would overflow idx_t (UB on cast).
+	constexpr double IDX_UPPER_BOUND = 18446744073709551616.0;
+	tf_data->cardinality =
+	    rounded >= IDX_UPPER_BOUND ? NumericLimits<idx_t>::Maximum() : MaxValue<idx_t>(1, static_cast<idx_t>(rounded));
 }
 
 vector<idx_t> CountRowGroups(ClientContext &context, const PhysicalTableScan &scan, const vector<OpenFileInfo> &files) {

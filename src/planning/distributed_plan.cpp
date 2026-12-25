@@ -4,9 +4,13 @@
 #include "duckdb/common/serializer/deserializer.hpp"
 #include "duckdb/common/serializer/memory_stream.hpp"
 #include "duckdb/common/serializer/serializer.hpp"
+#include "duckdb/execution/operator/scan/physical_table_scan.hpp"
 #include "duckdb/execution/physical_plan_codec.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
+#include "duckdb/main/client_context.hpp"
 #include "duckskein/common/bytes_read_stream.hpp"
+#include "duckskein/planning/plan_operators.hpp"
+#include "duckskein/planning/snapshot_scan.hpp"
 
 namespace duckdb {
 namespace duckskein {
@@ -52,12 +56,18 @@ string EncodePlan(ClientContext &context, PhysicalOperator &root) {
 }
 
 PhysicalOperator &DecodePlan(ClientContext &context, const string &bytes, PhysicalPlan &plan) {
+	EnsureSnapshotScanRegistered(*context.db);
 	BytesReadStream stream(const_data_ptr_cast(bytes.data()), bytes.size());
 	bound_parameter_map_t parameters;
 	try {
 		auto &root = PhysicalPlanCodec::Deserialize(context, stream, plan, parameters);
 		if (stream.Remaining() != 0) {
 			throw SerializationException("unexpected bytes after the plan");
+		}
+		vector<reference<PhysicalTableScan>> scans;
+		CollectTableScans(root, scans);
+		for (auto &scan : scans) {
+			ValidateDecodedSnapshotScan(scan.get());
 		}
 		return root;
 	} catch (const std::exception &ex) {
@@ -67,6 +77,16 @@ PhysicalOperator &DecodePlan(ClientContext &context, const string &bytes, Physic
 		}
 		throw SerializationException("the plan of a stage is damaged: %s", error.RawMessage());
 	}
+}
+
+string DirectorySecretProbeUri(const string &uri) {
+	const auto scheme = uri.find("://");
+	const auto query = scheme != string::npos ? uri.find('?', scheme + 3) : string::npos;
+	const auto path_part = query == string::npos ? uri : uri.substr(0, query);
+	if (path_part.empty() || path_part.back() == '/') {
+		return uri;
+	}
+	return query == string::npos ? path_part + "/" : path_part + "/" + uri.substr(query);
 }
 
 } // namespace duckskein

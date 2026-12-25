@@ -6,6 +6,7 @@
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/hive_partitioning.hpp"
 #include "duckdb/common/local_file_system.hpp"
+#include "duckdb/common/multi_file/multi_file_column_mapper.hpp"
 #include "duckdb/common/multi_file/multi_file_reader.hpp"
 #include "duckdb/common/multi_file/table_function_multi_file.hpp"
 #include "duckdb/common/path.hpp"
@@ -15,6 +16,7 @@
 #include "duckdb/execution/operator/scan/physical_table_scan.hpp"
 #include "duckdb/main/client_data.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression_binder/constant_binder.hpp"
@@ -22,6 +24,7 @@
 
 #include <algorithm>
 #include <array>
+#include <mutex>
 #include <typeinfo>
 
 namespace duckdb {
@@ -35,9 +38,9 @@ bool IsLocalPath(const string &path) {
 	return !FileSystem::IsRemoteFile(path) && Path::FromString(path).IsLocal();
 }
 
-bool ReadsVirtualColumn(const PhysicalTableScan &scan, column_t virtual_column) {
+bool ReadsColumn(const PhysicalTableScan &scan, column_t column_id) {
 	return std::any_of(scan.column_ids.begin(), scan.column_ids.end(), [&](const ColumnIndex &column) {
-		return column.HasPrimaryIndex() && column.GetPrimaryIndex() == virtual_column;
+		return column.HasPrimaryIndex() && column.GetPrimaryIndex() == column_id;
 	});
 }
 
@@ -64,27 +67,27 @@ bool HasEncryptionKey(const OpenFileInfo &file) {
 	return false;
 }
 
-void ValidateNamedParameters(const TableFunction &single_file_fn, const named_argument_map_t &named_parameters) {
+string FindNamedParameterObstacle(const TableFunction &single_file_fn, const named_argument_map_t &named_parameters) {
 	const auto typed_kwargs = single_file_fn.GetSignature().GetTypedKwargs();
 	for (const auto &param : named_parameters) {
 		if (param.first == "encryption_config") {
-			throw SerializationException("snapshot scan cannot carry encryption_config");
+			return "snapshot scan cannot carry encryption_config";
 		}
 		const auto kwarg = typed_kwargs ? typed_kwargs->Find(param.first) : nullptr;
 		if (!kwarg || kwarg->name != param.first) {
-			throw SerializationException("snapshot scan has an unsupported named parameter");
+			return "snapshot scan has an unsupported named parameter";
 		}
 		if (param.second.IsNull() || kwarg->type.id() == LogicalTypeId::ANY || param.second.type() != kwarg->type) {
-			throw SerializationException("snapshot scan named parameter has an invalid value type");
+			return "snapshot scan named parameter has an invalid value type";
 		}
 	}
+	return string();
 }
 
-bool InspectFileOptions(const TableFunctionMultiFileWrapper *wrapper, const TableFunctionMultiFileInfo &snapshot_info,
+bool InspectFileOptions(const TableFunctionMultiFileWrapper &wrapper, const TableFunctionMultiFileInfo &snapshot_info,
                         const TableFunctionFileReader &file_reader, SerializedParquetOptions &out) {
-	const auto serialize_fn = (wrapper && wrapper->settings.serialize_bind_data)
-	                              ? wrapper->settings.serialize_bind_data
-	                              : snapshot_info.settings.serialize_bind_data;
+	const auto serialize_fn = wrapper.settings.serialize_bind_data ? wrapper.settings.serialize_bind_data
+	                                                               : snapshot_info.settings.serialize_bind_data;
 	if (!serialize_fn || !file_reader.bind_data) {
 		return false;
 	}
@@ -137,9 +140,105 @@ void ValidateColumnIdentifiers(const MultiFileColumnDefinition &column, MultiFil
 	}
 }
 
+void ValidateColumnSchema(const MultiFileColumnDefinition &column, const LogicalType &expected_type) {
+	if (column.type != expected_type) {
+		throw SerializationException("snapshot scan column definition type does not match declared type");
+	}
+	if (column.children.empty()) {
+		return;
+	}
+	if (!column.type.IsNested()) {
+		throw SerializationException("snapshot scan non-nested column cannot have child columns");
+	}
+	switch (column.type.id()) {
+	case LogicalTypeId::STRUCT: {
+		const auto &child_types = StructType::GetChildTypes(column.type);
+		if (column.children.size() != child_types.size()) {
+			throw SerializationException("snapshot scan STRUCT child count mismatch");
+		}
+		for (idx_t i = 0; i < child_types.size(); i++) {
+			ValidateColumnSchema(column.children[i], child_types[i].second);
+		}
+		break;
+	}
+	case LogicalTypeId::LIST:
+		if (column.children.size() != 1) {
+			throw SerializationException("snapshot scan LIST must have exactly one child");
+		}
+		ValidateColumnSchema(column.children[0], ListType::GetChildType(column.type));
+		break;
+	case LogicalTypeId::ARRAY:
+		if (column.children.size() != 1) {
+			throw SerializationException("snapshot scan ARRAY must have exactly one child");
+		}
+		ValidateColumnSchema(column.children[0], ArrayType::GetChildType(column.type));
+		break;
+	case LogicalTypeId::MAP:
+		if (column.children.size() == 2) {
+			ValidateColumnSchema(column.children[0], MapType::KeyType(column.type));
+			ValidateColumnSchema(column.children[1], MapType::ValueType(column.type));
+		} else if (column.children.size() == 1) {
+			ValidateColumnSchema(column.children[0], ListType::GetChildType(column.type));
+		} else {
+			throw SerializationException("snapshot scan MAP child count mismatch");
+		}
+		break;
+	case LogicalTypeId::UNION: {
+		const auto member_count = UnionType::GetMemberCount(column.type);
+		if (column.children.size() != member_count) {
+			throw SerializationException("snapshot scan UNION child count mismatch");
+		}
+		for (idx_t i = 0; i < member_count; i++) {
+			ValidateColumnSchema(column.children[i], UnionType::GetMemberType(column.type, i));
+		}
+		break;
+	}
+	default:
+		throw SerializationException("snapshot scan nested column type cannot declare child definitions");
+	}
+}
+
+void ValidateVirtualColumns(const virtual_column_map_t &virtual_columns) {
+	for (const auto &entry : virtual_columns) {
+		const auto col_id = entry.first;
+		const auto &type = entry.second.type;
+		if (col_id == MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER && type != LogicalType::BIGINT) {
+			throw SerializationException("snapshot scan file_row_number virtual column must have BIGINT type");
+		}
+		if (col_id == MultiFileReader::COLUMN_IDENTIFIER_FILENAME && type != LogicalType::VARCHAR) {
+			throw SerializationException("snapshot scan filename virtual column must have VARCHAR type");
+		}
+		if (col_id == MultiFileReader::COLUMN_IDENTIFIER_FILE_INDEX && type != LogicalType::UBIGINT) {
+			throw SerializationException("snapshot scan file_index virtual column must have UBIGINT type");
+		}
+		if (col_id == COLUMN_IDENTIFIER_EMPTY && type != LogicalType::BOOLEAN) {
+			throw SerializationException("snapshot scan empty virtual column must have BOOLEAN type");
+		}
+		if (col_id == COLUMN_IDENTIFIER_ROW_ID && type != LogicalType::BIGINT) {
+			throw SerializationException("snapshot scan rowid virtual column must have BIGINT type");
+		}
+	}
+}
+
+void ValidateScanColumnIds(const MultiFileBindData &bind_data, const vector<ColumnIndex> &column_ids) {
+	for (const auto &col_idx : column_ids) {
+		if (!col_idx.HasPrimaryIndex()) {
+			throw SerializationException("snapshot scan column_id lacks a primary index");
+		}
+		const auto primary = col_idx.GetPrimaryIndex();
+		if (col_idx.IsVirtualColumn()) {
+			if (!bind_data.virtual_columns.count(primary)) {
+				throw SerializationException("snapshot scan references an unknown virtual column");
+			}
+		} else if (primary >= bind_data.types.size()) {
+			throw SerializationException("snapshot scan column index is out of bounds");
+		}
+	}
+}
+
 LogicalType ExpectedConstantType(const MultiFileBindData &bind_data, const ColumnIndex &col_idx) {
-	if (col_idx.HasType()) {
-		return col_idx.GetScanType();
+	if (!col_idx.HasPrimaryIndex()) {
+		throw SerializationException("snapshot scan constant column index lacks a primary index");
 	}
 	const auto primary = col_idx.GetPrimaryIndex();
 	if (col_idx.IsVirtualColumn()) {
@@ -147,12 +246,12 @@ LogicalType ExpectedConstantType(const MultiFileBindData &bind_data, const Colum
 		if (it == bind_data.virtual_columns.end()) {
 			throw SerializationException("snapshot scan constant column references an unknown virtual column");
 		}
-		return it->second.type;
+		return col_idx.HasType() ? col_idx.GetScanType() : it->second.type;
 	}
 	if (primary >= bind_data.types.size()) {
 		throw SerializationException("snapshot scan constant column index is out of bounds");
 	}
-	return bind_data.types[primary];
+	return col_idx.HasType() ? col_idx.GetScanType() : bind_data.types[primary];
 }
 
 // Applies frozen positional deletes to a single file. Read-only after construction so row groups can scan in parallel.
@@ -185,9 +284,8 @@ private:
 	const vector<idx_t> deleted_rows;
 };
 
-// Probes any DeleteFilter implementation over [0, row_count) to produce sorted deleted row offsets.
-vector<idx_t> ExtractDeletedRows(DeleteFilter &filter, idx_t row_count) {
-	vector<idx_t> deleted;
+// Probes any DeleteFilter implementation over [0, row_count) to produce sorted deleted row offsets up to `max_deleted`.
+bool ExtractDeletedRows(DeleteFilter &filter, idx_t row_count, idx_t max_deleted, vector<idx_t> &deleted) {
 	SelectionVector sel(STANDARD_VECTOR_SIZE);
 	std::array<uint8_t, STANDARD_VECTOR_SIZE> present;
 	for (idx_t start = 0; start < row_count; start += STANDARD_VECTOR_SIZE) {
@@ -208,11 +306,146 @@ vector<idx_t> ExtractDeletedRows(DeleteFilter &filter, idx_t row_count) {
 		}
 		for (idx_t offset = 0; offset < batch; offset++) {
 			if (!present[offset]) {
+				if (deleted.size() >= max_deleted) {
+					return false;
+				}
 				deleted.push_back(start + offset);
 			}
 		}
 	}
-	return deleted;
+	return true;
+}
+
+// In-memory BaseFileReader used on the Coordinator to compute the reference base MultiFileReader::CreateMapping output
+// without re-opening the file, catching custom per-file filters or column/virtual-column expression overrides.
+class ReferenceMappingFileReader : public BaseFileReader {
+public:
+	ReferenceMappingFileReader(OpenFileInfo file_p, vector<MultiFileColumnDefinition> columns_p, bool use_cast_map_p)
+	    : BaseFileReader(std::move(file_p)), use_cast_map(use_cast_map_p) {
+		columns = std::move(columns_p);
+		column_name_index.Build(columns);
+	}
+
+	bool UseCastMap() const override {
+		return use_cast_map;
+	}
+	void AddVirtualColumn(column_t virtual_column_id) override {
+		virtual_columns[columns.size() - 1] = virtual_column_id;
+	}
+	bool TryInitializeScan(ClientContext &, GlobalTableFunctionState &, LocalTableFunctionState &) override {
+		return false;
+	}
+	AsyncResult Scan(ClientContext &, GlobalTableFunctionState &, LocalTableFunctionState &, DataChunk &) override {
+		return SourceResultType::FINISHED;
+	}
+	string GetReaderType() const override {
+		return "parquet";
+	}
+
+	unordered_map<column_t, column_t> virtual_columns;
+
+private:
+	bool use_cast_map;
+};
+
+bool TableFilterSetsMatch(TableFilterSet *actual, TableFilterSet *expected) {
+	const bool actual_empty = !actual || (!actual->HasFilters() && !actual->HasMultiColumnFilters());
+	const bool expected_empty = !expected || (!expected->HasFilters() && !expected->HasMultiColumnFilters());
+	if (actual_empty && expected_empty) {
+		return true;
+	}
+	if (actual_empty != expected_empty) {
+		return false;
+	}
+	return actual->Equals(*expected);
+}
+
+bool ValidateFileExpression(ClientContext &context, const Expression &expr, bool &has_volatile, string &obstacle) {
+	if (IsTrivialExpression(expr)) {
+		return true;
+	}
+	const auto expr_obstacle = FindExpressionObstacle(context, expr);
+	if (!expr_obstacle.empty()) {
+		obstacle = expr_obstacle;
+		return false;
+	}
+	if (expr.IsVolatile()) {
+		has_volatile = true;
+	}
+	return true;
+}
+
+bool VerifyMatchesReferenceMapping(ClientContext &context, const PhysicalTableScan &scan,
+                                   const MultiFileBindData &bind_data,
+                                   const vector<MultiFileColumnDefinition> &global_columns,
+                                   MultiFileGlobalState &temp_gstate, const TableFunctionFileReader &file_reader,
+                                   const MultiFileReaderData &actual_data,
+                                   const vector<MultiFileColumnDefinition> &orig_columns, bool use_cast_map,
+                                   idx_t file_idx, const SnapshotFileEntry &snapshot_entry, string &obstacle) {
+	MultiFileReaderData ref_data(file_reader.file);
+	auto ref_reader = make_shared_ptr<ReferenceMappingFileReader>(file_reader.file, orig_columns, use_cast_map);
+	ref_reader->file_list_idx = file_idx;
+	ref_data.reader = ref_reader;
+	for (const auto &constant : snapshot_entry.constant_columns) {
+		ref_data.constant_map.Add(MultiFileGlobalIndex(constant.first), constant.second);
+	}
+	auto column_ids = scan.column_ids;
+	const auto &file_row_number_idx = bind_data.reader_bind.file_row_number_idx;
+	if (file_row_number_idx.IsValid()) {
+		for (auto &column_id : column_ids) {
+			if (column_id.GetPrimaryIndex() == file_row_number_idx.GetIndex()) {
+				column_id = ColumnIndex(MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER);
+			}
+		}
+	}
+	MultiFileReader base_reader;
+	ReaderInitializeType ref_init;
+	try {
+		ref_init = base_reader.CreateMapping(context, ref_data, global_columns, column_ids, scan.table_filters.get(),
+		                                     temp_gstate.file_list, bind_data.reader_bind, bind_data.virtual_columns);
+	} catch (const std::exception &) {
+		obstacle = "lakehouse scan uses custom column mapping";
+		return false;
+	}
+	if (ref_init != ReaderInitializeType::INITIALIZED) {
+		obstacle = "lakehouse scan uses custom per-file filtering";
+		return false;
+	}
+	if (!TableFilterSetsMatch(actual_data.reader->filters.get(), ref_data.reader->filters.get())) {
+		obstacle = "lakehouse scan attaches custom per-file filters";
+		return false;
+	}
+	if (actual_data.expressions.size() != ref_data.expressions.size()) {
+		obstacle = "lakehouse scan produces custom per-file column expressions";
+		return false;
+	}
+	for (idx_t i = 0; i < actual_data.expressions.size(); i++) {
+		if (!actual_data.expressions[i] || !ref_data.expressions[i] ||
+		    !actual_data.expressions[i]->Equals(*ref_data.expressions[i])) {
+			obstacle = "lakehouse scan produces custom per-file column expressions";
+			return false;
+		}
+	}
+	if (actual_data.reader->expression_map.size() != ref_data.reader->expression_map.size()) {
+		obstacle = "lakehouse scan produces custom per-file filter expressions";
+		return false;
+	}
+	for (const auto &kv : actual_data.reader->expression_map) {
+		const auto it = ref_data.reader->expression_map.find(kv.first);
+		if (it == ref_data.reader->expression_map.end() || !kv.second.expression || !it->second.expression ||
+		    !kv.second.expression->Equals(*it->second.expression) ||
+		    kv.second.column_indexes != it->second.column_indexes) {
+			obstacle = "lakehouse scan produces custom per-file filter expressions";
+			return false;
+		}
+	}
+	if (actual_data.reader->column_indexes != ref_data.reader->column_indexes ||
+	    file_reader.virtual_columns != ref_reader->virtual_columns ||
+	    actual_data.reader->cast_map != ref_data.reader->cast_map) {
+		obstacle = "lakehouse scan overrides column or virtual column binding";
+		return false;
+	}
+	return true;
 }
 
 // Replays per-file positional deletes and constant column overrides on Workers without a catalog connection.
@@ -234,11 +467,67 @@ public:
 		return make_uniq<SnapshotMultiFileReader>(entries);
 	}
 
+	unique_ptr<MultiFileList> DynamicFilterPushdown(const MultiFileList &files,
+	                                                MultiFileDynamicPushdownInfo &pushdown_info) override {
+		// Prune strictly using frozen per-file `constant_columns` rather than `file.path` / Hive path parsing so
+		// logical filenames or catalog partition overrides are never mis-pruned.
+		const auto all_files = files.GetAllFiles();
+		vector<OpenFileInfo> surviving;
+		surviving.reserve(all_files.size());
+		bool pruned = false;
+		for (const auto &file : all_files) {
+			bool skip = false;
+			const auto it = path_to_entry.find(file.path);
+			if (it != path_to_entry.end()) {
+				const auto &entry = entries[it->second];
+				for (auto &filter_entry : pushdown_info.filters) {
+					const auto pos = filter_entry.GetIndex().GetIndex();
+					for (const auto &constant : entry.constant_columns) {
+						if (constant.first != pos) {
+							continue;
+						}
+						if (pos >= pushdown_info.column_indexes.size()) {
+							throw SerializationException("snapshot scan constant column position is out of bounds");
+						}
+						const auto &col_idx = pushdown_info.column_indexes[pos];
+						if (!col_idx.IsVirtualColumn()) {
+							const auto primary = col_idx.GetPrimaryIndex();
+							if (primary >= pushdown_info.column_types.size()) {
+								throw SerializationException("snapshot scan constant column index is out of bounds");
+							}
+							const auto &expected =
+							    col_idx.HasType() ? col_idx.GetScanType() : pushdown_info.column_types[primary];
+							if (constant.second.type() != expected) {
+								throw SerializationException(
+								    "snapshot scan constant column type does not match target column");
+							}
+						}
+						if (!EvaluateTableFilterAgainstConstant(pushdown_info.context, filter_entry.Filter(),
+						                                        constant.second)) {
+							skip = true;
+						}
+						break;
+					}
+					if (skip) {
+						break;
+					}
+				}
+			}
+			if (skip) {
+				pruned = true;
+			} else {
+				surviving.push_back(file);
+			}
+		}
+		return pruned ? make_uniq<SimpleMultiFileList>(std::move(surviving)) : nullptr;
+	}
+
 	ReaderInitializeType InitializeReader(MultiFileReaderData &reader_data, const MultiFileBindData &bind_data,
 	                                      const vector<MultiFileColumnDefinition> &global_columns,
 	                                      const vector<ColumnIndex> &global_column_ids,
 	                                      optional_ptr<TableFilterSet> table_filters, ClientContext &context,
 	                                      MultiFileGlobalState &gstate) override {
+		ValidateScanColumnIds(bind_data, global_column_ids);
 		if (const auto entry = FindEntry(*reader_data.reader)) {
 			for (const auto &constant : entry->constant_columns) {
 				if (constant.first >= global_column_ids.size()) {
@@ -257,12 +546,11 @@ public:
 		                                         table_filters, context, gstate);
 	}
 
-	void FinalizeBind(MultiFileReaderData &reader_data, const MultiFileOptions &file_options,
-	                  const MultiFileReaderBindData &options, const vector<MultiFileColumnDefinition> &global_columns,
-	                  const vector<ColumnIndex> &global_column_ids, ClientContext &context,
-	                  optional_ptr<MultiFileReaderGlobalState> global_state) override {
-		// Frozen per-file constants are inserted before base FinalizeBind because MultiFileColumnMapper uses the first
-		// matching entry in constant_map for each projected column index.
+	void FinalizeBind(MultiFileReaderData &reader_data, const MultiFileOptions &, const MultiFileReaderBindData &,
+	                  const vector<MultiFileColumnDefinition> &, const vector<ColumnIndex> &global_column_ids,
+	                  ClientContext &, optional_ptr<MultiFileReaderGlobalState>) override {
+		// Replay only the per-file constants frozen from the source reader's FinalizeBind on the Coordinator; calling
+		// base MultiFileReader::FinalizeBind would inject by-name NULLs under union_by_name + BY_FIELD_ID renames.
 		if (const auto entry = FindEntry(*reader_data.reader)) {
 			for (const auto &constant : entry->constant_columns) {
 				if (constant.first < global_column_ids.size()) {
@@ -270,8 +558,6 @@ public:
 				}
 			}
 		}
-		MultiFileReader::FinalizeBind(reader_data, file_options, options, global_columns, global_column_ids, context,
-		                              global_state);
 	}
 
 private:
@@ -309,7 +595,8 @@ void SerializeSnapshotScan(Serializer &serializer, const optional_ptr<FunctionDa
 				object.WriteProperty(103, "start", entry.file.row_groups->start);
 				object.WriteProperty(104, "end", entry.file.row_groups->end);
 			}
-			object.WritePropertyWithDefault(105, "deleted_rows", entry.deleted_rows);
+			object.WriteList(105, "deleted_rows", entry.deleted_rows.size(),
+			                 [&](Serializer::List &rows, idx_t r) { rows.WriteElement(entry.deleted_rows[r]); });
 			object.WriteList(106, "constant_columns", entry.constant_columns.size(),
 			                 [&](Serializer::List &constants, idx_t c) {
 				                 constants.WriteObject([&](Serializer &constant_obj) {
@@ -342,6 +629,7 @@ unique_ptr<FunctionData> DeserializeSnapshotScan(Deserializer &deserializer, Bou
 	vector<SnapshotFileEntry> entries;
 	vector<OpenFileInfo> files;
 	unordered_set<string> seen_paths;
+	idx_t total_deleted_rows = 0;
 	deserializer.ReadList(100, "entries", [&](Deserializer::List &list, idx_t) {
 		list.ReadObject([&](Deserializer &object) {
 			SnapshotFileEntry entry;
@@ -365,12 +653,17 @@ unique_ptr<FunctionData> DeserializeSnapshotScan(Deserializer &deserializer, Bou
 				}
 				entry.file.row_groups = row_groups;
 			}
-			object.ReadPropertyWithDefault(105, "deleted_rows", entry.deleted_rows);
-			for (idx_t i = 1; i < entry.deleted_rows.size(); i++) {
-				if (entry.deleted_rows[i] <= entry.deleted_rows[i - 1]) {
+			object.ReadList(105, "deleted_rows", [&](Deserializer::List &rows, idx_t) {
+				if (total_deleted_rows >= MAX_FROZEN_DELETED_ROWS) {
+					throw SerializationException("snapshot scan exceeds maximum frozen deleted row count");
+				}
+				const auto row = rows.ReadElement<idx_t>();
+				if (!entry.deleted_rows.empty() && row <= entry.deleted_rows.back()) {
 					throw SerializationException("snapshot scan deleted_rows must be strictly increasing");
 				}
-			}
+				entry.deleted_rows.push_back(row);
+				total_deleted_rows++;
+			});
 			unordered_set<idx_t> seen_const_cols;
 			object.ReadList(106, "constant_columns", [&](Deserializer::List &constants, idx_t) {
 				constants.ReadObject([&](Deserializer &constant_obj) {
@@ -408,14 +701,27 @@ unique_ptr<FunctionData> DeserializeSnapshotScan(Deserializer &deserializer, Bou
 	if (result->columns.size() != result->types.size()) {
 		throw SerializationException("snapshot scan columns and types count mismatch");
 	}
-	if (result->reader_bind.filename_idx.IsValid() &&
-	    result->reader_bind.filename_idx.GetIndex() != MultiFileReader::COLUMN_IDENTIFIER_FILENAME &&
-	    result->reader_bind.filename_idx.GetIndex() >= result->types.size()) {
-		throw SerializationException("snapshot scan filename_idx is out of bounds");
+	if (result->reader_bind.schema.size() > result->types.size()) {
+		throw SerializationException("snapshot scan schema exceeds declared column count");
 	}
-	if (result->reader_bind.file_row_number_idx.IsValid() &&
-	    result->reader_bind.file_row_number_idx.GetIndex() >= result->types.size()) {
-		throw SerializationException("snapshot scan file_row_number_idx is out of bounds");
+	if (result->reader_bind.filename_idx.IsValid() &&
+	    result->reader_bind.filename_idx.GetIndex() != MultiFileReader::COLUMN_IDENTIFIER_FILENAME) {
+		const auto idx = result->reader_bind.filename_idx.GetIndex();
+		if (idx >= result->types.size()) {
+			throw SerializationException("snapshot scan filename_idx is out of bounds");
+		}
+		if (result->types[idx] != LogicalType::VARCHAR) {
+			throw SerializationException("snapshot scan filename_idx column must have VARCHAR type");
+		}
+	}
+	if (result->reader_bind.file_row_number_idx.IsValid()) {
+		const auto idx = result->reader_bind.file_row_number_idx.GetIndex();
+		if (idx >= result->types.size()) {
+			throw SerializationException("snapshot scan file_row_number_idx is out of bounds");
+		}
+		if (result->types[idx] != LogicalType::BIGINT) {
+			throw SerializationException("snapshot scan file_row_number_idx column must have BIGINT type");
+		}
 	}
 	for (const auto &hive_idx : result->reader_bind.hive_partitioning_indexes) {
 		if (hive_idx.index >= result->types.size()) {
@@ -429,11 +735,37 @@ unique_ptr<FunctionData> DeserializeSnapshotScan(Deserializer &deserializer, Bou
 			}
 		}
 	}
+	for (idx_t i = 0; i < result->columns.size(); i++) {
+		ValidateColumnSchema(result->columns[i], result->types[i]);
+	}
+	for (idx_t i = 0; i < result->reader_bind.schema.size(); i++) {
+		ValidateColumnSchema(result->reader_bind.schema[i], result->types[i]);
+	}
 	const auto &global_columns = result->reader_bind.schema.empty() ? result->columns : result->reader_bind.schema;
 	for (const auto &column : global_columns) {
 		ValidateColumnIdentifiers(column, result->reader_bind.mapping);
 	}
+	auto &context = deserializer.Get<ClientContext &>();
+	const auto validate_defaults = [&](const vector<MultiFileColumnDefinition> &cols) {
+		for (const auto &column : cols) {
+			bool ignored_volatile = false;
+			string default_obstacle;
+			bool ok = false;
+			try {
+				ok = ValidateDefaultExpressions(context, column, ignored_volatile, default_obstacle);
+			} catch (const std::exception &ex) {
+				throw SerializationException("snapshot scan has an invalid default_expression: %s", ex.what());
+			}
+			if (!ok) {
+				throw SerializationException("snapshot scan default_expression is not allowed: %s", default_obstacle);
+			}
+		}
+	};
+	validate_defaults(result->columns);
+	validate_defaults(result->reader_bind.schema);
+
 	result->virtual_columns = deserializer.ReadProperty<virtual_column_map_t>(108, "virtual_columns");
+	ValidateVirtualColumns(result->virtual_columns);
 	if (result->reader_bind.file_row_number_idx.IsValid() &&
 	    !result->virtual_columns.count(MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER)) {
 		throw SerializationException("snapshot scan file_row_number_idx requires the file_row_number virtual column");
@@ -442,7 +774,10 @@ unique_ptr<FunctionData> DeserializeSnapshotScan(Deserializer &deserializer, Bou
 
 	auto data = make_uniq<TableFunctionMultiFileData>();
 	data->options.named_parameters = deserializer.ReadProperty<named_argument_map_t>(110, "named_parameters");
-	ValidateNamedParameters(info->function, data->options.named_parameters);
+	const auto param_error = FindNamedParameterObstacle(info->function, data->options.named_parameters);
+	if (!param_error.empty()) {
+		throw SerializationException(param_error);
+	}
 	data->options.multi_file_scan = deserializer.ReadProperty<bool>(111, "multi_file_scan");
 	result->bind_data = std::move(data);
 	return std::move(result);
@@ -451,8 +786,12 @@ unique_ptr<FunctionData> DeserializeSnapshotScan(Deserializer &deserializer, Bou
 // Resolves a local file path to an absolute path and populates file_size/last_modified for Worker verification.
 bool ResolveSnapshotFile(ClientContext &context, const PhysicalTableScan &scan, const MultiFileBindData &bind_data,
                          OpenFileInfo &file, uint64_t &size_bytes) {
-	const bool reads_file_name =
-	    bind_data.file_options.filename || ReadsVirtualColumn(scan, MultiFileReader::COLUMN_IDENTIFIER_FILENAME);
+	const bool reads_file_name = bind_data.file_options.filename ||
+	                             ReadsColumn(scan, MultiFileReader::COLUMN_IDENTIFIER_FILENAME) ||
+	                             (bind_data.reader_bind.filename_idx.IsValid() &&
+	                              ReadsColumn(scan, bind_data.reader_bind.filename_idx.GetIndex()));
+	const bool uses_hive =
+	    bind_data.file_options.hive_partitioning || !bind_data.reader_bind.hive_partitioning_indexes.empty();
 	size_bytes = UNKNOWN_FILE_BYTES;
 	const bool has_size = file.extended_info && file.extended_info->TryGetOption("file_size", size_bytes);
 	if (!IsLocalPath(file.path)) {
@@ -466,8 +805,7 @@ bool ResolveSnapshotFile(ClientContext &context, const PhysicalTableScan &scan, 
 		if (reads_file_name) {
 			return false;
 		}
-		if (bind_data.file_options.hive_partitioning &&
-		    HivePartitioning::Parse(absolute_path) != HivePartitioning::Parse(file.path)) {
+		if (uses_hive && HivePartitioning::Parse(absolute_path) != HivePartitioning::Parse(file.path)) {
 			return false;
 		}
 		file.path = std::move(absolute_path);
@@ -497,14 +835,7 @@ bool ResolveSnapshotFile(ClientContext &context, const PhysicalTableScan &scan, 
 	return true;
 }
 
-} // namespace
-
-void RegisterSnapshotScan(ExtensionLoader &loader) {
-	auto parquet_entry = loader.TryGetTableFunction("parquet_scan");
-	if (!parquet_entry) {
-		return;
-	}
-	const auto &parquet_fn = *parquet_entry->Cast<TableFunctionCatalogEntry>().functions.GetFunctionByOffset(0);
+TableFunction BuildSnapshotTableFunction(const TableFunction &parquet_fn) {
 	TableFunction snapshot_fn(SNAPSHOT_SCAN_NAME, {}, parquet_fn.function, BindSnapshotScan, parquet_fn.init_global,
 	                          parquet_fn.init_local);
 	snapshot_fn.cardinality = parquet_fn.cardinality;
@@ -525,7 +856,74 @@ void RegisterSnapshotScan(ExtensionLoader &loader) {
 	snapshot_fn.function_info = parquet_fn.function_info;
 	snapshot_fn.SetSerializeCallback(SerializeSnapshotScan);
 	snapshot_fn.SetDeserializeCallback(DeserializeSnapshotScan);
-	loader.RegisterFunction(std::move(snapshot_fn));
+	return snapshot_fn;
+}
+
+// Ensures `frozen.reader_bind.schema` covers column index `col_idx` when a generated column role (filename_idx or a
+// Hive partition index) is cleared due to a conflicting catalog override.
+void EnsureSchemaCoversColumn(FrozenSnapshotScan &frozen, idx_t col_idx) {
+	if (frozen.reader_bind.schema.empty() || col_idx < frozen.reader_bind.schema.size()) {
+		return;
+	}
+	const bool by_field_id = frozen.reader_bind.mapping == MultiFileColumnMappingMode::BY_FIELD_ID;
+	while (frozen.reader_bind.schema.size() <= col_idx && frozen.reader_bind.schema.size() < frozen.columns.size()) {
+		const idx_t next_idx = frozen.reader_bind.schema.size();
+		auto def = frozen.columns[next_idx];
+		if (by_field_id && (def.identifier.IsNull() || def.identifier.type().id() != LogicalTypeId::INTEGER)) {
+			def.identifier = Value::INTEGER(-1 - NumericCast<int32_t>(next_idx));
+		}
+		frozen.reader_bind.schema.push_back(std::move(def));
+	}
+}
+
+} // namespace
+
+void RegisterSnapshotScan(ExtensionLoader &loader) {
+	auto parquet_entry = loader.TryGetTableFunction("parquet_scan");
+	if (!parquet_entry) {
+		return;
+	}
+	const auto &parquet_fn = *parquet_entry->Cast<TableFunctionCatalogEntry>().functions.GetFunctionByOffset(0);
+	loader.RegisterFunction(BuildSnapshotTableFunction(parquet_fn));
+}
+
+bool EnsureSnapshotScanRegistered(DatabaseInstance &db) {
+	ExtensionLoader loader(db, "duckskein");
+	if (loader.TryGetTableFunction(SNAPSHOT_SCAN_NAME)) {
+		return true;
+	}
+	static std::mutex registration_lock;
+	std::lock_guard<std::mutex> guard(registration_lock);
+	if (loader.TryGetTableFunction(SNAPSHOT_SCAN_NAME)) {
+		return true;
+	}
+	auto parquet_entry = loader.TryGetTableFunction("parquet_scan");
+	if (!parquet_entry) {
+		return false;
+	}
+	const auto &parquet_fn = *parquet_entry->Cast<TableFunctionCatalogEntry>().functions.GetFunctionByOffset(0);
+	TableFunctionSet set(SNAPSHOT_SCAN_NAME);
+	set.AddFunction(BuildSnapshotTableFunction(parquet_fn));
+	CreateTableFunctionInfo info(std::move(set));
+	info.on_conflict = OnCreateConflict::IGNORE_ON_CONFLICT;
+	loader.RegisterFunction(std::move(info));
+	return true;
+}
+
+void ValidateDecodedSnapshotScan(const PhysicalTableScan &scan) {
+	if (scan.function.GetName() != SNAPSHOT_SCAN_NAME) {
+		return;
+	}
+	const auto *bind_data = dynamic_cast<const MultiFileBindData *>(scan.bind_data.get());
+	if (!bind_data || !dynamic_cast<const SnapshotMultiFileReader *>(bind_data->multi_file_reader.get())) {
+		throw SerializationException("duckskein_snapshot_scan lacks valid MultiFileBindData");
+	}
+	ValidateScanColumnIds(*bind_data, scan.column_ids);
+	for (const auto pid : scan.projection_ids) {
+		if (pid >= scan.column_ids.size()) {
+			throw SerializationException("snapshot scan projection_id is out of bounds");
+		}
+	}
 }
 
 bool TryFreezeSnapshotScan(ClientContext &context, const PhysicalTableScan &scan, FrozenSnapshotScan &result,
@@ -540,6 +938,7 @@ bool TryFreezeSnapshotScan(ClientContext &context, const PhysicalTableScan &scan
 	}
 	auto &bind_data = *bind_data_ptr;
 
+	EnsureSnapshotScanRegistered(*context.db);
 	auto entry = Catalog::GetEntry<TableFunctionCatalogEntry>(
 	    context,
 	    QualifiedName(Identifier::SystemCatalog(), Identifier::DefaultSchema(), Identifier(SNAPSHOT_SCAN_NAME)),
@@ -552,8 +951,21 @@ bool TryFreezeSnapshotScan(ClientContext &context, const PhysicalTableScan &scan
 		return false;
 	}
 
+	// Require exact TableFunctionMultiFileWrapper backed by Parquet before touching files so custom interfaces or
+	// TableFunctionMultiFileWrapper subclasses with custom FinalizeScan are never frozen (even when empty).
+	const auto &interface_ref = *bind_data.interface;
+	const auto *wrapper_ptr = dynamic_cast<const TableFunctionMultiFileWrapper *>(&interface_ref);
 	const auto *source_tf_data = dynamic_cast<const TableFunctionMultiFileData *>(bind_data.bind_data.get());
-	if (source_tf_data && source_tf_data->options.named_parameters.contains("encryption_config")) {
+	if (!wrapper_ptr || typeid(interface_ref) != typeid(TableFunctionMultiFileWrapper) || !source_tf_data) {
+		obstacle = "lakehouse scan uses a custom file reader interface";
+		return false;
+	}
+	const auto &wrapper = *wrapper_ptr;
+	if (wrapper.function.bind != snapshot_info->function.bind) {
+		obstacle = "lakehouse scan contains a non-Parquet or inlined file reader";
+		return false;
+	}
+	if (source_tf_data->options.named_parameters.contains("encryption_config")) {
 		obstacle = "the keys of an encrypted file are only known to the Coordinator";
 		return false;
 	}
@@ -573,7 +985,6 @@ bool TryFreezeSnapshotScan(ClientContext &context, const PhysicalTableScan &scan
 	temp_gstate.op = &scan;
 	temp_gstate.global_state = bind_data.interface->InitializeGlobalState(context, bind_data, temp_gstate);
 
-	const auto *wrapper = dynamic_cast<const TableFunctionMultiFileWrapper *>(bind_data.interface.get());
 	const auto all_files = bind_data.file_list->GetAllFiles();
 
 	FrozenSnapshotScan frozen;
@@ -585,12 +996,9 @@ bool TryFreezeSnapshotScan(ClientContext &context, const PhysicalTableScan &scan
 	frozen.names = bind_data.names;
 	frozen.virtual_columns = bind_data.virtual_columns;
 	frozen.table_columns = bind_data.table_columns;
-	if (source_tf_data) {
-		frozen.named_parameters = source_tf_data->options.named_parameters;
-		frozen.multi_file_scan = source_tf_data->options.multi_file_scan;
-	} else {
-		frozen.multi_file_scan = all_files.size() > 1;
-	}
+	frozen.named_parameters = source_tf_data->options.named_parameters;
+	frozen.multi_file_scan = source_tf_data->options.multi_file_scan;
+
 	// Validate schema default_expressions before MultiFileColumnMapper folds them into constants during per-file
 	// binding, because the raw ParsedExpression is serialized to Workers and re-bound there.
 	for (const auto &col : global_columns) {
@@ -601,6 +1009,9 @@ bool TryFreezeSnapshotScan(ClientContext &context, const PhysicalTableScan &scan
 
 	bool captured_file_options = false;
 	named_argument_map_t captured_named_parameters;
+	idx_t total_deleted_rows = 0;
+	bool clear_filename_idx = false;
+	unordered_set<idx_t> conflicting_hive_cols;
 
 	// Note: DuckDB's MultiFileReader contract declares custom chunk transforms via RequiresExtraColumns() /
 	// reader_data.extra_columns. Subclasses that override FinalizeChunk to mutate already-projected columns without
@@ -646,6 +1057,10 @@ bool TryFreezeSnapshotScan(ClientContext &context, const PhysicalTableScan &scan
 			}
 		}
 
+		// Snapshot the unmodified file schema before InitializeReader appends virtual columns.
+		const auto orig_columns = file_reader->GetColumns();
+		const bool use_cast_map = file_reader->UseCastMap();
+
 		reader_data.reader->file_list_idx = file_idx;
 		const auto init_result = bind_data.multi_file_reader->InitializeReader(
 		    reader_data, bind_data, global_columns, scan.column_ids, scan.table_filters.get(), context, temp_gstate);
@@ -677,8 +1092,13 @@ bool TryFreezeSnapshotScan(ClientContext &context, const PhysicalTableScan &scan
 				obstacle = "lakehouse file with deletes has unknown row count";
 				return false;
 			}
-			snapshot_entry.deleted_rows =
-			    ExtractDeletedRows(*reader_data.reader->deletion_filter, file_rows.GetIndex());
+			const idx_t remaining_budget = MAX_FROZEN_DELETED_ROWS - total_deleted_rows;
+			if (!ExtractDeletedRows(*reader_data.reader->deletion_filter, file_rows.GetIndex(), remaining_budget,
+			                        snapshot_entry.deleted_rows)) {
+				obstacle = "lakehouse scan has too many frozen positional deletes";
+				return false;
+			}
+			total_deleted_rows += snapshot_entry.deleted_rows.size();
 		}
 
 		unordered_set<idx_t> captured_constants;
@@ -696,7 +1116,8 @@ bool TryFreezeSnapshotScan(ClientContext &context, const PhysicalTableScan &scan
 			if (IsStandardVirtualColumn(vid) || captured_constants.count(i) > 0) {
 				continue;
 			}
-			if (reader_data.expressions[i]->GetExpressionType() == ExpressionType::VALUE_CONSTANT) {
+			if (reader_data.expressions[i] &&
+			    reader_data.expressions[i]->GetExpressionType() == ExpressionType::VALUE_CONSTANT) {
 				captured_constants.insert(i);
 				snapshot_entry.constant_columns.emplace_back(
 				    i, reader_data.expressions[i]->Cast<BoundConstantExpression>().GetValue());
@@ -705,19 +1126,75 @@ bool TryFreezeSnapshotScan(ClientContext &context, const PhysicalTableScan &scan
 				return false;
 			}
 		}
-		// Validate non-trivial expressions produced for this file (e.g. casts or default_expression calls) for
-		// session state, serializability, and volatility before allowing distribution or replication.
+		// Validate non-trivial expressions produced for this file (both in `expressions` and in `expression_map` where
+		// CreateFilters moves filtered column expressions) for session state, serializability, and volatility.
 		for (const auto &expr : reader_data.expressions) {
-			if (!expr || IsTrivialExpression(*expr)) {
-				continue;
-			}
-			const auto expr_obstacle = FindExpressionObstacle(context, *expr);
-			if (!expr_obstacle.empty()) {
-				obstacle = expr_obstacle;
+			if (!expr) {
+				obstacle = "lakehouse scan produced an empty column expression";
 				return false;
 			}
-			if (expr->IsVolatile()) {
-				frozen.has_volatile_expression = true;
+			if (!ValidateFileExpression(context, *expr, frozen.has_volatile_expression, obstacle)) {
+				return false;
+			}
+		}
+		for (const auto &kv : reader_data.reader->expression_map) {
+			if (!kv.second.expression) {
+				obstacle = "lakehouse scan produced an empty filter expression";
+				return false;
+			}
+			if (!ValidateFileExpression(context, *kv.second.expression, frozen.has_volatile_expression, obstacle)) {
+				return false;
+			}
+		}
+		// Verify that Worker-side SnapshotMultiFileReader (base CreateMapping + frozen constant_columns) will produce
+		// the exact same filters, expressions, expression_map, column_indexes, and virtual column bindings.
+		if (!VerifyMatchesReferenceMapping(context, scan, bind_data, global_columns, temp_gstate, *file_reader,
+		                                   reader_data, orig_columns, use_cast_map, file_idx, snapshot_entry,
+		                                   obstacle)) {
+			return false;
+		}
+
+		// Detect frozen constant overrides that differ from physical path / Hive parsing so Worker pre-open
+		// CanSkipFileFromFilters never prunes files using the wrong path value.
+		std::map<string, string> parsed_hive;
+		bool hive_parsed = false;
+		for (const auto &constant : snapshot_entry.constant_columns) {
+			if (constant.first >= scan.column_ids.size()) {
+				continue;
+			}
+			const auto col_id = scan.column_ids[constant.first].GetPrimaryIndex();
+			if (col_id == MultiFileReader::COLUMN_IDENTIFIER_FILENAME) {
+				if (constant.second != Value(snapshot_entry.file.path)) {
+					obstacle = "lakehouse scan overrides virtual filename column";
+					return false;
+				}
+			} else if (col_id == MultiFileReader::COLUMN_IDENTIFIER_FILE_INDEX) {
+				if (constant.second.IsNull() || constant.second.type() != LogicalType::UBIGINT) {
+					obstacle = "lakehouse scan overrides virtual file_index column";
+					return false;
+				}
+				snapshot_entry.file.file_index = constant.second.GetValue<uint64_t>();
+			} else if (frozen.reader_bind.filename_idx.IsValid() &&
+			           col_id == frozen.reader_bind.filename_idx.GetIndex() && col_id < frozen.types.size()) {
+				if (constant.second != Value(snapshot_entry.file.path)) {
+					clear_filename_idx = true;
+				}
+			} else {
+				for (const auto &hp : frozen.reader_bind.hive_partitioning_indexes) {
+					if (hp.index != col_id) {
+						continue;
+					}
+					if (!hive_parsed) {
+						parsed_hive = HivePartitioning::Parse(snapshot_entry.file.path);
+						hive_parsed = true;
+					}
+					const auto it = parsed_hive.find(hp.value);
+					if (it == parsed_hive.end() || bind_data.file_options.GetHivePartitionValue(
+					                                   it->second, hp.value, context) != constant.second) {
+						conflicting_hive_cols.insert(hp.index);
+					}
+					break;
+				}
 			}
 		}
 
@@ -729,11 +1206,35 @@ bool TryFreezeSnapshotScan(ClientContext &context, const PhysicalTableScan &scan
 		frozen.entries.push_back(std::move(snapshot_entry));
 	}
 
+	if (clear_filename_idx && frozen.reader_bind.filename_idx.IsValid()) {
+		const auto old_idx = frozen.reader_bind.filename_idx.GetIndex();
+		frozen.reader_bind.filename_idx.SetInvalid();
+		frozen.file_options.filename = false;
+		EnsureSchemaCoversColumn(frozen, old_idx);
+	}
+	if (!conflicting_hive_cols.empty()) {
+		auto &hive = frozen.reader_bind.hive_partitioning_indexes;
+		hive.erase(
+		    std::remove_if(hive.begin(), hive.end(),
+		                   [&](const HivePartitioningIndex &hp) { return conflicting_hive_cols.count(hp.index) > 0; }),
+		    hive.end());
+		frozen.file_options.hive_partitioning = false;
+		for (const auto col_idx : conflicting_hive_cols) {
+			EnsureSchemaCoversColumn(frozen, col_idx);
+		}
+	}
+
+	const auto param_obstacle = FindNamedParameterObstacle(snapshot_info->function, frozen.named_parameters);
+	if (!param_obstacle.empty()) {
+		obstacle = param_obstacle;
+		return false;
+	}
+
 	result = std::move(frozen);
 	return true;
 }
 
-idx_t CountSnapshotFileRowGroups(ClientContext &context, const FrozenSnapshotScan &frozen, const OpenFileInfo &file) {
+idx_t CountSnapshotFileRowGroups(ClientContext &context, FrozenSnapshotScan &frozen, const OpenFileInfo &file) {
 	const auto *info = dynamic_cast<const TableFunctionMultiFileInfo *>(frozen.function.function_info.get());
 	if (!info || !info->function.get_partition_stats) {
 		return 1;
@@ -749,7 +1250,23 @@ idx_t CountSnapshotFileRowGroups(ClientContext &context, const FrozenSnapshotSca
 	}
 	const BoundTableFunction bound_function(file_reader->GetFunction());
 	GetPartitionStatsInput stats_input(bound_function, file_reader->bind_data.get());
-	return MaxValue<idx_t>(1, bound_function.get_partition_stats(context, stats_input).size());
+	const auto stats = bound_function.get_partition_stats(context, stats_input);
+	const auto it = frozen.path_to_entry.find(file.path);
+	if (it != frozen.path_to_entry.end() && !stats.empty()) {
+		auto &offsets = frozen.entries[it->second].row_group_offsets;
+		offsets.clear();
+		offsets.reserve(stats.size() + 1);
+		idx_t running = 0;
+		offsets.push_back(0);
+		for (const auto &rg_stat : stats) {
+			if (rg_stat.row_start.IsValid()) {
+				running = rg_stat.row_start.GetIndex();
+			}
+			running += rg_stat.count;
+			offsets.push_back(running);
+		}
+	}
+	return MaxValue<idx_t>(1, stats.size());
 }
 
 unique_ptr<FunctionData> MakeSnapshotBindData(const FrozenSnapshotScan &frozen,
@@ -776,6 +1293,17 @@ unique_ptr<FunctionData> MakeSnapshotBindData(const FrozenSnapshotScan &frozen,
 		}
 		SnapshotFileEntry worker_entry = frozen.entries[entry_idx.GetIndex()];
 		worker_entry.file = part_file;
+		if (part_file.row_groups && !worker_entry.deleted_rows.empty() && !worker_entry.row_group_offsets.empty()) {
+			const auto &rg = *part_file.row_groups;
+			if (rg.start <= rg.end && rg.end < worker_entry.row_group_offsets.size()) {
+				const idx_t start_row = worker_entry.row_group_offsets[rg.start];
+				const idx_t end_row = worker_entry.row_group_offsets[rg.end];
+				auto first =
+				    std::lower_bound(worker_entry.deleted_rows.begin(), worker_entry.deleted_rows.end(), start_row);
+				auto last = std::lower_bound(first, worker_entry.deleted_rows.end(), end_row);
+				worker_entry.deleted_rows = vector<idx_t>(first, last);
+			}
+		}
 		worker_entries.push_back(std::move(worker_entry));
 	}
 	auto result = make_uniq<MultiFileBindData>();

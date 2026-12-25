@@ -245,8 +245,9 @@ void WorkerQuery::ServeCoordinator(unique_ptr<TcpStream> connection) {
 		}
 	}
 	Stop();
-	// If the connection has broken, the statement may have succeeded, but not without the report of this Worker.
-	if (copy_report && copy_report->RowsSent()[0] == 0) {
+	// If the connection has broken, the statement may have succeeded, but only if this Worker finished sending its full
+	// COPY report (including EXCHANGE_END).
+	if (copy_report && !copy_report->HasFinished()) {
 		DiscardFiles();
 	}
 }

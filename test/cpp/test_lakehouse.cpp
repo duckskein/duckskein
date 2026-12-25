@@ -26,6 +26,8 @@
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/main/extension_helper.hpp"
+#include "duckdb/main/query_result_stream.hpp"
 #include "duckdb/main/secret/secret.hpp"
 #include "duckdb/main/secret/secret_manager.hpp"
 #include "duckdb/optimizer/optimizer.hpp"
@@ -33,17 +35,27 @@
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/parser/parser.hpp"
+#include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
+#include "duckdb/planner/filter/expression_filter.hpp"
+#include "duckdb/function/builtin_function_lookup.hpp"
 #include "duckdb/planner/operator/logical_copy_to_file.hpp"
 #include "duckdb/planner/operator/logical_extension_operator.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/planner.hpp"
 #include "duckdb/storage/statistics/base_statistics.hpp"
 #include "duckdb/storage/statistics/numeric_stats.hpp"
+#include "duckskein_extension.hpp"
+#include "duckskein/common/core_build.hpp"
+#include "duckskein/exchange/exchange_input.hpp"
+#include "duckskein/exchange/exchange_output.hpp"
 #include "duckskein/execution/coordinator_query.hpp"
 #include "duckskein/execution/distributed_copy.hpp"
 #include "duckskein/execution/query_messages.hpp"
+#include "duckskein/execution/worker_server.hpp"
+#include "duckskein/network/tcp_transport.hpp"
 #include "duckskein/planning/distributed_plan.hpp"
 #include "duckskein/planning/fragmenter.hpp"
 #include "duckskein/planning/plan_operators.hpp"
@@ -109,17 +121,27 @@ struct LakehouseTableSpec {
 	bool add_custom_const_virtual = false;
 	bool add_custom_expr_virtual = false;
 	bool custom_non_tf_bind_data = false;
+	bool finalizing_wrapper = false;
 	bool filename_option = false;
+	bool file_row_number_option = false;
 	bool hive_partitioning = false;
+	bool union_by_name = false;
+	bool skip_base_finalize_bind = false;
+	bool skip_dynamic_filter_pushdown = false;
+	bool populate_union_readers = false;
+	bool attach_extra_file_filter = false;
+	bool override_file_row_number_expr = false;
+	bool override_file_row_number_session = false;
+	bool custom_mapping_expr = false;
+	bool add_extra_unsupported_kwarg = false;
 	Value encryption_config_param;
 	named_argument_map_t parquet_options;
-	// Optional hook invoked in CreateReader to enrich/clone OpenFileInfo (for R2-8A-3) or override per-file
-	// Parquet options (for R2-8A-4).
+	// Optional hook invoked in CreateReader to enrich/clone OpenFileInfo or override per-file Parquet options.
 	std::function<OpenFileInfo(const OpenFileInfo &, idx_t)> enrich_file;
 	std::function<named_argument_map_t(idx_t)> per_file_named_params;
-	// Optional counter incremented whenever get_partition_stats runs on a TableFunctionFileReader (for R2-8A-5).
+	// Optional counter incremented whenever get_partition_stats runs on a TableFunctionFileReader.
 	shared_ptr<std::atomic<idx_t>> partition_stats_calls;
-	// Optional post-CreateReader hook to attach metadata onto file_reader->file after binding (for R2-8A-3).
+	// Optional post-CreateReader hook to attach metadata onto file_reader->file after binding.
 	std::function<void(OpenFileInfo &, idx_t)> post_create_file_mutator;
 };
 
@@ -290,6 +312,36 @@ private:
 	unique_ptr<BaseFileReaderOptions> saved_options;
 };
 
+// Subclass of TableFunctionMultiFileWrapper whose FinalizeScan emits a synthetic row after all files are read.
+class FinalizingParquetWrapper : public TableFunctionMultiFileWrapper {
+public:
+	FinalizingParquetWrapper(TableFunction function_p, TableFunctionMultiFileSettings settings_p)
+	    : TableFunctionMultiFileWrapper(std::move(function_p), std::move(settings_p)) {
+	}
+
+	bool FinalizeScan(ClientContext &, GlobalTableFunctionState &, DataChunk &output) override {
+		if (emitted.exchange(true)) {
+			return false;
+		}
+		output.SetChildCardinality(1);
+		for (idx_t c = 0; c < output.ColumnCount(); c++) {
+			if (output.data[c].GetType().id() == LogicalTypeId::BIGINT) {
+				output.data[c].SetValue(0, Value::BIGINT(9999));
+			} else {
+				output.data[c].SetValue(0, Value("finalized"));
+			}
+		}
+		return true;
+	}
+
+	unique_ptr<MultiFileReaderInterface> Copy() override {
+		return make_uniq<FinalizingParquetWrapper>(function, settings);
+	}
+
+private:
+	std::atomic<bool> emitted {false};
+};
+
 class LakehouseMultiFileReader : public MultiFileReader {
 public:
 	explicit LakehouseMultiFileReader(shared_ptr<LakehouseTableSpec> spec_p) : spec(std::move(spec_p)) {
@@ -303,7 +355,9 @@ public:
 	bool Bind(MultiFileOptions &options, MultiFileList &, vector<LogicalType> &return_types, vector<Identifier> &names,
 	          MultiFileReaderBindData &bind_data) override {
 		options.filename = spec->filename_option;
+		options.file_row_number = spec->file_row_number_option;
 		options.hive_partitioning = spec->hive_partitioning;
+		options.union_by_name = spec->union_by_name;
 		for (const auto &col : spec->schema) {
 			names.push_back(col.name);
 			return_types.push_back(col.type);
@@ -311,6 +365,14 @@ public:
 		}
 		bind_data.mapping = spec->mapping;
 		return true;
+	}
+
+	unique_ptr<MultiFileList> DynamicFilterPushdown(const MultiFileList &files,
+	                                                MultiFileDynamicPushdownInfo &pushdown_info) override {
+		if (spec->skip_dynamic_filter_pushdown) {
+			return nullptr;
+		}
+		return MultiFileReader::DynamicFilterPushdown(files, pushdown_info);
 	}
 
 	unique_ptr<MultiFileReaderGlobalState> InitializeGlobalState(ClientContext &, const MultiFileOptions &,
@@ -406,6 +468,21 @@ public:
 		}
 		auto res = MultiFileReader::InitializeReader(reader_data, bind_data, global_columns, global_column_ids,
 		                                             table_filters, context, gstate);
+		if (res == ReaderInitializeType::INITIALIZED && spec->attach_extra_file_filter) {
+			if (!reader_data.reader->filters) {
+				reader_data.reader->filters = make_uniq<TableFilterSet>();
+			}
+			auto neq = BoundComparisonExpression::Create(ExpressionType::COMPARE_NOTEQUAL,
+			                                             make_uniq<BoundReferenceExpression>(LogicalType::BIGINT, 0ULL),
+			                                             make_uniq<BoundConstantExpression>(Value::BIGINT(2)));
+			reader_data.reader->filters->PushFilter(ProjectionIndex(0), make_uniq<ExpressionFilter>(std::move(neq)));
+		}
+		if (res == ReaderInitializeType::INITIALIZED && spec->custom_mapping_expr && !reader_data.expressions.empty()) {
+			vector<unique_ptr<Expression>> args;
+			args.push_back(std::move(reader_data.expressions[0]));
+			args.push_back(make_uniq<BoundConstantExpression>(Value::BIGINT(1000)));
+			reader_data.expressions[0] = BindBuiltinScalarExpression(context, "+", std::move(args));
+		}
 		if ((spec->require_local_extra_columns || spec->require_extra_columns) &&
 		    res == ReaderInitializeType::INITIALIZED) {
 			reader_data.expressions.push_back(make_uniq<BoundConstantExpression>(Value::BIGINT(1)));
@@ -429,8 +506,10 @@ public:
 				}
 			}
 		}
-		MultiFileReader::FinalizeBind(reader_data, file_options, options, global_columns, global_column_ids, context,
-		                              global_state);
+		if (!spec->skip_base_finalize_bind) {
+			MultiFileReader::FinalizeBind(reader_data, file_options, options, global_columns, global_column_ids,
+			                              context, global_state);
+		}
 	}
 
 	unique_ptr<Expression> GetConstantVirtualColumn(MultiFileReaderData &reader_data, idx_t column_id,
@@ -454,6 +533,24 @@ public:
 			return MultiFileReaderVirtualColumnBinding(
 			    make_uniq<BoundReferenceExpression>(LogicalType::BIGINT, local_index.GetIndex()),
 			    {MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER});
+		}
+		if (column_id == MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER && spec->override_file_row_number_expr) {
+			vector<unique_ptr<Expression>> args;
+			args.push_back(make_uniq<BoundReferenceExpression>(LogicalType::BIGINT, local_index.GetIndex()));
+			args.push_back(make_uniq<BoundConstantExpression>(Value::BIGINT(100)));
+			return MultiFileReaderVirtualColumnBinding(BindBuiltinScalarExpression(context, "+", std::move(args)),
+			                                           {MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER});
+		}
+		if (column_id == MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER && spec->override_file_row_number_session) {
+			vector<unique_ptr<Expression>> setting_args;
+			setting_args.push_back(make_uniq<BoundConstantExpression>(Value("threads")));
+			auto setting = BindBuiltinScalarExpression(context, "current_setting", std::move(setting_args));
+			auto cast_setting = BoundCastExpression::AddCastToType(context, std::move(setting), LogicalType::BIGINT);
+			vector<unique_ptr<Expression>> add_args;
+			add_args.push_back(make_uniq<BoundReferenceExpression>(LogicalType::BIGINT, local_index.GetIndex()));
+			add_args.push_back(std::move(cast_setting));
+			return MultiFileReaderVirtualColumnBinding(BindBuiltinScalarExpression(context, "+", std::move(add_args)),
+			                                           {MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER});
 		}
 		return MultiFileReader::GetVirtualColumnExpression(context, reader_data, local_columns, column_id, type,
 		                                                   local_index);
@@ -492,6 +589,9 @@ void RegisterLakehouseTable(DuckDB &db, const string &name, shared_ptr<Lakehouse
 		if (fn_info.spec->custom_non_tf_bind_data) {
 			interface =
 			    make_uniq<CustomBindDataInterface>(fn_info.parquet_info->function, fn_info.parquet_info->settings);
+		} else if (fn_info.spec->finalizing_wrapper) {
+			interface =
+			    make_uniq<FinalizingParquetWrapper>(fn_info.parquet_info->function, fn_info.parquet_info->settings);
 		} else {
 			interface = make_uniq<TableFunctionMultiFileWrapper>(fn_info.parquet_info->function,
 			                                                     fn_info.parquet_info->settings);
@@ -506,9 +606,23 @@ void RegisterLakehouseTable(DuckDB &db, const string &name, shared_ptr<Lakehouse
 		for (const auto &kv : fn_info.spec->parquet_options) {
 			interface->ParseOption(context, kv.first, kv.second, file_options, *options);
 		}
-		return MultiFileFunction<TableFunctionMultiFileWrapper>::MultiFileBindInternal(
+		auto bound = MultiFileFunction<TableFunctionMultiFileWrapper>::MultiFileBindInternal(
 		    context, std::move(reader), std::move(file_list), return_types, names, std::move(file_options),
 		    std::move(options), std::move(interface));
+		if (fn_info.spec->add_extra_unsupported_kwarg) {
+			auto &mbd = bound->Cast<MultiFileBindData>();
+			auto &tfd = mbd.bind_data->Cast<TableFunctionMultiFileData>();
+			tfd.options.named_parameters[Identifier("custom_extra_opt")] = Value::INTEGER(123);
+		}
+		if (fn_info.spec->populate_union_readers) {
+			auto &mbd = bound->Cast<MultiFileBindData>();
+			auto &tfd = mbd.bind_data->Cast<TableFunctionMultiFileData>();
+			for (idx_t i = 0; i < fn_info.spec->files.size(); i++) {
+				auto r = mbd.interface->CreateReader(context, fn_info.spec->files[i], tfd.options, mbd.file_options);
+				mbd.union_readers.push_back(r->GetUnionData(i));
+			}
+		}
+		return bound;
 	};
 
 	auto get_virtual_columns = [](ClientContext &context, optional_ptr<FunctionData> bind_data_p) {
@@ -1529,11 +1643,19 @@ TEST_CASE("Catalog cardinality and column statistics are preserved for distribut
 	REQUIRE(std::find(sent_a_small.begin(), sent_a_small.end(), idx_t(100)) != sent_a_small.end());
 	REQUIRE(std::find(sent_b_small.begin(), sent_b_small.end(), idx_t(1000)) != sent_b_small.end());
 
-	// Verify custom non-TableFunctionMultiFileData bind_data does not crash EstimateRowsByFileSize or CountRowGroups.
+	// Verify custom non-TableFunctionMultiFileData bind_data does not crash EstimateRowsByFileSize or CountRowGroups
+	// and falls back cleanly under duckskein_execution = 'on' while refusing cleanly under 'force'.
 	auto custom_bd_spec = make_shared_ptr<LakehouseTableSpec>(*dim_spec);
 	custom_bd_spec->custom_non_tf_bind_data = true;
 	RegisterLakehouseTable(cluster.Instance(0), "lh_custom_bd", custom_bd_spec);
-	cluster.Compare("SELECT count(*), sum(k) FROM lh_custom_bd()");
+	REQUIRE_THAT(cluster.FailDistributed("SELECT count(*), sum(k) FROM lh_custom_bd()"),
+	             Catch::Matchers::Contains("UNSUPPORTED_STATEMENT") &&
+	                 Catch::Matchers::Contains("custom file reader interface"));
+	Run(con, "SET duckskein_execution = 'on'");
+	auto custom_on = Rows(*Run(con, "SELECT count(*), sum(k) FROM lh_custom_bd()"));
+	Run(con, "SET duckskein_execution = 'off'");
+	auto custom_off = Rows(*Run(con, "SELECT count(*), sum(k) FROM lh_custom_bd()"));
+	REQUIRE(custom_on == custom_off);
 
 	// Verify explicit_cardinality on read_parquet is preserved by EstimateRowsByFileSize.
 	const auto pq_glob = dir.Path("lh_dim_*.parquet");
@@ -2017,17 +2139,18 @@ TEST_CASE("Malformed and mutated SnapshotScan plans and StartQueryMessage secret
 			REQUIRE_FALSE(range_obstacle.empty());
 		}
 
-		// TryFreezeSnapshotScan cleanly reports missing registration on a DuckDB without duckskein loaded.
+		// TryFreezeSnapshotScan cleanly reports missing registration when parquet_scan is not loaded.
 		{
-			DuckDB bare_db(nullptr);
+			DBConfig no_ext_cfg;
+			no_ext_cfg.options.load_extensions = false;
+			DuckDB bare_db(nullptr, &no_ext_cfg);
 			Connection bare_con(bare_db);
-			RegisterLakehouseTable(bare_db, "bare_lake", spec);
 			bare_con.context->RunFunctionInTransaction([&]() {
-				Parser parser(*bare_con.context);
-				parser.ParseQuery("SELECT id, s FROM bare_lake()");
-				Planner planner(*bare_con.context);
+				Parser parser(*con.context);
+				parser.ParseQuery("SELECT id, s FROM lake_fuzz()");
+				Planner planner(*con.context);
 				planner.CreatePlan(std::move(parser.statements[0]));
-				auto phys = PhysicalPlanGenerator(*bare_con.context).Plan(std::move(planner.plan));
+				auto phys = PhysicalPlanGenerator(*con.context).Plan(std::move(planner.plan));
 				auto &bare_scan = phys->Root().Cast<PhysicalTableScan>();
 				FrozenSnapshotScan unused;
 				string bare_obstacle;
@@ -2067,11 +2190,12 @@ TEST_CASE("Malformed and mutated SnapshotScan plans and StartQueryMessage secret
 }
 
 //===--------------------------------------------------------------------===//
-// Level-3 Review Remediation Tests (PR8-1 through PR8-13)
+// Snapshot Scan, Secret Forwarding, and Transactional Copy Hardening Tests
 //===--------------------------------------------------------------------===//
 
-TEST_CASE("PR8-1: SnapshotMultiFileReader preserves per-file deletes and constants under DynamicFilterPushdown",
-          "[l3probe][lakehouse]") {
+TEST_CASE("SnapshotMultiFileReader preserves per-file deletes and constants under DynamicFilterPushdown "
+          "(DSK-SOURCE-018, DSK-SOURCE-019)",
+          "[lakehouse]") {
 	TestCluster cluster;
 	TestDirectory dir;
 	auto &con = cluster.Coordinator();
@@ -2119,8 +2243,8 @@ TEST_CASE("PR8-1: SnapshotMultiFileReader preserves per-file deletes and constan
 	REQUIRE(Rows(*dist) == vector<string> {"SURVIVING_GOOD | 3000 | 10498500"});
 }
 
-TEST_CASE("PR8-2: TryFreezeSnapshotScan preserves original file_index when earlier files are skipped",
-          "[l3probe][lakehouse]") {
+TEST_CASE("TryFreezeSnapshotScan preserves original file_index when earlier files are skipped (DSK-SOURCE-018)",
+          "[lakehouse]") {
 	TestCluster cluster;
 	TestDirectory dir;
 	auto &con = cluster.Coordinator();
@@ -2152,8 +2276,9 @@ TEST_CASE("PR8-2: TryFreezeSnapshotScan preserves original file_index when earli
 	                /*ordered=*/true);
 }
 
-TEST_CASE("PR8-3, PR8-4, PR8-5: Remote OVERWRITE commit, remote ROLLBACK cleanup, and remote spool auth",
-          "[l3probe][lakehouse][secrets]") {
+TEST_CASE("Remote OVERWRITE commit, remote ROLLBACK cleanup, and remote spool authentication "
+          "(DSK-SOURCE-020, DSK-WRITE-019, DSK-WRITE-021)",
+          "[lakehouse][secrets]") {
 	TestCertificates certs;
 	TestDirectory dir;
 	const string key_id = "KEY_PROBE";
@@ -2192,7 +2317,7 @@ TEST_CASE("PR8-3, PR8-4, PR8-5: Remote OVERWRITE commit, remote ROLLBACK cleanup
 	                MultiFileColumnDefinition("v", LogicalType::BIGINT)};
 	RegisterLakehouseTable(cluster.Instance(0), "remote_probe", spec);
 
-	SECTION("PR8-3: Auto-commit remote OVERWRITE removes replaced files without invalidating DB") {
+	SECTION("Auto-commit remote OVERWRITE removes replaced files without invalidating DB") {
 		std::filesystem::create_directories(dir.Path("ow_out"));
 		const auto old_local = dir.Path("ow_out/old.parquet");
 		{
@@ -2212,7 +2337,7 @@ TEST_CASE("PR8-3, PR8-4, PR8-5: Remote OVERWRITE commit, remote ROLLBACK cleanup
 		REQUIRE(GetText(coord, "SELECT 1") == "1");
 	}
 
-	SECTION("PR8-4: Remote ROLLBACK cleans up newly written Parquet files via forwarded secrets") {
+	SECTION("Remote ROLLBACK cleans up newly written Parquet files via forwarded secrets") {
 		Run(coord, "SET duckskein_execution = 'force'");
 		Run(coord, "BEGIN");
 		auto res = coord.Query("COPY (FROM remote_probe()) TO '" + prefix +
@@ -2226,7 +2351,7 @@ TEST_CASE("PR8-3, PR8-4, PR8-5: Remote OVERWRITE commit, remote ROLLBACK cleanup
 		REQUIRE(audits[0]->rejected_opens == 0);
 	}
 
-	SECTION("PR8-5: Remote spooled exchange authenticates with forwarded transaction secrets") {
+	SECTION("Remote spooled exchange authenticates with forwarded transaction secrets") {
 		Run(coord, "SET duckskein_exchange_spool_uri = '" + prefix + "spool'");
 		cluster.Compare("SELECT id % 7 AS g, count(*), sum(v) FROM remote_probe() GROUP BY g ORDER BY g",
 		                /*ordered=*/true);
@@ -2235,8 +2360,9 @@ TEST_CASE("PR8-3, PR8-4, PR8-5: Remote OVERWRITE commit, remote ROLLBACK cleanup
 	}
 }
 
-TEST_CASE("PR8-6: Transactional OVERWRITE defers old file deletion and non-invalidating errors preserve prior COPY",
-          "[l3probe][lakehouse][copy]") {
+TEST_CASE("Transactional OVERWRITE defers old file deletion and non-invalidating errors preserve prior COPY "
+          "(DSK-WRITE-021)",
+          "[lakehouse][copy]") {
 	TestCluster cluster;
 	TestDirectory dir;
 	auto &con = cluster.Coordinator();
@@ -2248,7 +2374,7 @@ TEST_CASE("PR8-6: Transactional OVERWRITE defers old file deletion and non-inval
 	}
 	Run(con, "CREATE VIEW src AS FROM '" + dir.Path("src/*.parquet") + "'");
 
-	SECTION("PR8-6a: BEGIN; COPY (OVERWRITE, RETURN_STATS); ROLLBACK preserves pre-existing files") {
+	SECTION("BEGIN; COPY (OVERWRITE, RETURN_STATS); ROLLBACK preserves pre-existing files") {
 		const auto target = dir.Path("tx_ow");
 		std::filesystem::create_directories(target);
 		const auto old_file = target + "/old.parquet";
@@ -2264,7 +2390,7 @@ TEST_CASE("PR8-6: Transactional OVERWRITE defers old file deletion and non-inval
 		REQUIRE(SortedFilesUnder(target) == vector<string> {old_file});
 	}
 
-	SECTION("PR8-6b: Non-invalidating error in Statement 2 does not wipe Statement 1 pending COPY") {
+	SECTION("Non-invalidating error in Statement 2 does not wipe Statement 1 pending COPY") {
 		const auto target = dir.Path("tx_survive");
 		Run(con, "SET default_transaction_invalidation_policy = 'SYNTACTIC_ERRORS_DO_NOT_INVALIDATE'");
 		Run(con, "BEGIN");
@@ -2274,7 +2400,7 @@ TEST_CASE("PR8-6: Transactional OVERWRITE defers old file deletion and non-inval
 		const auto written = SortedFilesUnder(target);
 		REQUIRE(written.size() >= 3);
 		// Non-invalidating CatalogException in Statement 2:
-		auto bad = con.Query("SELECT * FROM nonexistent_table_pr8_6b");
+		auto bad = con.Query("SELECT * FROM nonexistent_table_survive");
 		REQUIRE(bad->HasError());
 		// Transaction is still valid and commits!
 		Run(con, "COMMIT");
@@ -2282,13 +2408,13 @@ TEST_CASE("PR8-6: Transactional OVERWRITE defers old file deletion and non-inval
 	}
 }
 
-TEST_CASE("PR8-7 & PR8-8 & PR8-9: Custom interface encryption/options, built-in non-Parquet scans, COW extended_info",
-          "[l3probe][lakehouse]") {
+TEST_CASE("Per-file encryption options, built-in non-Parquet scans, and COW ExtendedOpenFileInfo (DSK-SOURCE-018)",
+          "[lakehouse]") {
 	TestCluster cluster;
 	TestDirectory dir;
 	auto &con = cluster.Coordinator();
 
-	SECTION("PR8-7a: Custom MultiFileReaderInterface with encryption_config refuses cleanly") {
+	SECTION("Per-file encryption_config injected by CreateReader refuses cleanly via InspectFileOptions") {
 		Run(con, "SET GLOBAL force_mbedtls_unsafe = true");
 		Run(con, "PRAGMA add_parquet_key('custom_k', '0123456789012345')");
 		const auto enc_pq = dir.Path("custom_enc.parquet");
@@ -2298,14 +2424,17 @@ TEST_CASE("PR8-7 & PR8-8 & PR8-9: Custom interface encryption/options, built-in 
 		spec->files = {OpenFileInfo(enc_pq)};
 		spec->mapping = MultiFileColumnMappingMode::BY_NAME;
 		spec->schema = {MultiFileColumnDefinition("id", LogicalType::BIGINT)};
-		spec->custom_non_tf_bind_data = true;
-		spec->encryption_config_param = Value::STRUCT({{"footer_key", Value("custom_k")}});
+		spec->per_file_named_params = [](idx_t) {
+			named_argument_map_t params;
+			params[Identifier("encryption_config")] = Value::STRUCT({{"footer_key", Value("custom_k")}});
+			return params;
+		};
 		RegisterLakehouseTable(cluster.Instance(0), "lake_custom_enc", spec);
 		REQUIRE_THAT(cluster.FailDistributed("SELECT sum(id) FROM lake_custom_enc()"),
 		             Catch::Matchers::Contains("UNSUPPORTED_STATEMENT") && Catch::Matchers::Contains("encrypted"));
 	}
 
-	SECTION("PR8-7b: Custom MultiFileReaderInterface preserves Parquet named_parameters") {
+	SECTION("Parquet named_parameters and InspectSerializedParquetOptions flags are preserved and validated") {
 		const auto f0 = dir.Path("bas_0.parquet");
 		const auto f1 = dir.Path("bas_1.parquet");
 		Run(con, "COPY (SELECT i::BIGINT AS id, encode('\xC3\xA9_' || i) AS b FROM range(0, 500) t(i)) TO '" + f0 +
@@ -2317,7 +2446,6 @@ TEST_CASE("PR8-7 & PR8-8 & PR8-9: Custom interface encryption/options, built-in 
 		spec->mapping = MultiFileColumnMappingMode::BY_NAME;
 		spec->schema = {MultiFileColumnDefinition("id", LogicalType::BIGINT),
 		                MultiFileColumnDefinition("b", LogicalType::VARCHAR)};
-		spec->custom_non_tf_bind_data = true;
 		spec->parquet_options[Identifier("binary_as_string")] = Value::BOOLEAN(true);
 		RegisterLakehouseTable(cluster.Instance(0), "lake_custom_bas", spec);
 		cluster.Compare("SELECT count(*), min(b), max(b) FROM lake_custom_bas()");
@@ -2342,7 +2470,7 @@ TEST_CASE("PR8-7 & PR8-8 & PR8-9: Custom interface encryption/options, built-in 
 		             Catch::Matchers::Contains("UNSUPPORTED_STATEMENT") && Catch::Matchers::Contains("more than once"));
 	}
 
-	SECTION("PR8-8: Built-in non-Parquet read_blob/read_text never enter snapshot scan") {
+	SECTION("Built-in non-Parquet read_blob and read_text never enter snapshot scan") {
 		const auto missing_glob = dir.Path("missing_blob_*");
 		REQUIRE_THAT(cluster.FailDistributed("SELECT * FROM read_blob('" + missing_glob + "')"),
 		             Catch::Matchers::Contains("UNSUPPORTED_STATEMENT") &&
@@ -2357,7 +2485,7 @@ TEST_CASE("PR8-7 & PR8-8 & PR8-9: Custom interface encryption/options, built-in 
 		                 Catch::Matchers::Contains("only the Coordinator can read read_text"));
 	}
 
-	SECTION("PR8-9: ResolveSnapshotFile copy-on-write clones ExtendedOpenFileInfo") {
+	SECTION("ResolveSnapshotFile copy-on-write clones ExtendedOpenFileInfo") {
 		const auto f0 = dir.Path("cow_0.parquet");
 		const auto f1 = dir.Path("cow_1.parquet");
 		Run(con, "COPY (SELECT i::BIGINT AS id FROM range(0, 100) t(i)) TO '" + f0 + "' (FORMAT parquet)");
@@ -2377,8 +2505,9 @@ TEST_CASE("PR8-7 & PR8-8 & PR8-9: Custom interface encryption/options, built-in 
 	}
 }
 
-TEST_CASE("PR8-10: Wire hardening rejects out-of-bounds schema, bad identifiers, and mismatched constant types",
-          "[l3probe][lakehouse][fuzz]") {
+TEST_CASE("Snapshot scan wire hardening rejects out-of-bounds schema, bad identifiers, and mismatched constant types "
+          "(DSK-SOURCE-018)",
+          "[lakehouse][fuzz]") {
 	TestCluster cluster(1, 1);
 	TestDirectory dir;
 	auto &con = cluster.Coordinator();
@@ -2470,19 +2599,49 @@ TEST_CASE("PR8-10: Wire hardening rejects out-of-bounds schema, bad identifiers,
 			                      rdata, restored_bd, gcols, restored_scan.column_ids, nullptr, *con.context, gstate),
 			                  SerializationException);
 		};
-		// Mismatched constant_column Value type (INTEGER for VARCHAR column `s`) and out-of-bounds column position.
+		// Mismatched constant_column Value type (INTEGER for VARCHAR column `s`), out-of-bounds column position,
+		// and out-of-bounds primary index on a typed ColumnIndex.
 		expect_init_throws({{1, Value::INTEGER(42)}});
 		expect_init_throws({{99, Value("oob")}});
+		{
+			FrozenSnapshotScan bad_typed = frozen;
+			bad_typed.entries[0].constant_columns = {{0, Value::BIGINT(1)}};
+			auto part_list = make_shared_ptr<SimpleMultiFileList>(vector<OpenFileInfo> {bad_typed.entries[0].file});
+			scan.bind_data = MakeSnapshotBindData(bad_typed, part_list);
+			const auto encoded = EncodePlan(*con.context, scan);
+			PhysicalPlan restored(Allocator::Get(*con.context));
+			auto &restored_scan = DecodePlan(*con.context, encoded, restored).Cast<PhysicalTableScan>();
+			auto &restored_bd = restored_scan.bind_data->Cast<MultiFileBindData>();
+			MultiFileGlobalState gstate(*restored_bd.file_list);
+			gstate.file_list.InitializeScan(gstate.file_list_scan);
+			vector<ColumnIndex> bad_cids;
+			ColumnIndex typed_oob(99);
+			typed_oob.SetType(LogicalType::BIGINT);
+			bad_cids.push_back(std::move(typed_oob));
+			gstate.column_indexes = bad_cids;
+			gstate.op = &restored_scan;
+			gstate.global_state = restored_bd.interface->InitializeGlobalState(*con.context, restored_bd, gstate);
+			MultiFileReaderData rdata(bad_typed.entries[0].file);
+			rdata.reader = restored_bd.multi_file_reader->CreateReader(*con.context, *gstate.global_state,
+			                                                           bad_typed.entries[0].file, 0, restored_bd);
+			rdata.reader->file_list_idx = 0;
+			const auto &gcols =
+			    restored_bd.reader_bind.schema.empty() ? restored_bd.columns : restored_bd.reader_bind.schema;
+			REQUIRE_THROWS_AS(restored_bd.multi_file_reader->InitializeReader(rdata, restored_bd, gcols, bad_cids,
+			                                                                  nullptr, *con.context, gstate),
+			                  SerializationException);
+		}
 	});
 }
 
-TEST_CASE("PR8-11: Secret forwarding scoping, scheme filtering, pre-allowlist validation, and collision handling",
-          "[l3probe][lakehouse][secrets]") {
+TEST_CASE("Secret forwarding scoping, scheme filtering, pre-allowlist validation, and collision handling "
+          "(DSK-SOURCE-020)",
+          "[lakehouse][secrets]") {
 	TestCertificates certs;
 	TestDirectory dir;
 	const auto with_tls = certs.Node();
 
-	SECTION("PR8-11a: Coordinator-only remote scan does not populate plan.secret_targets") {
+	SECTION("Coordinator-only remote scan does not populate plan.secret_targets") {
 		TestCluster cluster(3, 2, with_tls);
 		// Register s3 secret type and remote FS ONLY on Coordinator; Workers must never need s3 secrets for a
 		// Coordinator-only remote scan!
@@ -2522,7 +2681,7 @@ TEST_CASE("PR8-11: Secret forwarding scoping, scheme filtering, pre-allowlist va
 		REQUIRE(GetText(coord, "SET duckskein_execution = 'force'; " + sql) == "10");
 	}
 
-	SECTION("PR8-11b: Scheme-matched CollectQuerySecrets maps each URI scheme strictly to its secret type") {
+	SECTION("Scheme-matched CollectQuerySecrets maps each URI scheme strictly to its secret type") {
 		DuckDB db(nullptr);
 		for (const auto &t : vector<string> {"s3", "gcs", "r2", "azure", "huggingface"}) {
 			RegisterTestSecretType(db, t);
@@ -2560,7 +2719,7 @@ TEST_CASE("PR8-11: Secret forwarding scoping, scheme filtering, pre-allowlist va
 		                    Catch::Matchers::Contains("MALFORMED_SECRET"));
 	}
 
-	SECTION("PR8-11c: Pre-allowlist checks prevent empty type, CUSTOM deserializer, and map missing type") {
+	SECTION("Pre-allowlist checks prevent empty type, CUSTOM deserializer, and missing secret type") {
 		DuckDB db(nullptr);
 		static std::atomic<bool> custom_deserializer_called {false};
 		custom_deserializer_called = false;
@@ -2619,7 +2778,7 @@ TEST_CASE("PR8-11: Secret forwarding scoping, scheme filtering, pre-allowlist va
 		});
 	}
 
-	SECTION("PR8-11d: Cross-storage same-name secrets coexist without clobbering each other") {
+	SECTION("Cross-storage same-name secrets coexist without clobbering each other") {
 		DuckDB db(nullptr);
 		RegisterTestSecretType(db, "s3");
 		Connection con(db);
@@ -2649,8 +2808,9 @@ TEST_CASE("PR8-11: Secret forwarding scoping, scheme filtering, pre-allowlist va
 	}
 }
 
-TEST_CASE("PR8-12: default_expression obstacles, FinalizeChunk probe, and multi-COPY active_copies",
-          "[l3probe][lakehouse]") {
+TEST_CASE("Schema default_expression obstacles and multi-COPY active_copies tracking "
+          "(DSK-SOURCE-018, DSK-WRITE-021)",
+          "[lakehouse]") {
 	TestCluster cluster;
 	TestDirectory dir;
 	auto &con = cluster.Coordinator();
@@ -2660,7 +2820,7 @@ TEST_CASE("PR8-12: default_expression obstacles, FinalizeChunk probe, and multi-
 	Run(con, "COPY (SELECT i::BIGINT AS id FROM range(0, 100) t(i)) TO '" + f0 + "' (FORMAT parquet)");
 	Run(con, "COPY (SELECT i::BIGINT AS id FROM range(100, 200) t(i)) TO '" + f1 + "' (FORMAT parquet)");
 
-	SECTION("PR8-12a: Session-state and volatile default_expressions in schema are handled safely") {
+	SECTION("Session-state and volatile default_expressions in schema are handled safely") {
 		auto spec = make_shared_ptr<LakehouseTableSpec>();
 		spec->files = {OpenFileInfo(f0), OpenFileInfo(f1)};
 		spec->mapping = MultiFileColumnMappingMode::BY_NAME;
@@ -2716,7 +2876,7 @@ TEST_CASE("PR8-12: default_expression obstacles, FinalizeChunk probe, and multi-
 		});
 	}
 
-	SECTION("PR8-12c: Two BeginCopy calls in one statement track both directories cleanly") {
+	SECTION("Two BeginCopy calls in one statement track both directories cleanly") {
 		const auto d1 = dir.Path("multi_c1");
 		const auto d2 = dir.Path("multi_c2");
 		std::filesystem::create_directories(d1);
@@ -2769,25 +2929,25 @@ public:
 
 } // namespace
 
-TEST_CASE(
-    "R2-8A-1 & R2-8A-2: DeserializeSnapshotScan validates named_parameters, encryption, identifiers, and virtuals",
-    "[r2probe][lakehouse][fuzz]") {
+TEST_CASE("DeserializeSnapshotScan validates named_parameters, encryption, identifiers, and virtual columns "
+          "(DSK-SOURCE-018)",
+          "[lakehouse][fuzz]") {
 	TestCluster cluster(1, 1);
 	TestDirectory dir;
 	auto &con = cluster.Coordinator();
 
-	const auto f0 = dir.Path("r2_harden_0.parquet");
+	const auto f0 = dir.Path("wire_harden_0.parquet");
 	Run(con, "COPY (SELECT i::BIGINT AS id, 'x' AS s FROM range(0, 10) t(i)) TO '" + f0 + "' (FORMAT parquet)");
 	auto spec = make_shared_ptr<LakehouseTableSpec>();
 	spec->files = {OpenFileInfo(f0)};
 	spec->mapping = MultiFileColumnMappingMode::BY_NAME;
 	spec->schema = {MultiFileColumnDefinition("id", LogicalType::BIGINT),
 	                MultiFileColumnDefinition("s", LogicalType::VARCHAR)};
-	RegisterLakehouseTable(cluster.Instance(0), "lake_r2_harden", spec);
+	RegisterLakehouseTable(cluster.Instance(0), "lake_wire_harden", spec);
 
 	con.context->RunFunctionInTransaction([&]() {
 		Parser parser(*con.context);
-		parser.ParseQuery("SELECT id, s FROM lake_r2_harden()");
+		parser.ParseQuery("SELECT id, s FROM lake_wire_harden()");
 		Planner planner(*con.context);
 		planner.CreatePlan(std::move(parser.statements[0]));
 		auto phys = PhysicalPlanGenerator(*con.context).Plan(std::move(planner.plan));
@@ -2807,9 +2967,9 @@ TEST_CASE(
 			REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
 		};
 
-		// R2-8A-1: wrong-typed named_parameters (would SIGSEGV in StringValue::Get), NULL value, unknown key,
-		// encryption_config, and file-level encryption_key must all be rejected at decode time.
-		SECTION("R2-8A-1: named_parameters type/allowlist validation and wire encryption rejection") {
+		// Wrong-typed named_parameters, NULL value, unknown key, encryption_config, and file-level encryption_key
+		// must all be rejected at decode time.
+		SECTION("named_parameters type/allowlist validation and wire encryption rejection") {
 			expect_decode_throws(
 			    [](FrozenSnapshotScan &b) { b.named_parameters[Identifier("int96_as")] = Value::INTEGER(1); });
 			expect_decode_throws(
@@ -2828,8 +2988,8 @@ TEST_CASE(
 			});
 		}
 
-		// R2-8A-2: generated columns with empty schema, non-nested columns with children, and missing file_row_number.
-		SECTION("R2-8A-2: identifier, nested-children, and file_row_number virtual column checks") {
+		// Generated columns with empty schema, non-nested columns with children, and missing file_row_number.
+		SECTION("identifier, nested-children, and file_row_number virtual column checks") {
 			expect_decode_throws([](FrozenSnapshotScan &b) {
 				b.reader_bind.schema.clear();
 				b.reader_bind.mapping = MultiFileColumnMappingMode::BY_FIELD_ID;
@@ -2854,12 +3014,12 @@ TEST_CASE(
 	});
 }
 
-TEST_CASE("R2-8A-3 & R2-8A-4 & R2-8A-5: Enriched file_reader->file, per-file options with tf_data, lazy row groups",
-          "[r2probe][lakehouse]") {
+TEST_CASE("Snapshot scan honors enriched file metadata, per-file Parquet options, and lazy row-group counting "
+          "(DSK-SOURCE-018, DSK-SOURCE-020)",
+          "[lakehouse]") {
 	TestDirectory dir;
 
-	SECTION(
-	    "R2-8A-3: TryFreezeSnapshotScan honors CreateReader-enriched file_reader->file metadata and encryption_key") {
+	SECTION("TryFreezeSnapshotScan honors CreateReader-enriched file_reader->file metadata and encryption_key") {
 		TestCertificates certs;
 		TestCluster cluster(3, 2, certs.Node());
 		const string prefix = "s3://enrich-bucket/";
@@ -2923,8 +3083,7 @@ TEST_CASE("R2-8A-3 & R2-8A-4 & R2-8A-5: Enriched file_reader->file, per-file opt
 		             Catch::Matchers::Contains("UNSUPPORTED_STATEMENT") && Catch::Matchers::Contains("encrypted"));
 	}
 
-	SECTION("R2-8A-4: TryFreezeSnapshotScan captures & validates CreateReader Parquet options when source_tf_data != "
-	        "null") {
+	SECTION("TryFreezeSnapshotScan captures and validates CreateReader Parquet options") {
 		TestCluster cluster;
 		auto &con = cluster.Coordinator();
 		const auto f0 = dir.Path("tf_bas_0.parquet");
@@ -2968,7 +3127,7 @@ TEST_CASE("R2-8A-3 & R2-8A-4 & R2-8A-5: Enriched file_reader->file, per-file opt
 		                 Catch::Matchers::Contains("differing per-file"));
 	}
 
-	SECTION("R2-8A-5: TryFreezeSnapshotScan avoids eager per-file ReadFileRowGroups for non-boundary files") {
+	SECTION("TryFreezeSnapshotScan avoids eager per-file ReadFileRowGroups for non-boundary files") {
 		TestCluster cluster;
 		auto &con = cluster.Coordinator();
 		vector<OpenFileInfo> files;
@@ -3017,8 +3176,8 @@ TEST_CASE("R2-8A-3 & R2-8A-4 & R2-8A-5: Enriched file_reader->file, per-file opt
 	}
 }
 
-TEST_CASE("R2-8B-1: RemoveFiles failure in TransactionCommit never deletes newly committed COPY files",
-          "[r2probe][lakehouse][copy]") {
+TEST_CASE("RemoveFiles failure in TransactionCommit never deletes newly committed COPY files (DSK-WRITE-021)",
+          "[lakehouse][copy]") {
 	TestCertificates certs;
 	TestDirectory dir;
 	const string key_id = "KEY_RMFAIL";
@@ -3069,7 +3228,7 @@ TEST_CASE("R2-8B-1: RemoveFiles failure in TransactionCommit never deletes newly
 	const auto files_before_commit = SortedFilesUnder(dir.Path("ow_tx"));
 	REQUIRE(files_before_commit.size() >= 4); // old.parquet + >=3 newly written parquet files
 
-	auto observer = coord.context->registered_state->GetOrCreate<CommitHookObserver>("r2_commit_observer");
+	auto observer = coord.context->registered_state->GetOrCreate<CommitHookObserver>("commit_hook_observer");
 	// Inject RemoveFiles failure during COMMIT!
 	audits[0]->fail_remove_files = true;
 	auto commit_res = coord.Query("COMMIT");
@@ -3087,8 +3246,8 @@ TEST_CASE("R2-8B-1: RemoveFiles failure in TransactionCommit never deletes newly
 	REQUIRE(SortedFilesUnder(dir.Path("ow_tx")) == files_after_commit);
 }
 
-TEST_CASE("R2-8B-2: InstallQuerySecrets rejects crafted KEY_VALUE_SECRET MAP types without crashing",
-          "[r2probe][lakehouse][secrets][fuzz]") {
+TEST_CASE("InstallQuerySecrets rejects crafted KEY_VALUE_SECRET MAP types without crashing (DSK-SOURCE-020)",
+          "[lakehouse][secrets][fuzz]") {
 	TestCertificates certs;
 	const auto with_tls = certs.Node();
 	DuckDB db(nullptr);
@@ -3156,8 +3315,8 @@ TEST_CASE("R2-8B-2: InstallQuerySecrets rejects crafted KEY_VALUE_SECRET MAP typ
 	});
 }
 
-TEST_CASE("R2-8B-3: Remote COPY ROLLBACK cleans up files under un-normalized remote directory URLs",
-          "[r2probe][lakehouse][copy]") {
+TEST_CASE("Remote COPY ROLLBACK cleans up files under un-normalized remote directory URLs (DSK-WRITE-021)",
+          "[lakehouse][copy]") {
 	TestCertificates certs;
 	TestDirectory dir;
 	const string key_id = "KEY_NORM";
@@ -3215,8 +3374,8 @@ TEST_CASE("R2-8B-3: Remote COPY ROLLBACK cleans up files under un-normalized rem
 	}
 }
 
-TEST_CASE("R2-8B-4: Concurrent CoordinatorState::BeginCopy and MarkCopyProduced are thread-safe",
-          "[r2probe][lakehouse][copy]") {
+TEST_CASE("Concurrent CoordinatorState::BeginCopy and MarkCopyProduced are thread-safe (DSK-WRITE-021)",
+          "[lakehouse][copy]") {
 	DuckDB db(nullptr);
 	Connection con(db);
 	TestDirectory dir;
@@ -3267,12 +3426,12 @@ TEST_CASE("R2-8B-4: Concurrent CoordinatorState::BeginCopy and MarkCopyProduced 
 	});
 }
 
-TEST_CASE("R2-8B-5 & R2-8B-6: Cross-storage secret tie-break precedence and Pass 2 non-serializable cache key",
-          "[r2probe][lakehouse][secrets]") {
+TEST_CASE("Cross-storage secret tie-break precedence and Pass 2 non-serializable cache key (DSK-SOURCE-020)",
+          "[lakehouse][secrets]") {
 	TestCertificates certs;
 	const auto with_tls = certs.Node();
 
-	SECTION("R2-8B-5: Connection storage tie-break beats memory storage regardless of secret name order") {
+	SECTION("Connection storage tie-break beats memory storage regardless of secret name order") {
 		DuckDB coord_db(nullptr);
 		RegisterTestSecretType(coord_db, "s3");
 		Connection ccon(coord_db);
@@ -3304,7 +3463,7 @@ TEST_CASE("R2-8B-5 & R2-8B-6: Cross-storage secret tie-break precedence and Pass
 		});
 	}
 
-	SECTION("R2-8B-5b: Same-name overlapping-scope secrets preserve connection over memory precedence") {
+	SECTION("Same-name overlapping-scope secrets preserve connection over memory precedence") {
 		DuckDB coord_db(nullptr);
 		RegisterTestSecretType(coord_db, "s3");
 		Connection ccon(coord_db);
@@ -3337,7 +3496,7 @@ TEST_CASE("R2-8B-5 & R2-8B-6: Cross-storage secret tie-break precedence and Pass
 		});
 	}
 
-	SECTION("R2-8B-5c: Pass 1 explicitly named lower-tier secret never overrides Pass 2 higher-tier secret") {
+	SECTION("Pass 1 explicitly named lower-tier secret never overrides Pass 2 higher-tier secret") {
 		DuckDB coord_db(nullptr);
 		RegisterTestSecretType(coord_db, "s3");
 		Connection ccon(coord_db);
@@ -3369,8 +3528,7 @@ TEST_CASE("R2-8B-5 & R2-8B-6: Cross-storage secret tie-break precedence and Pass
 		});
 	}
 
-	SECTION(
-	    "R2-8B-6: Pass 2 lookup_cache accounts for non-serializable secrets shadowing a broader serializable secret") {
+	SECTION("Pass 2 lookup_cache accounts for non-serializable secrets shadowing a broader serializable secret") {
 		DuckDB coord_db(nullptr);
 		RegisterTestSecretType(coord_db, "s3");
 		Connection ccon(coord_db);
@@ -3392,8 +3550,8 @@ TEST_CASE("R2-8B-5 & R2-8B-6: Cross-storage secret tie-break precedence and Pass
 	}
 }
 
-TEST_CASE("R3-8-1: InstallQuerySecrets pre-validates redact_keys and nested secret_map Value types",
-          "[r3probe][lakehouse][secrets][fuzz]") {
+TEST_CASE("InstallQuerySecrets pre-validates redact_keys and nested secret_map Value types (DSK-SOURCE-020)",
+          "[lakehouse][secrets][fuzz]") {
 	TestCertificates certs;
 	const auto with_tls = certs.Node();
 	DuckDB db(nullptr);
@@ -3643,7 +3801,7 @@ TEST_CASE("R3-8-1: InstallQuerySecrets pre-validates redact_keys and nested secr
 		REQUIRE(fetched_kv.TryGetValue("mp").ToString() == "{h=v}");
 
 		// Verify HTTP secrets still receive DuckDB's standard HTTP redacted keys in the single-pass parser.
-		KeyValueSecret http_sec({"https://"}, Identifier("http"), Identifier("config"), Identifier("r3_http"));
+		KeyValueSecret http_sec({"https://"}, Identifier("http"), Identifier("config"), Identifier("http_redact"));
 		http_sec.secret_map[Identifier("bearer_token")] = Value("tok");
 		MemoryStream http_stream;
 		BinarySerializer http_ser(http_stream);
@@ -3652,15 +3810,15 @@ TEST_CASE("R3-8-1: InstallQuerySecrets pre-validates redact_keys and nested secr
 		http_ser.End();
 		const string http_blob(const_char_ptr_cast(http_stream.GetData()), http_stream.GetPosition());
 		InstallQuerySecrets(*con.context, with_tls, {http_blob});
-		auto fetched_http = sm.GetSecretByName(tx, "r3_http");
+		auto fetched_http = sm.GetSecretByName(tx, "http_redact");
 		REQUIRE(fetched_http != nullptr);
 		REQUIRE(fetched_http->secret->Cast<KeyValueSecret>().redact_keys.count(Identifier("bearer_token")) > 0);
 	});
 }
 
-TEST_CASE("R4-8: InstallQuerySecrets strict single-pass parser blocks LogicalTypeInfo, VARIANT/TUPLE, ENUM, and "
-          "MAP/ARRAY exploits",
-          "[r4probe][lakehouse][secrets][fuzz]") {
+TEST_CASE("InstallQuerySecrets strict single-pass parser rejects malformed type metadata and nested payloads "
+          "(DSK-SOURCE-020)",
+          "[lakehouse][secrets][fuzz]") {
 	TestCertificates certs;
 	const auto with_tls = certs.Node();
 	DuckDB db(nullptr);
@@ -3673,7 +3831,7 @@ TEST_CASE("R4-8: InstallQuerySecrets strict single-pass parser blocks LogicalTyp
 		ser.Begin();
 		ser.WriteProperty(100, "type", Identifier("s3"));
 		ser.WriteProperty(101, "provider", Identifier("config"));
-		ser.WriteProperty(102, "name", Identifier("r4_craft"));
+		ser.WriteProperty(102, "name", Identifier("crafted_entry"));
 		ser.WriteList(103, "scope", 1, [](Serializer::List &l, idx_t) { l.WriteElement(string("s3://")); });
 		ser.WriteProperty(104, "serialization_type", SecretSerializationType::KEY_VALUE_SECRET);
 		ser.WriteObject(201, "secret_map", [&](Serializer &map) {
@@ -3704,7 +3862,7 @@ TEST_CASE("R4-8: InstallQuerySecrets strict single-pass parser blocks LogicalTyp
 		return string(const_char_ptr_cast(stream.GetData()), stream.GetPosition());
 	};
 
-	SECTION("R4-8-1c: ExtensionTypeInfo (tag 103) on scalar LogicalType must be rejected") {
+	SECTION("ExtensionTypeInfo (tag 103) on scalar LogicalType must be rejected") {
 		const auto blob = make_entry_blob([](Serializer &val) {
 			val.WriteObject(100, "type", [](Serializer &t) {
 				t.WriteProperty(100, "id", LogicalTypeId::INTEGER);
@@ -3723,7 +3881,7 @@ TEST_CASE("R4-8: InstallQuerySecrets strict single-pass parser blocks LogicalTyp
 		});
 	}
 
-	SECTION("R4-8-1a & R4-8-1b: Deleted tag 102 modifiers carrying bare ENUM or empty UNION must be rejected") {
+	SECTION("Deleted tag 102 modifiers carrying bare ENUM or empty UNION must be rejected") {
 		// Craft exact wire bytes for tag 102 modifiers inside nullable type_info using a tiny Serializable struct.
 		struct RawTag102TypeInfo {
 			std::function<void(Serializer &)> write_mod;
@@ -3764,7 +3922,7 @@ TEST_CASE("R4-8: InstallQuerySecrets strict single-pass parser blocks LogicalTyp
 		});
 	}
 
-	SECTION("R4-8-2: VARIANT with OOB offset and under-populated TUPLE must be rejected") {
+	SECTION("VARIANT with OOB offset and under-populated TUPLE must be rejected") {
 		const auto blob_variant = make_entry_blob([](Serializer &val) {
 			val.WriteProperty(100, "type", LogicalType::VARIANT());
 			val.WriteProperty(101, "is_null", false);
@@ -3803,7 +3961,7 @@ TEST_CASE("R4-8: InstallQuerySecrets strict single-pass parser blocks LogicalTyp
 		});
 	}
 
-	SECTION("R4-8-3: Crafted EnumTypeInfo with huge values_count must be rejected without allocating") {
+	SECTION("Crafted EnumTypeInfo with huge values_count must be rejected without allocating") {
 		struct HugeEnumTypeInfo {
 			void Serialize(Serializer &s) const {
 				s.WriteProperty(100, "type", LogicalTypeInfoType::ENUM_TYPE_INFO);
@@ -3826,7 +3984,7 @@ TEST_CASE("R4-8: InstallQuerySecrets strict single-pass parser blocks LogicalTyp
 		});
 	}
 
-	SECTION("R4-8-4: MAP with non-standard field names and oversized ARRAY must be rejected") {
+	SECTION("MAP with non-standard field names and oversized ARRAY must be rejected") {
 		const LogicalType bad_field_map(LogicalTypeId::MAP,
 		                                make_uniq<ListTypeInfo>(LogicalType::STRUCT(
 		                                    {{"other_k", LogicalType::VARCHAR}, {"other_v", LogicalType::VARCHAR}})));
@@ -3846,7 +4004,7 @@ TEST_CASE("R4-8: InstallQuerySecrets strict single-pass parser blocks LogicalTyp
 		});
 	}
 
-	SECTION("R4-8 strict parser edge cases: aliases, nested ANY, domain/struct/map validation") {
+	SECTION("Strict parser edge cases: aliases, nested ANY, and domain/struct/map validation") {
 		// 1. ExtensionTypeInfo on LIST_TYPE_INFO (an allowed LogicalTypeInfoType) must still be rejected.
 		const auto blob_list_ext = make_entry_blob([](Serializer &val) {
 			val.WriteObject(100, "type", [](Serializer &t) {
@@ -3971,9 +4129,8 @@ TEST_CASE("R4-8: InstallQuerySecrets strict single-pass parser blocks LogicalTyp
 		});
 	}
 
-	SECTION(
-	    "R5-8-1 & R5-8-3: Collated VARCHAR secrets round-trip, invalid STRING_TYPE_INFO rejected, nested NULLs fast") {
-		// R5-8-3 positive: valid SQL secret with collated VARCHAR option round-trips cleanly.
+	SECTION("Collated VARCHAR secrets round-trip, invalid STRING_TYPE_INFO rejected, nested NULLs linear-time") {
+		// Valid SQL secret with collated VARCHAR option round-trips cleanly.
 		Run(con, "CREATE SECRET s_col (TYPE http, BEARER_TOKEN ('tok' COLLATE NOCASE), SCOPE 'https://example.com')");
 		DistributedPlan plan;
 		plan.secret_targets.push_back({"https://example.com/a.parquet", ""});
@@ -4021,8 +4178,8 @@ TEST_CASE("R4-8: InstallQuerySecrets strict single-pass parser blocks LogicalTyp
 			REQUIRE(StringValue::Get(v) == "secret_val");
 		});
 
-		// R5-8-3 negative: STRING_TYPE_INFO on non-VARCHAR, non-STRING_TYPE_INFO on VARCHAR, and invalid UTF-8
-		// collation must all be rejected.
+		// STRING_TYPE_INFO on non-VARCHAR, non-STRING_TYPE_INFO on VARCHAR, and invalid UTF-8 collation must all be
+		// rejected.
 		const auto blob_str_info_on_int = make_entry_blob([](Serializer &val) {
 			val.WriteObject(100, "type", [](Serializer &t) {
 				t.WriteProperty(100, "id", LogicalTypeId::INTEGER);
@@ -4057,7 +4214,7 @@ TEST_CASE("R4-8: InstallQuerySecrets strict single-pass parser blocks LogicalTyp
 			}
 		});
 
-		// R5-8-1: nested STRUCT LIST with many NULL elements deserializes cleanly in linear time without quadratic
+		// Nested STRUCT LIST with many NULL elements deserializes cleanly in linear time without quadratic
 		// ContainsAny re-traversal.
 		child_list_t<LogicalType> inner_fields;
 		for (idx_t i = 0; i < 64; i++) {
@@ -4065,7 +4222,7 @@ TEST_CASE("R4-8: InstallQuerySecrets strict single-pass parser blocks LogicalTyp
 		}
 		const auto outer_struct_type = LogicalType::STRUCT({{"inner", LogicalType::STRUCT(inner_fields)}});
 		vector<Value> null_elements(2000, Value(outer_struct_type));
-		KeyValueSecret nested_sec({"s3://"}, Identifier("s3"), Identifier("config"), Identifier("r5_nested"));
+		KeyValueSecret nested_sec({"s3://"}, Identifier("s3"), Identifier("config"), Identifier("nested_nulls"));
 		nested_sec.secret_map[Identifier("items")] = Value::LIST(outer_struct_type, std::move(null_elements));
 		MemoryStream nested_stream;
 		BinarySerializer nested_ser(nested_stream);
@@ -4077,7 +4234,7 @@ TEST_CASE("R4-8: InstallQuerySecrets strict single-pass parser blocks LogicalTyp
 			InstallQuerySecrets(*con.context, with_tls, {nested_blob});
 			auto &sm = SecretManager::Get(*con.context);
 			auto tx = CatalogTransaction::GetSystemCatalogTransaction(*con.context);
-			auto fetched = sm.GetSecretByName(tx, "r5_nested");
+			auto fetched = sm.GetSecretByName(tx, "nested_nulls");
 			REQUIRE(fetched != nullptr);
 			const auto &items = fetched->secret->Cast<KeyValueSecret>().TryGetValue("items");
 			REQUIRE(ListValue::GetChildren(items).size() == 2000);
@@ -4260,5 +4417,1125 @@ TEST_CASE("Distributed lakehouse COPY integrates with BeginCopyLocked and traili
 		// Pre-existing old.parquet MUST be deleted, while late_worker_file written after GetQuery MUST survive!
 		REQUIRE_FALSE(std::filesystem::exists(old_file));
 		REQUIRE(std::filesystem::exists(late_worker_file));
+	}
+}
+
+TEST_CASE("SnapshotScan rejects custom FinalizeScan wrappers, extra per-file filters, and custom expressions "
+          "(DSK-SOURCE-018, DSK-SOURCE-019)",
+          "[lakehouse]") {
+	TestCluster cluster;
+	TestDirectory dir;
+	auto &con = cluster.Coordinator();
+
+	const auto f0 = dir.Path("sh_0.parquet");
+	const auto f1 = dir.Path("sh_1.parquet");
+	Run(con, "COPY (SELECT range::BIGINT AS id FROM range(0, 5)) TO '" + f0 + "' (FORMAT parquet)");
+	Run(con, "COPY (SELECT range::BIGINT AS id FROM range(5, 10)) TO '" + f1 + "' (FORMAT parquet)");
+
+	SECTION("TableFunctionMultiFileWrapper subclass with custom FinalizeScan falls back locally (empty and 2 files)") {
+		auto empty_spec = make_shared_ptr<LakehouseTableSpec>();
+		empty_spec->mapping = MultiFileColumnMappingMode::BY_NAME;
+		empty_spec->schema = {MultiFileColumnDefinition("id", LogicalType::BIGINT)};
+		empty_spec->finalizing_wrapper = true;
+		RegisterLakehouseTable(cluster.Instance(0), "lake_fin_empty", empty_spec);
+
+		REQUIRE_THAT(cluster.FailDistributed("SELECT id FROM lake_fin_empty()"),
+		             Catch::Matchers::Contains("UNSUPPORTED_STATEMENT"));
+		Run(con, "SET duckskein_execution = 'on'");
+		REQUIRE(Rows(*Run(con, "SELECT id FROM lake_fin_empty() ORDER BY id")) == vector<string> {"9999"});
+
+		auto two_spec = make_shared_ptr<LakehouseTableSpec>(*empty_spec);
+		two_spec->files = {OpenFileInfo(f0), OpenFileInfo(f1)};
+		RegisterLakehouseTable(cluster.Instance(0), "lake_fin_two", two_spec);
+
+		REQUIRE_THAT(cluster.FailDistributed("SELECT count(*), max(id) FROM lake_fin_two()"),
+		             Catch::Matchers::Contains("UNSUPPORTED_STATEMENT"));
+		Run(con, "SET duckskein_execution = 'on'");
+		REQUIRE(Rows(*Run(con, "SELECT count(*), max(id) FROM lake_fin_two()")) == vector<string> {"11 | 9999"});
+	}
+
+	SECTION("Custom MultiFileReader attaching extra per-file filter never resurrects filtered rows") {
+		auto spec = make_shared_ptr<LakehouseTableSpec>();
+		spec->files = {OpenFileInfo(f0), OpenFileInfo(f1)};
+		spec->mapping = MultiFileColumnMappingMode::BY_NAME;
+		spec->schema = {MultiFileColumnDefinition("id", LogicalType::BIGINT)};
+		spec->attach_extra_file_filter = true;
+		RegisterLakehouseTable(cluster.Instance(0), "lake_extra_filter", spec);
+
+		REQUIRE_THAT(cluster.FailDistributed("SELECT id FROM lake_extra_filter()"),
+		             Catch::Matchers::Contains("UNSUPPORTED_STATEMENT"));
+		Run(con, "SET duckskein_execution = 'on'");
+		auto actual = Rows(*Run(con, "SELECT id FROM lake_extra_filter() ORDER BY id"));
+		Run(con, "SET duckskein_execution = 'off'");
+		auto expected = Rows(*Run(con, "SELECT id FROM lake_extra_filter() ORDER BY id"));
+		REQUIRE(actual == expected);
+		REQUIRE(std::find(actual.begin(), actual.end(), "2") == actual.end());
+	}
+
+	SECTION("Filtered session expression moved to expression_map and custom virtual/column expressions fall back") {
+		// (a) Filtered session expression moved into reader->expression_map via GetVirtualColumnExpression.
+		auto sess_spec = make_shared_ptr<LakehouseTableSpec>();
+		sess_spec->files = {OpenFileInfo(f0), OpenFileInfo(f1)};
+		sess_spec->mapping = MultiFileColumnMappingMode::BY_NAME;
+		sess_spec->schema = {MultiFileColumnDefinition("id", LogicalType::BIGINT)};
+		sess_spec->file_row_number_option = true;
+		sess_spec->override_file_row_number_session = true;
+		RegisterLakehouseTable(cluster.Instance(0), "lake_frn_sess", sess_spec);
+
+		REQUIRE_THAT(
+		    cluster.FailDistributed("SELECT id, file_row_number FROM lake_frn_sess() WHERE file_row_number >= 0"),
+		    Catch::Matchers::Contains("UNSUPPORTED_STATEMENT"));
+		Run(con, "SET duckskein_execution = 'on'");
+		auto sess_on = Rows(*Run(con, "SELECT id, file_row_number FROM lake_frn_sess() WHERE file_row_number >= 0 "
+		                              "ORDER BY id"));
+		Run(con, "SET duckskein_execution = 'off'");
+		auto sess_off = Rows(*Run(con, "SELECT id, file_row_number FROM lake_frn_sess() WHERE file_row_number >= 0 "
+		                               "ORDER BY id"));
+		REQUIRE(sess_on == sess_off);
+
+		// (b) Custom GetVirtualColumnExpression override on standard file_row_number (+ 100) is not silently discarded.
+		auto frn_spec = make_shared_ptr<LakehouseTableSpec>();
+		frn_spec->files = {OpenFileInfo(f0), OpenFileInfo(f1)};
+		frn_spec->mapping = MultiFileColumnMappingMode::BY_NAME;
+		frn_spec->schema = {MultiFileColumnDefinition("id", LogicalType::BIGINT)};
+		frn_spec->file_row_number_option = true;
+		frn_spec->override_file_row_number_expr = true;
+		RegisterLakehouseTable(cluster.Instance(0), "lake_frn_override", frn_spec);
+
+		REQUIRE_THAT(cluster.FailDistributed("SELECT id, file_row_number FROM lake_frn_override()"),
+		             Catch::Matchers::Contains("UNSUPPORTED_STATEMENT"));
+		Run(con, "SET duckskein_execution = 'on'");
+		auto frn_on = Rows(*Run(con, "SELECT id, file_row_number FROM lake_frn_override() ORDER BY id"));
+		Run(con, "SET duckskein_execution = 'off'");
+		auto frn_off = Rows(*Run(con, "SELECT id, file_row_number FROM lake_frn_override() ORDER BY id"));
+		REQUIRE(frn_on == frn_off);
+		REQUIRE(frn_on[0] == "0 | 100");
+
+		// (c) Custom expression on a regular column is not silently discarded.
+		auto expr_spec = make_shared_ptr<LakehouseTableSpec>();
+		expr_spec->files = {OpenFileInfo(f0), OpenFileInfo(f1)};
+		expr_spec->mapping = MultiFileColumnMappingMode::BY_NAME;
+		expr_spec->schema = {MultiFileColumnDefinition("id", LogicalType::BIGINT)};
+		expr_spec->custom_mapping_expr = true;
+		RegisterLakehouseTable(cluster.Instance(0), "lake_custom_expr", expr_spec);
+
+		REQUIRE_THAT(cluster.FailDistributed("SELECT id FROM lake_custom_expr()"),
+		             Catch::Matchers::Contains("UNSUPPORTED_STATEMENT"));
+		Run(con, "SET duckskein_execution = 'on'");
+		auto expr_on = Rows(*Run(con, "SELECT id FROM lake_custom_expr() ORDER BY id"));
+		Run(con, "SET duckskein_execution = 'off'");
+		auto expr_off = Rows(*Run(con, "SELECT id FROM lake_custom_expr() ORDER BY id"));
+		REQUIRE(expr_on == expr_off);
+		REQUIRE(expr_on[0] == "1000");
+	}
+
+	SECTION("BY_FIELD_ID renamed column with union_by_name and custom FinalizeBind preserves real values on Workers") {
+		const auto fid_f0 = dir.Path("fid_rename_0.parquet");
+		const auto fid_f1 = dir.Path("fid_rename_1.parquet");
+		Run(con, "COPY (SELECT 1::BIGINT AS id, 10::BIGINT AS old_c) TO '" + fid_f0 +
+		             "' (FORMAT parquet, FIELD_IDS {id: 1, old_c: 2})");
+		Run(con, "COPY (SELECT 2::BIGINT AS id, 20::BIGINT AS old_c) TO '" + fid_f1 +
+		             "' (FORMAT parquet, FIELD_IDS {id: 1, old_c: 2})");
+
+		auto spec = make_shared_ptr<LakehouseTableSpec>();
+		spec->files = {OpenFileInfo(fid_f0), OpenFileInfo(fid_f1)};
+		spec->mapping = MultiFileColumnMappingMode::BY_FIELD_ID;
+		spec->union_by_name = true;
+		spec->skip_base_finalize_bind = true;
+		MultiFileColumnDefinition col_id("id", LogicalType::BIGINT);
+		col_id.identifier = Value::INTEGER(1);
+		MultiFileColumnDefinition col_new("new_c", LogicalType::BIGINT);
+		col_new.identifier = Value::INTEGER(2);
+		spec->schema = {std::move(col_id), std::move(col_new)};
+		RegisterLakehouseTable(cluster.Instance(0), "lake_fid_union_rename", spec);
+
+		cluster.Compare("SELECT id, new_c FROM lake_fid_union_rename() ORDER BY id", /*ordered=*/true);
+		auto dist = cluster.RunDistributed("SELECT new_c FROM lake_fid_union_rename() ORDER BY new_c");
+		REQUIRE(Rows(*dist) == vector<string> {"10", "20"});
+	}
+
+	SECTION(
+	    "Logical filename in constant_map differing from physical path matches local DuckDB under filters and joins") {
+		const auto dim_fn = dir.Path("dim_logical_fn.parquet");
+		Run(con, "COPY (SELECT 'logical/part0.parquet'::VARCHAR AS filename) TO '" + dim_fn + "' (FORMAT parquet)");
+
+		auto spec = make_shared_ptr<LakehouseTableSpec>();
+		spec->files = {OpenFileInfo(f0), OpenFileInfo(f1)};
+		spec->mapping = MultiFileColumnMappingMode::BY_NAME;
+		spec->filename_option = true;
+		spec->skip_dynamic_filter_pushdown = true;
+		spec->populate_union_readers = true;
+		spec->schema = {MultiFileColumnDefinition("id", LogicalType::BIGINT)};
+		// Column 1 is the generated filename column from filename_option = true.
+		spec->constant_columns[0] = {{1, Value("logical/part0.parquet")}};
+		spec->constant_columns[1] = {{1, Value("logical/part1.parquet")}};
+		RegisterLakehouseTable(cluster.Instance(0), "lake_logical_fn", spec);
+
+		cluster.Compare("SELECT filename, count(*), sum(id) FROM lake_logical_fn() "
+		                "WHERE filename = 'logical/part0.parquet' GROUP BY filename",
+		                /*ordered=*/true);
+		auto where_res = cluster.RunDistributed("SELECT filename, count(*), sum(id) FROM lake_logical_fn() "
+		                                        "WHERE filename = 'logical/part0.parquet' GROUP BY filename");
+		REQUIRE(Rows(*where_res) == vector<string> {"logical/part0.parquet | 5 | 10"});
+
+		const string join_sql = "SELECT l.filename, count(*), sum(l.id) FROM lake_logical_fn() l "
+		                        "JOIN read_parquet('" +
+		                        dim_fn + "') d ON l.filename = d.filename GROUP BY l.filename";
+		cluster.Compare(join_sql, /*ordered=*/true);
+		auto join_res = cluster.RunDistributed(join_sql);
+		REQUIRE(Rows(*join_res) == vector<string> {"logical/part0.parquet | 5 | 10"});
+
+		// Relative paths with projected filename_idx must not be silently rewritten to absolute paths: force mode
+		// refuses cleanly and on mode falls back locally with the exact relative filename.
+		const auto rel_p = std::filesystem::relative(f0);
+		auto rel_spec = make_shared_ptr<LakehouseTableSpec>();
+		rel_spec->files = {OpenFileInfo(rel_p.string())};
+		rel_spec->mapping = MultiFileColumnMappingMode::BY_NAME;
+		rel_spec->filename_option = true;
+		rel_spec->schema = {MultiFileColumnDefinition("id", LogicalType::BIGINT)};
+		RegisterLakehouseTable(cluster.Instance(0), "lake_rel_fn", rel_spec);
+		REQUIRE_THAT(cluster.FailDistributed("SELECT filename, count(*) FROM lake_rel_fn() GROUP BY filename"),
+		             Catch::Matchers::Contains("UNSUPPORTED_STATEMENT") &&
+		                 Catch::Matchers::Contains("cannot open the files of a scan"));
+		Run(con, "SET duckskein_execution = 'on'");
+		REQUIRE(GetText(con, "SELECT filename, count(*) FROM lake_rel_fn() GROUP BY filename") ==
+		        rel_p.string() + " | 5");
+
+		// Conflicting catalog Hive partition override clears hive_partitioning_indexes and prunes via constant_columns.
+		std::filesystem::create_directories(dir.Path("hp=phys0"));
+		std::filesystem::create_directories(dir.Path("hp=phys1"));
+		const auto hf0 = dir.Path("hp=phys0/part0.parquet");
+		const auto hf1 = dir.Path("hp=phys1/part1.parquet");
+		Run(con, "COPY (SELECT range::BIGINT AS id FROM range(0, 5)) TO '" + hf0 + "' (FORMAT parquet)");
+		Run(con, "COPY (SELECT range::BIGINT AS id FROM range(5, 10)) TO '" + hf1 + "' (FORMAT parquet)");
+		const auto dim_hp = dir.Path("dim_hp_override.parquet");
+		Run(con, "COPY (SELECT 'logical_hp0'::VARCHAR AS hp) TO '" + dim_hp + "' (FORMAT parquet)");
+		auto hp_spec = make_shared_ptr<LakehouseTableSpec>();
+		hp_spec->files = {OpenFileInfo(hf0), OpenFileInfo(hf1)};
+		hp_spec->mapping = MultiFileColumnMappingMode::BY_NAME;
+		hp_spec->hive_partitioning = true;
+		hp_spec->skip_dynamic_filter_pushdown = true;
+		hp_spec->populate_union_readers = true;
+		hp_spec->schema = {MultiFileColumnDefinition("id", LogicalType::BIGINT)};
+		// Column 1 is the generated Hive column `hp`.
+		hp_spec->constant_columns[0] = {{1, Value("logical_hp0")}};
+		hp_spec->constant_columns[1] = {{1, Value("logical_hp1")}};
+		RegisterLakehouseTable(cluster.Instance(0), "lake_hp_override", hp_spec);
+		const string hp_join = "SELECT l.hp, count(*), sum(l.id) FROM lake_hp_override() l "
+		                       "JOIN read_parquet('" +
+		                       dim_hp + "') d ON l.hp = d.hp GROUP BY l.hp";
+		cluster.Compare(hp_join, /*ordered=*/true);
+		auto hp_res = cluster.RunDistributed(hp_join);
+		REQUIRE(Rows(*hp_res) == vector<string> {"logical_hp0 | 5 | 10"});
+
+		// Virtual COLUMN_IDENTIFIER_FILENAME override (different from file.path) and invalid FILE_INDEX override must
+		// refuse cleanly rather than silently using physical path / bad index on Workers.
+		auto vfn_spec = make_shared_ptr<LakehouseTableSpec>();
+		vfn_spec->files = {OpenFileInfo(f0), OpenFileInfo(f1)};
+		vfn_spec->mapping = MultiFileColumnMappingMode::BY_NAME;
+		vfn_spec->schema = {MultiFileColumnDefinition("id", LogicalType::BIGINT)};
+		vfn_spec->constant_columns[0] = {
+		    {MultiFileReader::COLUMN_IDENTIFIER_FILENAME, Value("virtual/override0.parquet")}};
+		vfn_spec->constant_columns[1] = {
+		    {MultiFileReader::COLUMN_IDENTIFIER_FILENAME, Value("virtual/override1.parquet")}};
+		RegisterLakehouseTable(cluster.Instance(0), "lake_vfn_override", vfn_spec);
+		REQUIRE_THAT(cluster.FailDistributed("SELECT id, filename FROM lake_vfn_override()"),
+		             Catch::Matchers::Contains("UNSUPPORTED_STATEMENT") &&
+		                 Catch::Matchers::Contains("virtual filename"));
+		auto vfidx_spec = make_shared_ptr<LakehouseTableSpec>();
+		vfidx_spec->files = {OpenFileInfo(f0), OpenFileInfo(f1)};
+		vfidx_spec->mapping = MultiFileColumnMappingMode::BY_NAME;
+		vfidx_spec->schema = {MultiFileColumnDefinition("id", LogicalType::BIGINT)};
+		vfidx_spec->constant_columns[0] = {{MultiFileReader::COLUMN_IDENTIFIER_FILE_INDEX, Value("bad_index_type")}};
+		vfidx_spec->constant_columns[1] = {{MultiFileReader::COLUMN_IDENTIFIER_FILE_INDEX, Value("bad_index_type")}};
+		RegisterLakehouseTable(cluster.Instance(0), "lake_vfidx_override", vfidx_spec);
+		REQUIRE_THAT(cluster.FailDistributed("SELECT id, file_index FROM lake_vfidx_override()"),
+		             Catch::Matchers::Contains("UNSUPPORTED_STATEMENT") &&
+		                 Catch::Matchers::Contains("virtual file_index"));
+	}
+
+	SECTION("Unsupported extra named_parameter on Parquet wrapper falls back cleanly under execution='on'") {
+		auto spec = make_shared_ptr<LakehouseTableSpec>();
+		spec->files = {OpenFileInfo(f0), OpenFileInfo(f1)};
+		spec->mapping = MultiFileColumnMappingMode::BY_NAME;
+		spec->schema = {MultiFileColumnDefinition("id", LogicalType::BIGINT)};
+		spec->add_extra_unsupported_kwarg = true;
+		RegisterLakehouseTable(cluster.Instance(0), "lake_extra_kwarg", spec);
+
+		REQUIRE_THAT(cluster.FailDistributed("SELECT sum(id) FROM lake_extra_kwarg()"),
+		             Catch::Matchers::Contains("UNSUPPORTED_STATEMENT"));
+		Run(con, "SET duckskein_execution = 'on'");
+		REQUIRE(GetText(con, "SELECT sum(id) FROM lake_extra_kwarg()") == "45");
+	}
+}
+
+TEST_CASE("SnapshotScan codec validates default_expression, column_ids, types, nested children, and delete bounds "
+          "(DSK-IR-009, DSK-SOURCE-019)",
+          "[lakehouse][fuzz]") {
+	TestCluster cluster(3, 2);
+	TestDirectory dir;
+	auto &con = cluster.Coordinator();
+
+	const auto f0 = dir.Path("sec_0.parquet");
+	Run(con, "COPY (SELECT range::BIGINT AS id, {'a': range::INTEGER} AS st, [range::INTEGER] AS ls, "
+	         "MAP {'k': range::INTEGER} AS mp FROM range(0, 10)) TO '" +
+	             f0 + "' (FORMAT parquet)");
+	auto spec = make_shared_ptr<LakehouseTableSpec>();
+	spec->files = {OpenFileInfo(f0)};
+	spec->mapping = MultiFileColumnMappingMode::BY_NAME;
+	spec->file_row_number_option = true;
+	MultiFileColumnDefinition col_mp("mp", LogicalType::MAP(LogicalType::VARCHAR, LogicalType::INTEGER));
+	col_mp.children.emplace_back("key", LogicalType::VARCHAR);
+	col_mp.children.emplace_back("value", LogicalType::INTEGER);
+	spec->schema = {
+	    MultiFileColumnDefinition("id", LogicalType::BIGINT),
+	    MultiFileColumnDefinition::CreateNested("st", LogicalType::STRUCT({{"a", LogicalType::INTEGER}})),
+	    MultiFileColumnDefinition::CreateNested("ls", LogicalType::LIST(LogicalType::INTEGER)),
+	    std::move(col_mp),
+	};
+	RegisterLakehouseTable(cluster.Instance(0), "lake_sec", spec);
+
+	SECTION("Crafted default_expression, virtual_columns types, schema/columns types, and column_ids fail DecodePlan") {
+		con.context->RunFunctionInTransaction([&]() {
+			Parser parser(*con.context);
+			parser.ParseQuery("SELECT id, st, ls, mp, file_row_number FROM lake_sec()");
+			Planner planner(*con.context);
+			planner.CreatePlan(std::move(parser.statements[0]));
+			auto phys = PhysicalPlanGenerator(*con.context).Plan(std::move(planner.plan));
+			auto &scan = phys->Root().Cast<PhysicalTableScan>();
+			FrozenSnapshotScan frozen;
+			string obstacle;
+			REQUIRE(TryFreezeSnapshotScan(*con.context, scan, frozen, obstacle));
+			scan.function = frozen.function;
+
+			auto expect_decode_throws = [&](const std::function<void(FrozenSnapshotScan &)> &corrupt) {
+				FrozenSnapshotScan bad = frozen;
+				corrupt(bad);
+				auto part_list = make_shared_ptr<SimpleMultiFileList>(vector<OpenFileInfo> {bad.entries[0].file});
+				scan.bind_data = MakeSnapshotBindData(bad, part_list);
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			};
+
+			// Crafted getenv('PATH') and current_setting('TimeZone') default_expressions in schema and columns.
+			expect_decode_throws([](FrozenSnapshotScan &b) {
+				vector<unique_ptr<ParsedExpression>> args;
+				args.push_back(ConstantExpression::FromValue(Value("PATH")));
+				b.reader_bind.schema[0].default_expression = make_uniq<FunctionExpression>("getenv", std::move(args));
+			});
+			expect_decode_throws([](FrozenSnapshotScan &b) {
+				vector<unique_ptr<ParsedExpression>> args;
+				args.push_back(ConstantExpression::FromValue(Value("TimeZone")));
+				b.columns[0].default_expression = make_uniq<FunctionExpression>("current_setting", std::move(args));
+			});
+			// Crafted virtual_columns type mismatches for file_row_number, filename, empty, and rowid.
+			expect_decode_throws([](FrozenSnapshotScan &b) {
+				b.virtual_columns[MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER] =
+				    TableColumn("file_row_number", LogicalType::VARCHAR);
+			});
+			expect_decode_throws([](FrozenSnapshotScan &b) {
+				b.virtual_columns[MultiFileReader::COLUMN_IDENTIFIER_FILENAME] =
+				    TableColumn("filename", LogicalType::BIGINT);
+			});
+			expect_decode_throws([](FrozenSnapshotScan &b) {
+				b.virtual_columns[COLUMN_IDENTIFIER_EMPTY] = TableColumn("empty", LogicalType::BIGINT);
+			});
+			expect_decode_throws([](FrozenSnapshotScan &b) {
+				b.virtual_columns[COLUMN_IDENTIFIER_ROW_ID] = TableColumn("rowid", LogicalType::VARCHAR);
+			});
+			// Crafted types[file_row_number_idx] != BIGINT, types[filename_idx] != VARCHAR, schema.size() >
+			// types.size().
+			expect_decode_throws([](FrozenSnapshotScan &b) {
+				const auto idx = b.reader_bind.file_row_number_idx.GetIndex();
+				b.types[idx] = LogicalType::VARCHAR;
+				b.columns[idx].type = LogicalType::VARCHAR;
+			});
+			expect_decode_throws([](FrozenSnapshotScan &b) { b.reader_bind.filename_idx = 0; });
+			expect_decode_throws([](FrozenSnapshotScan &b) {
+				b.reader_bind.schema.emplace_back("extra_col", LogicalType::BIGINT);
+				b.reader_bind.schema.emplace_back("extra_col2", LogicalType::BIGINT);
+			});
+			// Crafted bind_data.types = [] with PhysicalTableScan::column_ids = [0, ...].
+			expect_decode_throws([](FrozenSnapshotScan &b) {
+				b.types.clear();
+				b.names.clear();
+				b.columns.clear();
+				b.reader_bind.schema.clear();
+				b.reader_bind.file_row_number_idx.SetInvalid();
+				b.reader_bind.filename_idx.SetInvalid();
+			});
+			// Crafted columns[i].type != types[i] and schema[i].type != types[i].
+			expect_decode_throws([](FrozenSnapshotScan &b) { b.columns[0].type = LogicalType::VARCHAR; });
+			expect_decode_throws([](FrozenSnapshotScan &b) { b.reader_bind.schema[0].type = LogicalType::VARCHAR; });
+			// Crafted nested STRUCT / LIST / ARRAY / MAP / UNION children arity & type mismatches.
+			expect_decode_throws([](FrozenSnapshotScan &b) {
+				b.reader_bind.schema[1].children.push_back(MultiFileColumnDefinition("extra", LogicalType::INTEGER));
+			});
+			expect_decode_throws(
+			    [](FrozenSnapshotScan &b) { b.reader_bind.schema[1].children[0].type = LogicalType::VARCHAR; });
+			expect_decode_throws(
+			    [](FrozenSnapshotScan &b) { b.reader_bind.schema[2].children[0].type = LogicalType::VARCHAR; });
+			expect_decode_throws([](FrozenSnapshotScan &b) {
+				b.reader_bind.schema[2].children.emplace_back("extra_list_child", LogicalType::INTEGER);
+			});
+			expect_decode_throws(
+			    [](FrozenSnapshotScan &b) { b.reader_bind.schema[3].children[1].type = LogicalType::VARCHAR; });
+			expect_decode_throws([](FrozenSnapshotScan &b) {
+				b.reader_bind.schema[3].children.emplace_back("third_map_child", LogicalType::INTEGER);
+			});
+			// Valid 1-child MAP (key_value struct), valid/invalid ARRAY, and valid/invalid UNION children validation.
+			{
+				FrozenSnapshotScan ok_nested = frozen;
+				const auto map_kv_type = ListType::GetChildType(ok_nested.types[3]);
+				ok_nested.columns[3].children = {MultiFileColumnDefinition("key_value", map_kv_type)};
+				ok_nested.reader_bind.schema[3].children = {MultiFileColumnDefinition("key_value", map_kv_type)};
+				const auto arr_t = LogicalType::ARRAY(LogicalType::INTEGER, 2);
+				ok_nested.types[0] = arr_t;
+				ok_nested.columns[0].type = arr_t;
+				ok_nested.columns[0].children = {MultiFileColumnDefinition("elem", LogicalType::INTEGER)};
+				ok_nested.reader_bind.schema[0].type = arr_t;
+				ok_nested.reader_bind.schema[0].children = {MultiFileColumnDefinition("elem", LogicalType::INTEGER)};
+				const auto union_t = LogicalType::UNION({{"a", LogicalType::INTEGER}, {"b", LogicalType::VARCHAR}});
+				ok_nested.types[1] = union_t;
+				ok_nested.columns[1].type = union_t;
+				ok_nested.columns[1].children = {MultiFileColumnDefinition("a", LogicalType::INTEGER),
+				                                 MultiFileColumnDefinition("b", LogicalType::VARCHAR)};
+				ok_nested.reader_bind.schema[1].type = union_t;
+				ok_nested.reader_bind.schema[1].children = {MultiFileColumnDefinition("a", LogicalType::INTEGER),
+				                                            MultiFileColumnDefinition("b", LogicalType::VARCHAR)};
+				auto part_list = make_shared_ptr<SimpleMultiFileList>(vector<OpenFileInfo> {ok_nested.entries[0].file});
+				scan.bind_data = MakeSnapshotBindData(ok_nested, part_list);
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_NOTHROW(DecodePlan(*con.context, encoded, restored));
+				// Invalid ARRAY (2 children) and invalid UNION (1 child) must throw SerializationException.
+				FrozenSnapshotScan bad_arr = ok_nested;
+				bad_arr.columns[0].children.emplace_back("extra", LogicalType::INTEGER);
+				scan.bind_data = MakeSnapshotBindData(bad_arr, part_list);
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, EncodePlan(*con.context, scan), restored),
+				                  SerializationException);
+				FrozenSnapshotScan bad_union = ok_nested;
+				bad_union.columns[1].children.pop_back();
+				scan.bind_data = MakeSnapshotBindData(bad_union, part_list);
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, EncodePlan(*con.context, scan), restored),
+				                  SerializationException);
+			}
+			// Invalid column_ids (named ColumnIndex without primary index, unknown virtual column) and OOB
+			// projection_ids fail ValidateDecodedSnapshotScan, and DynamicFilterPushdown rejects OOB/mismatched
+			// constant_columns.
+			{
+				auto part_list = make_shared_ptr<SimpleMultiFileList>(vector<OpenFileInfo> {frozen.entries[0].file});
+				const auto saved_cids = scan.column_ids;
+				const auto saved_pids = scan.projection_ids;
+				scan.bind_data = MakeSnapshotBindData(frozen, part_list);
+				scan.projection_ids = {99};
+				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(scan), SerializationException);
+				scan.projection_ids = saved_pids;
+				scan.column_ids = {ColumnIndex("named_only")};
+				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(scan), SerializationException);
+				scan.column_ids = {ColumnIndex(VIRTUAL_COLUMN_START + 999)};
+				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(scan), SerializationException);
+				scan.column_ids = saved_cids;
+
+				// DynamicFilterPushdown defensive validation on corrupted constant_columns.
+				auto expect_dyn_throws = [&](const vector<pair<idx_t, Value>> &bad_consts,
+				                             const vector<ColumnIndex> &cids, const vector<LogicalType> &ctypes) {
+					FrozenSnapshotScan bad_dyn = frozen;
+					bad_dyn.entries[0].constant_columns = bad_consts;
+					auto bd = MakeSnapshotBindData(bad_dyn, part_list);
+					auto &mfbd = bd->Cast<MultiFileBindData>();
+					TableFilterSet tfs;
+					tfs.PushFilter(
+					    ProjectionIndex(bad_consts[0].first),
+					    make_uniq<ExpressionFilter>(make_uniq<BoundConstantExpression>(Value::BOOLEAN(true))));
+					MultiFileDynamicPushdownInfo pinfo(*con.context, mfbd.file_options, mfbd.names, ctypes, cids, tfs);
+					REQUIRE_THROWS_AS(mfbd.multi_file_reader->DynamicFilterPushdown(*mfbd.file_list, pinfo),
+					                  SerializationException);
+				};
+				expect_dyn_throws({{99, Value::BIGINT(1)}}, frozen.types.empty() ? vector<ColumnIndex> {} : saved_cids,
+				                  frozen.types);
+				expect_dyn_throws({{0, Value::BIGINT(1)}}, {ColumnIndex(99)}, frozen.types);
+				expect_dyn_throws({{0, Value("wrong_type")}}, {ColumnIndex(0)}, frozen.types);
+			}
+			// Exceeding MAX_FROZEN_DELETED_ROWS on wire must fail DeserializeSnapshotScan.
+			expect_decode_throws([](FrozenSnapshotScan &b) {
+				b.entries[0].deleted_rows.resize(262145);
+				for (idx_t i = 0; i < b.entries[0].deleted_rows.size(); i++) {
+					b.entries[0].deleted_rows[i] = i;
+				}
+			});
+		});
+	}
+
+	SECTION("Row-group splitting slices frozen deleted_rows per Worker and exceeding cap falls back locally") {
+		const auto rg_pq = dir.Path("rg_deletes.parquet");
+		// 6000 rows across 6 row groups (1000 rows per row group).
+		Run(con, "COPY (SELECT range::BIGINT AS id, repeat('a', 64) AS pad FROM range(0, 6000)) TO '" + rg_pq +
+		             "' (FORMAT parquet, ROW_GROUP_SIZE 1000)");
+		auto rg_spec = make_shared_ptr<LakehouseTableSpec>();
+		rg_spec->files = {OpenFileInfo(rg_pq)};
+		rg_spec->mapping = MultiFileColumnMappingMode::BY_NAME;
+		rg_spec->schema = {MultiFileColumnDefinition("id", LogicalType::BIGINT)};
+		// Put distinct deletes in every row group: 10, 1010, 2010, 3010, 4010, 5010.
+		rg_spec->positional_deletes[0] = {10, 1010, 2010, 3010, 4010, 5010};
+		RegisterLakehouseTable(cluster.Instance(0), "lake_rg_del", rg_spec);
+
+		cluster.Compare("SELECT count(*), sum(id) FROM lake_rg_del()");
+		// Verify MakeSnapshotBindData slices deleted_rows strictly to each Worker's assigned row group range.
+		con.context->RunFunctionInTransaction([&]() {
+			Parser parser(*con.context);
+			parser.ParseQuery("SELECT id FROM lake_rg_del()");
+			Planner planner(*con.context);
+			planner.CreatePlan(std::move(parser.statements[0]));
+			auto phys = PhysicalPlanGenerator(*con.context).Plan(std::move(planner.plan));
+			auto &scan = phys->Root().Cast<PhysicalTableScan>();
+			FrozenSnapshotScan frozen;
+			string obstacle;
+			REQUIRE(TryFreezeSnapshotScan(*con.context, scan, frozen, obstacle));
+			auto split = SplitScanFiles(frozen.files, 3, /*ordered=*/true, [&](const vector<OpenFileInfo> &cut) {
+				vector<idx_t> counts;
+				for (const auto &file : cut) {
+					counts.push_back(CountSnapshotFileRowGroups(*con.context, frozen, file));
+				}
+				return counts;
+			});
+			REQUIRE(split.size() == 3);
+			idx_t total_sliced_deletes = 0;
+			for (idx_t w = 0; w < 3; w++) {
+				auto part_files = split[w]->GetAllFiles();
+				REQUIRE(part_files.size() == 1);
+				REQUIRE(part_files[0].row_groups.has_value());
+				auto bd = MakeSnapshotBindData(frozen, split[w]);
+				// Encode and decode to verify only this Worker's row-group deletes travel over the wire.
+				scan.function = frozen.function;
+				scan.bind_data = std::move(bd);
+				const auto encoded = EncodePlan(*con.context, scan);
+				// Ensure each Worker's serialized plan contains strictly fewer than all 6 deletes.
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				auto &rscan = DecodePlan(*con.context, encoded, restored).Cast<PhysicalTableScan>();
+				// Execute each slice directly and check exact surviving rows.
+				auto &rbd = rscan.bind_data->Cast<MultiFileBindData>();
+				const auto rg = *part_files[0].row_groups;
+				REQUIRE(rg.end < frozen.entries[0].row_group_offsets.size());
+				const idx_t rg_start_row = frozen.entries[0].row_group_offsets[rg.start];
+				const idx_t rg_end_row = frozen.entries[0].row_group_offsets[rg.end];
+				idx_t expected_worker_deletes = 0;
+				for (const auto d : rg_spec->positional_deletes[0]) {
+					if (d >= rg_start_row && d < rg_end_row) {
+						expected_worker_deletes++;
+					}
+				}
+				REQUIRE(expected_worker_deletes > 0);
+				REQUIRE(expected_worker_deletes < rg_spec->positional_deletes[0].size());
+				// Verify via DeleteFilter probe over the whole 6000-row range: only rows inside [rg_start_row,
+				// rg_end_row) are marked deleted in this Worker's snapshot entry!
+				MultiFileGlobalState gstate(*rbd.file_list);
+				gstate.file_list.InitializeScan(gstate.file_list_scan);
+				gstate.column_indexes = rscan.column_ids;
+				gstate.op = &rscan;
+				gstate.global_state = rbd.interface->InitializeGlobalState(*con.context, rbd, gstate);
+				MultiFileReaderData rdata(part_files[0]);
+				rdata.reader =
+				    rbd.multi_file_reader->CreateReader(*con.context, *gstate.global_state, part_files[0], 0, rbd);
+				rdata.reader->file_list_idx = 0;
+				const auto &gcols = rbd.reader_bind.schema.empty() ? rbd.columns : rbd.reader_bind.schema;
+				REQUIRE(rbd.multi_file_reader->InitializeReader(rdata, rbd, gcols, rscan.column_ids, nullptr,
+				                                                *con.context,
+				                                                gstate) == ReaderInitializeType::INITIALIZED);
+				REQUIRE(rdata.reader->deletion_filter != nullptr);
+				SelectionVector sel(STANDARD_VECTOR_SIZE);
+				idx_t worker_deletes = 0;
+				for (idx_t start = 0; start < 6000; start += STANDARD_VECTOR_SIZE) {
+					const idx_t batch = MinValue<idx_t>(STANDARD_VECTOR_SIZE, 6000 - start);
+					const idx_t kept = rdata.reader->deletion_filter->Filter(NumericCast<row_t>(start), batch, sel);
+					worker_deletes += (batch - kept);
+				}
+				REQUIRE(worker_deletes == expected_worker_deletes);
+				total_sliced_deletes += worker_deletes;
+			}
+			REQUIRE(total_sliced_deletes == 6);
+		});
+
+		// Exceeding MAX_FROZEN_DELETED_ROWS falls back cleanly under execution='on' and refuses under 'force'.
+		const auto huge_del_pq = dir.Path("huge_del.parquet");
+		Run(con, "COPY (SELECT range::BIGINT AS id FROM range(0, 262200)) TO '" + huge_del_pq + "' (FORMAT parquet)");
+		auto huge_spec = make_shared_ptr<LakehouseTableSpec>();
+		huge_spec->files = {OpenFileInfo(huge_del_pq)};
+		huge_spec->mapping = MultiFileColumnMappingMode::BY_NAME;
+		huge_spec->schema = {MultiFileColumnDefinition("id", LogicalType::BIGINT)};
+		huge_spec->positional_deletes[0].resize(262145);
+		for (idx_t i = 0; i < 262145; i++) {
+			huge_spec->positional_deletes[0][i] = i;
+		}
+		RegisterLakehouseTable(cluster.Instance(0), "lake_huge_del", huge_spec);
+		REQUIRE_THAT(cluster.FailDistributed("SELECT count(*) FROM lake_huge_del()"),
+		             Catch::Matchers::Contains("UNSUPPORTED_STATEMENT"));
+		Run(con, "SET duckskein_execution = 'on'");
+		REQUIRE(GetText(con, "SELECT count(*) FROM lake_huge_del()") == "55");
+	}
+}
+
+TEST_CASE("SnapshotScan registers lazily when parquet is loaded after duckskein (DSK-SOURCE-018)", "[lakehouse]") {
+	TestDirectory dir;
+	DBConfig config;
+	config.options.load_extensions = false;
+	config.SetOptionByName("threads", Value::UBIGINT(2));
+
+	DuckDB coord_db(nullptr, &config);
+	DuckDB worker_db(nullptr, &config);
+	// Load duckskein BEFORE parquet on both Coordinator and Worker.
+	coord_db.LoadStaticExtension<DuckskeinExtension>();
+	worker_db.LoadStaticExtension<DuckskeinExtension>();
+
+	Connection coord(coord_db);
+	Connection worker(worker_db);
+	// Before parquet is loaded, duckskein_snapshot_scan is not yet registered.
+	REQUIRE(GetText(coord, "SELECT count(*) FROM duckdb_functions() WHERE function_name = 'duckskein_snapshot_scan'") ==
+	        "0");
+	REQUIRE(GetText(worker,
+	                "SELECT count(*) FROM duckdb_functions() WHERE function_name = 'duckskein_snapshot_scan'") == "0");
+
+	// Now load built-in extensions (including parquet) AFTER duckskein on both nodes.
+	ExtensionHelper::LoadAllExtensions(coord_db);
+	ExtensionHelper::LoadAllExtensions(worker_db);
+
+	const auto ep0 = GetText(coord, "CALL duckskein_start_worker('127.0.0.1:0')");
+	const auto ep1 = GetText(worker, "CALL duckskein_start_worker('127.0.0.1:0')");
+	REQUIRE(!ep0.empty());
+	Run(coord, "CALL duckskein_create_cluster('lazy_test')");
+	Run(coord, "CALL duckskein_add_worker('lazy_test', '" + ep1 + "')");
+
+	const auto f0 = dir.Path("lazy_0.parquet");
+	const auto f1 = dir.Path("lazy_1.parquet");
+	Run(coord, "COPY (SELECT range::BIGINT AS id FROM range(0, 100)) TO '" + f0 + "' (FORMAT parquet)");
+	Run(coord, "COPY (SELECT range::BIGINT AS id FROM range(100, 200)) TO '" + f1 + "' (FORMAT parquet)");
+	auto spec = make_shared_ptr<LakehouseTableSpec>();
+	spec->files = {OpenFileInfo(f0), OpenFileInfo(f1)};
+	spec->mapping = MultiFileColumnMappingMode::BY_NAME;
+	spec->schema = {MultiFileColumnDefinition("id", LogicalType::BIGINT)};
+	RegisterLakehouseTable(coord_db, "lake_lazy", spec);
+
+	Run(coord, "SET duckskein_execution = 'force'");
+	REQUIRE(GetText(coord, "SELECT count(*), sum(id) FROM lake_lazy()") == "200 | 19900");
+}
+
+TEST_CASE("HasSerializedEncryptionConfig detects non-nullable object, list, and primitive properties (DSK-WRITE-018)",
+          "[lakehouse]") {
+	REQUIRE(HasSerializedEncryptionConfig([](Serializer &s) {
+		s.WriteObject(100, "encryption_config", [](Serializer &obj) { obj.WriteProperty<int32_t>(1, "k", 1); });
+	}));
+	REQUIRE(HasSerializedEncryptionConfig([](Serializer &s) {
+		s.WriteList(100, "encryption_config", 1, [](Serializer::List &list, idx_t) { list.WriteElement<int32_t>(1); });
+	}));
+	REQUIRE(HasSerializedEncryptionConfig(
+	    [](Serializer &s) { s.WriteProperty<string>(100, "encryption_config", string("footer_key")); }));
+}
+
+namespace {
+
+// Minimal mock Worker TCP server for deterministic FILE_CREATED / disconnect tests.
+class MockCopyWorker {
+public:
+	explicit MockCopyWorker(std::function<void(TcpStream &)> on_start_p)
+	    : on_start(std::move(on_start_p)), listener(Endpoint::Parse("127.0.0.1:0"), TransportSettings()) {
+		thread = std::thread([this]() {
+			while (const auto stream = listener.Accept()) {
+				try {
+					Serve(*stream);
+				} catch (const std::exception &) {
+				}
+			}
+		});
+	}
+	~MockCopyWorker() {
+		listener.Stop();
+		thread.join();
+	}
+
+	string Endpoint() const {
+		return listener.BoundEndpoint().ToString();
+	}
+
+private:
+	void Serve(TcpStream &stream) {
+		Frame frame;
+		while (stream.ReadFrame(Allocator::DefaultAllocator(), frame, Link::DEFAULT_TIMEOUT_MS)) {
+			switch (static_cast<MessageType>(frame.type)) {
+			case MessageType::HELLO: {
+				HelloReply reply;
+				reply.build_id = LocalBuildId();
+				const auto msg = EncodeMessage(reply);
+				stream.WriteFrame(static_cast<uint16_t>(MessageType::HELLO_REPLY), msg->GetData(), msg->GetPosition(),
+				                  Link::DEFAULT_TIMEOUT_MS);
+				break;
+			}
+			case MessageType::START_QUERY:
+				on_start(stream);
+				return;
+			default:
+				break;
+			}
+		}
+	}
+
+	std::function<void(TcpStream &)> on_start;
+	TcpListener listener;
+	std::thread thread;
+};
+
+} // namespace
+
+TEST_CASE("Remote COPY secret scoping, path traversal containment, and lifecycle cleanup (DSK-SOURCE-020, "
+          "DSK-WRITE-016, DSK-WRITE-020, DSK-WRITE-021)",
+          "[lakehouse][copy]") {
+	SECTION("Remote COPY without trailing slash matches trailing-slash-scoped storage secret") {
+		TestCertificates certs;
+		TestDirectory dir;
+		TestCluster cluster(3, 2, certs.Node());
+		auto &coord = cluster.Coordinator();
+
+		const string prefix = "s3://out-bucket/";
+		const string key_id = "KEY_TRAILING_SLASH";
+		const string secret_val = "SECRET_TRAILING_SLASH";
+		vector<shared_ptr<RemoteFsAudit>> audits;
+		for (idx_t i = 0; i < 3; i++) {
+			RegisterTestSecretType(cluster.Instance(i), "s3");
+			auto audit = make_shared_ptr<RemoteFsAudit>();
+			cluster.Instance(i).instance->GetFileSystem().RegisterSubSystem(make_uniq<SecretCheckingRemoteFS>(
+			    prefix, dir.Path(), key_id, secret_val, audit, /*require_dir_secret=*/false));
+			audits.push_back(std::move(audit));
+		}
+		std::filesystem::create_directories(dir.Path("src"));
+		for (idx_t i = 0; i < 4; i++) {
+			Run(coord, StringUtil::Format("COPY (SELECT range::BIGINT AS id FROM range(%llu, %llu)) TO '%s'", i * 500,
+			                              (i + 1) * 500, dir.Path(StringUtil::Format("src/%llu.parquet", i))));
+		}
+		Run(coord, "CREATE VIEW local_src AS FROM '" + dir.Path("src/*.parquet") + "'");
+		Run(coord, "CREATE SECRET s3_write (TYPE s3, SCOPE 's3://out-bucket/out/', KEY_ID '" + key_id + "', SECRET '" +
+		               secret_val + "')");
+
+		// Target URI intentionally has NO trailing slash while the secret SCOPE has a trailing slash.
+		auto res = cluster.RunDistributed(
+		    "COPY (FROM local_src) TO 's3://out-bucket/out' (FORMAT parquet, PER_THREAD_OUTPUT)");
+		REQUIRE(GetText(coord, "SELECT count(*), sum(id) FROM read_parquet('" + dir.Path("out/*.parquet") + "')") ==
+		        "2000 | 1999000");
+		REQUIRE((audits[1]->authenticated_opens + audits[2]->authenticated_opens) > 0);
+		REQUIRE(DirectorySecretProbeUri("s3://out-bucket/out") == "s3://out-bucket/out/");
+		REQUIRE(DirectorySecretProbeUri("s3://out-bucket/out/") == "s3://out-bucket/out/");
+		REQUIRE(DirectorySecretProbeUri("s3://out-bucket/out?v=1") == "s3://out-bucket/out/?v=1");
+		REQUIRE(DirectorySecretProbeUri("s3://out-bucket/out/?v=1") == "s3://out-bucket/out/?v=1");
+	}
+
+	SECTION("IsPathWithinDirectory enforces strict containment across POSIX, remote URIs, and Windows paths") {
+		REQUIRE(IsPathWithinDirectory("/tmp/copy/data_0.parquet", "/tmp/copy"));
+		REQUIRE(IsPathWithinDirectory("/tmp/copy/p=1/data_0.parquet", "/tmp/copy/"));
+		REQUIRE_FALSE(IsPathWithinDirectory("/tmp/copy", "/tmp/copy"));
+		REQUIRE_FALSE(IsPathWithinDirectory("/tmp/copy2/data_0.parquet", "/tmp/copy"));
+		REQUIRE_FALSE(IsPathWithinDirectory("/tmp/copy\\evil.parquet", "/tmp/copy"));
+		REQUIRE_FALSE(IsPathWithinDirectory("/tmp/other\\../copy/x", "/tmp/copy"));
+		REQUIRE_FALSE(IsPathWithinDirectory("/tmp/copy/../evil.parquet", "/tmp/copy"));
+		REQUIRE_FALSE(IsPathWithinDirectory("/tmp/copy/a/..", "/tmp/copy"));
+		REQUIRE_FALSE(IsPathWithinDirectory("", "/tmp/copy"));
+		REQUIRE_FALSE(IsPathWithinDirectory("/tmp/copy/a.parquet", ""));
+
+		REQUIRE(IsPathWithinDirectory("s3://bucket/copy/part_1.parquet", "s3://bucket/copy"));
+		REQUIRE(IsPathWithinDirectory("s3://bucket/copy/part_1.parquet?v=1", "s3://bucket/copy?v=1"));
+		REQUIRE_FALSE(IsPathWithinDirectory("s3://bucket/copy/part_1.parquet?v=2", "s3://bucket/copy?v=1"));
+		REQUIRE_FALSE(IsPathWithinDirectory("s3://bucket/other\\../copy/x", "s3://bucket/copy"));
+		REQUIRE_FALSE(IsPathWithinDirectory("s3://bucket/copy\\evil.parquet", "s3://bucket/copy"));
+		REQUIRE_FALSE(IsPathWithinDirectory("s3://bucket/copy2/x", "s3://bucket/copy"));
+		REQUIRE_FALSE(IsPathWithinDirectory("/tmp/copy/x", "s3://bucket/copy"));
+
+		REQUIRE(IsPathWithinDirectory("C:\\tmp\\copy\\part_1.parquet", "C:\\tmp\\copy"));
+		REQUIRE(IsPathWithinDirectory("C:\\tmp\\copy\\p=1\\part_1.parquet", "C:\\tmp\\copy\\"));
+		REQUIRE(IsPathWithinDirectory("C:/tmp/copy/part_1.parquet", "C:\\tmp\\copy"));
+		REQUIRE_FALSE(IsPathWithinDirectory("C:\\tmp\\copy2\\part_1.parquet", "C:\\tmp\\copy"));
+		REQUIRE_FALSE(IsPathWithinDirectory("C:\\tmp\\other\\..\\copy\\x", "C:\\tmp\\copy"));
+		REQUIRE(IsPathWithinDirectory("\\\\server\\share\\copy\\part_1.parquet", "\\\\server\\share\\copy"));
+		REQUIRE_FALSE(IsPathWithinDirectory("\\\\server\\share\\copy2\\part_1.parquet", "\\\\server\\share\\copy"));
+	}
+
+	SECTION("FILE_CREATED path validation rejects backslash traversal and sibling backslash paths") {
+		TestCluster cluster(2, 2);
+		TestDirectory dir;
+		auto &coord = cluster.Coordinator();
+		std::filesystem::create_directories(dir.Path("src"));
+		for (idx_t i = 0; i < 4; i++) {
+			Run(coord, StringUtil::Format("COPY (SELECT range::BIGINT AS id FROM range(%llu, %llu)) TO '%s'", i * 500,
+			                              (i + 1) * 500, dir.Path(StringUtil::Format("src/%llu.parquet", i))));
+		}
+		Run(coord, "CREATE VIEW src AS FROM '" + dir.Path("src/*.parquet") + "'");
+
+		const auto target_dir = dir.Path("copy");
+		std::filesystem::create_directories(target_dir);
+		// On POSIX, `copy\evil.parquet` is a sibling file outside `copy`, NOT inside `copy`.
+		const auto sibling_backslash = dir.Path("copy\\evil.parquet");
+		{
+			std::ofstream out(sibling_backslash);
+			out << "do_not_delete";
+		}
+		REQUIRE(std::filesystem::exists(sibling_backslash));
+
+		MockCopyWorker attacker([&](TcpStream &stream) {
+			const auto msg = EncodeMessage(FileCreatedMessage {sibling_backslash});
+			stream.WriteFrame(static_cast<uint16_t>(MessageType::FILE_CREATED), msg->GetData(), msg->GetPosition(),
+			                  Link::DEFAULT_TIMEOUT_MS);
+			stream.WriteFrame(static_cast<uint16_t>(MessageType::EXCHANGE_ROWS), nullptr, 0, Link::DEFAULT_TIMEOUT_MS);
+		});
+		Run(coord, "CALL duckskein_add_worker('test', '" + attacker.Endpoint() + "')");
+		REQUIRE_THAT(cluster.FailDistributed("COPY (FROM src) TO '" + target_dir +
+		                                     "' (FORMAT parquet, PER_THREAD_OUTPUT, APPEND)"),
+		             Catch::Matchers::Contains("MALFORMED_ROWS"));
+		REQUIRE(std::filesystem::exists(sibling_backslash));
+	}
+
+	SECTION("Rolling back multiple COPY statements into a newly created directory removes the directory and subdirs") {
+		TestCluster cluster;
+		TestDirectory dir;
+		auto &con = cluster.Coordinator();
+		std::filesystem::create_directories(dir.Path("src"));
+		for (idx_t i = 0; i < 4; i++) {
+			Run(con, StringUtil::Format("COPY (SELECT range::BIGINT AS id, (range %% 3)::BIGINT AS p FROM range(%llu, "
+			                            "%llu)) TO '%s'",
+			                            i * 500, (i + 1) * 500, dir.Path(StringUtil::Format("src/%llu.parquet", i))));
+		}
+		Run(con, "CREATE VIEW src AS FROM '" + dir.Path("src/*.parquet") + "'");
+
+		const auto tx_new = dir.Path("tx_new");
+		Run(con, "BEGIN");
+		cluster.RunDistributed("COPY (FROM src) TO '" + tx_new + "' (FORMAT parquet, PER_THREAD_OUTPUT, RETURN_STATS)");
+		cluster.RunDistributed("COPY (FROM src) TO '" + tx_new +
+		                       "' (FORMAT parquet, PER_THREAD_OUTPUT, APPEND, RETURN_STATS)");
+		Run(con, "ROLLBACK");
+		REQUIRE_FALSE(std::filesystem::exists(tx_new));
+
+		const auto tx_new_part = dir.Path("tx_new_part");
+		Run(con, "BEGIN");
+		cluster.RunDistributed("COPY (FROM src) TO '" + tx_new_part +
+		                       "' (FORMAT parquet, PER_THREAD_OUTPUT, RETURN_STATS)");
+		cluster.RunDistributed("COPY (FROM src) TO '" + tx_new_part +
+		                       "' (FORMAT parquet, PARTITION_BY (p), APPEND, RETURN_STATS)");
+		Run(con, "ROLLBACK");
+		REQUIRE_FALSE(std::filesystem::exists(tx_new_part));
+
+		// Also exercise LIFO DiscardCurrentQueryPending on a non-invalidating error in a multi-statement query.
+		const auto tx_multi_new = dir.Path("tx_multi_new");
+		Run(con, "SET errors_as_json = false");
+		Run(con, "BEGIN");
+		Run(con, "SET duckskein_execution = 'force'");
+		auto multi_res = con.Query("COPY (FROM src) TO '" + tx_multi_new +
+		                           "' (FORMAT parquet, PER_THREAD_OUTPUT, RETURN_STATS); "
+		                           "COPY (FROM src) TO '" +
+		                           tx_multi_new +
+		                           "' (FORMAT parquet, PARTITION_BY (p), APPEND, RETURN_STATS); "
+		                           "SELECT * FROM nonexistent_table_for_lifo_discard;");
+		REQUIRE(multi_res->HasError());
+		REQUIRE_FALSE(std::filesystem::exists(tx_multi_new));
+		Run(con, "ROLLBACK");
+	}
+
+	SECTION("Abandoning a streaming write query in an explicit transaction discards pending COPY OVERWRITE") {
+		TestCluster cluster;
+		TestDirectory dir;
+		auto &con = cluster.Coordinator();
+		std::filesystem::create_directories(dir.Path("src"));
+		for (idx_t i = 0; i < 4; i++) {
+			Run(con, StringUtil::Format("COPY (SELECT range::BIGINT AS id FROM range(%llu, %llu)) TO '%s'", i * 500,
+			                            (i + 1) * 500, dir.Path(StringUtil::Format("src/%llu.parquet", i))));
+		}
+		Run(con, "CREATE VIEW src AS FROM '" + dir.Path("src/*.parquet") + "'");
+		Run(con, "CREATE TABLE log_tbl(x INT)");
+
+		// 1. Transactional COPY OVERWRITE + abandoned streaming write statement in the same query: QueryEnd sees
+		// error == nullptr with an invalidated transaction and discards the new files immediately before ROLLBACK.
+		const auto target = dir.Path("stream_abandon_out");
+		std::filesystem::create_directories(target);
+		const auto old_file = target + "/old.parquet";
+		Run(con, "COPY (SELECT -1::BIGINT AS id) TO '" + old_file + "' (FORMAT parquet)");
+
+		Run(con, "BEGIN");
+		cluster.RunDistributed("COPY (FROM src) TO '" + target +
+		                       "' (FORMAT parquet, PER_THREAD_OUTPUT, OVERWRITE, RETURN_STATS)");
+		{
+			auto submitted = con.Submit("INSERT INTO log_tbl VALUES (1) RETURNING *");
+			REQUIRE_FALSE(submitted->HasError());
+			QueryResultStream<ChunkFormat> stream(std::move(submitted));
+			QueryResultState state;
+			do {
+				state = stream.Poll();
+				if (!IsObservable(state)) {
+					std::this_thread::yield();
+				}
+			} while (!IsObservable(state));
+			REQUIRE(state == QueryResultState::READY);
+			// Destroying `stream` calls Close() -> AbortInternal -> EndQueryInternal(false, true, nullptr),
+			// invalidating the active transaction and invoking QueryEnd with error == nullptr.
+		}
+		REQUIRE(con.context->transaction.HasActiveTransaction());
+		REQUIRE(ValidChecker::IsInvalidated(con.context->transaction.ActiveTransaction()));
+		REQUIRE(std::filesystem::exists(old_file));
+		REQUIRE(SortedFilesUnder(target) == vector<string> {old_file});
+		Run(con, "ROLLBACK");
+		REQUIRE(SortedFilesUnder(target) == vector<string> {old_file});
+
+		// 2. Non-transactional COPY OVERWRITE pending when QueryEnd(context, nullptr) runs on an invalidated
+		// transaction must discard the new file and NEVER delete pre-existing old2.parquet.
+		const auto target2 = dir.Path("stream_abandon_nontx");
+		std::filesystem::create_directories(target2);
+		const auto old_file2 = target2 + "/old2.parquet";
+		Run(con, "COPY (SELECT -2::BIGINT AS id) TO '" + old_file2 + "' (FORMAT parquet)");
+		const auto new_file2 = target2 + "/data_nontx_tag.parquet";
+		Run(con, "BEGIN");
+		{
+			auto submitted = con.Submit("INSERT INTO log_tbl VALUES (2) RETURNING *");
+			REQUIRE_FALSE(submitted->HasError());
+			QueryResultStream<ChunkFormat> stream(std::move(submitted));
+			QueryResultState qstate;
+			do {
+				qstate = stream.Poll();
+				if (!IsObservable(qstate)) {
+					std::this_thread::yield();
+				}
+			} while (!IsObservable(qstate));
+			REQUIRE(qstate == QueryResultState::READY);
+			// Register a pending non-transactional COPY OVERWRITE after StatementBegin has already fired, then
+			// destroy `stream` so AbortInternal invalidates the transaction and invokes QueryEnd(context, nullptr).
+			auto state = CoordinatorState::Get(*con.context);
+			const auto copy_id =
+			    state->BeginCopy(*con.context, target2, CopyOverwriteMode::COPY_OVERWRITE, "nontx_tag", false);
+			{
+				std::ofstream out(new_file2);
+				out << "pending_overwrite_data";
+			}
+			state->MarkCopyProduced(copy_id, {new_file2});
+			state->StatementEnd(*con.context, nullptr);
+		}
+		REQUIRE(std::filesystem::exists(old_file2));
+		REQUIRE_FALSE(std::filesystem::exists(new_file2));
+		REQUIRE(SortedFilesUnder(target2) == vector<string> {old_file2});
+		Run(con, "ROLLBACK");
+	}
+
+	SECTION("Cancelled ExchangeOutput::Send does not increment RowsSent and HasFinished stays false") {
+		auto &alloc = Allocator::DefaultAllocator();
+		auto input = make_shared_ptr<UnorderedExchangeInput>(vector<ExchangeInput::Producer> {{[](idx_t) {},
+		                                                                                       []() {
+		                                                                                       }}},
+		                                                     1024 * 1024);
+		ExchangeOutput::Consumer c;
+		c.input = input;
+		c.producer = 0;
+		vector<ExchangeOutput::Consumer> consumers;
+		consumers.push_back(std::move(c));
+		ExchangeOutput output(0, std::move(consumers), 1024 * 1024, alloc);
+		REQUIRE_FALSE(output.HasFinished());
+		output.Cancel();
+		auto chunk = make_uniq<DataChunk>();
+		chunk->Initialize(alloc, {LogicalType::INTEGER});
+		chunk->data[0].SetValue(0, Value::INTEGER(1));
+		chunk->SetChildCardinality(1);
+		output.Send(0, chunk);
+		REQUIRE(output.RowsSent() == vector<idx_t> {0});
+		auto chunk2 = make_uniq<DataChunk>();
+		chunk2->Initialize(alloc, {LogicalType::INTEGER});
+		chunk2->data[0].SetValue(0, Value::INTEGER(2));
+		chunk2->SetChildCardinality(1);
+		output.SendToAll(chunk2);
+		REQUIRE(output.RowsSent() == vector<idx_t> {0});
+		output.Finish();
+		REQUIRE_FALSE(output.HasFinished());
+
+		// A non-cancelled output marks HasFinished() true only after Finish().
+		auto input2 = make_shared_ptr<UnorderedExchangeInput>(vector<ExchangeInput::Producer> {{[](idx_t) {},
+		                                                                                        []() {
+		                                                                                        }}},
+		                                                      1024 * 1024);
+		ExchangeOutput::Consumer c2;
+		c2.input = input2;
+		c2.producer = 0;
+		vector<ExchangeOutput::Consumer> consumers2;
+		consumers2.push_back(std::move(c2));
+		ExchangeOutput output2(1, std::move(consumers2), 1024 * 1024, alloc);
+		auto chunk3 = make_uniq<DataChunk>();
+		chunk3->Initialize(alloc, {LogicalType::INTEGER});
+		chunk3->data[0].SetValue(0, Value::INTEGER(3));
+		chunk3->SetChildCardinality(1);
+		output2.Send(0, chunk3);
+		REQUIRE(output2.RowsSent() == vector<idx_t> {1});
+		REQUIRE_FALSE(output2.HasFinished());
+		output2.Finish();
+		REQUIRE(output2.HasFinished());
+	}
+
+	SECTION("Partial multi-chunk RETURN_STATS COPY report discards Worker files on disconnect before EXCHANGE_END") {
+		auto &alloc = Allocator::DefaultAllocator();
+		TestDirectory dir;
+		DuckDB worker_db(nullptr);
+		worker_db.LoadStaticExtension<DuckskeinExtension>();
+		Connection worker_con(worker_db);
+		const auto endpoint = GetText(worker_con, "CALL duckskein_start_worker('127.0.0.1:0')");
+
+		const auto target = dir.Path("partial_report");
+		std::filesystem::create_directories(target);
+		const auto input_pq = dir.Path("partial_input.parquet");
+		// > STANDARD_VECTOR_SIZE (2048) distinct partitions with ~800-byte per-file stats forces Chunk 1 (2048 rows,
+		// > MIN_WINDOW_BYTES = 1 MiB) to exhaust the credit window so Chunk 2 blocks in CanSend before EXCHANGE_END.
+		constexpr idx_t NUM_PARTITIONS = 2060;
+		Run(worker_con, StringUtil::Format("COPY (SELECT range::BIGINT AS id, repeat('a', 300) || '_' || range AS s, "
+		                                   "range::BIGINT AS p FROM range(%llu)) TO '%s' (FORMAT parquet)",
+		                                   NUM_PARTITIONS, input_pq));
+		string stage_plan;
+		vector<LogicalType> stage_types;
+		worker_con.context->RunFunctionInTransaction([&]() {
+			Parser parser(*worker_con.context);
+			parser.ParseQuery("COPY (FROM read_parquet('" + input_pq + "')) TO '" + target +
+			                  "' (FORMAT parquet, PARTITION_BY (p), RETURN_STATS, OVERWRITE_OR_IGNORE)");
+			Planner planner(*worker_con.context);
+			planner.CreatePlan(std::move(parser.statements[0]));
+			auto phys = PhysicalPlanGenerator(*worker_con.context).Plan(std::move(planner.plan));
+			stage_types = phys->Root().types;
+			stage_plan = EncodePlan(*worker_con.context, phys->Root());
+		});
+
+		StartQueryMessage start;
+		start.query_id = "partial_copy_report_q";
+		start.build_id = LocalBuildId();
+		start.position = 0;
+		start.workers = {endpoint};
+		start.session = SessionSemanticsManifest::CaptureFromContext(*worker_con.context);
+		// Tiny credit window: Chunk 1 (2048 rows) sends, Chunk 2 (52 rows) blocks waiting for credit before
+		// EXCHANGE_END.
+		start.exchange_credit_bytes = 1;
+		StageTask task;
+		task.stage = 0;
+		task.plan = stage_plan;
+		start.tasks.push_back(std::move(task));
+		Exchange ex;
+		ex.id = 0;
+		ex.kind = ExchangeKind::GATHER;
+		ex.producers = {0};
+		ex.consumers = {1};
+		ex.types = stage_types;
+		start.exchanges.push_back(std::move(ex));
+
+		{
+			auto stream = TcpStream::Connect(Endpoint::Parse(endpoint), TransportSettings());
+			const auto start_buf = EncodeMessage(start);
+			stream->WriteFrame(static_cast<uint16_t>(MessageType::START_QUERY), start_buf->GetData(),
+			                   start_buf->GetPosition(), Link::DEFAULT_TIMEOUT_MS);
+			Frame frame;
+			bool got_ready = false;
+			while (stream->ReadFrame(alloc, frame, Link::DEFAULT_TIMEOUT_MS)) {
+				if (static_cast<MessageType>(frame.type) == MessageType::QUERY_READY) {
+					got_ready = true;
+					break;
+				}
+			}
+			REQUIRE(got_ready);
+			stream->WriteFrame(static_cast<uint16_t>(MessageType::RUN_QUERY), nullptr, 0, Link::DEFAULT_TIMEOUT_MS);
+			bool got_first_chunk = false;
+			while (stream->ReadFrame(alloc, frame, Link::DEFAULT_TIMEOUT_MS)) {
+				const auto mtype = static_cast<MessageType>(frame.type);
+				if (mtype == MessageType::EXCHANGE_ROWS) {
+					got_first_chunk = true;
+					break;
+				}
+				REQUIRE(mtype != MessageType::EXCHANGE_END);
+				REQUIRE(mtype != MessageType::QUERY_FAILED);
+			}
+			REQUIRE(got_first_chunk);
+			// Disconnect abruptly BEFORE sending credit or receiving EXCHANGE_END.
+		}
+		// Stopping the worker joins the WorkerQuery thread so DiscardFiles() has completed.
+		REQUIRE(GetText(worker_con, "CALL duckskein_stop_worker(5000)") == "true");
+		REQUIRE(SortedFilesUnder(target).empty());
+	}
+
+	SECTION("Remote PARTITION_BY rollback into a newly created directory removes partition subdirs and root dir") {
+		TestCertificates certs;
+		TestDirectory dir;
+		TestCluster cluster(3, 2, certs.Node());
+		auto &coord = cluster.Coordinator();
+
+		const string prefix = "s3://rbpart-bucket/";
+		const string key_id = "KEY_RBPART";
+		const string secret_val = "SECRET_RBPART";
+		for (idx_t i = 0; i < 3; i++) {
+			RegisterTestSecretType(cluster.Instance(i), "s3");
+			auto audit = make_shared_ptr<RemoteFsAudit>();
+			cluster.Instance(i).instance->GetFileSystem().RegisterSubSystem(make_uniq<SecretCheckingRemoteFS>(
+			    prefix, dir.Path(), key_id, secret_val, audit, /*require_dir_secret=*/true));
+		}
+		std::filesystem::create_directories(dir.Path("src"));
+		for (idx_t i = 0; i < 4; i++) {
+			Run(coord,
+			    StringUtil::Format("COPY (SELECT range::BIGINT AS id, (range %% 3)::BIGINT AS p FROM range(%llu, "
+			                       "%llu)) TO '%s'",
+			                       i * 500, (i + 1) * 500, dir.Path(StringUtil::Format("src/%llu.parquet", i))));
+		}
+		Run(coord, "CREATE VIEW src AS FROM '" + dir.Path("src/*.parquet") + "'");
+		Run(coord, "CREATE SECRET s3_rbpart (TYPE s3, SCOPE '" + prefix + "', KEY_ID '" + key_id + "', SECRET '" +
+		               secret_val + "')");
+
+		Run(coord, "BEGIN");
+		cluster.RunDistributed("COPY (FROM src) TO 's3://rbpart-bucket/rb_part' "
+		                       "(FORMAT parquet, PARTITION_BY (p), RETURN_STATS)");
+		REQUIRE(std::filesystem::exists(dir.Path("rb_part")));
+		Run(coord, "ROLLBACK");
+		REQUIRE_FALSE(std::filesystem::exists(dir.Path("rb_part")));
+		// Retrying without OVERWRITE succeeds because the directory was completely removed.
+		cluster.RunDistributed("COPY (FROM src) TO 's3://rbpart-bucket/rb_part' "
+		                       "(FORMAT parquet, PARTITION_BY (p), RETURN_STATS)");
+		REQUIRE(GetText(coord, "SELECT count(*) FROM read_parquet('" + dir.Path("rb_part/**/*.parquet") + "')") ==
+		        "2000");
+	}
+
+	SECTION("Plaintext cluster with connection-scoped Coordinator secret cleans up killed Worker remote APPEND file") {
+		TestCluster cluster(2, 2);
+		TestDirectory dir;
+		auto &coord = cluster.Coordinator();
+
+		const string prefix = "s3://conn-bucket/";
+		const string key_id = "KEY_CONN_SECRET";
+		const string secret_val = "SECRET_CONN_SECRET";
+		RegisterTestSecretType(cluster.Instance(0), "s3");
+		auto audit = make_shared_ptr<RemoteFsAudit>();
+		cluster.Instance(0).instance->GetFileSystem().RegisterSubSystem(make_uniq<SecretCheckingRemoteFS>(
+		    prefix, dir.Path(), key_id, secret_val, audit, /*require_dir_secret=*/false));
+		// Secret is strictly CONNECTION-scoped on the Coordinator (not visible to DatabaseInstance-level fs) and
+		// cluster is plaintext (not forwarded to Workers).
+		Run(coord, "CREATE SECRET s3_conn IN connection (TYPE s3, SCOPE '" + prefix + "', KEY_ID '" + key_id +
+		               "', SECRET '" + secret_val + "')");
+
+		std::filesystem::create_directories(dir.Path("src"));
+		for (idx_t i = 0; i < 4; i++) {
+			Run(coord, StringUtil::Format("COPY (SELECT range::BIGINT AS id FROM range(%llu, %llu)) TO '%s'", i * 500,
+			                              (i + 1) * 500, dir.Path(StringUtil::Format("src/%llu.parquet", i))));
+		}
+		Run(coord, "CREATE VIEW src AS FROM '" + dir.Path("src/*.parquet") + "'");
+		std::filesystem::create_directories(dir.Path("out"));
+		const auto orphan_local = dir.Path("out/custom_dead_worker.parquet");
+		const auto orphan_remote = prefix + "out/custom_dead_worker.parquet";
+
+		MockCopyWorker dying_worker([&](TcpStream &stream) {
+			{
+				std::ofstream out(orphan_local);
+				out << "partial_worker_data";
+			}
+			const auto msg = EncodeMessage(FileCreatedMessage {orphan_remote});
+			stream.WriteFrame(static_cast<uint16_t>(MessageType::FILE_CREATED), msg->GetData(), msg->GetPosition(),
+			                  Link::DEFAULT_TIMEOUT_MS);
+			stream.WriteFrame(static_cast<uint16_t>(MessageType::QUERY_READY), nullptr, 0, Link::DEFAULT_TIMEOUT_MS);
+			Frame run_frame;
+			stream.ReadFrame(Allocator::DefaultAllocator(), run_frame, Link::DEFAULT_TIMEOUT_MS);
+			// Simulate Worker crash/kill immediately after reporting FILE_CREATED.
+		});
+		Run(coord, "CALL duckskein_add_worker('test', '" + dying_worker.Endpoint() + "')");
+		REQUIRE_THAT(cluster.FailDistributed("COPY (FROM src) TO 's3://conn-bucket/out' "
+		                                     "(FORMAT parquet, PER_THREAD_OUTPUT, APPEND, "
+		                                     "FILENAME_PATTERN 'custom_{uuid}')"),
+		             Catch::Matchers::Contains("WORKER_LOST"));
+		REQUIRE_FALSE(std::filesystem::exists(orphan_local));
 	}
 }

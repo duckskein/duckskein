@@ -34,6 +34,8 @@ public:
 	CoordinatorQuery &operator=(const CoordinatorQuery &) = delete;
 
 	void Start(ClientContext &context);
+	// Stops all Workers and joins receiver threads; idempotent and safe to call before destruction.
+	void Stop();
 
 	OpenExchange OpenInput(uint32_t exchange) const {
 		return exchanges.OpenInput(exchange);
@@ -183,6 +185,7 @@ private:
 	unordered_map<uint32_t, WindowHaloState> window_halo_states;
 	bool failed = false;
 	bool stopping = false;
+	bool threads_stopped = false;
 	struct DiscardCopyTarget {
 		string directory;
 		string file_tag;
@@ -254,6 +257,10 @@ private:
 	vector<PendingCopy> active_copies;
 	vector<PendingCopy> pending_commits;
 };
+
+// Returns true iff `path` is a strict descendant inside `directory` without parent-directory traversal or
+// non-native separator confusion.
+bool IsPathWithinDirectory(const string &path, const string &directory);
 
 } // namespace duckskein
 } // namespace duckdb

@@ -270,39 +270,58 @@ protected:
 	}
 	void WriteNull() override {
 	}
+	virtual void OnNonNullValue() {
+	}
 	void WriteValue(bool) override {
+		OnNonNullValue();
 	}
 	void WriteValue(uint8_t) override {
+		OnNonNullValue();
 	}
 	void WriteValue(int8_t) override {
+		OnNonNullValue();
 	}
 	void WriteValue(uint16_t) override {
+		OnNonNullValue();
 	}
 	void WriteValue(int16_t) override {
+		OnNonNullValue();
 	}
 	void WriteValue(uint32_t) override {
+		OnNonNullValue();
 	}
 	void WriteValue(int32_t) override {
+		OnNonNullValue();
 	}
 	void WriteValue(uint64_t) override {
+		OnNonNullValue();
 	}
 	void WriteValue(int64_t) override {
+		OnNonNullValue();
 	}
 	void WriteValue(hugeint_t) override {
+		OnNonNullValue();
 	}
 	void WriteValue(uhugeint_t) override {
+		OnNonNullValue();
 	}
 	void WriteValue(float) override {
+		OnNonNullValue();
 	}
 	void WriteValue(double) override {
+		OnNonNullValue();
 	}
 	void WriteValue(const string_t) override {
+		OnNonNullValue();
 	}
 	void WriteValue(const string &) override {
+		OnNonNullValue();
 	}
 	void WriteValue(const char *) override {
+		OnNonNullValue();
 	}
 	void WriteDataPtr(const_data_ptr_t, idx_t) override {
+		OnNonNullValue();
 	}
 };
 
@@ -310,32 +329,44 @@ protected:
 class EncryptionPropertyDetector : public NullSerializer {
 protected:
 	void OnPropertyBegin(const field_id_t, const char *tag) override {
-		watching_nullable = tag && StringUtil::CIEquals(tag, "encryption_config");
+		watching_property = tag && StringUtil::CIEquals(tag, "encryption_config");
 	}
 	void OnPropertyEnd() override {
-		watching_nullable = false;
+		watching_property = false;
 	}
 	void OnOptionalPropertyBegin(const field_id_t, const char *tag, bool present) override {
 		if (present && tag && StringUtil::CIEquals(tag, "encryption_config")) {
 			throw EncryptionConfigFound();
 		}
-		watching_nullable = false;
+		watching_property = false;
 	}
 	void OnObjectBegin() override {
-		watching_nullable = false;
-	}
-	void OnListBegin(idx_t) override {
-		watching_nullable = false;
-	}
-	void OnNullableBegin(bool present) override {
-		if (watching_nullable && present) {
+		if (watching_property) {
 			throw EncryptionConfigFound();
 		}
-		watching_nullable = false;
+	}
+	void OnListBegin(idx_t) override {
+		if (watching_property) {
+			throw EncryptionConfigFound();
+		}
+	}
+	void OnNullableBegin(bool present) override {
+		if (watching_property && present) {
+			throw EncryptionConfigFound();
+		}
+		watching_property = false;
+	}
+	void WriteNull() override {
+		watching_property = false;
+	}
+	void OnNonNullValue() override {
+		if (watching_property) {
+			throw EncryptionConfigFound();
+		}
 	}
 
 private:
-	bool watching_nullable = false;
+	bool watching_property = false;
 };
 
 // Extracts encryption, ParquetOptions named parameters, projection expressions, and legacy flags from

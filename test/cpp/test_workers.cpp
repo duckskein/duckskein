@@ -948,10 +948,13 @@ TEST_CASE("A forced stop finishes a draining Worker before returning and rejects
 	BackgroundQuery draining(drainer, "CALL duckskein_stop_worker(60000)");
 	Connection observer(worker_db);
 	// Wait until the Worker enters draining state so duckskein_create_cluster and forced stop race with it.
+	const auto drain_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
 	while (!StringUtil::Contains(GetText(fixture.cluster.Coordinator(), "SELECT problem FROM duckskein_workers() "
 	                                                                    "WHERE endpoint = '" +
 	                                                                        endpoint + "'"),
 	                             "stopping")) {
+		REQUIRE(std::chrono::steady_clock::now() < drain_deadline);
+		std::this_thread::yield();
 	}
 	REQUIRE_THAT(GetError(observer, "CALL duckskein_create_cluster('while_stopping')"),
 	             Contains("WORKER_UNAVAILABLE") && Contains("stopping"));

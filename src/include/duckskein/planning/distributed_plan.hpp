@@ -106,6 +106,9 @@ struct DistributedPlan {
 string EncodePlan(ClientContext &context, PhysicalOperator &root);
 // Adds the operators to the plan and returns the last one.
 PhysicalOperator &DecodePlan(ClientContext &context, const string &bytes, PhysicalPlan &plan);
+// Appends a trailing slash before any URI query suffix so secrets scoped to a directory prefix (e.g. 's3://b/out/')
+// match remote directory targets written without a trailing slash ('s3://b/out').
+string DirectorySecretProbeUri(const string &uri);
 
 } // namespace duckskein
 } // namespace duckdb
