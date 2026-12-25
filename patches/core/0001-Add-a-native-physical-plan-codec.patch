@@ -722,7 +722,7 @@ index 26426f4edd9..baf9e186033 100644
                                       JoinType join_type, idx_t estimated_cardinality,
 diff --git a/src/execution/physical_plan_codec.cpp b/src/execution/physical_plan_codec.cpp
 new file mode 100644
-index 00000000000..f37b758ba31
+index 00000000000..58ec0cf8b72
 --- /dev/null
 +++ b/src/execution/physical_plan_codec.cpp
 @@ -0,0 +1,1435 @@
@@ -1506,8 +1506,8 @@ index 00000000000..f37b758ba31
 +template <class SET>
 +void CheckGroupIndexes(const SET &indexes, idx_t group_count) {
 +	for (auto &index : indexes) {
-+		if (index.GetIndex() >= group_count) {
-+			throw SerializationException("Physical plan codec: group %llu does not exist", index.GetIndex());
++		if (!index.IsValid() || index.GetIndex() >= group_count) {
++			throw SerializationException("Physical plan codec: group %llu does not exist", index.GetIndexUnsafe());
 +		}
 +	}
 +}
@@ -3532,10 +3532,10 @@ index 777a56fe732..471ad0e93c3 100644
      test_appender_api.cpp
 diff --git a/test/api/test_physical_plan_codec.cpp b/test/api/test_physical_plan_codec.cpp
 new file mode 100644
-index 00000000000..812c560651f
+index 00000000000..82b086ee1f1
 --- /dev/null
 +++ b/test/api/test_physical_plan_codec.cpp
-@@ -0,0 +1,1105 @@
+@@ -0,0 +1,1120 @@
 +#include "catch.hpp"
 +#include "test_helpers.hpp"
 +
@@ -4472,7 +4472,14 @@ index 00000000000..812c560651f
 +		auto saved_gf = hash.grouped_aggregate_data.grouping_functions;
 +		hash.grouped_aggregate_data.grouping_functions = {unsafe_vector<ProjectionIndex>(64, ProjectionIndex(0))};
 +		REQUIRE_THROWS_AS(Decode(*con.context, Encode(*con.context, hash_plan->Root())), SerializationException);
++		hash.grouped_aggregate_data.grouping_functions = {{ProjectionIndex()}};
++		REQUIRE_THROWS_AS(Decode(*con.context, Encode(*con.context, hash_plan->Root())), SerializationException);
 +		hash.grouped_aggregate_data.grouping_functions = std::move(saved_gf);
++
++		auto saved_gs = hash.grouping_sets;
++		hash.grouping_sets = {{ProjectionIndex()}};
++		REQUIRE_THROWS_AS(Decode(*con.context, Encode(*con.context, hash_plan->Root())), SerializationException);
++		hash.grouping_sets = std::move(saved_gs);
 +		REQUIRE_NOTHROW(Decode(*con.context, Encode(*con.context, hash_plan->Root())));
 +
 +		// PhysicalPerfectHashAggregate: distinct aggregate rejected.
@@ -4567,7 +4574,7 @@ index 00000000000..812c560651f
 +	});
 +
 +	// Valid 63-argument GROUPING(...) must survive physical plan codec round-trip (only >= 64 is invalid).
-+	REQUIRE_NO_FAIL(con.Query("SET debug_verify_physical_plan_codec = true"));
++	REQUIRE_NO_FAIL(con.Query("CREATE TABLE t1 AS SELECT 0 AS a"));
 +	string args;
 +	for (idx_t i = 0; i < 63; i++) {
 +		if (i > 0) {
@@ -4575,8 +4582,16 @@ index 00000000000..812c560651f
 +		}
 +		args += "a";
 +	}
-+	auto grouping63 =
-+	    con.Query("SELECT GROUPING(" + args + ") AS g FROM range(1) r(a) GROUP BY GROUPING SETS ((a), ()) ORDER BY g");
++	const auto grouping_query =
++	    "SELECT GROUPING(" + args + ") AS g FROM t1 GROUP BY GROUPING SETS ((a), ()) ORDER BY g";
++	con.context->RunFunctionInTransaction([&]() {
++		auto plan = PlanQuery(*con.context, grouping_query);
++		REQUIRE(FindOperators<PhysicalHashAggregate>(plan->Root()).size() == 1);
++		auto restored = Decode(*con.context, Encode(*con.context, plan->Root()));
++		REQUIRE(FindOperators<PhysicalHashAggregate>(restored->Root()).size() == 1);
++	});
++	REQUIRE_NO_FAIL(con.Query("SET debug_verify_physical_plan_codec = true"));
++	auto grouping63 = con.Query(grouping_query);
 +	REQUIRE_NO_FAIL(*grouping63);
 +	REQUIRE(CHECK_COLUMN(grouping63, 0, {0, NumericLimits<int64_t>::Maximum()}));
 +}
