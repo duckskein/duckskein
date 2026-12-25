@@ -31,12 +31,15 @@
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/expression/bound_case_expression.hpp"
+#include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_lambda_expression.hpp"
+#include "duckdb/planner/expression/bound_operator_expression.hpp"
+#include "duckdb/planner/expression/bound_parameter_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression_binder/constant_binder.hpp"
-#include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckskein/planning/plan_operators.hpp"
 
@@ -1057,6 +1060,12 @@ LogicalType ExpectedConstantType(const MultiFileBindData &bind_data, const Colum
 
 constexpr idx_t MAX_FILTER_EXPRESSION_NODES = 65536;
 
+void CheckFilterNodeBudget(idx_t &visited_nodes, idx_t depth) {
+	if (depth > MAX_WIRE_TYPE_DEPTH || ++visited_nodes > MAX_FILTER_EXPRESSION_NODES) {
+		throw SerializationException("snapshot scan table filter exceeds maximum nesting depth or size");
+	}
+}
+
 void ValidateFilterExpression(const Expression &expr,
                               const std::function<void(const BoundReferenceExpression &)> &check_ref,
                               idx_t &visited_nodes, idx_t depth);
@@ -1064,7 +1073,7 @@ void ValidateFilterExpression(const Expression &expr,
 void ValidateBoundLambdaExpression(const BoundLambdaExpression &lambda,
                                    const std::function<void(const BoundReferenceExpression &)> &body_check_ref,
                                    const std::function<void(const BoundReferenceExpression &)> &capture_check_ref,
-                                   idx_t &visited_nodes, idx_t depth) {
+                                   idx_t &visited_nodes, idx_t depth, bool allow_column_ref_captures = false) {
 	if (lambda.GetReturnType().id() != LogicalTypeId::LAMBDA || !lambda.LambdaExpr()) {
 		throw SerializationException("snapshot scan lambda expression must have LAMBDA return type and a body");
 	}
@@ -1072,6 +1081,13 @@ void ValidateBoundLambdaExpression(const BoundLambdaExpression &lambda,
 	for (const auto &capture : lambda.Captures()) {
 		if (!capture) {
 			throw SerializationException("snapshot scan lambda capture cannot be null");
+		}
+		// LambdaInvokeData copies BoundLambdaExpression before BindLambdaFunction clears Captures(), so its
+		// non-executed capture list may still contain un-lowered BoundColumnRefExpression entries.
+		if (allow_column_ref_captures && capture->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+			CheckFilterNodeBudget(visited_nodes, depth + 1);
+			ValidateSnapshotType(capture->GetReturnType(), depth + 1);
+			continue;
 		}
 		ValidateFilterExpression(*capture, capture_check_ref, visited_nodes, depth + 1);
 	}
@@ -1147,16 +1163,17 @@ void ValidateLambdaFunctionExpression(const BoundFunctionExpression &func,
 					null_input_types.push_back(t);
 				}
 				const auto null_ref_checker = [&](const BoundReferenceExpression &ref) {
-					ValidateSnapshotType(ref.GetReturnType());
+					ValidateSnapshotType(ref.GetReturnType(), depth + 1);
 					const bool matches_plain =
 					    ref.Index() < null_input_types.size() && ref.GetReturnType() == null_input_types[ref.Index()];
 					const idx_t acc_idx = param_count - 1;
-					const bool matches_reduce_init =
-					    is_reduce && !tail_types.empty() &&
-					    ((ref.Index() == acc_idx && ref.GetReturnType() == tail_types[0]) ||
-					     (ref.Index() > acc_idx && ref.Index() - acc_idx < tail_types.size() &&
-					      ref.GetReturnType() == tail_types[ref.Index() - acc_idx]));
-					if (!matches_plain && !matches_reduce_init) {
+					// list_reduce(NULL, ...) returns early with lambda_expr = nullptr before casting the initial value,
+					// so the accumulator slot may hold any widened snapshot type while lambda_child never runs.
+					const bool matches_reduce_acc = is_reduce && ref.Index() == acc_idx;
+					const bool matches_reduce_init_capture = is_reduce && ref.Index() > acc_idx &&
+					                                         ref.Index() - acc_idx < tail_types.size() &&
+					                                         ref.GetReturnType() == tail_types[ref.Index() - acc_idx];
+					if (!matches_plain && !matches_reduce_acc && !matches_reduce_init_capture) {
 						throw SerializationException("snapshot scan lambda body reference index or type mismatch");
 					}
 				};
@@ -1224,10 +1241,11 @@ void ValidateLambdaFunctionExpression(const BoundFunctionExpression &func,
 		input_types.push_back(children[i]->GetReturnType());
 	}
 	const auto lambda_check_ref = make_ref_checker(input_types);
-	ValidateBoundLambdaExpression(invoke_lambda, lambda_check_ref, check_ref, visited_nodes, depth);
+	ValidateBoundLambdaExpression(invoke_lambda, lambda_check_ref, check_ref, visited_nodes, depth,
+	                              /*allow_column_ref_captures=*/true);
 	if (children[0]->GetExpressionClass() == ExpressionClass::BOUND_LAMBDA) {
 		ValidateBoundLambdaExpression(children[0]->Cast<BoundLambdaExpression>(), lambda_check_ref, check_ref,
-		                              visited_nodes, depth);
+		                              visited_nodes, depth, /*allow_column_ref_captures=*/true);
 	} else {
 		ValidateFilterExpression(*children[0], check_ref, visited_nodes, depth + 1);
 	}
@@ -1236,18 +1254,66 @@ void ValidateLambdaFunctionExpression(const BoundFunctionExpression &func,
 void ValidateFilterExpression(const Expression &expr,
                               const std::function<void(const BoundReferenceExpression &)> &check_ref,
                               idx_t &visited_nodes, idx_t depth) {
-	if (depth > MAX_WIRE_TYPE_DEPTH || ++visited_nodes > MAX_FILTER_EXPRESSION_NODES) {
-		throw SerializationException("snapshot scan table filter exceeds maximum nesting depth or size");
-	}
-	if (expr.GetExpressionClass() == ExpressionClass::BOUND_LAMBDA) {
-		throw SerializationException("snapshot scan unexpected BOUND_LAMBDA outside lambda function");
-	}
+	CheckFilterNodeBudget(visited_nodes, depth);
 	ValidateSnapshotType(expr.GetReturnType(), depth);
-	if (expr.GetExpressionClass() == ExpressionClass::BOUND_REF) {
+	switch (expr.GetExpressionClass()) {
+	case ExpressionClass::BOUND_REF:
 		check_ref(expr.Cast<BoundReferenceExpression>());
-	} else if (expr.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+		return;
+	case ExpressionClass::BOUND_CONSTANT:
 		ValidateSnapshotValue(expr.Cast<BoundConstantExpression>().GetValue(), depth + 1);
-	} else if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		return;
+	case ExpressionClass::BOUND_PARAMETER: {
+		const auto &param = expr.Cast<BoundParameterExpression>();
+		if (!param.ParameterData() || param.ParameterData()->return_type != param.GetReturnType() ||
+		    param.ParameterData()->GetValue().type() != param.GetReturnType()) {
+			throw SerializationException("snapshot scan filter parameter data is missing or has mismatched type");
+		}
+		ValidateSnapshotValue(param.ParameterData()->GetValue(), depth + 1);
+		return;
+	}
+	case ExpressionClass::BOUND_CASE: {
+		const auto &case_expr = expr.Cast<BoundCaseExpression>();
+		if (!case_expr.ElseExpression()) {
+			throw SerializationException("snapshot scan filter contains a null child expression");
+		}
+		for (const auto &check : case_expr.CaseChecks()) {
+			if (!check.when_expr || !check.then_expr) {
+				throw SerializationException("snapshot scan filter contains a null child expression");
+			}
+			ValidateFilterExpression(*check.when_expr, check_ref, visited_nodes, depth + 1);
+			ValidateFilterExpression(*check.then_expr, check_ref, visited_nodes, depth + 1);
+		}
+		ValidateFilterExpression(*case_expr.ElseExpression(), check_ref, visited_nodes, depth + 1);
+		return;
+	}
+	case ExpressionClass::BOUND_CONJUNCTION: {
+		const auto &conj = expr.Cast<BoundConjunctionExpression>();
+		if (conj.GetChildren().size() < 2) {
+			throw SerializationException("snapshot scan filter conjunction requires at least two children");
+		}
+		for (const auto &child : conj.GetChildren()) {
+			if (!child) {
+				throw SerializationException("snapshot scan filter contains a null child expression");
+			}
+			ValidateFilterExpression(*child, check_ref, visited_nodes, depth + 1);
+		}
+		return;
+	}
+	case ExpressionClass::BOUND_OPERATOR: {
+		const auto &op = expr.Cast<BoundOperatorExpression>();
+		if (op.GetChildren().empty()) {
+			throw SerializationException("snapshot scan filter operator cannot be empty");
+		}
+		for (const auto &child : op.GetChildren()) {
+			if (!child) {
+				throw SerializationException("snapshot scan filter contains a null child expression");
+			}
+			ValidateFilterExpression(*child, check_ref, visited_nodes, depth + 1);
+		}
+		return;
+	}
+	case ExpressionClass::BOUND_FUNCTION: {
 		const auto &func = expr.Cast<BoundFunctionExpression>();
 		if (const auto optional_child = ExpressionFilter::GetOptionalFilterChild(func)) {
 			ValidateFilterExpression(*optional_child, check_ref, visited_nodes, depth + 1);
@@ -1256,9 +1322,17 @@ void ValidateFilterExpression(const Expression &expr,
 			ValidateLambdaFunctionExpression(func, check_ref, visited_nodes, depth);
 			return;
 		}
+		for (const auto &child : func.GetChildren()) {
+			if (!child) {
+				throw SerializationException("snapshot scan filter contains a null child expression");
+			}
+			ValidateFilterExpression(*child, check_ref, visited_nodes, depth + 1);
+		}
+		return;
 	}
-	ExpressionIterator::EnumerateChildren(
-	    expr, [&](const Expression &child) { ValidateFilterExpression(child, check_ref, visited_nodes, depth + 1); });
+	default:
+		throw SerializationException("snapshot scan filter contains an unsupported expression class");
+	}
 }
 
 void ValidateFilterExpression(const Expression &expr,
