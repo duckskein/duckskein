@@ -225,6 +225,68 @@ TEST_CASE(
 		             Contains("DUCKSKEIN_EXCHANGE") && Contains("RANGE"));
 		REQUIRE_THAT(Rows(*cluster.RunDistributed("EXPLAIN (ANALYZE, FORMAT json) " + exec_order))[0],
 		             Contains("\"Stage 0\":"));
+
+		// Nested EXECUTE (via C++ Connection::Prepare over EXECUTE) unwraps every rebound LogicalExecute wrapper and
+		// preserves FIXED_ORDER.
+		Run(conn, "PREPARE p1 AS SELECT i, ts FROM fact ORDER BY ts ASC, i ASC");
+		auto p2 = conn.Prepare("EXECUTE p1");
+		REQUIRE_FALSE(p2->HasError());
+		const string exec_nested = "EXECUTE \"" + p2->GetName() + "\"";
+		check_ordered_batch_plan(conn, exec_nested);
+		{
+			Run(conn, "SET duckskein_execution = 'off'");
+			Run(conn, "SET preserve_insertion_order = true");
+			auto expected_res = p2->Execute();
+			REQUIRE_FALSE(expected_res->HasError());
+			const auto expected = Rows(*expected_res);
+			REQUIRE_FALSE(expected.empty());
+
+			Run(conn, "SET duckskein_execution = 'force'");
+			Run(conn, "SET preserve_insertion_order = false");
+			auto actual_res = p2->Execute();
+			REQUIRE_FALSE(actual_res->HasError());
+			const auto actual = Rows(*actual_res);
+			REQUIRE(actual == expected);
+		}
+
+		// Prepared EXPLAIN (SQL) skips PlaceStatement so DuckDB renders SQL output instead of a physical plan.
+		auto p_sql = conn.Prepare("EXPLAIN (SQL) SELECT i FROM fact WHERE i >= $1");
+		INFO(p_sql->GetError());
+		REQUIRE_FALSE(p_sql->HasError());
+		{
+			Run(conn, "SET duckskein_execution = 'off'");
+			auto expected_res = p_sql->Execute(100);
+			INFO(expected_res->GetError());
+			REQUIRE_FALSE(expected_res->HasError());
+			const auto expected = Rows(*expected_res);
+			REQUIRE(expected.size() == 1);
+			REQUIRE(StringUtil::StartsWith(expected[0], "sql | "));
+
+			Run(conn, "SET duckskein_execution = 'force'");
+			auto actual_res = p_sql->Execute(100);
+			INFO(actual_res->GetError());
+			REQUIRE_FALSE(actual_res->HasError());
+			const auto actual = Rows(*actual_res);
+			REQUIRE(actual == expected);
+		}
+
+		// Prepared EXPLAIN (FORMAT json) and EXPLAIN wrapping a prepared EXPLAIN place the distributed statement below
+		// LogicalExplain and report distributed stages without executing.
+		auto p_exp = conn.Prepare("EXPLAIN (FORMAT json) SELECT i, ts FROM fact WHERE i >= $1 ORDER BY ts ASC, i ASC");
+		REQUIRE_FALSE(p_exp->HasError());
+		{
+			Run(conn, "SET duckskein_execution = 'force'");
+			auto plan_res = p_exp->Execute(100);
+			REQUIRE_FALSE(plan_res->HasError());
+			const auto plan = GetPlan(*plan_res);
+			INFO(plan);
+			REQUIRE_THAT(plan, Contains("DUCKSKEIN_EXCHANGE") && Contains("RANGE"));
+
+			const auto outer_plan =
+			    GetPlan(*cluster.RunDistributed("EXPLAIN (FORMAT json) EXECUTE \"" + p_exp->GetName() + "\"(100)"));
+			INFO(outer_plan);
+			REQUIRE_THAT(outer_plan, Contains("COLUMN_DATA_SCAN"));
+		}
 	}
 
 	SECTION("Single-Worker cluster preserves FIXED_ORDER across multiple exchange batches under "
@@ -256,6 +318,12 @@ TEST_CASE(
 		    "SELECT i + 1 AS j, payload FROM (SELECT i, payload FROM wide ORDER BY payload ASC, i ASC)",
 		    // PhysicalWindow (unpartitioned ORDER BY) fallback on 1 Worker
 		    "SELECT i, payload, row_number() OVER (ORDER BY payload ASC, i ASC) AS rn FROM wide",
+		    // PhysicalUnion with fixed-order first branch fallback on 1 Worker
+		    "(SELECT i, payload FROM wide ORDER BY payload ASC, i ASC LIMIT 600) UNION ALL "
+		    "(SELECT i, payload FROM wide ORDER BY payload DESC, i DESC LIMIT 600)",
+		    // PhysicalUnion with INSERTION_ORDER first branch and fixed-order second branch
+		    "(SELECT i, payload FROM wide WHERE i < 10) UNION ALL "
+		    "(SELECT i, payload FROM wide ORDER BY payload DESC, i DESC LIMIT 600)",
 		};
 		for (const auto &sql : single_worker_queries) {
 			check_ordered_batch_plan(conn, sql);
@@ -269,6 +337,50 @@ TEST_CASE(
 			INFO(sql);
 			REQUIRE(actual == expected);
 		}
+
+		// PhysicalUnion with a NO_ORDER first branch (HASH_GROUP_BY) followed by an ordered branch matches DuckDB
+		// Core's OrderPreservationRecursive (returns false, not FIXED_ORDER). Same for all-INSERTION_ORDER branches.
+		const vector<string> unordered_union_queries = {
+		    "(SELECT min(i) AS i, payload FROM wide GROUP BY payload) UNION ALL "
+		    "(SELECT i, payload FROM wide ORDER BY payload DESC, i DESC LIMIT 600)",
+		    "(SELECT i, payload FROM wide LIMIT 1200) UNION ALL (SELECT i, payload FROM wide LIMIT 1200)",
+		};
+		for (const auto &sql : unordered_union_queries) {
+			Run(conn, "SET duckskein_execution = 'off'");
+			conn.BeginTransaction();
+			auto local_plan = PhysicalPlanGenerator(*conn.context).Plan(conn.ExtractPlan(sql));
+			const bool local_preserves =
+			    PhysicalPlanGenerator::PreserveInsertionOrder(*conn.context, local_plan->Root());
+			conn.Rollback();
+			REQUIRE_FALSE(local_preserves);
+
+			Run(conn, "SET duckskein_execution = 'force'");
+			conn.BeginTransaction();
+			auto dist_plan = PhysicalPlanGenerator(*conn.context).Plan(conn.ExtractPlan(sql));
+			const bool dist_preserves = PhysicalPlanGenerator::PreserveInsertionOrder(*conn.context, dist_plan->Root());
+			conn.Rollback();
+			INFO(sql);
+			REQUIRE_FALSE(dist_preserves);
+
+			single.Compare(sql, /*ordered=*/false);
+		}
+
+		// 1-Worker prepared EXPLAIN ANALYZE under force places LogicalDistributedStatement below LogicalExplain.
+		auto p_single_analyze = conn.Prepare("EXPLAIN (ANALYZE, FORMAT json) "
+		                                     "SELECT i, payload FROM wide WHERE i >= $1 ORDER BY payload ASC, i ASC");
+		REQUIRE_FALSE(p_single_analyze->HasError());
+		Run(conn, "SET duckskein_execution = 'force'");
+		auto analyzed_res = p_single_analyze->Execute(100);
+		REQUIRE_FALSE(analyzed_res->HasError());
+		const auto analyzed = Rows(*analyzed_res)[0];
+		INFO(analyzed);
+		REQUIRE_THAT(analyzed, Contains("\"Stage 0\":"));
+
+		// Outer EXPLAIN_STANDARD over prepared EXPLAIN_ANALYZE keeps only_explain = true and shows distributed stages.
+		const auto explain_over_analyze = GetPlan(
+		    *single.RunDistributed("EXPLAIN (FORMAT json) EXECUTE \"" + p_single_analyze->GetName() + "\"(100)"));
+		INFO(explain_over_analyze);
+		REQUIRE_THAT(explain_over_analyze, Contains("EXPLAIN_ANALYZE") && Contains("DUCKSKEIN_EXCHANGE"));
 	}
 }
 

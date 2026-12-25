@@ -326,6 +326,18 @@ bool HasFixedOrder(const PhysicalOperator &op, const vector<Fragment> &children)
 	if (op.type == PhysicalOperatorType::STREAMING_LIMIT) {
 		return !op.Cast<PhysicalStreamingLimit>().parallel && !children.empty() && children[0].fixed_order;
 	}
+	if (op.type == PhysicalOperatorType::UNION) {
+		// Match DuckDB's OrderPreservationRecursive: the first non-INSERTION_ORDER child determines the order.
+		for (const auto &child : children) {
+			if (child.fixed_order) {
+				return true;
+			}
+			if (PhysicalPlanGenerator::OrderPreservationRecursive(child.root) == OrderPreservationType::NO_ORDER) {
+				return false;
+			}
+		}
+		return false;
+	}
 	return op.OperatorOrder() != OrderPreservationType::NO_ORDER && children.size() == 1 && children[0].fixed_order;
 }
 

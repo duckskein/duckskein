@@ -274,18 +274,25 @@ unique_ptr<JoinOrderSearch> SearchJoinOrder(OptimizerExtensionInput &input, cons
 
 void PlaceStatement(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	auto &context = input.context;
-	if (!HasPhysicalPlan(*plan)) {
-		return;
-	}
 	reference<unique_ptr<LogicalOperator>> statement(plan);
+	reference<unique_ptr<LogicalOperator>> cursor(plan);
 	StatementPlacement placement;
-	if (plan->type == LogicalOperatorType::LOGICAL_EXPLAIN) {
-		statement = plan->children[0];
-		placement.only_explain = plan->Cast<LogicalExplain>().explain_type == ExplainType::EXPLAIN_STANDARD;
+	while (true) {
+		if (!HasPhysicalPlan(*cursor.get())) {
+			return;
+		}
+		if (cursor.get()->type == LogicalOperatorType::LOGICAL_EXPLAIN) {
+			placement.only_explain = placement.only_explain ||
+			                         cursor.get()->Cast<LogicalExplain>().explain_type == ExplainType::EXPLAIN_STANDARD;
+			cursor = cursor.get()->children[0];
+			statement = cursor;
+		} else if (cursor.get()->type == LogicalOperatorType::LOGICAL_EXECUTE && !cursor.get()->children.empty()) {
+			cursor = cursor.get()->children[0];
+		} else {
+			break;
+		}
 	}
-	const bool is_rebound_execute =
-	    statement.get()->type == LogicalOperatorType::LOGICAL_EXECUTE && !statement.get()->children.empty();
-	auto &root = *(is_rebound_execute ? statement.get()->children[0] : statement.get());
+	auto &root = *cursor.get();
 	if (!AnyOperator(root, ReadsFiles) && !AnyOperator(root, ReadsTable)) {
 		return;
 	}
@@ -301,10 +308,11 @@ void PlaceStatement(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> 
 		RunLocally(context, placement.settings, refusal);
 		return;
 	}
-	// Unwrap rebound LogicalExecute so PhysicalExecute does not sit above the distributed root: PhysicalExecute keeps
-	// its child outside `children` and does not override GetSources(), so DuckDB's result collector misses FIXED_ORDER
-	// and BatchIndex support on the underlying ExchangeSource (scrambling rows when preserve_insertion_order = false).
-	auto inner = is_rebound_execute ? std::move(statement.get()->children[0]) : std::move(statement.get());
+	// Unwrap rebound LogicalExecute wrappers so PhysicalExecute does not sit above the distributed root:
+	// PhysicalExecute keeps its child outside `children` and does not override GetSources(), so DuckDB's result
+	// collector misses FIXED_ORDER and BatchIndex support on the underlying ExchangeSource (scrambling rows when
+	// preserve_insertion_order = false).
+	auto inner = std::move(cursor.get());
 	statement.get() = make_uniq<LogicalDistributedStatement>(std::move(inner), std::move(placement));
 }
 
