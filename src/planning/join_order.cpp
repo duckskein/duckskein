@@ -5,6 +5,7 @@
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/logical_operator_visitor.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/planner/operator/logical_join.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckskein/planning/plan_operators.hpp"
 #include "duckskein/planning/scan_files.hpp"
@@ -25,6 +26,10 @@ struct StatementInfo {
 	unordered_set<TableIndex> on_coordinator;
 	// Balanced Hive partition key sets available at zero extra cost for each single-table scan or passthrough view.
 	unordered_map<TableIndex, vector<vector<ColumnBinding>>> partition_keys;
+	// For single-output-side SEMI/ANTI joins, each kept table index paired with the dropped side's table indices.
+	// If none of a dropped side's table indices exist in the current enumerator's relation_mapping, the kept table
+	// index represents that opaque composite SEMI/ANTI join and must not be credited as Hive-partitioned.
+	unordered_map<TableIndex, vector<vector<TableIndex>>> semi_join_partners;
 };
 
 // Join keys that must have equal values in the result have the same bit.
@@ -141,6 +146,22 @@ public:
 			// LogicalProjection maps exactly one TableIndex.
 			if (relation_table_counts[entry.second.index] != 1) {
 				continue;
+			}
+			const auto partner_it = statement.semi_join_partners.find(entry.first);
+			if (partner_it != statement.semi_join_partners.end()) {
+				const auto &mapping = query_graph_manager.relation_manager.relation_mapping;
+				bool opaque_composite = false;
+				for (const auto &dropped_tables : partner_it->second) {
+					const bool partner_present = std::any_of(dropped_tables.begin(), dropped_tables.end(),
+					                                         [&](TableIndex t) { return mapping.count(t) > 0; });
+					if (!partner_present) {
+						opaque_composite = true;
+						break;
+					}
+				}
+				if (opaque_composite) {
+					continue;
+				}
 			}
 			const auto part_it = statement.partition_keys.find(entry.first);
 			if (part_it == statement.partition_keys.end()) {
@@ -502,12 +523,43 @@ private:
 				}
 			}
 			break;
+		case LogicalOperatorType::LOGICAL_ANY_JOIN:
+			// LogicalAnyJoin is always non-reorderable (lowering to BlockwiseNLJoin) and never preserves a child's
+			// Hive partitioning, even when SEMI/ANTI emits only one child's TableIndex.
+			for (const auto &child_info : child_infos) {
+				for (const auto &table : child_info.tables) {
+					statement.partition_keys.erase(table);
+				}
+			}
+			break;
+		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+		case LogicalOperatorType::LOGICAL_DELIM_JOIN:
+			if (child_infos.size() == 2) {
+				const auto join_type = op.Cast<LogicalJoin>().join_type;
+				const bool left_only = join_type == JoinType::SEMI || join_type == JoinType::ANTI;
+				const bool right_only = join_type == JoinType::RIGHT_SEMI || join_type == JoinType::RIGHT_ANTI;
+				if (left_only || right_only) {
+					const idx_t kept = left_only ? 0 : 1;
+					const idx_t dropped = left_only ? 1 : 0;
+					if (!child_infos[dropped].tables.empty()) {
+						for (const auto &table : child_infos[kept].tables) {
+							if (statement.partition_keys.count(table)) {
+								statement.semi_join_partners[table].push_back(child_infos[dropped].tables);
+							}
+						}
+					}
+				}
+			}
+			break;
 		case LogicalOperatorType::LOGICAL_CTE_REF:
 		case LogicalOperatorType::LOGICAL_DELIM_GET:
 			info.on_coordinator = true;
 			break;
 		default:
 			break;
+		}
+		for (const auto &index : op.GetTableIndex()) {
+			info.tables.push_back(index);
 		}
 		if (info.on_coordinator) {
 			for (const auto &index : op.GetTableIndex()) {

@@ -270,4 +270,22 @@ TEST_CASE("Join order search prefers co-located Hive-partitioned joins (DSK-OPT-
 	REQUIRE(std::count(ord_rows.begin(), ord_rows.end(), idx_t(50000)) <= 1);
 	fixture.Cluster().Compare(
 	    "SELECT count(*), sum(s.x + hb.y) FROM (SELECT DISTINCT i, k, x FROM ha) s JOIN hb USING (k, i)");
+
+	// Single-output-side composite joins: LogicalAnyJoin(SEMI) and SEMI join on the RHS of a LEFT JOIN emit only
+	// `ha`'s TableIndex, yet must not falsely credit the composite relation as Hive-partitioned on `k`.
+	const string any_semi =
+	    "SELECT sum(ha.x + hb.y + hc.z), max(sa), max(sb), max(sc), max(pa), max(pb), max(pc), max(qa), max(qb), "
+	    "max(qc) FROM (ha SEMI JOIN (SELECT * FROM d WHERE d.i < 20) d2 ON ha.m + d2.m >= 0 OR ha.i = d2.i) "
+	    "JOIN hb ON ha.k = hb.k AND ha.i = hb.i JOIN hc ON ha.m = hc.m AND ha.x = hc.z WHERE hc.z < 30000";
+	fixture.Cluster().Compare(any_semi);
+	const auto any_semi_rows = fixture.RowsSent(any_semi);
+	REQUIRE(std::count(any_semi_rows.begin(), any_semi_rows.end(), idx_t(30000)) >= 2);
+	REQUIRE(std::count(any_semi_rows.begin(), any_semi_rows.end(), idx_t(60000)) <= 1);
+
+	const string rhs_semi =
+	    "SELECT sum(coalesce(s.x, 0) + hc.z), max(s.sa), max(hc.sc) FROM hc "
+	    "LEFT JOIN (SELECT ha.i, ha.k, ha.m, ha.x, ha.sa FROM ha SEMI JOIN d ON ha.m = d.m AND ha.i = d.i) s "
+	    "ON hc.m = s.m AND hc.z = s.x "
+	    "LEFT JOIN hb ON s.k = hb.k AND s.i = hb.i WHERE hc.z < 30000";
+	fixture.Cluster().Compare(rhs_semi);
 }
