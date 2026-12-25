@@ -1,5 +1,6 @@
 #include "test_cluster.hpp"
 
+#include "duckdb/common/json_document.hpp"
 #include "duckdb/execution/operator/scan/physical_table_scan.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/optimizer/join_order/join_order_search.hpp"
@@ -37,6 +38,50 @@ namespace {
 string CoordinatorPlanPrefix(const string &plan) {
 	const auto pos = plan.find("DUCKSKEIN_EXCHANGE");
 	return pos == string::npos ? plan : plan.substr(0, pos);
+}
+
+JSONValue FindPlanNodeByName(JSONValue node, const string &name) {
+	if (node.IsArray()) {
+		JSONValue found;
+		node.IterateArray([&](JSONValue elem) {
+			if (!found.IsValid()) {
+				found = FindPlanNodeByName(elem, name);
+			}
+		});
+		return found;
+	}
+	if (!node.IsObject()) {
+		return {};
+	}
+	const auto op_name = node.GetMember("name");
+	if (op_name.IsString() && op_name.GetString() == name) {
+		return node;
+	}
+	const auto children = node.GetMember("children");
+	if (children.IsArray()) {
+		return FindPlanNodeByName(children, name);
+	}
+	return {};
+}
+
+bool PlanSubtreeHasExchangeKind(JSONValue node, const string &kind) {
+	if (node.IsArray()) {
+		bool found = false;
+		node.IterateArray([&](JSONValue elem) { found = found || PlanSubtreeHasExchangeKind(elem, kind); });
+		return found;
+	}
+	if (!node.IsObject()) {
+		return false;
+	}
+	const auto extra = node.GetMember("extra_info");
+	if (extra.IsObject()) {
+		const auto k = extra.GetMember("Kind");
+		if (k.IsString() && k.GetString() == kind) {
+			return true;
+		}
+	}
+	const auto children = node.GetMember("children");
+	return children.IsArray() && PlanSubtreeHasExchangeKind(children, kind);
 }
 
 } // namespace
@@ -886,6 +931,18 @@ TEST_CASE("Non-source joins, partitioned aggregates, and Class A windows preserv
 		                   "CROSS JOIN (SELECT id FROM dim WHERE id < 2) d) UNION ALL "
 		                   "(SELECT i, ts FROM fact WHERE i < 100)",
 		                   6, "CROSS_PRODUCT", /*preserve_setting=*/true);
+
+		// Nested CROSS JOIN and nested UNION ALL with VALUES inside CROSS JOIN preserve INSERTION_ORDER.
+		verify_union_order("(SELECT a.i, a.ts FROM (SELECT f.i, f.ts FROM (SELECT i, ts FROM fact WHERE i % 100 = 0) f "
+		                   "CROSS JOIN (SELECT id FROM dim WHERE id < 2) d1) a "
+		                   "CROSS JOIN (SELECT id FROM dim WHERE id < 2) d2) UNION ALL "
+		                   "(SELECT i, ts FROM fact WHERE i < 100)",
+		                   120, "CROSS_PRODUCT", /*preserve_setting=*/true);
+		verify_union_order("((SELECT f.i, f.ts FROM ((SELECT i, ts FROM fact WHERE i % 100 = 0) UNION ALL "
+		                   "(SELECT c0, c1 FROM (VALUES (-1::BIGINT, TIMESTAMP '2024-01-01'::TIMESTAMP)) t(c0, c1))) f "
+		                   "CROSS JOIN (SELECT id FROM dim WHERE id < 2) d) UNION ALL "
+		                   "(SELECT i, ts FROM fact WHERE i < 100))",
+		                   62, "CROSS_PRODUCT", /*preserve_setting=*/true);
 	}
 
 	SECTION("Non-source joins preserve FIXED_ORDER from right or left child under preserve_insertion_order = false") {
@@ -902,11 +959,30 @@ TEST_CASE("Non-source joins, partitioned aggregates, and Class A windows preserv
 		                   "(SELECT i, ts FROM fact ORDER BY ts ASC, i ASC LIMIT 600)",
 		                   100, "CROSS_PRODUCT", /*preserve_setting=*/false);
 
-		// Case A variant where LEFT side is broadcast (smaller left side, partitioned FIXED_ORDER right side)
-		verify_union_order("(SELECT f.i, f.ts FROM (SELECT i, ts FROM fact WHERE i < 2) f "
-		                   "CROSS JOIN (SELECT id FROM dim WHERE id < 200 ORDER BY id) d) UNION ALL "
-		                   "(SELECT i, ts FROM fact ORDER BY ts DESC, i DESC LIMIT 600)",
-		                   400, "CROSS_PRODUCT", /*preserve_setting=*/false);
+		// Case A variant where LEFT side is broadcast (narrower/cheaper-to-broadcast left side, wider partitioned
+		// FIXED_ORDER right side with lower estimated cardinality so DuckDB keeps left on child 0 and right on child 1)
+		const string left_broadcast_sql =
+		    "(SELECT f.i + length(d.c1) + length(d.c2) + length(d.c3) + length(d.c4) + length(d.c5) - 5 AS i, f.ts "
+		    "FROM (SELECT i, ts FROM fact WHERE i % 100 = 0) f "
+		    "CROSS JOIN (SELECT id, (id % 10)::VARCHAR AS c1, ((id + 1) % 10)::VARCHAR AS c2, "
+		    "((id + 2) % 10)::VARCHAR AS c3, ((id + 3) % 10)::VARCHAR AS c4, ((id + 4) % 10)::VARCHAR AS c5 "
+		    "FROM dim WHERE id < 20 AND id % 5 = 0 ORDER BY id) d) UNION ALL "
+		    "(SELECT i, ts FROM fact ORDER BY ts DESC, i DESC LIMIT 600)";
+		verify_union_order(left_broadcast_sql, 120, "CROSS_PRODUCT", /*preserve_setting=*/false);
+		{
+			Run(conn, "SET preserve_insertion_order = false");
+			const auto dist_explain = GetPlan(*cluster.RunDistributed("EXPLAIN (FORMAT json) " + left_broadcast_sql));
+			INFO(dist_explain);
+			const auto doc = JSONDocument::Parse(dist_explain.data(), dist_explain.size());
+			const auto cross = FindPlanNodeByName(doc->GetRoot(), "CROSS_PRODUCT");
+			REQUIRE(cross.IsObject());
+			vector<JSONValue> cross_children;
+			cross.GetMember("children").IterateArray([&](JSONValue child) { cross_children.push_back(child); });
+			REQUIRE(cross_children.size() == 2);
+			REQUIRE(PlanSubtreeHasExchangeKind(cross_children[0], "BROADCAST"));
+			REQUIRE_FALSE(PlanSubtreeHasExchangeKind(cross_children[1], "BROADCAST"));
+			REQUIRE(FindPlanNodeByName(cross_children[1], "ORDER_BY").IsObject());
+		}
 
 		// Fallback to PlaceOnOne for a non-source join with FIXED_ORDER right side (Coordinator-only left)
 		verify_union_order("(SELECT f.i, f.ts FROM (SELECT i::BIGINT AS i, TIMESTAMP '2024-01-01' AS ts "
@@ -932,6 +1008,90 @@ TEST_CASE("Non-source joins, partitioned aggregates, and Class A windows preserv
 		                   "CROSS JOIN (SELECT id FROM dim WHERE id < 2) d) UNION ALL "
 		                   "(SELECT i, ts FROM fact ORDER BY ts DESC, i DESC LIMIT 600)",
 		                   12, "PARTITIONED_AGGREGATE", /*preserve_setting=*/false);
+
+		// Coordinator-side rewritten PhysicalPartitionedAggregate restores INSERTION_ORDER via Coordinator-local
+		// InsertionOrderBarrier without self-loop Coordinator stages.
+		const string coord_part_agg_union =
+		    "(SELECT p::BIGINT AS i, max(CASE WHEN current_connection_id() > 0 OR i >= 0 THEN ts END) AS ts "
+		    "FROM hive_fact GROUP BY p) UNION ALL "
+		    "(SELECT i, ts FROM fact ORDER BY ts DESC, i DESC LIMIT 600)";
+		verify_union_order(coord_part_agg_union, 6, "PARTITIONED_AGGREGATE", /*preserve_setting=*/false);
+		{
+			Run(conn, "SET preserve_insertion_order = false");
+			const auto dist_explain = GetPlan(*cluster.RunDistributed("EXPLAIN (FORMAT json) " + coord_part_agg_union));
+			INFO(dist_explain);
+			REQUIRE(StringUtil::Contains(dist_explain, "DUCKSKEIN_INSERTION_ORDER_BARRIER"));
+			REQUIRE_FALSE(StringUtil::Contains(dist_explain, "DUCKSKEIN_COORDINATOR_STAGE"));
+		}
+
+		// Standalone Coordinator-side rewritten PhysicalPartitionedAggregate under preserve_insertion_order = true.
+		for (const string &standalone_sql : {
+		         string("SELECT p::BIGINT AS i, max(CASE WHEN current_connection_id() > 0 OR i >= 0 THEN ts END) "
+		                "AS ts FROM hive_fact GROUP BY p"),
+		         string("SELECT p::BIGINT AS i, max(CASE WHEN current_connection_id() > 0 OR i >= 0 THEN ts END) "
+		                "AS ts FROM hive_fact WHERE i < 0 GROUP BY p"),
+		     }) {
+			Run(conn, "SET duckskein_exchange_credit_bytes = 1048576");
+			Run(conn, "SET debug_force_external = true");
+			Run(conn, "SET preserve_insertion_order = true");
+			Run(conn, "SET duckskein_execution = 'off'");
+			const auto local_explain = GetPlan(*Run(conn, "EXPLAIN (FORMAT json) " + standalone_sql));
+			INFO(standalone_sql);
+			INFO(local_explain);
+			REQUIRE(StringUtil::Contains(local_explain, "PARTITIONED_AGGREGATE"));
+
+			conn.BeginTransaction();
+			auto local_plan = PhysicalPlanGenerator(*conn.context).Plan(conn.ExtractPlan(standalone_sql));
+			REQUIRE(PhysicalPlanGenerator::PreserveInsertionOrder(*conn.context, local_plan->Root()));
+			conn.Rollback();
+
+			auto expected = Rows(*Run(conn, standalone_sql));
+			std::sort(expected.begin(), expected.end());
+
+			Run(conn, "SET duckskein_execution = 'force'");
+			conn.BeginTransaction();
+			auto dist_plan = PhysicalPlanGenerator(*conn.context).Plan(conn.ExtractPlan(standalone_sql));
+			REQUIRE(PhysicalPlanGenerator::PreserveInsertionOrder(*conn.context, dist_plan->Root()));
+			conn.Rollback();
+
+			const auto dist_explain = GetPlan(*cluster.RunDistributed("EXPLAIN (FORMAT json) " + standalone_sql));
+			INFO(dist_explain);
+			REQUIRE(StringUtil::Contains(dist_explain, "DUCKSKEIN_INSERTION_ORDER_BARRIER"));
+			REQUIRE_FALSE(StringUtil::Contains(dist_explain, "DUCKSKEIN_COORDINATOR_STAGE"));
+
+			auto actual = Rows(*cluster.RunDistributed(standalone_sql));
+			std::sort(actual.begin(), actual.end());
+			REQUIRE(actual == expected);
+		}
+
+		// When preserve_insertion_order = false and no FIXED_ORDER consumer needs it, no InsertionOrderBarrier is added
+		// (also exercises PlaceOnOne preserves_insertion_order propagation over a non-source projection).
+		{
+			const string wrapped_sql =
+			    "SELECT i + 1 AS i, ts FROM (SELECT p::BIGINT AS i, "
+			    "max(CASE WHEN current_connection_id() > 0 OR i >= 0 THEN ts END) AS ts FROM hive_fact GROUP BY p)";
+			Run(conn, "SET preserve_insertion_order = false");
+			const auto dist_explain = GetPlan(*cluster.RunDistributed("EXPLAIN (FORMAT json) " + wrapped_sql));
+			INFO(dist_explain);
+			REQUIRE_FALSE(StringUtil::Contains(dist_explain, "DUCKSKEIN_INSERTION_ORDER_BARRIER"));
+		}
+
+		// Coordinator-side rewritten PhysicalPartitionedAggregate inside CROSS JOIN with FIXED_ORDER right side.
+		verify_union_order("(SELECT h.i, h.ts FROM (SELECT p::BIGINT AS i, "
+		                   "max(CASE WHEN current_connection_id() > 0 OR i >= 0 THEN ts END) AS ts "
+		                   "FROM hive_fact GROUP BY p) h "
+		                   "CROSS JOIN (SELECT id FROM dim ORDER BY id LIMIT 2) d) UNION ALL "
+		                   "(SELECT i, ts FROM fact ORDER BY ts DESC, i DESC LIMIT 600)",
+		                   12, "PARTITIONED_AGGREGATE", /*preserve_setting=*/false);
+
+		// Coordinator-side rewritten PhysicalPartitionedAggregate on the build side (RHS) of a Coordinator-side
+		// CROSS_PRODUCT (ParallelSink() == true, exercising InsertionOrderBarrier::ParallelSource() == false).
+		verify_union_order("(SELECT f.i, h.ts FROM (SELECT i::BIGINT AS i FROM range(20000) r(i) WHERE i < 3) f "
+		                   "CROSS JOIN (SELECT p::BIGINT AS p, "
+		                   "max(CASE WHEN current_connection_id() > 0 OR i >= 0 THEN ts END) AS ts "
+		                   "FROM hive_fact GROUP BY p) h) UNION ALL "
+		                   "(SELECT i, ts FROM fact ORDER BY ts DESC, i DESC LIMIT 600)",
+		                   18, "PARTITIONED_AGGREGATE", /*preserve_setting=*/false);
 	}
 
 	SECTION("Class A unpartitioned window over HASH_GROUP_BY preserves INSERTION_ORDER under "

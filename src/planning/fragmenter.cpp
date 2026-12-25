@@ -2,6 +2,7 @@
 
 #include "duckdb/common/local_file_system.hpp"
 #include "duckdb/common/multi_file/multi_file_states.hpp"
+#include "duckdb/common/types/column/column_data_collection.hpp"
 #include "duckdb/common/unordered_set.hpp"
 #include "duckdb/execution/operator/aggregate/physical_hash_aggregate.hpp"
 #include "duckdb/execution/operator/aggregate/physical_limited_distinct.hpp"
@@ -28,6 +29,7 @@
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression/bound_window_expression.hpp"
+#include "duckdb/storage/buffer_manager.hpp"
 #include "duckskein/exchange/exchange_source.hpp"
 #include "duckskein/execution/coordinator_stage.hpp"
 #include "duckskein/execution/distributed_copy.hpp"
@@ -368,6 +370,74 @@ bool HasFixedOrder(const PhysicalOperator &op, const vector<Fragment> &children)
 	}
 	return op.OperatorOrder() != OrderPreservationType::NO_ORDER && children.size() == 1 && children[0].fixed_order;
 }
+
+class InsertionOrderBarrierSinkState : public GlobalSinkState {
+public:
+	InsertionOrderBarrierSinkState(ClientContext &context, const vector<LogicalType> &types)
+	    : rows(BufferManager::GetBufferManager(context), types) {
+		rows.InitializeAppend(append_state);
+	}
+
+	ColumnDataCollection rows;
+	ColumnDataAppendState append_state;
+};
+
+class InsertionOrderBarrierSourceState : public GlobalSourceState {
+public:
+	explicit InsertionOrderBarrierSourceState(const ColumnDataCollection &rows) {
+		rows.InitializeScan(scan_state);
+	}
+
+	ColumnDataScanState scan_state;
+};
+
+// Coordinator-local sink/source barrier that restores INSERTION_ORDER on a Coordinator-only fragment whose root was
+// rewritten to a NO_ORDER operator (such as PhysicalPartitionedAggregate -> PhysicalHashAggregate).
+class InsertionOrderBarrier : public PhysicalOperator {
+public:
+	static constexpr const PhysicalOperatorType TYPE = PhysicalOperatorType::EXTENSION;
+
+	InsertionOrderBarrier(PhysicalPlan &physical_plan, PhysicalOperator &child)
+	    : PhysicalOperator(physical_plan, TYPE, child.types, child.estimated_cardinality) {
+		children.push_back(child);
+	}
+
+	string GetName() const override {
+		return "DUCKSKEIN_INSERTION_ORDER_BARRIER";
+	}
+	bool IsSink() const override {
+		return true;
+	}
+	bool ParallelSink() const override {
+		return false;
+	}
+	bool IsSource() const override {
+		return true;
+	}
+	bool ParallelSource() const override {
+		return false;
+	}
+	OrderPreservationType SourceOrder() const override {
+		return OrderPreservationType::INSERTION_ORDER;
+	}
+	unique_ptr<GlobalSinkState> GetGlobalSinkState(ClientContext &context) const override {
+		return make_uniq<InsertionOrderBarrierSinkState>(context, types);
+	}
+	SinkResultType Sink(ExecutionContext &, DataChunk &chunk, OperatorSinkInput &input) const override {
+		auto &state = input.global_state.Cast<InsertionOrderBarrierSinkState>();
+		state.rows.Append(state.append_state, chunk);
+		return SinkResultType::NEED_MORE_INPUT;
+	}
+	unique_ptr<GlobalSourceState> GetGlobalSourceState(ClientContext &) const override {
+		return make_uniq<InsertionOrderBarrierSourceState>(sink_state->Cast<InsertionOrderBarrierSinkState>().rows);
+	}
+	SourceResultType GetDataInternal(ExecutionContext &, DataChunk &chunk, OperatorSourceInput &input) const override {
+		auto &gstate = sink_state->Cast<InsertionOrderBarrierSinkState>();
+		auto &source = input.global_state.Cast<InsertionOrderBarrierSourceState>();
+		gstate.rows.Scan(source.scan_state, chunk);
+		return chunk.size() == 0 ? SourceResultType::FINISHED : SourceResultType::HAVE_MORE_OUTPUT;
+	}
+};
 
 } // namespace
 
@@ -740,6 +810,8 @@ Fragment Fragmenter::PlaceOnOne(PhysicalOperator &op, vector<Fragment> children,
 	}
 	const bool saved_require = require_insertion_order;
 	ScopedFlag scope(require_insertion_order, saved_require);
+	bool any_preserved_insertion_order = false;
+	bool all_insertion_order = !op.IsSource();
 	for (idx_t i = 0; i < children.size(); i++) {
 		auto &child = children[i];
 		const bool skip_cte_body = op.type == PhysicalOperatorType::CTE && i == 0;
@@ -752,6 +824,10 @@ Fragment Fragmenter::PlaceOnOne(PhysicalOperator &op, vector<Fragment> children,
 		const bool child_ordered = NeedsOrderedInput(op, i, order_matters) || is_fixed_child || preserve_non_source;
 		Gather(child, child_ordered);
 		Attach(op.children[i], child);
+		if (!skip_cte_body) {
+			any_preserved_insertion_order |= child.preserves_insertion_order;
+			all_insertion_order &= FragmentOrder(child) == OrderPreservationType::INSERTION_ORDER;
+		}
 		result.inputs.insert(result.inputs.end(), child.inputs.begin(), child.inputs.end());
 		if (result.coordinator_only.empty()) {
 			result.coordinator_only = child.coordinator_only;
@@ -765,6 +841,7 @@ Fragment Fragmenter::PlaceOnOne(PhysicalOperator &op, vector<Fragment> children,
 		result.coordinator_only = FindWorkerObstacle(context, op);
 	}
 	result.fixed_order = HasFixedOrder(op, children);
+	result.preserves_insertion_order = !result.fixed_order && all_insertion_order && any_preserved_insertion_order;
 	return result;
 }
 
@@ -895,8 +972,12 @@ Fragment Fragmenter::PlaceJoin(PhysicalOperator &op, bool order_matters) {
 		} else if ((require_insertion_order || Settings::Get<PreserveInsertionOrderSetting>(context)) &&
 		           left_order == OrderPreservationType::INSERTION_ORDER &&
 		           right_order == OrderPreservationType::INSERTION_ORDER) {
+			const bool keep_req = require_insertion_order;
+			left = place_side(0, /*child_order_matters=*/true, /*child_require_insertion_order=*/keep_req);
+			right = place_side(1, /*child_order_matters=*/true, /*child_require_insertion_order=*/keep_req);
 			preserve_left = true;
 			preserve_right = true;
+			placed = true;
 		}
 	}
 	if (!placed) {
@@ -1588,11 +1669,15 @@ Fragment Fragmenter::PlaceCopy(PhysicalCopyToFile &copy) {
 
 void Fragmenter::Gather(Fragment &fragment, bool ordered) {
 	const bool restore_insertion_order =
-	    ordered && fragment.preserves_insertion_order && fragment.coordinator_only.empty() &&
-	    ShouldPreserveOrder(fragment) &&
+	    ordered && fragment.preserves_insertion_order && ShouldPreserveOrder(fragment) &&
 	    PhysicalPlanGenerator::OrderPreservationRecursive(fragment.root) == OrderPreservationType::NO_ORDER;
-	if (fragment.distribution == Distribution::PARTITIONED ||
-	    (fragment.distribution == Distribution::REPLICATED && !fragment.inputs.empty()) || restore_insertion_order) {
+	if (restore_insertion_order && !fragment.coordinator_only.empty()) {
+		auto &barrier = physical_plan.Make<InsertionOrderBarrier>(fragment.root);
+		fragment.root = barrier;
+		fragment.preserves_insertion_order = false;
+	} else if (fragment.distribution == Distribution::PARTITIONED ||
+	           (fragment.distribution == Distribution::REPLICATED && !fragment.inputs.empty()) ||
+	           restore_insertion_order) {
 		Exchange exchange;
 		const bool keep_fixed = ordered && fragment.fixed_order;
 		exchange.ordered = keep_fixed || (ordered && ShouldPreserveOrder(fragment));
