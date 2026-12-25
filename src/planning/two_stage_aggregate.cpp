@@ -16,8 +16,7 @@ namespace {
 bool CanExportState(const BoundAggregateExpression &aggregate) {
 	const auto &function = aggregate.Function();
 	return !aggregate.IsDistinct() && !aggregate.GetOrderBys() && !FunctionBinder::IsSortedAggregate(function) &&
-	       aggregate.StateExportMode() == AggregateStateExportMode::NONE && function.HasStateCombineCallback() &&
-	       function.HasGetStateTypeCallback();
+	       function.HasStateCombineCallback() && function.HasGetStateTypeCallback();
 }
 
 // Whether the states of a function are worth sending in place of its input rows
@@ -66,7 +65,10 @@ bool TrySplitAggregate(ClientContext &context, const vector<unique_ptr<Expressio
 				copy->GetFilterMutable()->Cast<BoundReferenceExpression>().IndexMutable() = filter_column->second;
 			}
 		}
-		auto export_state = ExportAggregateFunction::Bind(std::move(copy));
+		// DuckDB aggregates twice itself in some plans, such as those with grouping sets. The first time, the result is
+		// the state.
+		const bool returns_state = aggregate.StateExportMode() == AggregateStateExportMode::STATE_EXPORT;
+		auto export_state = returns_state ? std::move(copy) : ExportAggregateFunction::Bind(std::move(copy));
 		const auto state_type = export_state->GetReturnType();
 		if (!IsSmallState(aggregate.Function(), state_type, !groups.empty())) {
 			return false;
@@ -74,7 +76,9 @@ bool TrySplitAggregate(ClientContext &context, const vector<unique_ptr<Expressio
 		result.export_states.push_back(std::move(export_state));
 		result.combine_states.push_back(FunctionBinder(context).BindAggregateFunction(
 		    GetBuiltinAggregateFunction(context, CombineAggrFun::Name, {state_type}), next_column(state_type)));
-		result.results.push_back(BindBuiltinScalarExpression(context, FinalizeFun::Name, next_column(state_type)));
+		result.results.push_back(
+		    returns_state ? std::move(next_column(state_type)[0])
+		                  : BindBuiltinScalarExpression(context, FinalizeFun::Name, next_column(state_type)));
 		if (result.results.back()->GetReturnType() != aggregate.GetReturnType()) {
 			return false;
 		}
