@@ -6,6 +6,7 @@
 #include "duckdb/catalog/catalog_entry/type_catalog_entry.hpp"
 #include "duckdb/common/exception/binder_exception.hpp"
 #include "duckdb/common/file_system.hpp"
+#include "duckdb/common/helper.hpp"
 #include "duckdb/common/hive_partitioning.hpp"
 #include "duckdb/common/local_file_system.hpp"
 #include "duckdb/common/multi_file/multi_file_column_mapper.hpp"
@@ -15,9 +16,13 @@
 #include "duckdb/common/serializer/deserializer.hpp"
 #include "duckdb/common/serializer/serializer.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/types/datetime.hpp"
 #include "duckdb/common/types/decimal.hpp"
+#include "duckdb/common/types/hugeint.hpp"
+#include "duckdb/common/types/interval.hpp"
 #include "duckdb/common/types/variant.hpp"
 #include "duckdb/execution/operator/scan/physical_table_scan.hpp"
+#include "duckdb/function/lambda_functions.hpp"
 #include "duckdb/main/client_data.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/parser/expression/cast_expression.hpp"
@@ -28,6 +33,7 @@
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/expression/bound_lambda_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression_binder/constant_binder.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
@@ -284,6 +290,26 @@ void ValidateVariantValue(const Value &value, idx_t depth) {
 			if (fixed_size > blob_size - byte_offset) {
 				throw SerializationException("snapshot scan VARIANT fixed payload exceeds blob bounds");
 			}
+			const auto *payload = blob_ptr + byte_offset;
+			if (type_id == VariantLogicalType::TIME_MICROS) {
+				const auto micros = Load<dtime_t>(payload).value;
+				if (micros < 0 || micros > Interval::MICROS_PER_DAY) {
+					throw SerializationException("snapshot scan VARIANT TIME_MICROS value is out of range");
+				}
+			} else if (type_id == VariantLogicalType::TIME_NANOS) {
+				const auto nanos = Load<dtime_ns_t>(payload).value;
+				if (nanos < 0 || nanos > Interval::NANOS_PER_DAY) {
+					throw SerializationException("snapshot scan VARIANT TIME_NANOS value is out of range");
+				}
+			} else if (type_id == VariantLogicalType::TIME_MICROS_TZ) {
+				const auto time_tz = Load<dtime_tz_t>(payload);
+				const auto micros = time_tz.time().value;
+				const auto offset = time_tz.offset();
+				if (micros < 0 || micros > Interval::MICROS_PER_DAY || offset < dtime_tz_t::MIN_OFFSET ||
+				    offset > dtime_tz_t::MAX_OFFSET) {
+					throw SerializationException("snapshot scan VARIANT TIME_MICROS_TZ value is out of range");
+				}
+			}
 			continue;
 		}
 		idx_t offset = byte_offset;
@@ -291,7 +317,9 @@ void ValidateVariantValue(const Value &value, idx_t depth) {
 			uint32_t width = 0;
 			uint32_t scale = 0;
 			if (!TryDecodeVarintU32(blob_ptr, blob_size, offset, width) ||
-			    !TryDecodeVarintU32(blob_ptr, blob_size, offset, scale) || !Decimal::IsValidWidthScale(width, scale)) {
+			    !TryDecodeVarintU32(blob_ptr, blob_size, offset, scale) || width == 0 ||
+			    width > Decimal::MAX_WIDTH_DECIMAL || scale > width ||
+			    !Decimal::IsValidWidthScale(static_cast<uint8_t>(width), static_cast<uint8_t>(scale))) {
 				throw SerializationException("snapshot scan VARIANT DECIMAL metadata is malformed");
 			}
 			const idx_t dec_bytes =
@@ -302,6 +330,21 @@ void ValidateVariantValue(const Value &value, idx_t depth) {
 			               : (width <= DecimalWidth<int64_t>::max ? sizeof(int64_t) : sizeof(hugeint_t)));
 			if (dec_bytes > blob_size - offset) {
 				throw SerializationException("snapshot scan VARIANT DECIMAL payload exceeds blob bounds");
+			}
+			const auto *payload = blob_ptr + offset;
+			hugeint_t dec_val;
+			if (width <= DecimalWidth<int16_t>::max) {
+				dec_val = hugeint_t(Load<int16_t>(payload));
+			} else if (width <= DecimalWidth<int32_t>::max) {
+				dec_val = hugeint_t(Load<int32_t>(payload));
+			} else if (width <= DecimalWidth<int64_t>::max) {
+				dec_val = hugeint_t(Load<int64_t>(payload));
+			} else {
+				dec_val = Load<hugeint_t>(payload);
+			}
+			const auto &limit = Hugeint::POWERS_OF_TEN[width];
+			if (dec_val <= -limit || dec_val >= limit) {
+				throw SerializationException("snapshot scan VARIANT DECIMAL value exceeds declared width");
 			}
 		} else if (type_id == VariantLogicalType::OBJECT || type_id == VariantLogicalType::ARRAY) {
 			uint32_t length = 0;
@@ -329,27 +372,56 @@ void ValidateVariantValue(const Value &value, idx_t depth) {
 			if (!TryDecodeVarintU32(blob_ptr, blob_size, offset, len) || len > blob_size - offset) {
 				throw SerializationException("snapshot scan VARIANT string payload exceeds blob bounds");
 			}
+			const auto *payload = blob_ptr + offset;
+			if (type_id == VariantLogicalType::VARCHAR) {
+				if (!Value::StringIsValid(reinterpret_cast<const char *>(payload), len)) {
+					throw SerializationException("snapshot scan VARIANT VARCHAR is not valid UTF-8");
+				}
+			} else if (type_id == VariantLogicalType::BITSTRING) {
+				if (len < 2) {
+					throw SerializationException("snapshot scan VARIANT BITSTRING payload is too short");
+				}
+				const uint8_t padding = payload[0];
+				if (padding >= 8 || (padding != 0 && (payload[1] & static_cast<uint8_t>(0xFFu << (8 - padding))) !=
+				                                         static_cast<uint8_t>(0xFFu << (8 - padding)))) {
+					throw SerializationException("snapshot scan VARIANT BITSTRING padding is invalid");
+				}
+			} else if (type_id == VariantLogicalType::BIGNUM) {
+				if (len < 4) {
+					throw SerializationException("snapshot scan VARIANT BIGNUM payload is too short");
+				}
+				const bool is_negative = (payload[0] & 0x80u) == 0;
+				uint32_t header_bytes = 0;
+				if (is_negative) {
+					header_bytes = (static_cast<uint32_t>(static_cast<uint8_t>(~payload[0]) & 0x7Fu) << 16) |
+					               (static_cast<uint32_t>(static_cast<uint8_t>(~payload[1])) << 8) |
+					               static_cast<uint32_t>(static_cast<uint8_t>(~payload[2]));
+				} else {
+					header_bytes = (static_cast<uint32_t>(payload[0] & 0x7Fu) << 16) |
+					               (static_cast<uint32_t>(payload[1]) << 8) | static_cast<uint32_t>(payload[2]);
+				}
+				if (header_bytes != len - 3 || (is_negative && payload[3] == 0xFFu) ||
+				    (!is_negative && len > 4 && payload[3] == 0x00u)) {
+					throw SerializationException("snapshot scan VARIANT BIGNUM encoding is malformed");
+				}
+			}
 		}
 	}
-	// Reject cyclic or overly deep VARIANT value graphs before VariantVisitor traverses them.
-	vector<uint8_t> visit_state(values.size(), 0);
-	std::function<void(uint32_t, idx_t)> check_acyclic = [&](uint32_t node, idx_t cur_depth) {
-		if (cur_depth > MAX_WIRE_TYPE_DEPTH || visit_state[node] == 1) {
-			throw SerializationException("snapshot scan VARIANT value graph is cyclic or too deep");
+	// Reject non-tree (cyclic or shared-DAG) or overly deep VARIANT value graphs before VariantVisitor traverses them.
+	vector<uint8_t> visited(values.size(), 0);
+	std::function<void(uint32_t, idx_t)> check_tree = [&](uint32_t node, idx_t cur_depth) {
+		if (cur_depth > MAX_WIRE_TYPE_DEPTH || visited[node] != 0) {
+			throw SerializationException("snapshot scan VARIANT value graph is not a valid bounded tree");
 		}
-		if (visit_state[node] == 2) {
-			return;
-		}
-		visit_state[node] = 1;
+		visited[node] = 1;
 		const auto &range = nested_ranges[node];
 		for (idx_t k = 0; k < range.second; k++) {
 			const auto child_val_idx =
 			    StructValue::GetChildren(children[range.first + k])[1].GetValueUnsafe<uint32_t>();
-			check_acyclic(child_val_idx, cur_depth + 1);
+			check_tree(child_val_idx, cur_depth + 1);
 		}
-		visit_state[node] = 2;
 	};
-	check_acyclic(0, depth);
+	check_tree(0, depth);
 }
 
 void ValidateSnapshotValue(const Value &value, idx_t depth) {
@@ -397,10 +469,20 @@ void ValidateSnapshotValue(const Value &value, idx_t depth) {
 		break;
 	case LogicalTypeId::LIST:
 	case LogicalTypeId::MAP: {
+		const bool is_map = value.type().id() == LogicalTypeId::MAP;
 		const auto &child_type = ListType::GetChildType(value.type());
 		for (const auto &child : ListValue::GetChildren(value)) {
 			if (child.type() != child_type) {
 				throw SerializationException("snapshot scan LIST/MAP value child type mismatch");
+			}
+			if (is_map) {
+				if (child.IsNull()) {
+					throw SerializationException("snapshot scan MAP entry cannot be null");
+				}
+				const auto &entry_fields = StructValue::GetChildren(child);
+				if (entry_fields.size() != 2 || entry_fields[0].IsNull()) {
+					throw SerializationException("snapshot scan MAP entry must have a non-null key");
+				}
 			}
 			ValidateSnapshotValue(child, depth + 1);
 		}
@@ -565,6 +647,7 @@ bool ValidateDefaultExpressions(ClientContext &context, const MultiFileColumnDef
 		auto binder = Binder::CreateBinder(context);
 		binder->SetCanContainNulls(true);
 		string catalog_obstacle;
+		vector<reference<ScalarFunctionCatalogEntry>> skipped_bind_expr_entries;
 		binder->SetCatalogLookupCallback([&](CatalogEntry &entry) {
 			if (!catalog_obstacle.empty()) {
 				return;
@@ -589,12 +672,14 @@ bool ValidateDefaultExpressions(ClientContext &context, const MultiFileColumnDef
 					catalog_obstacle = "a function uses the state of the session";
 					return;
 				}
+				auto &scalar_entry = entry.Cast<ScalarFunctionCatalogEntry>();
+				bool skipped_bind_expr = false;
 				using plain_scalar_function_t = void (*)(DataChunk &, ExpressionState &, Vector &);
-				for (const auto &fn : entry.Cast<ScalarFunctionCatalogEntry>().functions.functions) {
-					if (!fn->HasFunctionCallback() && fn->HasBindExpressionCallback()) {
-						// Skip DuckDB's extension autoload stub overloads (e.g. TIMESTAMPTZ stubs on year/date_part/
-						// date_trunc); if the default expression actually binds a stub, BindExtensionFunction resolves
-						// it before post-bind checks run.
+				for (const auto &fn : scalar_entry.functions.functions) {
+					if (!fn->HasFunctionCallback() && fn->HasBindExpressionCallback() && fn->HasExtraFunctionInfo()) {
+						// Defer autoload extension stub overloads (e.g. TIMESTAMPTZ stubs on year/date_part/
+						// date_trunc) until after binding so standalone local bind_expression UDFs are rejected.
+						skipped_bind_expr = true;
 						continue;
 					}
 					if (fn->HasExtraFunctionInfo() ||
@@ -602,6 +687,9 @@ bool ValidateDefaultExpressions(ClientContext &context, const MultiFileColumnDef
 						catalog_obstacle = "a function is only registered in this process";
 						return;
 					}
+				}
+				if (skipped_bind_expr) {
+					skipped_bind_expr_entries.emplace_back(scalar_entry);
 				}
 			}
 		});
@@ -612,6 +700,15 @@ bool ValidateDefaultExpressions(ClientContext &context, const MultiFileColumnDef
 		if (!catalog_obstacle.empty()) {
 			obstacle = std::move(catalog_obstacle);
 			return false;
+		}
+		for (const auto &scalar_ref : skipped_bind_expr_entries) {
+			const auto &fns = scalar_ref.get().functions.functions;
+			const bool has_callable_overload =
+			    std::any_of(fns.begin(), fns.end(), [](const auto &fn) { return fn->HasFunctionCallback(); });
+			if (!has_callable_overload) {
+				obstacle = "a function is only registered in this process";
+				return false;
+			}
 		}
 		const auto &props = binder->GetStatementProperties();
 		if (props.always_require_rebind || !props.read_databases.empty()) {
@@ -942,15 +1039,39 @@ void ValidateFilterExpression(const Expression &expr,
 	if (depth > MAX_WIRE_TYPE_DEPTH) {
 		throw SerializationException("snapshot scan table filter exceeds maximum nesting depth");
 	}
+	const auto ignore_ref = [](const BoundReferenceExpression &) {
+	};
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_LAMBDA) {
+		if (expr.GetReturnType().id() != LogicalTypeId::LAMBDA) {
+			throw SerializationException("snapshot scan lambda expression must have LAMBDA return type");
+		}
+		const auto &lambda = expr.Cast<BoundLambdaExpression>();
+		if (!lambda.LambdaExpr()) {
+			throw SerializationException("snapshot scan lambda expression lacks a body");
+		}
+		ValidateFilterExpression(*lambda.LambdaExpr(), ignore_ref, depth + 1);
+		for (const auto &capture : lambda.Captures()) {
+			if (!capture) {
+				throw SerializationException("snapshot scan lambda capture cannot be null");
+			}
+			ValidateFilterExpression(*capture, check_ref, depth + 1);
+		}
+		return;
+	}
 	ValidateSnapshotType(expr.GetReturnType(), depth);
 	if (expr.GetExpressionClass() == ExpressionClass::BOUND_REF) {
 		check_ref(expr.Cast<BoundReferenceExpression>());
 	} else if (expr.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
 		ValidateSnapshotValue(expr.Cast<BoundConstantExpression>().GetValue(), depth + 1);
 	} else if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
-		if (const auto optional_child =
-		        ExpressionFilter::GetOptionalFilterChild(expr.Cast<BoundFunctionExpression>())) {
+		const auto &func = expr.Cast<BoundFunctionExpression>();
+		if (const auto optional_child = ExpressionFilter::GetOptionalFilterChild(func)) {
 			ValidateFilterExpression(*optional_child, check_ref, depth + 1);
+		}
+		if (func.Function().HasBindLambdaCallback() && func.BindInfo()) {
+			if (const auto body = func.BindInfo()->Cast<LambdaFunctionData>().GetLambdaExpression()) {
+				ValidateFilterExpression(*body, ignore_ref, depth + 1);
+			}
 		}
 	}
 	ExpressionIterator::EnumerateChildren(

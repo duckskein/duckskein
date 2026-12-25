@@ -144,7 +144,7 @@ void ExchangeOutput::Finish() {
 	auto end = make_shared_ptr<MemoryStream>();
 	end->Write(exchange);
 	bool delivered = true;
-	uint64_t max_end_seq = 0;
+	vector<pair<shared_ptr<Link>, uint64_t>> sent_seqs;
 	for (auto &consumer : consumers) {
 		auto &target = consumer.target;
 		if (target.input) {
@@ -156,15 +156,28 @@ void ExchangeOutput::Finish() {
 			if (seq == 0) {
 				delivered = false;
 			} else {
-				max_end_seq = MaxValue(max_end_seq, seq);
+				sent_seqs.emplace_back(target.link, seq);
 			}
 		}
 	}
 	std::lock_guard<std::mutex> guard(lock);
 	if (delivered && !cancelled) {
-		end_seq.store(max_end_seq);
+		remote_end_seqs = std::move(sent_seqs);
 		finished.store(true);
 	}
+}
+
+bool ExchangeOutput::HasWrittenEndTo(const Link &target) const {
+	std::lock_guard<std::mutex> guard(lock);
+	if (!finished.load()) {
+		return false;
+	}
+	for (const auto &entry : remote_end_seqs) {
+		if (entry.first.get() == &target && !target.HasWritten(entry.second)) {
+			return false;
+		}
+	}
+	return true;
 }
 
 void ExchangeOutput::WakeProducers(std::unique_lock<std::mutex> &guard) {

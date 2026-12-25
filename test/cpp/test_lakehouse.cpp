@@ -18,6 +18,10 @@
 #include "duckdb/common/serializer/binary_deserializer.hpp"
 #include "duckdb/common/serializer/binary_serializer.hpp"
 #include "duckdb/common/serializer/memory_stream.hpp"
+#include "duckdb/common/types/datetime.hpp"
+#include "duckdb/common/types/decimal.hpp"
+#include "duckdb/common/types/hugeint.hpp"
+#include "duckdb/common/types/interval.hpp"
 #include "duckdb/common/types/variant.hpp"
 #include "duckdb/execution/execution_context.hpp"
 #include "duckdb/execution/operator/persistent/physical_copy_to_file.hpp"
@@ -53,6 +57,9 @@
 #include "duckdb/planner/filter/null_filter.hpp"
 #include "duckdb/planner/filter/table_filter_functions.hpp"
 #include "duckdb/function/builtin_function_lookup.hpp"
+#include "duckdb/function/lambda_functions.hpp"
+#include "duckdb/planner/expression/bound_lambda_expression.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/operator/logical_copy_to_file.hpp"
 #include "duckdb/planner/operator/logical_extension_operator.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
@@ -8050,5 +8057,568 @@ TEST_CASE("SnapshotScan default overloads, nested FULL_READ casts, schema evolut
 
 		REQUIRE(GetText(worker_con, "CALL duckskein_stop_worker(5000)") == "true");
 		REQUIRE_FALSE(SortedFilesUnder(target_ok).empty());
+	}
+}
+
+TEST_CASE("SnapshotScan VARIANT/MAP/lambda filter validation, bind-expression UDFs, and per-link EXCHANGE_END delivery "
+          "(DSK-SOURCE-018, DSK-WRITE-021)",
+          "[lakehouse]") {
+	auto make_raw_value = [](const LogicalType &type, const vector<Value> &children) {
+		MemoryStream stream;
+		BinarySerializer ser(stream, SerializationOptions {});
+		ser.Begin();
+		ser.WriteProperty(100, "type", type);
+		ser.WriteProperty(101, "is_null", false);
+		ser.WriteObject(102, "value", [&](Serializer &obj) { obj.WriteProperty(100, "children", children); });
+		ser.End();
+		stream.Rewind();
+		BinaryDeserializer deser(stream);
+		deser.Begin();
+		auto val = Value::Deserialize(deser);
+		deser.End();
+		return val;
+	};
+	auto encode_varint = [](uint32_t v) {
+		string out;
+		while (v >= 0x80u) {
+			out.push_back(static_cast<char>((v & 0x7Fu) | 0x80u));
+			v >>= 7;
+		}
+		out.push_back(static_cast<char>(v));
+		return out;
+	};
+	const auto children_elem_t =
+	    LogicalType::STRUCT({{"keys_index", LogicalType::UINTEGER}, {"values_index", LogicalType::UINTEGER}});
+	const auto values_elem_t =
+	    LogicalType::STRUCT({{"type_id", LogicalType::UTINYINT}, {"byte_offset", LogicalType::UINTEGER}});
+	auto make_variant = [&](vector<Value> keys, vector<Value> children, vector<Value> values, string blob) {
+		return Value::VARIANT({Value::LIST(LogicalType::VARCHAR, std::move(keys)),
+		                       Value::LIST(children_elem_t, std::move(children)),
+		                       Value::LIST(values_elem_t, std::move(values)),
+		                       Value::BLOB(const_data_ptr_cast(blob.data()), blob.size())});
+	};
+	auto v_entry = [](uint8_t type_id, uint32_t offset) {
+		return Value::STRUCT({{"type_id", Value::UTINYINT(type_id)}, {"byte_offset", Value::UINTEGER(offset)}});
+	};
+	auto c_entry = [](Value key_idx, uint32_t val_idx) {
+		return Value::STRUCT({{"keys_index", std::move(key_idx)}, {"values_index", Value::UINTEGER(val_idx)}});
+	};
+
+	SECTION("ValidateVariantValue rejects narrowed DECIMAL width/scale and non-tree DAG graphs") {
+		TestCluster cluster;
+		TestDirectory dir;
+		auto &con = cluster.Coordinator();
+		const auto pq = dir.Path("var_dag_probe.parquet");
+		Run(con, "COPY (SELECT 'x'::VARCHAR AS s) TO '" + pq + "' (FORMAT parquet)");
+
+		auto spec = make_shared_ptr<LakehouseTableSpec>();
+		spec->files = {OpenFileInfo(pq)};
+		spec->mapping = MultiFileColumnMappingMode::BY_NAME;
+		spec->schema = {MultiFileColumnDefinition("s", LogicalType::VARCHAR)};
+		RegisterLakehouseTable(cluster.Instance(0), "lake_var_dag_probe", spec);
+
+		con.context->RunFunctionInTransaction([&]() {
+			Parser parser(*con.context);
+			parser.ParseQuery("SELECT s FROM lake_var_dag_probe()");
+			Planner planner(*con.context);
+			planner.CreatePlan(std::move(parser.statements[0]));
+			auto phys = PhysicalPlanGenerator(*con.context).Plan(std::move(planner.plan));
+			auto &scan = phys->Root().Cast<PhysicalTableScan>();
+			FrozenSnapshotScan frozen;
+			string obstacle;
+			REQUIRE(TryFreezeSnapshotScan(*con.context, scan, frozen, obstacle));
+			scan.function = frozen.function;
+			scan.projection_ids.clear();
+
+			auto expect_const_rejected = [&](const Value &bad_val) {
+				FrozenSnapshotScan bad = frozen;
+				bad.types = {bad_val.type()};
+				bad.columns = {MultiFileColumnDefinition("s", bad_val.type())};
+				bad.reader_bind.schema = bad.columns;
+				bad.entries[0].constant_columns = {{0, bad_val}};
+				auto part_list = make_shared_ptr<SimpleMultiFileList>(vector<OpenFileInfo> {bad.entries[0].file});
+				scan.bind_data = MakeSnapshotBindData(bad, part_list);
+				scan.column_ids = {ColumnIndex(0)};
+				scan.table_filters.reset();
+
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			};
+
+			const auto vt_dec = static_cast<uint8_t>(VariantLogicalType::DECIMAL);
+			const auto vt_arr = static_cast<uint8_t>(VariantLogicalType::ARRAY);
+			const auto vt_true = static_cast<uint8_t>(VariantLogicalType::BOOL_TRUE);
+
+			// VARIANT(DECIMAL) width/scale exceeding uint8_t bounds must not wrap through uint32_t -> uint8_t.
+			expect_const_rejected(
+			    make_variant({}, {}, {v_entry(vt_dec, 0)}, string("\x81\x02\x00", 3) + string(16, '\0')));
+			expect_const_rejected(
+			    make_variant({}, {}, {v_entry(vt_dec, 0)}, string("\x0a\x80\x02", 3) + string(8, '\0')));
+			expect_const_rejected(make_variant({}, {}, {v_entry(vt_dec, 0)}, string("\x27\x00", 2) + string(16, '\0')));
+
+			// Diamond DAG: values[i] = ARRAY[i+1, i+1] (0 <= i < 60), values[60] = BOOL_TRUE (2^60 expansion).
+			{
+				constexpr uint32_t levels = 60;
+				vector<Value> children;
+				vector<Value> values;
+				string blob;
+				for (uint32_t i = 0; i < levels; i++) {
+					const auto off = static_cast<uint32_t>(blob.size());
+					const auto child_start = static_cast<uint32_t>(children.size());
+					blob += encode_varint(2);
+					blob += encode_varint(child_start);
+					children.push_back(c_entry(Value(LogicalType::UINTEGER), i + 1));
+					children.push_back(c_entry(Value(LogicalType::UINTEGER), i + 1));
+					values.push_back(v_entry(vt_arr, off));
+				}
+				values.push_back(v_entry(vt_true, 0));
+				expect_const_rejected(make_variant({}, std::move(children), std::move(values), std::move(blob)));
+			}
+
+			// Reverse-ordered deep DAG: values[0] = ARRAY[70..1], values[i] = ARRAY[i+1] (1 <= i <= 69),
+			// values[70] = BOOL_TRUE. Defeats memoized 3-color DFS depth checks while reaching depth 70.
+			{
+				constexpr uint32_t chain_len = 70;
+				vector<Value> children;
+				vector<Value> values;
+				string blob;
+				const auto root_off = static_cast<uint32_t>(blob.size());
+				blob += encode_varint(chain_len);
+				blob += encode_varint(0);
+				for (uint32_t k = 0; k < chain_len; k++) {
+					children.push_back(c_entry(Value(LogicalType::UINTEGER), chain_len - k));
+				}
+				values.push_back(v_entry(vt_arr, root_off));
+				for (uint32_t i = 1; i < chain_len; i++) {
+					const auto off = static_cast<uint32_t>(blob.size());
+					const auto child_start = static_cast<uint32_t>(children.size());
+					blob += encode_varint(1);
+					blob += encode_varint(child_start);
+					children.push_back(c_entry(Value(LogicalType::UINTEGER), i + 1));
+					values.push_back(v_entry(vt_arr, off));
+				}
+				values.push_back(v_entry(vt_true, 0));
+				expect_const_rejected(make_variant({}, std::move(children), std::move(values), std::move(blob)));
+			}
+
+			// Pure tree exceeding maximum nesting depth (chain of length 66).
+			{
+				constexpr uint32_t chain_len = 66;
+				vector<Value> children;
+				vector<Value> values;
+				string blob;
+				for (uint32_t i = 0; i < chain_len; i++) {
+					const auto off = static_cast<uint32_t>(blob.size());
+					const auto child_start = static_cast<uint32_t>(children.size());
+					blob += encode_varint(1);
+					blob += encode_varint(child_start);
+					children.push_back(c_entry(Value(LogicalType::UINTEGER), i + 1));
+					values.push_back(v_entry(vt_arr, off));
+				}
+				values.push_back(v_entry(vt_true, 0));
+				expect_const_rejected(make_variant({}, std::move(children), std::move(values), std::move(blob)));
+			}
+		});
+	}
+
+	SECTION("ValidateFilterExpression supports valid lambda filters and rejects forged lambda payloads") {
+		TestCluster cluster;
+		TestDirectory dir;
+		auto &con = cluster.Coordinator();
+		const auto pq0 = dir.Path("lambda_list_0.parquet");
+		const auto pq1 = dir.Path("lambda_list_1.parquet");
+		Run(con,
+		    "COPY (SELECT * FROM (VALUES ([1, 2]::INT[]), ([3, 4]::INT[]), ([]::INT[]), (NULL::INT[])) t(l)) TO '" +
+		        pq0 + "' (FORMAT parquet)");
+		Run(con, "COPY (SELECT * FROM (VALUES ([5, 1, 6]::INT[]), ([0, 2]::INT[]), ([10]::INT[])) t(l)) TO '" + pq1 +
+		             "' (FORMAT parquet)");
+
+		auto spec = make_shared_ptr<LakehouseTableSpec>();
+		spec->files = {OpenFileInfo(pq0), OpenFileInfo(pq1)};
+		spec->mapping = MultiFileColumnMappingMode::BY_NAME;
+		spec->schema = {MultiFileColumnDefinition("l", LogicalType::LIST(LogicalType::INTEGER))};
+		RegisterLakehouseTable(cluster.Instance(0), "lake_list", spec);
+
+		// Valid SQL lambda filters (both uncaptured and capturing outer column) distribute cleanly under 'force'.
+		for (const auto &sql : vector<string> {
+		         "SELECT count(*) FROM lake_list() WHERE len(list_filter(l, lambda x: x > 2)) > 0",
+		         "SELECT count(*) FROM lake_list() WHERE len(list_filter(l, lambda x: x > len(l))) > 0",
+		     }) {
+			Run(con, "SET duckskein_execution = 'off'");
+			const auto expected = Rows(*con.Query(sql));
+			REQUIRE(Rows(*cluster.RunDistributed(sql)) == expected);
+		}
+
+		// Wire-bypass probes: malformed constants/types/null bodies inside BoundLambdaExpression and
+		// ListLambdaBindData must be rejected by DecodePlan.
+		Run(con, "SET duckskein_execution = 'off'");
+		con.context->RunFunctionInTransaction([&]() {
+			const auto make_bad_bool_expr = [&]() {
+				const LogicalType bare_enum(LogicalTypeId::ENUM);
+				auto bad_const = make_uniq<BoundConstantExpression>(Value::TYPE(bare_enum));
+				auto cast_expr =
+				    BoundCastExpression::AddCastToType(*con.context, std::move(bad_const), LogicalType::VARCHAR);
+				auto str_const = make_uniq<BoundConstantExpression>(Value("x"));
+				return BoundComparisonExpression::Create(ExpressionType::COMPARE_EQUAL, std::move(cast_expr),
+				                                         std::move(str_const));
+			};
+			auto build_lambda_scan = [&](unique_ptr<PhysicalPlan> &phys_out) -> PhysicalTableScan & {
+				Parser parser(*con.context);
+				parser.ParseQuery("SELECT l FROM lake_list() WHERE len(list_filter(l, lambda x: x > 2)) > 0");
+				Planner planner(*con.context);
+				planner.CreatePlan(std::move(parser.statements[0]));
+				Optimizer optimizer(*planner.binder, *con.context);
+				auto optimized = optimizer.Optimize(std::move(planner.plan));
+				phys_out = PhysicalPlanGenerator(*con.context).Plan(std::move(optimized));
+				std::function<PhysicalTableScan *(PhysicalOperator &)> find_scan =
+				    [&](PhysicalOperator &op) -> PhysicalTableScan * {
+					if (op.type == PhysicalOperatorType::TABLE_SCAN) {
+						return &op.Cast<PhysicalTableScan>();
+					}
+					for (auto &child : op.children) {
+						if (auto *found = find_scan(child.get())) {
+							return found;
+						}
+					}
+					return nullptr;
+				};
+				auto *scan = find_scan(phys_out->Root());
+				REQUIRE(scan != nullptr);
+				FrozenSnapshotScan frozen;
+				string obstacle;
+				REQUIRE(TryFreezeSnapshotScan(*con.context, *scan, frozen, obstacle));
+				scan->function = frozen.function;
+				auto part_list = make_shared_ptr<SimpleMultiFileList>(vector<OpenFileInfo> {frozen.entries[0].file});
+				scan->bind_data = MakeSnapshotBindData(frozen, part_list);
+				REQUIRE(scan->table_filters != nullptr);
+				return *scan;
+			};
+			auto find_list_filter = [](PhysicalTableScan &scan) -> BoundFunctionExpression * {
+				BoundFunctionExpression *found = nullptr;
+				for (auto &entry : *scan.table_filters) {
+					auto &ef = entry.Filter().Cast<ExpressionFilter>();
+					ExpressionIterator::EnumerateExpression(ef.expr, [&](Expression &node) {
+						if (!found && node.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+							auto &fn = node.Cast<BoundFunctionExpression>();
+							if (fn.Function().HasBindLambdaCallback() && fn.BindInfo()) {
+								found = &fn;
+							}
+						}
+					});
+				}
+				return found;
+			};
+
+			// (a) Both BoundLambdaExpression::lambda_expr and ListLambdaBindData::lambda_expr contain bad TYPE(ENUM).
+			{
+				unique_ptr<PhysicalPlan> phys;
+				auto &scan = build_lambda_scan(phys);
+				auto *fn = find_list_filter(scan);
+				REQUIRE(fn != nullptr);
+				auto &lambda = fn->GetChildrenMutable()[1]->Cast<BoundLambdaExpression>();
+				lambda.LambdaExprMutable() = make_bad_bool_expr();
+				fn->BindInfoMutable()->Cast<ListLambdaBindData>().lambda_expr = make_bad_bool_expr();
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+			// (b) Only ListLambdaBindData::lambda_expr contains bad TYPE(ENUM) while BoundLambdaExpression is benign.
+			{
+				unique_ptr<PhysicalPlan> phys;
+				auto &scan = build_lambda_scan(phys);
+				auto *fn = find_list_filter(scan);
+				REQUIRE(fn != nullptr);
+				fn->BindInfoMutable()->Cast<ListLambdaBindData>().lambda_expr = make_bad_bool_expr();
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+			// (c) Only BoundLambdaExpression::lambda_expr contains bad TYPE(ENUM) while ListLambdaBindData is benign.
+			{
+				unique_ptr<PhysicalPlan> phys;
+				auto &scan = build_lambda_scan(phys);
+				auto *fn = find_list_filter(scan);
+				REQUIRE(fn != nullptr);
+				auto &lambda = fn->GetChildrenMutable()[1]->Cast<BoundLambdaExpression>();
+				lambda.LambdaExprMutable() = make_bad_bool_expr();
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+			// (d) BoundLambdaExpression with null lambda_expr.
+			{
+				unique_ptr<PhysicalPlan> phys;
+				auto &scan = build_lambda_scan(phys);
+				auto *fn = find_list_filter(scan);
+				REQUIRE(fn != nullptr);
+				auto &lambda = fn->GetChildrenMutable()[1]->Cast<BoundLambdaExpression>();
+				lambda.LambdaExprMutable().reset();
+				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(scan), SerializationException);
+			}
+			// (e) BoundLambdaExpression with non-LAMBDA return type.
+			{
+				unique_ptr<PhysicalPlan> phys;
+				auto &scan = build_lambda_scan(phys);
+				auto *fn = find_list_filter(scan);
+				REQUIRE(fn != nullptr);
+				auto &lambda = fn->GetChildrenMutable()[1]->Cast<BoundLambdaExpression>();
+				lambda.SetReturnType(LogicalType::INTEGER);
+				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(scan), SerializationException);
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+			// (f) BoundLambdaExpression with null capture or out-of-bounds capture ref.
+			{
+				unique_ptr<PhysicalPlan> phys;
+				auto &scan = build_lambda_scan(phys);
+				auto *fn = find_list_filter(scan);
+				REQUIRE(fn != nullptr);
+				auto &lambda = fn->GetChildrenMutable()[1]->Cast<BoundLambdaExpression>();
+				lambda.CapturesMutable().push_back(nullptr);
+				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(scan), SerializationException);
+			}
+			{
+				unique_ptr<PhysicalPlan> phys;
+				auto &scan = build_lambda_scan(phys);
+				auto *fn = find_list_filter(scan);
+				REQUIRE(fn != nullptr);
+				auto &lambda = fn->GetChildrenMutable()[1]->Cast<BoundLambdaExpression>();
+				lambda.CapturesMutable().push_back(make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 99));
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+		});
+	}
+
+	SECTION("ValidateVariantValue and ValidateSnapshotValue enforce VARIANT domain invariants and MAP non-null keys") {
+		TestCluster cluster;
+		TestDirectory dir;
+		auto &con = cluster.Coordinator();
+		const auto pq = dir.Path("domain_probe.parquet");
+		Run(con, "COPY (SELECT 'x'::VARCHAR AS s) TO '" + pq + "' (FORMAT parquet)");
+
+		auto spec = make_shared_ptr<LakehouseTableSpec>();
+		spec->files = {OpenFileInfo(pq)};
+		spec->mapping = MultiFileColumnMappingMode::BY_NAME;
+		spec->schema = {MultiFileColumnDefinition("s", LogicalType::VARCHAR)};
+		RegisterLakehouseTable(cluster.Instance(0), "lake_domain_probe", spec);
+
+		auto good_var_res =
+		    Run(con, "SELECT {'bit': '1010'::BIT, 'bit0': '10101010'::BIT, 'bn0': 0::BIGNUM, "
+		             "'bn_pos': 123456789012345678901234567890::BIGNUM, "
+		             "'bn_neg': (-123456789012345678901234567890)::BIGNUM, 'bn_m1': (-1)::BIGNUM, "
+		             "'t': TIME '12:34:56.789', 'tns': TIME_NS '12:34:56.123456789', "
+		             "'ttz': TIMETZ '12:34:56+02:00', 'd4': (-99.99)::DECIMAL(4,2), 'd9': 1234567.89::DECIMAL(9,2), "
+		             "'d18': 1234567890123456.78::DECIMAL(18,2), 'd30': 12345678901234567890.12::DECIMAL(30,2), "
+		             "'s': 'valid utf-8'}::VARIANT");
+		const auto valid_domain_variant = good_var_res->Collection().GetValue(0, 0);
+
+		con.context->RunFunctionInTransaction([&]() {
+			Parser parser(*con.context);
+			parser.ParseQuery("SELECT s FROM lake_domain_probe()");
+			Planner planner(*con.context);
+			planner.CreatePlan(std::move(parser.statements[0]));
+			auto phys = PhysicalPlanGenerator(*con.context).Plan(std::move(planner.plan));
+			auto &scan = phys->Root().Cast<PhysicalTableScan>();
+			FrozenSnapshotScan frozen;
+			string obstacle;
+			REQUIRE(TryFreezeSnapshotScan(*con.context, scan, frozen, obstacle));
+			scan.function = frozen.function;
+			scan.projection_ids.clear();
+
+			auto expect_const_rejected = [&](const Value &bad_val) {
+				FrozenSnapshotScan bad = frozen;
+				bad.types = {bad_val.type()};
+				bad.columns = {MultiFileColumnDefinition("s", bad_val.type())};
+				bad.reader_bind.schema = bad.columns;
+				bad.entries[0].constant_columns = {{0, bad_val}};
+				auto part_list = make_shared_ptr<SimpleMultiFileList>(vector<OpenFileInfo> {bad.entries[0].file});
+				scan.bind_data = MakeSnapshotBindData(bad, part_list);
+				scan.column_ids = {ColumnIndex(0)};
+				scan.table_filters.reset();
+
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			};
+			auto expect_const_accepted = [&](const Value &good_val) {
+				FrozenSnapshotScan ok = frozen;
+				ok.types = {good_val.type()};
+				ok.columns = {MultiFileColumnDefinition("s", good_val.type())};
+				ok.reader_bind.schema = ok.columns;
+				ok.entries[0].constant_columns = {{0, good_val}};
+				auto part_list = make_shared_ptr<SimpleMultiFileList>(vector<OpenFileInfo> {ok.entries[0].file});
+				scan.bind_data = MakeSnapshotBindData(ok, part_list);
+				scan.column_ids = {ColumnIndex(0)};
+				scan.table_filters.reset();
+
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_NOTHROW(DecodePlan(*con.context, encoded, restored));
+			};
+			auto pack_bytes = [](const auto &pod) {
+				string s(sizeof(pod), '\0');
+				memcpy(&s[0], &pod, sizeof(pod));
+				return s;
+			};
+
+			const auto vt_bit = static_cast<uint8_t>(VariantLogicalType::BITSTRING);
+			const auto vt_bn = static_cast<uint8_t>(VariantLogicalType::BIGNUM);
+			const auto vt_str = static_cast<uint8_t>(VariantLogicalType::VARCHAR);
+			const auto vt_time = static_cast<uint8_t>(VariantLogicalType::TIME_MICROS);
+			const auto vt_time_ns = static_cast<uint8_t>(VariantLogicalType::TIME_NANOS);
+			const auto vt_time_tz = static_cast<uint8_t>(VariantLogicalType::TIME_MICROS_TZ);
+			const auto vt_dec = static_cast<uint8_t>(VariantLogicalType::DECIMAL);
+
+			// Malformed VARIANT(BITSTRING): len=0, len=1, padding=9, padding=3 with unset high padding bits.
+			expect_const_rejected(make_variant({}, {}, {v_entry(vt_bit, 0)}, string("\x00", 1)));
+			expect_const_rejected(make_variant({}, {}, {v_entry(vt_bit, 0)}, string("\x01\x00", 2)));
+			expect_const_rejected(make_variant({}, {}, {v_entry(vt_bit, 0)}, string("\x02\x09\xFF", 3)));
+			expect_const_rejected(make_variant({}, {}, {v_entry(vt_bit, 0)}, string("\x02\x03\x00", 3)));
+
+			// Malformed VARIANT(BIGNUM): len=2, mismatched positive/negative headers, -0, redundant top byte.
+			expect_const_rejected(make_variant({}, {}, {v_entry(vt_bn, 0)}, string("\x02\x80\x01", 3)));
+			expect_const_rejected(make_variant({}, {}, {v_entry(vt_bn, 0)}, string("\x04\x80\x00\x02\x01", 5)));
+			expect_const_rejected(make_variant({}, {}, {v_entry(vt_bn, 0)}, string("\x04\x7F\xFF\xFD\xFE", 5)));
+			expect_const_rejected(make_variant({}, {}, {v_entry(vt_bn, 0)}, string("\x04\x7F\xFF\xFE\xFF", 5)));
+			expect_const_rejected(make_variant({}, {}, {v_entry(vt_bn, 0)}, string("\x05\x80\x00\x02\x00\x01", 6)));
+			expect_const_rejected(make_variant({}, {}, {v_entry(vt_bn, 0)}, string("\x05\x7F\xFF\xFD\xFF\xFE", 6)));
+
+			// Invalid UTF-8 in VARIANT(VARCHAR).
+			expect_const_rejected(make_variant({}, {}, {v_entry(vt_str, 0)}, string("\x02\xFF\xFE", 3)));
+
+			// Out-of-range VARIANT(TIME_MICROS / TIME_NANOS / TIME_MICROS_TZ).
+			expect_const_rejected(make_variant({}, {}, {v_entry(vt_time, 0)}, pack_bytes(dtime_t(-1))));
+			expect_const_rejected(
+			    make_variant({}, {}, {v_entry(vt_time, 0)}, pack_bytes(dtime_t(Interval::MICROS_PER_DAY + 1))));
+			expect_const_rejected(make_variant({}, {}, {v_entry(vt_time_ns, 0)}, pack_bytes(dtime_ns_t(-1))));
+			expect_const_rejected(
+			    make_variant({}, {}, {v_entry(vt_time_ns, 0)}, pack_bytes(dtime_ns_t(Interval::NANOS_PER_DAY + 1))));
+			expect_const_rejected(make_variant({}, {}, {v_entry(vt_time_tz, 0)},
+			                                   pack_bytes(dtime_tz_t(dtime_t(Interval::MICROS_PER_DAY + 1), 0))));
+			{
+				const uint64_t bad_offset_bits =
+				    dtime_tz_t::encode_micros(uint64_t(0)) |
+				    static_cast<uint64_t>(dtime_tz_t::MAX_OFFSET - (dtime_tz_t::MIN_OFFSET - 1));
+				expect_const_rejected(
+				    make_variant({}, {}, {v_entry(vt_time_tz, 0)}, pack_bytes(dtime_tz_t(bad_offset_bits))));
+			}
+
+			// Out-of-range VARIANT(DECIMAL) magnitudes across all 4 physical widths.
+			expect_const_rejected(
+			    make_variant({}, {}, {v_entry(vt_dec, 0)}, string("\x02\x00", 2) + pack_bytes(int16_t(100))));
+			expect_const_rejected(
+			    make_variant({}, {}, {v_entry(vt_dec, 0)}, string("\x02\x00", 2) + pack_bytes(int16_t(-100))));
+			expect_const_rejected(
+			    make_variant({}, {}, {v_entry(vt_dec, 0)}, string("\x05\x00", 2) + pack_bytes(int32_t(100000))));
+			expect_const_rejected(
+			    make_variant({}, {}, {v_entry(vt_dec, 0)}, string("\x0a\x00", 2) + pack_bytes(int64_t(10000000000LL))));
+			expect_const_rejected(make_variant({}, {}, {v_entry(vt_dec, 0)},
+			                                   string("\x14\x00", 2) + pack_bytes(Hugeint::POWERS_OF_TEN[20])));
+
+			// Malformed MAP values: NULL entry and NULL key (both pass DuckDB Value::Deserialize and must be caught
+			// by ValidateSnapshotValue).
+			const auto map_t = LogicalType::MAP(LogicalType::VARCHAR, LogicalType::INTEGER);
+			const auto entry_t = ListType::GetChildType(map_t);
+			expect_const_rejected(make_raw_value(map_t, {Value(entry_t)}));
+			expect_const_rejected(make_raw_value(
+			    map_t, {Value::STRUCT({{"key", Value(LogicalType::VARCHAR)}, {"value", Value::INTEGER(1)}})}));
+
+			// Positive controls: valid VARIANT domain values and valid MAP values (including NULL map value).
+			expect_const_accepted(valid_domain_variant);
+			expect_const_accepted(Value(map_t));
+			expect_const_accepted(
+			    Value::MAP(LogicalType::VARCHAR, LogicalType::INTEGER, {Value("k")}, {Value::INTEGER(7)}));
+			expect_const_accepted(
+			    Value::MAP(LogicalType::VARCHAR, LogicalType::INTEGER, {Value("k")}, {Value(LogicalType::INTEGER)}));
+		});
+	}
+
+	SECTION("Coordinator-only bind_expression UDF with extra info falls back cleanly to Coordinator") {
+		TestCluster cluster;
+		TestDirectory dir;
+		auto &con = cluster.Coordinator();
+		const auto pq0 = dir.Path("bind_expr_extra_0.parquet");
+		const auto pq1 = dir.Path("bind_expr_extra_1.parquet");
+		Run(con, "COPY (SELECT range::BIGINT AS id FROM range(0, 5)) TO '" + pq0 + "' (FORMAT parquet)");
+		Run(con, "COPY (SELECT range::BIGINT AS id FROM range(5, 10)) TO '" + pq1 + "' (FORMAT parquet)");
+
+		struct BindExprExtraInfo : public ScalarFunctionInfo {};
+		ScalarFunction bind_expr_fn("coord_bind_expr_extra", {LogicalType::INTEGER}, LogicalType::INTEGER, nullptr);
+		bind_expr_fn.SetBindExpressionCallback([](FunctionBindExpressionInput &) -> unique_ptr<Expression> {
+			return make_uniq<BoundConstantExpression>(Value::INTEGER(42));
+		});
+		bind_expr_fn.SetExtraFunctionInfo<BindExprExtraInfo>();
+		CreateScalarFunctionInfo fn_info(std::move(bind_expr_fn));
+		con.context->RegisterFunction(fn_info);
+
+		auto exprs = Parser(*con.context).ParseExpressionList("coord_bind_expr_extra(1)");
+		REQUIRE(exprs.size() == 1);
+		MultiFileColumnDefinition col_val("val", LogicalType::INTEGER);
+		col_val.default_expression = std::move(exprs[0]);
+
+		auto spec = make_shared_ptr<LakehouseTableSpec>();
+		spec->files = {OpenFileInfo(pq0), OpenFileInfo(pq1)};
+		spec->mapping = MultiFileColumnMappingMode::BY_NAME;
+		spec->schema = {MultiFileColumnDefinition("id", LogicalType::BIGINT), std::move(col_val)};
+		RegisterLakehouseTable(cluster.Instance(0), "lake_bind_expr_extra", spec);
+
+		REQUIRE_THAT(cluster.FailDistributed("SELECT min(val) FROM lake_bind_expr_extra()"),
+		             Catch::Matchers::Contains("UNSUPPORTED_STATEMENT"));
+		Run(con, "SET duckskein_execution = 'on'");
+		REQUIRE(GetText(con, "SELECT min(val) FROM lake_bind_expr_extra()") == "42");
+	}
+
+	SECTION("ExchangeOutput tracks EXCHANGE_END delivery sequence per remote Link") {
+		auto &alloc = Allocator::DefaultAllocator();
+		auto peer_link = make_shared_ptr<Link>(alloc);
+		auto coord_link = make_shared_ptr<Link>(alloc);
+
+		// Advance peer_link sequence to 10 so its EXCHANGE_END receives seq = 11 while coord_link receives seq = 1.
+		for (idx_t i = 0; i < 10; i++) {
+			REQUIRE(peer_link->Send(MessageType::EXCHANGE_CREDIT) == i + 1);
+		}
+
+		vector<ExchangeOutput::Consumer> consumers;
+		ExchangeOutput::Consumer c_peer;
+		c_peer.link = peer_link;
+		consumers.push_back(std::move(c_peer));
+		ExchangeOutput::Consumer c_coord;
+		c_coord.link = coord_link;
+		consumers.push_back(std::move(c_coord));
+
+		ExchangeOutput output(7, std::move(consumers), 1024 * 1024, alloc);
+		REQUIRE_FALSE(output.HasWrittenEndTo(*coord_link));
+		REQUIRE_FALSE(output.HasWrittenEndTo(*peer_link));
+		output.Finish();
+		REQUIRE(output.HasFinished());
+
+		TcpListener listener(Endpoint::Parse("127.0.0.1:0"), TransportSettings());
+		auto client = TcpStream::Connect(listener.BoundEndpoint(), TransportSettings());
+		auto server = listener.Accept();
+		REQUIRE(server != nullptr);
+
+		std::thread runner([&]() {
+			try {
+				coord_link->Run(std::move(client), [](MessageType, AllocatedData) {});
+			} catch (const std::exception &) {
+			}
+		});
+		Frame received;
+		REQUIRE(server->ReadFrame(alloc, received, Link::DEFAULT_TIMEOUT_MS));
+		REQUIRE(static_cast<MessageType>(received.type) == MessageType::EXCHANGE_END);
+		coord_link->Flush();
+		coord_link->CloseAndWait();
+		server->Close();
+		runner.join();
+
+		// coord_link wrote its own EXCHANGE_END (seq = 1) while peer_link (seq = 11) remains unflushed.
+		REQUIRE(output.HasWrittenEndTo(*coord_link));
+		REQUIRE_FALSE(output.HasWrittenEndTo(*peer_link));
+		Link unrelated_link(alloc);
+		REQUIRE(output.HasWrittenEndTo(unrelated_link));
 	}
 }

@@ -255,11 +255,10 @@ void WorkerQuery::ServeCoordinator(unique_ptr<TcpStream> connection) {
 	bool incomplete_copy = false;
 	if (!received_stop_query) {
 		std::lock_guard<std::mutex> guard(lock);
-		incomplete_copy =
-		    !copy_reports.empty() &&
-		    std::any_of(copy_reports.begin(), copy_reports.end(), [&](const shared_ptr<ExchangeOutput> &report) {
-			    return !report->HasFinished() || (report->EndSeq() != 0 && !link.HasWritten(report->EndSeq()));
-		    });
+		incomplete_copy = !copy_reports.empty() && std::any_of(copy_reports.begin(), copy_reports.end(),
+		                                                       [&](const shared_ptr<ExchangeOutput> &report) {
+			                                                       return !report->HasWrittenEndTo(link);
+		                                                       });
 	}
 	if (incomplete_copy) {
 		DiscardFiles();
