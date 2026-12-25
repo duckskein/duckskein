@@ -58,7 +58,7 @@ index 18ec4822bcf..058fac5307c 100644
  	}
  	// The current reader has rowgroups left to be scanned
 diff --git a/extension/parquet/read_single_parquet_file.cpp b/extension/parquet/read_single_parquet_file.cpp
-index 0651ed955fe..1c471ecfc2c 100644
+index 8a6ccb35db0..76198d3424e 100644
 --- a/extension/parquet/read_single_parquet_file.cpp
 +++ b/extension/parquet/read_single_parquet_file.cpp
 @@ -253,7 +253,18 @@ static unique_ptr<GlobalTableFunctionState> ReadSingleParquetFileInitGlobal(Clie
@@ -81,7 +81,7 @@ index 0651ed955fe..1c471ecfc2c 100644
  	return std::move(result);
  }
  
-@@ -614,6 +625,7 @@ TableFunctionMultiFileSettings ParquetScanFunction::GetMultiFileSettings() {
+@@ -616,6 +627,7 @@ TableFunctionMultiFileSettings ParquetScanFunction::GetMultiFileSettings() {
  	// the order the filters are best applied in is learned while reading, and carries over to the next file
  	settings.reuses_local_state = true;
  	settings.reports_bytes_scanned = true;

@@ -64,7 +64,7 @@ index 6395e504c2c..a9780e7a4b2 100644
  	return std::move(data);
  }
 diff --git a/extension/parquet/read_single_parquet_file.cpp b/extension/parquet/read_single_parquet_file.cpp
-index a476ef70a35..0651ed955fe 100644
+index a476ef70a35..8a6ccb35db0 100644
 --- a/extension/parquet/read_single_parquet_file.cpp
 +++ b/extension/parquet/read_single_parquet_file.cpp
 @@ -1,5 +1,7 @@
@@ -95,7 +95,7 @@ index a476ef70a35..0651ed955fe 100644
  	if (IsVirtualColumn(column_index)) {
  		return ParquetReader::ReadVirtualColumnStatistics(context, parquet_data.options, parquet_data.metadata,
  		                                                  column_index);
-@@ -458,6 +464,39 @@ static vector<PartitionStatistics> ReadSingleParquetFilePartitionStats(ClientCon
+@@ -458,6 +464,41 @@ static vector<PartitionStatistics> ReadSingleParquetFilePartitionStats(ClientCon
  	return result;
  }
  
@@ -124,7 +124,9 @@ index a476ef70a35..0651ed955fe 100644
 +	result->projection_expressions = deserializer.ReadProperty<unordered_map<idx_t, ParquetReaderProjectionExpression>>(
 +	    106, "projection_expressions");
 +	for (const auto &entry : result->projection_expressions) {
-+		if (entry.first >= result->columns.size() || entry.second.return_type != LogicalType::BIGINT) {
++		if (entry.first >= result->columns.size() ||
++		    entry.second.type != ParquetReaderProjectionExpressionType::BYTE_LENGTH ||
++		    entry.second.return_type != LogicalType::BIGINT) {
 +			throw SerializationException("Physical plan codec: invalid Parquet projection expression");
 +		}
 +	}
@@ -135,7 +137,7 @@ index a476ef70a35..0651ed955fe 100644
  bool ParquetScanFunction::ProjectionExpressionPushdown(ClientContext &context,
                                                         const TableFunctionProjectionExpressionInput &input) {
  	if (input.expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
-@@ -474,7 +513,8 @@ bool ParquetScanFunction::ProjectionExpressionPushdown(ClientContext &context,
+@@ -474,7 +515,8 @@ bool ParquetScanFunction::ProjectionExpressionPushdown(ClientContext &context,
  	}
  	// Don't do pushdown with multiple files - the metadata of all but the first file is not available upfront, and
  	// the files may have their columns in a different order
@@ -145,7 +147,7 @@ index a476ef70a35..0651ed955fe 100644
  		return false;
  	}
  	const auto &column_id = input.get.GetColumnIds()[input.column_index];
-@@ -529,6 +569,7 @@ bool ParquetScanFunction::ProjectionExpressionPushdown(ClientContext &context,
+@@ -529,6 +571,7 @@ bool ParquetScanFunction::ProjectionExpressionPushdown(ClientContext &context,
  		reader.columns[idx].type = type;
  	}
  	auto &data = bind_data.bind_data->Cast<TableFunctionMultiFileData>();
@@ -153,7 +155,7 @@ index a476ef70a35..0651ed955fe 100644
  	if (idx < data.options.expected_types.size()) {
  		data.options.expected_types[idx] = type;
  	}
-@@ -573,6 +614,8 @@ TableFunctionMultiFileSettings ParquetScanFunction::GetMultiFileSettings() {
+@@ -573,6 +616,8 @@ TableFunctionMultiFileSettings ParquetScanFunction::GetMultiFileSettings() {
  	// the order the filters are best applied in is learned while reading, and carries over to the next file
  	settings.reuses_local_state = true;
  	settings.reports_bytes_scanned = true;
@@ -720,10 +722,10 @@ index 26426f4edd9..baf9e186033 100644
                                       JoinType join_type, idx_t estimated_cardinality,
 diff --git a/src/execution/physical_plan_codec.cpp b/src/execution/physical_plan_codec.cpp
 new file mode 100644
-index 00000000000..1caff96561f
+index 00000000000..f37b758ba31
 --- /dev/null
 +++ b/src/execution/physical_plan_codec.cpp
-@@ -0,0 +1,1413 @@
+@@ -0,0 +1,1435 @@
 +#include "duckdb/execution/physical_plan_codec.hpp"
 +
 +#include "duckdb/catalog/catalog_entry/copy_function_catalog_entry.hpp"
@@ -770,6 +772,7 @@ index 00000000000..1caff96561f
 +#include "duckdb/optimizer/runtime_filter_cast.hpp"
 +#include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 +#include "duckdb/planner/expression/bound_reference_expression.hpp"
++#include "duckdb/planner/filter/expression_filter.hpp"
 +#include "duckdb/planner/filter/table_filter_functions.hpp"
 +#include "duckdb/planner/table_filter_set.hpp"
 +
@@ -994,15 +997,28 @@ index 00000000000..1caff96561f
 +			auto index = object.ReadProperty<ProjectionIndex>(100, "index");
 +			unique_ptr<TableFilter> filter;
 +			object.ReadObject(101, "filter", [&](Deserializer &entry) { filter = TableFilter::Deserialize(entry); });
-+			if (!filter || filter->filter_type != TableFilterType::EXPRESSION_FILTER) {
++			if (!index.IsValid() || !filter || filter->filter_type != TableFilterType::EXPRESSION_FILTER) {
 +				throw SerializationException("Physical plan codec: invalid table filter");
++			}
++			const auto &expr_filter = filter->Cast<ExpressionFilter>();
++			if (!expr_filter.expr || !expr_filter.column_indexes.empty()) {
++				throw SerializationException("Physical plan codec: invalid column table filter");
 +			}
 +			result->PushFilter(index, std::move(filter));
 +		});
 +	});
 +	for (auto &filter : deserializer.ReadProperty<vector<unique_ptr<TableFilter>>>(101, "multi_column_filters")) {
-+		if (!filter) {
-+			throw SerializationException("Physical plan codec: missing table filter");
++		if (!filter || filter->filter_type != TableFilterType::EXPRESSION_FILTER) {
++			throw SerializationException("Physical plan codec: invalid multi-column table filter");
++		}
++		const auto &expr_filter = filter->Cast<ExpressionFilter>();
++		if (!expr_filter.expr || expr_filter.column_indexes.size() < 2) {
++			throw SerializationException("Physical plan codec: invalid multi-column table filter");
++		}
++		for (const auto &col_index : expr_filter.column_indexes) {
++			if (!col_index.IsValid()) {
++				throw SerializationException("Physical plan codec: invalid multi-column filter column index");
++			}
 +		}
 +		result->PushMultiColumnFilter(std::move(filter));
 +	}
@@ -1095,7 +1111,8 @@ index 00000000000..1caff96561f
 +	auto dynamic_filters = DeserializeDynamicFilters(deserializer, 210, "dynamic_filters", state);
 +	for (const auto &column_id : column_ids) {
 +		if (!column_id.IsVirtualColumn() &&
-+		    (column_id.GetPrimaryIndex() >= names.size() || column_id.GetPrimaryIndex() >= returned_types.size())) {
++		    (!column_id.HasPrimaryIndex() || column_id.GetPrimaryIndex() >= names.size() ||
++		     column_id.GetPrimaryIndex() >= returned_types.size())) {
 +			throw SerializationException("Physical plan codec: table scan column index is out of range");
 +		}
 +	}
@@ -1108,6 +1125,13 @@ index 00000000000..1caff96561f
 +		for (const auto &entry : *table_filters) {
 +			if (entry.GetIndex().GetIndex() >= column_ids.size()) {
 +				throw SerializationException("Physical plan codec: table scan filter index is out of range");
++			}
++		}
++		for (const auto &filter : table_filters->GetMultiColumnFilters()) {
++			for (const auto &col_index : filter->Cast<ExpressionFilter>().column_indexes) {
++				if (col_index.GetIndex() >= column_ids.size()) {
++					throw SerializationException("Physical plan codec: multi-column scan filter index is out of range");
++				}
 +			}
 +		}
 +	}
@@ -1513,7 +1537,7 @@ index 00000000000..1caff96561f
 +		CheckGroupIndexes(grouping_set, groups.size());
 +	}
 +	for (auto &grouping_function : grouping_functions) {
-+		if (grouping_function.size() >= sizeof(int64_t) * 8 - 1) {
++		if (grouping_function.size() >= sizeof(int64_t) * 8) {
 +			throw SerializationException("Physical plan codec: grouping function has too many columns");
 +		}
 +		CheckGroupIndexes(grouping_function, groups.size());
@@ -3508,10 +3532,10 @@ index 777a56fe732..471ad0e93c3 100644
      test_appender_api.cpp
 diff --git a/test/api/test_physical_plan_codec.cpp b/test/api/test_physical_plan_codec.cpp
 new file mode 100644
-index 00000000000..b141d776175
+index 00000000000..812c560651f
 --- /dev/null
 +++ b/test/api/test_physical_plan_codec.cpp
-@@ -0,0 +1,1079 @@
+@@ -0,0 +1,1105 @@
 +#include "catch.hpp"
 +#include "test_helpers.hpp"
 +
@@ -4490,6 +4514,8 @@ index 00000000000..b141d776175
 +		const auto saved_cols = scan.column_ids;
 +		scan.column_ids[0] = ColumnIndex(9999);
 +		REQUIRE_THROWS_AS(Decode(*con.context, Encode(*con.context, scan_plan->Root())), SerializationException);
++		scan.column_ids[0] = ColumnIndex("field");
++		REQUIRE_THROWS_AS(Decode(*con.context, Encode(*con.context, scan_plan->Root())), SerializationException);
 +		scan.column_ids = saved_cols;
 +
 +		REQUIRE(scan.table_filters != nullptr);
@@ -4498,6 +4524,16 @@ index 00000000000..b141d776175
 +		scan.table_filters->PushFilter(
 +		    ProjectionIndex(9999),
 +		    make_uniq<ExpressionFilter>(make_uniq<BoundConstantExpression>(Value::BOOLEAN(true))));
++		REQUIRE_THROWS_AS(Decode(*con.context, Encode(*con.context, scan_plan->Root())), SerializationException);
++		// Null ExpressionFilter::expr in column_filters must be rejected.
++		scan.table_filters = make_uniq<TableFilterSet>();
++		scan.table_filters->PushFilter(ProjectionIndex(0), make_uniq<ExpressionFilter>(nullptr));
++		REQUIRE_THROWS_AS(Decode(*con.context, Encode(*con.context, scan_plan->Root())), SerializationException);
++		// Out-of-range multi_column_filters index must be rejected.
++		scan.table_filters = make_uniq<TableFilterSet>();
++		scan.table_filters->PushMultiColumnFilter(
++		    make_uniq<ExpressionFilter>(make_uniq<BoundConstantExpression>(Value::BOOLEAN(true)),
++		                                vector<ProjectionIndex> {ProjectionIndex(0), ProjectionIndex(9999)}));
 +		REQUIRE_THROWS_AS(Decode(*con.context, Encode(*con.context, scan_plan->Root())), SerializationException);
 +		scan.table_filters = std::move(saved_filters);
 +		REQUIRE_NOTHROW(Decode(*con.context, Encode(*con.context, scan_plan->Root())));
@@ -4529,6 +4565,20 @@ index 00000000000..b141d776175
 +		REQUIRE_THROWS_AS(Decode(*con.context, Encode(*con.context, win_plan->Root())), SerializationException);
 +		wins[0].get().select_list = std::move(saved_win);
 +	});
++
++	// Valid 63-argument GROUPING(...) must survive physical plan codec round-trip (only >= 64 is invalid).
++	REQUIRE_NO_FAIL(con.Query("SET debug_verify_physical_plan_codec = true"));
++	string args;
++	for (idx_t i = 0; i < 63; i++) {
++		if (i > 0) {
++			args += ", ";
++		}
++		args += "a";
++	}
++	auto grouping63 =
++	    con.Query("SELECT GROUPING(" + args + ") AS g FROM range(1) r(a) GROUP BY GROUPING SETS ((a), ()) ORDER BY g");
++	REQUIRE_NO_FAIL(*grouping63);
++	REQUIRE(CHECK_COLUMN(grouping63, 0, {0, NumericLimits<int64_t>::Maximum()}));
 +}
 +
 +TEST_CASE("Test that single-file and pruned Hive Parquet strlen pushdown survives path canonicalization",
