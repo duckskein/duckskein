@@ -689,10 +689,10 @@ index 26426f4edd9..baf9e186033 100644
                                       JoinType join_type, idx_t estimated_cardinality,
 diff --git a/src/execution/physical_plan_codec.cpp b/src/execution/physical_plan_codec.cpp
 new file mode 100644
-index 00000000000..4ce4595b374
+index 00000000000..4ffb31733c9
 --- /dev/null
 +++ b/src/execution/physical_plan_codec.cpp
-@@ -0,0 +1,1312 @@
+@@ -0,0 +1,1342 @@
 +#include "duckdb/execution/physical_plan_codec.hpp"
 +
 +#include "duckdb/catalog/catalog_entry/copy_function_catalog_entry.hpp"
@@ -1502,6 +1502,12 @@ index 00000000000..4ce4595b374
 +			                        window.select_list[i]->Cast<BoundWindowExpression>().PartitionsStats());
 +		});
 +	});
++	serializer.WriteList(203, "expr_stats", window.select_list.size(), [&](Serializer::List &list, idx_t i) {
++		list.WriteObject([&](Serializer &object) {
++			SerializeStatisticsList(object, 100, "stats",
++			                        window.select_list[i]->Cast<BoundWindowExpression>().ExprStats());
++		});
++	});
 +}
 +
 +PhysicalOperator &DeserializeWindow(Deserializer &deserializer, OperatorFields &op, PhysicalPlan &plan) {
@@ -1521,6 +1527,30 @@ index 00000000000..4ce4595b374
 +		if (!window.PartitionsStats().empty() && window.PartitionsStats().size() < window.Partitions().size()) {
 +			throw SerializationException("Physical plan codec: statistics of %llu of %llu partition keys",
 +			                             window.PartitionsStats().size(), window.Partitions().size());
++		}
++	});
++	deserializer.ReadList(203, "expr_stats", [&](Deserializer::List &list, idx_t i) {
++		if (i >= select_list.size()) {
++			throw SerializationException("Physical plan codec: window %llu does not exist", i);
++		}
++		auto &window = select_list[i]->Cast<BoundWindowExpression>();
++		list.ReadObject(
++		    [&](Deserializer &object) { window.ExprStatsMutable() = DeserializeStatisticsList(object, 100, "stats"); });
++		// Frame endpoint statistics always come in (start, end) pairs when propagated.
++		if (!window.ExprStats().empty() && window.ExprStats().size() < 2) {
++			throw SerializationException("Physical plan codec: window %llu has %llu frame statistics", i,
++			                             window.ExprStats().size());
++		}
++		if (!window.ExprStats().empty()) {
++			const optional_ptr<const Expression> endpoints[2] = {window.StartExpr().get(), window.EndExpr().get()};
++			for (idx_t idx = 0; idx < 2; idx++) {
++				auto &stat = window.ExprStats()[idx];
++				if (stat && (!endpoints[idx] ||
++				             stat->GetType().InternalType() != endpoints[idx]->GetReturnType().InternalType())) {
++					throw SerializationException("Physical plan codec: window %llu frame statistic %llu does not match",
++					                             i, idx);
++				}
++			}
 +		}
 +	});
 +	auto &window = plan.Make<PhysicalWindow>(std::move(op.types), std::move(select_list), op.estimated_cardinality,
@@ -3376,10 +3406,10 @@ index 777a56fe732..471ad0e93c3 100644
      test_appender_api.cpp
 diff --git a/test/api/test_physical_plan_codec.cpp b/test/api/test_physical_plan_codec.cpp
 new file mode 100644
-index 00000000000..a68d63d166f
+index 00000000000..4c3e348041a
 --- /dev/null
 +++ b/test/api/test_physical_plan_codec.cpp
-@@ -0,0 +1,826 @@
+@@ -0,0 +1,864 @@
 +#include "catch.hpp"
 +#include "test_helpers.hpp"
 +
@@ -3842,6 +3872,44 @@ index 00000000000..a68d63d166f
 +			REQUIRE(restored_window.PartitionsStats()[i]);
 +			REQUIRE(restored_window.PartitionsStats()[i]->ToString() == window.PartitionsStats()[i]->ToString());
 +		}
++
++		// Window frame endpoint statistics drive the skip-list vs sort-tree choice for sliding quantiles and MAD.
++		plan = PlanQuery(
++		    *con.context,
++		    "SELECT mad(a::DOUBLE) OVER (PARTITION BY b ORDER BY a ROWS BETWEEN 100 PRECEDING AND CURRENT ROW), "
++		    "median(a::DOUBLE) OVER (PARTITION BY b ORDER BY a ROWS BETWEEN 10 PRECEDING AND 5 FOLLOWING) FROM t");
++		restored = Decode(*con.context, Encode(*con.context, plan->Root()));
++		auto &orig_win = FindOperators<PhysicalWindow>(plan->Root())[0].get();
++		auto &rest_win = FindOperators<PhysicalWindow>(restored->Root())[0].get();
++		REQUIRE(orig_win.select_list.size() == 2);
++		REQUIRE(rest_win.select_list.size() == 2);
++		for (idx_t w = 0; w < 2; w++) {
++			auto &expected_expr = orig_win.select_list[w]->Cast<BoundWindowExpression>();
++			auto &actual_expr = rest_win.select_list[w]->Cast<BoundWindowExpression>();
++			REQUIRE(expected_expr.ExprStats().size() == 2);
++			REQUIRE(actual_expr.ExprStats().size() == 2);
++			for (idx_t s = 0; s < 2; s++) {
++				REQUIRE(static_cast<bool>(actual_expr.ExprStats()[s]) ==
++				        static_cast<bool>(expected_expr.ExprStats()[s]));
++				if (expected_expr.ExprStats()[s]) {
++					REQUIRE(actual_expr.ExprStats()[s]->ToString() == expected_expr.ExprStats()[s]->ToString());
++				}
++			}
++		}
++
++		// Malformed expr_stats (truncated, unexpected endpoint stat, or mismatched type) must be rejected.
++		auto &mad_expr = orig_win.select_list[0]->Cast<BoundWindowExpression>();
++		auto saved_stats = std::move(mad_expr.ExprStatsMutable());
++		mad_expr.ExprStatsMutable().push_back(saved_stats[0]->ToUnique());
++		REQUIRE_THROWS_AS(Decode(*con.context, Encode(*con.context, plan->Root())), SerializationException);
++		mad_expr.ExprStatsMutable().push_back(NumericStats::CreateUnknown(LogicalType::BIGINT).ToUnique());
++		REQUIRE_THROWS_AS(Decode(*con.context, Encode(*con.context, plan->Root())), SerializationException);
++		mad_expr.ExprStatsMutable().clear();
++		mad_expr.ExprStatsMutable().push_back(NumericStats::CreateUnknown(LogicalType::DOUBLE).ToUnique());
++		mad_expr.ExprStatsMutable().push_back(nullptr);
++		REQUIRE_THROWS_AS(Decode(*con.context, Encode(*con.context, plan->Root())), SerializationException);
++		mad_expr.ExprStatsMutable() = std::move(saved_stats);
++		REQUIRE_NOTHROW(Decode(*con.context, Encode(*con.context, plan->Root())));
 +	});
 +	RequireRestore(con, "SELECT a + 1, a - b, a * 2, b + b FROM t");
 +	RequireRestore(con, "SELECT sum(a) OVER (PARTITION BY b ORDER BY a), sum(a) OVER (PARTITION BY a) FROM t");
