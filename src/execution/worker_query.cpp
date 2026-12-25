@@ -17,10 +17,13 @@
 #include "duckdb/storage/buffer_manager.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
 #include "duckskein/common/error.hpp"
+#include "duckskein/exchange/chunk_codec.hpp"
 #include "duckskein/exchange/exchange_sink.hpp"
 #include "duckskein/exchange/join_key_tap.hpp"
+#include "duckskein/exchange/range_partition.hpp"
 #include "duckskein/exchange/row_batch.hpp"
 #include "duckskein/execution/distributed_copy.hpp"
+#include "duckskein/execution/window_exchange.hpp"
 #include "duckskein/execution/worker_connection.hpp"
 #include "duckskein/planning/plan_operators.hpp"
 #include "duckskein/planning/scan_files.hpp"
@@ -36,12 +39,58 @@ public:
 	explicit WorkerExchangeProvider(const QueryExchanges &exchanges_p) : exchanges(exchanges_p) {
 	}
 	OpenExchange Open(ClientContext &, const ExchangeSourceData &source) override {
+		const auto &exchange = exchanges.Get(source.exchange);
+		if (source.types != exchange.types) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "MALFORMED_MESSAGE",
+			                    "exchange source column types do not match exchange descriptor");
+		}
 		return exchanges.OpenInput(source.exchange);
 	}
 
 private:
 	const QueryExchanges &exchanges;
 };
+
+constexpr idx_t MAX_HALO_SLICE_BATCH_BYTES = 16ULL * 1024ULL * 1024ULL;
+constexpr idx_t MAX_HALO_TOTAL_CHUNKS = 65536;
+constexpr idx_t MAX_HALO_TOTAL_BYTES = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+
+idx_t SumHaloChunkBytes(const vector<string> &chunks) {
+	idx_t total = 0;
+	for (const auto &c : chunks) {
+		total += c.size();
+	}
+	return total;
+}
+
+vector<unique_ptr<DataChunk>> DecodeHaloChunks(const vector<string> &chunks, const vector<LogicalType> &types,
+                                               Allocator &allocator) {
+	vector<unique_ptr<DataChunk>> out;
+	out.reserve(chunks.size());
+	for (const auto &bytes : chunks) {
+		auto decoded = make_uniq<DataChunk>();
+		ChunkCodec::DecodeRows(const_data_ptr_cast(bytes.data()), bytes.size(), types, *decoded, allocator);
+		if (decoded->size() > 0) {
+			out.push_back(std::move(decoded));
+		}
+	}
+	return out;
+}
+
+void AppendHaloChunks(vector<unique_ptr<DataChunk>> &chunks, const vector<LogicalType> &types,
+                      BufferManager &buffer_manager, unique_ptr<ColumnDataCollection> &out,
+                      ColumnDataAppendState &append_state) {
+	if (chunks.empty()) {
+		return;
+	}
+	if (!out) {
+		out = make_uniq<ColumnDataCollection>(buffer_manager, types);
+		out->InitializeAppend(append_state);
+	}
+	for (auto &chunk : chunks) {
+		out->Append(append_state, *chunk);
+	}
+}
 
 // Stands for a stage while DuckDB plans a statement. Instead of having a physical plan created, it restores the one
 // that the Coordinator has sent.
@@ -214,6 +263,129 @@ void WorkerQuery::HandleCoordinatorMessage(MessageType type, AllocatedData paylo
 		changed.notify_all();
 		break;
 	}
+	case MessageType::RANGE_SPLITTERS: {
+		auto received = DecodeMessage<RangeSplittersMessage>(payload, db);
+		const auto &exchange = exchanges.Get(received.exchange);
+		if (exchange.kind != ExchangeKind::RANGE ||
+		    !AreValidRangeSplitters(received.splitters, exchange.consumers.size(), exchange.preserve_peers)) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "MALFORMED_MESSAGE",
+			                    "invalid range splitters for exchange");
+		}
+		{
+			std::lock_guard<std::mutex> guard(lock);
+			if (!range_splitters.emplace(received.exchange, std::move(received.splitters)).second) {
+				ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "UNEXPECTED_MESSAGE",
+				                    "duplicate range splitters for exchange");
+			}
+		}
+		changed.notify_all();
+		break;
+	}
+	case MessageType::WINDOW_PATCH: {
+		auto received = DecodeMessage<WindowPatchMessage>(payload, db);
+		const auto &exchange = exchanges.Get(received.stage);
+		if (!exchange.window_patch.enabled) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "UNEXPECTED_MESSAGE",
+			                    "unexpected window patch for stage");
+		}
+		try {
+			received.patch.Validate(exchange.window_patch);
+		} catch (const std::exception &ex) {
+			ThrowMalformedMessage(ex);
+		}
+		{
+			std::lock_guard<std::mutex> guard(lock);
+			if (!window_patches.emplace(received.stage, std::move(received.patch)).second) {
+				ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "UNEXPECTED_MESSAGE",
+				                    "duplicate window patch for stage");
+			}
+		}
+		changed.notify_all();
+		break;
+	}
+	case MessageType::WINDOW_HALO_REQUEST: {
+		auto received = DecodeMessage<WindowHaloRequestMessage>(payload, db);
+		const auto &exchange = exchanges.Get(received.stage);
+		if (!exchange.window_halo.enabled || !exchange.window_halo.has_range_halo) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "UNEXPECTED_MESSAGE",
+			                    "unexpected window halo request for stage");
+		}
+		{
+			std::lock_guard<std::mutex> guard(lock);
+			if (!window_halo_requests.emplace(received.stage, std::move(received.requests)).second) {
+				ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "UNEXPECTED_MESSAGE",
+				                    "duplicate window halo request for stage");
+			}
+		}
+		changed.notify_all();
+		break;
+	}
+	case MessageType::WINDOW_HALO_DATA: {
+		auto received = DecodeMessage<WindowHaloDataMessage>(payload, db);
+		const auto &exchange = exchanges.Get(received.stage);
+		if (!exchange.window_halo.enabled) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "UNEXPECTED_MESSAGE",
+			                    "unexpected window halo data for stage");
+		}
+		auto &bm = BufferManager::GetBufferManager(db);
+		const idx_t frame_chunks = received.delivery.leading_chunks.size() + received.delivery.trailing_chunks.size();
+		const idx_t frame_bytes =
+		    SumHaloChunkBytes(received.delivery.leading_chunks) + SumHaloChunkBytes(received.delivery.trailing_chunks);
+		const idx_t max_bytes = MinValue<idx_t>(bm.GetMaxMemory(), MAX_HALO_TOTAL_BYTES);
+		{
+			std::lock_guard<std::mutex> guard(lock);
+			if (completed_window_halos.count(received.stage) > 0) {
+				ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "UNEXPECTED_MESSAGE",
+				                    "duplicate window halo data for stage");
+			}
+			auto &entry = window_halo_data[received.stage];
+			if (entry.complete) {
+				ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "UNEXPECTED_MESSAGE",
+				                    "duplicate window halo data for stage");
+			}
+			if (frame_chunks > MAX_HALO_TOTAL_CHUNKS - entry.received_chunks ||
+			    frame_bytes > max_bytes - entry.received_bytes) {
+				ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "MALFORMED_MESSAGE",
+				                    "accumulated window halo data exceeds limit");
+			}
+			entry.received_chunks += frame_chunks;
+			entry.received_bytes += frame_bytes;
+		}
+		auto &allocator = bm.GetBufferAllocator();
+		auto decoded_leading =
+		    DecodeHaloChunks(received.delivery.leading_chunks, exchange.window_halo.input_types, allocator);
+		auto decoded_trailing =
+		    DecodeHaloChunks(received.delivery.trailing_chunks, exchange.window_halo.input_types, allocator);
+		bool notify = false;
+		{
+			std::lock_guard<std::mutex> guard(lock);
+			auto &entry = window_halo_data[received.stage];
+			// Append decoded chunks directly into persistent collections to avoid per-frame 256 KiB block
+			// amplification.
+			AppendHaloChunks(decoded_leading, exchange.window_halo.input_types, bm, entry.leading,
+			                 entry.leading_append);
+			AppendHaloChunks(decoded_trailing, exchange.window_halo.input_types, bm, entry.trailing,
+			                 entry.trailing_append);
+			if (!received.has_more) {
+				// Release ColumnDataAppendState BufferHandles immediately so BufferManager can spill completed halo
+				// collections before ExecuteStage consumes them.
+				entry.leading_append = ColumnDataAppendState {};
+				entry.trailing_append = ColumnDataAppendState {};
+				if (!entry.leading) {
+					entry.leading = make_uniq<ColumnDataCollection>(bm, exchange.window_halo.input_types);
+				}
+				if (!entry.trailing) {
+					entry.trailing = make_uniq<ColumnDataCollection>(bm, exchange.window_halo.input_types);
+				}
+				entry.complete = true;
+				notify = true;
+			}
+		}
+		if (notify) {
+			changed.notify_all();
+		}
+		break;
+	}
 	case MessageType::STOP_QUERY: {
 		Stop();
 		if (DecodeMessage<StopQueryMessage>(payload).discard_files) {
@@ -279,6 +451,7 @@ void WorkerQuery::ReportError(const ErrorData &error) {
 		}
 		failed = true;
 	}
+	changed.notify_all();
 	exchanges.GetLink(Coordinator()).Send(MessageType::QUERY_FAILED, EncodeMessage(QueryFailedMessage {error}));
 }
 
@@ -310,6 +483,8 @@ void WorkerQuery::Stop() {
 	}
 	std::unique_lock<std::mutex> guard(lock);
 	changed.wait(guard, [this]() { return connected_workers == 0; });
+	window_halo_data.clear();
+	completed_window_halos.clear();
 	contexts.clear();
 	stopped = true;
 }
@@ -343,12 +518,178 @@ void WorkerQuery::ExecuteStage(ClientContext &context, const StageTask &task) {
 	Settings::Set<ErrorsAsJSONSetting>(context, SetScope::SESSION, Value::BOOLEAN(true));
 
 	const auto &exchange = exchanges.Get(task.stage);
-	const auto &output = exchanges.GetOutput(task.stage);
+	const auto &stage_types = exchange.window_patch.enabled  ? exchange.window_patch.stage_types
+	                          : exchange.window_halo.enabled ? exchange.window_halo.input_types
+	                                                         : exchange.types;
 
 	auto statement = make_uniq<LogicalPlanStatement>(make_uniq<LogicalStage>(
-	    exchange.types, [&](PhysicalPlan &plan) -> PhysicalOperator & { return RestorePlan(context, task, plan); }));
+	    stage_types, [&](PhysicalPlan &plan) -> PhysicalOperator & { return RestorePlan(context, task, plan); }));
 	statement->query = StringUtil::Format("stage %u of query %s", task.stage, message.query_id);
-	if (exchange.ordered) {
+
+	auto &allocator = BufferAllocator::Get(db);
+	if (exchange.kind == ExchangeKind::MATERIALIZED) {
+		const auto &materialized = exchanges.GetMaterialized(task.stage);
+		const bool keep_order = exchange.ordered || exchange.window_patch.enabled || exchange.window_halo.enabled;
+		Settings::Set<PreserveInsertionOrderSetting>(context, SetScope::SESSION, Value::BOOLEAN(keep_order));
+		auto result = context.RunInternalStatement(std::move(statement), QueryParameters(ChunkFormat::BufferManaged()));
+		ThrowIfFailed(*result);
+		auto collection = result->TakeCollection();
+		if (exchange.window_patch.enabled) {
+			auto summary = ExtractWindowSummary(*collection, exchange.window_patch);
+			exchanges.GetLink(Coordinator())
+			    .Send(MessageType::WINDOW_SUMMARY,
+			          EncodeMessage(WindowSummaryMessage {task.stage, std::move(summary)}, allocator));
+			WindowPatchData patch;
+			{
+				std::unique_lock<std::mutex> guard(lock);
+				changed.wait(guard, [&]() { return stopping || failed || window_patches.count(task.stage) > 0; });
+				if (stopping || failed) {
+					throw InterruptException();
+				}
+				patch = std::move(window_patches.at(task.stage));
+				window_patches.erase(task.stage);
+			}
+			collection = ApplyWindowPatch(*collection, exchange.types, exchange.window_patch, patch,
+			                              BufferManager::GetBufferManager(db));
+		} else if (exchange.window_halo.enabled) {
+			auto info = ExtractWindowHaloInfo(context, *collection, exchange.window_halo, allocator);
+			// Stream head/tail chunks in <= 16 MiB batches so wide-row halos never exceed the 64 MiB frame cap.
+			{
+				auto head_chunks = std::move(info.head_chunks);
+				auto tail_chunks = std::move(info.tail_chunks);
+				info.head_chunks.clear();
+				info.tail_chunks.clear();
+				WindowHaloInfoData batch;
+				idx_t batch_bytes = 0;
+				idx_t batch_chunks = 0;
+				auto flush_continuation = [&]() {
+					exchanges.GetLink(Coordinator())
+					    .Send(MessageType::WINDOW_HALO_INFO,
+					          EncodeMessage(WindowHaloInfoMessage {task.stage, std::move(batch), /*has_more=*/true},
+					                        allocator));
+					batch = WindowHaloInfoData {};
+					batch_bytes = 0;
+					batch_chunks = 0;
+				};
+				for (auto &chunk : head_chunks) {
+					if (ShouldFlushHaloBatch(batch_chunks, batch_bytes, chunk.size(), MAX_HALO_SLICE_BATCH_BYTES)) {
+						flush_continuation();
+					}
+					batch_bytes += chunk.size();
+					batch_chunks++;
+					batch.head_chunks.push_back(std::move(chunk));
+				}
+				for (auto &chunk : tail_chunks) {
+					if (ShouldFlushHaloBatch(batch_chunks, batch_bytes, chunk.size(), MAX_HALO_SLICE_BATCH_BYTES)) {
+						flush_continuation();
+					}
+					batch_bytes += chunk.size();
+					batch_chunks++;
+					batch.tail_chunks.push_back(std::move(chunk));
+				}
+				info.head_chunks = std::move(batch.head_chunks);
+				info.tail_chunks = std::move(batch.tail_chunks);
+				exchanges.GetLink(Coordinator())
+				    .Send(MessageType::WINDOW_HALO_INFO,
+				          EncodeMessage(WindowHaloInfoMessage {task.stage, std::move(info), /*has_more=*/false},
+				                        allocator));
+			}
+			if (exchange.window_halo.has_range_halo) {
+				vector<WindowHaloRangeSliceRequest> requests;
+				{
+					std::unique_lock<std::mutex> guard(lock);
+					changed.wait(guard,
+					             [&]() { return stopping || failed || window_halo_requests.count(task.stage) > 0; });
+					if (stopping || failed) {
+						throw InterruptException();
+					}
+					requests = std::move(window_halo_requests.at(task.stage));
+					window_halo_requests.erase(task.stage);
+				}
+				auto slices = ExtractRangeHaloSlices(context, *collection, exchange.window_halo, requests, allocator);
+				for (idx_t req_idx = 0; req_idx < requests.size(); req_idx++) {
+					const auto &req = requests[req_idx];
+					auto &chunks = slices[req_idx];
+					vector<string> batch;
+					idx_t batch_bytes = 0;
+					for (auto &chunk : chunks) {
+						if (ShouldFlushHaloBatch(batch.size(), batch_bytes, chunk.size(), MAX_HALO_SLICE_BATCH_BYTES)) {
+							exchanges.GetLink(Coordinator())
+							    .Send(MessageType::WINDOW_HALO_SLICE,
+							          EncodeMessage(WindowHaloSliceMessage {task.stage, req.target_producer_idx,
+							                                                req.is_leading, std::move(batch),
+							                                                /*has_more=*/true},
+							                        allocator));
+							batch.clear();
+							batch_bytes = 0;
+						}
+						batch_bytes += chunk.size();
+						batch.push_back(std::move(chunk));
+					}
+					exchanges.GetLink(Coordinator())
+					    .Send(MessageType::WINDOW_HALO_SLICE,
+					          EncodeMessage(WindowHaloSliceMessage {task.stage, req.target_producer_idx, req.is_leading,
+					                                                std::move(batch), /*has_more=*/false},
+					                        allocator));
+				}
+			}
+			IncomingWindowHalo halo;
+			{
+				std::unique_lock<std::mutex> guard(lock);
+				changed.wait(guard, [&]() {
+					if (stopping || failed) {
+						return true;
+					}
+					const auto it = window_halo_data.find(task.stage);
+					return it != window_halo_data.end() && it->second.complete;
+				});
+				if (stopping || failed) {
+					throw InterruptException();
+				}
+				halo = std::move(window_halo_data.at(task.stage));
+				window_halo_data.erase(task.stage);
+				completed_window_halos.insert(task.stage);
+			}
+			collection = AssembleWindowHaloCollection(*collection, *halo.leading, *halo.trailing, exchange.types,
+			                                          BufferManager::GetBufferManager(db));
+		}
+		const idx_t rows_materialized = collection->Count();
+		materialized->Publish(std::move(collection));
+		exchanges.GetLink(Coordinator())
+		    .Send(MessageType::STAGE_FINISHED,
+		          EncodeMessage(StageFinishedMessage {task.stage, {rows_materialized}, 0}));
+		return;
+	}
+
+	const auto &output = exchanges.GetOutput(task.stage);
+	if (exchange.kind == ExchangeKind::RANGE) {
+		Settings::Set<PreserveInsertionOrderSetting>(context, SetScope::SESSION, Value::BOOLEAN(false));
+		auto result = context.RunInternalStatement(std::move(statement), QueryParameters(ChunkFormat::BufferManaged()));
+		ThrowIfFailed(*result);
+		auto collection = result->TakeCollection();
+		const idx_t total_rows = collection->Count();
+		const uint64_t seed = 0x9E3779B97F4A7C15ULL ^ (static_cast<uint64_t>(task.stage) << 32) ^ message.position;
+		auto sample_keys =
+		    SampleRangeKeys(*collection, exchange.range_keys, exchange.consumers.size(), seed, allocator);
+		exchanges.GetLink(Coordinator())
+		    .Send(MessageType::RANGE_SAMPLE,
+		          EncodeMessage(RangeSampleMessage {task.stage, total_rows, std::move(sample_keys)}, allocator));
+		vector<string> splitters;
+		{
+			std::unique_lock<std::mutex> guard(lock);
+			changed.wait(guard, [&]() { return stopping || failed || range_splitters.count(task.stage) > 0; });
+			if (stopping || failed) {
+				throw InterruptException();
+			}
+			splitters = std::move(range_splitters.at(task.stage));
+			range_splitters.erase(task.stage);
+		}
+		RouteRangeCollection(*collection, exchange.range_keys, splitters, exchange.preserve_peers, *output, allocator);
+		collection.reset();
+	} else if (exchange.ordered) {
+		if (exchange.fixed_order) {
+			Settings::Set<PreserveInsertionOrderSetting>(context, SetScope::SESSION, Value::BOOLEAN(true));
+		}
 		// DuckDB collects the result as it does for a local query, in the order that the plan defines.
 		auto result = context.SubmitInternalStatement(std::move(statement), QueryParameters());
 		ThrowIfFailed(*result);
@@ -379,6 +720,20 @@ PhysicalOperator &WorkerQuery::RestorePlan(ClientContext &context, const StageTa
 		    DuckSkeinErrorClass::EXECUTION_PROFILE_MISMATCH, "MISSING_ON_WORKER",
 		    "the Worker " + message.workers[message.position] +
 		        " lacks something that the statement uses, such as an extension: " + error.RawMessage());
+	}
+	const auto &exchange = exchanges.Get(task.stage);
+	const auto &expected_types = exchange.window_patch.enabled  ? exchange.window_patch.stage_types
+	                             : exchange.window_halo.enabled ? exchange.window_halo.input_types
+	                                                            : exchange.types;
+	const bool types_match = exchange.kind == ExchangeKind::REPARTITION && !exchange.ordered
+	                             ? root->types.size() >= expected_types.size() &&
+	                                   std::equal(expected_types.begin(), expected_types.end(), root->types.begin()) &&
+	                                   std::all_of(exchange.hash_columns.begin(), exchange.hash_columns.end(),
+	                                               [&](idx_t col) { return col < root->types.size(); })
+	                             : root->types == expected_types;
+	if (!types_match) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "MALFORMED_MESSAGE",
+		                    "restored stage root types do not match exchange descriptor");
 	}
 	vector<reference<PhysicalTableScan>> scans;
 	CollectTableScans(*root, scans);

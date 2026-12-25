@@ -170,9 +170,13 @@ public:
 			return native;
 		}
 		const auto coordinator = plan->Coordinator();
+		const auto has_coordinator = [coordinator](const vector<idx_t> &participants) {
+			return std::find(participants.begin(), participants.end(), coordinator) != participants.end();
+		};
 		for (auto &exchange : plan->exchanges) {
-			exchange.spooled = !placement.settings.exchange_spool_uri.empty() && exchange.consumers[0] != coordinator &&
-			                   exchange.producers[0] != coordinator;
+			exchange.spooled = !placement.settings.exchange_spool_uri.empty() &&
+			                   exchange.kind != ExchangeKind::MATERIALIZED && !exchange.consumers.empty() &&
+			                   !has_coordinator(exchange.consumers) && !has_coordinator(exchange.producers);
 		}
 		plan->filters = PlanRuntimeFilters(*plan, fragmenter.StageRoots(), *root);
 		fragmenter.KeepChanges();

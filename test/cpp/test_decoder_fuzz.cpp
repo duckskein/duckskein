@@ -1,11 +1,17 @@
 #include "test_cluster.hpp"
 
+#include "duckdb/common/serializer/binary_deserializer.hpp"
+#include "duckdb/common/serializer/binary_serializer.hpp"
 #include "duckdb/common/serializer/memory_stream.hpp"
 #include "duckdb/common/types/blob.hpp"
+#include "duckdb/execution/operator/scan/physical_table_scan.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckskein/exchange/chunk_codec.hpp"
+#include "duckskein/exchange/exchange_source.hpp"
 #include "duckskein/exchange/spool.hpp"
 #include "duckskein/execution/query_messages.hpp"
+#include "duckskein/execution/window_exchange.hpp"
 
 #include <cstdlib>
 #include <fstream>
@@ -235,6 +241,249 @@ TEST_CASE("Damaged messages about a query are errors (DSK-IR-009)", "[fuzz]") {
 		auto payload = Allocator::DefaultAllocator().Allocate(bytes.size());
 		memcpy(payload.get(), bytes.data(), bytes.size());
 		REQUIRE_THROWS_WITH(DecodeMessage<StartQueryMessage>(payload), Catch::Matchers::Contains("MALFORMED_MESSAGE"));
+	}
+
+	// Fuzz all distributed RANGE, CTE, and unpartitioned window control messages.
+	{
+		auto ext_start = MakeStartMessage(connection);
+		Exchange mat;
+		mat.id = 2;
+		mat.kind = ExchangeKind::MATERIALIZED;
+		mat.types = {LogicalType::BIGINT, LogicalType::BIGINT};
+		mat.producers = {0, 1};
+		mat.consumers = {0, 1};
+		mat.reader_counts = {2, 2};
+		mat.window_patch.enabled = true;
+		mat.window_patch.input_column_count = 1;
+		mat.window_patch.stage_types = {LogicalType::BIGINT, LogicalType::BIGINT};
+		mat.window_patch.ops = {{WindowPatchKind::ADD_PREFIX_ROWS, 1, 0, 0}};
+		ext_start.exchanges.push_back(std::move(mat));
+
+		Exchange range_ex;
+		range_ex.id = 3;
+		range_ex.kind = ExchangeKind::RANGE;
+		range_ex.types = {LogicalType::BIGINT, LogicalType::VARCHAR};
+		range_ex.producers = {0, 1};
+		range_ex.consumers = {0, 1};
+		range_ex.range_keys = {{0, OrderType::ASCENDING, OrderByNullType::NULLS_LAST}};
+		range_ex.preserve_peers = true;
+		range_ex.fixed_order = true;
+		ext_start.exchanges.push_back(std::move(range_ex));
+
+		Exchange halo_ex;
+		halo_ex.id = 4;
+		halo_ex.kind = ExchangeKind::MATERIALIZED;
+		halo_ex.types = {LogicalType::BIGINT, LogicalType::BOOLEAN, LogicalType::BIGINT};
+		halo_ex.producers = {0, 1};
+		halo_ex.consumers = {0, 1};
+		halo_ex.reader_counts = {1, 1};
+		halo_ex.window_halo.enabled = true;
+		halo_ex.window_halo.input_types = {LogicalType::BIGINT};
+		halo_ex.window_halo.has_range_halo = true;
+		halo_ex.window_halo.range_order_type = OrderType::ASCENDING;
+		halo_ex.window_halo.range_null_order = OrderByNullType::NULLS_FIRST;
+		halo_ex.window_halo.range_order_expr =
+		    EncodeWindowExpression(*connection.context, BoundReferenceExpression(LogicalType::BIGINT, 0));
+		ext_start.exchanges.push_back(std::move(halo_ex));
+
+		FuzzMessage("StartQueryMessage(CTE/RANGE/WINDOW)", ext_start);
+	}
+
+	RangeSampleMessage range_sample {0, 100, {"a", "b", "c"}};
+	FuzzMessage("RangeSampleMessage", range_sample);
+	RangeSplittersMessage range_splitters {0, {"a", "b"}};
+	FuzzMessage("RangeSplittersMessage", range_splitters);
+	WindowSummaryMessage win_summary {0, {10, 4, {Value::BIGINT(5), Value::DOUBLE(3.5)}}};
+	FuzzMessage("WindowSummaryMessage", win_summary);
+	WindowPatchMessage win_patch {0, {20, 10, 4, {Value::BIGINT(5)}}};
+	FuzzMessage("WindowPatchMessage", win_patch);
+	WindowHaloInfoMessage win_halo_info {0, {10, {"chunk"}, {"tail"}, true, "a", "z", true, "a", true, "z"}, true};
+	FuzzMessage("WindowHaloInfoMessage", win_halo_info);
+	WindowHaloRequestMessage win_halo_req {0, {{1, true, true, "a", false, ""}}};
+	FuzzMessage("WindowHaloRequestMessage", win_halo_req);
+	WindowHaloSliceMessage win_halo_slice {0, 1, true, {"chunk"}, /*has_more=*/true};
+	FuzzMessage("WindowHaloSliceMessage", win_halo_slice);
+	WindowHaloDataMessage win_halo_data {0, {{"lead"}, {"trail"}}, /*has_more=*/true};
+	FuzzMessage("WindowHaloDataMessage", win_halo_data);
+
+	const auto require_bad_message = [](auto &&msg) {
+		const auto bytes = ToString(*EncodeMessage(msg));
+		auto payload = Allocator::DefaultAllocator().Allocate(bytes.size());
+		memcpy(payload.get(), bytes.data(), bytes.size());
+		using MsgT = typename std::decay<decltype(msg)>::type;
+		REQUIRE_THROWS_WITH(DecodeMessage<MsgT>(payload), Catch::Matchers::Contains("MALFORMED_MESSAGE"));
+	};
+
+	// Explicit bounds rejections on RangeSampleMessage / RangeSplittersMessage / WindowHalo* / Exchange.
+	require_bad_message(RangeSampleMessage {0, 0, {"k"}});
+	// Non-empty partition whose every key exceeded the per-producer sample byte budget sends empty keys cleanly.
+	{
+		const auto bytes = ToString(*EncodeMessage(RangeSampleMessage {0, 5, {}}));
+		auto payload = Allocator::DefaultAllocator().Allocate(bytes.size());
+		memcpy(payload.get(), bytes.data(), bytes.size());
+		const auto decoded = DecodeMessage<RangeSampleMessage>(payload);
+		REQUIRE(decoded.total_rows == 5);
+		REQUIRE(decoded.keys.empty());
+	}
+	require_bad_message(RangeSampleMessage {0, 5000, vector<string>(4097, "a")});
+	require_bad_message(RangeSampleMessage {0, 2, {string(9 * 1024 * 1024, 'a'), string(9 * 1024 * 1024, 'b')}});
+	require_bad_message(RangeSplittersMessage {0, {"z", "a"}});
+	{
+		WindowHaloRequestMessage huge_req;
+		huge_req.requests.resize(65537);
+		require_bad_message(huge_req);
+	}
+	{
+		WindowSummaryMessage huge_summary;
+		huge_summary.summary.agg_totals.resize(2049, Value::BIGINT(1));
+		require_bad_message(huge_summary);
+	}
+	{
+		WindowPatchMessage huge_patch;
+		huge_patch.patch.prefix_agg_values.resize(2049, Value::BIGINT(1));
+		require_bad_message(huge_patch);
+	}
+	{
+		WindowHaloInfoMessage huge_info;
+		huge_info.info.head_chunks = {string(33 * 1024 * 1024, 'x')};
+		huge_info.info.tail_chunks = {string(33 * 1024 * 1024, 'y')};
+		require_bad_message(huge_info);
+	}
+	{
+		WindowHaloDataMessage huge_delivery;
+		huge_delivery.delivery.leading_chunks = {string(33 * 1024 * 1024, 'x')};
+		huge_delivery.delivery.trailing_chunks = {string(33 * 1024 * 1024, 'y')};
+		require_bad_message(huge_delivery);
+	}
+	// Empty chunk strings and empty has_more=true continuation frames are rejected.
+	require_bad_message(WindowHaloSliceMessage {0, 0, true, {""}, /*has_more=*/false});
+	require_bad_message(WindowHaloSliceMessage {0, 0, true, {}, /*has_more=*/true});
+	require_bad_message(WindowHaloDataMessage {0, {{""}, {}}, /*has_more=*/false});
+	require_bad_message(WindowHaloDataMessage {0, {{}, {""}}, /*has_more=*/false});
+	require_bad_message(WindowHaloDataMessage {0, {}, /*has_more=*/true});
+	{
+		WindowHaloInfoMessage empty_head;
+		empty_head.info.head_chunks = {""};
+		require_bad_message(empty_head);
+		WindowHaloInfoMessage empty_tail;
+		empty_tail.info.tail_chunks = {""};
+		require_bad_message(empty_tail);
+		WindowHaloInfoMessage empty_cont;
+		empty_cont.has_more = true;
+		require_bad_message(empty_cont);
+		WindowHaloInfoMessage too_many_chunks;
+		too_many_chunks.info.head_chunks.assign(16385, "x");
+		require_bad_message(too_many_chunks);
+	}
+	{
+		auto bad_both = MakeStartMessage(connection);
+		bad_both.exchanges[0].window_patch.enabled = true;
+		bad_both.exchanges[0].window_halo.enabled = true;
+		require_bad_message(bad_both);
+	}
+	{
+		auto huge_ops = MakeStartMessage(connection);
+		huge_ops.exchanges[0].window_patch.enabled = true;
+		huge_ops.exchanges[0].window_patch.ops.resize(1025);
+		require_bad_message(huge_ops);
+	}
+	// window_patch and window_halo are rejected on non-MATERIALIZED exchanges during Exchange::Deserialize.
+	{
+		auto bad_patch_kind = MakeStartMessage(connection);
+		bad_patch_kind.exchanges[0].window_patch.enabled = true;
+		bad_patch_kind.exchanges[0].window_patch.input_column_count = 1;
+		bad_patch_kind.exchanges[0].window_patch.stage_types = {LogicalType::BIGINT, LogicalType::BIGINT};
+		bad_patch_kind.exchanges[0].window_patch.ops = {{WindowPatchKind::ADD_PREFIX_ROWS, 1, 0, 0}};
+		require_bad_message(bad_patch_kind);
+	}
+	{
+		auto bad_halo_kind = MakeStartMessage(connection);
+		bad_halo_kind.exchanges[0].window_halo.enabled = true;
+		bad_halo_kind.exchanges[0].window_halo.input_types = {LogicalType::BIGINT};
+		require_bad_message(bad_halo_kind);
+	}
+
+	// Direct deserialization rejections for invalid enum values in RangeOrderKey, WindowPatchOp, WindowHaloSpec,
+	// and ExchangeSourceData.
+	{
+		MemoryStream stream;
+		BinarySerializer serializer(stream);
+		serializer.Begin();
+		serializer.WriteProperty<idx_t>(100, "column", 0);
+		serializer.WriteProperty<uint8_t>(101, "order_type", 99);
+		serializer.WriteProperty<uint8_t>(102, "null_order", static_cast<uint8_t>(OrderByNullType::NULLS_LAST));
+		serializer.End();
+		stream.Rewind();
+		BinaryDeserializer deserializer(stream);
+		deserializer.Begin();
+		REQUIRE_THROWS_AS(RangeOrderKey::Deserialize(deserializer), SerializationException);
+	}
+	{
+		MemoryStream stream;
+		BinarySerializer serializer(stream);
+		serializer.Begin();
+		serializer.WriteProperty<idx_t>(100, "column", 0);
+		serializer.WriteProperty<uint8_t>(101, "order_type", static_cast<uint8_t>(OrderType::ASCENDING));
+		serializer.WriteProperty<uint8_t>(102, "null_order", 99);
+		serializer.End();
+		stream.Rewind();
+		BinaryDeserializer deserializer(stream);
+		deserializer.Begin();
+		REQUIRE_THROWS_AS(RangeOrderKey::Deserialize(deserializer), SerializationException);
+	}
+	{
+		MemoryStream stream;
+		BinarySerializer serializer(stream);
+		serializer.Begin();
+		serializer.WriteProperty<uint8_t>(100, "kind", 99);
+		serializer.End();
+		stream.Rewind();
+		BinaryDeserializer deserializer(stream);
+		deserializer.Begin();
+		REQUIRE_THROWS_AS(WindowPatchOp::Deserialize(deserializer), SerializationException);
+	}
+	for (const bool bad_order : {true, false}) {
+		MemoryStream stream;
+		BinarySerializer serializer(stream);
+		serializer.Begin();
+		serializer.WriteProperty(100, "enabled", true);
+		serializer.WriteProperty(101, "input_types", vector<LogicalType> {LogicalType::BIGINT});
+		serializer.WriteProperty<idx_t>(102, "rows_preceding", 0);
+		serializer.WriteProperty<idx_t>(103, "rows_following", 0);
+		serializer.WriteProperty<idx_t>(104, "global_first_rows", 0);
+		serializer.WriteProperty<idx_t>(105, "global_last_rows", 0);
+		serializer.WriteProperty(106, "has_range_halo", true);
+		serializer.WriteProperty<uint8_t>(107, "range_order_type",
+		                                  bad_order ? uint8_t(99) : static_cast<uint8_t>(OrderType::ASCENDING));
+		serializer.WriteProperty<uint8_t>(108, "range_null_order",
+		                                  bad_order ? static_cast<uint8_t>(OrderByNullType::NULLS_LAST) : uint8_t(99));
+		serializer.WriteProperty(109, "range_order_expr", string("x"));
+		serializer.WriteProperty(110, "range_leading_exprs", vector<string>());
+		serializer.WriteProperty(111, "range_trailing_exprs", vector<string>());
+		serializer.End();
+		stream.Rewind();
+		BinaryDeserializer deserializer(stream);
+		deserializer.Begin();
+		REQUIRE_THROWS_AS(WindowHaloSpec::Deserialize(deserializer), SerializationException);
+	}
+	{
+		PhysicalPlan plan(Allocator::DefaultAllocator());
+		Exchange ex;
+		ex.types = {LogicalType::BIGINT};
+		auto &scan = CreateExchangeSource(plan, ex, 1);
+		MemoryStream stream;
+		BinarySerializer serializer(stream);
+		serializer.Begin();
+		serializer.WriteProperty<uint32_t>(100, "exchange", 0);
+		serializer.WriteProperty(101, "ordered", false);
+		serializer.WriteProperty(102, "types", vector<LogicalType> {LogicalType::BIGINT});
+		serializer.WriteProperty(103, "fixed_order", false);
+		serializer.WriteProperty<uint8_t>(104, "kind", 99);
+		serializer.End();
+		stream.Rewind();
+		BinaryDeserializer deserializer(stream);
+		deserializer.Begin();
+		REQUIRE_THROWS_AS(scan.function.deserialize(deserializer, scan.function), SerializationException);
 	}
 }
 

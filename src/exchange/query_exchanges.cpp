@@ -37,20 +37,53 @@ QueryExchanges::QueryExchanges(DatabaseInstance &db_p, idx_t position_p, idx_t p
 	for (idx_t i = 0; i < exchanges.size(); i++) {
 		auto &state = states[i];
 		state.exchange = exchanges[i];
+		const auto &exchange = state.exchange;
 		const auto is_participant = [&](idx_t participant) {
 			return participant < participant_count;
 		};
-		if (state.exchange.id != i || state.exchange.producers.empty() || state.exchange.consumers.empty() ||
-		    !std::all_of(state.exchange.producers.begin(), state.exchange.producers.end(), is_participant) ||
-		    !std::all_of(state.exchange.consumers.begin(), state.exchange.consumers.end(), is_participant)) {
+		if (exchange.id != i || exchange.producers.empty() || exchange.consumers.empty() ||
+		    !std::all_of(exchange.producers.begin(), exchange.producers.end(), is_participant) ||
+		    !std::all_of(exchange.consumers.begin(), exchange.consumers.end(), is_participant)) {
 			ThrowUnexpectedMessage("the description of an exchange is not valid");
 		}
-		const auto window_bytes = MaxValue(credit_bytes / state.exchange.producers.size(), MIN_WINDOW_BYTES);
+		if (exchange.kind == ExchangeKind::RANGE) {
+			if (exchange.range_keys.empty() ||
+			    std::any_of(exchange.range_keys.begin(), exchange.range_keys.end(),
+			                [&](const RangeOrderKey &key) { return key.column >= exchange.types.size(); })) {
+				ThrowUnexpectedMessage("the description of a RANGE exchange is not valid");
+			}
+		}
+		if (exchange.kind != ExchangeKind::MATERIALIZED &&
+		    (exchange.window_patch.enabled || exchange.window_halo.enabled)) {
+			ThrowUnexpectedMessage("window patch or halo requires a MATERIALIZED exchange");
+		}
+		if (exchange.kind == ExchangeKind::MATERIALIZED) {
+			if (exchange.spooled || exchange.reader_counts.size() != exchange.consumers.size() ||
+			    (exchange.window_patch.enabled && exchange.window_halo.enabled) ||
+			    std::any_of(exchange.consumers.begin(), exchange.consumers.end(),
+			                [&](idx_t consumer) { return !FindPosition(exchange.producers, consumer).IsValid(); })) {
+				ThrowUnexpectedMessage("the description of a MATERIALIZED exchange is not valid");
+			}
+			try {
+				exchange.window_patch.Validate(exchange.types);
+				exchange.window_halo.Validate(exchange.types);
+			} catch (const std::exception &ex) {
+				ThrowUnexpectedMessage(ErrorData(ex).RawMessage());
+			}
+			if (FindPosition(exchange.producers, position).IsValid()) {
+				const auto consumer_pos = FindPosition(exchange.consumers, position);
+				const idx_t expected_readers =
+				    consumer_pos.IsValid() ? exchange.reader_counts[consumer_pos.GetIndex()] : 0;
+				state.materialized = make_shared_ptr<MaterializedExchange>(expected_readers);
+			}
+			continue;
+		}
+		const auto window_bytes = MaxValue(credit_bytes / exchange.producers.size(), MIN_WINDOW_BYTES);
 		// The output of this participant needs its input.
-		if (FindPosition(state.exchange.consumers, position).IsValid()) {
+		if (FindPosition(exchange.consumers, position).IsValid()) {
 			CreateInput(state, window_bytes);
 		}
-		if (FindPosition(state.exchange.producers, position).IsValid()) {
+		if (FindPosition(exchange.producers, position).IsValid()) {
 			CreateOutput(state, window_bytes);
 		}
 	}
@@ -126,11 +159,14 @@ void QueryExchanges::CreateOutput(State &state, idx_t window_bytes) {
 bool QueryExchanges::ExchangesRowsWith(idx_t participant) const {
 	return std::any_of(states.begin(), states.end(), [&](const State &state) {
 		const auto &exchange = state.exchange;
+		if (exchange.spooled || exchange.kind == ExchangeKind::MATERIALIZED) {
+			return false;
+		}
 		const auto sends = [&](idx_t producer, idx_t consumer) {
 			return FindPosition(exchange.producers, producer).IsValid() &&
 			       FindPosition(exchange.consumers, consumer).IsValid();
 		};
-		return !exchange.spooled && (sends(position, participant) || sends(participant, position));
+		return sends(position, participant) || sends(participant, position);
 	});
 }
 
@@ -152,6 +188,13 @@ OpenExchange QueryExchanges::OpenInput(uint32_t exchange_id) const {
 		ThrowUnexpectedMessage(StringUtil::Format("exchange %u has no rows for this participant", exchange_id));
 	}
 	OpenExchange result;
+	if (state.exchange.kind == ExchangeKind::MATERIALIZED) {
+		if (!state.materialized) {
+			ThrowUnexpectedMessage(StringUtil::Format("materialized exchange %u has no local partition", exchange_id));
+		}
+		result.materialized = state.materialized->OpenReader();
+		return result;
+	}
 	result.input = state.input;
 	if (state.exchange.spooled) {
 		auto &fs = FileSystem::GetFileSystem(db);
@@ -172,9 +215,20 @@ const shared_ptr<ExchangeOutput> &QueryExchanges::GetOutput(uint32_t exchange) c
 	return state.output;
 }
 
+const shared_ptr<MaterializedExchange> &QueryExchanges::GetMaterialized(uint32_t exchange) const {
+	const auto &state = GetState(exchange);
+	if (!state.materialized) {
+		ThrowUnexpectedMessage(StringUtil::Format("exchange %u is not materialized on this participant", exchange));
+	}
+	return state.materialized;
+}
+
 void QueryExchanges::HandleMessage(idx_t sender, MessageType type, AllocatedData payload) {
 	const auto id = ChunkCodec::DecodeExchange(payload.get(), payload.GetSize());
 	const auto &state = GetState(id);
+	if (state.exchange.kind == ExchangeKind::MATERIALIZED) {
+		ThrowUnexpectedMessage(StringUtil::Format("materialized exchange %u does not accept link messages", id));
+	}
 	if (state.exchange.spooled) {
 		if (type != MessageType::EXCHANGE_END || sender != Coordinator() || !state.input) {
 			ThrowUnexpectedMessage(StringUtil::Format("the rows of exchange %u are in files", id));
@@ -221,6 +275,9 @@ void QueryExchanges::Fail(const ErrorData &error) {
 		}
 		if (state.output) {
 			state.output->Cancel();
+		}
+		if (state.materialized) {
+			state.materialized->Fail(error);
 		}
 	}
 }

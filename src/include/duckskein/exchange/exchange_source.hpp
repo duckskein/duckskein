@@ -3,6 +3,7 @@
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/client_context_state.hpp"
 #include "duckskein/exchange/exchange_input.hpp"
+#include "duckskein/exchange/materialized_exchange.hpp"
 #include "duckskein/exchange/spool.hpp"
 #include "duckskein/planning/distributed_plan.hpp"
 
@@ -15,7 +16,9 @@ namespace duckskein {
 
 struct ExchangeSourceData : public TableFunctionData {
 	uint32_t exchange = 0;
+	ExchangeKind kind = ExchangeKind::GATHER;
 	bool ordered = false;
+	bool fixed_order = false;
 	vector<LogicalType> types;
 	// The query that produces the rows. Only set in the part of a plan that the Coordinator runs.
 	shared_ptr<const DistributedPlan> plan;
@@ -26,6 +29,8 @@ struct OpenExchange {
 	shared_ptr<ExchangeInput> input;
 	// If the exchange goes through files, it has the rows, once the end of `input` tells that the files are complete.
 	unique_ptr<SpoolInput> spool;
+	// If the exchange is MATERIALIZED, each ExchangeSource gets an independent local reader cursor.
+	shared_ptr<MaterializedReader> materialized;
 };
 
 // Lets the exchange sources of a connection find their rows.

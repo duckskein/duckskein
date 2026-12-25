@@ -12,6 +12,7 @@
 #include "duckskein/cluster/cluster_manager.hpp"
 #include "duckskein/common/error.hpp"
 #include "duckskein/common/settings.hpp"
+#include "duckskein/exchange/chunk_codec.hpp"
 #include "duckskein/exchange/spool.hpp"
 #include "duckskein/execution/distributed_copy.hpp"
 #include "duckskein/execution/worker_connection.hpp"
@@ -25,6 +26,120 @@ namespace duckdb {
 namespace duckskein {
 
 namespace {
+
+constexpr idx_t MAX_HALO_BATCH_BYTES = 16ULL * 1024ULL * 1024ULL;
+constexpr idx_t MAX_HALO_TOTAL_CHUNKS = 65536;
+constexpr idx_t MAX_HALO_TOTAL_BYTES = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+
+idx_t MaxHaloAccumulatedBytes(DatabaseInstance &db) {
+	return MinValue<idx_t>(BufferManager::GetBufferManager(db).GetMaxMemory(), MAX_HALO_TOTAL_BYTES);
+}
+
+idx_t SumChunkBytes(const vector<string> &chunks) {
+	idx_t total = 0;
+	for (const auto &c : chunks) {
+		total += c.size();
+	}
+	return total;
+}
+
+vector<unique_ptr<DataChunk>> DecodeHaloChunks(const vector<string> &chunks, const vector<LogicalType> &types,
+                                               Allocator &allocator) {
+	vector<unique_ptr<DataChunk>> out;
+	out.reserve(chunks.size());
+	for (const auto &bytes : chunks) {
+		auto decoded = make_uniq<DataChunk>();
+		ChunkCodec::DecodeRows(const_data_ptr_cast(bytes.data()), bytes.size(), types, *decoded, allocator);
+		if (decoded->size() > 0) {
+			out.push_back(std::move(decoded));
+		}
+	}
+	return out;
+}
+
+void AppendHaloChunks(vector<unique_ptr<DataChunk>> &chunks, const vector<LogicalType> &types, BufferManager &bm,
+                      unique_ptr<ColumnDataCollection> &dest, ColumnDataAppendState &append_state) {
+	if (chunks.empty()) {
+		return;
+	}
+	if (!dest) {
+		dest = make_uniq<ColumnDataCollection>(bm, types);
+		dest->InitializeAppend(append_state);
+	}
+	for (auto &chunk : chunks) {
+		dest->Append(append_state, *chunk);
+	}
+}
+
+void SendBatchedHaloDelivery(Link &link, uint32_t stage, vector<string> &leading_chunks,
+                             vector<string> &trailing_chunks, Allocator &allocator) {
+	WindowHaloDelivery batch;
+	idx_t batch_bytes = 0;
+	idx_t batch_chunks = 0;
+	auto flush = [&](bool has_more) {
+		link.Send(MessageType::WINDOW_HALO_DATA,
+		          EncodeMessage(WindowHaloDataMessage {stage, std::move(batch), has_more}, allocator));
+		batch = WindowHaloDelivery {};
+		batch_bytes = 0;
+		batch_chunks = 0;
+	};
+	for (auto &chunk : leading_chunks) {
+		if (ShouldFlushHaloBatch(batch_chunks, batch_bytes, chunk.size(), MAX_HALO_BATCH_BYTES)) {
+			flush(/*has_more=*/true);
+		}
+		batch_bytes += chunk.size();
+		batch_chunks++;
+		batch.leading_chunks.push_back(std::move(chunk));
+	}
+	for (auto &chunk : trailing_chunks) {
+		if (ShouldFlushHaloBatch(batch_chunks, batch_bytes, chunk.size(), MAX_HALO_BATCH_BYTES)) {
+			flush(/*has_more=*/true);
+		}
+		batch_bytes += chunk.size();
+		batch_chunks++;
+		batch.trailing_chunks.push_back(std::move(chunk));
+	}
+	flush(/*has_more=*/false);
+}
+
+void SendBatchedAllocatedHaloDelivery(Link &link, uint32_t stage, map<idx_t, vector<AllocatedData>> &leading_map,
+                                      map<idx_t, vector<AllocatedData>> &trailing_map, Allocator &allocator) {
+	WindowHaloDelivery batch;
+	idx_t batch_bytes = 0;
+	idx_t batch_chunks = 0;
+	auto flush = [&](bool has_more) {
+		link.Send(MessageType::WINDOW_HALO_DATA,
+		          EncodeMessage(WindowHaloDataMessage {stage, std::move(batch), has_more}, allocator));
+		batch = WindowHaloDelivery {};
+		batch_bytes = 0;
+		batch_chunks = 0;
+	};
+	for (auto &entry : leading_map) {
+		for (auto &buf : entry.second) {
+			if (ShouldFlushHaloBatch(batch_chunks, batch_bytes, buf.GetSize(), MAX_HALO_BATCH_BYTES)) {
+				flush(/*has_more=*/true);
+			}
+			batch_bytes += buf.GetSize();
+			batch_chunks++;
+			batch.leading_chunks.emplace_back(const_char_ptr_cast(buf.get()), buf.GetSize());
+			buf.Reset();
+		}
+		entry.second.clear();
+	}
+	for (auto &entry : trailing_map) {
+		for (auto &buf : entry.second) {
+			if (ShouldFlushHaloBatch(batch_chunks, batch_bytes, buf.GetSize(), MAX_HALO_BATCH_BYTES)) {
+				flush(/*has_more=*/true);
+			}
+			batch_bytes += buf.GetSize();
+			batch_chunks++;
+			batch.trailing_chunks.emplace_back(const_char_ptr_cast(buf.get()), buf.GetSize());
+			buf.Reset();
+		}
+		entry.second.clear();
+	}
+	flush(/*has_more=*/false);
+}
 
 string CreateSpoolDirectory(ClientContext &context, FileSystem &fs, const DistributedPlan &plan,
                             const string &query_id) {
@@ -238,8 +353,346 @@ void CoordinatorQuery::HandleMessage(idx_t worker, MessageType type, AllocatedDa
 		created_files.push_back(std::move(created.path));
 		break;
 	}
+	case MessageType::RANGE_SAMPLE:
+		HandleRangeSample(worker, DecodeMessage<RangeSampleMessage>(payload, db));
+		break;
+	case MessageType::WINDOW_SUMMARY:
+		HandleWindowSummary(worker, DecodeMessage<WindowSummaryMessage>(payload, db));
+		break;
+	case MessageType::WINDOW_HALO_INFO:
+		HandleWindowHaloInfo(worker, DecodeMessage<WindowHaloInfoMessage>(payload, db));
+		break;
+	case MessageType::WINDOW_HALO_SLICE:
+		HandleWindowHaloSlice(worker, DecodeMessage<WindowHaloSliceMessage>(payload, db));
+		break;
 	default:
 		exchanges.HandleMessage(worker, type, std::move(payload));
+	}
+}
+
+void CoordinatorQuery::HandleRangeSample(idx_t worker, RangeSampleMessage sample) {
+	if (sample.exchange >= plan->exchanges.size()) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "UNEXPECTED_MESSAGE",
+		                    "range sample refers to an unknown exchange");
+	}
+	const auto &exchange = plan->exchanges[sample.exchange];
+	if (exchange.kind != ExchangeKind::RANGE ||
+	    std::find(exchange.producers.begin(), exchange.producers.end(), worker) == exchange.producers.end()) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "UNEXPECTED_MESSAGE",
+		                    "unexpected range sample from participant");
+	}
+	vector<string> splitters;
+	bool ready = false;
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		auto &state = range_states[sample.exchange];
+		if (!state.contributors.insert(worker).second) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "UNEXPECTED_MESSAGE",
+			                    "duplicate range sample from participant");
+		}
+		if (!sample.keys.empty()) {
+			const double weight = static_cast<double>(sample.total_rows) / static_cast<double>(sample.keys.size());
+			state.samples.reserve(state.samples.size() + sample.keys.size());
+			for (auto &key : sample.keys) {
+				state.samples.push_back({std::move(key), weight});
+			}
+		}
+		if (state.contributors.size() == exchange.producers.size()) {
+			splitters = ComputeRangeSplitters(state.samples, exchange.consumers.size(), exchange.preserve_peers);
+			state.samples.clear();
+			ready = true;
+		}
+	}
+	if (ready) {
+		const auto message =
+		    EncodeMessage(RangeSplittersMessage {sample.exchange, std::move(splitters)}, BufferAllocator::Get(db));
+		SendToWorkers(exchange.producers, MessageType::RANGE_SPLITTERS, message);
+	}
+}
+
+void CoordinatorQuery::HandleWindowSummary(idx_t worker, WindowSummaryMessage msg) {
+	if (msg.stage >= plan->exchanges.size()) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "UNEXPECTED_MESSAGE",
+		                    "window summary refers to an unknown stage");
+	}
+	const auto &exchange = plan->exchanges[msg.stage];
+	const auto pos = std::find(exchange.producers.begin(), exchange.producers.end(), worker);
+	if (!exchange.window_patch.enabled || pos == exchange.producers.end()) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "UNEXPECTED_MESSAGE",
+		                    "unexpected window summary from participant");
+	}
+	const auto producer_idx = NumericCast<idx_t>(pos - exchange.producers.begin());
+	vector<WindowPatchData> patches;
+	bool ready = false;
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		auto &state = window_patch_states[msg.stage];
+		if (!state.contributors.insert(worker).second) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "UNEXPECTED_MESSAGE",
+			                    "duplicate window summary from participant");
+		}
+		if (state.summaries.empty()) {
+			state.summaries.resize(exchange.producers.size());
+		}
+		state.summaries[producer_idx] = std::move(msg.summary);
+		if (state.contributors.size() == exchange.producers.size()) {
+			patches = ComputeWindowPatches(exchange.window_patch, state.summaries);
+			state.summaries.clear();
+			ready = true;
+		}
+	}
+	if (ready) {
+		auto &allocator = BufferAllocator::Get(db);
+		for (idx_t p = 0; p < exchange.producers.size(); p++) {
+			const auto participant = exchange.producers[p];
+			if (participant != plan->Coordinator()) {
+				exchanges.GetLink(participant)
+				    .Send(MessageType::WINDOW_PATCH,
+				          EncodeMessage(WindowPatchMessage {msg.stage, std::move(patches[p])}, allocator));
+			}
+		}
+	}
+}
+
+void CoordinatorQuery::HandleWindowHaloInfo(idx_t worker, WindowHaloInfoMessage msg) {
+	if (msg.stage >= plan->exchanges.size()) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "UNEXPECTED_MESSAGE",
+		                    "window halo info refers to an unknown stage");
+	}
+	const auto &exchange = plan->exchanges[msg.stage];
+	const auto pos = std::find(exchange.producers.begin(), exchange.producers.end(), worker);
+	if (!exchange.window_halo.enabled || pos == exchange.producers.end()) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "UNEXPECTED_MESSAGE",
+		                    "unexpected window halo info from participant");
+	}
+	const auto producer_idx = NumericCast<idx_t>(pos - exchange.producers.begin());
+	const auto producer_count = exchange.producers.size();
+	const idx_t frame_chunks = msg.info.head_chunks.size() + msg.info.tail_chunks.size();
+	const idx_t frame_bytes = SumChunkBytes(msg.info.head_chunks) + SumChunkBytes(msg.info.tail_chunks);
+	auto &allocator = BufferAllocator::Get(db);
+
+	if (exchange.window_halo.has_range_halo) {
+		if (msg.has_more || frame_chunks > 0) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "MALFORMED_MESSAGE",
+			                    "range window halo info must not carry row chunks or continuation frames");
+		}
+		vector<vector<WindowHaloRangeSliceRequest>> requests;
+		bool send_requests = false;
+		bool send_empty_deliveries = false;
+		{
+			std::lock_guard<std::mutex> guard(lock);
+			auto &state = window_halo_states[msg.stage];
+			if (!state.contributors.insert(worker).second) {
+				ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "UNEXPECTED_MESSAGE",
+				                    "duplicate window halo info from participant");
+			}
+			if (state.infos.empty()) {
+				state.infos.resize(producer_count);
+			}
+			state.infos[producer_idx] = std::move(msg.info);
+			if (state.contributors.size() == producer_count) {
+				requests = ComputeRangeHaloRequests(exchange.window_halo, state.infos);
+				state.infos.clear();
+				state.leading_by_target.resize(producer_count);
+				state.trailing_by_target.resize(producer_count);
+				for (idx_t src = 0; src < producer_count; src++) {
+					for (const auto &req : requests[src]) {
+						state.expected_slices.insert({src, req.target_producer_idx, req.is_leading});
+					}
+				}
+				send_requests = true;
+				send_empty_deliveries = state.expected_slices.empty();
+			}
+		}
+		if (send_requests) {
+			for (idx_t p = 0; p < producer_count; p++) {
+				const auto participant = exchange.producers[p];
+				if (participant != plan->Coordinator()) {
+					exchanges.GetLink(participant)
+					    .Send(MessageType::WINDOW_HALO_REQUEST,
+					          EncodeMessage(WindowHaloRequestMessage {msg.stage, std::move(requests[p])}, allocator));
+				}
+			}
+		}
+		if (send_empty_deliveries) {
+			for (idx_t p = 0; p < producer_count; p++) {
+				const auto participant = exchange.producers[p];
+				if (participant != plan->Coordinator()) {
+					vector<string> empty_lead;
+					vector<string> empty_trail;
+					SendBatchedHaloDelivery(exchanges.GetLink(participant), msg.stage, empty_lead, empty_trail,
+					                        allocator);
+				}
+			}
+		}
+		return;
+	}
+
+	// Row-count / global halo info streams in <= 16 MiB batches and accumulates directly into spillable
+	// BufferManager-backed ColumnDataCollections. Reserve cumulative quota atomically before decoding.
+	const idx_t max_bytes = MaxHaloAccumulatedBytes(db);
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		auto &state = window_halo_states[msg.stage];
+		if (state.incoming_infos.empty()) {
+			state.incoming_infos.resize(producer_count);
+		}
+		if (state.incoming_infos[producer_idx].complete) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "UNEXPECTED_MESSAGE",
+			                    "duplicate window halo info from participant");
+		}
+		if (frame_chunks > MAX_HALO_TOTAL_CHUNKS - state.accumulated_chunks ||
+		    frame_bytes > max_bytes - state.accumulated_bytes) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "MALFORMED_MESSAGE",
+			                    "accumulated window halo info exceeds limit");
+		}
+		state.accumulated_chunks += frame_chunks;
+		state.accumulated_bytes += frame_bytes;
+	}
+	auto decoded_head = DecodeHaloChunks(msg.info.head_chunks, exchange.window_halo.input_types, allocator);
+	auto decoded_tail = DecodeHaloChunks(msg.info.tail_chunks, exchange.window_halo.input_types, allocator);
+	msg.info.head_chunks.clear();
+	msg.info.tail_chunks.clear();
+
+	const idx_t max_head_rows = MaxValue(exchange.window_halo.rows_following, exchange.window_halo.global_first_rows);
+	const idx_t max_tail_rows = MaxValue(exchange.window_halo.rows_preceding, exchange.window_halo.global_last_rows);
+	auto &bm = BufferManager::GetBufferManager(db);
+
+	vector<idx_t> ready_row_counts;
+	vector<unique_ptr<ColumnDataCollection>> ready_heads;
+	vector<unique_ptr<ColumnDataCollection>> ready_tails;
+	bool send_deliveries = false;
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		auto &state = window_halo_states[msg.stage];
+		auto &incoming = state.incoming_infos[producer_idx];
+		AppendHaloChunks(decoded_head, exchange.window_halo.input_types, bm, incoming.head, incoming.head_append);
+		AppendHaloChunks(decoded_tail, exchange.window_halo.input_types, bm, incoming.tail, incoming.tail_append);
+		if ((incoming.head && incoming.head->Count() > max_head_rows) ||
+		    (incoming.tail && incoming.tail->Count() > max_tail_rows)) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "MALFORMED_MESSAGE",
+			                    "window halo info row count exceeds specification");
+		}
+		if (!msg.has_more) {
+			// Release ColumnDataAppendState BufferHandles immediately so finished head/tail blocks can spill and are
+			// never kept pinned in window_halo_states after ready_heads/ready_tails are moved out and destroyed.
+			incoming.head_append = ColumnDataAppendState {};
+			incoming.tail_append = ColumnDataAppendState {};
+			incoming.complete = true;
+			incoming.row_count = msg.info.row_count;
+			state.contributors.insert(worker);
+			if (state.contributors.size() == producer_count) {
+				ready_row_counts.resize(producer_count);
+				ready_heads.resize(producer_count);
+				ready_tails.resize(producer_count);
+				for (idx_t p = 0; p < producer_count; p++) {
+					ready_row_counts[p] = state.incoming_infos[p].row_count;
+					ready_heads[p] = std::move(state.incoming_infos[p].head);
+					ready_tails[p] = std::move(state.incoming_infos[p].tail);
+				}
+				send_deliveries = true;
+			}
+		}
+	}
+	decoded_head.clear();
+	decoded_tail.clear();
+	if (send_deliveries) {
+		for (idx_t p = 0; p < producer_count; p++) {
+			const auto participant = exchange.producers[p];
+			if (participant != plan->Coordinator()) {
+				auto delivery = ComputeRowHaloDelivery(exchange.window_halo, p, ready_row_counts, ready_heads,
+				                                       ready_tails, allocator);
+				SendBatchedHaloDelivery(exchanges.GetLink(participant), msg.stage, delivery.leading_chunks,
+				                        delivery.trailing_chunks, allocator);
+			}
+		}
+		ready_heads.clear();
+		ready_tails.clear();
+	}
+}
+
+void CoordinatorQuery::HandleWindowHaloSlice(idx_t worker, WindowHaloSliceMessage msg) {
+	if (msg.stage >= plan->exchanges.size()) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "UNEXPECTED_MESSAGE",
+		                    "window halo slice refers to an unknown stage");
+	}
+	const auto &exchange = plan->exchanges[msg.stage];
+	const auto pos = std::find(exchange.producers.begin(), exchange.producers.end(), worker);
+	if (!exchange.window_halo.enabled || !exchange.window_halo.has_range_halo || pos == exchange.producers.end() ||
+	    msg.target_producer_idx >= exchange.producers.size()) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "UNEXPECTED_MESSAGE",
+		                    "unexpected window halo slice from participant");
+	}
+	const auto src_idx = NumericCast<idx_t>(pos - exchange.producers.begin());
+	const auto producer_count = exchange.producers.size();
+	const idx_t frame_chunks = msg.chunks.size();
+	const idx_t frame_bytes = SumChunkBytes(msg.chunks);
+	const idx_t max_bytes = MaxHaloAccumulatedBytes(db);
+	const WindowHaloSliceKey key {src_idx, msg.target_producer_idx, msg.is_leading};
+
+	// Validate state, expected slice membership, and reserve cumulative quota before allocating BufferManager memory.
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		const auto it = window_halo_states.find(msg.stage);
+		if (it == window_halo_states.end()) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "UNEXPECTED_MESSAGE",
+			                    "window halo slice arrived before halo info");
+		}
+		auto &state = it->second;
+		if (state.expected_slices.count(key) == 0) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "UNEXPECTED_MESSAGE",
+			                    "unexpected or duplicate window halo slice");
+		}
+		if (frame_chunks > MAX_HALO_TOTAL_CHUNKS - state.accumulated_chunks ||
+		    frame_bytes > max_bytes - state.accumulated_bytes) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "MALFORMED_MESSAGE",
+			                    "accumulated window halo slices exceed limit");
+		}
+		state.accumulated_chunks += frame_chunks;
+		state.accumulated_bytes += frame_bytes;
+	}
+
+	auto &allocator = BufferAllocator::Get(db);
+	vector<AllocatedData> buffered_chunks;
+	buffered_chunks.reserve(msg.chunks.size());
+	for (const auto &chunk : msg.chunks) {
+		auto buf = allocator.Allocate(chunk.size());
+		memcpy(buf.get(), chunk.data(), chunk.size());
+		buffered_chunks.push_back(std::move(buf));
+	}
+	msg.chunks.clear();
+
+	vector<map<idx_t, vector<AllocatedData>>> ready_leading;
+	vector<map<idx_t, vector<AllocatedData>>> ready_trailing;
+	bool ready = false;
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		auto &state = window_halo_states.at(msg.stage);
+		auto &bucket = msg.is_leading ? state.leading_by_target[msg.target_producer_idx]
+		                              : state.trailing_by_target[msg.target_producer_idx];
+		auto &dest = bucket[src_idx];
+		for (auto &buf : buffered_chunks) {
+			dest.push_back(std::move(buf));
+		}
+		if (!msg.has_more) {
+			state.expected_slices.erase(key);
+		}
+		if (state.expected_slices.empty()) {
+			ready_leading = std::move(state.leading_by_target);
+			ready_trailing = std::move(state.trailing_by_target);
+			state.leading_by_target.clear();
+			state.trailing_by_target.clear();
+			ready = true;
+		}
+	}
+	if (ready) {
+		for (idx_t p = 0; p < producer_count; p++) {
+			const auto participant = exchange.producers[p];
+			if (participant != plan->Coordinator()) {
+				SendBatchedAllocatedHaloDelivery(exchanges.GetLink(participant), msg.stage, ready_leading[p],
+				                                 ready_trailing[p], allocator);
+			}
+		}
 	}
 }
 

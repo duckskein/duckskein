@@ -113,6 +113,76 @@ struct FileCreatedMessage {
 	static FileCreatedMessage Deserialize(Deserializer &deserializer);
 };
 
+struct RangeSampleMessage {
+	uint32_t exchange = 0;
+	idx_t total_rows = 0;
+	vector<string> keys;
+
+	void Serialize(Serializer &serializer) const;
+	static RangeSampleMessage Deserialize(Deserializer &deserializer);
+};
+
+struct RangeSplittersMessage {
+	uint32_t exchange = 0;
+	vector<string> splitters;
+
+	void Serialize(Serializer &serializer) const;
+	static RangeSplittersMessage Deserialize(Deserializer &deserializer);
+};
+
+struct WindowSummaryMessage {
+	uint32_t stage = 0;
+	WindowSummaryData summary;
+
+	void Serialize(Serializer &serializer) const;
+	static WindowSummaryMessage Deserialize(Deserializer &deserializer);
+};
+
+struct WindowPatchMessage {
+	uint32_t stage = 0;
+	WindowPatchData patch;
+
+	void Serialize(Serializer &serializer) const;
+	static WindowPatchMessage Deserialize(Deserializer &deserializer);
+};
+
+struct WindowHaloInfoMessage {
+	uint32_t stage = 0;
+	WindowHaloInfoData info;
+	bool has_more = false;
+
+	void Serialize(Serializer &serializer) const;
+	static WindowHaloInfoMessage Deserialize(Deserializer &deserializer);
+};
+
+struct WindowHaloRequestMessage {
+	uint32_t stage = 0;
+	vector<WindowHaloRangeSliceRequest> requests;
+
+	void Serialize(Serializer &serializer) const;
+	static WindowHaloRequestMessage Deserialize(Deserializer &deserializer);
+};
+
+struct WindowHaloSliceMessage {
+	uint32_t stage = 0;
+	idx_t target_producer_idx = 0;
+	bool is_leading = false;
+	vector<string> chunks;
+	bool has_more = false;
+
+	void Serialize(Serializer &serializer) const;
+	static WindowHaloSliceMessage Deserialize(Deserializer &deserializer);
+};
+
+struct WindowHaloDataMessage {
+	uint32_t stage = 0;
+	WindowHaloDelivery delivery;
+	bool has_more = false;
+
+	void Serialize(Serializer &serializer) const;
+	static WindowHaloDataMessage Deserialize(Deserializer &deserializer);
+};
+
 [[noreturn]] void ThrowMalformedMessage(const std::exception &error);
 
 template <class T>

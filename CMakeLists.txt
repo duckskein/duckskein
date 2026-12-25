@@ -37,7 +37,9 @@ set(EXTENSION_SOURCES
     src/exchange/exchange_source.cpp
     src/exchange/join_key_filter.cpp
     src/exchange/join_key_tap.cpp
+    src/exchange/materialized_exchange.cpp
     src/exchange/query_exchanges.cpp
+    src/exchange/range_partition.cpp
     src/exchange/row_batch.cpp
     src/exchange/spool.cpp
     src/execution/coordinator_query.cpp
@@ -46,6 +48,7 @@ set(EXTENSION_SOURCES
     src/execution/query_messages.cpp
     src/execution/running_queries.cpp
     src/execution/session_semantics.cpp
+    src/execution/window_exchange.cpp
     src/execution/worker_connection.cpp
     src/execution/worker_query.cpp
     src/execution/worker_server.cpp
@@ -60,7 +63,8 @@ set(EXTENSION_SOURCES
     src/planning/runtime_filter_planner.cpp
     src/planning/scan_files.cpp
     src/planning/statement_placement.cpp
-    src/planning/two_stage_aggregate.cpp)
+    src/planning/two_stage_aggregate.cpp
+    src/planning/window_placement.cpp)
 
 build_static_extension(${TARGET_NAME} ${EXTENSION_SOURCES})
 build_loadable_extension(${TARGET_NAME} " " ${EXTENSION_SOURCES})
