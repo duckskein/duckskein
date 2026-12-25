@@ -15,6 +15,7 @@
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/execution/operator/scan/physical_table_scan.hpp"
 #include "duckdb/main/client_data.hpp"
+#include "duckdb/parallel/task_executor.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 
 #include <algorithm>
@@ -37,6 +38,35 @@ bool ReadsVirtualColumn(const PhysicalTableScan &scan, column_t virtual_column) 
 		return column.HasPrimaryIndex() && column.GetPrimaryIndex() == virtual_column;
 	});
 }
+
+class CountRowGroupsTask : public BaseExecutorTask {
+public:
+	CountRowGroupsTask(TaskExecutor &executor, ClientContext &context_p, const PhysicalTableScan &scan_p,
+	                   const OpenFileInfo &file_p, idx_t &count_p)
+	    : BaseExecutorTask(executor), context(context_p), scan(scan_p), file(file_p), count(count_p) {
+	}
+
+	void ExecuteTask() override {
+		// The function of the scan describes the files of a scan only if all their metadata is cached. The function
+		// that it wraps describes any one file.
+		auto &bind_data = scan.bind_data->Cast<MultiFileBindData>();
+		auto &options = bind_data.bind_data->Cast<TableFunctionMultiFileData>().options;
+		const auto reader = bind_data.interface->CreateReader(context, file, options, bind_data.file_options);
+		auto &file_reader = reader->Cast<TableFunctionFileReader>();
+		const BoundTableFunction function(file_reader.GetFunction());
+		GetPartitionStatsInput input(function, file_reader.bind_data.get());
+		count = MaxValue<idx_t>(1, function.get_partition_stats(context, input).size());
+	}
+	string TaskType() const override {
+		return "CountRowGroupsTask";
+	}
+
+private:
+	ClientContext &context;
+	const PhysicalTableScan &scan;
+	const OpenFileInfo &file;
+	idx_t &count;
+};
 
 } // namespace
 
@@ -111,44 +141,67 @@ void EstimateRowsByFileSize(const LogicalGet &scan) {
 	bind_data.bind_data->Cast<TableFunctionMultiFileData>().cardinality = static_cast<idx_t>(std::round(rows_per_file));
 }
 
-idx_t CountRowGroups(ClientContext &context, const PhysicalTableScan &scan, const OpenFileInfo &file) {
+vector<idx_t> CountRowGroups(ClientContext &context, const PhysicalTableScan &scan, const vector<OpenFileInfo> &files) {
+	vector<idx_t> counts(files.size(), 1);
 	if (!scan.function.get_partition_stats) {
-		return 1;
+		return counts;
 	}
-	// The function of the scan describes the files of a scan only if all their metadata is cached. The function that
-	// it wraps describes any one file.
-	auto &bind_data = scan.bind_data->Cast<MultiFileBindData>();
-	auto &options = bind_data.bind_data->Cast<TableFunctionMultiFileData>().options;
-	auto reader = bind_data.interface->CreateReader(context, file, options, bind_data.file_options);
-	auto &file_reader = reader->Cast<TableFunctionFileReader>();
-	const BoundTableFunction function(file_reader.GetFunction());
-	GetPartitionStatsInput input(function, file_reader.bind_data.get());
-	return MaxValue<idx_t>(1, function.get_partition_stats(context, input).size());
+	TaskExecutor executor(context);
+	for (idx_t i = 0; i < files.size(); i++) {
+		executor.ScheduleTask(make_uniq<CountRowGroupsTask>(executor, context, scan, files[i], counts[i]));
+	}
+	executor.WorkOnTasks();
+	return counts;
 }
 
-vector<shared_ptr<MultiFileList>> SplitScanFiles(const vector<ScanFile> &files, uint32_t worker_count,
-                                                 const std::function<idx_t(const OpenFileInfo &)> &count_row_groups) {
-	double total = 0;
-	for (auto &file : files) {
-		total += static_cast<double>(file.size_bytes);
+vector<shared_ptr<MultiFileList>>
+SplitScanFiles(vector<ScanFile> files, uint32_t worker_count, bool ordered,
+               const std::function<vector<idx_t>(const vector<OpenFileInfo> &)> &count_row_groups) {
+	if (!ordered) {
+		// Neighbors in this list are `worker_count` files apart, and then it is split like any other.
+		vector<ScanFile> in_turns;
+		for (idx_t first = 0; first < worker_count; first++) {
+			for (idx_t i = first; i < files.size(); i += worker_count) {
+				in_turns.push_back(std::move(files[i]));
+			}
+		}
+		files = std::move(in_turns);
+	}
+	// Where each file starts, and where the last one ends
+	vector<double> starts {0};
+	for (const auto &file : files) {
+		starts.push_back(starts.back() + static_cast<double>(file.size_bytes));
+	}
+	const double share = starts.back() / worker_count;
+	// Whether the end of a share lies in the file, and so far from both ends of the file that a cut there matters
+	const auto needs_cut = [&](idx_t file) {
+		const double tolerance = MAX_UNEVENNESS * share;
+		return std::floor((starts[file] + tolerance) / share) < std::floor((starts[file + 1] - tolerance) / share);
+	};
+	vector<idx_t> cut;
+	vector<OpenFileInfo> cut_files;
+	for (idx_t i = 0; i < files.size(); i++) {
+		if (needs_cut(i)) {
+			cut.push_back(i);
+			cut_files.push_back(files[i].file);
+		}
+	}
+	// A row group, or a file that is not cut
+	vector<idx_t> unit_counts(files.size(), 1);
+	if (!cut.empty()) {
+		const auto row_group_counts = count_row_groups(cut_files);
+		for (idx_t i = 0; i < cut.size(); i++) {
+			unit_counts[cut[i]] = row_group_counts[i];
+		}
 	}
 
-	const double share = total / worker_count;
-	// Whether the end of a share lies in the file, and so far from both ends of the file that a cut there matters
-	const auto needs_cut = [&](double begin, double end) {
-		const double tolerance = MAX_UNEVENNESS * share;
-		return std::floor((begin + tolerance) / share) < std::floor((end - tolerance) / share);
-	};
-
 	vector<vector<OpenFileInfo>> parts(worker_count);
-	double file_start = 0;
-	for (auto &file : files) {
-		const double file_end = file_start + static_cast<double>(file.size_bytes);
-		const idx_t unit_count = needs_cut(file_start, file_end) ? count_row_groups(file.file) : 1;
-		const double unit_bytes = (file_end - file_start) / static_cast<double>(unit_count);
-		// A row group, or a file that has only one, goes to the part that holds its middle.
+	for (idx_t i = 0; i < files.size(); i++) {
+		const auto unit_count = unit_counts[i];
+		const double unit_bytes = static_cast<double>(files[i].size_bytes) / static_cast<double>(unit_count);
+		// A unit goes to the part that holds its middle.
 		const auto part_of = [&](idx_t unit) {
-			const double middle = file_start + (static_cast<double>(unit) + 0.5) * unit_bytes;
+			const double middle = starts[i] + (static_cast<double>(unit) + 0.5) * unit_bytes;
 			return MinValue<idx_t>(static_cast<idx_t>(middle / share), worker_count - 1);
 		};
 		for (idx_t begin = 0; begin < unit_count;) {
@@ -157,13 +210,12 @@ vector<shared_ptr<MultiFileList>> SplitScanFiles(const vector<ScanFile> &files, 
 			while (end < unit_count && part_of(end) == part) {
 				end++;
 			}
-			parts[part].push_back(file.file);
+			parts[part].push_back(files[i].file);
 			if (end - begin < unit_count) {
 				parts[part].back().row_groups = RowGroupRange {begin, end};
 			}
 			begin = end;
 		}
-		file_start = file_end;
 	}
 
 	vector<shared_ptr<MultiFileList>> lists;

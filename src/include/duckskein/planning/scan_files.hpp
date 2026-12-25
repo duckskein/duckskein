@@ -35,15 +35,19 @@ bool ResolveScanFiles(ClientContext &context, const PhysicalTableScan &scan, con
 // rows as the one that it has opened, which can be far off. This also takes their sizes into account.
 void EstimateRowsByFileSize(const LogicalGet &scan);
 
-// Reads the number of row groups of a file from its metadata. Returns 1 if the format has no row groups to split by.
-idx_t CountRowGroups(ClientContext &context, const PhysicalTableScan &scan, const OpenFileInfo &file);
+// Reads the number of row groups of each file from its metadata, of several files at once. It is 1 if the format has no
+// row groups to split by.
+vector<idx_t> CountRowGroups(ClientContext &context, const PhysicalTableScan &scan, const vector<OpenFileInfo> &files);
 
-// Splits a scan into `worker_count` contiguous parts of about the same number of bytes. Reading the parts one after the
-// other gives the rows in the order of a local scan. Some parts are empty if there is not enough to split.
-// Cuts lie between files, or between the row groups of a file that would make the parts too uneven. Only those files,
-// fewer than there are Workers, are passed to `count_row_groups`, which has to open them.
-vector<shared_ptr<MultiFileList>> SplitScanFiles(const vector<ScanFile> &files, uint32_t worker_count,
-                                                 const std::function<idx_t(const OpenFileInfo &)> &count_row_groups);
+// Splits a scan into `worker_count` parts of about the same number of bytes. If `ordered`, reading the parts one after
+// the other gives the rows in the order of a local scan. Otherwise, the Workers get the files in turns, because files
+// next to each other often have similar values, and a filter would leave all of the work to a few Workers.
+// Some parts are empty if there is not enough to split. Cuts lie between files, or between the row groups of a file
+// that would make the parts too uneven. Only those files, fewer than there are Workers, are passed to
+// `count_row_groups`, which has to open them.
+vector<shared_ptr<MultiFileList>>
+SplitScanFiles(vector<ScanFile> files, uint32_t worker_count, bool ordered,
+               const std::function<vector<idx_t>(const vector<OpenFileInfo> &)> &count_row_groups);
 
 // Fails with SNAPSHOT_INVALID if a local file on this worker is not the one that the coordinator planned with. Remote
 // files need no check here: their entity tag travels with the plan, and the file system compares it when it reads.

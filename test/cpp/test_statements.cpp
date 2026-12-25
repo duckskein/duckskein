@@ -161,6 +161,29 @@ TEST_CASE("Workers read a large file in parts even if few rows pass the filter (
 	cluster.Compare(sql);
 }
 
+TEST_CASE("All Workers have work if a filter only passes neighboring files (DSK-SOURCE-021)", "[statements]") {
+	TestCluster cluster;
+	TestDirectory directory;
+	auto &coordinator = cluster.Coordinator();
+	for (idx_t file = 0; file < 9; file++) {
+		Run(coordinator,
+		    StringUtil::Format("COPY (SELECT i, i %% 50 AS g FROM range(%llu, %llu) t(i)) TO '%s'", file * 1000,
+		                       file * 1000 + 1000, directory.Path(std::to_string(file) + ".parquet")));
+	}
+	const auto files = "'" + directory.Path("*.parquet") + "'";
+	const string filter = " WHERE i >= 3000 AND i < 6000";
+	const auto text = Rows(
+	    *cluster.RunDistributed("EXPLAIN ANALYZE SELECT i, count(*) OVER (PARTITION BY g) FROM " + files + filter))[0];
+	INFO(text);
+	REQUIRE(StringUtil::Contains(text, "3 Workers, 3000 rows"));
+	REQUIRE(StringUtil::Contains(text, "at most 1000 rows by one"));
+	cluster.Compare("SELECT i, count(*) OVER (PARTITION BY g) FROM " + files + filter);
+	// These depend on the order of the files.
+	cluster.Compare("SELECT * FROM " + files + filter, /*ordered=*/true);
+	cluster.Compare("SELECT i, row_number() OVER () FROM " + files, /*ordered=*/true);
+	cluster.Compare("SELECT count(*), sum(i) FROM (FROM " + files + " LIMIT 1700 OFFSET 1300)");
+}
+
 TEST_CASE("The user decides whether statements use a cluster (DSK-OPT-023)", "[statements]") {
 	TestCluster cluster;
 	TestDirectory directory;

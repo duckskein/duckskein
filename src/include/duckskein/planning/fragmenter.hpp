@@ -74,7 +74,7 @@ public:
 private:
 	Fragment Place(PhysicalOperator &op, bool order_matters);
 	Fragment PlaceChild(PhysicalOperator &op, idx_t child, bool order_matters);
-	Fragment PlaceFileScan(PhysicalTableScan &scan);
+	Fragment PlaceFileScan(PhysicalTableScan &scan, bool order_matters);
 	Fragment PlaceRowWise(PhysicalOperator &op, bool order_matters);
 	Fragment PlaceJoin(PhysicalOperator &op, bool order_matters);
 	Fragment PlaceUnion(PhysicalOperator &op, bool order_matters);

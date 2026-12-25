@@ -312,7 +312,7 @@ void Fragmenter::ShowStages() {
 Fragment Fragmenter::Place(PhysicalOperator &op, bool order_matters) {
 	switch (op.type) {
 	case PhysicalOperatorType::TABLE_SCAN:
-		return PlaceFileScan(op.Cast<PhysicalTableScan>());
+		return PlaceFileScan(op.Cast<PhysicalTableScan>(), order_matters);
 	case PhysicalOperatorType::COLUMN_DATA_SCAN:
 	case PhysicalOperatorType::DUMMY_SCAN:
 	case PhysicalOperatorType::EMPTY_RESULT: {
@@ -393,7 +393,7 @@ Fragment Fragmenter::PlaceOnOne(PhysicalOperator &op, vector<Fragment> children,
 	return result;
 }
 
-Fragment Fragmenter::PlaceFileScan(PhysicalTableScan &scan) {
+Fragment Fragmenter::PlaceFileScan(PhysicalTableScan &scan, bool order_matters) {
 	Fragment result(scan);
 	result.coordinator_only = FindWorkerObstacle(context, scan);
 	if (!result.coordinator_only.empty()) {
@@ -412,27 +412,27 @@ Fragment Fragmenter::PlaceFileScan(PhysicalTableScan &scan) {
 		}
 		reads_local_files = reads_local_files || !FileSystem::IsRemoteFile(file.file.path);
 	}
-	const bool is_small = files.size() <= 1 && EstimateRowsBeforeFilters(context, scan) <= MAX_REPLICATED_ROWS;
-	if (is_small) {
-		result.distribution = Distribution::REPLICATED;
-		scan_files[scan] =
-		    SplitScanFiles(files, 1, [&](const OpenFileInfo &file) { return CountRowGroups(context, scan, file); });
-		return result;
-	}
-	auto split = SplitScanFiles(files, NumericCast<uint32_t>(worker_count),
-	                            [&](const OpenFileInfo &file) { return CountRowGroups(context, scan, file); });
-	const auto active_parts = std::count_if(split.begin(), split.end(),
-	                                        [](const shared_ptr<MultiFileList> &part) { return !part->IsEmpty(); });
-	if (active_parts <= 1) {
-		// Only one Worker would read anything (e.g., a single CSV or single-row-group Parquet file).
-		result.distribution = Distribution::SINGLE;
+	const auto read_all = [&](Distribution distribution) {
 		vector<OpenFileInfo> all;
 		all.reserve(files.size());
 		for (const auto &file : files) {
 			all.push_back(file.file);
 		}
 		scan_files[scan] = {make_shared_ptr<SimpleMultiFileList>(std::move(all))};
+		result.distribution = distribution;
 		return result;
+	};
+	if (files.size() <= 1 && EstimateRowsBeforeFilters(context, scan) <= MAX_REPLICATED_ROWS) {
+		return read_all(Distribution::REPLICATED);
+	}
+	const bool ordered = order_matters && PhysicalPlanGenerator::PreserveInsertionOrder(context, scan);
+	auto split = SplitScanFiles(files, NumericCast<uint32_t>(worker_count), ordered,
+	                            [&](const vector<OpenFileInfo> &cut) { return CountRowGroups(context, scan, cut); });
+	const auto active_parts = std::count_if(split.begin(), split.end(),
+	                                        [](const shared_ptr<MultiFileList> &part) { return !part->IsEmpty(); });
+	if (active_parts <= 1) {
+		// Only one Worker would read anything (e.g., a single CSV or single-row-group Parquet file).
+		return read_all(Distribution::SINGLE);
 	}
 	result.distribution = Distribution::PARTITIONED;
 	scan_files[scan] = std::move(split);

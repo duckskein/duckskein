@@ -173,7 +173,7 @@ TEST_CASE("What the user stated about a file is not checked (DSK-SOURCE-003)", "
 	}
 }
 
-TEST_CASE("Scans are split into contiguous parts of about equal size (DSK-SOURCE-006, DSK-SOURCE-016)",
+TEST_CASE("Scans are split into parts of about equal size (DSK-SOURCE-006, DSK-SOURCE-016, DSK-SOURCE-021)",
           "[duckskein][provider]") {
 	const auto file = [](const string &path, uint64_t size_bytes) {
 		return ScanFile {OpenFileInfo(path), size_bytes};
@@ -181,11 +181,15 @@ TEST_CASE("Scans are split into contiguous parts of about equal size (DSK-SOURCE
 	// The files whose metadata was read. A file without an entry in `row_groups` has one row group.
 	vector<string> opened;
 	unordered_map<string, idx_t> row_groups;
-	const auto split = [&](const vector<ScanFile> &files, uint32_t worker_count) {
-		return SplitScanFiles(files, worker_count, [&](const OpenFileInfo &info) {
-			opened.push_back(info.path);
-			const auto entry = row_groups.find(info.path);
-			return entry == row_groups.end() ? 1 : entry->second;
+	const auto split = [&](const vector<ScanFile> &files, uint32_t worker_count, bool ordered = true) {
+		return SplitScanFiles(files, worker_count, ordered, [&](const vector<OpenFileInfo> &cut_files) {
+			vector<idx_t> counts;
+			for (const auto &info : cut_files) {
+				opened.push_back(info.path);
+				const auto entry = row_groups.find(info.path);
+				counts.push_back(entry == row_groups.end() ? 1 : entry->second);
+			}
+			return counts;
 		});
 	};
 	// One line per part: "path" for a whole file, "path[begin,end)" for a range of row groups.
@@ -232,6 +236,23 @@ TEST_CASE("Scans are split into contiguous parts of about equal size (DSK-SOURCE
 		REQUIRE(describe(split({file("a", 30), file("b", 30), file("c", 30), file("d", 30)}, 3)) ==
 		        vector<string> {"a b[0,3)", "b[3,10) c[0,7)", "c[7,10) d"});
 		REQUIRE(opened == vector<string> {"b", "c"});
+	}
+	SECTION("Without an order, every part has files from the whole list") {
+		vector<ScanFile> files;
+		for (idx_t i = 0; i < 12; i++) {
+			files.push_back(file(std::to_string(i), 100));
+		}
+		REQUIRE(describe(split(files, 3, /*ordered=*/false)) == vector<string> {"0 3 6 9", "1 4 7 10", "2 5 8 11"});
+		REQUIRE(opened.empty());
+		// The sizes still decide how much a part has.
+		row_groups = {{"6", 10}, {"11", 10}};
+		files.resize(8);
+		files[0].size_bytes = 200;
+		REQUIRE(describe(split(files, 3, /*ordered=*/false)) == vector<string> {"0 3", "6 1 4", "7 2 5"});
+		files[6].size_bytes = 400;
+		REQUIRE(describe(split(files, 3, /*ordered=*/false)) == vector<string> {"0 3 6[0,2)", "6[2,10) 1", "4 7 2 5"});
+		REQUIRE(describe(split({file("a", 10), file("b", 10)}, 5, /*ordered=*/false)) ==
+		        describe(split({file("a", 10), file("b", 10)}, 5)));
 	}
 	SECTION("Fewer files than workers") {
 		auto parts = describe(split({file("a", 10), file("b", 10)}, 5));
