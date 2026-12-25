@@ -85,6 +85,10 @@ public:
 	void Flush();
 	// Drops the messages that are not written yet.
 	void Close();
+	// True if writing to the connection failed or Close() dropped unsent/in-flight messages.
+	bool HasWriteError() const;
+	// True when no non-heartbeat outgoing message is queued or currently being written.
+	bool OutboxEmpty() const;
 
 private:
 	struct OutgoingMessage {
@@ -97,10 +101,12 @@ private:
 	Allocator &allocator;
 	const uint32_t timeout_ms;
 
-	std::mutex lock;
+	mutable std::mutex lock;
 	std::condition_variable changed;
 	deque<OutgoingMessage> outbox;
 	bool writing = false;
+	bool writing_data = false;
+	bool write_failed = false;
 	unique_ptr<TcpStream> stream;
 	bool closed = false;
 	std::exception_ptr write_error;

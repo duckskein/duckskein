@@ -85,11 +85,14 @@ void Link::Write() {
 			return;
 		}
 		OutgoingMessage message {MessageType::HEARTBEAT, nullptr};
+		bool is_data = false;
 		if (!outbox.empty()) {
 			message = std::move(outbox.front());
 			outbox.pop_front();
+			is_data = true;
 		}
 		writing = true;
+		writing_data = is_data;
 		guard.unlock();
 		try {
 			const_data_ptr_t data = message.payload ? message.payload->GetData() : nullptr;
@@ -99,13 +102,20 @@ void Link::Write() {
 			guard.lock();
 			if (!closed) {
 				write_error = std::current_exception();
+				write_failed = true;
+			} else if (is_data) {
+				write_failed = true;
 			}
+			writing = false;
+			writing_data = false;
+			changed.notify_all();
 			guard.unlock();
 			Close();
 			return;
 		}
 		guard.lock();
 		writing = false;
+		writing_data = false;
 		changed.notify_all();
 	}
 }
@@ -117,12 +127,25 @@ void Link::Flush() {
 
 void Link::Close() {
 	std::lock_guard<std::mutex> guard(lock);
+	if (!outbox.empty() || writing_data) {
+		write_failed = true;
+	}
 	closed = true;
 	outbox.clear();
 	changed.notify_all();
 	if (stream) {
 		stream->Close();
 	}
+}
+
+bool Link::HasWriteError() const {
+	std::lock_guard<std::mutex> guard(lock);
+	return write_failed;
+}
+
+bool Link::OutboxEmpty() const {
+	std::lock_guard<std::mutex> guard(lock);
+	return outbox.empty() && !writing_data;
 }
 
 } // namespace duckskein

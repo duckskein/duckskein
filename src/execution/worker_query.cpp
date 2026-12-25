@@ -244,14 +244,22 @@ void WorkerQuery::ServeCoordinator(unique_ptr<TcpStream> connection) {
 			link.Flush();
 		}
 	}
+	if (!received_stop_query) {
+		// Close the Coordinator link before Stop() so any racing ExchangeOutput::Finish() sees closed == true
+		// instead of reporting success after enqueueing EXCHANGE_END onto a dead link.
+		link.Close();
+	}
 	Stop();
-	// If the connection has broken, the statement may have succeeded, but only if this Worker finished sending every
-	// COPY report (including EXCHANGE_END).
+	// If the connection broke without STOP_QUERY, the statement may have succeeded only if every COPY report finished
+	// and no outgoing message was dropped or failed to write.
 	bool incomplete_copy = false;
-	{
+	if (!received_stop_query) {
 		std::lock_guard<std::mutex> guard(lock);
-		incomplete_copy = std::any_of(copy_reports.begin(), copy_reports.end(),
-		                              [](const shared_ptr<ExchangeOutput> &report) { return !report->HasFinished(); });
+		incomplete_copy =
+		    !copy_reports.empty() &&
+		    (link.HasWriteError() || !link.OutboxEmpty() ||
+		     std::any_of(copy_reports.begin(), copy_reports.end(),
+		                 [](const shared_ptr<ExchangeOutput> &report) { return !report->HasFinished(); }));
 	}
 	if (incomplete_copy) {
 		DiscardFiles();
@@ -408,8 +416,10 @@ void WorkerQuery::HandleCoordinatorMessage(MessageType type, AllocatedData paylo
 		break;
 	}
 	case MessageType::STOP_QUERY: {
+		const auto stop = DecodeMessage<StopQueryMessage>(payload);
+		received_stop_query = true;
 		Stop();
-		if (DecodeMessage<StopQueryMessage>(payload).discard_files) {
+		if (stop.discard_files) {
 			DiscardFiles();
 		}
 		exchanges.GetLink(Coordinator()).Send(MessageType::QUERY_STOPPED);

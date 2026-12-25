@@ -1,7 +1,9 @@
 #include "duckskein/planning/snapshot_scan.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_function_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/type_catalog_entry.hpp"
 #include "duckdb/common/exception/binder_exception.hpp"
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/hive_partitioning.hpp"
@@ -17,7 +19,9 @@
 #include "duckdb/execution/operator/scan/physical_table_scan.hpp"
 #include "duckdb/main/client_data.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/parser/expression/cast_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
+#include "duckdb/parser/expression/type_expression.hpp"
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/planner/binder.hpp"
@@ -160,6 +164,39 @@ void ValidateSnapshotType(const LogicalType &type, idx_t depth = 0, idx_t array_
 	}
 }
 
+void ValidateSnapshotValue(const Value &value, idx_t depth = 0) {
+	ValidateSnapshotType(value.type(), depth);
+	if (value.IsNull()) {
+		return;
+	}
+	switch (value.type().id()) {
+	case LogicalTypeId::TYPE:
+		ValidateSnapshotType(TypeValue::GetType(value), depth + 1);
+		break;
+	case LogicalTypeId::STRUCT:
+	case LogicalTypeId::TUPLE:
+	case LogicalTypeId::UNION:
+	case LogicalTypeId::VARIANT:
+		for (const auto &child : StructValue::GetChildren(value)) {
+			ValidateSnapshotValue(child, depth + 1);
+		}
+		break;
+	case LogicalTypeId::LIST:
+	case LogicalTypeId::MAP:
+		for (const auto &child : ListValue::GetChildren(value)) {
+			ValidateSnapshotValue(child, depth + 1);
+		}
+		break;
+	case LogicalTypeId::ARRAY:
+		for (const auto &child : ArrayValue::GetChildren(value)) {
+			ValidateSnapshotValue(child, depth + 1);
+		}
+		break;
+	default:
+		break;
+	}
+}
+
 bool IsLocalPath(const string &path) {
 	return !FileSystem::IsRemoteFile(path) && Path::FromString(path).IsLocal();
 }
@@ -222,6 +259,16 @@ bool InspectFileOptions(const TableFunctionMultiFileWrapper &wrapper, const Tabl
 	return true;
 }
 
+bool HasNonSystemQualification(const QualifiedName &qname) {
+	const auto &catalog = qname.Catalog();
+	const auto schema_path = qname.SchemaPath();
+	const bool bad_catalog = !catalog.empty() && !StringUtil::CIEquals(catalog.GetIdentifierName(), "system");
+	const bool bad_schema =
+	    schema_path.size() > 1 ||
+	    (schema_path.size() == 1 && !StringUtil::CIEquals(schema_path[0].GetIdentifierName(), "main"));
+	return bad_catalog || bad_schema;
+}
+
 bool ValidateParsedDefaultExpression(const ParsedExpression &expr, string &obstacle, idx_t depth = 0) {
 	if (depth > MAX_WIRE_TYPE_DEPTH) {
 		obstacle = "default expression exceeds maximum nesting depth";
@@ -230,23 +277,32 @@ bool ValidateParsedDefaultExpression(const ParsedExpression &expr, string &obsta
 	switch (expr.GetExpressionClass()) {
 	case ExpressionClass::FUNCTION: {
 		const auto &fn = expr.Cast<FunctionExpression>();
-		if (IsSessionFunction(fn.FunctionName().GetIdentifierName())) {
+		const auto &fn_name = fn.FunctionName().GetIdentifierName();
+		if (IsSessionFunction(fn_name)) {
 			obstacle = "a function uses the state of the session";
 			return false;
 		}
-		const auto &qname = fn.GetQualifiedName();
-		const auto &catalog = qname.Catalog();
-		const auto schema_path = qname.SchemaPath();
-		const bool bad_catalog = !catalog.empty() && !StringUtil::CIEquals(catalog.GetIdentifierName(), "system");
-		const bool bad_schema =
-		    schema_path.size() > 1 ||
-		    (schema_path.size() == 1 && !StringUtil::CIEquals(schema_path[0].GetIdentifierName(), "main"));
-		if (bad_catalog || bad_schema) {
+		if (StringUtil::CIEquals(fn_name, "make_type")) {
+			obstacle = "a default expression cannot use make_type";
+			return false;
+		}
+		if (HasNonSystemQualification(fn.GetQualifiedName())) {
 			obstacle = "a default expression references a non-system function";
 			return false;
 		}
 		break;
 	}
+	case ExpressionClass::TYPE:
+		if (HasNonSystemQualification(expr.Cast<TypeExpression>().GetQualifiedName())) {
+			obstacle = "a default expression references a non-system type";
+			return false;
+		}
+		break;
+	case ExpressionClass::CAST:
+		if (!ValidateParsedDefaultExpression(expr.Cast<CastExpression>().TargetType(), obstacle, depth + 1)) {
+			return false;
+		}
+		break;
 	case ExpressionClass::SUBQUERY:
 	case ExpressionClass::LAMBDA:
 	case ExpressionClass::LAMBDA_REF:
@@ -280,10 +336,49 @@ bool ValidateDefaultExpressions(ClientContext &context, const MultiFileColumnDef
 		}
 		auto binder = Binder::CreateBinder(context);
 		binder->SetCanContainNulls(true);
+		string catalog_obstacle;
+		binder->SetCatalogLookupCallback([&](CatalogEntry &entry) {
+			if (!catalog_obstacle.empty()) {
+				return;
+			}
+			if (entry.type == CatalogType::TYPE_ENTRY) {
+				// Built-in types are synthesized per-schema by DefaultTypeGenerator with internal == true; user
+				// CREATE TYPE entries have internal == false, and connection-scoped C API custom types are aliased
+				// SYSTEM_CATALOG entries without an extension_name.
+				const auto &type_entry = entry.Cast<TypeCatalogEntry>();
+				if (!entry.internal || (entry.ParentCatalog().IsSystemCatalog() && entry.extension_name.empty() &&
+				                        type_entry.user_type.HasAlias())) {
+					catalog_obstacle = "a default expression references a non-builtin type";
+				}
+				return;
+			}
+			if (!entry.ParentCatalog().IsSystemCatalog()) {
+				catalog_obstacle = "a default expression references a non-system catalog entry";
+				return;
+			}
+			if (entry.type == CatalogType::SCALAR_FUNCTION_ENTRY) {
+				if (IsSessionFunction(entry.name.GetIdentifierName())) {
+					catalog_obstacle = "a function uses the state of the session";
+					return;
+				}
+				using plain_scalar_function_t = void (*)(DataChunk &, ExpressionState &, Vector &);
+				for (const auto &fn : entry.Cast<ScalarFunctionCatalogEntry>().functions.functions) {
+					if (fn->HasExtraFunctionInfo() ||
+					    (fn->HasFunctionCallback() && !fn->GetFunctionCallback().target<plain_scalar_function_t>())) {
+						catalog_obstacle = "a function is only registered in this process";
+						return;
+					}
+				}
+			}
+		});
 		ConstantBinder constant_binder(*binder, context, "default value");
 		auto expr_copy = column.default_expression->Copy();
 		LogicalType target_type = column.type;
 		auto bound = constant_binder.Bind(expr_copy, &target_type);
+		if (!catalog_obstacle.empty()) {
+			obstacle = std::move(catalog_obstacle);
+			return false;
+		}
 		const auto &props = binder->GetStatementProperties();
 		if (props.always_require_rebind || !props.read_databases.empty()) {
 			obstacle = "a default expression depends on session or catalog state";
@@ -420,8 +515,11 @@ bool HasValidColumnIndexType(const ColumnIndex &col_idx) {
 	return shallow == expected;
 }
 
-void ValidateColumnIndexNode(const ColumnIndex &col_idx, const LogicalType &cur_type, bool in_pushdown_extract,
-                             idx_t depth = 0) {
+enum class ColumnIndexMode { GLOBAL, LOCAL_PARQUET };
+
+void ValidateColumnIndexNode(const ColumnIndex &col_idx, const LogicalType &cur_type,
+                             optional_ptr<const MultiFileColumnDefinition> col_def, ColumnIndexMode mode,
+                             bool in_pushdown_extract, idx_t depth = 0) {
 	if (depth > MAX_WIRE_TYPE_DEPTH) {
 		throw SerializationException("snapshot scan column_id exceeds maximum nesting depth");
 	}
@@ -446,17 +544,29 @@ void ValidateColumnIndexNode(const ColumnIndex &col_idx, const LogicalType &cur_
 			if (field_idx >= fields.size() || field_idx >= declared_fields.size()) {
 				throw SerializationException("snapshot scan PUSHDOWN_EXTRACT field index is out of bounds");
 			}
-			ValidateColumnIndexNode(child, fields[field_idx].second, /*in_pushdown_extract=*/true, depth + 1);
+			optional_ptr<const MultiFileColumnDefinition> child_def;
+			if (col_def && field_idx < col_def->children.size()) {
+				child_def = col_def->children[field_idx];
+			}
+			ValidateColumnIndexNode(child, fields[field_idx].second, child_def, mode, /*in_pushdown_extract=*/true,
+			                        depth + 1);
 		} else {
 			if (cur_type.id() != LogicalTypeId::VARIANT || col_idx.GetType().id() != LogicalTypeId::VARIANT) {
 				throw SerializationException("snapshot scan named PUSHDOWN_EXTRACT requires a VARIANT column");
 			}
-			ValidateColumnIndexNode(child, cur_type, /*in_pushdown_extract=*/true, depth + 1);
+			ValidateColumnIndexNode(child, cur_type, nullptr, mode, /*in_pushdown_extract=*/true, depth + 1);
 		}
 		return;
 	}
-	if (in_pushdown_extract && !col_idx.HasType()) {
-		throw SerializationException("snapshot scan PUSHDOWN_EXTRACT leaf lacks type information");
+	if (in_pushdown_extract) {
+		if (!col_idx.HasType()) {
+			throw SerializationException("snapshot scan PUSHDOWN_EXTRACT leaf lacks type information");
+		}
+		if (mode == ColumnIndexMode::GLOBAL && !col_idx.GetChildIndexes().empty()) {
+			throw SerializationException("snapshot scan PUSHDOWN_EXTRACT leaf cannot have child column_ids");
+		}
+	} else if (mode == ColumnIndexMode::GLOBAL && col_idx.HasType()) {
+		throw SerializationException("snapshot scan FULL_READ column_id cannot carry type information");
 	}
 	if (col_idx.GetChildIndexes().empty()) {
 		return;
@@ -472,36 +582,56 @@ void ValidateColumnIndexNode(const ColumnIndex &col_idx, const LogicalType &cur_
 			if (!child.HasPrimaryIndex() || child.GetPrimaryIndex() >= fields.size()) {
 				throw SerializationException("snapshot scan STRUCT child column_id is out of bounds");
 			}
-			ValidateColumnIndexNode(child, fields[child.GetPrimaryIndex()].second, /*in_pushdown_extract=*/false,
+			const auto field_idx = child.GetPrimaryIndex();
+			optional_ptr<const MultiFileColumnDefinition> child_def;
+			if (col_def && field_idx < col_def->children.size()) {
+				child_def = col_def->children[field_idx];
+			}
+			ValidateColumnIndexNode(child, fields[field_idx].second, child_def, mode, /*in_pushdown_extract=*/false,
 			                        depth + 1);
 			break;
 		}
 		case LogicalTypeId::LIST:
+		case LogicalTypeId::ARRAY: {
 			if (!child.HasPrimaryIndex() || child.GetPrimaryIndex() != 0) {
-				throw SerializationException("snapshot scan LIST child column_id is out of bounds");
+				throw SerializationException("snapshot scan LIST/ARRAY child column_id is out of bounds");
 			}
-			ValidateColumnIndexNode(child, ListType::GetChildType(cur_type), /*in_pushdown_extract=*/false, depth + 1);
-			break;
-		case LogicalTypeId::ARRAY:
-			if (!child.HasPrimaryIndex() || child.GetPrimaryIndex() != 0) {
-				throw SerializationException("snapshot scan ARRAY child column_id is out of bounds");
+			const auto &elem_type = cur_type.id() == LogicalTypeId::LIST ? ListType::GetChildType(cur_type)
+			                                                             : ArrayType::GetChildType(cur_type);
+			optional_ptr<const MultiFileColumnDefinition> child_def;
+			if (col_def && !col_def->children.empty()) {
+				child_def = col_def->children[0];
 			}
-			ValidateColumnIndexNode(child, ArrayType::GetChildType(cur_type), /*in_pushdown_extract=*/false, depth + 1);
+			ValidateColumnIndexNode(child, elem_type, child_def, mode, /*in_pushdown_extract=*/false, depth + 1);
 			break;
+		}
 		case LogicalTypeId::MAP: {
-			if (!child.HasPrimaryIndex() || child.GetPrimaryIndex() >= 2) {
-				throw SerializationException("snapshot scan MAP child column_id is out of bounds");
+			if (mode == ColumnIndexMode::LOCAL_PARQUET) {
+				// Parquet represents MAP as a single repeated key_value STRUCT(key, value) child.
+				if (!child.HasPrimaryIndex() || child.GetPrimaryIndex() != 0) {
+					throw SerializationException("snapshot scan Parquet MAP child column_id is out of bounds");
+				}
+				ValidateColumnIndexNode(child, ListType::GetChildType(cur_type), nullptr, mode,
+				                        /*in_pushdown_extract=*/false, depth + 1);
+			} else {
+				if (!col_def || col_def->children.size() != 2) {
+					throw SerializationException("snapshot scan MAP child column_id requires a 2-child MAP definition");
+				}
+				if (!child.HasPrimaryIndex() || child.GetPrimaryIndex() >= 2) {
+					throw SerializationException("snapshot scan MAP child column_id is out of bounds");
+				}
+				const auto idx = child.GetPrimaryIndex();
+				const auto &child_type = idx == 0 ? MapType::KeyType(cur_type) : MapType::ValueType(cur_type);
+				ValidateColumnIndexNode(child, child_type, col_def->children[idx], mode, /*in_pushdown_extract=*/false,
+				                        depth + 1);
 			}
-			const auto &child_type =
-			    child.GetPrimaryIndex() == 0 ? MapType::KeyType(cur_type) : MapType::ValueType(cur_type);
-			ValidateColumnIndexNode(child, child_type, /*in_pushdown_extract=*/false, depth + 1);
 			break;
 		}
 		case LogicalTypeId::VARIANT:
 			if (child.HasPrimaryIndex()) {
 				throw SerializationException("snapshot scan VARIANT child column_id must use a field name");
 			}
-			ValidateColumnIndexNode(child, cur_type, /*in_pushdown_extract=*/false, depth + 1);
+			ValidateColumnIndexNode(child, cur_type, nullptr, mode, /*in_pushdown_extract=*/false, depth + 1);
 			break;
 		default:
 			throw SerializationException("snapshot scan non-nested column cannot have child column_ids");
@@ -509,8 +639,19 @@ void ValidateColumnIndexNode(const ColumnIndex &col_idx, const LogicalType &cur_
 	}
 }
 
+optional_ptr<const MultiFileColumnDefinition> ResolveGlobalColumnDef(const MultiFileBindData &bind_data,
+                                                                     idx_t primary) {
+	if (!bind_data.reader_bind.schema.empty() && primary < bind_data.reader_bind.schema.size()) {
+		return bind_data.reader_bind.schema[primary];
+	}
+	if (primary < bind_data.columns.size()) {
+		return bind_data.columns[primary];
+	}
+	return nullptr;
+}
+
 void ValidateScanColumnId(const vector<LogicalType> &types, const virtual_column_map_t &virtual_columns,
-                          const ColumnIndex &col_idx) {
+                          const ColumnIndex &col_idx, optional_ptr<const MultiFileColumnDefinition> col_def = nullptr) {
 	if (!col_idx.HasPrimaryIndex()) {
 		throw SerializationException("snapshot scan column_id lacks a primary index");
 	}
@@ -523,34 +664,43 @@ void ValidateScanColumnId(const vector<LogicalType> &types, const virtual_column
 		if (col_idx.IsPushdownExtract()) {
 			throw SerializationException("snapshot scan virtual column cannot use PUSHDOWN_EXTRACT");
 		}
-		ValidateColumnIndexNode(col_idx, it->second.type, /*in_pushdown_extract=*/false);
+		ValidateColumnIndexNode(col_idx, it->second.type, nullptr, ColumnIndexMode::GLOBAL,
+		                        /*in_pushdown_extract=*/false);
 		return;
 	}
 	if (primary >= types.size()) {
 		throw SerializationException("snapshot scan column index is out of bounds");
 	}
-	ValidateColumnIndexNode(col_idx, types[primary], /*in_pushdown_extract=*/false);
+	ValidateColumnIndexNode(col_idx, types[primary], col_def, ColumnIndexMode::GLOBAL, /*in_pushdown_extract=*/false);
 }
 
 void ValidateScanColumnIds(const MultiFileBindData &bind_data, const vector<ColumnIndex> &column_ids) {
 	for (const auto &col_idx : column_ids) {
-		ValidateScanColumnId(bind_data.types, bind_data.virtual_columns, col_idx);
+		optional_ptr<const MultiFileColumnDefinition> col_def;
+		if (col_idx.HasPrimaryIndex() && !col_idx.IsVirtualColumn()) {
+			col_def = ResolveGlobalColumnDef(bind_data, col_idx.GetPrimaryIndex());
+		}
+		ValidateScanColumnId(bind_data.types, bind_data.virtual_columns, col_idx, col_def);
 	}
 }
 
 LogicalType ExpectedConstantType(const vector<LogicalType> &types, const virtual_column_map_t &virtual_columns,
-                                 const ColumnIndex &col_idx) {
-	ValidateScanColumnId(types, virtual_columns, col_idx);
+                                 const ColumnIndex &col_idx,
+                                 optional_ptr<const MultiFileColumnDefinition> col_def = nullptr) {
+	ValidateScanColumnId(types, virtual_columns, col_idx, col_def);
 	const auto primary = col_idx.GetPrimaryIndex();
 	if (col_idx.IsVirtualColumn()) {
-		const auto &vtype = virtual_columns.at(primary).type;
-		return col_idx.HasType() ? col_idx.GetScanType() : vtype;
+		return virtual_columns.at(primary).type;
 	}
-	return col_idx.HasType() ? col_idx.GetScanType() : types[primary];
+	return col_idx.IsPushdownExtract() ? col_idx.GetScanType() : types[primary];
 }
 
 LogicalType ExpectedConstantType(const MultiFileBindData &bind_data, const ColumnIndex &col_idx) {
-	return ExpectedConstantType(bind_data.types, bind_data.virtual_columns, col_idx);
+	optional_ptr<const MultiFileColumnDefinition> col_def;
+	if (col_idx.HasPrimaryIndex() && !col_idx.IsVirtualColumn()) {
+		col_def = ResolveGlobalColumnDef(bind_data, col_idx.GetPrimaryIndex());
+	}
+	return ExpectedConstantType(bind_data.types, bind_data.virtual_columns, col_idx, col_def);
 }
 
 void ValidateFilterExpression(const Expression &expr,
@@ -818,6 +968,9 @@ public:
 			if (it != path_to_entry.end()) {
 				const auto &entry = entries[it->second];
 				for (auto &filter_entry : pushdown_info.filters) {
+					if (!filter_entry.GetIndex().IsValid()) {
+						throw SerializationException("snapshot scan table filter column position is out of bounds");
+					}
 					const auto pos = filter_entry.GetIndex().GetIndex();
 					for (const auto &constant : entry.constant_columns) {
 						if (constant.first != pos) {
@@ -829,7 +982,7 @@ public:
 						const auto &col_idx = pushdown_info.column_indexes[pos];
 						const auto expected =
 						    ExpectedConstantType(pushdown_info.column_types, virtual_columns, col_idx);
-						ValidateSnapshotType(constant.second.type());
+						ValidateSnapshotValue(constant.second);
 						if (constant.second.type() != expected) {
 							throw SerializationException(
 							    "snapshot scan constant column type does not match target column");
@@ -866,6 +1019,7 @@ public:
 				if (constant.first >= global_column_ids.size()) {
 					throw SerializationException("snapshot scan constant column position is out of bounds");
 				}
+				ValidateSnapshotValue(constant.second);
 				const auto expected_type = ExpectedConstantType(bind_data, global_column_ids[constant.first]);
 				if (constant.second.type() != expected_type) {
 					throw SerializationException("snapshot scan constant column type does not match target column");
@@ -875,8 +1029,36 @@ public:
 				reader_data.reader->deletion_filter = make_uniq<SnapshotDeleteFilter>(entry->deleted_rows);
 			}
 		}
-		return MultiFileReader::InitializeReader(reader_data, bind_data, global_columns, global_column_ids,
-		                                         table_filters, context, gstate);
+		const auto init_result = MultiFileReader::InitializeReader(reader_data, bind_data, global_columns,
+		                                                           global_column_ids, table_filters, context, gstate);
+		if (init_result == ReaderInitializeType::SKIP_READING_FILE) {
+			return init_result;
+		}
+		const auto &local_columns = reader_data.reader->GetColumns();
+		for (const auto &local_id : reader_data.reader->column_indexes) {
+			if (!local_id.HasPrimaryIndex() || local_id.GetPrimaryIndex() >= local_columns.size()) {
+				throw SerializationException("snapshot scan emitted out-of-bounds local column index");
+			}
+			ValidateColumnIndexNode(local_id, local_columns[local_id.GetPrimaryIndex()].type, nullptr,
+			                        ColumnIndexMode::LOCAL_PARQUET, /*in_pushdown_extract=*/false);
+		}
+		for (idx_t i = 0; i < global_column_ids.size() && i < reader_data.expressions.size(); i++) {
+			const auto &gid = global_column_ids[i];
+			if (!gid.IsPushdownExtract() || !gid.GetChildIndexes()[0].HasPrimaryIndex() ||
+			    !reader_data.expressions[i]) {
+				continue;
+			}
+			ValidateFilterExpression(*reader_data.expressions[i], [&](const BoundReferenceExpression &ref) {
+				if (ref.Index() >= reader_data.reader->column_indexes.size()) {
+					throw SerializationException("snapshot scan expression reference is out of bounds");
+				}
+				const auto local_col_idx = reader_data.reader->column_indexes[ref.Index()].GetPrimaryIndex();
+				if (local_columns[local_col_idx].type.id() != LogicalTypeId::STRUCT) {
+					throw SerializationException("snapshot scan STRUCT PUSHDOWN_EXTRACT requires a STRUCT file column");
+				}
+			});
+		}
+		return init_result;
 	}
 
 	void FinalizeBind(MultiFileReaderData &reader_data, const MultiFileOptions &, const MultiFileReaderBindData &,
@@ -1003,7 +1185,7 @@ unique_ptr<FunctionData> DeserializeSnapshotScan(Deserializer &deserializer, Bou
 				constants.ReadObject([&](Deserializer &constant_obj) {
 					const auto col_idx = constant_obj.ReadProperty<idx_t>(100, "column_idx");
 					auto value = constant_obj.ReadProperty<Value>(101, "value");
-					ValidateSnapshotType(value.type());
+					ValidateSnapshotValue(value);
 					if (!seen_const_cols.insert(col_idx).second) {
 						throw SerializationException("snapshot scan contains duplicate constant_columns entries");
 					}
@@ -1272,7 +1454,7 @@ void ValidateDecodedSnapshotScan(const PhysicalTableScan &scan) {
 			if (constant.first >= scan.column_ids.size()) {
 				throw SerializationException("snapshot scan constant column position is out of bounds");
 			}
-			ValidateSnapshotType(constant.second.type());
+			ValidateSnapshotValue(constant.second);
 			const auto expected_type = ExpectedConstantType(*bind_data, scan.column_ids[constant.first]);
 			if (constant.second.type() != expected_type) {
 				throw SerializationException("snapshot scan constant column type does not match target column");
@@ -1281,8 +1463,11 @@ void ValidateDecodedSnapshotScan(const PhysicalTableScan &scan) {
 	}
 	if (scan.table_filters) {
 		for (const auto &entry : *scan.table_filters) {
+			if (!entry.GetIndex().IsValid()) {
+				throw SerializationException("snapshot scan table filter column position is out of bounds");
+			}
 			const auto pos = entry.GetIndex().GetIndex();
-			if (!entry.GetIndex().IsValid() || pos >= scan.column_ids.size()) {
+			if (pos >= scan.column_ids.size()) {
 				throw SerializationException("snapshot scan table filter column position is out of bounds");
 			}
 			const auto expected_type = ExpectedConstantType(*bind_data, scan.column_ids[pos]);

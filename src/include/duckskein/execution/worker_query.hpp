@@ -107,6 +107,7 @@ private:
 	// Only used by the thread that serves the Coordinator
 	vector<std::thread> threads;
 	bool connected = false;
+	bool received_stop_query = false;
 };
 
 } // namespace duckskein

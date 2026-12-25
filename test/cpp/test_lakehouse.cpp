@@ -40,6 +40,8 @@
 #include "duckdb/parser/expression/operator_expression.hpp"
 #include "duckdb/parser/expression/parameter_expression.hpp"
 #include "duckdb/parser/expression/subquery_expression.hpp"
+#include "duckdb/parser/expression/type_expression.hpp"
+#include "duckdb/parser/parsed_data/create_scalar_function_info.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
@@ -59,6 +61,7 @@
 #include "duckskein/common/core_build.hpp"
 #include "duckskein/exchange/exchange_input.hpp"
 #include "duckskein/exchange/exchange_output.hpp"
+#include "duckskein/exchange/exchange_source.hpp"
 #include "duckskein/execution/coordinator_query.hpp"
 #include "duckskein/execution/distributed_copy.hpp"
 #include "duckskein/execution/query_messages.hpp"
@@ -75,6 +78,7 @@
 #include <atomic>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <mutex>
 #include <random>
 #include <set>
@@ -5865,8 +5869,24 @@ TEST_CASE("SnapshotScan wire types, column indexes, filters, defaults, paths, an
 				expect_col_idx_throws(ColumnIndex(1, {nested_pde}));
 			}
 
+			// MAP with empty children must reject FULL_READ child indexes {0, 1} because MultiFileColumnMapper would
+			// pass them unmapped to Parquet's 1-child key_value layout.
+			expect_col_idx_throws(ColumnIndex(3, {ColumnIndex(0), ColumnIndex(1)}));
+
 			// Valid PUSHDOWN_EXTRACT chains (STRUCT single/nested + cast, VARIANT named) and valid FULL_READ nested
-			// projections pass!
+			// projections (with a 2-child MAP definition) pass!
+			MultiFileColumnDefinition inner_col("inner", inner_struct);
+			inner_col.children = {MultiFileColumnDefinition("b", LogicalType::VARCHAR)};
+			frozen.columns[1].children = {MultiFileColumnDefinition("a", LogicalType::INTEGER), inner_col};
+			frozen.reader_bind.schema[1].children = frozen.columns[1].children;
+			frozen.columns[2].children = {MultiFileColumnDefinition("list", LogicalType::INTEGER)};
+			frozen.reader_bind.schema[2].children = frozen.columns[2].children;
+			frozen.columns[3].children = {MultiFileColumnDefinition("key", LogicalType::VARCHAR),
+			                              MultiFileColumnDefinition("value", LogicalType::INTEGER)};
+			frozen.reader_bind.schema[3].children = frozen.columns[3].children;
+			scan.bind_data = MakeSnapshotBindData(frozen, part_list);
+			// With a 2-child MAP definition, OOB child index 2 is still rejected.
+			expect_col_idx_throws(ColumnIndex(3, {ColumnIndex(2)}));
 			ColumnIndex valid_struct_pde(1, {ColumnIndex(1, {ColumnIndex(0)})});
 			valid_struct_pde.SetPushdownExtractType(outer_struct);
 			ColumnIndex valid_variant_pde(5, {ColumnIndex("field_a")});
@@ -6353,5 +6373,965 @@ TEST_CASE("SnapshotScan wire types, column indexes, filters, defaults, paths, an
 		REQUIRE(GetText(worker_con, "CALL duckskein_stop_worker(5000)") == "true");
 		REQUIRE(SortedFilesUnder(target0).empty());
 		REQUIRE(SortedFilesUnder(target1).empty());
+	}
+}
+
+TEST_CASE("SnapshotScan column-index schema checks, constant values, default catalog lookups, and link delivery "
+          "(DSK-SOURCE-018, DSK-WRITE-021)",
+          "[lakehouse]") {
+	auto make_raw_column_index = [](const std::function<void(Serializer &)> &write_fields) {
+		MemoryStream stream;
+		BinarySerializer serializer(stream, SerializationOptions {});
+		serializer.Begin();
+		write_fields(serializer);
+		serializer.End();
+		stream.Rewind();
+		BinaryDeserializer deserializer(stream);
+		deserializer.Begin();
+		auto idx = ColumnIndex::Deserialize(deserializer);
+		deserializer.End();
+		return idx;
+	};
+
+	SECTION("Root FULL_READ ColumnIndex with HasType is rejected on regular and virtual columns") {
+		TestCluster cluster;
+		TestDirectory dir;
+		auto &con = cluster.Coordinator();
+		const auto pq = dir.Path("full_read_type.parquet");
+		Run(con, "COPY (SELECT 'abc'::VARCHAR AS s) TO '" + pq + "' (FORMAT parquet)");
+
+		auto spec = make_shared_ptr<LakehouseTableSpec>();
+		spec->files = {OpenFileInfo(pq)};
+		spec->mapping = MultiFileColumnMappingMode::BY_NAME;
+		spec->schema = {MultiFileColumnDefinition("s", LogicalType::VARCHAR)};
+		RegisterLakehouseTable(cluster.Instance(0), "lake_full_read_type", spec);
+
+		con.context->RunFunctionInTransaction([&]() {
+			Parser parser(*con.context);
+			parser.ParseQuery("SELECT s FROM lake_full_read_type()");
+			Planner planner(*con.context);
+			planner.CreatePlan(std::move(parser.statements[0]));
+			auto phys = PhysicalPlanGenerator(*con.context).Plan(std::move(planner.plan));
+			auto &scan = phys->Root().Cast<PhysicalTableScan>();
+			FrozenSnapshotScan frozen;
+			string obstacle;
+			REQUIRE(TryFreezeSnapshotScan(*con.context, scan, frozen, obstacle));
+			scan.function = frozen.function;
+			auto part_list = make_shared_ptr<SimpleMultiFileList>(vector<OpenFileInfo> {frozen.entries[0].file});
+			scan.bind_data = MakeSnapshotBindData(frozen, part_list);
+			scan.projection_ids.clear();
+
+			// Path A: non-virtual FULL_READ ColumnIndex(0) carrying SetType(TINYINT) on VARCHAR column.
+			{
+				ColumnIndex bad_col(0);
+				bad_col.SetType(LogicalType::TINYINT);
+				scan.column_ids = {bad_col};
+				scan.table_filters.reset();
+				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(scan), SerializationException);
+
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+
+				auto &mfbd = scan.bind_data->Cast<MultiFileBindData>();
+				MultiFileGlobalState gstate(*mfbd.file_list);
+				gstate.global_state = mfbd.interface->InitializeGlobalState(*con.context, mfbd, gstate);
+				MultiFileReaderData reader_data(frozen.entries[0].file);
+				reader_data.reader = mfbd.multi_file_reader->CreateReader(*con.context, *gstate.global_state,
+				                                                          frozen.entries[0].file, 0, mfbd);
+				REQUIRE_THROWS_AS(mfbd.multi_file_reader->InitializeReader(reader_data, mfbd, mfbd.reader_bind.schema,
+				                                                           scan.column_ids, nullptr, *con.context,
+				                                                           gstate),
+				                  SerializationException);
+			}
+
+			// Path B: virtual FULL_READ ColumnIndex(FILENAME) carrying SetType(BIGINT) + BIGINT filter/constant.
+			{
+				FrozenSnapshotScan bad = frozen;
+				bad.entries[0].constant_columns = {{0, Value::BIGINT(42)}};
+				scan.bind_data = MakeSnapshotBindData(bad, part_list);
+				ColumnIndex bad_vcol(MultiFileReader::COLUMN_IDENTIFIER_FILENAME);
+				bad_vcol.SetType(LogicalType::BIGINT);
+				scan.column_ids = {bad_vcol};
+				scan.table_filters = make_uniq<TableFilterSet>();
+				scan.table_filters->PushFilter(
+				    ProjectionIndex(0),
+				    ExpressionFilter::CreateComparisonFilter(ExpressionType::COMPARE_EQUAL, Value::BIGINT(42)));
+
+				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(scan), SerializationException);
+
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+
+				auto &mfbd = scan.bind_data->Cast<MultiFileBindData>();
+				MultiFileDynamicPushdownInfo pinfo(*con.context, mfbd.file_options, mfbd.names, mfbd.types,
+				                                   scan.column_ids, *scan.table_filters);
+				REQUIRE_THROWS_AS(mfbd.multi_file_reader->DynamicFilterPushdown(*mfbd.file_list, pinfo),
+				                  SerializationException);
+			}
+		});
+	}
+
+	SECTION("PUSHDOWN_EXTRACT terminal leaf with non-empty child_indexes is rejected") {
+		TestCluster cluster;
+		TestDirectory dir;
+		auto &con = cluster.Coordinator();
+		const auto pq = dir.Path("pde_leaf_children.parquet");
+		Run(con, "COPY (SELECT {'inner': {'x': 1::INT, 'y': 2::INT}} AS outer_st) TO '" + pq + "' (FORMAT parquet)");
+
+		const auto inner_t = LogicalType::STRUCT({{"x", LogicalType::INTEGER}, {"y", LogicalType::INTEGER}});
+		const auto outer_t = LogicalType::STRUCT({{"inner", inner_t}});
+		auto spec = make_shared_ptr<LakehouseTableSpec>();
+		spec->files = {OpenFileInfo(pq)};
+		spec->mapping = MultiFileColumnMappingMode::BY_NAME;
+		spec->schema = {MultiFileColumnDefinition("outer_st", outer_t)};
+		RegisterLakehouseTable(cluster.Instance(0), "lake_pde_leaf_children", spec);
+
+		con.context->RunFunctionInTransaction([&]() {
+			Parser parser(*con.context);
+			parser.ParseQuery("SELECT outer_st FROM lake_pde_leaf_children()");
+			Planner planner(*con.context);
+			planner.CreatePlan(std::move(parser.statements[0]));
+			auto phys = PhysicalPlanGenerator(*con.context).Plan(std::move(planner.plan));
+			auto &scan = phys->Root().Cast<PhysicalTableScan>();
+			FrozenSnapshotScan frozen;
+			string obstacle;
+			REQUIRE(TryFreezeSnapshotScan(*con.context, scan, frozen, obstacle));
+			scan.function = frozen.function;
+			auto part_list = make_shared_ptr<SimpleMultiFileList>(vector<OpenFileInfo> {frozen.entries[0].file});
+			scan.bind_data = MakeSnapshotBindData(frozen, part_list);
+			scan.projection_ids.clear();
+
+			ColumnIndex bad_leaf(0, {ColumnIndex(0)});
+			bad_leaf.SetType(LogicalType::INTEGER);
+			const auto crafted_root = make_raw_column_index([&](Serializer &ser) {
+				ser.WriteProperty<idx_t>(1, "index", 0);
+				ser.WriteProperty<vector<ColumnIndex>>(2, "child_indexes", vector<ColumnIndex> {bad_leaf});
+				ser.WriteProperty<ColumnIndexType>(3, "index_type", ColumnIndexType::PUSHDOWN_EXTRACT);
+				ser.WriteProperty<LogicalType>(4, "type", outer_t);
+			});
+			scan.column_ids = {crafted_root};
+			REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(scan), SerializationException);
+
+			const auto encoded = EncodePlan(*con.context, scan);
+			PhysicalPlan restored(Allocator::Get(*con.context));
+			REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+		});
+	}
+
+	SECTION("SnapshotMultiFileReader validates MAP definitions and emitted local Parquet column indexes") {
+		TestCluster cluster;
+		TestDirectory dir;
+		auto &con = cluster.Coordinator();
+
+		// Path A: MAP Parquet file with cleared column children must reject ColumnIndex(0, {0, 1}), while a 2-child
+		// MAP definition succeeds and maps onto Parquet's 1-child key_value layout.
+		{
+			const auto pq = dir.Path("map_schema.parquet");
+			Run(con, "COPY (SELECT MAP {'k': 1::INT} AS mp) TO '" + pq + "' (FORMAT parquet)");
+
+			auto spec = make_shared_ptr<LakehouseTableSpec>();
+			spec->files = {OpenFileInfo(pq)};
+			spec->mapping = MultiFileColumnMappingMode::BY_NAME;
+			spec->schema = {
+			    MultiFileColumnDefinition("mp", LogicalType::MAP(LogicalType::VARCHAR, LogicalType::INTEGER))};
+			RegisterLakehouseTable(cluster.Instance(0), "lake_map_schema", spec);
+
+			con.context->RunFunctionInTransaction([&]() {
+				Parser parser(*con.context);
+				parser.ParseQuery("SELECT mp FROM lake_map_schema()");
+				Planner planner(*con.context);
+				planner.CreatePlan(std::move(parser.statements[0]));
+				auto phys = PhysicalPlanGenerator(*con.context).Plan(std::move(planner.plan));
+				auto &scan = phys->Root().Cast<PhysicalTableScan>();
+				FrozenSnapshotScan frozen;
+				string obstacle;
+				REQUIRE(TryFreezeSnapshotScan(*con.context, scan, frozen, obstacle));
+				scan.function = frozen.function;
+				auto part_list = make_shared_ptr<SimpleMultiFileList>(vector<OpenFileInfo> {frozen.entries[0].file});
+				scan.projection_ids.clear();
+
+				// Cleared children: rejected both at decode validation and InitializeReader.
+				FrozenSnapshotScan flat_map = frozen;
+				flat_map.columns[0].children.clear();
+				flat_map.reader_bind.schema[0].children.clear();
+				scan.bind_data = MakeSnapshotBindData(flat_map, part_list);
+				scan.column_ids = {ColumnIndex(0, {ColumnIndex(0), ColumnIndex(1)})};
+				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(scan), SerializationException);
+
+				auto &flat_mfbd = scan.bind_data->Cast<MultiFileBindData>();
+				MultiFileGlobalState flat_gstate(*flat_mfbd.file_list);
+				flat_gstate.global_state =
+				    flat_mfbd.interface->InitializeGlobalState(*con.context, flat_mfbd, flat_gstate);
+				MultiFileReaderData flat_rd(flat_map.entries[0].file);
+				flat_rd.reader = flat_mfbd.multi_file_reader->CreateReader(*con.context, *flat_gstate.global_state,
+				                                                           flat_map.entries[0].file, 0, flat_mfbd);
+				REQUIRE_THROWS_AS(
+				    flat_mfbd.multi_file_reader->InitializeReader(flat_rd, flat_mfbd, flat_mfbd.reader_bind.schema,
+				                                                  scan.column_ids, nullptr, *con.context, flat_gstate),
+				    SerializationException);
+
+				// 2-child MAP definition: accepted and validated against Parquet's key_value child.
+				FrozenSnapshotScan two_child_map = frozen;
+				two_child_map.columns[0].children = {MultiFileColumnDefinition("key", LogicalType::VARCHAR),
+				                                     MultiFileColumnDefinition("value", LogicalType::INTEGER)};
+				two_child_map.reader_bind.schema[0].children = two_child_map.columns[0].children;
+				scan.bind_data = MakeSnapshotBindData(two_child_map, part_list);
+				REQUIRE_NOTHROW(ValidateDecodedSnapshotScan(scan));
+
+				auto &ok_mfbd = scan.bind_data->Cast<MultiFileBindData>();
+				MultiFileGlobalState ok_gstate(*ok_mfbd.file_list);
+				ok_gstate.global_state = ok_mfbd.interface->InitializeGlobalState(*con.context, ok_mfbd, ok_gstate);
+				MultiFileReaderData ok_rd(two_child_map.entries[0].file);
+				ok_rd.reader = ok_mfbd.multi_file_reader->CreateReader(*con.context, *ok_gstate.global_state,
+				                                                       two_child_map.entries[0].file, 0, ok_mfbd);
+				REQUIRE(ok_mfbd.multi_file_reader->InitializeReader(ok_rd, ok_mfbd, ok_mfbd.reader_bind.schema,
+				                                                    scan.column_ids, nullptr, *con.context,
+				                                                    ok_gstate) == ReaderInitializeType::INITIALIZED);
+			});
+		}
+
+		// Path B1: VARCHAR Parquet file with wire types = {STRUCT(a TINYINT)} + PUSHDOWN_EXTRACT or FULL_READ child.
+		{
+			const auto pq = dir.Path("varchar_as_struct.parquet");
+			Run(con, "COPY (SELECT 'hello'::VARCHAR AS s) TO '" + pq + "' (FORMAT parquet)");
+
+			auto spec = make_shared_ptr<LakehouseTableSpec>();
+			spec->files = {OpenFileInfo(pq)};
+			spec->mapping = MultiFileColumnMappingMode::BY_NAME;
+			spec->schema = {MultiFileColumnDefinition("s", LogicalType::VARCHAR)};
+			RegisterLakehouseTable(cluster.Instance(0), "lake_varchar_as_struct", spec);
+
+			con.context->RunFunctionInTransaction([&]() {
+				Parser parser(*con.context);
+				parser.ParseQuery("SELECT s FROM lake_varchar_as_struct()");
+				Planner planner(*con.context);
+				planner.CreatePlan(std::move(parser.statements[0]));
+				auto phys = PhysicalPlanGenerator(*con.context).Plan(std::move(planner.plan));
+				auto &scan = phys->Root().Cast<PhysicalTableScan>();
+				FrozenSnapshotScan frozen;
+				string obstacle;
+				REQUIRE(TryFreezeSnapshotScan(*con.context, scan, frozen, obstacle));
+
+				const auto forged_struct = LogicalType::STRUCT({{"a", LogicalType::TINYINT}});
+				frozen.types = {forged_struct};
+				frozen.columns = {MultiFileColumnDefinition("s", forged_struct)};
+				frozen.reader_bind.schema = frozen.columns;
+				auto part_list = make_shared_ptr<SimpleMultiFileList>(vector<OpenFileInfo> {frozen.entries[0].file});
+				scan.function = frozen.function;
+				scan.bind_data = MakeSnapshotBindData(frozen, part_list);
+				scan.projection_ids.clear();
+
+				// Indexed PUSHDOWN_EXTRACT against a VARCHAR Parquet file must throw SerializationException.
+				ColumnIndex pde(0, {ColumnIndex(0)});
+				pde.SetPushdownExtractType(forged_struct);
+				scan.column_ids = {pde};
+				REQUIRE_NOTHROW(ValidateDecodedSnapshotScan(scan));
+
+				auto &mfbd = scan.bind_data->Cast<MultiFileBindData>();
+				MultiFileGlobalState gstate(*mfbd.file_list);
+				gstate.global_state = mfbd.interface->InitializeGlobalState(*con.context, mfbd, gstate);
+				MultiFileReaderData rd_pde(frozen.entries[0].file);
+				rd_pde.reader = mfbd.multi_file_reader->CreateReader(*con.context, *gstate.global_state,
+				                                                     frozen.entries[0].file, 0, mfbd);
+				REQUIRE_THROWS_AS(mfbd.multi_file_reader->InitializeReader(rd_pde, mfbd, mfbd.reader_bind.schema,
+				                                                           scan.column_ids, nullptr, *con.context,
+				                                                           gstate),
+				                  SerializationException);
+
+				// FULL_READ child index against a VARCHAR Parquet file must also throw SerializationException.
+				scan.column_ids = {ColumnIndex(0, {ColumnIndex(0)})};
+				REQUIRE_NOTHROW(ValidateDecodedSnapshotScan(scan));
+				MultiFileReaderData rd_full(frozen.entries[0].file);
+				rd_full.reader = mfbd.multi_file_reader->CreateReader(*con.context, *gstate.global_state,
+				                                                      frozen.entries[0].file, 0, mfbd);
+				REQUIRE_THROWS_AS(mfbd.multi_file_reader->InitializeReader(rd_full, mfbd, mfbd.reader_bind.schema,
+				                                                           scan.column_ids, nullptr, *con.context,
+				                                                           gstate),
+				                  SerializationException);
+			});
+		}
+
+		// Path B2: STRUCT(a INT) Parquet file with wire types = {STRUCT(a INT, b INT)} + ColumnIndex(0, {1}).
+		{
+			const auto pq = dir.Path("short_struct.parquet");
+			Run(con, "COPY (SELECT {'a': 1::INT} AS st) TO '" + pq + "' (FORMAT parquet)");
+
+			const auto one_field = LogicalType::STRUCT({{"a", LogicalType::INTEGER}});
+			const auto two_fields = LogicalType::STRUCT({{"a", LogicalType::INTEGER}, {"b", LogicalType::INTEGER}});
+			auto spec = make_shared_ptr<LakehouseTableSpec>();
+			spec->files = {OpenFileInfo(pq)};
+			spec->mapping = MultiFileColumnMappingMode::BY_NAME;
+			spec->schema = {MultiFileColumnDefinition("st", one_field)};
+			RegisterLakehouseTable(cluster.Instance(0), "lake_short_struct", spec);
+
+			con.context->RunFunctionInTransaction([&]() {
+				Parser parser(*con.context);
+				parser.ParseQuery("SELECT st FROM lake_short_struct()");
+				Planner planner(*con.context);
+				planner.CreatePlan(std::move(parser.statements[0]));
+				auto phys = PhysicalPlanGenerator(*con.context).Plan(std::move(planner.plan));
+				auto &scan = phys->Root().Cast<PhysicalTableScan>();
+				FrozenSnapshotScan frozen;
+				string obstacle;
+				REQUIRE(TryFreezeSnapshotScan(*con.context, scan, frozen, obstacle));
+
+				frozen.types = {two_fields};
+				frozen.columns = {MultiFileColumnDefinition("st", two_fields)};
+				frozen.reader_bind.schema = frozen.columns;
+				auto part_list = make_shared_ptr<SimpleMultiFileList>(vector<OpenFileInfo> {frozen.entries[0].file});
+				scan.function = frozen.function;
+				scan.bind_data = MakeSnapshotBindData(frozen, part_list);
+				scan.projection_ids.clear();
+				scan.column_ids = {ColumnIndex(0, {ColumnIndex(1)})};
+				REQUIRE_NOTHROW(ValidateDecodedSnapshotScan(scan));
+
+				auto &mfbd = scan.bind_data->Cast<MultiFileBindData>();
+				MultiFileGlobalState gstate(*mfbd.file_list);
+				gstate.global_state = mfbd.interface->InitializeGlobalState(*con.context, mfbd, gstate);
+				MultiFileReaderData rd(frozen.entries[0].file);
+				rd.reader = mfbd.multi_file_reader->CreateReader(*con.context, *gstate.global_state,
+				                                                 frozen.entries[0].file, 0, mfbd);
+				REQUIRE_THROWS_AS(mfbd.multi_file_reader->InitializeReader(rd, mfbd, mfbd.reader_bind.schema,
+				                                                           scan.column_ids, nullptr, *con.context,
+				                                                           gstate),
+				                  SerializationException);
+			});
+		}
+
+		// Positive control: nested STRUCT PUSHDOWN_EXTRACT under BY_FIELD_ID (whose local column_index leaf carries
+		// mapped child indexes for the extracted inner STRUCT) still distributes cleanly.
+		{
+			const auto pq0 = dir.Path("nested_fid_0.parquet");
+			const auto pq1 = dir.Path("nested_fid_1.parquet");
+			Run(con,
+			    "COPY (SELECT {'inner': {'x': 1::INT, 'y': 2::INT}} AS outer_st) TO '" + pq0 + "' (FORMAT parquet)");
+			Run(con,
+			    "COPY (SELECT {'inner': {'x': 3::INT, 'y': 4::INT}} AS outer_st) TO '" + pq1 + "' (FORMAT parquet)");
+
+			const auto inner_t = LogicalType::STRUCT({{"x", LogicalType::INTEGER}, {"y", LogicalType::INTEGER}});
+			const auto outer_t = LogicalType::STRUCT({{"inner", inner_t}});
+			MultiFileColumnDefinition col_outer("outer_st", outer_t);
+			MultiFileColumnDefinition col_inner("inner", inner_t);
+			col_inner.children = {MultiFileColumnDefinition("x", LogicalType::INTEGER),
+			                      MultiFileColumnDefinition("y", LogicalType::INTEGER)};
+			col_outer.children = {std::move(col_inner)};
+
+			auto spec = make_shared_ptr<LakehouseTableSpec>();
+			spec->files = {OpenFileInfo(pq0), OpenFileInfo(pq1)};
+			spec->mapping = MultiFileColumnMappingMode::BY_NAME;
+			spec->schema = {std::move(col_outer)};
+			RegisterLakehouseTable(cluster.Instance(0), "lake_nested_pde_ok", spec);
+
+			REQUIRE(Rows(*cluster.RunDistributed("SELECT sum(outer_st.inner.x), sum(outer_st.inner.y) FROM "
+			                                     "lake_nested_pde_ok()")) == vector<string> {"4 | 6"});
+			REQUIRE(Rows(*cluster.RunDistributed("SELECT count(outer_st.inner) FROM lake_nested_pde_ok()")) ==
+			        vector<string> {"2"});
+		}
+	}
+
+	SECTION("ValidateDefaultExpressions rejects Coordinator-only types, make_type, and folded UDFs") {
+		TestCluster cluster;
+		TestDirectory dir;
+		auto &con = cluster.Coordinator();
+		const auto pq0 = dir.Path("def_cat_0.parquet");
+		const auto pq1 = dir.Path("def_cat_1.parquet");
+		Run(con, "COPY (SELECT range::BIGINT AS id FROM range(0, 10)) TO '" + pq0 + "' (FORMAT parquet)");
+		Run(con, "COPY (SELECT range::BIGINT AS id FROM range(10, 20)) TO '" + pq1 + "' (FORMAT parquet)");
+
+		Run(con, "CREATE TYPE my_int AS INT");
+		Run(con, "CREATE MACRO coord_macro_udf(x) AS x + 1");
+		{
+			int32_t captured_delta = 1;
+			CreateScalarFunctionInfo closure_info(ScalarFunction(
+			    "coord_closure_udf", {LogicalType::INTEGER}, LogicalType::INTEGER,
+			    [captured_delta](DataChunk &args, ExpressionState &, Vector &result) {
+				    UnaryExecutor::Execute<int32_t, int32_t>(
+				        args.data[0], result, args.size(), [captured_delta](int32_t v) { return v + captured_delta; });
+			    }));
+			con.context->RegisterFunction(closure_info);
+		}
+		{
+			struct DummyExtraInfo : public ScalarFunctionInfo {};
+			ScalarFunction extra_fn(
+			    "coord_extra_udf", {LogicalType::INTEGER}, LogicalType::INTEGER,
+			    [](DataChunk &args, ExpressionState &, Vector &result) { result.Reference(args.data[0]); });
+			extra_fn.SetExtraFunctionInfo<DummyExtraInfo>();
+			CreateScalarFunctionInfo extra_info(std::move(extra_fn));
+			con.context->RegisterFunction(extra_info);
+		}
+
+		auto verify_fallback = [&](const string &table_name, LogicalType col_type,
+		                           unique_ptr<ParsedExpression> default_expr, const string &expected_min) {
+			auto spec = make_shared_ptr<LakehouseTableSpec>();
+			spec->files = {OpenFileInfo(pq0), OpenFileInfo(pq1)};
+			spec->mapping = MultiFileColumnMappingMode::BY_NAME;
+			MultiFileColumnDefinition col_val("val", std::move(col_type));
+			col_val.default_expression = std::move(default_expr);
+			spec->schema = {MultiFileColumnDefinition("id", LogicalType::BIGINT), std::move(col_val)};
+			RegisterLakehouseTable(cluster.Instance(0), table_name, spec);
+
+			REQUIRE_THAT(cluster.FailDistributed("SELECT min(val) FROM " + table_name + "()"),
+			             Catch::Matchers::Contains("UNSUPPORTED_STATEMENT"));
+			Run(con, "SET duckskein_execution = 'on'");
+			REQUIRE(GetText(con, "SELECT min(val) FROM " + table_name + "()") == expected_min);
+		};
+
+		// 1. Coordinator-only CREATE TYPE via CAST(1 AS my_int).
+		{
+			auto type_expr = make_uniq<TypeExpression>(Identifier("my_int"), vector<unique_ptr<ParsedExpression>>());
+			auto cast_expr =
+			    make_uniq<CastExpression>(std::move(type_expr), ConstantExpression::FromValue(Value::INTEGER(1)));
+			verify_fallback("lake_def_my_int", LogicalType::INTEGER, std::move(cast_expr), "1");
+		}
+		// 2. make_type('my_int') cast to VARCHAR.
+		{
+			vector<unique_ptr<ParsedExpression>> args;
+			args.push_back(ConstantExpression::FromValue(Value("my_int")));
+			auto mk = make_uniq<FunctionExpression>("make_type", std::move(args));
+			auto cast_expr = make_uniq<CastExpression>(LogicalType::VARCHAR, std::move(mk));
+			verify_fallback("lake_def_make_type", LogicalType::VARCHAR, std::move(cast_expr), "INTEGER");
+		}
+		// 3. typeof(coord_closure_udf(1)) folded to constant VARCHAR during ConstantBinder::Bind.
+		{
+			vector<unique_ptr<ParsedExpression>> udf_args;
+			udf_args.push_back(ConstantExpression::FromValue(Value::INTEGER(1)));
+			vector<unique_ptr<ParsedExpression>> typeof_args;
+			typeof_args.push_back(make_uniq<FunctionExpression>("coord_closure_udf", std::move(udf_args)));
+			verify_fallback("lake_def_typeof_closure", LogicalType::VARCHAR,
+			                make_uniq<FunctionExpression>("typeof", std::move(typeof_args)), "INTEGER");
+		}
+		// 4. CAST(get_type(coord_closure_udf(1)) AS VARCHAR).
+		{
+			vector<unique_ptr<ParsedExpression>> udf_args;
+			udf_args.push_back(ConstantExpression::FromValue(Value::INTEGER(1)));
+			vector<unique_ptr<ParsedExpression>> get_type_args;
+			get_type_args.push_back(make_uniq<FunctionExpression>("coord_closure_udf", std::move(udf_args)));
+			auto gt = make_uniq<FunctionExpression>("get_type", std::move(get_type_args));
+			verify_fallback("lake_def_get_type_closure", LogicalType::VARCHAR,
+			                make_uniq<CastExpression>(LogicalType::VARCHAR, std::move(gt)), "INTEGER");
+		}
+		// 5. typeof(coord_extra_udf(1)) where coord_extra_udf carries HasExtraFunctionInfo().
+		{
+			vector<unique_ptr<ParsedExpression>> udf_args;
+			udf_args.push_back(ConstantExpression::FromValue(Value::INTEGER(1)));
+			vector<unique_ptr<ParsedExpression>> typeof_args;
+			typeof_args.push_back(make_uniq<FunctionExpression>("coord_extra_udf", std::move(udf_args)));
+			verify_fallback("lake_def_typeof_extra", LogicalType::VARCHAR,
+			                make_uniq<FunctionExpression>("typeof", std::move(typeof_args)), "INTEGER");
+		}
+		// 6. typeof(coord_macro_udf(1)) referencing a non-system macro.
+		{
+			vector<unique_ptr<ParsedExpression>> udf_args;
+			udf_args.push_back(ConstantExpression::FromValue(Value::INTEGER(1)));
+			vector<unique_ptr<ParsedExpression>> typeof_args;
+			typeof_args.push_back(make_uniq<FunctionExpression>("coord_macro_udf", std::move(udf_args)));
+			verify_fallback("lake_def_typeof_macro", LogicalType::VARCHAR,
+			                make_uniq<FunctionExpression>("typeof", std::move(typeof_args)), "INTEGER");
+		}
+
+		// 7. DecodePlan rejects make_type(...) and non-system qualified TypeExpression in CAST.
+		{
+			auto spec = make_shared_ptr<LakehouseTableSpec>();
+			spec->files = {OpenFileInfo(pq0)};
+			spec->mapping = MultiFileColumnMappingMode::BY_NAME;
+			MultiFileColumnDefinition col_val("val", LogicalType::VARCHAR);
+			col_val.default_expression = ConstantExpression::FromValue(Value("ok"));
+			spec->schema = {MultiFileColumnDefinition("id", LogicalType::BIGINT), std::move(col_val)};
+			RegisterLakehouseTable(cluster.Instance(0), "lake_def_decode_type", spec);
+
+			con.context->RunFunctionInTransaction([&]() {
+				Parser parser(*con.context);
+				parser.ParseQuery("SELECT id, val FROM lake_def_decode_type()");
+				Planner planner(*con.context);
+				planner.CreatePlan(std::move(parser.statements[0]));
+				auto phys = PhysicalPlanGenerator(*con.context).Plan(std::move(planner.plan));
+				auto &scan = phys->Root().Cast<PhysicalTableScan>();
+				FrozenSnapshotScan frozen;
+				string obstacle;
+				REQUIRE(TryFreezeSnapshotScan(*con.context, scan, frozen, obstacle));
+				scan.function = frozen.function;
+
+				auto expect_decode_rejected = [&](unique_ptr<ParsedExpression> expr) {
+					FrozenSnapshotScan bad = frozen;
+					bad.reader_bind.schema[1].default_expression = std::move(expr);
+					auto part_list = make_shared_ptr<SimpleMultiFileList>(vector<OpenFileInfo> {bad.entries[0].file});
+					scan.bind_data = MakeSnapshotBindData(bad, part_list);
+					const auto encoded = EncodePlan(*con.context, scan);
+					PhysicalPlan restored(Allocator::Get(*con.context));
+					REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+				};
+
+				vector<unique_ptr<ParsedExpression>> mk_args;
+				mk_args.push_back(ConstantExpression::FromValue(Value("INTEGER")));
+				expect_decode_rejected(make_uniq<CastExpression>(
+				    LogicalType::VARCHAR, make_uniq<FunctionExpression>("make_type", std::move(mk_args))));
+
+				auto qual_type = make_uniq<TypeExpression>(
+				    QualifiedName(Identifier("other_cat"), Identifier("other_sch"), Identifier("INTEGER")),
+				    vector<unique_ptr<ParsedExpression>>());
+				expect_decode_rejected(make_uniq<CastExpression>(
+				    LogicalType::VARCHAR,
+				    make_uniq<CastExpression>(std::move(qual_type), ConstantExpression::FromValue(Value::INTEGER(1)))));
+			});
+		}
+
+		// 8. Positive control: built-in CAST(1 AS BIGINT), upper('ok'), and typeof(1) distribute cleanly.
+		{
+			auto spec = make_shared_ptr<LakehouseTableSpec>();
+			spec->files = {OpenFileInfo(pq0), OpenFileInfo(pq1)};
+			spec->mapping = MultiFileColumnMappingMode::BY_NAME;
+			MultiFileColumnDefinition c1("c1", LogicalType::BIGINT);
+			c1.default_expression =
+			    make_uniq<CastExpression>(LogicalType::BIGINT, ConstantExpression::FromValue(Value::INTEGER(7)));
+			MultiFileColumnDefinition c2("c2", LogicalType::VARCHAR);
+			vector<unique_ptr<ParsedExpression>> uargs;
+			uargs.push_back(ConstantExpression::FromValue(Value("ok")));
+			c2.default_expression = make_uniq<FunctionExpression>("upper", std::move(uargs));
+			MultiFileColumnDefinition c3("c3", LogicalType::VARCHAR);
+			vector<unique_ptr<ParsedExpression>> targs;
+			targs.push_back(ConstantExpression::FromValue(Value::INTEGER(1)));
+			c3.default_expression = make_uniq<FunctionExpression>("typeof", std::move(targs));
+			spec->schema = {MultiFileColumnDefinition("id", LogicalType::BIGINT), std::move(c1), std::move(c2),
+			                std::move(c3)};
+			RegisterLakehouseTable(cluster.Instance(0), "lake_def_builtin_ok", spec);
+
+			REQUIRE(Rows(*cluster.RunDistributed("SELECT min(c1), min(c2), min(c3) FROM lake_def_builtin_ok()")) ==
+			        vector<string> {"7 | OK | INTEGER"});
+		}
+	}
+
+	SECTION("WorkerQuery discards COPY files on broken Coordinator Link after EXCHANGE_END enqueue") {
+		auto &alloc = Allocator::DefaultAllocator();
+		// Direct Link delivery-tracking checks:
+		// (a) Unsent EXCHANGE_END in outbox when Close() runs must mark HasWriteError() == true.
+		{
+			Link unsent_link(alloc);
+			REQUIRE(unsent_link.OutboxEmpty());
+			REQUIRE_FALSE(unsent_link.HasWriteError());
+			auto end_payload = make_shared_ptr<MemoryStream>();
+			end_payload->Write<uint32_t>(0);
+			REQUIRE(unsent_link.Send(MessageType::EXCHANGE_END, end_payload));
+			REQUIRE_FALSE(unsent_link.OutboxEmpty());
+			REQUIRE_FALSE(unsent_link.HasWriteError());
+			unsent_link.Close();
+			REQUIRE(unsent_link.HasWriteError());
+			REQUIRE(unsent_link.OutboxEmpty());
+		}
+		// (b) WriteFrame failure after Link::Send enqueued EXCHANGE_END must set HasWriteError() == true.
+		{
+			TcpListener listener(Endpoint::Parse("127.0.0.1:0"), TransportSettings());
+			auto client = TcpStream::Connect(listener.BoundEndpoint(), TransportSettings());
+			auto server = listener.Accept();
+			REQUIRE(server != nullptr);
+
+			Link failing_link(alloc);
+			std::thread runner([&]() {
+				try {
+					failing_link.Run(std::move(client), [](MessageType, AllocatedData) {});
+				} catch (const std::exception &) {
+				}
+			});
+			// Deliver one frame and close the peer so ReadFrame exits while Link::Run leaves the Link open.
+			auto marker = make_shared_ptr<MemoryStream>();
+			marker->Write<uint32_t>(7);
+			REQUIRE(failing_link.Send(MessageType::EXCHANGE_ROWS, marker));
+			Frame received;
+			REQUIRE(server->ReadFrame(alloc, received, Link::DEFAULT_TIMEOUT_MS));
+			failing_link.Flush();
+			server->Close();
+			runner.join();
+			REQUIRE_FALSE(failing_link.HasWriteError());
+
+			// Enqueue EXCHANGE_END frames and flush: Link::Write must hit WriteFrame failure on the closed peer socket
+			// and set HasWriteError() == true without Close() having been called externally.
+			auto big_end = make_shared_ptr<MemoryStream>();
+			const string big_buf(256 * 1024, 'e');
+			big_end->WriteData(const_data_ptr_cast(big_buf.data()), big_buf.size());
+			for (idx_t i = 0; i < 4; i++) {
+				failing_link.Send(MessageType::EXCHANGE_END, big_end);
+			}
+			failing_link.Flush();
+			REQUIRE(failing_link.HasWriteError());
+		}
+		// (c) Healthy flushed Link keeps OutboxEmpty() == true and HasWriteError() == false before and after Close().
+		{
+			TcpListener listener(Endpoint::Parse("127.0.0.1:0"), TransportSettings());
+			auto client = TcpStream::Connect(listener.BoundEndpoint(), TransportSettings());
+			auto server = listener.Accept();
+			REQUIRE(server != nullptr);
+
+			Link ok_link(alloc);
+			auto end_payload = make_shared_ptr<MemoryStream>();
+			end_payload->Write<uint32_t>(0);
+			REQUIRE(ok_link.Send(MessageType::EXCHANGE_END, end_payload));
+
+			std::thread runner([&]() { ok_link.Run(std::move(client), [](MessageType, AllocatedData) {}); });
+			Frame received;
+			REQUIRE(server->ReadFrame(alloc, received, Link::DEFAULT_TIMEOUT_MS));
+			REQUIRE(static_cast<MessageType>(received.type) == MessageType::EXCHANGE_END);
+			ok_link.Flush();
+			REQUIRE(ok_link.OutboxEmpty());
+			REQUIRE_FALSE(ok_link.HasWriteError());
+			server->Close();
+			runner.join();
+			ok_link.Close();
+			REQUIRE_FALSE(ok_link.HasWriteError());
+		}
+
+		TestDirectory dir;
+		DuckDB worker_db(nullptr);
+		worker_db.LoadStaticExtension<DuckskeinExtension>();
+		Connection worker_con(worker_db);
+		const auto endpoint = GetText(worker_con, "CALL duckskein_start_worker('127.0.0.1:0')");
+
+		// Register a deterministic latch scalar function (plain function pointer so EncodePlan can restore it) on the
+		// worker to signal when Stage 1 finishes reading Stage 0's local BROADCAST consumer (which only closes inside
+		// ExchangeOutput::Finish() AFTER EXCHANGE_END has been enqueued on the Coordinator Link).
+		struct CopyEndLatch {
+			static std::mutex &Lock() {
+				static std::mutex m;
+				return m;
+			}
+			static std::promise<void> *&Target() {
+				static std::promise<void> *p = nullptr;
+				return p;
+			}
+			static void Signal(DataChunk &args, ExpressionState &, Vector &result) {
+				{
+					std::lock_guard<std::mutex> guard(Lock());
+					if (auto *p = Target()) {
+						Target() = nullptr;
+						p->set_value();
+					}
+				}
+				result.Reference(args.data[0]);
+			}
+		};
+		std::promise<void> done_promise;
+		auto done_future = done_promise.get_future();
+		struct LatchScope {
+			explicit LatchScope(std::promise<void> *p) {
+				std::lock_guard<std::mutex> guard(CopyEndLatch::Lock());
+				CopyEndLatch::Target() = p;
+			}
+			~LatchScope() {
+				std::lock_guard<std::mutex> guard(CopyEndLatch::Lock());
+				CopyEndLatch::Target() = nullptr;
+			}
+		} latch_scope(&done_promise);
+		{
+			CreateScalarFunctionInfo signal_info(ScalarFunction("test_signal_copy_end", {LogicalType::BIGINT},
+			                                                    LogicalType::BIGINT, CopyEndLatch::Signal));
+			worker_con.context->RegisterFunction(signal_info);
+		}
+
+		// Produce ~6 MB of RETURN_STATS + FILE_CREATED across 2060 partitions so the loopback TCP socket buffer
+		// saturates completely when the Coordinator stops reading, leaving EXCHANGE_END unsent in Link::outbox.
+		const auto large_pq = dir.Path("broken_link_large.parquet");
+		constexpr idx_t NUM_PARTITIONS = 2060;
+		Run(worker_con, StringUtil::Format("COPY (SELECT range::BIGINT AS id, repeat('a', 1500) || '_' || range AS s, "
+		                                   "range::BIGINT AS p FROM range(%llu)) TO '%s' (FORMAT parquet)",
+		                                   NUM_PARTITIONS, large_pq));
+
+		const auto target_broken = dir.Path("broken_link_copy");
+		std::filesystem::create_directories(target_broken);
+
+		string copy_plan;
+		string latch_plan;
+		vector<LogicalType> copy_types;
+		vector<LogicalType> latch_types;
+		Exchange ex0;
+		worker_con.context->RunFunctionInTransaction([&]() {
+			{
+				Parser parser(*worker_con.context);
+				parser.ParseQuery("COPY (FROM read_parquet('" + large_pq + "')) TO '" + target_broken +
+				                  "' (FORMAT parquet, PARTITION_BY (p), RETURN_STATS, OVERWRITE_OR_IGNORE)");
+				Planner planner(*worker_con.context);
+				planner.CreatePlan(std::move(parser.statements[0]));
+				auto phys = PhysicalPlanGenerator(*worker_con.context).Plan(std::move(planner.plan));
+				copy_types = phys->Root().types;
+				copy_plan = EncodePlan(*worker_con.context, phys->Root());
+			}
+			ex0.id = 0;
+			ex0.kind = ExchangeKind::BROADCAST;
+			ex0.producers = {0};
+			ex0.consumers = {1, 0}; // Coordinator (1) first, local Worker (0) second
+			ex0.types = copy_types;
+			{
+				Parser parser(*worker_con.context);
+				parser.ParseQuery("SELECT test_signal_copy_end(count(*)) FROM range(1)");
+				Planner planner(*worker_con.context);
+				planner.CreatePlan(std::move(parser.statements[0]));
+				auto phys = PhysicalPlanGenerator(*worker_con.context).Plan(std::move(planner.plan));
+				auto &agg = phys->Root().children[0].get();
+				agg.children[0] = CreateExchangeSource(*phys, ex0, 1);
+				latch_types = phys->Root().types;
+				latch_plan = EncodePlan(*worker_con.context, phys->Root());
+			}
+		});
+
+		StartQueryMessage start;
+		start.query_id = "broken_link_after_finish_q";
+		start.build_id = LocalBuildId();
+		start.position = 0;
+		start.workers = {endpoint};
+		start.session = SessionSemanticsManifest::CaptureFromContext(*worker_con.context);
+		start.exchange_credit_bytes = 64ULL * 1024ULL * 1024ULL;
+		start.tasks.push_back(StageTask {0, copy_plan});
+		start.tasks.push_back(StageTask {1, latch_plan});
+		start.exchanges.push_back(ex0);
+		Exchange ex1;
+		ex1.id = 1;
+		ex1.kind = ExchangeKind::GATHER;
+		ex1.producers = {0};
+		ex1.consumers = {1};
+		ex1.types = latch_types;
+		start.exchanges.push_back(std::move(ex1));
+
+		{
+			auto stream = TcpStream::Connect(Endpoint::Parse(endpoint), TransportSettings());
+			const auto start_buf = EncodeMessage(start);
+			stream->WriteFrame(static_cast<uint16_t>(MessageType::START_QUERY), start_buf->GetData(),
+			                   start_buf->GetPosition(), Link::DEFAULT_TIMEOUT_MS);
+			Frame frame;
+			bool got_ready = false;
+			while (stream->ReadFrame(alloc, frame, Link::DEFAULT_TIMEOUT_MS)) {
+				if (static_cast<MessageType>(frame.type) == MessageType::QUERY_READY) {
+					got_ready = true;
+					break;
+				}
+			}
+			REQUIRE(got_ready);
+			stream->WriteFrame(static_cast<uint16_t>(MessageType::RUN_QUERY), nullptr, 0, Link::DEFAULT_TIMEOUT_MS);
+			// Do not read any frames from the socket so the TCP buffer fills up and EXCHANGE_END stays unsent in
+			// Link::outbox; wait deterministically until ExchangeOutput::Finish() has completed and unblocked Stage 1.
+			done_future.get();
+			// Disconnect abruptly without sending STOP_QUERY: EXCHANGE_END was never delivered to the Coordinator.
+		}
+
+		// Healthy COPY controls on the same Worker:
+		// (1) STOP_QUERY(discard_files = false) received -> files preserved.
+		// (2) Coordinator reads EXCHANGE_END + STAGE_FINISHED cleanly then disconnects without STOP_QUERY -> files
+		//     preserved.
+		const auto small_pq = dir.Path("healthy_link_small.parquet");
+		Run(worker_con, "COPY (SELECT range::BIGINT AS id FROM range(5)) TO '" + small_pq + "' (FORMAT parquet)");
+
+		auto run_healthy_copy = [&](const string &qid, const string &target_dir, bool send_stop_query) {
+			std::filesystem::create_directories(target_dir);
+			string plan;
+			vector<LogicalType> types;
+			worker_con.context->RunFunctionInTransaction([&]() {
+				Parser parser(*worker_con.context);
+				parser.ParseQuery("COPY (FROM read_parquet('" + small_pq + "')) TO '" + target_dir +
+				                  "' (FORMAT parquet, PER_THREAD_OUTPUT, RETURN_STATS, OVERWRITE_OR_IGNORE)");
+				Planner planner(*worker_con.context);
+				planner.CreatePlan(std::move(parser.statements[0]));
+				auto phys = PhysicalPlanGenerator(*worker_con.context).Plan(std::move(planner.plan));
+				types = phys->Root().types;
+				plan = EncodePlan(*worker_con.context, phys->Root());
+			});
+			StartQueryMessage msg;
+			msg.query_id = qid;
+			msg.build_id = LocalBuildId();
+			msg.position = 0;
+			msg.workers = {endpoint};
+			msg.session = SessionSemanticsManifest::CaptureFromContext(*worker_con.context);
+			msg.exchange_credit_bytes = 1024 * 1024;
+			msg.tasks.push_back(StageTask {0, plan});
+			Exchange ex;
+			ex.id = 0;
+			ex.kind = ExchangeKind::GATHER;
+			ex.producers = {0};
+			ex.consumers = {1};
+			ex.types = types;
+			msg.exchanges.push_back(std::move(ex));
+
+			auto stream = TcpStream::Connect(Endpoint::Parse(endpoint), TransportSettings());
+			const auto start_buf = EncodeMessage(msg);
+			stream->WriteFrame(static_cast<uint16_t>(MessageType::START_QUERY), start_buf->GetData(),
+			                   start_buf->GetPosition(), Link::DEFAULT_TIMEOUT_MS);
+			Frame frame;
+			bool got_ready = false;
+			while (stream->ReadFrame(alloc, frame, Link::DEFAULT_TIMEOUT_MS)) {
+				if (static_cast<MessageType>(frame.type) == MessageType::QUERY_READY) {
+					got_ready = true;
+					break;
+				}
+			}
+			REQUIRE(got_ready);
+			stream->WriteFrame(static_cast<uint16_t>(MessageType::RUN_QUERY), nullptr, 0, Link::DEFAULT_TIMEOUT_MS);
+			bool got_stage_finished = false;
+			while (stream->ReadFrame(alloc, frame, Link::DEFAULT_TIMEOUT_MS)) {
+				const auto mtype = static_cast<MessageType>(frame.type);
+				REQUIRE(mtype != MessageType::QUERY_FAILED);
+				if (mtype == MessageType::STAGE_FINISHED) {
+					got_stage_finished = true;
+					break;
+				}
+			}
+			REQUIRE(got_stage_finished);
+			if (send_stop_query) {
+				const auto stop_buf = EncodeMessage(StopQueryMessage {false});
+				stream->WriteFrame(static_cast<uint16_t>(MessageType::STOP_QUERY), stop_buf->GetData(),
+				                   stop_buf->GetPosition(), Link::DEFAULT_TIMEOUT_MS);
+				bool got_stopped = false;
+				while (stream->ReadFrame(alloc, frame, Link::DEFAULT_TIMEOUT_MS)) {
+					if (static_cast<MessageType>(frame.type) == MessageType::QUERY_STOPPED) {
+						got_stopped = true;
+						break;
+					}
+				}
+				REQUIRE(got_stopped);
+			}
+		};
+
+		const auto target_stop_ok = dir.Path("healthy_copy_stop");
+		const auto target_clean_eof = dir.Path("healthy_copy_eof");
+		run_healthy_copy("healthy_copy_stop_q", target_stop_ok, /*send_stop_query=*/true);
+		run_healthy_copy("healthy_copy_eof_q", target_clean_eof, /*send_stop_query=*/false);
+
+		REQUIRE(GetText(worker_con, "CALL duckskein_stop_worker(5000)") == "true");
+		REQUIRE(SortedFilesUnder(target_broken).empty());
+		REQUIRE_FALSE(SortedFilesUnder(target_stop_ok).empty());
+		REQUIRE_FALSE(SortedFilesUnder(target_clean_eof).empty());
+	}
+
+	SECTION("ValidateSnapshotValue rejects malformed TYPE payloads and checks filter index validity first") {
+		TestCluster cluster;
+		TestDirectory dir;
+		auto &con = cluster.Coordinator();
+		const auto pq = dir.Path("type_value_const.parquet");
+		Run(con, "COPY (SELECT 1::BIGINT AS id) TO '" + pq + "' (FORMAT parquet)");
+
+		auto spec = make_shared_ptr<LakehouseTableSpec>();
+		spec->files = {OpenFileInfo(pq)};
+		spec->mapping = MultiFileColumnMappingMode::BY_NAME;
+		spec->schema = {MultiFileColumnDefinition("id", LogicalType::BIGINT)};
+		RegisterLakehouseTable(cluster.Instance(0), "lake_type_value_const", spec);
+
+		const LogicalType malformed_union(
+		    LogicalTypeId::UNION, make_uniq<StructTypeInfo>(child_list_t<LogicalType> {{"", LogicalType::UTINYINT}}));
+		const LogicalType malformed_map(LogicalTypeId::MAP, make_uniq<ListTypeInfo>(LogicalType::INTEGER));
+		const LogicalType bare_enum(LogicalTypeId::ENUM);
+
+		con.context->RunFunctionInTransaction([&]() {
+			Parser parser(*con.context);
+			parser.ParseQuery("SELECT id FROM lake_type_value_const()");
+			Planner planner(*con.context);
+			planner.CreatePlan(std::move(parser.statements[0]));
+			auto phys = PhysicalPlanGenerator(*con.context).Plan(std::move(planner.plan));
+			auto &scan = phys->Root().Cast<PhysicalTableScan>();
+			FrozenSnapshotScan frozen;
+			string obstacle;
+			REQUIRE(TryFreezeSnapshotScan(*con.context, scan, frozen, obstacle));
+			scan.function = frozen.function;
+			scan.projection_ids.clear();
+
+			auto expect_const_rejected = [&](const Value &bad_val, bool also_check_validate_and_pushdown) {
+				FrozenSnapshotScan bad = frozen;
+				bad.types = {bad_val.type()};
+				bad.columns = {MultiFileColumnDefinition("id", bad_val.type())};
+				bad.reader_bind.schema = bad.columns;
+				bad.entries[0].constant_columns = {{0, bad_val}};
+				auto part_list = make_shared_ptr<SimpleMultiFileList>(vector<OpenFileInfo> {bad.entries[0].file});
+				scan.bind_data = MakeSnapshotBindData(bad, part_list);
+				scan.column_ids = {ColumnIndex(0)};
+				scan.table_filters.reset();
+
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+
+				if (also_check_validate_and_pushdown) {
+					REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(scan), SerializationException);
+					scan.table_filters = make_uniq<TableFilterSet>();
+					scan.table_filters->PushFilter(
+					    ProjectionIndex(0), ExpressionFilter::CreateComparisonFilter(
+					                            ExpressionType::COMPARE_EQUAL, Value::TYPE(LogicalType::INTEGER)));
+					auto &mfbd = scan.bind_data->Cast<MultiFileBindData>();
+					MultiFileDynamicPushdownInfo pinfo(*con.context, mfbd.file_options, mfbd.names, mfbd.types,
+					                                   scan.column_ids, *scan.table_filters);
+					REQUIRE_THROWS_AS(mfbd.multi_file_reader->DynamicFilterPushdown(*mfbd.file_list, pinfo),
+					                  SerializationException);
+				}
+			};
+
+			expect_const_rejected(Value::TYPE(malformed_union), /*also_check_validate_and_pushdown=*/true);
+			expect_const_rejected(Value::TYPE(malformed_map), false);
+			expect_const_rejected(Value::TYPE(bare_enum), false);
+			expect_const_rejected(Value::STRUCT({{"t", Value::TYPE(malformed_union)}}), false);
+			expect_const_rejected(Value::LIST(LogicalType::TYPE(), {Value::TYPE(malformed_union)}), false);
+			expect_const_rejected(
+			    Value::MAP(LogicalType::VARCHAR, LogicalType::TYPE(), {Value("k")}, {Value::TYPE(malformed_union)}),
+			    false);
+			expect_const_rejected(Value::ARRAY(LogicalType::TYPE(), {Value::TYPE(malformed_union)}), false);
+			expect_const_rejected(Value::UNION({{"a", LogicalType::INTEGER}, {"t", LogicalType::TYPE()}}, 1,
+			                                   Value::TYPE(malformed_union)),
+			                      false);
+
+			// Valid TYPE values (concrete, NULL, and nested in STRUCT) remain accepted.
+			for (const auto &good_val : vector<Value> {
+			         Value::TYPE(LogicalType::INTEGER),
+			         Value(LogicalType::TYPE()),
+			         Value::STRUCT({{"t", Value::TYPE(LogicalType::INTEGER)}}),
+			     }) {
+				FrozenSnapshotScan ok = frozen;
+				ok.types = {good_val.type()};
+				ok.columns = {MultiFileColumnDefinition("id", good_val.type())};
+				ok.reader_bind.schema = ok.columns;
+				ok.entries[0].constant_columns = {{0, good_val}};
+				auto part_list = make_shared_ptr<SimpleMultiFileList>(vector<OpenFileInfo> {ok.entries[0].file});
+				scan.bind_data = MakeSnapshotBindData(ok, part_list);
+				scan.column_ids = {ColumnIndex(0)};
+				scan.table_filters.reset();
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_NOTHROW(DecodePlan(*con.context, encoded, restored));
+			}
+
+			// Invalid ProjectionIndex in scan.table_filters must throw SerializationException cleanly (checking
+			// IsValid() before GetIndex()) in both ValidateDecodedSnapshotScan and DynamicFilterPushdown.
+			{
+				auto part_list = make_shared_ptr<SimpleMultiFileList>(vector<OpenFileInfo> {frozen.entries[0].file});
+				scan.bind_data = MakeSnapshotBindData(frozen, part_list);
+				scan.column_ids = {ColumnIndex(0)};
+				scan.table_filters = make_uniq<TableFilterSet>();
+				MemoryStream dummy_stream;
+				BinaryDeserializer dummy_deser(dummy_stream);
+				scan.table_filters->GetTableFiltersForDeserialization(dummy_deser)
+				    .emplace(ProjectionIndex(),
+				             ExpressionFilter::CreateComparisonFilter(ExpressionType::COMPARE_EQUAL, Value::BIGINT(1)));
+				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(scan), SerializationException);
+
+				auto &mfbd = scan.bind_data->Cast<MultiFileBindData>();
+				MultiFileDynamicPushdownInfo pinfo(*con.context, mfbd.file_options, mfbd.names, mfbd.types,
+				                                   scan.column_ids, *scan.table_filters);
+				REQUIRE_THROWS_AS(mfbd.multi_file_reader->DynamicFilterPushdown(*mfbd.file_list, pinfo),
+				                  SerializationException);
+			}
+			// InitializeReader returning SKIP_READING_FILE via constant-column filter returns cleanly.
+			{
+				FrozenSnapshotScan skipped = frozen;
+				skipped.entries[0].constant_columns = {{0, Value::BIGINT(1)}};
+				auto part_list = make_shared_ptr<SimpleMultiFileList>(vector<OpenFileInfo> {skipped.entries[0].file});
+				scan.bind_data = MakeSnapshotBindData(skipped, part_list);
+				scan.column_ids = {ColumnIndex(0)};
+				scan.table_filters = make_uniq<TableFilterSet>();
+				scan.table_filters->PushFilter(
+				    ProjectionIndex(0),
+				    ExpressionFilter::CreateComparisonFilter(ExpressionType::COMPARE_EQUAL, Value::BIGINT(999)));
+				auto &mfbd = scan.bind_data->Cast<MultiFileBindData>();
+				MultiFileGlobalState gstate(*mfbd.file_list);
+				gstate.global_state = mfbd.interface->InitializeGlobalState(*con.context, mfbd, gstate);
+				MultiFileReaderData rd(skipped.entries[0].file);
+				rd.reader = mfbd.multi_file_reader->CreateReader(*con.context, *gstate.global_state,
+				                                                 skipped.entries[0].file, 0, mfbd);
+				REQUIRE(mfbd.multi_file_reader->InitializeReader(rd, mfbd, mfbd.reader_bind.schema, scan.column_ids,
+				                                                 scan.table_filters.get(), *con.context,
+				                                                 gstate) == ReaderInitializeType::SKIP_READING_FILE);
+			}
+		});
 	}
 }
