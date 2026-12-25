@@ -284,24 +284,34 @@ void CoordinatorQuery::SendToWorkers(const vector<idx_t> &participants, MessageT
 
 void CoordinatorQuery::AddFilterKeys(idx_t participant, RuntimeFilterMessage contribution) {
 	const auto &filter = plan->filters.at(contribution.id);
-	std::lock_guard<std::mutex> guard(lock);
 	auto &state = filters[contribution.id];
+	idx_t merged = 1;
+	std::unique_lock<std::mutex> guard(lock);
 	if (!state.contributors.insert(participant).second) {
 		// Without the keys of the others, the filter would drop too many rows.
 		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "RUNTIME_FILTER_MISMATCH",
 		                    "a participant has sent its keys for a runtime filter twice");
 	}
-	if (state.keys) {
-		state.keys->Merge(*contribution.filter);
-	} else {
-		state.keys = std::move(contribution.filter);
+	// Filters can have many megabytes, so the lock is free while they are merged. Whoever adds keys in the meantime
+	// finds none to merge with, and leaves its own.
+	while (state.keys) {
+		const auto other = std::move(state.keys);
+		merged += state.merged;
+		guard.unlock();
+		contribution.filter->Merge(*other);
+		guard.lock();
 	}
-	if (state.contributors.size() < plan->CountContributors(filter)) {
+	if (merged < plan->CountContributors(filter)) {
+		state.keys = std::move(contribution.filter);
+		state.merged = merged;
 		return;
 	}
-	contribution.filter = std::move(state.keys);
+	guard.unlock();
 	contribution.filter->Shrink(/*contributors=*/1);
-	state.description = contribution.filter->Describe();
+	auto description = contribution.filter->Describe();
+	guard.lock();
+	state.description = std::move(description);
+	guard.unlock();
 	const auto message = EncodeMessage(contribution, BufferAllocator::Get(db));
 	std::set<uint32_t> stages;
 	for (const auto &target : filter.targets) {

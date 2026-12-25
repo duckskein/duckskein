@@ -92,9 +92,10 @@ private:
 	DatabaseInstance &db;
 
 	struct FilterState {
-		// Until it is complete
-		shared_ptr<JoinKeyFilter> keys;
 		unordered_set<idx_t> contributors;
+		// The keys of `merged` contributors. Empty while they are merged with others, and when the filter is complete.
+		shared_ptr<JoinKeyFilter> keys;
+		idx_t merged = 0;
 		// For EXPLAIN ANALYZE
 		string description;
 	};
