@@ -437,6 +437,49 @@ TEST_CASE("Statements that change the database read files on the Workers (DSK-WR
 	}
 }
 
+TEST_CASE("Rows keep their order while all Workers send at once (DSK-EXCHANGE-014)", "[queries]") {
+	const auto threads = GENERATE(as<idx_t>(), 1, 2, 16);
+	const auto memory_limit = GENERATE(as<string>(), "", "150MB");
+	CAPTURE(threads, memory_limit);
+	TestCluster cluster(3, threads);
+	auto &connection = cluster.Coordinator();
+	TestDirectory directory;
+	constexpr idx_t ROWS = 900000;
+	for (idx_t file = 0; file < 6; file++) {
+		Run(connection, StringUtil::Format("COPY (SELECT i, 'text ' || i AS s, hash(i) AS h FROM range(%llu, %llu) "
+		                                   "t(i)) TO '%s'",
+		                                   file * ROWS / 6, (file + 1) * ROWS / 6,
+		                                   directory.Path(std::to_string(file) + ".parquet")));
+	}
+	if (!memory_limit.empty()) {
+		Run(connection, "SET memory_limit = '" + memory_limit + "'");
+	}
+	// The first Worker is the slowest.
+	const auto query = StringUtil::Format("SELECT * FROM '%s' WHERE i %% 10 <> 0 AND (i >= %llu OR sha256(s) <> s)",
+	                                      directory.Path("*.parquet"), ROWS / 3);
+	const auto require_order = [&](const string &rows) {
+		Run(connection, "SET duckskein_execution = 'off'");
+		const auto result =
+		    Run(connection, "SELECT count(*), sum(i), count(*) FILTER (WHERE i <= previous) FROM (SELECT "
+		                    "i, lag(i) OVER (ORDER BY position) AS previous FROM (" +
+		                        rows + "))");
+		REQUIRE(Rows(*result) == vector<string> {"810000 | 364500000000 | 0"});
+	};
+	cluster.RunDistributed("CREATE TABLE created AS " + query);
+	require_order("SELECT i, rowid AS position FROM created");
+	Run(connection, "CREATE TABLE inserted (i BIGINT, s VARCHAR, h UBIGINT)");
+	cluster.RunDistributed("INSERT INTO inserted " + query);
+	require_order("SELECT i, rowid AS position FROM inserted");
+	const auto copy = "'" + directory.Path("copy") + "'";
+	cluster.RunDistributed("COPY (" + query + ") TO " + copy + " (FORMAT parquet)");
+	require_order("SELECT i, file_row_number AS position FROM read_parquet(" + copy + ", file_row_number = true)");
+	const auto limited = cluster.RunDistributed("SELECT i FROM (" + query + ") LIMIT 1000 OFFSET 400000");
+	Run(connection, "SET duckskein_execution = 'off'");
+	const auto expected =
+	    Run(connection, "SELECT i FROM range(900000) t(i) WHERE i % 10 <> 0 LIMIT 1000 OFFSET 400000");
+	REQUIRE(Rows(*limited) == Rows(*expected));
+}
+
 TEST_CASE("All types of statements and files give what they give locally (DSK-COVERAGE-008)", "[queries]") {
 	QueryFixture fixture;
 	auto &connection = fixture.cluster.Coordinator();

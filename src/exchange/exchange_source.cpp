@@ -18,7 +18,7 @@ namespace {
 
 struct ExchangeSourceGlobalState : public GlobalTableFunctionState {
 	ExchangeSourceGlobalState(OpenExchange exchange_p, idx_t threads)
-	    : exchange(std::move(exchange_p)), max_threads(threads) {
+	    : exchange(std::move(exchange_p)), max_threads(MinValue(threads, exchange.input->MaxReaders())) {
 	}
 	idx_t MaxThreads() const override {
 		return max_threads;
@@ -35,12 +35,11 @@ struct ExchangeSourceLocalState : public LocalTableFunctionState {
 	// example because the other side of a join is empty. The state of the scan would live until the end of the stage.
 	// Until then, the producers would wait for credit, and could not send rows to the other consumers either.
 	~ExchangeSourceLocalState() override {
-		input->Close();
+		input->Close(reader);
 	}
 
 	const shared_ptr<ExchangeInput> input;
-	// Of the rows that were read last
-	idx_t batch_index = 0;
+	ExchangeReader reader;
 	SpoolInput::Position spool_position;
 	// Whether this thread has seen the end of the exchange
 	bool finished = false;
@@ -74,7 +73,7 @@ void ScanExchange(ClientContext &context, TableFunctionInput &data, DataChunk &o
 	if (!data.interrupt_state) {
 		throw InternalException("an exchange source has to wait for rows without a callback");
 	}
-	const auto result = local.input->Pop(rows, *data.interrupt_state);
+	const auto result = local.input->Pop(local.reader, rows, *data.interrupt_state);
 	if (result == ExchangePopResult::BLOCKED) {
 		data.async_result = AsyncResultType::BLOCKED;
 		return;
@@ -85,19 +84,16 @@ void ScanExchange(ClientContext &context, TableFunctionInput &data, DataChunk &o
 			local.finished = true;
 			return;
 		}
-		local.batch_index = local.spool_position.sequence;
-	} else {
-		local.batch_index = rows.sequence;
-		if (!rows.chunk) {
-			ChunkCodec::DecodeRows(rows.message.get(), rows.message.GetSize(), types, decoded,
-			                       BufferAllocator::Get(context));
-		}
+		local.reader.batch_index = local.spool_position.batch_index;
+	} else if (!rows.chunk) {
+		ChunkCodec::DecodeRows(rows.message.get(), rows.message.GetSize(), types, decoded,
+		                       BufferAllocator::Get(context));
 	}
 	output.Reference(rows.chunk ? *rows.chunk : decoded);
 }
 
 OperatorPartitionData GetBatchIndex(ClientContext &, TableFunctionGetPartitionInput &input) {
-	return OperatorPartitionData(input.local_state->Cast<ExchangeSourceLocalState>().batch_index);
+	return OperatorPartitionData(input.local_state->Cast<ExchangeSourceLocalState>().reader.batch_index);
 }
 
 InsertionOrderPreservingMap<string> DescribeExchangeSource(TableFunctionToStringInput &input) {

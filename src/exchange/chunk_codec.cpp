@@ -31,10 +31,10 @@ vector<shared_ptr<const MemoryStream>> ChunkCodec::Encode(uint32_t exchange, con
 	vector<shared_ptr<const MemoryStream>> result;
 	auto stream = make_shared_ptr<MemoryStream>(allocator);
 	stream->Write(exchange);
+	stream->Write(NumericCast<uint32_t>(chunk.size()));
 	BinarySerializer serializer(*stream);
 	serializer.Begin();
-	serializer.WriteProperty(100, "rows", chunk.size());
-	serializer.WriteList(101, "columns", chunk.ColumnCount(), [&](Serializer::List &list, idx_t column) {
+	serializer.WriteList(100, "columns", chunk.ColumnCount(), [&](Serializer::List &list, idx_t column) {
 		// Serializing may change the form of a vector.
 		Vector vector(chunk.data[column].GetType());
 		vector.Reference(chunk.data[column]);
@@ -56,27 +56,33 @@ vector<shared_ptr<const MemoryStream>> ChunkCodec::Encode(uint32_t exchange, con
 }
 
 uint32_t ChunkCodec::DecodeExchange(const_data_ptr_t message, idx_t size) {
-	if (size < HEADER_BYTES) {
+	if (size < sizeof(uint32_t)) {
 		ThrowMalformed("the message is too short");
 	}
 	return Load<uint32_t>(message);
 }
 
+idx_t ChunkCodec::DecodeRowCount(const_data_ptr_t message, idx_t size) {
+	if (size < HEADER_BYTES) {
+		ThrowMalformed("the message is too short");
+	}
+	return Load<uint32_t>(message + sizeof(uint32_t));
+}
+
 void ChunkCodec::DecodeRows(const_data_ptr_t message, idx_t size, const vector<LogicalType> &types, DataChunk &result,
                             Allocator &allocator) {
-	DecodeExchange(message, size);
+	const auto rows = DecodeRowCount(message, size);
+	if (rows > STANDARD_VECTOR_SIZE) {
+		ThrowMalformed("too many rows");
+	}
 	BytesReadStream stream(message + HEADER_BYTES, size - HEADER_BYTES);
 	try {
 		BinaryDeserializer deserializer(stream);
 		deserializer.SetMaxNestingLevel(MAX_WIRE_NESTING_LEVEL);
 		deserializer.Begin();
-		const auto rows = deserializer.ReadProperty<idx_t>(100, "rows");
-		if (rows > STANDARD_VECTOR_SIZE) {
-			throw SerializationException("too many rows");
-		}
 		result.Initialize(allocator, types);
 		idx_t columns = 0;
-		deserializer.ReadList(101, "columns", [&](Deserializer::List &list, idx_t column) {
+		deserializer.ReadList(100, "columns", [&](Deserializer::List &list, idx_t column) {
 			if (column >= types.size()) {
 				throw SerializationException("too many columns");
 			}

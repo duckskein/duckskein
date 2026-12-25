@@ -2,6 +2,7 @@
 
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/database.hpp"
+#include "duckdb/parallel/task_scheduler.hpp"
 #include "duckskein/common/error.hpp"
 #include "duckskein/exchange/chunk_codec.hpp"
 #include "duckskein/exchange/spool.hpp"
@@ -63,7 +64,7 @@ void QueryExchanges::CreateInput(State &state, idx_t window_bytes) {
 		producers.push_back({[](idx_t) {},
 		                     []() {
 		                     }});
-		state.input = make_shared_ptr<ExchangeInput>(std::move(producers), window_bytes, /*ordered=*/false);
+		state.input = make_shared_ptr<UnorderedExchangeInput>(std::move(producers), window_bytes);
 		return;
 	}
 	for (const auto participant : state.exchange.producers) {
@@ -92,7 +93,12 @@ void QueryExchanges::CreateInput(State &state, idx_t window_bytes) {
 		}
 		producers.push_back(std::move(producer));
 	}
-	state.input = make_shared_ptr<ExchangeInput>(std::move(producers), window_bytes, state.exchange.ordered);
+	if (state.exchange.ordered) {
+		state.input = make_shared_ptr<OrderedExchangeInput>(std::move(producers), window_bytes,
+		                                                    TaskScheduler::GetScheduler(db).NumberOfThreads());
+	} else {
+		state.input = make_shared_ptr<UnorderedExchangeInput>(std::move(producers), window_bytes);
+	}
 }
 
 void QueryExchanges::CreateOutput(State &state, idx_t window_bytes) {
@@ -185,6 +191,7 @@ void QueryExchanges::HandleMessage(idx_t sender, MessageType type, AllocatedData
 	switch (type) {
 	case MessageType::EXCHANGE_ROWS: {
 		ExchangeRows rows;
+		rows.count = ChunkCodec::DecodeRowCount(payload.get(), payload.GetSize());
 		rows.bytes = payload.GetSize();
 		rows.message = std::move(payload);
 		state.input->Push(producer.GetIndex(), std::move(rows));
@@ -194,10 +201,10 @@ void QueryExchanges::HandleMessage(idx_t sender, MessageType type, AllocatedData
 		state.input->Finish(producer.GetIndex());
 		break;
 	case MessageType::EXCHANGE_CREDIT:
-		if (payload.GetSize() != ChunkCodec::HEADER_BYTES + sizeof(uint64_t)) {
+		if (payload.GetSize() != sizeof(id) + sizeof(uint64_t)) {
 			ThrowUnexpectedMessage("a credit message has the wrong size");
 		}
-		state.output->AddCredit(consumer.GetIndex(), Load<uint64_t>(payload.get() + ChunkCodec::HEADER_BYTES));
+		state.output->AddCredit(consumer.GetIndex(), Load<uint64_t>(payload.get() + sizeof(id)));
 		break;
 	case MessageType::EXCHANGE_CLOSE:
 		state.output->CloseConsumer(consumer.GetIndex());

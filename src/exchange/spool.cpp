@@ -4,6 +4,7 @@
 #include "duckdb/common/string_util.hpp"
 #include "duckskein/common/error.hpp"
 #include "duckskein/exchange/chunk_codec.hpp"
+#include "duckskein/exchange/exchange.hpp"
 
 namespace duckdb {
 namespace duckskein {
@@ -73,8 +74,7 @@ void SpoolWriter::Finish() {
 // SpoolReader
 //===--------------------------------------------------------------------===//
 
-SpoolReader::SpoolReader(FileSystem &fs, const string &path_p)
-    : path(path_p), file(fs.OpenFile(path, FileFlags::FILE_FLAGS_READ)), file_size(file->GetFileSize()) {
+SpoolReader::SpoolReader(FileSystem &fs_p, string path_p) : fs(fs_p), path(std::move(path_p)) {
 }
 
 void SpoolReader::ThrowDamaged() const {
@@ -88,6 +88,10 @@ void SpoolReader::Read(data_ptr_t target, idx_t size) {
 }
 
 bool SpoolReader::ReadBlock(Allocator &allocator, AllocatedData &block, uint64_t &checksum) {
+	if (!file) {
+		file = fs.OpenFile(path, FileFlags::FILE_FLAGS_READ);
+		file_size = file->GetFileSize();
+	}
 	if (file_size - offset < HEADER_BYTES) {
 		ThrowDamaged();
 	}
@@ -106,37 +110,72 @@ bool SpoolReader::ReadBlock(Allocator &allocator, AllocatedData &block, uint64_t
 	}
 	block = allocator.Allocate(size);
 	Read(block.get(), size);
-	block_count++;
 	return true;
+}
+
+optional_idx SpoolReader::ReadBlock(Allocator &allocator, AllocatedData &block) {
+	idx_t number;
+	uint64_t checksum;
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		if (finished) {
+			return optional_idx();
+		}
+		if (!ReadBlock(allocator, block, checksum)) {
+			finished = true;
+			file.reset();
+			return optional_idx();
+		}
+		number = block_count++;
+	}
+	if (Checksum(block.get(), block.GetSize()) != checksum) {
+		ThrowDamaged();
+	}
+	return number;
 }
 
 //===--------------------------------------------------------------------===//
 // SpoolInput
 //===--------------------------------------------------------------------===//
 
-SpoolInput::SpoolInput(FileSystem &fs_p, Allocator &allocator_p, vector<string> paths_p)
-    : fs(fs_p), allocator(allocator_p), paths(std::move(paths_p)) {
+SpoolInput::SpoolInput(FileSystem &fs, Allocator &allocator_p, vector<string> paths)
+    : allocator(allocator_p), files(paths.size()) {
+	for (idx_t i = 0; i < files.size(); i++) {
+		files[i].reader = make_uniq<SpoolReader>(fs, std::move(paths[i]));
+	}
+}
+
+bool SpoolInput::SelectFile(Position &position) {
+	// The batch index of a thread must not become smaller, so it never goes back. A file that nobody reads is always
+	// selected before the files behind it.
+	optional_idx selected;
+	std::lock_guard<std::mutex> guard(lock);
+	for (idx_t i = position.file.IsValid() ? position.file.GetIndex() + 1 : 0; i < files.size(); i++) {
+		if (!selected.IsValid() || files[i].thread_count < files[selected.GetIndex()].thread_count) {
+			selected = i;
+		}
+	}
+	if (!selected.IsValid()) {
+		return false;
+	}
+	files[selected.GetIndex()].thread_count++;
+	position.file = selected;
+	return true;
 }
 
 bool SpoolInput::ReadBlock(Position &position) {
-	shared_ptr<const SpoolReader> source;
-	uint64_t checksum;
-	{
-		std::lock_guard<std::mutex> guard(lock);
-		while (!file || !file->ReadBlock(allocator, position.block, checksum)) {
-			file.reset();
-			if (next_file == paths.size()) {
-				return false;
-			}
-			file = make_shared_ptr<SpoolReader>(fs, paths[next_file++]);
+	do {
+		if (!position.file.IsValid()) {
+			continue;
 		}
-		source = file;
-		position.sequence = next_sequence++;
-	}
-	if (Checksum(position.block.get(), position.block.GetSize()) != checksum) {
-		source->ThrowDamaged();
-	}
-	return true;
+		const auto file = position.file.GetIndex();
+		const auto number = files[file].reader->ReadBlock(allocator, position.block);
+		if (number.IsValid()) {
+			position.batch_index = Exchange::GetBatchIndex(file, files.size(), number.GetIndex());
+			return true;
+		}
+	} while (SelectFile(position));
+	return false;
 }
 
 bool SpoolInput::Read(Position &position, const vector<LogicalType> &types, DataChunk &rows) {

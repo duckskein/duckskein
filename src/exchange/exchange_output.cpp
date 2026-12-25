@@ -72,6 +72,7 @@ void ExchangeOutput::SendMessages(ConsumerState &consumer, const vector<shared_p
 
 void ExchangeOutput::PushLocally(ConsumerState &consumer, unique_ptr<DataChunk> chunk) {
 	ExchangeRows rows;
+	rows.count = chunk->size();
 	rows.bytes = chunk->GetAllocationSize();
 	rows.chunk = std::move(chunk);
 	if (Reserve(consumer, rows.bytes)) {

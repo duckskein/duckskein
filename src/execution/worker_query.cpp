@@ -1,6 +1,7 @@
 #include "duckskein/execution/worker_query.hpp"
 
 #include "duckdb/common/multi_file/multi_file_function.hpp"
+#include "duckdb/common/vector/flat_vector.hpp"
 #include "duckdb/execution/operator/helper/physical_result_collector.hpp"
 #include "duckdb/execution/operator/persistent/physical_copy_to_file.hpp"
 #include "duckdb/execution/operator/scan/physical_table_scan.hpp"
@@ -18,6 +19,7 @@
 #include "duckskein/common/error.hpp"
 #include "duckskein/exchange/exchange_sink.hpp"
 #include "duckskein/exchange/join_key_tap.hpp"
+#include "duckskein/exchange/row_batch.hpp"
 #include "duckskein/execution/distributed_copy.hpp"
 #include "duckskein/execution/worker_connection.hpp"
 #include "duckskein/planning/plan_operators.hpp"
@@ -117,21 +119,25 @@ void ThrowIfFailed(const RESULT &result) {
 }
 
 // Sends the rows in their order. Only this thread sends, so it may wait for the consumer.
-void SendInOrder(unique_ptr<QueryResult> result, ExchangeOutput &output) {
+void SendInOrder(ClientContext &context, unique_ptr<QueryResult> result, const vector<LogicalType> &types,
+                 ExchangeOutput &output) {
 	QueryResultStream<ChunkFormat> stream(std::move(result));
 	auto signal = make_shared_ptr<InterruptDoneSignalState>();
-	while (!output.IsClosed()) {
-		auto chunk = stream.Fetch();
-		if (!chunk) {
-			ThrowIfFailed(stream);
-			break;
-		}
+	const auto send = [&](unique_ptr<DataChunk> &rows) {
 		while (!output.CanSend(InterruptState(signal))) {
 			signal->Await();
 		}
-		if (chunk->size() > 0) {
-			output.Send(0, chunk);
+		output.Send(0, rows);
+	};
+	RowBatch batch(BufferAllocator::Get(context), types);
+	while (!output.IsClosed()) {
+		const auto chunk = stream.Fetch();
+		if (!chunk) {
+			ThrowIfFailed(stream);
+			batch.Flush(send);
+			break;
 		}
+		batch.Append(*chunk, *FlatVector::IncrementalSelectionVector(), chunk->size(), send);
 	}
 	output.Finish();
 }
@@ -339,7 +345,7 @@ void WorkerQuery::ExecuteStage(ClientContext &context, const StageTask &task) {
 		// DuckDB collects the result as it does for a local query, in the order that the plan defines.
 		auto result = context.SubmitInternalStatement(std::move(statement), QueryParameters());
 		ThrowIfFailed(*result);
-		SendInOrder(std::move(result), *output);
+		SendInOrder(context, std::move(result), exchange.types, *output);
 	} else {
 		ClientConfig::GetConfig(context).get_result_collector = [&](ClientContext &, PreparedStatementData &prepared) {
 			return unique_ptr<PhysicalOperator>(make_uniq<ExchangeSink>(prepared, exchange, output));

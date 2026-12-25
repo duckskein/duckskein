@@ -5,6 +5,7 @@
 #include "duckdb/common/serializer/binary_serializer.hpp"
 #include "duckdb/common/serializer/memory_stream.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
+#include "duckdb/storage/storage_info.hpp"
 #include "duckskein/exchange/chunk_codec.hpp"
 #include "duckskein/exchange/exchange_input.hpp"
 #include "duckskein/exchange/exchange_output.hpp"
@@ -16,7 +17,8 @@
 
 #include <fstream>
 #include <future>
-#include <set>
+#include <numeric>
+#include <random>
 
 using namespace duckdb;
 using namespace duckdb::duckskein;
@@ -43,7 +45,7 @@ struct ProducerLog {
 	bool closed = false;
 };
 
-ExchangeInput MakeInput(vector<ProducerLog> &log, bool ordered) {
+vector<ExchangeInput::Producer> MakeProducers(vector<ProducerLog> &log) {
 	vector<ExchangeInput::Producer> producers;
 	for (auto &entry : log) {
 		producers.push_back({[&entry](idx_t bytes) { entry.credit += bytes; },
@@ -51,12 +53,13 @@ ExchangeInput MakeInput(vector<ProducerLog> &log, bool ordered) {
 			                     entry.closed = true;
 		                     }});
 	}
-	return ExchangeInput(std::move(producers), WINDOW_BYTES, ordered);
+	return producers;
 }
 
 // The rows are told apart by their size.
-ExchangeRows RowsOf(idx_t bytes) {
+ExchangeRows RowsOf(idx_t bytes, idx_t count = 1) {
 	ExchangeRows rows;
+	rows.count = count;
 	rows.bytes = bytes;
 	return rows;
 }
@@ -109,11 +112,12 @@ constexpr const char *MIXED_ROWS =
 
 TEST_CASE("An exchange input gives out rows as they arrive", "[exchange]") {
 	vector<ProducerLog> log(2);
-	auto input = MakeInput(log, /*ordered=*/false);
+	UnorderedExchangeInput input(MakeProducers(log), WINDOW_BYTES);
 	WaitingTask consumer;
+	ExchangeReader reader;
 	ExchangeRows rows;
 
-	REQUIRE(input.Pop(rows, consumer.state) == ExchangePopResult::BLOCKED);
+	REQUIRE(input.Pop(reader, rows, consumer.state) == ExchangePopResult::BLOCKED);
 	REQUIRE_FALSE(consumer.Woken());
 	input.Push(1, RowsOf(1));
 	REQUIRE(consumer.Woken());
@@ -121,28 +125,45 @@ TEST_CASE("An exchange input gives out rows as they arrive", "[exchange]") {
 	input.Push(0, RowsOf(3));
 
 	// The producers take turns.
-	vector<idx_t> sizes;
-	for (idx_t i = 0; i < 3; i++) {
-		REQUIRE(input.Pop(rows, consumer.state) == ExchangePopResult::ROWS);
-		REQUIRE(rows.sequence == i);
-		sizes.push_back(rows.bytes);
+	for (const idx_t expected : {3, 1, 2}) {
+		REQUIRE(input.Pop(reader, rows, consumer.state) == ExchangePopResult::ROWS);
+		REQUIRE(rows.bytes == expected);
 	}
-	REQUIRE(sizes == vector<idx_t>({3, 1, 2}));
 
 	input.Finish(0);
-	REQUIRE(input.Pop(rows, consumer.state) == ExchangePopResult::BLOCKED);
+	REQUIRE(input.Pop(reader, rows, consumer.state) == ExchangePopResult::BLOCKED);
 	input.Finish(1);
 	REQUIRE(consumer.Woken());
-	REQUIRE(input.Pop(rows, consumer.state) == ExchangePopResult::FINISHED);
+	REQUIRE(input.Pop(reader, rows, consumer.state) == ExchangePopResult::FINISHED);
+	REQUIRE(reader.finished);
+}
+
+TEST_CASE("A thread reads the rows of a row group before it begins another batch (DSK-EXCHANGE-005)", "[exchange]") {
+	vector<ProducerLog> log(1);
+	UnorderedExchangeInput input(MakeProducers(log), WINDOW_BYTES);
+	WaitingTask consumer;
+	vector<ExchangeReader> readers(2);
+	ExchangeRows rows;
+	const auto read = [&](idx_t reader, idx_t count) {
+		input.Push(0, RowsOf(1, count));
+		REQUIRE(input.Pop(readers[reader], rows, consumer.state) == ExchangePopResult::ROWS);
+		return readers[reader].batch_index;
+	};
+	REQUIRE(read(0, DEFAULT_ROW_GROUP_SIZE - 10) == 0);
+	REQUIRE(read(1, 10) == 1);
+	REQUIRE(read(0, 10) == 0);
+	REQUIRE(read(0, 10) == 2);
+	REQUIRE(read(1, 10) == 1);
 }
 
 TEST_CASE("Every message wakes one consumer (DSK-EXCHANGE-001)", "[exchange]") {
 	vector<ProducerLog> log(2);
-	auto input = MakeInput(log, /*ordered=*/false);
+	UnorderedExchangeInput input(MakeProducers(log), WINDOW_BYTES);
 	vector<WaitingTask> consumers(3);
+	ExchangeReader reader;
 	ExchangeRows rows;
 	for (auto &consumer : consumers) {
-		REQUIRE(input.Pop(rows, consumer.state) == ExchangePopResult::BLOCKED);
+		REQUIRE(input.Pop(reader, rows, consumer.state) == ExchangePopResult::BLOCKED);
 	}
 	const auto count_woken = [&]() {
 		return std::count_if(consumers.begin(), consumers.end(),
@@ -156,81 +177,297 @@ TEST_CASE("Every message wakes one consumer (DSK-EXCHANGE-001)", "[exchange]") {
 		input.Finish(0);
 	}
 	SECTION("If one of them needs no more rows, nobody has to wait") {
-		input.Close();
+		input.Close(reader);
 	}
 	REQUIRE(count_woken() == 3);
 }
 
-TEST_CASE("An ordered exchange input gives out the rows of one producer after the other", "[exchange]") {
+TEST_CASE("One thread reads the producers of an ordered exchange one after the other (DSK-EXCHANGE-005)",
+          "[exchange]") {
 	vector<ProducerLog> log(3);
-	auto input = MakeInput(log, /*ordered=*/true);
+	OrderedExchangeInput input(MakeProducers(log), WINDOW_BYTES, /*threads=*/1);
 	WaitingTask consumer;
+	ExchangeReader reader;
 	ExchangeRows rows;
 	input.Push(1, RowsOf(10));
 	input.Push(2, RowsOf(20));
 	input.Finish(2);
-	REQUIRE(input.Pop(rows, consumer.state) == ExchangePopResult::BLOCKED);
+	REQUIRE(input.Pop(reader, rows, consumer.state) == ExchangePopResult::BLOCKED);
 	input.Push(0, RowsOf(1));
+	REQUIRE(consumer.Woken());
 	input.Push(0, RowsOf(2));
 	input.Finish(0);
 	input.Finish(1);
 	for (const idx_t expected : {1, 2, 10, 20}) {
-		REQUIRE(input.Pop(rows, consumer.state) == ExchangePopResult::ROWS);
+		REQUIRE(input.Pop(reader, rows, consumer.state) == ExchangePopResult::ROWS);
 		REQUIRE(rows.bytes == expected);
 	}
-	REQUIRE(input.Pop(rows, consumer.state) == ExchangePopResult::FINISHED);
+	REQUIRE(input.Pop(reader, rows, consumer.state) == ExchangePopResult::FINISHED);
+}
+
+TEST_CASE("Several threads read an ordered exchange at once (DSK-EXCHANGE-005, DSK-EXCHANGE-014)", "[exchange]") {
+	const auto producer_count = GENERATE(as<idx_t>(), 1, 2, 3, 6);
+	const auto threads = GENERATE(as<idx_t>(), 1, 2, 5, 16);
+	// Then a sink of DuckDB only takes the rows with the smallest batch index of all threads.
+	const auto short_of_memory = GENERATE(false, true);
+	const auto seed = GENERATE(range(0, 20));
+	CAPTURE(producer_count, threads, short_of_memory, seed);
+	std::mt19937 random(static_cast<uint32_t>(seed));
+
+	struct Sender {
+		idx_t first_message = 0;
+		idx_t messages = 0;
+		idx_t sent = 0;
+		idx_t sent_bytes = 0;
+		bool finished = false;
+	};
+	struct Thread {
+		ExchangeReader reader;
+		unique_ptr<WaitingTask> waiting;
+		bool in_sink = false;
+	};
+	vector<ProducerLog> log(producer_count);
+	OrderedExchangeInput input(MakeProducers(log), WINDOW_BYTES, threads);
+	vector<Sender> senders(producer_count);
+	idx_t message_count = 0;
+	for (auto &sender : senders) {
+		sender.first_message = message_count;
+		sender.messages = random() % 40;
+		message_count += sender.messages;
+	}
+	vector<Thread> readers(MinValue(threads, input.MaxReaders()));
+	// By batch index: the thread that has read it, and the messages
+	map<idx_t, pair<idx_t, vector<idx_t>>> batches;
+
+	const auto send = [&](idx_t producer) {
+		auto &sender = senders[producer];
+		if (sender.sent == sender.messages) {
+			sender.finished = true;
+			input.Finish(producer);
+			return;
+		}
+		auto rows = RowsOf(1 + random() % (random() % 10 == 0 ? 2 * WINDOW_BYTES : 20), 1 + random() % 40000);
+		rows.message = Allocator::DefaultAllocator().Allocate(sizeof(idx_t));
+		Store<idx_t>(sender.first_message + sender.sent++, rows.message.get());
+		sender.sent_bytes += rows.bytes;
+		input.Push(producer, std::move(rows));
+	};
+	const auto read = [&](idx_t thread) {
+		auto &state = readers[thread];
+		const auto previous_index = state.reader.batch_index;
+		state.waiting = make_uniq<WaitingTask>();
+		ExchangeRows rows;
+		if (input.Pop(state.reader, rows, state.waiting->state) != ExchangePopResult::ROWS) {
+			return;
+		}
+		state.waiting.reset();
+		state.in_sink = short_of_memory;
+		REQUIRE(state.reader.batch_index >= previous_index);
+		auto &batch = batches.emplace(state.reader.batch_index, make_pair(thread, vector<idx_t>())).first->second;
+		REQUIRE(batch.first == thread);
+		batch.second.push_back(Load<idx_t>(rows.message.get()));
+	};
+	while (true) {
+		vector<std::function<void()>> steps;
+		for (idx_t producer = 0; producer < producer_count; producer++) {
+			const auto &sender = senders[producer];
+			if (!sender.finished && sender.sent_bytes - log[producer].credit < WINDOW_BYTES) {
+				steps.emplace_back([&send, producer]() { send(producer); });
+			}
+		}
+		auto smallest_index = NumericLimits<idx_t>::Maximum();
+		for (const auto &state : readers) {
+			if (!state.reader.finished) {
+				smallest_index = MinValue(smallest_index, state.reader.batch_index);
+			}
+		}
+		for (idx_t thread = 0; thread < readers.size(); thread++) {
+			auto &state = readers[thread];
+			if (state.reader.finished) {
+				continue;
+			}
+			if (state.in_sink) {
+				if (state.reader.batch_index == smallest_index) {
+					steps.emplace_back([&state]() { state.in_sink = false; });
+				}
+			} else if (!state.waiting || state.waiting->Woken()) {
+				steps.emplace_back([&read, thread]() { read(thread); });
+			}
+		}
+		if (steps.empty()) {
+			break;
+		}
+		steps[random() % steps.size()]();
+	}
+
+	for (const auto &state : readers) {
+		REQUIRE(state.reader.finished);
+	}
+	vector<idx_t> messages;
+	for (const auto &batch : batches) {
+		messages.insert(messages.end(), batch.second.second.begin(), batch.second.second.end());
+	}
+	vector<idx_t> expected(message_count);
+	std::iota(expected.begin(), expected.end(), 0);
+	REQUIRE(messages == expected);
+}
+
+TEST_CASE("The threads of an ordered exchange are divided among its producers (DSK-EXCHANGE-014)", "[exchange]") {
+	vector<ProducerLog> log(3);
+	OrderedExchangeInput input(MakeProducers(log), WINDOW_BYTES, /*threads=*/6);
+	REQUIRE(input.MaxReaders() == 6);
+	vector<WaitingTask> tasks(6);
+	vector<ExchangeReader> readers(6);
+	ExchangeRows rows;
+	for (idx_t i = 0; i < readers.size(); i++) {
+		REQUIRE(input.Pop(readers[i], rows, tasks[i].state) == ExchangePopResult::BLOCKED);
+		REQUIRE(readers[i].producer.GetIndex() == i % 3);
+	}
+	// The first message wakes one of the threads of its producer, and the second one goes to the same thread.
+	input.Push(1, RowsOf(1));
+	REQUIRE(tasks[4].Woken());
+	input.Push(1, RowsOf(2));
+	REQUIRE_FALSE(tasks[1].Woken());
+	WaitingTask task;
+	for (const idx_t expected : {1, 2}) {
+		REQUIRE(input.Pop(readers[4], rows, task.state) == ExchangePopResult::ROWS);
+		REQUIRE(rows.bytes == expected);
+	}
+	// If it keeps up with the producer, it also gets the next batch.
+	REQUIRE(input.Pop(readers[4], rows, task.state) == ExchangePopResult::BLOCKED);
+	input.Push(1, RowsOf(3, DEFAULT_ROW_GROUP_SIZE));
+	REQUIRE(task.Woken());
+	REQUIRE_FALSE(tasks[1].Woken());
+	const auto previous_index = readers[4].batch_index;
+	REQUIRE(input.Pop(readers[4], rows, task.state) == ExchangePopResult::ROWS);
+	REQUIRE(readers[4].batch_index == previous_index + 1);
+	// If not, another thread begins with it.
+	input.Push(1, RowsOf(4));
+	REQUIRE(tasks[1].Woken());
+	// More threads than the producers can keep busy are not used.
+	REQUIRE(OrderedExchangeInput(MakeProducers(log), WINDOW_BYTES, /*threads=*/100).MaxReaders() == 12);
 }
 
 TEST_CASE("An exchange input returns credit when half of the window is used", "[exchange]") {
 	vector<ProducerLog> log(2);
-	auto input = MakeInput(log, /*ordered=*/true);
+	OrderedExchangeInput input(MakeProducers(log), WINDOW_BYTES, /*threads=*/1);
 	WaitingTask consumer;
+	ExchangeReader reader;
 	ExchangeRows rows;
 	for (idx_t i = 0; i < 3; i++) {
 		input.Push(0, RowsOf(30));
 	}
-	REQUIRE(input.Pop(rows, consumer.state) == ExchangePopResult::ROWS);
+	REQUIRE(input.Pop(reader, rows, consumer.state) == ExchangePopResult::ROWS);
 	REQUIRE(log[0].credit == 0);
-	REQUIRE(input.Pop(rows, consumer.state) == ExchangePopResult::ROWS);
+	REQUIRE(input.Pop(reader, rows, consumer.state) == ExchangePopResult::ROWS);
 	REQUIRE(log[0].credit == 60);
 	// Nobody waits for the credit of a producer that has finished.
 	input.Push(0, RowsOf(100));
 	input.Finish(0);
-	REQUIRE(input.Pop(rows, consumer.state) == ExchangePopResult::ROWS);
-	REQUIRE(input.Pop(rows, consumer.state) == ExchangePopResult::ROWS);
+	REQUIRE(input.Pop(reader, rows, consumer.state) == ExchangePopResult::ROWS);
+	REQUIRE(input.Pop(reader, rows, consumer.state) == ExchangePopResult::ROWS);
 	REQUIRE(log[0].credit == 60);
 	REQUIRE(log[1].credit == 0);
 }
 
 TEST_CASE("Closing an exchange input stops its producers", "[exchange]") {
 	vector<ProducerLog> log(2);
-	auto input = MakeInput(log, /*ordered=*/false);
+	UnorderedExchangeInput input(MakeProducers(log), WINDOW_BYTES);
 	WaitingTask consumer;
+	ExchangeReader reader;
 	ExchangeRows rows;
 	input.Finish(0);
-	REQUIRE(input.Pop(rows, consumer.state) == ExchangePopResult::BLOCKED);
-	input.Close();
+	REQUIRE(input.Pop(reader, rows, consumer.state) == ExchangePopResult::BLOCKED);
+	input.Close(reader);
 	REQUIRE(consumer.Woken());
 	REQUIRE_FALSE(log[0].closed);
 	REQUIRE(log[1].closed);
 	input.Push(1, RowsOf(1));
-	REQUIRE(input.Pop(rows, consumer.state) == ExchangePopResult::FINISHED);
+	REQUIRE(input.Pop(reader, rows, consumer.state) == ExchangePopResult::FINISHED);
+}
+
+TEST_CASE("A thread that ends early only gives up the rows behind its own (DSK-EXCHANGE-014)", "[exchange]") {
+	vector<ProducerLog> log(3);
+	OrderedExchangeInput input(MakeProducers(log), WINDOW_BYTES, /*threads=*/6);
+	WaitingTask consumer;
+	vector<ExchangeReader> readers(4);
+	ExchangeRows rows;
+	const auto pop = [&](idx_t reader) {
+		return input.Pop(readers[reader], rows, consumer.state);
+	};
+	// The threads 0 and 3 have a batch of the first producer each, and thread 1 has one of the second.
+	for (idx_t i = 0; i < 3; i++) {
+		input.Push(0, RowsOf(1, DEFAULT_ROW_GROUP_SIZE - 1));
+		input.Push(0, RowsOf(2));
+	}
+	input.Push(1, RowsOf(3));
+	for (const idx_t reader : {0, 1}) {
+		REQUIRE(pop(reader) == ExchangePopResult::ROWS);
+	}
+	REQUIRE(pop(2) == ExchangePopResult::BLOCKED);
+	REQUIRE(pop(3) == ExchangePopResult::ROWS);
+
+	SECTION("A thread that has read nothing knows nothing") {
+		ExchangeReader reader;
+		input.Close(reader);
+		REQUIRE_FALSE((log[0].closed || log[1].closed || log[2].closed));
+	}
+	SECTION("Those of the producers in front are still needed") {
+		input.Close(readers[1]);
+		REQUIRE_FALSE(log[0].closed);
+		REQUIRE((log[1].closed && log[2].closed));
+		REQUIRE(consumer.Woken());
+		REQUIRE(pop(2) == ExchangePopResult::FINISHED);
+		// a batch and a half
+		for (idx_t i = 0; i < 3; i++) {
+			REQUIRE(pop(0) == ExchangePopResult::ROWS);
+		}
+		input.Push(0, RowsOf(4));
+		input.Finish(0);
+		REQUIRE(pop(0) == ExchangePopResult::ROWS);
+		REQUIRE(rows.bytes == 4);
+		REQUIRE(pop(0) == ExchangePopResult::FINISHED);
+	}
+	SECTION("Those of the batches in front are still needed") {
+		input.Close(readers[3]);
+		REQUIRE((log[0].closed && log[1].closed && log[2].closed));
+		REQUIRE(pop(0) == ExchangePopResult::ROWS);
+		REQUIRE(rows.bytes == 2);
+		REQUIRE(pop(0) == ExchangePopResult::FINISHED);
+	}
+	SECTION("Nothing is given up at the end of the rows") {
+		for (idx_t producer = 0; producer < 3; producer++) {
+			input.Finish(producer);
+		}
+		REQUIRE(pop(2) == ExchangePopResult::FINISHED);
+		input.Close(readers[2]);
+		for (idx_t i = 0; i < 4; i++) {
+			REQUIRE(pop(i < 1 ? 3 : 0) == ExchangePopResult::ROWS);
+		}
+	}
 }
 
 TEST_CASE("The consumers of an exchange get its first error", "[exchange]") {
+	const bool ordered = GENERATE(false, true);
 	vector<ProducerLog> log(1);
-	auto input = MakeInput(log, /*ordered=*/false);
+	unique_ptr<ExchangeInput> input;
+	if (ordered) {
+		input = make_uniq<OrderedExchangeInput>(MakeProducers(log), WINDOW_BYTES, /*threads=*/1);
+	} else {
+		input = make_uniq<UnorderedExchangeInput>(MakeProducers(log), WINDOW_BYTES);
+	}
 	WaitingTask consumer;
+	ExchangeReader reader;
 	ExchangeRows rows;
-	REQUIRE(input.Pop(rows, consumer.state) == ExchangePopResult::BLOCKED);
-	input.Fail(ErrorData(InvalidInputException("first")));
+	REQUIRE(input->Pop(reader, rows, consumer.state) == ExchangePopResult::BLOCKED);
+	input->Fail(ErrorData(InvalidInputException("first")));
 	REQUIRE(consumer.Woken());
-	input.Fail(ErrorData(InvalidInputException("second")));
-	input.Push(0, RowsOf(1));
-	RequireError([&]() { input.Pop(rows, consumer.state); }, "first");
-	input.Close();
+	input->Fail(ErrorData(InvalidInputException("second")));
+	input->Push(0, RowsOf(1));
+	RequireError([&]() { input->Pop(reader, rows, consumer.state); }, "first");
+	input->Close(reader);
 	REQUIRE_FALSE(log[0].closed);
-	RequireError([&]() { input.Pop(rows, consumer.state); }, "first");
+	RequireError([&]() { input->Pop(reader, rows, consumer.state); }, "first");
 }
 
 TEST_CASE("An exchange output waits for the slowest consumer", "[exchange]") {
@@ -251,7 +488,7 @@ TEST_CASE("An exchange output waits for the slowest consumer", "[exchange]") {
 		producers.push_back({[](idx_t) {},
 		                     []() {
 		                     }});
-		inputs.push_back(make_shared_ptr<ExchangeInput>(std::move(producers), chunk_bytes, false));
+		inputs.push_back(make_shared_ptr<UnorderedExchangeInput>(std::move(producers), chunk_bytes));
 		consumer.input = inputs.back();
 	}
 	ExchangeOutput output(0, std::move(consumers), chunk_bytes, allocator);
@@ -292,16 +529,17 @@ TEST_CASE("An exchange output waits for the slowest consumer", "[exchange]") {
 	}
 	output.Finish();
 	for (auto &input : inputs) {
+		ExchangeReader reader;
 		ExchangeRows rows;
-		REQUIRE(input->Pop(rows, producer.state) == ExchangePopResult::ROWS);
+		REQUIRE(input->Pop(reader, rows, producer.state) == ExchangePopResult::ROWS);
 		REQUIRE(rows.chunk->size() == 100);
-		REQUIRE(input->Pop(rows, producer.state) == ExchangePopResult::FINISHED);
+		REQUIRE(input->Pop(reader, rows, producer.state) == ExchangePopResult::FINISHED);
 	}
 }
 
 TEST_CASE("A cancelled output does not look complete to its consumers", "[exchange]") {
 	vector<ExchangeInput::Producer> producers(1);
-	const auto input = make_shared_ptr<ExchangeInput>(std::move(producers), WINDOW_BYTES, false);
+	const auto input = make_shared_ptr<UnorderedExchangeInput>(std::move(producers), WINDOW_BYTES);
 	vector<ExchangeOutput::Consumer> consumers(1);
 	consumers[0].input = input;
 	ExchangeOutput output(0, std::move(consumers), /*window_bytes=*/0, Allocator::DefaultAllocator());
@@ -311,8 +549,9 @@ TEST_CASE("A cancelled output does not look complete to its consumers", "[exchan
 	REQUIRE(producer.Woken());
 	REQUIRE(output.IsClosed());
 	output.Finish();
+	ExchangeReader reader;
 	ExchangeRows rows;
-	REQUIRE(input->Pop(rows, producer.state) == ExchangePopResult::BLOCKED);
+	REQUIRE(input->Pop(reader, rows, producer.state) == ExchangePopResult::BLOCKED);
 }
 
 TEST_CASE("Rows of all types survive the way through an exchange (DSK-EXCHANGE-001)", "[exchange]") {
@@ -329,6 +568,7 @@ TEST_CASE("Rows of all types survive the way through an exchange (DSK-EXCHANGE-0
 			const auto messages = ChunkCodec::Encode(7, *chunk, compressed, allocator);
 			REQUIRE(messages.size() == 1);
 			REQUIRE(ChunkCodec::DecodeExchange(messages[0]->GetData(), messages[0]->GetPosition()) == 7);
+			REQUIRE(ChunkCodec::DecodeRowCount(messages[0]->GetData(), messages[0]->GetPosition()) == chunk->size());
 			DataChunk decoded;
 			ChunkCodec::DecodeRows(messages[0]->GetData(), messages[0]->GetPosition(), chunk->GetTypes(), decoded);
 			REQUIRE(Dump(decoded) == Dump(*chunk));
@@ -378,11 +618,77 @@ TEST_CASE("Damaged rows are errors (DSK-EXCHANGE-017)", "[exchange]") {
 	};
 	require_error(longer, "MALFORMED_ROWS");
 	longer.pop_back();
+	auto more_rows = longer;
+	Store<uint32_t>(STANDARD_VECTOR_SIZE + 1, data_ptr_cast(&more_rows[sizeof(uint32_t)]));
+	require_error(more_rows, "too many rows");
 	// The sender has another number of columns in mind.
 	types.push_back(LogicalType::INTEGER);
 	require_error(longer, "too few columns");
 	types.resize(1);
 	require_error(longer, "too many columns");
+}
+
+TEST_CASE("Several threads read the files of an exchange at once (DSK-EXCHANGE-005)", "[exchange]") {
+	DuckDB db(nullptr);
+	auto &fs = FileSystem::GetFileSystem(*db.instance);
+	auto &allocator = Allocator::DefaultAllocator();
+	TestDirectory directory;
+	const vector<LogicalType> types {LogicalType::UBIGINT, LogicalType::VARCHAR};
+	// Every block has one row: its number among all of them.
+	vector<string> paths;
+	const vector<idx_t> blocks {3, 0, 5, 1};
+	idx_t row_count = 0;
+	for (const auto count : blocks) {
+		paths.push_back(directory.Path(std::to_string(paths.size())));
+		SpoolWriter writer(fs, allocator, paths.back());
+		for (idx_t i = 0; i < count; i++) {
+			DataChunk chunk;
+			chunk.Initialize(allocator, types);
+			chunk.data[0].Append(Value::UBIGINT(row_count++));
+			chunk.data[1].Append(Value(string(1024 * 1024, 'x')));
+			chunk.SetChildCardinality(1);
+			writer.Append(*ChunkCodec::Encode(0, chunk, false, allocator)[0]);
+		}
+		writer.Finish();
+	}
+	SpoolInput input(fs, allocator, paths);
+
+	SECTION("each its own as long as there are enough") {
+		vector<SpoolInput::Position> threads(3);
+		const auto read = [&](idx_t thread) {
+			DataChunk rows;
+			REQUIRE(input.Read(threads[thread], types, rows));
+			return rows.GetValue(0, 0).GetValue<idx_t>();
+		};
+		REQUIRE(read(0) == 0);
+		// The second file is empty.
+		REQUIRE(read(1) == 3);
+		REQUIRE(read(2) == 8);
+		REQUIRE(read(0) == 1);
+		REQUIRE(read(1) == 4);
+	}
+	SECTION("in the order of the files") {
+		std::mt19937 random(0);
+		vector<SpoolInput::Position> threads(GENERATE(as<idx_t>(), 1, 2, 3, 7));
+		map<idx_t, idx_t> rows_by_index;
+		while (!threads.empty()) {
+			const auto thread = random() % threads.size();
+			auto &position = threads[thread];
+			const auto previous_index = position.batch_index;
+			DataChunk rows;
+			if (!input.Read(position, types, rows)) {
+				threads.erase_at(thread);
+				continue;
+			}
+			REQUIRE(position.batch_index >= previous_index);
+			REQUIRE(rows_by_index.emplace(position.batch_index, rows.GetValue(0, 0).GetValue<idx_t>()).second);
+		}
+		REQUIRE(rows_by_index.size() == row_count);
+		idx_t expected = 0;
+		for (const auto &row : rows_by_index) {
+			REQUIRE(row.second == expected++);
+		}
+	}
 }
 
 TEST_CASE("Spooled rows are read back, or an error says that the file is damaged", "[exchange]") {
@@ -426,25 +732,17 @@ TEST_CASE("Spooled rows are read back, or an error says that the file is damaged
 	REQUIRE(read({path, path, path}) == 3 * message_count);
 	REQUIRE(read({}) == 0);
 
-	// Threads share the files, and every row goes to one of them. DuckDB needs to know the order of the rows.
+	// Threads share the files, and every row goes to one of them.
 	SpoolInput shared(fs, allocator, {path, path});
-	std::mutex lock;
-	std::set<idx_t> blocks;
 	vector<std::future<idx_t>> threads;
 	for (idx_t thread = 0; thread < 4; thread++) {
 		threads.push_back(std::async(std::launch::async, [&]() {
 			SpoolInput::Position position;
 			DataChunk rows;
 			idx_t chunks = 0;
-			std::set<idx_t> own_blocks;
 			while (shared.Read(position, types, rows)) {
 				rows.Destroy();
 				chunks++;
-				own_blocks.insert(position.sequence);
-			}
-			std::lock_guard<std::mutex> guard(lock);
-			for (const auto block : own_blocks) {
-				blocks.insert(block);
 			}
 			return chunks;
 		}));
@@ -454,7 +752,6 @@ TEST_CASE("Spooled rows are read back, or an error says that the file is damaged
 		total += thread.get();
 	}
 	REQUIRE(total == 2 * message_count);
-	REQUIRE(blocks == std::set<idx_t> {0, 1, 2, 3});
 
 	std::ifstream file(path, std::ios::binary);
 	const string bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
@@ -636,15 +933,23 @@ TEST_CASE("Participants only accept messages about their exchanges", "[exchange]
 	plan[1].id = 1;
 	plan[1].producers = {1};
 	plan[1].consumers = {2};
-	const auto message = [](uint32_t exchange, optional_idx credit = optional_idx()) {
+	const auto to_message = [](const MemoryStream &stream) {
+		auto result = Allocator::DefaultAllocator().Allocate(stream.GetPosition());
+		memcpy(result.get(), stream.GetData(), stream.GetPosition());
+		return result;
+	};
+	const auto message = [&](uint32_t exchange, optional_idx credit = optional_idx()) {
 		MemoryStream stream;
 		stream.Write(exchange);
 		if (credit.IsValid()) {
 			stream.Write<uint64_t>(credit.GetIndex());
 		}
-		auto result = Allocator::DefaultAllocator().Allocate(stream.GetPosition());
-		memcpy(result.get(), stream.GetData(), stream.GetPosition());
-		return result;
+		return to_message(stream);
+	};
+	const auto rows = [&](uint32_t exchange) {
+		Connection connection(db);
+		const auto chunk = Chunk(connection, "SELECT 42");
+		return to_message(*ChunkCodec::Encode(exchange, *chunk, false, Allocator::DefaultAllocator())[0]);
 	};
 
 	QueryExchanges worker(*db.instance, 1, 3, plan, 1, "");
@@ -656,7 +961,7 @@ TEST_CASE("Participants only accept messages about their exchanges", "[exchange]
 	RequireError([&]() { other.OpenInput(0); }, "UNEXPECTED_MESSAGE");
 	RequireError([&]() { other.GetOutput(1); }, "UNEXPECTED_MESSAGE");
 
-	worker.HandleMessage(0, MessageType::EXCHANGE_ROWS, message(0));
+	worker.HandleMessage(0, MessageType::EXCHANGE_ROWS, rows(0));
 	worker.HandleMessage(0, MessageType::EXCHANGE_END, message(0));
 	worker.HandleMessage(2, MessageType::EXCHANGE_CREDIT, message(1, 5));
 	worker.HandleMessage(2, MessageType::EXCHANGE_CLOSE, message(1));
@@ -665,13 +970,14 @@ TEST_CASE("Participants only accept messages about their exchanges", "[exchange]
 	const auto refuse = [&](idx_t sender, MessageType type, AllocatedData payload) {
 		RequireError([&]() { worker.HandleMessage(sender, type, std::move(payload)); }, "UNEXPECTED_MESSAGE");
 	};
-	refuse(2, MessageType::EXCHANGE_ROWS, message(0));
-	refuse(0, MessageType::EXCHANGE_ROWS, message(1));
+	refuse(2, MessageType::EXCHANGE_ROWS, rows(0));
+	refuse(0, MessageType::EXCHANGE_ROWS, rows(1));
 	refuse(0, MessageType::EXCHANGE_CREDIT, message(1, 5));
 	refuse(0, MessageType::EXCHANGE_END, message(2));
 	refuse(2, MessageType::EXCHANGE_CREDIT, message(1));
 	refuse(2, MessageType::START_QUERY, message(1));
 	RequireError([&]() { worker.HandleMessage(0, MessageType::EXCHANGE_END, AllocatedData()); }, "MALFORMED_ROWS");
+	RequireError([&]() { worker.HandleMessage(0, MessageType::EXCHANGE_ROWS, message(0)); }, "MALFORMED_ROWS");
 
 	for (idx_t change = 0; change < 4; change++) {
 		auto invalid = plan;

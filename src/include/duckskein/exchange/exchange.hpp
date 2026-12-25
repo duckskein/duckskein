@@ -33,6 +33,10 @@ struct Exchange {
 	vector<idx_t> producers;
 	vector<idx_t> consumers;
 
+	// DuckDB sorts rows by such numbers where it needs their order. The batches of a producer come before those of the
+	// next one.
+	static idx_t GetBatchIndex(idx_t producer, idx_t producer_count, idx_t batch);
+
 	void Serialize(Serializer &serializer) const;
 	static Exchange Deserialize(Deserializer &deserializer);
 };

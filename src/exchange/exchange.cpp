@@ -2,9 +2,15 @@
 
 #include "duckdb/common/serializer/deserializer.hpp"
 #include "duckdb/common/serializer/serializer.hpp"
+#include "duckdb/parallel/pipeline.hpp"
 
 namespace duckdb {
 namespace duckskein {
+
+idx_t Exchange::GetBatchIndex(idx_t producer, idx_t producer_count, idx_t batch) {
+	// A pipeline has this many numbers.
+	return producer * (PipelineBuildState::BATCH_INCREMENT / (producer_count + 1)) + batch;
+}
 
 void Exchange::Serialize(Serializer &serializer) const {
 	serializer.WriteProperty(100, "id", id);
