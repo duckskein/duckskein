@@ -180,6 +180,21 @@ string GetError(Connection &connection, const string &sql) {
 
 } // namespace
 
+TEST_CASE("Several processes of a machine can make a cluster each (DSK-CLUSTER-002)", "[workers]") {
+	const auto create = [](DuckDB &db) {
+		db.LoadStaticExtension<DuckskeinExtension>();
+		Connection connection(db);
+		return GetText(connection, "SELECT workers[1] FROM duckskein_create_cluster('test')");
+	};
+	DuckDB first(nullptr);
+	DuckDB second(nullptr);
+	const auto first_worker = create(first);
+	const auto second_worker = create(second);
+	REQUIRE_THAT(first_worker, Catch::Matchers::StartsWith("127.0.0.1:"));
+	REQUIRE_THAT(second_worker, Catch::Matchers::StartsWith("127.0.0.1:"));
+	REQUIRE(first_worker != second_worker);
+}
+
 TEST_CASE("Clusters are made of Workers that reply (DSK-CLUSTER-002, DSK-CLUSTER-004)", "[workers]") {
 	TestCluster cluster(2);
 	auto &coordinator = cluster.Coordinator();

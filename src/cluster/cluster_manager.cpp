@@ -107,7 +107,8 @@ Cluster ClusterManager::CreateCluster(const string &name) {
 		                    "there already is a cluster '" + name + "'");
 	}
 	if (!server) {
-		server = make_shared_ptr<WorkerServer>(db, Endpoint::Parse(DEFAULT_ENDPOINT));
+		// On a free port, as every process of this machine may have a cluster of its own
+		server = make_shared_ptr<WorkerServer>(db, Endpoint::Parse("127.0.0.1:0"));
 	}
 	Cluster cluster {name, {server->BoundEndpoint().ToString()}};
 	clusters[name] = cluster;
