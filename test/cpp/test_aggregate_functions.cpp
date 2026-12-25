@@ -95,8 +95,9 @@ private:
 			}
 			const auto type = result->GetTypes()[0].id();
 			if (type == LogicalTypeId::DOUBLE || type == LogicalTypeId::FLOAT) {
-				// The last digits and the sign of a zero depend on the order of the additions.
-				call = "(round(" + call + ", 3) + 0.0)";
+				// The last digits depend on the order of the additions. Exact results such as 0.0005 must not be where
+				// the rounding changes.
+				call = "round(" + call + " + 0.00012345, 3)";
 			}
 			if (IsWithoutOrder(call)) {
 				without_order[function].push_back(call);
