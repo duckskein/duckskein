@@ -50,8 +50,10 @@
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
+#include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/filter/null_filter.hpp"
@@ -8620,5 +8622,637 @@ TEST_CASE("SnapshotScan VARIANT/MAP/lambda filter validation, bind-expression UD
 		REQUIRE_FALSE(output.HasWrittenEndTo(*peer_link));
 		Link unrelated_link(alloc);
 		REQUIRE(output.HasWrittenEndTo(unrelated_link));
+	}
+}
+
+TEST_CASE("SnapshotScan rejects catalog-altering and mixed bind_expression UDFs, forged lambda refs/bind info, and "
+          "malformed standalone BIGNUM (DSK-SOURCE-018, DSK-IR-009)",
+          "[lakehouse][hardening]") {
+	SECTION("Catalog-altering and mixed-overload bind_expression UDFs fall back cleanly while built-in date functions "
+	        "distribute") {
+		TestCluster cluster;
+		TestDirectory dir;
+		auto &con = cluster.Coordinator();
+		const auto pq0 = dir.Path("bind_expr_cat_0.parquet");
+		const auto pq1 = dir.Path("bind_expr_cat_1.parquet");
+		Run(con, "COPY (SELECT range::BIGINT AS id FROM range(0, 5)) TO '" + pq0 + "' (FORMAT parquet)");
+		Run(con, "COPY (SELECT range::BIGINT AS id FROM range(5, 10)) TO '" + pq1 + "' (FORMAT parquet)");
+
+		struct BindExprExtraInfo : public ScalarFunctionInfo {};
+		struct PlainVarcharOp {
+			static void Exec(DataChunk &args, ExpressionState &, Vector &result) {
+				result.Reference(args.data[0]);
+			}
+		};
+
+		// 1. A bind_expression callback that alters the ScalarFunctionCatalogEntry in SystemCatalog during binding
+		// (destroying the old entry via GetSystemTransaction) must not cause UAF and must fall back cleanly.
+		static std::atomic<int> alter_step {0};
+		alter_step.store(0);
+		{
+			ScalarFunction alter_fn("coord_altering_bind_expr", {LogicalType::INTEGER}, LogicalType::INTEGER, nullptr);
+			alter_fn.SetBindExpressionCallback([](FunctionBindExpressionInput &input) -> unique_ptr<Expression> {
+				if (alter_step.fetch_add(1) == 0) {
+					ExtensionLoader(*input.context.db, "test_ext")
+					    .RegisterFunction(ScalarFunction("coord_altering_bind_expr", {LogicalType::VARCHAR},
+					                                     LogicalType::VARCHAR, PlainVarcharOp::Exec));
+				}
+				return make_uniq<BoundConstantExpression>(Value::INTEGER(99));
+			});
+			alter_fn.SetExtraFunctionInfo<BindExprExtraInfo>();
+			ExtensionLoader(*con.context->db, "test_ext").RegisterFunction(std::move(alter_fn));
+		}
+		{
+			auto exprs = Parser(*con.context).ParseExpressionList("coord_altering_bind_expr(1)");
+			REQUIRE(exprs.size() == 1);
+			MultiFileColumnDefinition col_val("val", LogicalType::INTEGER);
+			col_val.default_expression = std::move(exprs[0]);
+			auto spec = make_shared_ptr<LakehouseTableSpec>();
+			spec->files = {OpenFileInfo(pq0), OpenFileInfo(pq1)};
+			spec->mapping = MultiFileColumnMappingMode::BY_NAME;
+			spec->schema = {MultiFileColumnDefinition("id", LogicalType::BIGINT), std::move(col_val)};
+			RegisterLakehouseTable(cluster.Instance(0), "lake_altering_bind_expr", spec);
+
+			REQUIRE_THAT(cluster.FailDistributed("SELECT min(val) FROM lake_altering_bind_expr()"),
+			             Catch::Matchers::Contains("UNSUPPORTED_STATEMENT"));
+			Run(con, "SET duckskein_execution = 'on'");
+			REQUIRE(GetText(con, "SELECT min(val) FROM lake_altering_bind_expr()") == "99");
+		}
+
+		// 2. Mixed ScalarFunctionSet containing both a plain VARCHAR overload and a local bind_expression + extra_info
+		// INTEGER overload must be rejected under 'force' and fall back cleanly to Coordinator under 'on'.
+		{
+			ScalarFunctionSet mixed_set("coord_mixed");
+			mixed_set.AddFunction(
+			    ScalarFunction("coord_mixed", {LogicalType::VARCHAR}, LogicalType::VARCHAR, PlainVarcharOp::Exec));
+			ScalarFunction mixed_bind("coord_mixed", {LogicalType::INTEGER}, LogicalType::INTEGER, nullptr);
+			mixed_bind.SetBindExpressionCallback([](FunctionBindExpressionInput &) -> unique_ptr<Expression> {
+				return make_uniq<BoundConstantExpression>(Value::INTEGER(42));
+			});
+			mixed_bind.SetExtraFunctionInfo<BindExprExtraInfo>();
+			mixed_set.AddFunction(std::move(mixed_bind));
+			CreateScalarFunctionInfo mixed_info(std::move(mixed_set));
+			con.context->RegisterFunction(mixed_info);
+		}
+		{
+			auto exprs = Parser(*con.context).ParseExpressionList("coord_mixed(1)");
+			REQUIRE(exprs.size() == 1);
+			MultiFileColumnDefinition col_val("val", LogicalType::INTEGER);
+			col_val.default_expression = std::move(exprs[0]);
+			auto spec = make_shared_ptr<LakehouseTableSpec>();
+			spec->files = {OpenFileInfo(pq0), OpenFileInfo(pq1)};
+			spec->mapping = MultiFileColumnMappingMode::BY_NAME;
+			spec->schema = {MultiFileColumnDefinition("id", LogicalType::BIGINT), std::move(col_val)};
+			RegisterLakehouseTable(cluster.Instance(0), "lake_coord_mixed", spec);
+
+			REQUIRE_THAT(cluster.FailDistributed("SELECT min(val) FROM lake_coord_mixed()"),
+			             Catch::Matchers::Contains("UNSUPPORTED_STATEMENT"));
+			Run(con, "SET duckskein_execution = 'on'");
+			REQUIRE(GetText(con, "SELECT min(val) FROM lake_coord_mixed()") == "42");
+		}
+
+		// 3. Positive controls: built-in date functions carrying unloaded ICU autoload stubs still distribute cleanly.
+		auto verify_distributes = [&](const string &table_name, LogicalType col_type, const string &default_sql,
+		                              const string &expected_min) {
+			auto exprs = Parser(*con.context).ParseExpressionList(default_sql);
+			REQUIRE(exprs.size() == 1);
+			MultiFileColumnDefinition col_val("val", std::move(col_type));
+			col_val.default_expression = std::move(exprs[0]);
+			auto spec = make_shared_ptr<LakehouseTableSpec>();
+			spec->files = {OpenFileInfo(pq0), OpenFileInfo(pq1)};
+			spec->mapping = MultiFileColumnMappingMode::BY_NAME;
+			spec->schema = {MultiFileColumnDefinition("id", LogicalType::BIGINT), std::move(col_val)};
+			RegisterLakehouseTable(cluster.Instance(0), table_name, spec);
+
+			auto dist = cluster.RunDistributed("SELECT min(val) FROM " + table_name + "()");
+			REQUIRE(Rows(*dist) == vector<string> {expected_min});
+		};
+		verify_distributes("lake_def_year", LogicalType::BIGINT, "year(DATE '2025-01-01')", "2025");
+		verify_distributes("lake_def_extract_year", LogicalType::BIGINT, "EXTRACT(year FROM DATE '2025-01-01')",
+		                   "2025");
+		verify_distributes("lake_def_date_trunc", LogicalType::TIMESTAMP, "date_trunc('day', DATE '2025-01-01')",
+		                   "2025-01-01 00:00:00");
+	}
+
+	SECTION("ValidateFilterExpression hardens lambda BindInfo, lambda_expr, LambdaInvokeData, and lambda-body refs") {
+		TestCluster cluster;
+		TestDirectory dir;
+		auto &con = cluster.Coordinator();
+		const auto pq0 = dir.Path("lambda_hard_0.parquet");
+		const auto pq1 = dir.Path("lambda_hard_1.parquet");
+		const auto pq_nonempty = dir.Path("lambda_nonempty.parquet");
+		Run(con, "COPY (SELECT * FROM (VALUES ([1, 2]::INT[], 1::INT), ([3, 4]::INT[], 2::INT), ([]::INT[], 3::INT), "
+		         "(NULL::INT[], 4::INT)) t(l, k)) TO '" +
+		             pq0 + "' (FORMAT parquet)");
+		Run(con,
+		    "COPY (SELECT * FROM (VALUES ([5, 1, 6]::INT[], 2::INT), ([0, 2]::INT[], 1::INT), ([10]::INT[], 5::INT)) "
+		    "t(l, k)) TO '" +
+		        pq1 + "' (FORMAT parquet)");
+		Run(con, "COPY (SELECT * FROM (VALUES ([1, 2, 3]::INT[], 1::INT), ([4, 5]::INT[], 2::INT)) t(l, k)) TO '" +
+		             pq_nonempty + "' (FORMAT parquet)");
+
+		auto spec = make_shared_ptr<LakehouseTableSpec>();
+		spec->files = {OpenFileInfo(pq0), OpenFileInfo(pq1)};
+		spec->mapping = MultiFileColumnMappingMode::BY_NAME;
+		spec->schema = {MultiFileColumnDefinition("l", LogicalType::LIST(LogicalType::INTEGER)),
+		                MultiFileColumnDefinition("k", LogicalType::INTEGER)};
+		RegisterLakehouseTable(cluster.Instance(0), "lake_lambda_hard", spec);
+
+		auto ne_spec = make_shared_ptr<LakehouseTableSpec>();
+		ne_spec->files = {OpenFileInfo(pq_nonempty), OpenFileInfo(pq1)};
+		ne_spec->mapping = MultiFileColumnMappingMode::BY_NAME;
+		ne_spec->schema = {MultiFileColumnDefinition("l", LogicalType::LIST(LogicalType::INTEGER)),
+		                   MultiFileColumnDefinition("k", LogicalType::INTEGER)};
+		RegisterLakehouseTable(cluster.Instance(0), "lake_lambda_ne", ne_spec);
+
+		// Positive controls: list_filter, list_transform, list_reduce (with/without initial & index), capturing
+		// lambdas, nested lambdas, and invoke all distribute cleanly under 'force'.
+		for (const auto &sql : vector<string> {
+		         "SELECT count(*) FROM lake_lambda_hard() WHERE len(list_filter(l, lambda x: x > 2)) > 0",
+		         "SELECT count(*) FROM lake_lambda_hard() WHERE len(list_filter(l, lambda x, i: x > i)) > 0",
+		         "SELECT count(*) FROM lake_lambda_hard() WHERE len(list_filter(l, lambda x: x > len(l))) > 0",
+		         "SELECT count(*) FROM lake_lambda_hard() WHERE len(list_transform(l, lambda x: x + 1)) > 0",
+		         "SELECT count(*) FROM lake_lambda_hard() WHERE len(list_transform(l, lambda x, i: x + i + k)) > 0",
+		         "SELECT count(*) FROM lake_lambda_hard() WHERE list_reduce(l, lambda acc, x: acc + x, 0) > 5",
+		         "SELECT count(*) FROM lake_lambda_hard() WHERE "
+		         "list_reduce(l, lambda acc, x, i: acc + x + i + len(l), 0::BIGINT) > 10",
+		         "SELECT count(*) FROM lake_lambda_ne() WHERE list_reduce(l, lambda acc, x: acc + x) > 5",
+		         "SELECT count(*) FROM lake_lambda_hard() WHERE "
+		         "len(list_transform(l, lambda x: list_filter(l, lambda y: y > x))) > 0",
+		         "SELECT count(*) FROM lake_lambda_hard() WHERE invoke(lambda x: len(x) > 1, l)",
+		         "SELECT count(*) FROM lake_lambda_hard() WHERE invoke(lambda x: x > len(l), len(l) + 1)",
+		         "SELECT count(*) FROM lake_lambda_hard() WHERE invoke(lambda x, y: len(x) + y > 3, l, k)",
+		         "SELECT count(*) FROM lake_lambda_hard() WHERE invoke(lambda x: x > len(l), k)",
+		     }) {
+			Run(con, "SET duckskein_execution = 'off'");
+			const auto expected = Rows(*con.Query(sql));
+			REQUIRE(Rows(*cluster.RunDistributed(sql)) == expected);
+		}
+
+		// Targeted wire-level hardening tests for forged lambda BindInfo, lambda_expr, and BoundReferenceExpressions.
+		Run(con, "SET duckskein_execution = 'off'");
+		con.context->RunFunctionInTransaction([&]() {
+			auto build_scan = [&](const string &sql, unique_ptr<PhysicalPlan> &phys_out) -> PhysicalTableScan & {
+				Parser parser(*con.context);
+				parser.ParseQuery(sql);
+				Planner planner(*con.context);
+				planner.CreatePlan(std::move(parser.statements[0]));
+				Optimizer optimizer(*planner.binder, *con.context);
+				auto optimized = optimizer.Optimize(std::move(planner.plan));
+				phys_out = PhysicalPlanGenerator(*con.context).Plan(std::move(optimized));
+				std::function<PhysicalTableScan *(PhysicalOperator &)> find_scan =
+				    [&](PhysicalOperator &op) -> PhysicalTableScan * {
+					if (op.type == PhysicalOperatorType::TABLE_SCAN) {
+						return &op.Cast<PhysicalTableScan>();
+					}
+					for (auto &child : op.children) {
+						if (auto *found = find_scan(child.get())) {
+							return found;
+						}
+					}
+					return nullptr;
+				};
+				auto *scan = find_scan(phys_out->Root());
+				REQUIRE(scan != nullptr);
+				FrozenSnapshotScan frozen;
+				string obstacle;
+				REQUIRE(TryFreezeSnapshotScan(*con.context, *scan, frozen, obstacle));
+				scan->function = frozen.function;
+				auto part_list = make_shared_ptr<SimpleMultiFileList>(vector<OpenFileInfo> {frozen.entries[0].file});
+				scan->bind_data = MakeSnapshotBindData(frozen, part_list);
+				return *scan;
+			};
+			auto find_lambda_fn = [](PhysicalTableScan &scan) -> BoundFunctionExpression * {
+				BoundFunctionExpression *found = nullptr;
+				if (!scan.table_filters) {
+					return nullptr;
+				}
+				for (auto &entry : *scan.table_filters) {
+					auto &ef = entry.Filter().Cast<ExpressionFilter>();
+					ExpressionIterator::EnumerateExpression(ef.expr, [&](Expression &node) {
+						if (!found && node.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+							auto &fn = node.Cast<BoundFunctionExpression>();
+							if (fn.Function().HasBindLambdaCallback()) {
+								found = &fn;
+							}
+						}
+					});
+				}
+				for (auto &mf : scan.table_filters->GetMultiColumnFilters()) {
+					auto &ef = mf->Cast<ExpressionFilter>();
+					ExpressionIterator::EnumerateExpression(ef.expr, [&](Expression &node) {
+						if (!found && node.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+							auto &fn = node.Cast<BoundFunctionExpression>();
+							if (fn.Function().HasBindLambdaCallback()) {
+								found = &fn;
+							}
+						}
+					});
+				}
+				return found;
+			};
+			const string filter_sql = "SELECT l FROM lake_lambda_hard() WHERE len(list_filter(l, lambda x: x > 2)) > 0";
+
+			// (a) ListLambdaBindData::lambda_expr = nullptr on non-SQLNULL INT[] column must be rejected by DecodePlan.
+			{
+				unique_ptr<PhysicalPlan> phys;
+				auto &scan = build_scan(filter_sql, phys);
+				auto *fn = find_lambda_fn(scan);
+				REQUIRE(fn != nullptr);
+				fn->BindInfoMutable()->Cast<ListLambdaBindData>().lambda_expr.reset();
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+			// (b) Null BindInfo on list_filter must be rejected.
+			{
+				unique_ptr<PhysicalPlan> phys;
+				auto &scan = build_scan(filter_sql, phys);
+				auto *fn = find_lambda_fn(scan);
+				REQUIRE(fn != nullptr);
+				fn->BindInfoMutable().reset();
+				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(scan), SerializationException);
+			}
+			// (c) Positive control: list_filter on SQLNULL input with null ListLambdaBindData::lambda_expr is accepted.
+			{
+				unique_ptr<PhysicalPlan> phys;
+				auto &scan = build_scan(filter_sql, phys);
+				auto *fn = find_lambda_fn(scan);
+				REQUIRE(fn != nullptr);
+				fn->GetChildrenMutable()[0] = make_uniq<BoundConstantExpression>(Value(LogicalType::SQLNULL));
+				fn->SetReturnType(LogicalType::SQLNULL);
+				fn->FunctionMutable().SetReturnType(LogicalType::SQLNULL);
+				fn->FunctionMutable().GetArguments()[0] = LogicalType::SQLNULL;
+				auto &lambda_child = fn->GetChildrenMutable()[1]->Cast<BoundLambdaExpression>();
+				lambda_child.LambdaExprMutable() = BoundComparisonExpression::Create(
+				    ExpressionType::COMPARE_GREATERTHAN, make_uniq<BoundReferenceExpression>(LogicalType::SQLNULL, 0),
+				    make_uniq<BoundConstantExpression>(Value(LogicalType::SQLNULL)));
+				fn->BindInfoMutable() = make_uniq<ListLambdaBindData>(LogicalType::SQLNULL, nullptr);
+				// Wrap top-level filter expression as (list_filter(NULL, ...) IS NULL) -> BOOLEAN.
+				auto filter_entry = *scan.table_filters->begin();
+				auto &ef = filter_entry.Filter().Cast<ExpressionFilter>();
+				auto is_null_op =
+				    make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_IS_NULL, LogicalType::BOOLEAN);
+				is_null_op->GetChildrenMutable().push_back(fn->Copy());
+				ef.expr = std::move(is_null_op);
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_NOTHROW(DecodePlan(*con.context, encoded, restored));
+			}
+			// (d) OOB BoundReferenceExpression(INTEGER, 99) inside ListLambdaBindData::lambda_expr must be rejected.
+			{
+				unique_ptr<PhysicalPlan> phys;
+				auto &scan = build_scan(filter_sql, phys);
+				auto *fn = find_lambda_fn(scan);
+				REQUIRE(fn != nullptr);
+				auto oob_cmp = BoundComparisonExpression::Create(
+				    ExpressionType::COMPARE_GREATERTHAN, make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 99),
+				    make_uniq<BoundConstantExpression>(Value::INTEGER(2)));
+				fn->BindInfoMutable()->Cast<ListLambdaBindData>().lambda_expr = std::move(oob_cmp);
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+			// (e) Mismatched-type BoundReferenceExpression(VARCHAR, 0) inside ListLambdaBindData::lambda_expr must be
+			// rejected.
+			{
+				unique_ptr<PhysicalPlan> phys;
+				auto &scan = build_scan(filter_sql, phys);
+				auto *fn = find_lambda_fn(scan);
+				REQUIRE(fn != nullptr);
+				auto bad_type_cmp = BoundComparisonExpression::Create(
+				    ExpressionType::COMPARE_EQUAL, make_uniq<BoundReferenceExpression>(LogicalType::VARCHAR, 0),
+				    make_uniq<BoundConstantExpression>(Value("a")));
+				fn->BindInfoMutable()->Cast<ListLambdaBindData>().lambda_expr = std::move(bad_type_cmp);
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+			// (f) OOB BoundReferenceExpression(INTEGER, 99) ONLY inside BoundLambdaExpression child must be rejected.
+			{
+				unique_ptr<PhysicalPlan> phys;
+				auto &scan = build_scan(filter_sql, phys);
+				auto *fn = find_lambda_fn(scan);
+				REQUIRE(fn != nullptr);
+				auto &lambda_child = fn->GetChildrenMutable()[1]->Cast<BoundLambdaExpression>();
+				lambda_child.LambdaExprMutable() = BoundComparisonExpression::Create(
+				    ExpressionType::COMPARE_GREATERTHAN, make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 99),
+				    make_uniq<BoundConstantExpression>(Value::INTEGER(2)));
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+			// (g) Forged list_filter with non-BOOLEAN lambda_expr, forged has_initial, non-LIST arg, or mismatched
+			// return_type must be rejected.
+			{
+				unique_ptr<PhysicalPlan> phys;
+				auto &scan = build_scan(filter_sql, phys);
+				auto *fn = find_lambda_fn(scan);
+				REQUIRE(fn != nullptr);
+				fn->BindInfoMutable()->Cast<ListLambdaBindData>().lambda_expr =
+				    make_uniq<BoundConstantExpression>(Value::INTEGER(1));
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+			{
+				unique_ptr<PhysicalPlan> phys;
+				auto &scan = build_scan(filter_sql, phys);
+				auto *fn = find_lambda_fn(scan);
+				REQUIRE(fn != nullptr);
+				fn->BindInfoMutable()->Cast<ListLambdaBindData>().has_initial = true;
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+			{
+				unique_ptr<PhysicalPlan> phys;
+				auto &scan = build_scan(filter_sql, phys);
+				auto *fn = find_lambda_fn(scan);
+				REQUIRE(fn != nullptr);
+				fn->GetChildrenMutable()[0] = make_uniq<BoundConstantExpression>(Value::INTEGER(7));
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+			{
+				unique_ptr<PhysicalPlan> phys;
+				auto &scan = build_scan(filter_sql, phys);
+				auto *fn = find_lambda_fn(scan);
+				REQUIRE(fn != nullptr);
+				fn->BindInfoMutable()->Cast<ListLambdaBindData>().return_type = LogicalType::INTEGER;
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+			// (h) list_reduce with has_initial = true but missing initial value child must be rejected.
+			{
+				unique_ptr<PhysicalPlan> phys;
+				auto &scan = build_scan(
+				    "SELECT l FROM lake_lambda_hard() WHERE list_reduce(l, lambda acc, x: acc + x, 0) > 5", phys);
+				auto *fn = find_lambda_fn(scan);
+				REQUIRE(fn != nullptr);
+				REQUIRE(fn->GetChildren().size() == 3);
+				fn->GetChildrenMutable().pop_back();
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+			// (i) invoke with OOB parameter_count, OOB lambda ref, and null LambdaInvokeData::lambda_expr must be
+			// rejected.
+			const string invoke_sql = "SELECT l FROM lake_lambda_hard() WHERE invoke(lambda x: len(x) > 1, l)";
+			{
+				unique_ptr<PhysicalPlan> phys;
+				auto &scan = build_scan(invoke_sql, phys);
+				auto *fn = find_lambda_fn(scan);
+				REQUIRE(fn != nullptr);
+				REQUIRE(fn->GetChildren().size() == 2);
+				// Pop argument 1 so parameter_count (1) >= children.size() (1).
+				fn->GetChildrenMutable().pop_back();
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+			{
+				unique_ptr<PhysicalPlan> phys;
+				auto &scan = build_scan(invoke_sql, phys);
+				auto *fn = find_lambda_fn(scan);
+				REQUIRE(fn != nullptr);
+				auto &lambda_child = fn->GetChildrenMutable()[0]->Cast<BoundLambdaExpression>();
+				lambda_child.LambdaExprMutable() = BoundComparisonExpression::Create(
+				    ExpressionType::COMPARE_GREATERTHAN, make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 99),
+				    make_uniq<BoundConstantExpression>(Value::INTEGER(1)));
+				BindScalarFunctionInput rebind_input(*con.context, fn->FunctionMutable(), fn->GetChildrenMutable());
+				fn->BindInfoMutable() = fn->Function().GetBindCallback()(rebind_input);
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+			{
+				unique_ptr<PhysicalPlan> phys;
+				auto &scan = build_scan(invoke_sql, phys);
+				auto *fn = find_lambda_fn(scan);
+				REQUIRE(fn != nullptr);
+				// Deserialize empty LambdaInvokeData -> lambda_expr == nullptr.
+				MemoryStream empty_stream;
+				BinarySerializer ser(empty_stream, SerializationOptions {});
+				ser.Begin();
+				ser.End();
+				empty_stream.Rewind();
+				BinaryDeserializer deser(empty_stream);
+				deser.Begin();
+				fn->BindInfoMutable() = fn->Function().GetDeserializeCallback()(deser, fn->FunctionMutable());
+				deser.End();
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+			// (j) Bare BOUND_LAMBDA appearing outside a HasBindLambdaCallback() function must be rejected.
+			{
+				unique_ptr<PhysicalPlan> phys;
+				auto &scan = build_scan(filter_sql, phys);
+				auto filter_entry = *scan.table_filters->begin();
+				auto &ef = filter_entry.Filter().Cast<ExpressionFilter>();
+				auto bare_lambda =
+				    make_uniq<BoundLambdaExpression>(ExpressionType::LAMBDA, LogicalType::LAMBDA,
+				                                     make_uniq<BoundConstantExpression>(Value::BOOLEAN(true)), 1);
+				auto is_null_op =
+				    make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_IS_NULL, LogicalType::BOOLEAN);
+				is_null_op->GetChildrenMutable().push_back(std::move(bare_lambda));
+				ef.expr = std::move(is_null_op);
+				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(scan), SerializationException);
+			}
+			// (k) Null child, non-LambdaFunctionData BindInfo, SQLNULL list lambda edge cases, and nested-lambda size
+			// budget cap.
+			{
+				unique_ptr<PhysicalPlan> phys;
+				auto &scan = build_scan(filter_sql, phys);
+				auto *fn = find_lambda_fn(scan);
+				REQUIRE(fn != nullptr);
+				fn->GetChildrenMutable().push_back(nullptr);
+				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(scan), SerializationException);
+			}
+			{
+				struct BogusFunctionData : public FunctionData {
+					unique_ptr<FunctionData> Copy() const override {
+						return make_uniq<BogusFunctionData>();
+					}
+					bool Equals(const FunctionData &) const override {
+						return true;
+					}
+				};
+				unique_ptr<PhysicalPlan> phys;
+				auto &scan = build_scan(filter_sql, phys);
+				auto *fn = find_lambda_fn(scan);
+				REQUIRE(fn != nullptr);
+				fn->BindInfoMutable() = make_uniq<BogusFunctionData>();
+				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(scan), SerializationException);
+			}
+			// SQLNULL list_filter with non-null lambda_expr, invalid parameter_count, and OOB ref with index param.
+			{
+				unique_ptr<PhysicalPlan> phys;
+				auto &scan = build_scan(filter_sql, phys);
+				auto *fn = find_lambda_fn(scan);
+				REQUIRE(fn != nullptr);
+				fn->GetChildrenMutable()[0] = make_uniq<BoundConstantExpression>(Value(LogicalType::SQLNULL));
+				fn->SetReturnType(LogicalType::SQLNULL);
+				fn->FunctionMutable().SetReturnType(LogicalType::SQLNULL);
+				fn->BindInfoMutable()->Cast<ListLambdaBindData>().return_type = LogicalType::SQLNULL;
+				auto filter_entry = *scan.table_filters->begin();
+				auto &ef = filter_entry.Filter().Cast<ExpressionFilter>();
+				auto is_null_op =
+				    make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_IS_NULL, LogicalType::BOOLEAN);
+				is_null_op->GetChildrenMutable().push_back(fn->Copy());
+				ef.expr = std::move(is_null_op);
+				// Non-null lambda_expr on SQLNULL list must be rejected.
+				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(scan), SerializationException);
+
+				// Clear lambda_expr, then test invalid parameter_count (5) and indexed OOB ref.
+				auto *fn2 = find_lambda_fn(scan);
+				REQUIRE(fn2 != nullptr);
+				fn2->BindInfoMutable()->Cast<ListLambdaBindData>().lambda_expr.reset();
+				auto &lc = fn2->GetChildrenMutable()[1]->Cast<BoundLambdaExpression>();
+				lc.ParameterCountMutable() = 5;
+				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(scan), SerializationException);
+
+				lc.ParameterCountMutable() = 2;
+				lc.LambdaExprMutable() = BoundComparisonExpression::Create(
+				    ExpressionType::COMPARE_GREATERTHAN, make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 99),
+				    make_uniq<BoundConstantExpression>(Value::INTEGER(0)));
+				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(scan), SerializationException);
+			}
+			// SQLNULL list_reduce with initial value + capture: positive control and OOB rejection.
+			{
+				unique_ptr<PhysicalPlan> phys;
+				auto &scan = build_scan(
+				    "SELECT l FROM lake_lambda_hard() WHERE list_reduce(l, lambda acc, x: acc + x + len(l), 0) > 5",
+				    phys);
+				auto *fn = find_lambda_fn(scan);
+				REQUIRE(fn != nullptr);
+				fn->GetChildrenMutable()[0] = make_uniq<BoundConstantExpression>(Value(LogicalType::SQLNULL));
+				fn->SetReturnType(LogicalType::SQLNULL);
+				fn->FunctionMutable().SetReturnType(LogicalType::SQLNULL);
+				fn->BindInfoMutable() = make_uniq<ListLambdaBindData>(LogicalType::SQLNULL, nullptr);
+				auto &lc = fn->GetChildrenMutable()[1]->Cast<BoundLambdaExpression>();
+				lc.ParameterCountMutable() = 2;
+				// Body references acc (index 1, BIGINT from cast initial value) and captured l (index 2, INT[]).
+				auto acc_plus_len = BoundComparisonExpression::Create(
+				    ExpressionType::COMPARE_EQUAL, make_uniq<BoundReferenceExpression>(LogicalType::BIGINT, 1),
+				    make_uniq<BoundConstantExpression>(Value::BIGINT(0)));
+				auto cap_ref_cmp = BoundComparisonExpression::Create(
+				    ExpressionType::COMPARE_EQUAL,
+				    make_uniq<BoundReferenceExpression>(LogicalType::LIST(LogicalType::INTEGER), 2),
+				    make_uniq<BoundReferenceExpression>(LogicalType::LIST(LogicalType::INTEGER), 2));
+				auto both = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND,
+				                                                  std::move(acc_plus_len), std::move(cap_ref_cmp));
+				lc.LambdaExprMutable() = std::move(both);
+				auto filter_entry = *scan.table_filters->begin();
+				auto &ef = filter_entry.Filter().Cast<ExpressionFilter>();
+				auto is_null_op =
+				    make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_IS_NULL, LogicalType::BOOLEAN);
+				is_null_op->GetChildrenMutable().push_back(fn->Copy());
+				ef.expr = std::move(is_null_op);
+				REQUIRE_NOTHROW(ValidateDecodedSnapshotScan(scan));
+			}
+			// Deeply nested lambda bomb (18 levels -> 2^18 nodes across bind_info + BoundLambda child) hits node cap.
+			{
+				unique_ptr<PhysicalPlan> phys;
+				auto &scan = build_scan(filter_sql, phys);
+				auto *fn = find_lambda_fn(scan);
+				REQUIRE(fn != nullptr);
+				auto base_fn = fn->Copy();
+				base_fn->Cast<BoundFunctionExpression>().GetChildrenMutable()[0] =
+				    make_uniq<BoundConstantExpression>(Value::LIST(LogicalType::INTEGER, {}));
+				auto bomb = base_fn->Copy();
+				for (idx_t level = 0; level < 18; level++) {
+					auto wrapper = base_fn->Copy();
+					auto &wfn = wrapper->Cast<BoundFunctionExpression>();
+					auto is_null_inner =
+					    make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_IS_NULL, LogicalType::BOOLEAN);
+					is_null_inner->GetChildrenMutable().push_back(std::move(bomb));
+					wfn.BindInfoMutable()->Cast<ListLambdaBindData>().lambda_expr = is_null_inner->Copy();
+					wfn.GetChildrenMutable()[1]->Cast<BoundLambdaExpression>().LambdaExprMutable() =
+					    std::move(is_null_inner);
+					bomb = std::move(wrapper);
+				}
+				auto filter_entry = *scan.table_filters->begin();
+				auto &ef = filter_entry.Filter().Cast<ExpressionFilter>();
+				auto is_null_top =
+				    make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_IS_NULL, LogicalType::BOOLEAN);
+				is_null_top->GetChildrenMutable().push_back(std::move(bomb));
+				ef.expr = std::move(is_null_top);
+				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(scan), SerializationException);
+			}
+		});
+	}
+
+	SECTION("ValidateSnapshotValue rejects malformed standalone BIGNUM payloads and accepts valid ones") {
+		TestCluster cluster;
+		TestDirectory dir;
+		auto &con = cluster.Coordinator();
+		const auto pq = dir.Path("bignum_probe.parquet");
+		Run(con, "COPY (SELECT 0::BIGNUM AS bn) TO '" + pq + "' (FORMAT parquet)");
+
+		auto spec = make_shared_ptr<LakehouseTableSpec>();
+		spec->files = {OpenFileInfo(pq)};
+		spec->mapping = MultiFileColumnMappingMode::BY_NAME;
+		spec->schema = {MultiFileColumnDefinition("bn", LogicalType::BIGNUM)};
+		RegisterLakehouseTable(cluster.Instance(0), "lake_bignum_probe", spec);
+
+		auto good_bn_res = Run(con, "SELECT 0::BIGNUM, 123456789012345678901234567890::BIGNUM, "
+		                            "(-1)::BIGNUM, (-123456789012345678901234567890)::BIGNUM, NULL::BIGNUM");
+		vector<Value> valid_bignums;
+		for (idx_t c = 0; c < 5; c++) {
+			valid_bignums.push_back(good_bn_res->Collection().GetValue(c, 0));
+		}
+
+		con.context->RunFunctionInTransaction([&]() {
+			Parser parser(*con.context);
+			parser.ParseQuery("SELECT bn FROM lake_bignum_probe()");
+			Planner planner(*con.context);
+			planner.CreatePlan(std::move(parser.statements[0]));
+			auto phys = PhysicalPlanGenerator(*con.context).Plan(std::move(planner.plan));
+			auto &scan = phys->Root().Cast<PhysicalTableScan>();
+			FrozenSnapshotScan frozen;
+			string obstacle;
+			REQUIRE(TryFreezeSnapshotScan(*con.context, scan, frozen, obstacle));
+			scan.function = frozen.function;
+			scan.projection_ids.clear();
+			scan.column_ids = {ColumnIndex(0)};
+			scan.table_filters.reset();
+
+			auto expect_bn_rejected = [&](const Value &bad_val) {
+				FrozenSnapshotScan bad = frozen;
+				bad.entries[0].constant_columns = {{0, bad_val}};
+				auto part_list = make_shared_ptr<SimpleMultiFileList>(vector<OpenFileInfo> {bad.entries[0].file});
+				scan.bind_data = MakeSnapshotBindData(bad, part_list);
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			};
+			auto expect_bn_accepted = [&](const Value &good_val) {
+				FrozenSnapshotScan ok = frozen;
+				ok.entries[0].constant_columns = {{0, good_val}};
+				auto part_list = make_shared_ptr<SimpleMultiFileList>(vector<OpenFileInfo> {ok.entries[0].file});
+				scan.bind_data = MakeSnapshotBindData(ok, part_list);
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_NOTHROW(DecodePlan(*con.context, encoded, restored));
+			};
+
+			// Malformed standalone BIGNUM values: empty, len=3, -0, bad positive/negative headers, redundant top bytes.
+			expect_bn_rejected(Value::BIGNUM(string()));
+			expect_bn_rejected(Value::BIGNUM(string("\x80\x00\x01", 3)));
+			expect_bn_rejected(Value::BIGNUM(string("\x7F\xFF\xFE\xFF", 4)));
+			expect_bn_rejected(Value::BIGNUM(string("\x80\x00\x02\x01", 4)));
+			expect_bn_rejected(Value::BIGNUM(string("\x7F\xFF\xFD\xFE", 4)));
+			expect_bn_rejected(Value::BIGNUM(string("\x80\x00\x02\x00\x01", 5)));
+			expect_bn_rejected(Value::BIGNUM(string("\x7F\xFF\xFD\xFF\xFE", 5)));
+
+			// Positive controls: zero, positive, negative, large negative, and NULL BIGNUM.
+			for (const auto &good_bn : valid_bignums) {
+				expect_bn_accepted(good_bn);
+			}
+		});
 	}
 }
