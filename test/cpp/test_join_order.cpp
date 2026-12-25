@@ -271,8 +271,9 @@ TEST_CASE("Join order search prefers co-located Hive-partitioned joins (DSK-OPT-
 	fixture.Cluster().Compare(
 	    "SELECT count(*), sum(s.x + hb.y) FROM (SELECT DISTINCT i, k, x FROM ha) s JOIN hb USING (k, i)");
 
-	// Single-output-side composite joins: LogicalAnyJoin(SEMI) and SEMI join on the RHS of a LEFT JOIN emit only
-	// `ha`'s TableIndex, yet must not falsely credit the composite relation as Hive-partitioned on `k`.
+	// Single-output-side composite joins: LogicalAnyJoin(SEMI) and opaque RHS SEMI joins emit only `ha`'s TableIndex,
+	// yet must not falsely credit the composite relation as Hive-partitioned on `k`. Conversely, an outer SEMI join
+	// or LogicalAnyJoin above an inner multi-way Hive join must NOT strip Hive co-location from the inner join.
 	const string any_semi =
 	    "SELECT sum(ha.x + hb.y + hc.z), max(sa), max(sb), max(sc), max(pa), max(pb), max(pc), max(qa), max(qb), "
 	    "max(qc) FROM (ha SEMI JOIN (SELECT * FROM d WHERE d.i < 20) d2 ON ha.m + d2.m >= 0 OR ha.i = d2.i) "
@@ -288,4 +289,30 @@ TEST_CASE("Join order search prefers co-located Hive-partitioned joins (DSK-OPT-
 	    "ON hc.m = s.m AND hc.z = s.x "
 	    "LEFT JOIN hb ON s.k = hb.k AND s.i = hb.i WHERE hc.z < 30000";
 	fixture.Cluster().Compare(rhs_semi);
+
+	// Outer SEMI join above an inner 3-way Hive join keeps `(ha JOIN hb)` co-located at 0 shuffle (proving
+	// semi_join_partners does not poison inner child-optimizer joins across a GROUP BY boundary).
+	const string inner_under_semi =
+	    "SELECT sum(sub.s), max(sub.sa), max(sub.sb), max(sub.sd), max(sub.pa), max(sub.pb), max(sub.pd), "
+	    "max(sub.qa), max(sub.qb), max(sub.qd) FROM ("
+	    "SELECT ha.k, sum(ha.x + hb.y + d.w) AS s, max(sa) AS sa, max(sb) AS sb, max(sd) AS sd, "
+	    "max(pa) AS pa, max(pb) AS pb, max(pd) AS pd, max(qa) AS qa, max(qb) AS qb, max(qd) AS qd "
+	    "FROM d JOIN ha ON d.m = ha.m AND d.i = ha.i JOIN hb ON ha.k = hb.k AND ha.i = hb.i GROUP BY ha.k"
+	    ") sub SEMI JOIN (SELECT DISTINCT k FROM hb) d2 ON sub.k = d2.k";
+	fixture.Cluster().Compare(inner_under_semi);
+	const auto semi_inner_rows = fixture.RowsSent(inner_under_semi);
+	// Inner `(ha JOIN hb)` has 0 shuffle (sent once as 60000 into `d`); if poisoned by the outer SEMI join,
+	// `(d JOIN ha) JOIN hb` would shuffle `ha` (60000) and `(d JOIN ha)` (45000) separately (2x 45000).
+	REQUIRE(std::count(semi_inner_rows.begin(), semi_inner_rows.end(), idx_t(60000)) == 1);
+	REQUIRE(std::count(semi_inner_rows.begin(), semi_inner_rows.end(), idx_t(45000)) == 1);
+
+	// Reorderable SEMI join between two Hive-partitioned tables stays co-located at 0 shuffle ahead of `d`
+	// (only `{3, 60000}` sent when `(ha SEMI hb)` is broadcast into `d`), failing if LOGICAL_COMPARISON_JOIN(SEMI)
+	// unconditionally erased Hive partition keys (which picks `(ha JOIN d) SEMI hb` with `{3, 45000, 45000, 60000}`).
+	const string reorderable_semi =
+	    "SELECT sum(x + w), max(sa), max(sd), max(pa), max(pd), max(qa), max(qd) "
+	    "FROM (ha SEMI JOIN hb ON ha.k = hb.k AND ha.i = hb.i) JOIN d ON ha.m = d.m AND ha.i = d.i";
+	fixture.Cluster().Compare(reorderable_semi);
+	const auto reord_semi_rows = fixture.RowsSent(reorderable_semi);
+	REQUIRE(std::multiset<idx_t>(reord_semi_rows.begin(), reord_semi_rows.end()) == std::multiset<idx_t> {3, 60000});
 }

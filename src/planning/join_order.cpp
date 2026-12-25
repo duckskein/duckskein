@@ -496,6 +496,7 @@ private:
 			}
 			break;
 		case LogicalOperatorType::LOGICAL_FILTER:
+		case LogicalOperatorType::LOGICAL_SECURE_VIEW:
 			if (!child_infos.empty()) {
 				info.partition_keys = std::move(child_infos[0].partition_keys);
 			}
@@ -524,11 +525,13 @@ private:
 			}
 			break;
 		case LogicalOperatorType::LOGICAL_ANY_JOIN:
-			// LogicalAnyJoin is always non-reorderable (lowering to BlockwiseNLJoin) and never preserves a child's
-			// Hive partitioning, even when SEMI/ANTI emits only one child's TableIndex.
+			// LogicalAnyJoin is always non-reorderable (lowering to BlockwiseNLJoin) and never preserves a direct
+			// single-scan child's Hive partitioning, without stripping inner multi-way joins below a child optimizer.
 			for (const auto &child_info : child_infos) {
-				for (const auto &table : child_info.tables) {
-					statement.partition_keys.erase(table);
+				if (!child_info.partition_keys.empty()) {
+					for (const auto &table : child_info.tables) {
+						statement.partition_keys.erase(table);
+					}
 				}
 			}
 			break;
@@ -541,7 +544,7 @@ private:
 				if (left_only || right_only) {
 					const idx_t kept = left_only ? 0 : 1;
 					const idx_t dropped = left_only ? 1 : 0;
-					if (!child_infos[dropped].tables.empty()) {
+					if (!child_infos[kept].partition_keys.empty() && !child_infos[dropped].tables.empty()) {
 						for (const auto &table : child_infos[kept].tables) {
 							if (statement.partition_keys.count(table)) {
 								statement.semi_join_partners[table].push_back(child_infos[dropped].tables);
