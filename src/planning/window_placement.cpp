@@ -11,6 +11,7 @@
 #include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/function/builtin_function_lookup.hpp"
 #include "duckdb/function/function_binder.hpp"
+#include "duckdb/main/settings.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
@@ -629,7 +630,8 @@ Fragment Fragmenter::PlaceClassAWindow(const vector<unique_ptr<Expression>> &sel
 	}
 
 	// Materialize input locally on every Worker (zero input shuffle).
-	const bool keep_order = child.fixed_order || require_insertion_order || ShouldPreserveOrder(child.root);
+	const bool keep_order = child.fixed_order || require_insertion_order ||
+	                        Settings::Get<PreserveInsertionOrderSetting>(context) || ShouldPreserveOrder(child);
 	const uint32_t data_exchange = CutMaterializedStage(child, keep_order, child.fixed_order);
 
 	// Stage 1: local partial aggregate on every Worker -> GATHER to 1 Worker.

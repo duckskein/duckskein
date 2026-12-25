@@ -761,6 +761,188 @@ TEST_CASE(
 	}
 }
 
+TEST_CASE("Non-source joins, partitioned aggregates, and Class A windows preserve order "
+          "(DSK-OPT-029, DSK-OPT-030, DSK-OPT-038, DSK-EXCHANGE-021)",
+          "[range_order][order_preservation]") {
+	TestCluster cluster(3, 4);
+	TestDirectory dir;
+	auto &conn = cluster.Coordinator();
+
+	for (idx_t file = 0; file < 6; file++) {
+		Run(conn,
+		    StringUtil::Format(
+		        "COPY (SELECT i, i %% 13 AS a, TIMESTAMP '2024-01-01' + to_minutes((hash(i, 7) %% 600000)::BIGINT) "
+		        "AS ts FROM range(%d * 500, %d * 500 + 500) r(i)) TO '%s'",
+		        file, file, dir.Path("fact_" + std::to_string(file) + ".parquet")));
+	}
+	Run(conn, "CREATE VIEW fact AS FROM '" + dir.Path("fact_*.parquet") + "'");
+	Run(conn, "COPY (SELECT i AS id, TIMESTAMP '2024-01-01' + to_minutes((hash(i, 11) % 600000)::BIGINT) AS ts "
+	          "FROM range(3000) r(i)) TO '" +
+	              dir.Path("dim.parquet") + "' (FORMAT parquet, ROW_GROUP_SIZE 512)");
+	Run(conn, "CREATE VIEW dim AS FROM '" + dir.Path("dim.parquet") + "'");
+
+	for (idx_t p = 0; p < 6; p++) {
+		const auto part_dir = dir.Path("hive/p=" + std::to_string(p));
+		std::filesystem::create_directories(part_dir);
+		Run(conn, StringUtil::Format(
+		              "COPY (SELECT i, TIMESTAMP '2024-01-01' + to_minutes((hash(i, 13) %% 600000)::BIGINT) AS ts "
+		              "FROM range(%d * 500, %d * 500 + 500) r(i)) TO '%s'",
+		              p, p, part_dir + "/data.parquet"));
+	}
+	Run(conn, "CREATE VIEW hive_fact AS FROM read_parquet('" + dir.Path("hive") +
+	              "/*/*.parquet', hive_partitioning = true, hive_types = {'p': 'BIGINT'})");
+
+	{
+		const auto small_dir = dir.Path("hive_small/p=0");
+		std::filesystem::create_directories(small_dir);
+		Run(conn, "COPY (SELECT i, TIMESTAMP '2024-01-01' + to_minutes(i::BIGINT) AS ts FROM range(100) r(i)) TO '" +
+		              small_dir + "/data.parquet'");
+		Run(conn, "CREATE VIEW hive_small AS FROM read_parquet('" + dir.Path("hive_small") +
+		              "/*/*.parquet', hive_partitioning = true, hive_types = {'p': 'BIGINT'})");
+	}
+
+	auto verify_union_order = [&](const string &sql, idx_t branch0_count, const string &required_local_op,
+	                              bool preserve_setting) {
+		Run(conn, "SET duckskein_exchange_credit_bytes = 1048576");
+		Run(conn, "SET debug_force_external = true");
+		Run(conn, string("SET preserve_insertion_order = ") + (preserve_setting ? "true" : "false"));
+
+		Run(conn, "SET duckskein_execution = 'off'");
+		const auto local_explain = GetPlan(*Run(conn, "EXPLAIN (FORMAT json) " + sql));
+		INFO(sql);
+		INFO(local_explain);
+		if (!required_local_op.empty()) {
+			REQUIRE(StringUtil::Contains(local_explain, required_local_op));
+		}
+
+		conn.BeginTransaction();
+		auto local_plan = PhysicalPlanGenerator(*conn.context).Plan(conn.ExtractPlan(sql));
+		const bool local_preserves = PhysicalPlanGenerator::PreserveInsertionOrder(*conn.context, local_plan->Root());
+		const bool local_batched = PhysicalPlanGenerator::UseBatchIndex(*conn.context, local_plan->Root());
+		conn.Rollback();
+		REQUIRE(local_preserves);
+
+		Run(conn, "SET duckskein_execution = 'force'");
+		conn.BeginTransaction();
+		auto dist_plan = PhysicalPlanGenerator(*conn.context).Plan(conn.ExtractPlan(sql));
+		const bool dist_preserves = PhysicalPlanGenerator::PreserveInsertionOrder(*conn.context, dist_plan->Root());
+		const bool dist_batched = PhysicalPlanGenerator::UseBatchIndex(*conn.context, dist_plan->Root());
+		conn.Rollback();
+		REQUIRE(dist_preserves);
+		if (local_batched) {
+			REQUIRE(dist_batched);
+		}
+
+		Run(conn, "SET duckskein_execution = 'off'");
+		Run(conn, "SET preserve_insertion_order = true");
+		const auto expected = Rows(*Run(conn, sql));
+		REQUIRE(expected.size() > branch0_count);
+
+		Run(conn, string("SET preserve_insertion_order = ") + (preserve_setting ? "true" : "false"));
+		const auto actual = Rows(*cluster.RunDistributed(sql));
+		REQUIRE(actual.size() == expected.size());
+
+		vector<string> expected_b0(expected.begin(), expected.begin() + static_cast<ptrdiff_t>(branch0_count));
+		vector<string> actual_b0(actual.begin(), actual.begin() + static_cast<ptrdiff_t>(branch0_count));
+		std::sort(expected_b0.begin(), expected_b0.end());
+		std::sort(actual_b0.begin(), actual_b0.end());
+		REQUIRE(actual_b0 == expected_b0);
+
+		vector<string> expected_b1(expected.begin() + static_cast<ptrdiff_t>(branch0_count), expected.end());
+		vector<string> actual_b1(actual.begin() + static_cast<ptrdiff_t>(branch0_count), actual.end());
+		REQUIRE(actual_b1 == expected_b1);
+	};
+
+	SECTION("Non-source inequality and blockwise joins preserve INSERTION_ORDER before FIXED_ORDER UNION branch") {
+		// NESTED_LOOP_JOIN (small right side below nested_loop_join_threshold)
+		Run(conn, "SET nested_loop_join_threshold = 1000");
+		verify_union_order("(SELECT f.i, f.ts FROM (SELECT i, ts FROM fact WHERE i % 100 = 0) f "
+		                   "JOIN (SELECT id FROM dim WHERE id < 2) d ON f.i > d.id) UNION ALL "
+		                   "(SELECT i, ts FROM fact ORDER BY ts DESC, i DESC LIMIT 600)",
+		                   58, "NESTED_LOOP_JOIN", /*preserve_setting=*/false);
+
+		// PIECEWISE_MERGE_JOIN (right side exceeds nested_loop_join_threshold)
+		Run(conn, "SET nested_loop_join_threshold = 0");
+		verify_union_order("(SELECT f.i, f.ts FROM (SELECT i, ts FROM fact WHERE i % 100 = 0) f "
+		                   "JOIN (SELECT id FROM dim WHERE id < 10) d ON f.i > d.id) UNION ALL "
+		                   "(SELECT i, ts FROM fact ORDER BY ts DESC, i DESC LIMIT 600)",
+		                   290, "PIECEWISE_MERGE_JOIN", /*preserve_setting=*/false);
+		Run(conn, "RESET nested_loop_join_threshold");
+
+		// BLOCKWISE_NL_JOIN (non-comparison join predicate)
+		verify_union_order("(SELECT f.i, f.ts FROM (SELECT i, ts FROM fact WHERE i % 100 = 0) f "
+		                   "JOIN (SELECT id FROM dim WHERE id < 2) d ON f.i + d.id >= 0) UNION ALL "
+		                   "(SELECT i, ts FROM fact ORDER BY ts DESC, i DESC LIMIT 600)",
+		                   60, "BLOCKWISE_NL_JOIN", /*preserve_setting=*/false);
+
+		// Under preserve_insertion_order = true, non-source join before an INSERTION_ORDER UNION branch also preserves
+		// order (both broadcast join and PlaceOnOne fallback).
+		verify_union_order("(SELECT f.i, f.ts FROM (SELECT i, ts FROM fact WHERE i % 100 = 0) f "
+		                   "JOIN (SELECT id FROM dim WHERE id < 2) d ON f.i + d.id >= 0) UNION ALL "
+		                   "(SELECT i, ts FROM fact WHERE i < 100)",
+		                   60, "BLOCKWISE_NL_JOIN", /*preserve_setting=*/true);
+		verify_union_order("(SELECT f.i, f.ts FROM (SELECT i::BIGINT AS i, TIMESTAMP '2024-01-01' AS ts "
+		                   "FROM range(3) r(i)) f "
+		                   "CROSS JOIN (SELECT id FROM dim WHERE id < 2) d) UNION ALL "
+		                   "(SELECT i, ts FROM fact WHERE i < 100)",
+		                   6, "CROSS_PRODUCT", /*preserve_setting=*/true);
+	}
+
+	SECTION("Non-source joins preserve FIXED_ORDER from right or left child under preserve_insertion_order = false") {
+		// Case A: INSERTION_ORDER left CROSS JOIN FIXED_ORDER right before FIXED_ORDER UNION branch
+		verify_union_order("(SELECT f.i, f.ts FROM (SELECT i, ts FROM fact WHERE i % 100 = 0) f "
+		                   "CROSS JOIN (SELECT id FROM dim ORDER BY id LIMIT 2) d) UNION ALL "
+		                   "(SELECT i, ts FROM fact ORDER BY ts DESC, i DESC LIMIT 600)",
+		                   60, "CROSS_PRODUCT", /*preserve_setting=*/false);
+
+		// Case B: FIXED_ORDER left (UNION ALL with FIXED_ORDER branch 1) CROSS JOIN INSERTION_ORDER right
+		verify_union_order("(SELECT f.i, f.ts FROM ((SELECT i, ts FROM fact WHERE i % 100 = 0) UNION ALL "
+		                   "(SELECT i, ts FROM fact ORDER BY ts DESC, i DESC LIMIT 20)) f "
+		                   "CROSS JOIN (SELECT id FROM dim WHERE id < 2) d) UNION ALL "
+		                   "(SELECT i, ts FROM fact ORDER BY ts ASC, i ASC LIMIT 600)",
+		                   100, "CROSS_PRODUCT", /*preserve_setting=*/false);
+
+		// Case A variant where LEFT side is broadcast (smaller left side, partitioned FIXED_ORDER right side)
+		verify_union_order("(SELECT f.i, f.ts FROM (SELECT i, ts FROM fact WHERE i < 2) f "
+		                   "CROSS JOIN (SELECT id FROM dim WHERE id < 200 ORDER BY id) d) UNION ALL "
+		                   "(SELECT i, ts FROM fact ORDER BY ts DESC, i DESC LIMIT 600)",
+		                   400, "CROSS_PRODUCT", /*preserve_setting=*/false);
+
+		// Fallback to PlaceOnOne for a non-source join with FIXED_ORDER right side (Coordinator-only left)
+		verify_union_order("(SELECT f.i, f.ts FROM (SELECT i::BIGINT AS i, TIMESTAMP '2024-01-01' AS ts "
+		                   "FROM range(3) r(i)) f "
+		                   "CROSS JOIN (SELECT id FROM dim ORDER BY id LIMIT 2) d) UNION ALL "
+		                   "(SELECT i, ts FROM fact ORDER BY ts DESC, i DESC LIMIT 600)",
+		                   6, "CROSS_PRODUCT", /*preserve_setting=*/false);
+	}
+
+	SECTION("PhysicalPartitionedAggregate rewritten to PhysicalHashAggregate preserves INSERTION_ORDER") {
+		// Multi-file Hive-partitioned aggregate (Distribution::PARTITIONED) before FIXED_ORDER UNION branch
+		verify_union_order("(SELECT p::BIGINT AS i, max(ts) AS ts FROM hive_fact GROUP BY p) UNION ALL "
+		                   "(SELECT i, ts FROM fact ORDER BY ts DESC, i DESC LIMIT 600)",
+		                   6, "PARTITIONED_AGGREGATE", /*preserve_setting=*/false);
+
+		// Small 1-file Hive-partitioned aggregate (Distribution::REPLICATED -> PlaceOnOne SINGLE)
+		verify_union_order("(SELECT p::BIGINT AS i, max(ts) AS ts FROM hive_small GROUP BY p) UNION ALL "
+		                   "(SELECT i, ts FROM fact ORDER BY ts DESC, i DESC LIMIT 600)",
+		                   1, "PARTITIONED_AGGREGATE", /*preserve_setting=*/false);
+
+		// Partitioned aggregate inside CROSS JOIN before FIXED_ORDER UNION branch
+		verify_union_order("(SELECT h.i, h.ts FROM (SELECT p::BIGINT AS i, max(ts) AS ts FROM hive_fact GROUP BY p) h "
+		                   "CROSS JOIN (SELECT id FROM dim WHERE id < 2) d) UNION ALL "
+		                   "(SELECT i, ts FROM fact ORDER BY ts DESC, i DESC LIMIT 600)",
+		                   12, "PARTITIONED_AGGREGATE", /*preserve_setting=*/false);
+	}
+
+	SECTION("Class A unpartitioned window over HASH_GROUP_BY preserves INSERTION_ORDER under "
+	        "preserve_insertion_order=true") {
+		verify_union_order("(SELECT a::BIGINT AS i, sum(cnt) OVER () AS v FROM "
+		                   "(SELECT a, count(*) AS cnt FROM fact GROUP BY a)) UNION ALL "
+		                   "(SELECT i, a::HUGEINT AS v FROM fact WHERE i < 100)",
+		                   13, "WINDOW", /*preserve_setting=*/true);
+	}
+}
+
 TEST_CASE("Range partition helpers validate splitters and handle boundary cases (DSK-EXCHANGE-021)", "[range_order]") {
 	REQUIRE(AreValidRangeSplitters({}, 1, false));
 	REQUIRE_FALSE(AreValidRangeSplitters({"a"}, 1, false));

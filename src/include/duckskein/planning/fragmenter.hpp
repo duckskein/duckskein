@@ -64,6 +64,9 @@ struct Fragment {
 	string coordinator_only;
 	// Whether rows are globally ordered across Workers (0 < 1 < ... < W-1) and must keep FIXED_ORDER when gathered.
 	bool fixed_order = false;
+	// Whether rows keep logical INSERTION_ORDER even when `root` was rewritten to a NO_ORDER operator (such as
+	// PhysicalPartitionedAggregate -> PhysicalHashAggregate).
+	bool preserves_insertion_order = false;
 };
 
 // Cuts a physical plan into stages for the Workers, from the scans up to the root. The Coordinator runs what is left:
@@ -142,7 +145,8 @@ private:
 
 	// Moves the rows of the sides of a join, as few as possible, so that the Workers can join their shares of them.
 	// Returns false if one participant has to run the join.
-	bool CollocateJoinSides(const PhysicalOperator &join, Fragment &left, Fragment &right);
+	bool CollocateJoinSides(const PhysicalOperator &join, Fragment &left, Fragment &right, bool preserve_left,
+	                        bool preserve_right);
 
 	struct DeferredPlan {
 		vector<vector<shared_ptr<MultiFileList>>> splits;
@@ -177,8 +181,9 @@ private:
 	Fragment Repartition(Fragment fragment, const vector<unique_ptr<Expression>> &keys, NullKeys null_keys);
 	// Must be called before something relies on `fragment.hash_columns` for rows with NULL.
 	void KeepNullKeysTogether(const Fragment &fragment);
-	// Whether `root` must preserve insertion order in the current placement context.
+	// Whether `root` or `fragment` must preserve insertion order in the current placement context.
 	bool ShouldPreserveOrder(PhysicalOperator &root) const;
+	bool ShouldPreserveOrder(const Fragment &fragment) const;
 	// Brings all rows to one participant, in the order of a local run if `ordered`.
 	void Gather(Fragment &fragment, bool ordered);
 	vector<string> EncodePlans(PhysicalOperator &root, const vector<idx_t> &participants);

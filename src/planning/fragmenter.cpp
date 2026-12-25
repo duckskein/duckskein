@@ -24,6 +24,7 @@
 #include "duckdb/execution/operator/set/physical_cte.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/main/client_data.hpp"
+#include "duckdb/main/settings.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression/bound_window_expression.hpp"
@@ -325,6 +326,16 @@ struct ScopedFlag {
 	}
 };
 
+OrderPreservationType FragmentOrder(const Fragment &fragment) {
+	if (fragment.fixed_order) {
+		return OrderPreservationType::FIXED_ORDER;
+	}
+	if (fragment.preserves_insertion_order) {
+		return OrderPreservationType::INSERTION_ORDER;
+	}
+	return PhysicalPlanGenerator::OrderPreservationRecursive(fragment.root);
+}
+
 // Whether a single-participant operator's output has a fixed order that must survive preserve_insertion_order = false.
 bool HasFixedOrder(const PhysicalOperator &op, const vector<Fragment> &children) {
 	if (op.IsSource()) {
@@ -339,15 +350,13 @@ bool HasFixedOrder(const PhysicalOperator &op, const vector<Fragment> &children)
 		return !op.Cast<PhysicalStreamingLimit>().parallel && !children.empty() && children[0].fixed_order;
 	}
 	if (op.type == PhysicalOperatorType::CTE) {
-		return children.size() == 2 &&
-		       (children[1].fixed_order || PhysicalPlanGenerator::OrderPreservationRecursive(children[1].root) ==
-		                                       OrderPreservationType::FIXED_ORDER);
+		return children.size() == 2 && FragmentOrder(children[1]) == OrderPreservationType::FIXED_ORDER;
 	}
-	if (op.type == PhysicalOperatorType::UNION) {
-		// Match DuckDB's OrderPreservationRecursive: the first non-INSERTION_ORDER child determines the order.
+	if (op.type == PhysicalOperatorType::UNION || children.size() == 2) {
+		// Match DuckDB's OrderPreservationRecursive: the first non-INSERTION_ORDER child determines the order
+		// (covering UNION and non-source joins).
 		for (const auto &child : children) {
-			const auto preservation = child.fixed_order ? OrderPreservationType::FIXED_ORDER
-			                                            : PhysicalPlanGenerator::OrderPreservationRecursive(child.root);
+			const auto preservation = FragmentOrder(child);
 			if (preservation == OrderPreservationType::FIXED_ORDER) {
 				return true;
 			}
@@ -374,7 +383,7 @@ PhysicalOperator &Fragmenter::Cut(PhysicalOperator &root) {
 		refusal = rest.coordinator_only;
 		if (refusal.empty()) {
 			Exchange exchange;
-			exchange.ordered = rest.fixed_order || ShouldPreserveOrder(root);
+			exchange.ordered = rest.fixed_order || ShouldPreserveOrder(rest);
 			exchange.fixed_order = rest.fixed_order;
 			rest = CutStage(rest, std::move(exchange));
 		}
@@ -642,6 +651,13 @@ bool Fragmenter::ShouldPreserveOrder(PhysicalOperator &root) const {
 	       PhysicalPlanGenerator::OrderPreservationRecursive(root) == OrderPreservationType::INSERTION_ORDER;
 }
 
+bool Fragmenter::ShouldPreserveOrder(const Fragment &fragment) const {
+	if (fragment.preserves_insertion_order) {
+		return require_insertion_order || Settings::Get<PreserveInsertionOrderSetting>(context);
+	}
+	return fragment.fixed_order || ShouldPreserveOrder(fragment.root);
+}
+
 Fragment Fragmenter::PlaceChild(PhysicalOperator &op, idx_t child, bool order_matters) {
 	const bool keep_scope =
 	    require_insertion_order && !op.IsSource() && !(op.type == PhysicalOperatorType::CTE && child == 0);
@@ -658,7 +674,7 @@ Fragment Fragmenter::PlaceCTE(PhysicalCTE &op, bool order_matters) {
 		auto consumer = PlaceChild(op, 1, order_matters);
 		return PlaceOnOne(op, {std::move(body), std::move(consumer)}, order_matters);
 	}
-	const bool ordered = body.fixed_order || (op.preserve_order && ShouldPreserveOrder(body.root));
+	const bool ordered = body.fixed_order || (op.preserve_order && ShouldPreserveOrder(body));
 	const uint32_t exchange_id = CutMaterializedStage(body, ordered, body.fixed_order);
 
 	// Register in a scoped map so nested CTEs and exception unwinding both keep the map consistent.
@@ -708,15 +724,16 @@ Fragment Fragmenter::PlaceOnOne(PhysicalOperator &op, bool order_matters) {
 
 Fragment Fragmenter::PlaceOnOne(PhysicalOperator &op, vector<Fragment> children, bool order_matters) {
 	Fragment result(op);
-	// Preserve INSERTION_ORDER on UNION children strictly before the first FIXED_ORDER branch under
-	// preserve_insertion_order = false so Gather does not downgrade them to NO_ORDER and clear the UNION's FIXED_ORDER.
-	idx_t union_first_fixed = 0;
-	if (op.type == PhysicalOperatorType::UNION && (order_matters || require_insertion_order) &&
-	    HasFixedOrder(op, children)) {
+	// For non-source operators (UNION, non-source joins) with a FIXED_ORDER child, preserve INSERTION_ORDER on
+	// every earlier child and FIXED_ORDER on that child under preserve_insertion_order = false.
+	optional_idx first_fixed;
+	if (!op.IsSource() && (order_matters || require_insertion_order) && HasFixedOrder(op, children)) {
 		for (idx_t i = 0; i < children.size(); i++) {
-			if (children[i].fixed_order || PhysicalPlanGenerator::OrderPreservationRecursive(children[i].root) ==
-			                                   OrderPreservationType::FIXED_ORDER) {
-				union_first_fixed = i;
+			if (op.type == PhysicalOperatorType::CTE && i == 0) {
+				continue;
+			}
+			if (FragmentOrder(children[i]) == OrderPreservationType::FIXED_ORDER) {
+				first_fixed = i;
 				break;
 			}
 		}
@@ -725,10 +742,14 @@ Fragment Fragmenter::PlaceOnOne(PhysicalOperator &op, vector<Fragment> children,
 	ScopedFlag scope(require_insertion_order, saved_require);
 	for (idx_t i = 0; i < children.size(); i++) {
 		auto &child = children[i];
-		require_insertion_order = saved_require || i < union_first_fixed;
-		const bool child_ordered =
-		    NeedsOrderedInput(op, i, order_matters) ||
-		    (require_insertion_order && !op.IsSource() && !(op.type == PhysicalOperatorType::CTE && i == 0));
+		const bool skip_cte_body = op.type == PhysicalOperatorType::CTE && i == 0;
+		const bool before_fixed = first_fixed.IsValid() && i < first_fixed.GetIndex() && !skip_cte_body;
+		const bool is_fixed_child = first_fixed.IsValid() && i == first_fixed.GetIndex();
+		require_insertion_order = saved_require || before_fixed;
+		const bool preserve_non_source =
+		    !op.IsSource() && !skip_cte_body &&
+		    (require_insertion_order || (order_matters && Settings::Get<PreserveInsertionOrderSetting>(context)));
+		const bool child_ordered = NeedsOrderedInput(op, i, order_matters) || is_fixed_child || preserve_non_source;
 		Gather(child, child_ordered);
 		Attach(op.children[i], child);
 		result.inputs.insert(result.inputs.end(), child.inputs.begin(), child.inputs.end());
@@ -840,15 +861,50 @@ Fragment Fragmenter::PlaceRowWise(PhysicalOperator &op, bool order_matters) {
 		child.deferred_scans.clear();
 	}
 	child.fixed_order = child.fixed_order && op.OperatorOrder() != OrderPreservationType::NO_ORDER;
+	child.preserves_insertion_order =
+	    child.preserves_insertion_order && op.OperatorOrder() != OrderPreservationType::NO_ORDER;
 	child.root = op;
 	return child;
 }
 
 Fragment Fragmenter::PlaceJoin(PhysicalOperator &op, bool order_matters) {
-	auto left = PlaceChild(op, 0, order_matters);
-	auto right = PlaceChild(op, 1, order_matters);
+	bool preserve_left = false;
+	bool preserve_right = false;
+	const auto place_side = [&](idx_t child, bool child_order_matters, bool child_require_insertion_order) {
+		ScopedFlag scope(require_insertion_order, child_require_insertion_order);
+		return Place(op.children[child].get(), child_order_matters);
+	};
+	Fragment left(op.children[0].get());
+	Fragment right(op.children[1].get());
+	bool placed = false;
+	if (!op.IsSource() && (order_matters || require_insertion_order)) {
+		const auto left_order = PhysicalPlanGenerator::OrderPreservationRecursive(op.children[0].get());
+		const auto right_order = PhysicalPlanGenerator::OrderPreservationRecursive(op.children[1].get());
+		if (left_order == OrderPreservationType::FIXED_ORDER) {
+			left = place_side(0, /*child_order_matters=*/true, /*child_require_insertion_order=*/false);
+			right = place_side(1, /*child_order_matters=*/false, /*child_require_insertion_order=*/false);
+			preserve_left = true;
+			placed = true;
+		} else if (left_order == OrderPreservationType::INSERTION_ORDER &&
+		           right_order == OrderPreservationType::FIXED_ORDER) {
+			left = place_side(0, /*child_order_matters=*/true, /*child_require_insertion_order=*/true);
+			right = place_side(1, /*child_order_matters=*/true, /*child_require_insertion_order=*/false);
+			preserve_left = true;
+			preserve_right = true;
+			placed = true;
+		} else if ((require_insertion_order || Settings::Get<PreserveInsertionOrderSetting>(context)) &&
+		           left_order == OrderPreservationType::INSERTION_ORDER &&
+		           right_order == OrderPreservationType::INSERTION_ORDER) {
+			preserve_left = true;
+			preserve_right = true;
+		}
+	}
+	if (!placed) {
+		left = PlaceChild(op, 0, order_matters);
+		right = PlaceChild(op, 1, order_matters);
+	}
 	if (!FindWorkerObstacle(context, op).empty() || !left.coordinator_only.empty() ||
-	    !CollocateJoinSides(op, left, right)) {
+	    !CollocateJoinSides(op, left, right, preserve_left, preserve_right)) {
 		return PlaceOnOne(op, {left, right}, order_matters);
 	}
 	Attach(op.children[0], left);
@@ -859,6 +915,16 @@ Fragment Fragmenter::PlaceJoin(PhysicalOperator &op, bool order_matters) {
 	Fragment result(op, left.distribution == Distribution::PARTITIONED ? left.distribution : right.distribution);
 	result.inputs = left.inputs;
 	result.inputs.insert(result.inputs.end(), right.inputs.begin(), right.inputs.end());
+	if (!op.IsSource()) {
+		const auto left_ord = FragmentOrder(left);
+		const auto right_ord = FragmentOrder(right);
+		result.fixed_order =
+		    left_ord == OrderPreservationType::FIXED_ORDER ||
+		    (left_ord == OrderPreservationType::INSERTION_ORDER && right_ord == OrderPreservationType::FIXED_ORDER);
+		result.preserves_insertion_order = !result.fixed_order && left_ord == OrderPreservationType::INSERTION_ORDER &&
+		                                   right_ord == OrderPreservationType::INSERTION_ORDER &&
+		                                   (left.preserves_insertion_order || right.preserves_insertion_order);
+	}
 	result.hash_columns = GetJoinedHashColumns(op, JoinSide::LEFT, left.hash_columns);
 	if (result.hash_columns.empty()) {
 		result.hash_columns = GetJoinedHashColumns(op, JoinSide::RIGHT, right.hash_columns);
@@ -951,7 +1017,8 @@ bool Fragmenter::TryCommitDeferredSubset(Fragment &fragment, const vector<idx_t>
 	return ok;
 }
 
-bool Fragmenter::CollocateJoinSides(const PhysicalOperator &join, Fragment &left, Fragment &right) {
+bool Fragmenter::CollocateJoinSides(const PhysicalOperator &join, Fragment &left, Fragment &right, bool preserve_left,
+                                    bool preserve_right) {
 	if (left.distribution != Distribution::PARTITIONED && right.distribution != Distribution::PARTITIONED) {
 		return left.distribution == Distribution::REPLICATED && right.distribution == Distribution::REPLICATED &&
 		       !IsVolatile(join);
@@ -965,11 +1032,15 @@ bool Fragmenter::CollocateJoinSides(const PhysicalOperator &join, Fragment &left
 	}
 	const double left_bytes = EstimateBytes(left.root);
 	const double right_bytes = EstimateBytes(right.root);
-	const auto cut_broadcast = [&](const Fragment &side) {
+	const auto cut_broadcast = [&](const Fragment &side, bool preserve_side_order) {
 		Exchange exchange;
 		exchange.kind = ExchangeKind::BROADCAST;
-		exchange.ordered = join.type == PhysicalOperatorType::CROSS_PRODUCT && require_insertion_order &&
-		                   ShouldPreserveOrder(side.root);
+		if (!join.IsSource() && preserve_side_order) {
+			const bool keep_fixed = side.fixed_order;
+			ScopedFlag scope(require_insertion_order, true);
+			exchange.ordered = keep_fixed || ShouldPreserveOrder(side);
+			exchange.fixed_order = keep_fixed;
+		}
 		return CutStage(side, std::move(exchange));
 	};
 	if (!right.coordinator_only.empty()) {
@@ -979,7 +1050,7 @@ bool Fragmenter::CollocateJoinSides(const PhysicalOperator &join, Fragment &left
 		    right_bytes * static_cast<double>(worker_count) >= left_bytes) {
 			return false;
 		}
-		right = cut_broadcast(right);
+		right = cut_broadcast(right, preserve_right);
 		return true;
 	}
 	const auto keys = GetJoinKeys(join);
@@ -1107,11 +1178,11 @@ bool Fragmenter::CollocateJoinSides(const PhysicalOperator &join, Fragment &left
 	}
 	if (best == copy_right) {
 		if (right.distribution != Distribution::REPLICATED) {
-			right = cut_broadcast(right);
+			right = cut_broadcast(right, preserve_right);
 		}
 	} else if (best == copy_left) {
 		if (left.distribution != Distribution::REPLICATED) {
-			left = cut_broadcast(left);
+			left = cut_broadcast(left, preserve_left);
 		}
 	} else if (best == colocate_both) {
 		CommitDeferred(left, both_left_plan);
@@ -1249,7 +1320,9 @@ Fragment Fragmenter::PlaceAggregate(PhysicalOperator &op) {
 	}();
 	const bool reads_scan_directly = child.distribution == Distribution::SINGLE && child.inputs.empty();
 	if (op.type == PhysicalOperatorType::PARTITIONED_AGGREGATE && !reads_scan_directly) {
-		return PlaceAggregate(MakeHashAggregate(op.Cast<PhysicalPartitionedAggregate>()), std::move(child));
+		auto result = PlaceAggregate(MakeHashAggregate(op.Cast<PhysicalPartitionedAggregate>()), std::move(child));
+		result.preserves_insertion_order = true;
+		return result;
 	}
 	return PlaceAggregate(op, std::move(child));
 }
@@ -1325,6 +1398,7 @@ Fragment Fragmenter::PlaceAggregate(PhysicalOperator &op, Fragment child) {
 	child.root = op;
 	child.hash_columns = partitioned_groups.empty() ? groups : partitioned_groups;
 	child.fixed_order = false;
+	child.preserves_insertion_order = false;
 	return child;
 }
 
@@ -1399,8 +1473,7 @@ Fragment Fragmenter::PlaceLimit(PhysicalOperator &op, const BoundLimitNode &limi
 		return PlaceOnOne(op, {child}, order_matters);
 	}
 	const auto rows = limit.GetConstantValue() + (has_offset ? offset.GetConstantValue() : 0);
-	const bool ordered =
-	    NeedsOrderedInput(op, 0, order_matters) && (child.fixed_order || ShouldPreserveOrder(child.root));
+	const bool ordered = NeedsOrderedInput(op, 0, order_matters) && (child.fixed_order || ShouldPreserveOrder(child));
 	if (rows <= (ordered ? MAX_ORDERED_ROWS : PhysicalLimit::MAX_LIMIT_VALUE)) {
 		// Every Worker sends only rows that can be in the result.
 		auto first_rows = BoundLimitNode::ConstantValue(NumericCast<int64_t>(rows));
@@ -1462,6 +1535,7 @@ Fragment Fragmenter::PlaceWindow(PhysicalWindow &op) {
 	}
 	child.root = op;
 	child.fixed_order = false;
+	child.preserves_insertion_order = false;
 	return child;
 }
 
@@ -1513,11 +1587,15 @@ Fragment Fragmenter::PlaceCopy(PhysicalCopyToFile &copy) {
 }
 
 void Fragmenter::Gather(Fragment &fragment, bool ordered) {
+	const bool restore_insertion_order =
+	    ordered && fragment.preserves_insertion_order && fragment.coordinator_only.empty() &&
+	    ShouldPreserveOrder(fragment) &&
+	    PhysicalPlanGenerator::OrderPreservationRecursive(fragment.root) == OrderPreservationType::NO_ORDER;
 	if (fragment.distribution == Distribution::PARTITIONED ||
-	    (fragment.distribution == Distribution::REPLICATED && !fragment.inputs.empty())) {
+	    (fragment.distribution == Distribution::REPLICATED && !fragment.inputs.empty()) || restore_insertion_order) {
 		Exchange exchange;
 		const bool keep_fixed = ordered && fragment.fixed_order;
-		exchange.ordered = keep_fixed || (ordered && ShouldPreserveOrder(fragment.root));
+		exchange.ordered = keep_fixed || (ordered && ShouldPreserveOrder(fragment));
 		exchange.fixed_order = keep_fixed;
 		fragment = CutStage(fragment, std::move(exchange));
 	}
