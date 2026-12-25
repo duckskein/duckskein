@@ -53,6 +53,8 @@ struct StartQueryMessage {
 	vector<StageTask> tasks;
 	vector<Exchange> exchanges;
 	vector<RuntimeFilter> filters;
+	// The directory of a COPY if the statement has created it. If it fails, the directory is deleted, too.
+	string new_directory;
 
 	void Serialize(Serializer &serializer) const;
 	static StartQueryMessage Deserialize(Deserializer &deserializer);
@@ -98,8 +100,6 @@ struct QueryFailedMessage {
 struct StopQueryMessage {
 	// Whether to delete the files that a COPY has written, because the statement has failed
 	bool discard_files = false;
-	// The directory of the COPY if the statement has created it. Then its partitions are deleted, too.
-	string new_directory;
 
 	void Serialize(Serializer &serializer) const;
 	static StopQueryMessage Deserialize(Deserializer &deserializer);

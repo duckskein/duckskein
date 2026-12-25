@@ -53,6 +53,8 @@ private:
 	void HandleCoordinatorMessage(MessageType type, AllocatedData payload);
 	void ConnectToWorkers();
 	void Stop();
+	// Deletes what a COPY has written. Its threads must have stopped.
+	void DiscardFiles();
 	void ReportError(const ErrorData &error);
 
 	void RunStage(const StageTask &task);
@@ -75,8 +77,9 @@ private:
 	bool running = false;
 	unordered_map<uint32_t, shared_ptr<const JoinKeyFilter>> filters;
 	vector<shared_ptr<ClientContext>> contexts;
-	// What a COPY has written
+	// What a COPY has written, and where it reports that
 	vector<string> written_files;
+	shared_ptr<ExchangeOutput> copy_report;
 	// The Workers that have been connected to this one, and how many of them still are
 	unordered_set<idx_t> joined_workers;
 	idx_t connected_workers = 0;

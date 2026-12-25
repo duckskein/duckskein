@@ -70,12 +70,13 @@ vector<string> ListAllFiles(FileSystem &fs, const string &directory) {
 
 } // namespace
 
-CoordinatorQuery::CoordinatorQuery(ClientContext &context, shared_ptr<const DistributedPlan> plan_p)
+CoordinatorQuery::CoordinatorQuery(ClientContext &context, shared_ptr<const DistributedPlan> plan_p,
+                                   string new_directory_p)
     : plan(std::move(plan_p)), query_id(UUID::ToString(UUID::GenerateRandomUUID())),
       settings(TransportSettings::Read(*context.db)), session(SessionSemanticsManifest::CaptureFromContext(context)),
       transaction_start(MetaTransaction::Get(context).start_timestamp),
       exchange_credit_bytes(GetExchangeCredit(context)), fs(FileSystem::GetFileSystem(*context.db)),
-      spool_directory(CreateSpoolDirectory(context, fs, *plan, query_id)),
+      spool_directory(CreateSpoolDirectory(context, fs, *plan, query_id)), new_directory(std::move(new_directory_p)),
       exchanges(*context.db, plan->Coordinator(), plan->Coordinator() + 1, plan->exchanges, exchange_credit_bytes,
                 spool_directory),
       running_queries(RunningQueries::Get(*context.db)), db(*context.db), stopped_workers(plan->workers.size(), true),
@@ -98,7 +99,6 @@ CoordinatorQuery::~CoordinatorQuery() {
 		stopping = true;
 		StopQueryMessage stop;
 		stop.discard_files = discard_files;
-		stop.new_directory = new_directory;
 		const auto message = EncodeMessage(stop);
 		for (idx_t worker = 0; worker < plan->workers.size(); worker++) {
 			exchanges.GetLink(worker).Send(MessageType::STOP_QUERY, message);
@@ -150,6 +150,7 @@ StartQueryMessage CoordinatorQuery::CreateStartMessage(idx_t worker) const {
 	}
 	start.exchanges = plan->exchanges;
 	start.filters = plan->filters;
+	start.new_directory = new_directory;
 	return start;
 }
 
@@ -372,7 +373,7 @@ shared_ptr<CoordinatorQuery> CoordinatorState::GetQuery(ClientContext &context,
 	std::lock_guard<std::mutex> guard(lock);
 	if (!query) {
 		// If it cannot start, its end stops the Workers that it has reached.
-		const auto started = make_shared_ptr<CoordinatorQuery>(context, plan);
+		const auto started = make_shared_ptr<CoordinatorQuery>(context, plan, new_directory);
 		started->Start(context);
 		query = started;
 	}
@@ -421,11 +422,12 @@ void CoordinatorState::StatementEnd(ClientContext &) {
 		query = nullptr;
 	}
 	if (ended && copy_output) {
-		ended->DiscardFiles(new_directory);
+		ended->DiscardFiles();
 	}
 	// The files are deleted before the directory goes.
 	ended.reset();
 	copy_output.reset();
+	new_directory.clear();
 }
 
 } // namespace duckskein

@@ -17,13 +17,11 @@ string LocalBuildId() {
 
 void StopQueryMessage::Serialize(Serializer &serializer) const {
 	serializer.WriteProperty(100, "discard_files", discard_files);
-	serializer.WriteProperty(101, "new_directory", new_directory);
 }
 
 StopQueryMessage StopQueryMessage::Deserialize(Deserializer &deserializer) {
 	StopQueryMessage result;
 	deserializer.ReadProperty(100, "discard_files", result.discard_files);
-	deserializer.ReadProperty(101, "new_directory", result.new_directory);
 	return result;
 }
 
@@ -85,6 +83,7 @@ void StartQueryMessage::Serialize(Serializer &serializer) const {
 	serializer.WriteProperty(108, "tasks", tasks);
 	serializer.WriteProperty(109, "exchanges", exchanges);
 	serializer.WriteProperty(110, "filters", filters);
+	serializer.WriteProperty(111, "new_directory", new_directory);
 }
 
 StartQueryMessage StartQueryMessage::Deserialize(Deserializer &deserializer) {
@@ -107,6 +106,7 @@ StartQueryMessage StartQueryMessage::Deserialize(Deserializer &deserializer) {
 	deserializer.ReadProperty(108, "tasks", result.tasks);
 	deserializer.ReadProperty(109, "exchanges", result.exchanges);
 	deserializer.ReadProperty(110, "filters", result.filters);
+	deserializer.ReadProperty(111, "new_directory", result.new_directory);
 	if (result.workers.empty() || result.position >= result.workers.size()) {
 		throw SerializationException("worker position is out of range");
 	}

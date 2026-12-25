@@ -48,19 +48,19 @@ void DeleteCopiedFiles(FileSystem &fs, const vector<string> &files, const string
 		}
 	};
 	// each one before its parent
-	std::set<string, std::greater<string>> partitions;
+	std::set<string, std::greater<string>> directories;
 	for (const auto &file : files) {
 		ignore_errors([&]() { fs.TryRemoveFile(file); });
 		if (new_directory.empty() || FileSystem::IsRemoteFile(file)) {
 			continue;
 		}
-		for (auto partition = StringUtil::GetFilePath(file); partition.size() > new_directory.size();
-		     partition = StringUtil::GetFilePath(partition)) {
-			partitions.insert(partition);
+		for (auto directory = StringUtil::GetFilePath(file); directory.size() >= new_directory.size();
+		     directory = StringUtil::GetFilePath(directory)) {
+			directories.insert(directory);
 		}
 	}
-	for (const auto &partition : partitions) {
-		ignore_errors([&]() { fs.RemoveDirectoryExtended(partition, {RemoveDirectoryMode::SINGLE}); });
+	for (const auto &directory : directories) {
+		ignore_errors([&]() { fs.RemoveDirectoryExtended(directory, {RemoveDirectoryMode::SINGLE}); });
 	}
 }
 

@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <future>
+#include <mutex>
 #include <thread>
 
 using namespace duckdb;
@@ -84,6 +86,52 @@ public:
 private:
 	const string directory;
 	const string other_directory;
+};
+
+// The storage of a process that is killed: it cannot delete anything any more.
+class DyingMachine : public LocalFileSystem {
+public:
+	explicit DyingMachine(string directory_p) : directory(std::move(directory_p)) {
+	}
+
+	bool TryRemoveFile(const string &, optional_ptr<FileOpener>) override {
+		return false;
+	}
+	bool CanHandleFile(const string &path) override {
+		return StringUtil::StartsWith(path, directory + "/");
+	}
+	string GetName() const override {
+		return "DyingMachine";
+	}
+
+private:
+	const string directory;
+};
+
+// Storage that creates files only after `may_open`, and says when the first one is asked for.
+class SlowStorage : public LocalFileSystem {
+public:
+	SlowStorage(string directory_p, std::promise<void> &asked_p, std::shared_future<void> may_open_p)
+	    : directory(std::move(directory_p)), asked(asked_p), may_open(std::move(may_open_p)) {
+	}
+
+	unique_ptr<FileHandle> OpenFile(const string &path, FileOpenFlags flags, optional_ptr<FileOpener> opener) override {
+		std::call_once(first, [this]() { asked.set_value(); });
+		may_open.wait();
+		return LocalFileSystem::OpenFile(path, flags, opener);
+	}
+	bool CanHandleFile(const string &path) override {
+		return StringUtil::StartsWith(path, directory + "/");
+	}
+	string GetName() const override {
+		return "SlowStorage";
+	}
+
+private:
+	const string directory;
+	std::once_flag first;
+	std::promise<void> &asked;
+	const std::shared_future<void> may_open;
 };
 
 } // namespace
@@ -367,6 +415,8 @@ TEST_CASE("The files of a lost Worker are deleted from a directory with other fi
 	const auto old_file = fixture.directory.Path("target/old.parquet");
 	std::filesystem::create_directories(fixture.Target());
 	Run(connection, "COPY (SELECT 1 AS i, 1 AS p, 'old' AS s) TO '" + old_file + "'");
+	FileSystem::GetFileSystem(*fixture.cluster.Instance(1).instance)
+	    .RegisterSubSystem(make_uniq<DyingMachine>(fixture.Target()));
 
 	string options;
 	SECTION("Default names") {
@@ -386,12 +436,46 @@ TEST_CASE("The files of a lost Worker are deleted from a directory with other fi
 	while (running.IsRunning() && fixture.Files(fixture.Target()).size() < 5) {
 		std::this_thread::yield();
 	}
-	// It ends its part of the query as if its process had died, and does not delete anything.
 	Connection remote(fixture.cluster.Instance(1));
 	Run(remote, "CALL duckskein_stop_worker()");
 	REQUIRE_THAT(running.WaitForError(), Catch::Matchers::Contains("WORKER_LOST"));
 	// Empty directories of partitions may be left, as the directory is older than the statement.
 	REQUIRE(fixture.Files(fixture.Target()) == vector<string> {old_file});
+}
+
+TEST_CASE("A lost Worker deletes the files that it creates after the others have stopped (DSK-WRITE-018)", "[copy]") {
+	CopyFixture fixture;
+	auto &connection = fixture.cluster.Coordinator();
+	std::promise<void> asked;
+	std::promise<void> may_open;
+	FileSystem::GetFileSystem(*fixture.cluster.Instance(1).instance)
+	    .RegisterSubSystem(make_uniq<SlowStorage>(fixture.Target(), asked, may_open.get_future().share()));
+	string copy;
+	bool existed = true;
+	SECTION("Files with rows") {
+		copy = fixture.CopyTo("PARTITION_BY (p)");
+	}
+	SECTION("The file of a Worker without rows, which DuckDB creates at the end") {
+		copy = fixture.CopyTo("PER_THREAD_OUTPUT", "FROM source WHERE hash(i) = 0");
+	}
+	SECTION("In a directory that the statement has created") {
+		copy = fixture.CopyTo("PER_THREAD_OUTPUT", "FROM source WHERE hash(i) = 0");
+		existed = false;
+	}
+	if (existed) {
+		std::filesystem::create_directories(fixture.Target());
+	}
+	Run(connection, "SET duckskein_execution = 'force'");
+	BackgroundQuery running(connection, copy);
+	asked.get_future().wait();
+	Connection remote(fixture.cluster.Instance(1));
+	BackgroundQuery stopping(remote, "CALL duckskein_stop_worker()");
+	REQUIRE_THAT(running.WaitForError(), Catch::Matchers::Contains("WORKER_LOST"));
+	may_open.set_value();
+	// waits for the end of the query on the Worker
+	REQUIRE(stopping.WaitForError().empty());
+	REQUIRE(fixture.Files(fixture.Target()).empty());
+	REQUIRE(std::filesystem::exists(fixture.Target()) == existed);
 }
 
 TEST_CASE("The key of an encrypted COPY stays on the Coordinator (DSK-WRITE-019)", "[copy]") {

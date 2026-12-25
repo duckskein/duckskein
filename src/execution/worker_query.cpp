@@ -181,6 +181,10 @@ void WorkerQuery::ServeCoordinator(unique_ptr<TcpStream> connection) {
 		}
 	}
 	Stop();
+	// If the connection has broken, the statement may have succeeded, but not without the report of this Worker.
+	if (copy_report && copy_report->RowsSent()[0] == 0) {
+		DiscardFiles();
+	}
 }
 
 void WorkerQuery::StartThread(std::function<void()> run) {
@@ -212,10 +216,8 @@ void WorkerQuery::HandleCoordinatorMessage(MessageType type, AllocatedData paylo
 	}
 	case MessageType::STOP_QUERY: {
 		Stop();
-		const auto stop = DecodeMessage<StopQueryMessage>(payload);
-		if (stop.discard_files) {
-			// If the connection breaks instead, the statement may have succeeded.
-			DeleteCopiedFiles(FileSystem::GetFileSystem(db), written_files, stop.new_directory);
+		if (DecodeMessage<StopQueryMessage>(payload).discard_files) {
+			DiscardFiles();
 		}
 		exchanges.GetLink(Coordinator()).Send(MessageType::QUERY_STOPPED);
 		break;
@@ -312,6 +314,11 @@ void WorkerQuery::Stop() {
 	stopped = true;
 }
 
+void WorkerQuery::DiscardFiles() {
+	DeleteCopiedFiles(FileSystem::GetFileSystem(db), written_files, message.new_directory);
+	written_files.clear();
+}
+
 void WorkerQuery::RunStage(const StageTask &task) {
 	try {
 		auto connection = Connection::CreateInternal(db);
@@ -381,6 +388,7 @@ PhysicalOperator &WorkerQuery::RestorePlan(ClientContext &context, const StageTa
 		}
 	}
 	if (root->type == PhysicalOperatorType::COPY_TO_FILE) {
+		copy_report = exchanges.GetOutput(task.stage);
 		CopyListener::Attach(context, root->Cast<PhysicalCopyToFile>(), [this](const string &path) {
 			{
 				std::lock_guard<std::mutex> guard(lock);

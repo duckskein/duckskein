@@ -12,9 +12,10 @@ namespace duckskein {
 // Whether every Worker can write its share of the rows to files of its own. If not, the Coordinator writes all rows.
 bool CanSplitCopy(const PhysicalCopyToFile &copy);
 
-// Deletes the files that a failed COPY has written. If the statement has created `new_directory` for them, the
-// directories of partitions in it that are empty now go, too. In a directory that is older, they can belong to
-// somebody else. The statement has its error already, so whatever cannot be deleted stays.
+// Deletes the files that a failed COPY has written. If the statement has created `new_directory` for them, it goes with
+// its partitions, unless other nodes still have files there, which do the same when they have stopped. The empty
+// partitions of an older directory can belong to somebody else. The statement has its error already, so whatever cannot
+// be deleted stays.
 void DeleteCopiedFiles(FileSystem &fs, const vector<string> &files, const string &new_directory);
 
 // Stands on the Coordinator above a COPY that the Workers run. Prepares the directory before they start, and adds up

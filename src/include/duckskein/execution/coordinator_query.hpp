@@ -20,7 +20,8 @@ namespace duckskein {
 // A distributed query while it runs, on its Coordinator. Every Worker has a thread that talks to it.
 class CoordinatorQuery {
 public:
-	CoordinatorQuery(ClientContext &context, shared_ptr<const DistributedPlan> plan);
+	// `new_directory` is the directory of a COPY if the statement has created it.
+	CoordinatorQuery(ClientContext &context, shared_ptr<const DistributedPlan> plan, string new_directory);
 	// Returns when no Worker works on the query any more, or cannot be reached.
 	~CoordinatorQuery();
 
@@ -42,10 +43,9 @@ public:
 	void AddFilterKeys(idx_t participant, RuntimeFilterMessage contribution);
 
 	// Has the files deleted that a COPY has written, when the query ends. See StopQueryMessage.
-	void DiscardFiles(string directory) {
+	void DiscardFiles() {
 		std::lock_guard<std::mutex> guard(lock);
 		discard_files = true;
-		new_directory = std::move(directory);
 	}
 
 	// Describes the stages that the rows of an exchange went through, once the last row has arrived.
@@ -87,6 +87,7 @@ private:
 	FileSystem &fs;
 	// Empty if no exchange goes through files
 	const string spool_directory;
+	const string new_directory;
 	QueryExchanges exchanges;
 	const shared_ptr<RunningQueries> running_queries;
 	DatabaseInstance &db;
@@ -111,7 +112,6 @@ private:
 	bool failed = false;
 	bool stopping = false;
 	bool discard_files = false;
-	string new_directory;
 	vector<string> created_files;
 
 	vector<std::thread> threads;
@@ -140,6 +140,7 @@ private:
 	shared_ptr<CoordinatorQuery> query;
 	// Until the COPY is committed
 	unique_ptr<CopyOutputLifecycle> copy_output;
+	// Its directory if it did not exist before
 	string new_directory;
 	vector<string> replaced_files;
 };

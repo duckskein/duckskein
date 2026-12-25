@@ -35,9 +35,10 @@ public:
 	bool EndsWithin(std::chrono::seconds limit) const {
 		return result.wait_for(limit) == std::future_status::ready;
 	}
-	// Waits for the end of the statement, and returns its error.
+	// Waits for the end of the statement, and returns its error, or an empty string if it has none.
 	string WaitForError() {
-		return result.get()->GetError();
+		const auto ended = result.get();
+		return ended->HasError() ? ended->GetError() : string();
 	}
 
 private:
