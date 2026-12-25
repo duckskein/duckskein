@@ -93,11 +93,15 @@ void ExchangeOutput::Send(idx_t consumer_idx, unique_ptr<DataChunk> &chunk) {
 
 void ExchangeOutput::SendToAll(unique_ptr<DataChunk> &chunk) {
 	rows_sent[0] += chunk->size();
-	const bool to_files = consumers[0].target.spool != nullptr;
-	const auto messages = ChunkCodec::Encode(exchange, *chunk, to_files, allocator);
-	for (auto &consumer : consumers) {
-		if (!consumer.target.input) {
-			SendMessages(consumer, messages);
+	const bool any_remote = std::any_of(consumers.begin(), consumers.end(),
+	                                    [](const ConsumerState &consumer) { return !consumer.target.input; });
+	if (any_remote) {
+		const bool to_files = consumers[0].target.spool != nullptr;
+		const auto messages = ChunkCodec::Encode(exchange, *chunk, to_files, allocator);
+		for (auto &consumer : consumers) {
+			if (!consumer.target.input) {
+				SendMessages(consumer, messages);
+			}
 		}
 	}
 	for (auto &consumer : consumers) {

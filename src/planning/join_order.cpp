@@ -124,11 +124,20 @@ public:
 			result.candidates.emplace_back();
 			result.candidates[0].node = make_uniq<DPJoinNode>(*plan.second);
 		}
+		unordered_map<idx_t, idx_t> relation_table_counts;
+		for (const auto &entry : query_graph_manager.relation_manager.relation_mapping) {
+			relation_table_counts[entry.second.index]++;
+		}
 		for (const auto &entry : query_graph_manager.relation_manager.relation_mapping) {
 			auto &relation = query_graph_manager.set_manager.GetJoinRelation(entry.second);
 			auto &result = results.at(relation);
 			if (statement.on_coordinator.count(entry.first)) {
 				result.candidates[0].placement.on_coordinator = true;
+				continue;
+			}
+			// Composite relations (e.g. non-reorderable FULL/RIGHT/ASOF joins) do not preserve a child scan's
+			// file partitioning as a single-table leaf placement.
+			if (relation_table_counts[entry.second.index] != 1) {
 				continue;
 			}
 			const auto part_it = statement.partition_keys.find(entry.first);
@@ -139,7 +148,11 @@ public:
 				KeySet bits = 0;
 				bool all_known = true;
 				for (const auto &binding : bindings) {
-					const auto bit_it = key_bits.find(binding);
+					ColumnBinding normalized;
+					const auto bit_it = query_graph_manager.relation_manager.TryNormalizeBinding(binding, normalized) &&
+					                            normalized.table_index.index == entry.second.index
+					                        ? key_bits.find(normalized)
+					                        : key_bits.end();
 					if (bit_it == key_bits.end() || bit_it->second == 0) {
 						all_known = false;
 						break;

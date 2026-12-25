@@ -372,6 +372,9 @@ shared_ptr<CoordinatorQuery> CoordinatorState::GetQuery(ClientContext &context,
                                                         const shared_ptr<const DistributedPlan> &plan) {
 	std::lock_guard<std::mutex> guard(lock);
 	if (!query) {
+		if (!plan->copy_directory.empty()) {
+			BeginCopyLocked(context, plan->copy_directory, plan->copy_overwrite_mode);
+		}
 		// If it cannot start, its end stops the Workers that it has reached.
 		const auto started = make_shared_ptr<CoordinatorQuery>(context, plan, new_directory);
 		started->Start(context);
@@ -393,7 +396,11 @@ InsertionOrderPreservingMap<string> CoordinatorState::DescribeStages(uint32_t ex
 	return running ? running->DescribeStages(exchange) : InsertionOrderPreservingMap<string>();
 }
 
-void CoordinatorState::BeginCopy(ClientContext &context, const string &directory, CopyOverwriteMode overwrite_mode) {
+void CoordinatorState::BeginCopyLocked(ClientContext &context, const string &directory,
+                                       CopyOverwriteMode overwrite_mode) {
+	if (copy_output) {
+		return;
+	}
 	auto &fs = FileSystem::GetFileSystem(context);
 	replaced_files.clear();
 	const bool exists = fs.DirectoryExists(directory);
@@ -404,30 +411,48 @@ void CoordinatorState::BeginCopy(ClientContext &context, const string &directory
 		overwrite_mode = CopyOverwriteMode::COPY_APPEND;
 	}
 	new_directory = exists ? string() : directory;
-	copy_output = make_uniq<CopyOutputLifecycle>(context);
-	PhysicalCopyToFile::PrepareOutputDirectory(context, directory, overwrite_mode, *copy_output);
+	while (new_directory.size() > 1 && (new_directory.back() == '/' || new_directory.back() == '\\')) {
+		new_directory.pop_back();
+	}
+	auto lifecycle = make_uniq<CopyOutputLifecycle>(context);
+	PhysicalCopyToFile::PrepareOutputDirectory(context, directory, overwrite_mode, *lifecycle);
+	copy_output = std::move(lifecycle);
+}
+
+void CoordinatorState::BeginCopy(ClientContext &context, const string &directory, CopyOverwriteMode overwrite_mode) {
+	std::lock_guard<std::mutex> guard(lock);
+	BeginCopyLocked(context, directory, overwrite_mode);
 }
 
 void CoordinatorState::CommitCopy(ClientContext &context) {
-	copy_output->MarkSuccessful();
-	copy_output.reset();
-	FileSystem::GetFileSystem(context).RemoveFiles(replaced_files);
+	vector<string> to_remove;
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		copy_output->MarkSuccessful();
+		copy_output.reset();
+		to_remove = std::move(replaced_files);
+		replaced_files.clear();
+	}
+	FileSystem::GetFileSystem(context).RemoveFiles(to_remove);
 }
 
 void CoordinatorState::StatementEnd(ClientContext &) {
 	shared_ptr<CoordinatorQuery> ended;
+	unique_ptr<CopyOutputLifecycle> uncommitted;
 	{
 		std::lock_guard<std::mutex> guard(lock);
 		ended = std::move(query);
 		query = nullptr;
+		uncommitted = std::move(copy_output);
+		new_directory.clear();
+		replaced_files.clear();
 	}
-	if (ended && copy_output) {
+	if (ended && uncommitted) {
 		ended->DiscardFiles();
 	}
 	// The files are deleted before the directory goes.
 	ended.reset();
-	copy_output.reset();
-	new_directory.clear();
+	uncommitted.reset();
 }
 
 } // namespace duckskein

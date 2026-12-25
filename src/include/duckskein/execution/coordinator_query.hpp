@@ -136,6 +136,8 @@ public:
 	void StatementEnd(ClientContext &context) override;
 
 private:
+	void BeginCopyLocked(ClientContext &context, const string &directory, CopyOverwriteMode overwrite_mode);
+
 	std::mutex lock;
 	shared_ptr<CoordinatorQuery> query;
 	// Until the COPY is committed

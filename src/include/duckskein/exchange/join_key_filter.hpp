@@ -57,6 +57,7 @@ public:
 	static unique_ptr<JoinKeyFilter> Deserialize(Deserializer &deserializer);
 
 private:
+	explicit JoinKeyFilter(LogicalType key_type);
 	void AllocateWords(Allocator &allocator, idx_t count);
 	// Returns the conditions that a column has to meet.
 	static vector<unique_ptr<Expression>> CreateConditions(const shared_ptr<const JoinKeyFilter> &filter,

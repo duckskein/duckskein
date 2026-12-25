@@ -68,6 +68,8 @@ void SpoolWriter::Finish() {
 	}
 	WriteBlock();
 	file->Close();
+	file.reset();
+	block = MemoryStream(nullptr, 0);
 }
 
 //===--------------------------------------------------------------------===//

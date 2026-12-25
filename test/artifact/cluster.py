@@ -67,9 +67,9 @@ class Session:
     def _take_errors(self):
         # the CLI writes an error before it runs the .print that follows, so all of it has arrived by now
         self._errors.seek(self._error_offset)
-        text = self._errors.read().decode(errors="replace")
-        self._error_offset += len(text.encode())
-        return text.strip()
+        raw = self._errors.read()
+        self._error_offset += len(raw)
+        return raw.decode(errors="replace").strip()
 
     def execute(self, sql, timeout=DEFAULT_TIMEOUT_S):
         """Runs SQL and returns all rows it printed. Raises SqlError if any statement failed."""

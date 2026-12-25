@@ -17,6 +17,8 @@ idx_t GetRowBytes(const LogicalType &type) {
 	idx_t bytes = GetTypeIdSize(type.InternalType());
 	if (type.InternalType() == PhysicalType::ARRAY) {
 		bytes = ArrayType::GetSize(type) * GetRowBytes(ArrayType::GetChildType(type));
+	} else if (type.InternalType() == PhysicalType::LIST) {
+		bytes += GetRowBytes(ListType::GetChildType(type));
 	} else if (type.InternalType() == PhysicalType::STRUCT) {
 		for (const auto &child : StructType::GetChildTypes(type)) {
 			bytes += GetRowBytes(child.second);
@@ -75,6 +77,10 @@ void RowBatch::Flush(const send_t &send) {
 	if (batch && batch->size() > 0) {
 		rows_sent += batch->size();
 		send(batch);
+		// LIST/MAP buffers keep their peak capacity across Reset(); release oversized chunks so batching resumes.
+		if (batch && batch->GetAllocationSize() - empty_bytes >= MAX_BYTES) {
+			batch.reset();
+		}
 	}
 }
 

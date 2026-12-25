@@ -80,6 +80,7 @@ bool ClusterManager::StopWorker(ClientContext &context, uint32_t wait_ms) {
 	}
 	const auto endpoint = stopped->BoundEndpoint().ToString();
 	stopped->Drain(context, wait_ms);
+	stopped->Stop();
 	std::lock_guard<std::mutex> guard(lock);
 	if (server.get() == stopped.get()) {
 		server.reset();
@@ -109,6 +110,9 @@ Cluster ClusterManager::CreateCluster(const string &name) {
 	if (!server) {
 		// On a free port, as every process of this machine may have a cluster of its own
 		server = make_shared_ptr<WorkerServer>(db, Endpoint::Parse("127.0.0.1:0"));
+	} else if (server->IsStopping()) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::WORKER_UNAVAILABLE, "",
+		                    "cannot use the Worker " + server->BoundEndpoint().ToString() + ": it is stopping");
 	}
 	Cluster cluster {name, {server->BoundEndpoint().ToString()}};
 	clusters[name] = cluster;

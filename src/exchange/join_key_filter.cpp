@@ -119,8 +119,11 @@ unique_ptr<Expression> MakeMayContainKey(const shared_ptr<const JoinKeyFilter> &
 
 } // namespace
 
+JoinKeyFilter::JoinKeyFilter(LogicalType key_type_p) : key_type(std::move(key_type_p)), min(key_type), max(key_type) {
+}
+
 JoinKeyFilter::JoinKeyFilter(Allocator &allocator, LogicalType key_type_p, idx_t estimated_keys)
-    : key_type(std::move(key_type_p)), min(key_type), max(key_type) {
+    : JoinKeyFilter(std::move(key_type_p)) {
 	// The estimate may be far too low, and a filter can become smaller later, but not larger.
 	constexpr idx_t SPARE = 2;
 	const auto words_needed = CountWords(MinValue(estimated_keys, MAX_WORDS * BITS_PER_WORD) * SPARE);
@@ -269,8 +272,7 @@ vector<unique_ptr<Expression>> JoinKeyFilter::CreateConditions(const shared_ptr<
 		const auto type_min = Value::MinimumValue(type).DefaultCastAs(filter->key_type);
 		const auto type_max = Value::MaximumValue(type).DefaultCastAs(filter->key_type);
 		if (highest < type_min || lowest > type_max) {
-			const auto no_keys = make_shared_ptr<JoinKeyFilter>(Allocator::DefaultAllocator(), filter->key_type,
-			                                                    /*estimated_keys=*/0ULL);
+			const shared_ptr<JoinKeyFilter> no_keys(new JoinKeyFilter(filter->key_type));
 			conditions.push_back(MakeMayContainKey(no_keys, key(column)));
 			return conditions;
 		}
@@ -339,10 +341,12 @@ unique_ptr<JoinKeyFilter> JoinKeyFilter::Deserialize(Deserializer &deserializer)
 		throw SerializationException("malformed runtime filter");
 	}
 	auto &allocator = BufferAllocator::Get(deserializer.Get<DatabaseInstance &>());
-	auto result = make_uniq<JoinKeyFilter>(allocator, key_type, /*estimated_keys=*/0ULL);
+	unique_ptr<JoinKeyFilter> result(new JoinKeyFilter(std::move(key_type)));
 	result->min = std::move(min);
 	result->max = std::move(max);
-	result->AllocateWords(allocator, word_count);
+	if (word_count > 0) {
+		result->AllocateWords(allocator, word_count);
+	}
 	deserializer.ReadProperty(104, "words", result->memory.get(), result->BloomFilterBytes());
 	return result;
 }

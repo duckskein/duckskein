@@ -928,3 +928,35 @@ TEST_CASE("Only the Worker that is lost is left out of the next queries (DSK-CLU
 		REQUIRE(available_workers().size() == 4);
 	}
 }
+
+TEST_CASE("A forced stop finishes a draining Worker before returning and rejects new clusters (DSK-CLUSTER-016)",
+          "[workers]") {
+	WorkerFixture fixture;
+	auto &worker_db = fixture.cluster.Instance(1);
+	const auto endpoint = fixture.cluster.Endpoint(1);
+	Connection client(fixture.cluster.Instance(0));
+	auto result = fixture.StartEndlessQuery(client);
+	REQUIRE(fixture.ActiveQueries(1) == "1");
+
+	Connection drainer(worker_db);
+	BackgroundQuery draining(drainer, "CALL duckskein_stop_worker(60000)");
+	Connection observer(worker_db);
+	// Wait until the Worker enters draining state so duckskein_create_cluster and forced stop race with it.
+	while (!StringUtil::Contains(GetText(fixture.cluster.Coordinator(), "SELECT problem FROM duckskein_workers() "
+	                                                                    "WHERE endpoint = '" +
+	                                                                        endpoint + "'"),
+	                             "stopping")) {
+	}
+	REQUIRE_THAT(GetError(observer, "CALL duckskein_create_cluster('while_stopping')"),
+	             Contains("WORKER_UNAVAILABLE") && Contains("stopping"));
+
+	// A second connection forces an immediate stop: the running query aborts, the port closes, and restarting on the
+	// exact same endpoint immediately succeeds.
+	REQUIRE(GetText(observer, "CALL duckskein_stop_worker(0)") == "true");
+	REQUIRE_THAT(DrainResult(*result), Contains("WORKER_LOST"));
+	result.reset();
+	REQUIRE(GetText(observer, "CALL duckskein_stop_worker(0)") == "false");
+	REQUIRE(GetText(observer, "CALL duckskein_start_worker('" + endpoint + "')") == endpoint);
+	REQUIRE(draining.EndsWithin(std::chrono::seconds(5)));
+	REQUIRE(draining.WaitForError().empty());
+}

@@ -8,7 +8,7 @@ DuckSkein turns DuckDB into a distributed MPP engine: an out-of-tree DuckDB C++ 
 
 The design specification lives in `../duckdb/duckskein_design/` (Chinese `00`–`18` and English mirrors in `../duckdb/duckskein_design/en/`). Document 18 (`18-implementation-plan.md`) governs implementation order, seam discipline, and release gates; Document 15 (`15-validation.md`) defines every `DSK-<FAMILY>-<nnn>` acceptance test.
 
-Core architectural pillars that differentiate DuckSkein from SQL-rewriting/object-store-only distributed DuckDB approaches (such as DuckDB Scales and GizmoData Hardcharger):
+Core architectural pillars that differentiate DuckSkein from SQL-rewriting/object-store-only distributed DuckDB approaches:
 - **One physical plan**: DuckDB plans the statement once, on the Coordinator. The Fragmenter cuts this physical plan into stages. Workers restore the operators of their stages (`NATIVE_PHYSICAL_PLAN_CODEC`), without Binder, optimizer or physical planner. This keeps DuckDB's semantics (collations, window frames, complex types, session settings) and its choice of algorithms and build sides. What cannot be encoded runs on the Coordinator.
 - **Plans that know the network**: DuckDB enumerates the join orders, and DuckSkein adds what it costs to move the rows (`NATIVE_JOIN_ORDER_SEARCH`). The keys of a join's build side filter the scans of other stages before their rows are sent (runtime filters).
 - **Streaming exchange of native chunks**: Workers send DuckDB `DataChunk`s directly to each other. Operators that wait return `BLOCKED`, credit limits the bytes on their way, and the memory counts towards the `BufferManager`. With `duckskein_exchange_spool_uri`, Workers exchange rows through files on shared storage instead.

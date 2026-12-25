@@ -18,7 +18,7 @@ git -C "$DUCKDB" merge-base --is-ancestor "$BASE" HEAD || fail "the fork branch 
 SEAMS=$(git -C "$DUCKDB" log --reverse --format='%(trailers:key=Seam,valueonly,separator=%x20)' "$BASE..HEAD")
 diff <(echo "$SEAMS") "$ROOT/scripts/core_seams.txt" || fail "the fork branch has other seams than scripts/core_seams.txt"
 for key in Seam-Tests Seam-Upstream Seam-Removal; do
-	COUNT=$(git -C "$DUCKDB" log --format="%(trailers:key=$key,valueonly,separator=%x20)" "$BASE..HEAD" | grep -c .)
+	COUNT=$(git -C "$DUCKDB" log --format="%(trailers:key=$key,valueonly,separator=%x20)" "$BASE..HEAD" | grep -c . || true)
 	[ "$COUNT" -eq "$(wc -l < "$ROOT/scripts/core_seams.txt")" ] || fail "a seam commit has no $key trailer"
 done
 

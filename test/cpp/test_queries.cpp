@@ -1390,5 +1390,20 @@ TEST_CASE("Workers divide Hive-partitioned files by partition columns to avoid e
 
 		// UNION ALL mixing Hive-partitioned and unpartitioned inputs must not mis-assume partition alignment.
 		cluster.Compare("SELECT p, median(v) FROM (SELECT p, v FROM ha UNION ALL SELECT p, v FROM unpart) GROUP BY p");
+
+		// Single relative-path Parquet file with pushed-down strlen/octet_length preserves BYTE_LENGTH on Workers.
+		const auto rel_num = "rel_strlen_num.parquet";
+		const auto rel_str = "rel_strlen_str.parquet";
+		const auto abs_num = dir(rel_num);
+		const auto abs_str = dir(rel_str);
+		Run(coordinator, "COPY (SELECT (10000 + i)::VARCHAR AS s, encode((10000 + i)::VARCHAR) AS b FROM range(4096) "
+		                 "r(i)) TO '" +
+		                     abs_num + "' (ROW_GROUP_SIZE 2048)");
+		Run(coordinator, "COPY (SELECT 'v' || i AS s, encode('v' || i) AS b FROM range(4096) r(i)) TO '" + abs_str +
+		                     "' (ROW_GROUP_SIZE 2048)");
+		const auto rel_path_num = std::filesystem::relative(abs_num).string();
+		const auto rel_path_str = std::filesystem::relative(abs_str).string();
+		cluster.Compare("SELECT sum(strlen(s)), sum(octet_length(b)) FROM '" + rel_path_num + "'");
+		cluster.Compare("SELECT sum(strlen(s)), sum(octet_length(b)) FROM '" + rel_path_str + "'");
 	}
 }

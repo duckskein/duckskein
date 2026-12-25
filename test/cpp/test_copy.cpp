@@ -504,3 +504,32 @@ TEST_CASE("The key of an encrypted COPY stays on the Coordinator (DSK-WRITE-019)
 	Run(fixture.cluster.Coordinator(), load);
 	REQUIRE(GetText(fixture.cluster.Coordinator(), "SELECT count(*) FROM loaded") == std::to_string(ROW_COUNT));
 }
+
+TEST_CASE("A distributed COPY joining a Coordinator table prepares its directory before Workers start (DSK-WRITE-016)",
+          "[copy]") {
+	CopyFixture fixture;
+	auto &coordinator = fixture.cluster.Coordinator();
+	Run(coordinator, "CREATE TABLE local_filter AS SELECT i % 5 AS p FROM range(5) r(i)");
+
+	SECTION("OVERWRITE preserves all newly written Worker files") {
+		const auto old_file = fixture.directory.Path("target/old.parquet");
+		std::filesystem::create_directories(fixture.Target());
+		Run(coordinator, "COPY (SELECT 1 AS i, 1 AS p, 'old' AS s) TO '" + old_file + "'");
+		const auto copy = fixture.CopyTo("PER_THREAD_OUTPUT, OVERWRITE",
+		                                 "SELECT source.i, source.p, source.s FROM source JOIN local_filter USING (p)");
+		REQUIRE(fixture.WorkersWrite(copy));
+		for (int round = 0; round < 5; round++) {
+			fixture.cluster.RunDistributed(copy);
+			REQUIRE(!std::filesystem::exists(old_file));
+			fixture.CheckTarget();
+		}
+	}
+	SECTION("Failed COPY into a new directory with trailing slash cleans up the directory") {
+		const auto target_slash = fixture.directory.Path("new_trailing") + "/";
+		const auto copy = "COPY (SELECT source.i, source.p, CASE WHEN source.i = 500 THEN error('boom') ELSE source.s "
+		                  "END AS s FROM source JOIN local_filter USING (p)) TO '" +
+		                  target_slash + "' (FORMAT parquet, PER_THREAD_OUTPUT)";
+		REQUIRE_THAT(fixture.cluster.FailDistributed(copy), Catch::Matchers::Contains("boom"));
+		REQUIRE(!std::filesystem::exists(fixture.directory.Path("new_trailing")));
+	}
+}

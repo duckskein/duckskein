@@ -21,11 +21,25 @@ WorkerServer::WorkerServer(DatabaseInstance &db_p, const Endpoint &endpoint, idx
 }
 
 WorkerServer::~WorkerServer() {
-	listener.Stop();
-	accept_thread.join();
+	Stop();
+}
+
+void WorkerServer::Stop() {
+	std::lock_guard<std::mutex> stop_guard(stop_lock);
+	if (stopped) {
+		return;
+	}
 	{
 		std::lock_guard<std::mutex> guard(lock);
 		stopping = true;
+	}
+	query_ended.notify_all();
+	listener.Stop();
+	if (accept_thread.joinable()) {
+		accept_thread.join();
+	}
+	{
+		std::lock_guard<std::mutex> guard(lock);
 		for (auto &connection : connections) {
 			if (connection.waiting) {
 				connection.waiting->Close();
@@ -44,6 +58,13 @@ WorkerServer::~WorkerServer() {
 			connection.thread.join();
 		}
 	}
+	connections.clear();
+	stopped = true;
+}
+
+bool WorkerServer::IsStopping() const {
+	std::lock_guard<std::mutex> guard(lock);
+	return draining > 0 || stopping;
 }
 
 void WorkerServer::Drain(ClientContext &context, uint32_t wait_ms) {
@@ -52,7 +73,7 @@ void WorkerServer::Drain(ClientContext &context, uint32_t wait_ms) {
 	std::unique_lock<std::mutex> guard(lock);
 	draining++;
 	try {
-		while (!queries.empty() && std::chrono::steady_clock::now() < end) {
+		while (!stopping && !queries.empty() && std::chrono::steady_clock::now() < end) {
 			query_ended.wait_until(guard, MinValue(end, std::chrono::steady_clock::now() + CHECK_INTERVAL));
 			context.BlockingInterruptCheck();
 		}

@@ -5,6 +5,7 @@
 #include "duckdb/common/serializer/binary_serializer.hpp"
 #include "duckdb/common/serializer/memory_stream.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
+#include "duckdb/storage/buffer_manager.hpp"
 #include "duckdb/storage/storage_info.hpp"
 #include "duckskein/exchange/chunk_codec.hpp"
 #include "duckskein/exchange/exchange_input.hpp"
@@ -908,6 +909,9 @@ TEST_CASE("Rows wait for each other, but neither the first nor large ones (DSK-E
 		SECTION("with an array of structs") {
 			columns = "i, array_value(" + StringUtil::Repeat("{'a': i, 'b': [i], 'c': 'c'}, ", 60) + "NULL)";
 		}
+		SECTION("with a list of wide arrays") {
+			columns = "i, [array_value(" + StringUtil::Repeat("i::FLOAT, ", 511) + "0::FLOAT)]";
+		}
 		const auto chunk = Chunk(connection, "SELECT " + columns + " FROM range(2048) t(i)");
 		const auto types = chunk->GetTypes();
 		RowBatch batch(allocator, types);
@@ -920,6 +924,18 @@ TEST_CASE("Rows wait for each other, but neither the first nor large ones (DSK-E
 		batch.Flush(measure);
 		REQUIRE(rows == Dump(*chunk));
 		REQUIRE(largest <= MAX_BATCH_BYTES);
+	}
+	SECTION("large list batch releases oversized buffer so later rows still batch") {
+		const auto big = Chunk(connection, "SELECT range(200000)::BIGINT[] AS l");
+		const auto small = Chunk(connection, "SELECT [1::BIGINT] AS l");
+		const auto types = big->GetTypes();
+		RowBatch batch(allocator, types);
+		batch.Append(*big, all, big->size(), send);
+		for (idx_t i = 0; i < 1000; i++) {
+			batch.Append(*small, all, small->size(), send);
+		}
+		batch.Flush(send);
+		REQUIRE(batches.size() < 20);
 	}
 	SECTION("no rows") {
 		const auto chunk = Chunk(connection, "SELECT 1");
@@ -1000,4 +1016,21 @@ TEST_CASE("Participants only accept messages about their exchanges", "[exchange]
 		}
 		RequireError([&]() { QueryExchanges exchanges(*db.instance, 1, 3, invalid, 1, ""); }, "UNEXPECTED_MESSAGE");
 	}
+}
+
+TEST_CASE("SpoolWriter releases its block buffer on Finish", "[exchange]") {
+	DuckDB db(nullptr);
+	TestDirectory dir;
+	auto &fs = FileSystem::GetFileSystem(*db.instance);
+	auto &allocator = BufferAllocator::Get(*db.instance);
+	auto &buffer_manager = BufferManager::GetBufferManager(*db.instance);
+	const auto before = buffer_manager.GetUsedMemory();
+	MemoryStream msg;
+	const string payload(2 * 1024 * 1024, 'a');
+	msg.WriteData(const_data_ptr_cast(payload.data()), payload.size());
+	SpoolWriter writer(fs, allocator, dir.Path("spool_release.bin"));
+	writer.Append(msg);
+	REQUIRE(buffer_manager.GetUsedMemory() >= before + 2 * 1024 * 1024);
+	writer.Finish();
+	REQUIRE(buffer_manager.GetUsedMemory() <= before + 64 * 1024);
 }

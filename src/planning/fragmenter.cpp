@@ -1110,6 +1110,8 @@ Fragment Fragmenter::PlaceCopy(PhysicalCopyToFile &copy) {
 		changes.Set(copy.file_path, local_fs.MakePathAbsolute(copy.file_path, ClientData::Get(context).file_opener));
 	}
 	auto &result = physical_plan.Make<DistributedCopy>(copy);
+	plan.copy_directory = copy.file_path;
+	plan.copy_overwrite_mode = copy.overwrite_mode;
 	if (!copy.filename_pattern.HasUUID()) {
 		FilenamePattern unique_names;
 		unique_names.SetFilenamePattern("data_{uuid}");

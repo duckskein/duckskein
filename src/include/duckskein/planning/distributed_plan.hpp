@@ -1,5 +1,6 @@
 #pragma once
 
+#include "duckdb/common/enums/copy_overwrite_mode.hpp"
 #include "duckdb/common/optional_idx.hpp"
 #include "duckdb/common/string.hpp"
 #include "duckdb/common/vector.hpp"
@@ -73,6 +74,9 @@ struct DistributedPlan {
 	vector<Stage> stages;
 	vector<Exchange> exchanges;
 	vector<RuntimeFilter> filters;
+	// Non-empty when the statement is a distributed COPY whose target directory must be prepared before Workers start.
+	string copy_directory;
+	CopyOverwriteMode copy_overwrite_mode = CopyOverwriteMode::COPY_ERROR_ON_CONFLICT;
 
 	idx_t Coordinator() const {
 		return workers.size();
