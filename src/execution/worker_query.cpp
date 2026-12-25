@@ -52,8 +52,6 @@ private:
 };
 
 constexpr idx_t MAX_HALO_SLICE_BATCH_BYTES = 16ULL * 1024ULL * 1024ULL;
-constexpr idx_t MAX_HALO_TOTAL_CHUNKS = 65536;
-constexpr idx_t MAX_HALO_TOTAL_BYTES = 2ULL * 1024ULL * 1024ULL * 1024ULL;
 
 idx_t SumHaloChunkBytes(const vector<string> &chunks) {
 	idx_t total = 0;
@@ -167,7 +165,8 @@ void ThrowIfFailed(const RESULT &result) {
 	}
 }
 
-// Sends the rows in their order. Only this thread sends, so it may wait for the consumer.
+// Sends the rows in their order to all consumers (the single consumer for GATHER, or every Worker for BROADCAST).
+// Only this thread sends, so it may wait for the consumer(s).
 void SendInOrder(ClientContext &context, unique_ptr<QueryResult> result, const vector<LogicalType> &types,
                  ExchangeOutput &output) {
 	QueryResultStream<ChunkFormat> stream(std::move(result));
@@ -176,7 +175,7 @@ void SendInOrder(ClientContext &context, unique_ptr<QueryResult> result, const v
 		while (!output.CanSend(InterruptState(signal))) {
 			signal->Await();
 		}
-		output.Send(0, rows);
+		output.SendToAll(rows);
 	};
 	RowBatch batch(BufferAllocator::Get(context), types);
 	while (!output.IsClosed()) {
@@ -343,8 +342,7 @@ void WorkerQuery::HandleCoordinatorMessage(MessageType type, AllocatedData paylo
 				ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "UNEXPECTED_MESSAGE",
 				                    "duplicate window halo data for stage");
 			}
-			if (frame_chunks > MAX_HALO_TOTAL_CHUNKS - entry.received_chunks ||
-			    frame_bytes > max_bytes - entry.received_bytes) {
+			if (ExceedsHaloQuota(entry.received_chunks, frame_chunks, entry.received_bytes, frame_bytes, max_bytes)) {
 				ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "MALFORMED_MESSAGE",
 				                    "accumulated window halo data exceeds limit");
 			}
@@ -725,12 +723,14 @@ PhysicalOperator &WorkerQuery::RestorePlan(ClientContext &context, const StageTa
 	const auto &expected_types = exchange.window_patch.enabled  ? exchange.window_patch.stage_types
 	                             : exchange.window_halo.enabled ? exchange.window_halo.input_types
 	                                                            : exchange.types;
-	const bool types_match = exchange.kind == ExchangeKind::REPARTITION && !exchange.ordered
-	                             ? root->types.size() >= expected_types.size() &&
-	                                   std::equal(expected_types.begin(), expected_types.end(), root->types.begin()) &&
-	                                   std::all_of(exchange.hash_columns.begin(), exchange.hash_columns.end(),
-	                                               [&](idx_t col) { return col < root->types.size(); })
-	                             : root->types == expected_types;
+	const bool types_match =
+	    exchange.kind == ExchangeKind::REPARTITION
+	        ? std::all_of(exchange.hash_columns.begin(), exchange.hash_columns.end(),
+	                      [&](idx_t col) { return col < root->types.size(); }) &&
+	              (exchange.ordered ? root->types == expected_types
+	                                : root->types.size() >= expected_types.size() &&
+	                                      std::equal(expected_types.begin(), expected_types.end(), root->types.begin()))
+	        : root->types == expected_types;
 	if (!types_match) {
 		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "MALFORMED_MESSAGE",
 		                    "restored stage root types do not match exchange descriptor");

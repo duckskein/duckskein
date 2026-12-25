@@ -41,18 +41,13 @@ constexpr idx_t MAX_RANGE_SAMPLE_COUNT = 4096;
 constexpr idx_t MAX_RANGE_SPLITTER_COUNT = 65536;
 constexpr idx_t MAX_RANGE_PAYLOAD_BYTES = 16ULL * 1024ULL * 1024ULL;
 constexpr idx_t MAX_HALO_REQUEST_COUNT = 65536;
-constexpr idx_t MAX_HALO_SLICE_BYTES = 64ULL * 1024ULL * 1024ULL;
 
-void CheckBoundedStrings(const vector<string> &items, idx_t max_count, idx_t max_bytes, const char *label,
-                         bool reject_empty = false) {
+void CheckBoundedStrings(const vector<string> &items, idx_t max_count, idx_t max_bytes, const char *label) {
 	if (items.size() > max_count) {
 		throw SerializationException("too many %s", label);
 	}
 	idx_t total_bytes = 0;
 	for (const auto &item : items) {
-		if (reject_empty && item.empty()) {
-			throw SerializationException("empty %s entry", label);
-		}
 		if (item.size() > max_bytes - total_bytes) {
 			throw SerializationException("%s exceed maximum byte size", label);
 		}
@@ -172,8 +167,7 @@ WindowHaloSliceMessage WindowHaloSliceMessage::Deserialize(Deserializer &deseria
 	deserializer.ReadProperty(102, "is_leading", result.is_leading);
 	deserializer.ReadProperty(103, "chunks", result.chunks);
 	deserializer.ReadPropertyWithDefault(104, "has_more", result.has_more);
-	CheckBoundedStrings(result.chunks, MAX_HALO_FRAME_CHUNKS, MAX_HALO_SLICE_BYTES, "window halo slice chunks",
-	                    /*reject_empty=*/true);
+	ValidateHaloFrameChunks(result.chunks, {}, "slice");
 	if (result.has_more && result.chunks.empty()) {
 		throw SerializationException("empty continuation window halo slice frame");
 	}

@@ -68,6 +68,22 @@ TEST_CASE("Distributed Class A whole-table aggregate windows (DSK-OPT-030)", "[w
 	    "SELECT a, round(sum(i / total_i), 10) FROM (SELECT a, i, sum(i) OVER ()::DOUBLE AS total_i FROM fact) "
 	    "GROUP BY a",
 	});
+
+	SECTION("Class A preserves insertion order across multi-file Parquet") {
+		Run(connection, "SET preserve_insertion_order = true");
+		const string lim_sql = "SELECT i, sum(i) OVER () FROM fact LIMIT 10";
+		const auto lim_plan = Rows(*fixture.cluster.RunDistributed("EXPLAIN (FORMAT json) " + lim_sql))[0];
+		INFO(lim_plan);
+		REQUIRE_FALSE(StringUtil::Contains(lim_plan, "STREAMING_LIMIT"));
+		fixture.cluster.Compare(lim_sql, /*ordered=*/true);
+		fixture.cluster.Compare("SELECT i, sum(i) OVER () FROM fact", /*ordered=*/true);
+		fixture.cluster.Compare("SELECT i, sum(i) OVER (), ntile(4) OVER () FROM fact", /*ordered=*/true);
+		// Also verify ordered scalar BROADCAST works with spooled exchanges.
+		const auto spool = fixture.directory.Path("class_a_spool");
+		Run(connection, "SET duckskein_exchange_spool_uri = '" + spool + "'");
+		fixture.cluster.Compare(lim_sql, /*ordered=*/true);
+		REQUIRE(std::filesystem::is_empty(spool));
+	}
 }
 
 TEST_CASE("Distributed Class B unpartitioned prefix, ranking, and running-aggregate windows (DSK-OPT-030)",
@@ -224,13 +240,51 @@ TEST_CASE("Distributed Class B unpartitioned prefix, ranking, and running-aggreg
 			                /*ordered=*/true);
 		}
 
-		// Small-width DECIMAL(15, 2) running AVG stays distributed and matches DuckDB.
+		// Small-width DECIMAL(15, 2) running AVG and SUM, plus BIGINT running SUM stay distributed and match DuckDB.
 		const string dec15_avg =
 		    "SELECT i, round(avg(d) OVER (ORDER BY i ROWS UNBOUNDED PRECEDING), 6) FROM fact ORDER BY i";
 		const auto dec15_plan = Rows(*fixture.cluster.RunDistributed("EXPLAIN (FORMAT json) " + dec15_avg))[0];
 		REQUIRE(StringUtil::Contains(dec15_plan, "RANGE"));
 		REQUIRE_FALSE(StringUtil::Contains(CoordinatorPlanPrefix(dec15_plan), "WINDOW"));
 		fixture.cluster.Compare(dec15_avg, /*ordered=*/true);
+
+		const string int64_dec15_sum = "SELECT i, sum(i) OVER (ORDER BY i ROWS UNBOUNDED PRECEDING), "
+		                               "sum(d) OVER (ORDER BY i ROWS UNBOUNDED PRECEDING) FROM fact ORDER BY i";
+		const auto sum_plan = Rows(*fixture.cluster.RunDistributed("EXPLAIN (FORMAT json) " + int64_dec15_sum))[0];
+		REQUIRE(StringUtil::Contains(sum_plan, "RANGE"));
+		REQUIRE_FALSE(StringUtil::Contains(CoordinatorPlanPrefix(sum_plan), "WINDOW"));
+		fixture.cluster.Compare(int64_dec15_sum, /*ordered=*/true);
+
+		// Opposite-sign DECIMAL(38, 0) and HUGEINT running SUM / AVG must NOT throw spurious local partial overflow
+		// when earlier Workers keep the true global running sum in range.
+		{
+			TestCluster cluster(2, 2);
+			TestDirectory dir;
+			auto &conn = cluster.Coordinator();
+			Run(conn, "COPY (SELECT r::BIGINT AS k, "
+			          "CASE WHEN r = 0 THEN 80000000000000000000000000000000000000::DECIMAL(38,0) "
+			          "ELSE 0::DECIMAL(38,0) END AS vd, "
+			          "CASE WHEN r = 0 THEN 100000000000000000000000000000000000000::HUGEINT "
+			          "ELSE 0::HUGEINT END AS vh "
+			          "FROM range(0, 1000) t(r)) TO '" +
+			              dir.Path("c0.parquet") + "'");
+			Run(conn, "COPY (SELECT r::BIGINT AS k, "
+			          "CASE WHEN r >= 1998 THEN -60000000000000000000000000000000000000::DECIMAL(38,0) "
+			          "ELSE 0::DECIMAL(38,0) END AS vd, "
+			          "CASE WHEN r >= 1998 THEN -100000000000000000000000000000000000000::HUGEINT "
+			          "ELSE 0::HUGEINT END AS vh "
+			          "FROM range(1000, 2000) t(r)) TO '" +
+			              dir.Path("c1.parquet") + "'");
+			Run(conn, "CREATE VIEW cancel_128 AS FROM '" + dir.Path("c*.parquet") + "'");
+			cluster.Compare("SELECT k, sum(vd) OVER (ORDER BY k ROWS UNBOUNDED PRECEDING) FROM cancel_128 ORDER BY k",
+			                /*ordered=*/true);
+			cluster.Compare("SELECT k, sum(vd) OVER (ORDER BY k) FROM cancel_128 ORDER BY k", /*ordered=*/true);
+			cluster.Compare("SELECT k, sum(vh) OVER (ORDER BY k ROWS UNBOUNDED PRECEDING) FROM cancel_128 ORDER BY k",
+			                /*ordered=*/true);
+			cluster.Compare("SELECT k, sum(vh) OVER (ORDER BY k) FROM cancel_128 ORDER BY k", /*ordered=*/true);
+			cluster.Compare("SELECT k, avg(vh) OVER (ORDER BY k ROWS UNBOUNDED PRECEDING) FROM cancel_128 ORDER BY k",
+			                /*ordered=*/true);
+		}
 
 		// Volatile argument or FILTER in running AVG must fall back cleanly instead of duplicating random().
 		const auto vol_arg =
@@ -527,6 +581,18 @@ TEST_CASE("Distributed Class C sliding and neighbor unpartitioned windows (DSK-O
 		// NTILE(0) fails identically to DuckDB.
 		REQUIRE_THAT(fixture.cluster.FailDistributed("SELECT i, ntile(0) OVER (ORDER BY i) FROM fact WHERE i < 10"),
 		             Contains("greater than zero"));
+
+		// Volatile window arguments and FILTER expressions in Class C must fall back cleanly to Coordinator
+		// instead of re-evaluating random() independently per Worker on shared halo rows.
+		const string vol_fv = "SELECT count(DISTINCT fv) FROM ("
+		                      "  SELECT first_value(random()) OVER (ORDER BY i ROWS BETWEEN UNBOUNDED PRECEDING "
+		                      "  AND UNBOUNDED FOLLOWING) AS fv FROM fact)";
+		REQUIRE(Rows(*fixture.cluster.RunDistributed(vol_fv)) == vector<string> {"1"});
+		const string vol_c_filter = "SELECT count(DISTINCT s) FROM ("
+		                            "  SELECT sum(1) FILTER (WHERE random() < 0.5) OVER ("
+		                            "    ORDER BY i ROWS BETWEEN 10000 PRECEDING AND 10000 FOLLOWING) AS s "
+		                            "  FROM fact WHERE i < 5000)";
+		REQUIRE(Rows(*fixture.cluster.RunDistributed(vol_c_filter)) == vector<string> {"1"});
 	}
 
 	SECTION("Multi-bucket wide-row Class C windows release halo append pins under tight memory_limit") {
@@ -782,8 +848,18 @@ TEST_CASE("WindowPatch and WindowHalo helpers validate specs, handle overflows, 
 			REQUIRE_FALSE(IsSupportedWindowMinMaxType(LogicalType::POINTER));
 			REQUIRE_FALSE(IsSupportedWindowMinMaxType(LogicalType::INVALID));
 			REQUIRE_FALSE(IsSupportedWindowMinMaxType(LogicalType::SQLNULL));
+			REQUIRE_FALSE(IsSupportedWindowMinMaxType(LogicalType(LogicalTypeId::DECIMAL)));
 			REQUIRE_FALSE(IsSupportedWindowMinMaxType(LogicalType::VARCHAR_COLLATION("nocase")));
 			REQUIRE_FALSE(IsSupportedWindowMinMaxType(LogicalType::LIST(LogicalType::INTEGER)));
+
+			// Parameterless DECIMAL (PhysicalType::INVALID) is rejected by WindowPatchSpec::Validate.
+			const LogicalType bare_decimal(LogicalTypeId::DECIMAL);
+			WindowPatchSpec bare_dec_spec {true, {bare_decimal}, 0, {{WindowPatchKind::RUNNING_MIN, 0, 0, 0}}};
+			REQUIRE_THROWS_AS(bare_dec_spec.Validate({bare_decimal}), SerializationException);
+			WindowPatchSpec bare_stage_spec {
+			    true, {LogicalType::BIGINT, bare_decimal}, 1, {{WindowPatchKind::PASSTHROUGH, 0, 0, 0}}};
+			REQUIRE_THROWS_AS(bare_stage_spec.Validate({LogicalType::BIGINT, LogicalType::BIGINT}),
+			                  SerializationException);
 		}
 
 		// Vectorized PatchRunningMinMaxVector across scalar types, monotonic fast path, NaN, and generic INTERVAL.
@@ -938,6 +1014,15 @@ TEST_CASE("WindowPatch and WindowHalo helpers validate specs, handle overflows, 
 		REQUIRE_THROWS_AS(hspec.Validate(valid_halo_types), SerializationException);
 		hspec.global_last_rows = 0;
 		REQUIRE_NOTHROW(hspec.Validate(valid_halo_types));
+		// Parameterless DECIMAL (PhysicalType::INVALID) is rejected by WindowHaloSpec::Validate.
+		{
+			const LogicalType bare_decimal(LogicalTypeId::DECIMAL);
+			WindowHaloSpec bare_hspec;
+			bare_hspec.enabled = true;
+			bare_hspec.input_types = {bare_decimal};
+			REQUIRE_THROWS_AS(bare_hspec.Validate({bare_decimal, LogicalType::BOOLEAN, LogicalType::BIGINT}),
+			                  SerializationException);
+		}
 
 		// Trailing bytes, OOB column refs, type mismatches, and disallowed expression classes are rejected.
 		const auto expr_bytes = EncodeWindowExpression(*conn.context, BoundReferenceExpression(LogicalType::BIGINT, 0));
@@ -1047,5 +1132,22 @@ TEST_CASE("WindowPatch and WindowHalo helpers validate specs, handle overflows, 
 			REQUIRE(assembled_rows[r][1] == Value::BOOLEAN(expected_local[r]));
 			REQUIRE(assembled_rows[r][2] == Value::BIGINT(static_cast<int64_t>(r)));
 		}
+
+		// ValidateHaloFrameChunks, ShouldFlushHaloBatch, and ExceedsHaloQuota boundary checks.
+		REQUIRE_NOTHROW(ValidateHaloFrameChunks({"1234567890"}, {}, "test", /*max_multi=*/8, /*max_single=*/16));
+		REQUIRE_THROWS_AS(
+		    ValidateHaloFrameChunks({"12345678901234567"}, {}, "test", /*max_multi=*/8, /*max_single=*/16),
+		    SerializationException);
+		REQUIRE_THROWS_AS(ValidateHaloFrameChunks({"12345"}, {"6789"}, "test", /*max_multi=*/8, /*max_single=*/16),
+		                  SerializationException);
+		REQUIRE_FALSE(ShouldFlushHaloBatch(0, 0, 100, 16));
+		REQUIRE(ShouldFlushHaloBatch(1, 1, 100, 16));
+		REQUIRE(ShouldFlushHaloBatch(1, 100, 1, 16));
+		REQUIRE(ShouldFlushHaloBatch(1, 10, NumericLimits<idx_t>::Maximum(), 16));
+		REQUIRE_FALSE(ExceedsHaloQuota(0, 1, 100, 0, 100));
+		REQUIRE(ExceedsHaloQuota(0, 1, 100, 1, 100));
+		REQUIRE(ExceedsHaloQuota(0, 1, 200, 1, 100));
+		REQUIRE(ExceedsHaloQuota(0, 1, 200, 0, 100));
+		REQUIRE(ExceedsHaloQuota(MAX_HALO_TOTAL_CHUNKS, 1, 0, 0, 100));
 	}
 }

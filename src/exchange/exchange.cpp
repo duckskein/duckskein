@@ -74,6 +74,14 @@ Exchange Exchange::Deserialize(Deserializer &deserializer) {
 	                        [&](Deserializer &object) { result.window_patch = WindowPatchSpec::Deserialize(object); });
 	deserializer.ReadObject(114, "window_halo",
 	                        [&](Deserializer &object) { result.window_halo = WindowHaloSpec::Deserialize(object); });
+	if (!result.hash_columns.empty() && result.kind != ExchangeKind::REPARTITION) {
+		throw SerializationException("hash columns require a REPARTITION exchange");
+	}
+	for (const auto &type : result.types) {
+		if (type.InternalType() == PhysicalType::INVALID) {
+			throw SerializationException("invalid physical type in exchange");
+		}
+	}
 	if (result.window_patch.enabled && result.window_halo.enabled) {
 		throw SerializationException("an exchange cannot enable both window patch and window halo");
 	}

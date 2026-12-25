@@ -161,9 +161,17 @@ void Fuzz(const string &name, const string &valid, const std::function<void(cons
 
 template <class MESSAGE>
 void FuzzMessage(const string &name, const MESSAGE &message, optional_ptr<DatabaseInstance> db = nullptr) {
+	// Verify empty 0-byte payloads fail cleanly without allocating uninitialized bytes.
+	{
+		AllocatedData empty;
+		REQUIRE_THROWS_WITH(DecodeMessage<MESSAGE>(empty, db), Catch::Matchers::Contains("MALFORMED_MESSAGE"));
+	}
 	Fuzz(name, ToString(*EncodeMessage(message)), [&](const string &bytes) {
-		auto payload = Allocator::DefaultAllocator().Allocate(MaxValue<idx_t>(bytes.size(), 1));
-		memcpy(payload.get(), bytes.data(), bytes.size());
+		AllocatedData payload;
+		if (!bytes.empty()) {
+			payload = Allocator::DefaultAllocator().Allocate(bytes.size());
+			memcpy(payload.get(), bytes.data(), bytes.size());
+		}
 		DecodeMessage<MESSAGE>(payload, db);
 	});
 }
@@ -355,6 +363,44 @@ TEST_CASE("Damaged messages about a query are errors (DSK-IR-009)", "[fuzz]") {
 		huge_delivery.delivery.trailing_chunks = {string(33 * 1024 * 1024, 'y')};
 		require_bad_message(huge_delivery);
 	}
+	{
+		WindowHaloSliceMessage huge_slice;
+		huge_slice.chunks = {string(33 * 1024 * 1024, 'x'), string(33 * 1024 * 1024, 'y')};
+		require_bad_message(huge_slice);
+	}
+	// A legitimate single-chunk wide boundary row (> 64 MiB compressed, <= MAX_HALO_TOTAL_BYTES) round-trips cleanly
+	// across WindowHaloInfoMessage, WindowHaloSliceMessage, and WindowHaloDataMessage.
+	{
+		const auto require_roundtrip = [](auto &&msg) {
+			const auto stream = EncodeMessage(msg);
+			auto payload = Allocator::DefaultAllocator().Allocate(stream->GetPosition());
+			memcpy(payload.get(), stream->GetData(), stream->GetPosition());
+			using MsgT = typename std::decay<decltype(msg)>::type;
+			return DecodeMessage<MsgT>(payload);
+		};
+		constexpr idx_t WIDE_SINGLE_CHUNK = 65ULL * 1024ULL * 1024ULL;
+		{
+			WindowHaloInfoMessage wide_info;
+			wide_info.info.head_chunks = {string(WIDE_SINGLE_CHUNK, 'w')};
+			const auto decoded = require_roundtrip(wide_info);
+			REQUIRE(decoded.info.head_chunks.size() == 1);
+			REQUIRE(decoded.info.head_chunks[0].size() == WIDE_SINGLE_CHUNK);
+		}
+		{
+			WindowHaloSliceMessage wide_slice;
+			wide_slice.chunks = {string(WIDE_SINGLE_CHUNK, 's')};
+			const auto decoded = require_roundtrip(wide_slice);
+			REQUIRE(decoded.chunks.size() == 1);
+			REQUIRE(decoded.chunks[0].size() == WIDE_SINGLE_CHUNK);
+		}
+		{
+			WindowHaloDataMessage wide_data;
+			wide_data.delivery.trailing_chunks = {string(WIDE_SINGLE_CHUNK, 'd')};
+			const auto decoded = require_roundtrip(wide_data);
+			REQUIRE(decoded.delivery.trailing_chunks.size() == 1);
+			REQUIRE(decoded.delivery.trailing_chunks[0].size() == WIDE_SINGLE_CHUNK);
+		}
+	}
 	// Empty chunk strings and empty has_more=true continuation frames are rejected.
 	require_bad_message(WindowHaloSliceMessage {0, 0, true, {""}, /*has_more=*/false});
 	require_bad_message(WindowHaloSliceMessage {0, 0, true, {}, /*has_more=*/true});
@@ -401,6 +447,80 @@ TEST_CASE("Damaged messages about a query are errors (DSK-IR-009)", "[fuzz]") {
 		bad_halo_kind.exchanges[0].window_halo.enabled = true;
 		bad_halo_kind.exchanges[0].window_halo.input_types = {LogicalType::BIGINT};
 		require_bad_message(bad_halo_kind);
+	}
+	// Non-REPARTITION exchanges with non-empty hash_columns are rejected during Exchange::Deserialize.
+	for (const auto kind :
+	     {ExchangeKind::GATHER, ExchangeKind::BROADCAST, ExchangeKind::MATERIALIZED, ExchangeKind::RANGE}) {
+		for (const auto col : {idx_t(0), idx_t(999999)}) {
+			auto bad_hash = MakeStartMessage(connection);
+			bad_hash.exchanges[1].kind = kind;
+			bad_hash.exchanges[1].hash_columns = {col};
+			require_bad_message(bad_hash);
+		}
+	}
+	// Hand-serialized parameterless LogicalTypeId::DECIMAL (field 100 only, omitting field 101 type_info) is rejected
+	// with MALFORMED_MESSAGE (never InternalException) in both Exchange::types and WindowPatchSpec RUNNING_MIN.
+	{
+		const auto write_bare_decimal_list = [](Serializer &serializer, field_id_t field_id, const char *name) {
+			serializer.WriteList(field_id, name, 1, [](Serializer::List &list, idx_t) {
+				list.WriteObject(
+				    [](Serializer &obj) { obj.WriteProperty<LogicalTypeId>(100, "id", LogicalTypeId::DECIMAL); });
+			});
+		};
+		const auto make_bare_decimal_start = [&](bool with_window_patch) {
+			MemoryStream stream;
+			BinarySerializer serializer(stream);
+			serializer.Begin();
+			serializer.WriteProperty(100, "build_id", LocalBuildId());
+			serializer.WriteProperty(101, "query_id", string("bare_dec"));
+			serializer.WriteProperty<idx_t>(102, "position", 0);
+			serializer.WriteProperty(103, "workers", vector<string> {"127.0.0.1:1000"});
+			serializer.WriteList(104, "settings", 0, [](Serializer::List &, idx_t) {});
+			serializer.WriteProperty<int64_t>(105, "transaction_start", 0);
+			serializer.WriteProperty<idx_t>(106, "exchange_credit_bytes", 1 << 20);
+			serializer.WriteProperty(107, "spool_directory", string());
+			serializer.WriteProperty(108, "tasks", vector<StageTask>());
+			serializer.WriteList(109, "exchanges", 1, [&](Serializer::List &list, idx_t) {
+				list.WriteObject([&](Serializer &ex) {
+					ex.WriteProperty<uint32_t>(100, "id", 0);
+					ex.WriteProperty<uint8_t>(
+					    101, "kind",
+					    static_cast<uint8_t>(with_window_patch ? ExchangeKind::MATERIALIZED : ExchangeKind::GATHER));
+					ex.WriteProperty(102, "hash_columns", vector<idx_t>());
+					ex.WriteProperty(103, "ordered", false);
+					ex.WriteProperty(104, "spooled", false);
+					write_bare_decimal_list(ex, 105, "types");
+					ex.WriteProperty(106, "producers", vector<idx_t> {0});
+					ex.WriteProperty(107, "consumers", vector<idx_t> {with_window_patch ? idx_t(0) : idx_t(1)});
+					ex.WriteProperty<uint8_t>(108, "null_keys", static_cast<uint8_t>(NullKeys::TOGETHER));
+					ex.WriteProperty(109, "range_keys", vector<RangeOrderKey>());
+					ex.WriteProperty(110, "preserve_peers", false);
+					ex.WriteProperty(111, "fixed_order", false);
+					ex.WriteProperty(112, "reader_counts", with_window_patch ? vector<idx_t> {1} : vector<idx_t>());
+					ex.WriteObject(113, "window_patch", [&](Serializer &wp) {
+						wp.WriteProperty(100, "enabled", with_window_patch);
+						if (with_window_patch) {
+							write_bare_decimal_list(wp, 101, "stage_types");
+							wp.WriteProperty<idx_t>(102, "input_column_count", 0);
+							wp.WriteProperty(103, "ops",
+							                 vector<WindowPatchOp> {{WindowPatchKind::RUNNING_MIN, 0, 0, 0}});
+						}
+					});
+					ex.WriteObject(114, "window_halo", [](Serializer &wh) { wh.WriteProperty(100, "enabled", false); });
+				});
+			});
+			serializer.WriteProperty(110, "filters", vector<RuntimeFilter>());
+			serializer.WriteProperty(111, "new_directory", string());
+			serializer.End();
+			auto payload = Allocator::DefaultAllocator().Allocate(stream.GetPosition());
+			memcpy(payload.get(), stream.GetData(), stream.GetPosition());
+			return payload;
+		};
+		for (const bool with_patch : {false, true}) {
+			const auto payload = make_bare_decimal_start(with_patch);
+			REQUIRE_THROWS_WITH(DecodeMessage<StartQueryMessage>(payload),
+			                    Catch::Matchers::Contains("MALFORMED_MESSAGE"));
+		}
 	}
 
 	// Direct deserialization rejections for invalid enum values in RangeOrderKey, WindowPatchOp, WindowHaloSpec,

@@ -588,6 +588,41 @@ TEST_CASE("Worker rejects malformed or duplicate range and window control messag
 		client.Send(MessageType::START_QUERY, start);
 		REQUIRE(client.WaitFor(MessageType::QUERY_FAILED));
 	}
+	{
+		// Ordered REPARTITION with out-of-range hash_columns must also fail cleanly in RestorePlan.
+		auto start = MakeProtocolStart(coord, endpoint, "q_ordered_repart_bad_hash_col");
+		Exchange rep;
+		rep.id = 5;
+		rep.kind = ExchangeKind::REPARTITION;
+		rep.ordered = true;
+		rep.hash_columns = {2};
+		rep.types = {LogicalType::BIGINT};
+		rep.producers = {0};
+		rep.consumers = {0};
+		start.exchanges.push_back(std::move(rep));
+		start.tasks.push_back({5, EncodeSimplePlan(coord, "SELECT 1::BIGINT")});
+		ProtocolClient client(endpoint);
+		client.Send(MessageType::START_QUERY, start);
+		REQUIRE(client.WaitFor(MessageType::QUERY_FAILED));
+	}
+	// Crafted GATHER / BROADCAST with hash_columns = {999999} or {0} is rejected without OOB read.
+	for (const auto kind : {ExchangeKind::GATHER, ExchangeKind::BROADCAST}) {
+		for (const auto col : {idx_t(0), idx_t(999999)}) {
+			auto start = MakeProtocolStart(coord, endpoint, "q_non_repart_hash_col");
+			Exchange bad;
+			bad.id = 5;
+			bad.kind = kind;
+			bad.hash_columns = {col};
+			bad.types = {LogicalType::BIGINT};
+			bad.producers = {0};
+			bad.consumers = {1};
+			start.exchanges.push_back(std::move(bad));
+			start.tasks.push_back({5, EncodeSimplePlan(coord, "SELECT 1::BIGINT")});
+			ProtocolClient client(endpoint);
+			client.Send(MessageType::START_QUERY, start);
+			REQUIRE(client.WaitFor(MessageType::QUERY_FAILED));
+		}
+	}
 
 	// ExchangeSource type mismatch against exchange descriptor fails cleanly in WorkerExchangeProvider::Open.
 	{
@@ -715,6 +750,57 @@ TEST_CASE("Worker rejects malformed or duplicate range and window control messag
 		Run(tight_coord, "SET duckskein_execution = 'off'");
 		REQUIRE(GetText(tight_coord,
 		                "SELECT count(*) FROM (SELECT repeat('z', 16000) AS s FROM range(1200) ORDER BY s)") == "1200");
+		client.Send(MessageType::STOP_QUERY, StopQueryMessage());
+		REQUIRE(client.WaitFor(MessageType::QUERY_STOPPED));
+	}
+
+	// Dynamic SET memory_limit reduction mid-stream must NOT underflow Worker's WINDOW_HALO_DATA byte cap.
+	{
+		DuckDB helper_db(nullptr);
+		Connection helper_conn(helper_db);
+		// 500-row chunk with 5 KiB VARCHAR per row (~2.5 MiB wire bytes with compressed=false); 10 copies => 5000 rows
+		// (~25 MiB wire bytes) spanning multiple ColumnDataSegments so completed segments spill to temp_directory.
+		auto wide_batch = Run(helper_conn, "SELECT repeat('a', 5000) AS s FROM range(500)")->Fetch();
+		const auto enc_wide = ChunkCodec::Encode(0, *wide_batch, /*compressed=*/false, Allocator::DefaultAllocator());
+		const string wide_chunk(const_char_ptr_cast(enc_wide[0]->GetData()), enc_wide[0]->GetPosition());
+		REQUIRE(wide_chunk.size() >= 2ULL * 1024ULL * 1024ULL);
+
+		TestCluster mem_cluster(1, 1);
+		TestDirectory mem_spill_dir;
+		auto &mem_coord = mem_cluster.Coordinator();
+		const auto mem_ep = mem_cluster.Endpoint(0);
+		Run(mem_coord, "SET temp_directory = '" + mem_spill_dir.Path("worker_spill") + "'");
+		Run(mem_coord, "SET memory_limit = '96MB'");
+
+		auto start = MakeProtocolStart(mem_coord, mem_ep, "q_whd_mem_lower");
+		start.exchanges[3].types = {LogicalType::VARCHAR, LogicalType::BOOLEAN, LogicalType::BIGINT};
+		start.exchanges[3].window_halo.input_types = {LogicalType::VARCHAR};
+		start.exchanges[3].window_halo.range_order_expr =
+		    EncodeWindowExpression(*mem_coord.context, BoundReferenceExpression(LogicalType::VARCHAR, 0));
+		start.tasks.push_back({4, EncodeSimplePlan(mem_coord, "SELECT 1::BIGINT")});
+
+		ProtocolClient client(mem_ep);
+		client.Send(MessageType::START_QUERY, start);
+		REQUIRE(client.WaitFor(MessageType::QUERY_READY));
+		client.SendEmpty(MessageType::RUN_QUERY);
+		REQUIRE(client.WaitFor(MessageType::WINDOW_HALO_INFO));
+
+		// Stream 10 frames (~25 MiB > lowered 16 MiB cap), then finish stage 4 as a deterministic FIFO barrier.
+		for (idx_t f = 0; f < 10; f++) {
+			WindowHaloDelivery frame;
+			frame.leading_chunks = {wide_chunk};
+			client.Send(MessageType::WINDOW_HALO_DATA, WindowHaloDataMessage {3, std::move(frame), /*has_more=*/true});
+		}
+		client.Send(MessageType::WINDOW_HALO_DATA, WindowHaloDataMessage {4, {}, /*has_more=*/false});
+		REQUIRE(client.WaitFor(MessageType::STAGE_FINISHED));
+
+		// Dynamically lower memory_limit below already-received bytes (16 MiB < ~25 MiB), then send final frame.
+		Run(mem_coord, "SET memory_limit = '16MB'");
+		WindowHaloDelivery final_frame;
+		final_frame.leading_chunks = {wide_chunk};
+		client.Send(MessageType::WINDOW_HALO_DATA,
+		            WindowHaloDataMessage {3, std::move(final_frame), /*has_more=*/false});
+		REQUIRE(client.WaitFor(MessageType::QUERY_FAILED));
 		client.Send(MessageType::STOP_QUERY, StopQueryMessage());
 		REQUIRE(client.WaitFor(MessageType::QUERY_STOPPED));
 	}
@@ -1211,5 +1297,193 @@ TEST_CASE("Coordinator rejects unexpected or duplicate range and window messages
 		}
 		auto res = cluster.RunDistributed(range_halo_sql);
 		REQUIRE_FALSE(Rows(*res).empty());
+	}
+
+	// Dynamic SET memory_limit reduction mid-stream must NOT underflow Coordinator's HandleWindowHaloInfo cumulative
+	// byte cap.
+	{
+		TestCluster mem_cluster(1, 1);
+		TestDirectory mem_dir;
+		TestDirectory mem_spill_dir;
+		auto &mem_coord = mem_cluster.Coordinator();
+		Run(mem_coord, "SET temp_directory = '" + mem_spill_dir.Path("coord_spill") + "'");
+		for (idx_t f = 0; f < 4; f++) {
+			Run(mem_coord,
+			    StringUtil::Format(
+			        "COPY (SELECT (range + %llu * 100)::BIGINT AS i, 'x'::VARCHAR AS s FROM range(100)) TO '%s'", f,
+			        mem_dir.Path(StringUtil::Format("m_%llu.parquet", f))));
+		}
+		Run(mem_coord, "CREATE VIEW mv AS FROM '" + mem_dir.Path("m_*.parquet") + "'");
+
+		// Precompute 500-row ~2.5 MiB wire chunks (compressed=false) in a separate DuckDB instance (so mem_cluster's
+		// BufferManager stays clean) for both possible column orders (BIGINT,VARCHAR) / (VARCHAR,BIGINT).
+		DuckDB helper_db(nullptr);
+		Connection helper_conn(helper_db);
+		auto wide_bv = Run(helper_conn, "SELECT r::BIGINT, repeat('a', 5000) FROM range(500) t(r)")->Fetch();
+		const auto enc_bv = ChunkCodec::Encode(0, *wide_bv, /*compressed=*/false, Allocator::DefaultAllocator());
+		const string wide_chunk_bv(const_char_ptr_cast(enc_bv[0]->GetData()), enc_bv[0]->GetPosition());
+		auto wide_vb = Run(helper_conn, "SELECT repeat('a', 5000), r::BIGINT FROM range(500) t(r)")->Fetch();
+		const auto enc_vb = ChunkCodec::Encode(0, *wide_vb, /*compressed=*/false, Allocator::DefaultAllocator());
+		const string wide_chunk_vb(const_char_ptr_cast(enc_vb[0]->GetData()), enc_vb[0]->GetPosition());
+		REQUIRE(wide_chunk_bv.size() >= 2ULL * 1024ULL * 1024ULL);
+
+		TcpListener mem_fake_worker(Endpoint::Parse("127.0.0.1:0"), TransportSettings());
+		const string mem_fake_ep = mem_fake_worker.BoundEndpoint().ToString();
+		std::mutex mem_handler_lock;
+		std::function<void(TcpStream &, const StartQueryMessage &)> mem_on_run;
+		std::atomic<bool> mem_stop {false};
+
+		auto mem_fut = std::async(std::launch::async, [&]() {
+			vector<unique_ptr<TcpStream>> kept_joins;
+			while (!mem_stop) {
+				unique_ptr<TcpStream> stream;
+				try {
+					stream = mem_fake_worker.Accept();
+				} catch (const std::exception &) {
+					break;
+				}
+				if (!stream || mem_stop) {
+					break;
+				}
+				Frame first;
+				try {
+					if (!stream->ReadFrame(Allocator::DefaultAllocator(), first, Link::DEFAULT_TIMEOUT_MS)) {
+						continue;
+					}
+				} catch (const std::exception &) {
+					continue;
+				}
+				const auto type = static_cast<MessageType>(first.type);
+				if (type == MessageType::HELLO) {
+					HelloReply reply;
+					reply.build_id = LocalBuildId();
+					WriteMessage(*stream, MessageType::HELLO_REPLY, reply);
+				} else if (type == MessageType::JOIN_QUERY) {
+					kept_joins.push_back(std::move(stream));
+				} else if (type == MessageType::START_QUERY) {
+					auto start = DecodeMessage<StartQueryMessage>(first.payload);
+					stream->WriteFrame(static_cast<uint16_t>(MessageType::QUERY_READY), nullptr, 0,
+					                   Link::DEFAULT_TIMEOUT_MS);
+					Frame run_frame;
+					if (!stream->ReadFrame(Allocator::DefaultAllocator(), run_frame, Link::DEFAULT_TIMEOUT_MS)) {
+						continue;
+					}
+					std::function<void(TcpStream &, const StartQueryMessage &)> fn;
+					{
+						std::lock_guard<std::mutex> guard(mem_handler_lock);
+						fn = mem_on_run;
+					}
+					try {
+						if (fn) {
+							fn(*stream, start);
+						}
+						Frame drain;
+						while (stream->ReadFrame(Allocator::DefaultAllocator(), drain, Link::DEFAULT_TIMEOUT_MS)) {
+							if (static_cast<MessageType>(drain.type) == MessageType::STOP_QUERY) {
+								stream->WriteFrame(static_cast<uint16_t>(MessageType::QUERY_STOPPED), nullptr, 0,
+								                   Link::DEFAULT_TIMEOUT_MS);
+								break;
+							}
+						}
+					} catch (const std::exception &) {
+					}
+					kept_joins.clear();
+				}
+			}
+		});
+		struct MemServerGuard {
+			std::atomic<bool> &stop;
+			TcpListener &listener;
+			std::future<void> &fut;
+			~MemServerGuard() {
+				stop = true;
+				listener.Stop();
+				if (fut.valid()) {
+					fut.get();
+				}
+			}
+		} mem_guard {mem_stop, mem_fake_worker, mem_fut};
+
+		Run(mem_coord, "CALL duckskein_add_worker('test', '" + mem_fake_ep + "')");
+
+		// Two independent subqueries run concurrently: subquery A (row halo with rows_preceding = 6000) and subquery B
+		// (range halo on ORDER BY i DESC). Sending subquery B's WINDOW_HALO_INFO right after subquery A's frames on
+		// the same TCP link guarantees FIFO completion before lowering memory_limit below accumulated_bytes.
+		Run(mem_coord, "SET memory_limit = '96MB'");
+		const string info_sql =
+		    "SELECT "
+		    "(SELECT count(l) FROM (SELECT i, s, lag(s, 6000) OVER (ORDER BY i ASC) AS l FROM mv)), "
+		    "(SELECT count(r) FROM (SELECT i, s, sum(i) OVER (ORDER BY i DESC RANGE BETWEEN 5 PRECEDING AND 5 "
+		    "FOLLOWING) AS r FROM mv))";
+		{
+			std::lock_guard<std::mutex> guard(mem_handler_lock);
+			mem_on_run = [&](TcpStream &s, const StartQueryMessage &m) {
+				uint32_t row_halo_id = 0;
+				uint32_t range_halo_id = 0;
+				vector<uint32_t> range_ids;
+				string row_wide_chunk = wide_chunk_bv;
+				for (const auto &e : m.exchanges) {
+					if (e.kind == ExchangeKind::RANGE) {
+						range_ids.push_back(e.id);
+					} else if (e.window_halo.enabled && !e.window_halo.has_range_halo) {
+						row_halo_id = e.id;
+						if (!e.window_halo.input_types.empty() &&
+						    e.window_halo.input_types[0] == LogicalType::VARCHAR) {
+							row_wide_chunk = wide_chunk_vb;
+						}
+					} else if (e.window_halo.enabled && e.window_halo.has_range_halo) {
+						range_halo_id = e.id;
+					}
+				}
+				auto peer = mem_fake_worker.Accept();
+				Frame join_frame;
+				peer->ReadFrame(Allocator::DefaultAllocator(), join_frame, Link::DEFAULT_TIMEOUT_MS);
+				for (const auto rid : range_ids) {
+					MemoryStream end_payload;
+					end_payload.Write<uint32_t>(rid);
+					peer->WriteFrame(static_cast<uint16_t>(MessageType::EXCHANGE_END), end_payload.GetData(),
+					                 end_payload.GetPosition(), Link::DEFAULT_TIMEOUT_MS);
+					WriteMessage(s, MessageType::RANGE_SAMPLE, RangeSampleMessage {rid, 0, {}});
+				}
+				// Stream 10 frames (~25 MiB, 5000 rows <= 6000) spanning multiple spillable ColumnDataSegments.
+				for (idx_t f = 0; f < 10; f++) {
+					WindowHaloInfoData frame;
+					frame.tail_chunks = {row_wide_chunk};
+					WriteMessage(s, MessageType::WINDOW_HALO_INFO,
+					             WindowHaloInfoMessage {row_halo_id, std::move(frame), /*has_more=*/true});
+				}
+				// Trigger Coordinator reply on range halo (FIFO barrier proving all 10 frames were processed).
+				WindowHaloInfoData range_info;
+				range_info.row_count = 100;
+				range_info.has_non_null = true;
+				range_info.first_sort_key = string(1, '\x00');
+				range_info.last_sort_key = string(1, '\xff');
+				WriteMessage(s, MessageType::WINDOW_HALO_INFO,
+				             WindowHaloInfoMessage {range_halo_id, std::move(range_info), /*has_more=*/false});
+				Frame reply;
+				while (s.ReadFrame(Allocator::DefaultAllocator(), reply, Link::DEFAULT_TIMEOUT_MS)) {
+					if (static_cast<MessageType>(reply.type) == MessageType::WINDOW_HALO_REQUEST) {
+						break;
+					}
+				}
+				// Lower Coordinator memory_limit below accumulated_bytes (~25 MiB > 16 MiB) and send final frame.
+				Connection lower_conn(mem_cluster.Instance(0));
+				Run(lower_conn, "SET memory_limit = '16MB'");
+				WindowHaloInfoData final_frame;
+				final_frame.row_count = 5500;
+				final_frame.tail_chunks = {row_wide_chunk};
+				WriteMessage(s, MessageType::WINDOW_HALO_INFO,
+				             WindowHaloInfoMessage {row_halo_id, std::move(final_frame), /*has_more=*/false});
+				Frame stop_frame;
+				while (s.ReadFrame(Allocator::DefaultAllocator(), stop_frame, Link::DEFAULT_TIMEOUT_MS)) {
+					if (static_cast<MessageType>(stop_frame.type) == MessageType::STOP_QUERY) {
+						s.WriteFrame(static_cast<uint16_t>(MessageType::QUERY_STOPPED), nullptr, 0,
+						             Link::DEFAULT_TIMEOUT_MS);
+						break;
+					}
+				}
+			};
+		}
+		REQUIRE_THAT(mem_cluster.FailDistributed(info_sql), Contains("accumulated window halo info exceeds limit"));
 	}
 }

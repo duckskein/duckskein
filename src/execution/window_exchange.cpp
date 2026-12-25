@@ -33,7 +33,6 @@ namespace duckskein {
 namespace {
 
 constexpr idx_t MAX_HALO_ROWS = 100000;
-constexpr idx_t MAX_HALO_CHUNK_BYTES = 64ULL * 1024ULL * 1024ULL;
 constexpr idx_t MAX_HALO_CHUNK_SPLIT_BYTES = 16ULL * 1024ULL * 1024ULL;
 constexpr idx_t MAX_HALO_EXPRS = 256;
 constexpr idx_t MAX_PATCH_OPS = 1024;
@@ -626,6 +625,9 @@ bool IsSupportedWindowSumType(const LogicalType &type) {
 }
 
 bool IsSupportedWindowMinMaxType(const LogicalType &type) {
+	if (type.InternalType() == PhysicalType::INVALID) {
+		return false;
+	}
 	switch (type.id()) {
 	case LogicalTypeId::BOOLEAN:
 	case LogicalTypeId::TINYINT:
@@ -685,6 +687,16 @@ WindowPatchOp WindowPatchOp::Deserialize(Deserializer &deserializer) {
 void WindowPatchSpec::Validate(const vector<LogicalType> &exchange_types) const {
 	if (!enabled) {
 		return;
+	}
+	for (const auto &type : exchange_types) {
+		if (type.InternalType() == PhysicalType::INVALID) {
+			throw SerializationException("invalid physical type in window patch specification");
+		}
+	}
+	for (const auto &type : stage_types) {
+		if (type.InternalType() == PhysicalType::INVALID) {
+			throw SerializationException("invalid physical type in window patch specification");
+		}
 	}
 	if (ops.size() > MAX_PATCH_OPS || input_column_count > exchange_types.size() ||
 	    ops.size() != exchange_types.size() - input_column_count || input_column_count > stage_types.size()) {
@@ -1224,6 +1236,11 @@ void WindowHaloSpec::Validate(const vector<LogicalType> &exchange_types) const {
 	if (!enabled) {
 		return;
 	}
+	for (const auto &type : input_types) {
+		if (type.InternalType() == PhysicalType::INVALID) {
+			throw SerializationException("invalid physical type in window halo specification");
+		}
+	}
 	if (exchange_types.size() != input_types.size() + 2 || exchange_types[input_types.size()] != LogicalType::BOOLEAN ||
 	    exchange_types[input_types.size() + 1] != LogicalType::BIGINT) {
 		throw SerializationException("invalid window halo output types");
@@ -1307,34 +1324,27 @@ WindowHaloSpec WindowHaloSpec::Deserialize(Deserializer &deserializer) {
 	return result;
 }
 
-namespace {
-
-void CheckHaloChunkBytes(const vector<string> &first, const vector<string> &second, const char *label) {
+void ValidateHaloFrameChunks(const vector<string> &first, const vector<string> &second, const char *label,
+                             idx_t max_multi_chunk_bytes, idx_t max_single_chunk_bytes) {
 	if (first.size() > MAX_HALO_FRAME_CHUNKS || second.size() > MAX_HALO_FRAME_CHUNKS - first.size()) {
 		throw SerializationException("too many window halo %s chunks", label);
 	}
+	// A single wide boundary row cannot be split further by ChunkCodec::Encode, so a 1-chunk frame is allowed up to
+	// `max_single_chunk_bytes` while receivers still enforce memory_limit; multi-chunk frames obey the batch cap.
+	const idx_t max_bytes = (first.size() + second.size() == 1) ? max_single_chunk_bytes : max_multi_chunk_bytes;
 	idx_t total_bytes = 0;
-	for (const auto &c : first) {
-		if (c.empty()) {
-			throw SerializationException("empty window halo %s chunk", label);
+	for (const auto *chunks : {&first, &second}) {
+		for (const auto &c : *chunks) {
+			if (c.empty()) {
+				throw SerializationException("empty window halo %s chunk", label);
+			}
+			if (c.size() > max_bytes - total_bytes) {
+				throw SerializationException("window halo %s payload exceeds limit", label);
+			}
+			total_bytes += c.size();
 		}
-		if (c.size() > MAX_HALO_CHUNK_BYTES - total_bytes) {
-			throw SerializationException("window halo %s payload exceeds limit", label);
-		}
-		total_bytes += c.size();
-	}
-	for (const auto &c : second) {
-		if (c.empty()) {
-			throw SerializationException("empty window halo %s chunk", label);
-		}
-		if (c.size() > MAX_HALO_CHUNK_BYTES - total_bytes) {
-			throw SerializationException("window halo %s payload exceeds limit", label);
-		}
-		total_bytes += c.size();
 	}
 }
-
-} // namespace
 
 void WindowHaloInfoData::Serialize(Serializer &serializer) const {
 	serializer.WriteProperty(100, "row_count", row_count);
@@ -1361,7 +1371,7 @@ WindowHaloInfoData WindowHaloInfoData::Deserialize(Deserializer &deserializer) {
 	deserializer.ReadProperty(107, "need_leading_sort_key", result.need_leading_sort_key);
 	deserializer.ReadProperty(108, "has_need_trailing", result.has_need_trailing);
 	deserializer.ReadProperty(109, "need_trailing_sort_key", result.need_trailing_sort_key);
-	CheckHaloChunkBytes(result.head_chunks, result.tail_chunks, "info");
+	ValidateHaloFrameChunks(result.head_chunks, result.tail_chunks, "info");
 	return result;
 }
 
@@ -1394,7 +1404,7 @@ WindowHaloDelivery WindowHaloDelivery::Deserialize(Deserializer &deserializer) {
 	WindowHaloDelivery result;
 	deserializer.ReadProperty(100, "leading_chunks", result.leading_chunks);
 	deserializer.ReadProperty(101, "trailing_chunks", result.trailing_chunks);
-	CheckHaloChunkBytes(result.leading_chunks, result.trailing_chunks, "delivery");
+	ValidateHaloFrameChunks(result.leading_chunks, result.trailing_chunks, "delivery");
 	return result;
 }
 

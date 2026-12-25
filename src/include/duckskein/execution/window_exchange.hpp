@@ -92,13 +92,30 @@ unique_ptr<ColumnDataCollection> ApplyWindowPatch(const ColumnDataCollection &in
 //===--------------------------------------------------------------------===//
 
 constexpr idx_t MAX_HALO_FRAME_CHUNKS = 16384;
+constexpr idx_t MAX_HALO_FRAME_BYTES = 64ULL * 1024ULL * 1024ULL;
+constexpr idx_t MAX_HALO_TOTAL_CHUNKS = 65536;
+constexpr idx_t MAX_HALO_TOTAL_BYTES = 2ULL * 1024ULL * 1024ULL * 1024ULL;
 
 // Flushes a multi-frame halo batch before appending the next chunk whenever either the per-frame chunk cap or byte
-// cap would be exceeded (guaranteeing every has_more=true frame is non-empty and within wire decoder limits).
+// cap would be exceeded (guaranteeing every has_more=true frame is non-empty and wide single chunks travel alone).
 inline bool ShouldFlushHaloBatch(idx_t batch_chunks, idx_t batch_bytes, idx_t next_chunk_bytes, idx_t max_batch_bytes) {
 	return batch_chunks >= MAX_HALO_FRAME_CHUNKS ||
-	       (batch_bytes > 0 && batch_bytes + next_chunk_bytes > max_batch_bytes);
+	       (batch_bytes > 0 &&
+	        (next_chunk_bytes > max_batch_bytes || batch_bytes > max_batch_bytes - next_chunk_bytes));
 }
+
+// Checks cumulative halo chunk and byte quotas without unsigned subtraction underflow when `max_bytes` is lowered.
+inline bool ExceedsHaloQuota(idx_t current_chunks, idx_t add_chunks, idx_t current_bytes, idx_t add_bytes,
+                             idx_t max_bytes) {
+	return add_chunks > MAX_HALO_TOTAL_CHUNKS - current_chunks || current_bytes > max_bytes ||
+	       add_bytes > max_bytes - current_bytes;
+}
+
+// Validates per-frame halo chunk counts, non-emptiness, and byte limits (a single unsplittable wide-row chunk may be
+// up to `max_single_chunk_bytes`; multi-chunk batches remain bounded by `max_multi_chunk_bytes`).
+void ValidateHaloFrameChunks(const vector<string> &first, const vector<string> &second, const char *label,
+                             idx_t max_multi_chunk_bytes = MAX_HALO_FRAME_BYTES,
+                             idx_t max_single_chunk_bytes = MAX_HALO_TOTAL_BYTES);
 
 struct WindowHaloSpec {
 	bool enabled = false;

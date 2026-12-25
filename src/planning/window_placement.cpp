@@ -185,7 +185,11 @@ bool IsClassBExpr(ClientContext &context, const BoundWindowExpression &wexpr) {
 			return wexpr.GetReturnType() == LogicalType::BIGINT;
 		}
 		if (name == "sum" || name == "sum_no_overflow") {
-			return IsSupportedWindowSumType(wexpr.GetReturnType());
+			// INT128 inputs (HUGEINT and DECIMAL(w > 18, s)) can overflow a Worker's local running sum even when
+			// opposite-sign rows on earlier Workers keep the true global running sum in range.
+			return wexpr.GetChildren().size() == 1 &&
+			       wexpr.GetChildren()[0]->GetReturnType().InternalType() != PhysicalType::INT128 &&
+			       IsSupportedWindowSumType(wexpr.GetReturnType());
 		}
 		if (name == "min" || name == "max") {
 			return IsSupportedWindowMinMaxType(wexpr.GetReturnType());
@@ -199,10 +203,9 @@ bool IsClassBExpr(ClientContext &context, const BoundWindowExpression &wexpr) {
 				return false;
 			}
 			const auto &arg_type = wexpr.GetChildren()[0]->GetReturnType();
-			// DuckDB's SUM(DECIMAL) checks DECIMAL(38) overflow at 10^38 whereas AVG(DECIMAL) accumulates up to
-			// INT128_MAX (~1.7e38); only INT128-backed DECIMAL (width > 18) can reach 10^38 within int64 row counts.
-			if (!arg_type.IsNumeric() ||
-			    (arg_type.id() == LogicalTypeId::DECIMAL && arg_type.InternalType() == PhysicalType::INT128)) {
+			// INT128 inputs (HUGEINT and DECIMAL(w > 18, s)) can overflow local SUM(arg) even when AVG(arg) succeeds
+			// or opposite-sign rows on earlier Workers keep the running total in range.
+			if (!arg_type.IsNumeric() || arg_type.InternalType() == PhysicalType::INT128) {
 				return false;
 			}
 			const auto sum_fn = TryGetBuiltinAggregateFunction(context, "sum", {arg_type});
@@ -269,8 +272,10 @@ bool IsConstantRangeBoundary(const BoundWindowExpression &wexpr, bool is_start) 
 ClassifiedWindowExpr ClassifyClassCExpr(ClientContext &context, const BoundWindowExpression &wexpr,
                                         const vector<LogicalType> &input_types) {
 	ClassifiedWindowExpr out;
+	// Reject volatile window functions, arguments, ORDER BY keys, FILTERs, or frame bounds so shared halo rows are
+	// never re-evaluated independently across Workers.
 	if (!wexpr.Partitions().empty() || wexpr.OrderBy().empty() || !wexpr.ArgOrders().empty() || wexpr.IgnoreNulls() ||
-	    HasVolatileOrderBy(wexpr)) {
+	    wexpr.IsVolatile()) {
 		return out;
 	}
 	const auto type = wexpr.GetExpressionType();
@@ -645,7 +650,12 @@ Fragment Fragmenter::PlaceClassAWindow(const vector<unique_ptr<Expression>> &sel
 	    physical_plan.Make<PhysicalProjection>(std::move(agg_result_types), std::move(split.results), idx_t(1));
 	global_proj.children.push_back(global_agg);
 	gathered.root = global_proj;
-	auto broadcast = CutStage(gathered, ExchangeKind::BROADCAST);
+	// Preserve INSERTION_ORDER on the 1-row scalar BROADCAST when `keep_order` is true so PhysicalCrossProduct keeps
+	// PreserveInsertionOrder(context, cross) == true instead of reporting NO_ORDER from its right child.
+	Exchange broadcast_exchange;
+	broadcast_exchange.kind = ExchangeKind::BROADCAST;
+	broadcast_exchange.ordered = keep_order;
+	auto broadcast = CutStage(gathered, std::move(broadcast_exchange));
 
 	// Local CrossProduct on every Worker: left = E_data, right = 1-row global scalar.
 	auto left_data = CreateMaterializedSource(data_exchange, Distribution::PARTITIONED, child.hash_columns,

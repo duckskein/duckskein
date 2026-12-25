@@ -28,8 +28,6 @@ namespace duckskein {
 namespace {
 
 constexpr idx_t MAX_HALO_BATCH_BYTES = 16ULL * 1024ULL * 1024ULL;
-constexpr idx_t MAX_HALO_TOTAL_CHUNKS = 65536;
-constexpr idx_t MAX_HALO_TOTAL_BYTES = 2ULL * 1024ULL * 1024ULL * 1024ULL;
 
 idx_t MaxHaloAccumulatedBytes(DatabaseInstance &db) {
 	return MinValue<idx_t>(BufferManager::GetBufferManager(db).GetMaxMemory(), MAX_HALO_TOTAL_BYTES);
@@ -541,8 +539,7 @@ void CoordinatorQuery::HandleWindowHaloInfo(idx_t worker, WindowHaloInfoMessage 
 			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "UNEXPECTED_MESSAGE",
 			                    "duplicate window halo info from participant");
 		}
-		if (frame_chunks > MAX_HALO_TOTAL_CHUNKS - state.accumulated_chunks ||
-		    frame_bytes > max_bytes - state.accumulated_bytes) {
+		if (ExceedsHaloQuota(state.accumulated_chunks, frame_chunks, state.accumulated_bytes, frame_bytes, max_bytes)) {
 			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "MALFORMED_MESSAGE",
 			                    "accumulated window halo info exceeds limit");
 		}
@@ -643,8 +640,7 @@ void CoordinatorQuery::HandleWindowHaloSlice(idx_t worker, WindowHaloSliceMessag
 			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "UNEXPECTED_MESSAGE",
 			                    "unexpected or duplicate window halo slice");
 		}
-		if (frame_chunks > MAX_HALO_TOTAL_CHUNKS - state.accumulated_chunks ||
-		    frame_bytes > max_bytes - state.accumulated_bytes) {
+		if (ExceedsHaloQuota(state.accumulated_chunks, frame_chunks, state.accumulated_bytes, frame_bytes, max_bytes)) {
 			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "MALFORMED_MESSAGE",
 			                    "accumulated window halo slices exceed limit");
 		}

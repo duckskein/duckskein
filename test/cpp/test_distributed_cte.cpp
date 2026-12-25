@@ -118,10 +118,12 @@ TEST_CASE("Distributed materialized CTEs stay on Workers (DSK-OPT-028, DSK-EXCHA
 		    "  UNION ALL "
 		    "  SELECT r.k + 1, r.depth + 1 FROM r JOIN base ON r.k = base.k WHERE r.depth < 2"
 		    ") SELECT * FROM r",
-		    // Coordinator stage feeding a distributed MATERIALIZED CTE consumed by both a nested Coordinator
-		    // stage and the main Coordinator plan (exercises Coordinator-stage owner promotion).
+		    // Coordinator stage feeding a distributed MATERIALIZED CTE consumed by both a nested Coordinator-only
+		    // stage (POSITIONAL JOIN broadcast to Workers) and the main Coordinator plan (exercises Coordinator-stage
+		    // owner promotion in Fragmenter::AddCoordinatorStages).
 		    "WITH t AS MATERIALIZED (SELECT fact.i, fact.a FROM fact LEFT JOIN local_t ON fact.a = local_t.k), "
-		    "c AS MATERIALIZED (SELECT t.a, count(*) AS cnt FROM t JOIN local_t l ON t.a = l.k GROUP BY t.a) "
+		    "c AS (SELECT g.a FROM (SELECT a, count(*) AS cnt FROM t GROUP BY a) g "
+		    "      POSITIONAL JOIN (SELECT k FROM local_t LIMIT 5) ls) "
 		    "SELECT (SELECT count(*) FROM fact f JOIN c ON f.a = c.a) AS c1, (SELECT count(*) FROM t) AS c2",
 		});
 
@@ -287,6 +289,20 @@ TEST_CASE("Runtime filters never push into multi-consumer materialized CTEs (DSK
 	                                  "SELECT count(*) FROM (SELECT s1.k FROM shared s1 JOIN shared s2 USING (k)) j "
 	                                  "JOIN (FROM sel WHERE v + 1 = 4) f USING (k)";
 	tables.Cluster().Compare(unfiltered_diamond);
+
+	// Unfiltered diamond CTE on the BUILD side of a join exercises the memo cache hit in
+	// RuntimeFilterPlanner::ReducesRows.
+	tables.Create("small_build", 2000, "i AS k, i % 100 AS v");
+	Run(tables.Cluster().Coordinator(), "SET preserve_insertion_order = false");
+	const string build_diamond_union =
+	    "WITH d AS MATERIALIZED (SELECT k, v FROM small_build) "
+	    "SELECT count(*) FROM sel p JOIN (SELECT k FROM d UNION ALL SELECT k FROM d) b USING (k)";
+	tables.Cluster().Compare(build_diamond_union);
+	const string build_diamond_join =
+	    "WITH d AS MATERIALIZED (SELECT k, v FROM small_build) "
+	    "SELECT count(*) FROM sel p JOIN (SELECT d1.k FROM d d1 JOIN d d2 USING (k)) b USING (k)";
+	tables.Cluster().Compare(build_diamond_join);
+	Run(tables.Cluster().Coordinator(), "SET preserve_insertion_order = true");
 
 	// Disable delim_join_as_cte to verify LOGICAL_DELIM_GET handling in ClusterJoinOrderSearch.
 	Run(tables.Cluster().Coordinator(), "SET delim_join_as_cte = false");
@@ -464,6 +480,20 @@ TEST_CASE("MaterializedExchange handles async readers, failures, and immediate r
 		repart.window_halo.enabled = true;
 		REQUIRE_THROWS_WITH(QueryExchanges(*db.instance, 0, 2, {repart}, 1024 * 1024, ""),
 		                    Contains("UNEXPECTED_MESSAGE"));
+
+		// Non-REPARTITION exchanges with non-empty hash_columns are rejected by QueryExchanges.
+		for (const auto kind : {ExchangeKind::GATHER, ExchangeKind::BROADCAST}) {
+			for (const auto col : {idx_t(0), idx_t(999999)}) {
+				Exchange bad_hash;
+				bad_hash.kind = kind;
+				bad_hash.hash_columns = {col};
+				bad_hash.types = {LogicalType::BIGINT};
+				bad_hash.producers = {0};
+				bad_hash.consumers = {1};
+				REQUIRE_THROWS_WITH(QueryExchanges(*db.instance, 0, 2, {bad_hash}, 1024 * 1024, ""),
+				                    Contains("MALFORMED_MESSAGE"));
+			}
+		}
 
 		// Invalid MATERIALIZED with both window_patch and window_halo or invalid specs.
 		Exchange bad_mat_win;
