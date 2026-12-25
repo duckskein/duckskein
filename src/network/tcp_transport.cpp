@@ -575,5 +575,9 @@ void TcpListener::Stop() {
 	(void)written;
 }
 
+void TcpListener::Close() {
+	impl->socket.reset();
+}
+
 } // namespace duckskein
 } // namespace duckdb

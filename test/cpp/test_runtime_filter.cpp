@@ -129,6 +129,22 @@ TEST_CASE("Runtime filters of the same join are merged (DSK-FILTER-012)", "[runt
 		const auto restored = JoinKeyFilter::Deserialize(deserializer);
 		deserializer.End();
 		REQUIRE(ToBytes(*restored) == bytes);
+
+		// A filter whose Bloom table was dropped (word_count == 0) must also round-trip cleanly without nullptr memcpy.
+		auto range_only = MakeFilter(0, 0, 3000000);
+		range_only->Shrink(1);
+		REQUIRE_FALSE(range_only->HasBloomFilter());
+		REQUIRE(range_only->Describe() == "the smallest and the largest key");
+		const auto range_bytes = ToBytes(*range_only);
+		MemoryStream range_stream;
+		range_stream.WriteData(const_data_ptr_cast(range_bytes.data()), range_bytes.size());
+		range_stream.Rewind();
+		BinaryDeserializer range_deserializer(range_stream);
+		range_deserializer.Set<DatabaseInstance &>(*db.instance);
+		range_deserializer.Begin();
+		const auto restored_range = JoinKeyFilter::Deserialize(range_deserializer);
+		range_deserializer.End();
+		REQUIRE(ToBytes(*restored_range) == range_bytes);
 	}
 	SECTION("A size that is no power of two is an error") {
 		DuckDB db(nullptr);

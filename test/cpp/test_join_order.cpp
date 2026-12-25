@@ -1,5 +1,7 @@
 #include "test_cluster.hpp"
 
+#include <algorithm>
+#include <numeric>
 #include <set>
 
 using namespace duckdb;
@@ -184,37 +186,61 @@ TEST_CASE("Workers get no copy of a large side if they can divide it (DSK-OPT-00
 TEST_CASE("Join order search prefers co-located Hive-partitioned joins (DSK-OPT-038)", "[join_order]") {
 	TestTables fixture;
 	auto &coordinator = fixture.Cluster().Coordinator();
-	const auto write_hive = [&](const string &name, const string &select_sql) {
+	const auto write_hive = [&](const string &name, const string &select_sql, const string &part_col = "k") {
 		const auto root = fixture.Directory().Path(name);
-		Run(coordinator, "COPY (" + select_sql + ") TO '" + root + "' (FORMAT PARQUET, PARTITION_BY (k))");
+		Run(coordinator,
+		    "COPY (" + select_sql + ") TO '" + root + "' (FORMAT PARQUET, PARTITION_BY (" + part_col + "))");
 		Run(coordinator, "CREATE VIEW " + name + " AS SELECT * FROM read_parquet('" + root +
 		                     "/**/*.parquet', hive_partitioning = true)");
 	};
-	// `ha` and `hb` are Hive-partitioned on `k` (12 balanced partitions); `d` is unpartitioned on `m`.
-	// Both joins have two equality keys and identical estimated cardinalities (60000 rows, same widths), and `d` is
-	// listed first so DuckDB's default left-deep tie-breaking would pick `(d JOIN ha) JOIN hb` (4 shuffles of 60000)
-	// unless InitLeafPlans normalizes bindings and exposes `ha` and `hb`'s Hive partition candidates.
-	write_hive("ha", "SELECT i, (i % 12)::BIGINT AS k, ((i + 5) % 12)::BIGINT AS m, i AS x, 'a' || i AS sa "
+	// `ha` and `hb` are Hive-partitioned on `k` (12 balanced partitions, 60000 rows each); `d` is unpartitioned with
+	// 45000 rows matching `ha.i < 45000` on `(m, i)`. Extra short VARCHAR columns keep real memory tiny while pushing
+	// estimated table bytes above MaxBroadcastBytes under a 32 MB limit so joins must hash-repartition instead of
+	// broadcasting `d`. Without InitLeafPlans exposing Hive placements, `(d JOIN ha) JOIN hb` strictly beats
+	// `(ha JOIN hb) JOIN d` (shuffling smaller `d` first: 45k vs 60k). With InitLeafPlans, `(ha JOIN hb)` is co-located
+	// at 0 shuffle cost and `(ha JOIN hb) JOIN d` wins by > 700k cost units.
+	write_hive("ha", "SELECT i, (i % 12)::BIGINT AS k, ((i + 5) % 12)::BIGINT AS m, i AS x, "
+	                 "'a' || i AS sa, 'p' AS pa, 'q' AS qa FROM range(60000) r(i)");
+	write_hive("hb", "SELECT i, (i % 12)::BIGINT AS k, i AS y, 'b' || i AS sb, 'p' AS pb, 'q' AS qb "
 	                 "FROM range(60000) r(i)");
-	write_hive("hb", "SELECT i, (i % 12)::BIGINT AS k, i AS y, 'b' || i AS sb FROM range(60000) r(i)");
-	fixture.Create("d", 60000, "i, ((i + 5) % 12)::BIGINT AS m, i AS w, 'd' || i AS sd");
-	Run(coordinator, "SET memory_limit = '32MB'");
+	fixture.Create("d", 45000, "i, ((i + 5) % 12)::BIGINT AS m, i AS w, 'd' || i AS sd, 'p' AS pd, 'q' AS qd");
+	Run(coordinator, "SET memory_limit = '38MB'");
 
-	const string query = "SELECT sum(x + y + w), max(sa), max(sb), max(sd) "
+	const string query = "SELECT sum(x + y + w), max(sa), max(sb), max(sd), max(pa), max(pb), max(pd), "
+	                     "max(qa), max(qb), max(qd) "
 	                     "FROM d JOIN ha ON d.m = ha.m AND d.i = ha.i JOIN hb ON ha.k = hb.k AND ha.i = hb.i";
 	fixture.Cluster().Compare(query);
 	const auto rows = fixture.RowsSent(query);
-	// Expected: (ha JOIN hb) has 0 shuffle; then (ha JOIN hb) and d are repartitioned on (m, i) (2x 60000), plus 3.
+	// Expected: (ha JOIN hb) has 0 shuffle; then (ha JOIN hb) (60000) and d (45000) are repartitioned on (m, i), + 3.
 	std::multiset<idx_t> sent(rows.begin(), rows.end());
-	REQUIRE(sent.count(60000) == 2);
-	REQUIRE(sent.size() == 3);
+	REQUIRE(sent == std::multiset<idx_t> {3, 45000, 60000});
 
-	// Composite non-reorderable relation (FULL OUTER JOIN) must not be falsely credited as Hive-partitioned on `k`.
-	const string composite = "SELECT count(*), sum(x + y + w) "
-	                         "FROM (SELECT ha.i, ha.k, ha.x, d.w FROM ha FULL JOIN d ON ha.m = d.m AND ha.i = d.i) j "
-	                         "JOIN hb ON j.k = hb.k AND j.i = hb.i";
+	// Composite non-reorderable relation (FULL OUTER JOIN kept non-simplifiable via COALESCE) must not be falsely
+	// credited as Hive-partitioned on `k`: `hc` is Hive-partitioned on `m` with a selective filter (`z < 30000`), so
+	// `(j JOIN hc)` first moves `j` (60k) into local `hc` and then 30k into local `hb` (2x 60k + 1x 30k), whereas
+	// false Hive credit on `j` would pick `(j JOIN hb)` first (3x 60k, 0x 30k).
+	write_hive("hc",
+	           "SELECT i, ((i + 5) % 12)::BIGINT AS m, i AS z, 'c' || i AS sc, 'p' AS pc, 'q' AS qc "
+	           "FROM range(60000) r(i)",
+	           "m");
+	const string composite =
+	    "SELECT sum(x + y + z), max(sa), max(sb), max(sc), max(pa), max(pb), max(pc), max(qa), max(qb), max(qc) "
+	    "FROM (SELECT coalesce(ha.i, d.i) AS i, coalesce(ha.k, 0) AS k, coalesce(ha.m, d.m) AS m, "
+	    "coalesce(ha.x, 0) AS x, coalesce(ha.sa, d.sd) AS sa, coalesce(ha.pa, d.pd) AS pa, "
+	    "coalesce(ha.qa, d.qd) AS qa FROM ha FULL JOIN d ON ha.m = d.m AND ha.i = d.i) j "
+	    "JOIN hb ON j.k = hb.k AND j.i = hb.i "
+	    "JOIN hc ON j.m = hc.m AND j.x = hc.z "
+	    "WHERE hc.z < 30000";
 	fixture.Cluster().Compare(composite);
+	const auto comp_rows = fixture.RowsSent(composite);
+	// Expected stages: ha(60k), d(45k), hc(30k, filtered), (j JOIN hc)->hb(30k), final(3) — proving `(j JOIN hc)`
+	// ran before `hb` instead of falsely crediting composite `j` as Hive-partitioned on `k`.
+	std::multiset<idx_t> comp_sent(comp_rows.begin(), comp_rows.end());
+	REQUIRE(comp_sent == std::multiset<idx_t> {3, 30000, 30000, 45000, 60000});
 
-	// Joining without referencing the Hive partition column `k` still normalizes cleanly without false co-location.
+	// Joining without referencing the Hive partition column `k`, and joining a LIMIT-sliced subquery over `ha`,
+	// both preserve exact results without false co-location.
 	fixture.Cluster().Compare("SELECT count(*), sum(x + w) FROM ha JOIN d ON ha.m = d.m AND ha.i = d.i");
+	fixture.Cluster().Compare(
+	    "SELECT count(*), sum(x + y) FROM (SELECT i, k, x FROM ha ORDER BY i LIMIT 5000) s JOIN hb USING (k, i)");
 }

@@ -959,4 +959,12 @@ TEST_CASE("A forced stop finishes a draining Worker before returning and rejects
 	REQUIRE(GetText(observer, "CALL duckskein_start_worker('" + endpoint + "')") == endpoint);
 	REQUIRE(draining.EndsWithin(std::chrono::seconds(5)));
 	REQUIRE(draining.WaitForError().empty());
+
+	// Stop() must release the listening socket before returning so the exact endpoint can be rebound immediately even
+	// while the stopped WorkerServer instance is still alive (e.g. held by another draining thread).
+	DuckDB standalone_db(nullptr);
+	WorkerServer first(*standalone_db.instance, Endpoint::Parse("127.0.0.1:0"));
+	const auto bound = first.BoundEndpoint();
+	first.Stop();
+	REQUIRE_NOTHROW(WorkerServer(*standalone_db.instance, bound));
 }

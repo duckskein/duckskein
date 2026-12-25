@@ -5,6 +5,7 @@
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/logical_operator_visitor.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckskein/planning/plan_operators.hpp"
 #include "duckskein/planning/scan_files.hpp"
 
@@ -22,8 +23,10 @@ struct StatementInfo {
 	column_binding_map_t<Column> columns;
 	// Tables, and everything made of rows that only the Coordinator can read.
 	unordered_set<TableIndex> on_coordinator;
-	// Balanced Hive partition key sets available at zero extra cost for each file-reading LogicalGet.
+	// Balanced Hive partition key sets available at zero extra cost for each single-table scan or passthrough view.
 	unordered_map<TableIndex, vector<vector<ColumnBinding>>> partition_keys;
+	// LogicalProjection table indices that strictly pass rows through from a single child without combining relations.
+	unordered_set<TableIndex> passthrough_projections;
 };
 
 // Join keys that must have equal values in the result have the same bit.
@@ -124,9 +127,11 @@ public:
 			result.candidates.emplace_back();
 			result.candidates[0].node = make_uniq<DPJoinNode>(*plan.second);
 		}
-		unordered_map<idx_t, idx_t> relation_table_counts;
+		unordered_map<idx_t, idx_t> non_passthrough_counts;
 		for (const auto &entry : query_graph_manager.relation_manager.relation_mapping) {
-			relation_table_counts[entry.second.index]++;
+			if (!statement.passthrough_projections.count(entry.first)) {
+				non_passthrough_counts[entry.second.index]++;
+			}
 		}
 		for (const auto &entry : query_graph_manager.relation_manager.relation_mapping) {
 			auto &relation = query_graph_manager.set_manager.GetJoinRelation(entry.second);
@@ -135,9 +140,9 @@ public:
 				result.candidates[0].placement.on_coordinator = true;
 				continue;
 			}
-			// Composite relations (e.g. non-reorderable FULL/RIGHT/ASOF joins) do not preserve a child scan's
-			// file partitioning as a single-table leaf placement.
-			if (relation_table_counts[entry.second.index] != 1) {
+			// Composite relations (e.g. non-reorderable FULL/RIGHT/ASOF joins, aggregates, unions) have more than one
+			// non-passthrough table index and do not preserve a child scan's file partitioning as a leaf placement.
+			if (non_passthrough_counts[entry.second.index] != 1) {
 				continue;
 			}
 			const auto part_it = statement.partition_keys.find(entry.first);
@@ -413,32 +418,101 @@ public:
 	}
 
 private:
-	// Returns whether the Coordinator has to read rows for `op`.
-	bool ReadStatement(const LogicalOperator &op) {
+	struct SubtreeInfo {
 		bool on_coordinator = false;
+		vector<vector<ColumnBinding>> partition_keys;
+		vector<TableIndex> tables;
+	};
+
+	static vector<vector<ColumnBinding>> ProjectPartitionKeys(const LogicalProjection &proj,
+	                                                          const vector<vector<ColumnBinding>> &child_keys) {
+		vector<vector<ColumnBinding>> mapped;
+		for (const auto &key_set : child_keys) {
+			vector<ColumnBinding> out;
+			out.reserve(key_set.size());
+			bool all_found = true;
+			for (const auto &binding : key_set) {
+				optional_idx projected_col;
+				for (idx_t i = 0; i < proj.expressions.size(); i++) {
+					if (proj.expressions[i]->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+					    proj.expressions[i]->Cast<BoundColumnRefExpression>().Binding() == binding) {
+						projected_col = i;
+						break;
+					}
+				}
+				if (!projected_col.IsValid()) {
+					all_found = false;
+					break;
+				}
+				out.emplace_back(proj.table_index, ProjectionIndex(projected_col.GetIndex()));
+			}
+			if (all_found && !out.empty()) {
+				mapped.push_back(std::move(out));
+			}
+		}
+		return mapped;
+	}
+
+	// Walks the logical plan bottom-up to collect Coordinator-bound tables, column widths, and single-table Hive
+	// partition placements (propagated through row-wise filters and views/projections).
+	SubtreeInfo ReadStatement(const LogicalOperator &op) {
+		SubtreeInfo info;
+		vector<SubtreeInfo> child_infos;
+		child_infos.reserve(op.children.size());
+		for (const auto &child : op.children) {
+			child_infos.push_back(ReadStatement(*child));
+			info.on_coordinator |= child_infos.back().on_coordinator;
+			info.tables.insert(info.tables.end(), child_infos.back().tables.begin(), child_infos.back().tables.end());
+		}
 		switch (op.type) {
 		case LogicalOperatorType::LOGICAL_GET:
-			on_coordinator = !ReadsFiles(op);
-			if (!on_coordinator) {
+			info.on_coordinator = !ReadsFiles(op);
+			if (!info.on_coordinator) {
 				const auto &get = op.Cast<LogicalGet>();
 				EstimateRowsByFileSize(get);
-				auto parts = FindBalancedLogicalPartitions(context, get, NumericCast<uint32_t>(worker_count));
-				if (!parts.empty()) {
-					statement.partition_keys.emplace(get.table_index, std::move(parts));
+				info.partition_keys = FindBalancedLogicalPartitions(context, get, NumericCast<uint32_t>(worker_count));
+				if (!info.partition_keys.empty()) {
+					statement.partition_keys.emplace(get.table_index, info.partition_keys);
+				}
+				info.tables.push_back(get.table_index);
+			}
+			break;
+		case LogicalOperatorType::LOGICAL_FILTER:
+			if (!child_infos.empty()) {
+				info.partition_keys = std::move(child_infos[0].partition_keys);
+			}
+			break;
+		case LogicalOperatorType::LOGICAL_PROJECTION:
+			if (child_infos.size() == 1) {
+				const auto &proj = op.Cast<LogicalProjection>();
+				statement.passthrough_projections.insert(proj.table_index);
+				if (!child_infos[0].partition_keys.empty()) {
+					info.partition_keys = ProjectPartitionKeys(proj, child_infos[0].partition_keys);
+					if (!info.partition_keys.empty()) {
+						statement.partition_keys.emplace(proj.table_index, info.partition_keys);
+					}
+					info.tables.push_back(proj.table_index);
+				}
+			}
+			break;
+		case LogicalOperatorType::LOGICAL_LIMIT:
+		case LogicalOperatorType::LOGICAL_SAMPLE:
+		case LogicalOperatorType::LOGICAL_TOP_N:
+			// A row-slicing operator directly over a single scan (not over a join) breaks its file partitioning.
+			if (child_infos.size() == 1 && !child_infos[0].partition_keys.empty()) {
+				for (const auto &table : child_infos[0].tables) {
+					statement.partition_keys.erase(table);
 				}
 			}
 			break;
 		case LogicalOperatorType::LOGICAL_CTE_REF:
 		case LogicalOperatorType::LOGICAL_DELIM_GET:
-			on_coordinator = true;
+			info.on_coordinator = true;
 			break;
 		default:
 			break;
 		}
-		for (const auto &child : op.children) {
-			on_coordinator |= ReadStatement(*child);
-		}
-		if (on_coordinator) {
+		if (info.on_coordinator) {
 			for (const auto &index : op.GetTableIndex()) {
 				statement.on_coordinator.insert(index);
 			}
@@ -451,7 +525,7 @@ private:
 				    used.uses++;
 			    });
 		});
-		return on_coordinator;
+		return info;
 	}
 
 	ClientContext &context;

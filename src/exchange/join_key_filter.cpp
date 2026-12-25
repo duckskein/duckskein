@@ -327,7 +327,9 @@ void JoinKeyFilter::Serialize(Serializer &serializer) const {
 	serializer.WriteProperty(101, "min", min);
 	serializer.WriteProperty(102, "max", max);
 	serializer.WriteProperty<idx_t>(103, "word_count", word_count);
-	serializer.WriteProperty(104, "words", const_data_ptr_cast(memory.get()), BloomFilterBytes());
+	uint8_t empty = 0;
+	const auto bytes = BloomFilterBytes();
+	serializer.WriteProperty(104, "words", bytes > 0 ? const_data_ptr_cast(memory.get()) : &empty, bytes);
 }
 
 unique_ptr<JoinKeyFilter> JoinKeyFilter::Deserialize(Deserializer &deserializer) {
@@ -347,7 +349,9 @@ unique_ptr<JoinKeyFilter> JoinKeyFilter::Deserialize(Deserializer &deserializer)
 	if (word_count > 0) {
 		result->AllocateWords(allocator, word_count);
 	}
-	deserializer.ReadProperty(104, "words", result->memory.get(), result->BloomFilterBytes());
+	uint8_t empty = 0;
+	const auto bytes = result->BloomFilterBytes();
+	deserializer.ReadProperty(104, "words", bytes > 0 ? data_ptr_cast(result->memory.get()) : &empty, bytes);
 	return result;
 }
 

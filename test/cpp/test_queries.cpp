@@ -1405,5 +1405,13 @@ TEST_CASE("Workers divide Hive-partitioned files by partition columns to avoid e
 		const auto rel_path_str = std::filesystem::relative(abs_str).string();
 		cluster.Compare("SELECT sum(strlen(s)), sum(octet_length(b)) FROM '" + rel_path_num + "'");
 		cluster.Compare("SELECT sum(strlen(s)), sum(octet_length(b)) FROM '" + rel_path_str + "'");
+		// Multi-file Hive scan pruned down to 1 surviving relative-path file also preserves BYTE_LENGTH pushdown.
+		const auto hive_rel_dir = dir("rel_strlen_hive");
+		Run(coordinator, "COPY (SELECT (i % 2)::BIGINT AS k, (10000 + i)::VARCHAR AS s, "
+		                 "encode((10000 + i)::VARCHAR) AS b FROM range(8192) r(i)) TO '" +
+		                     hive_rel_dir + "' (FORMAT PARQUET, PARTITION_BY (k), ROW_GROUP_SIZE 2048)");
+		const auto rel_hive = std::filesystem::relative(hive_rel_dir).string();
+		cluster.Compare("SELECT sum(strlen(s)), sum(octet_length(b)) FROM read_parquet('" + rel_hive +
+		                "/**/*.parquet', hive_partitioning = true) WHERE k = 0");
 	}
 }

@@ -11,17 +11,25 @@ namespace {
 constexpr idx_t MAX_BYTES = 1024ULL * 1024ULL;
 // How many rows with such values are appended before the size is checked
 constexpr idx_t ROWS_PER_CHECK = 256;
+constexpr idx_t MAX_EMPTY_BYTES = 256ULL * 1024ULL;
 
-// The bytes that a chunk allocates for each row
+idx_t SaturatingAdd(idx_t a, idx_t b) {
+	const auto capped = MinValue(b, MAX_EMPTY_BYTES);
+	return a >= MAX_EMPTY_BYTES - capped ? MAX_EMPTY_BYTES : a + capped;
+}
+
+// The bytes that a chunk allocates for each row, saturated at MAX_EMPTY_BYTES so nested arrays cannot overflow.
 idx_t GetRowBytes(const LogicalType &type) {
-	idx_t bytes = GetTypeIdSize(type.InternalType());
+	idx_t bytes = MinValue(GetTypeIdSize(type.InternalType()), MAX_EMPTY_BYTES);
 	if (type.InternalType() == PhysicalType::ARRAY) {
-		bytes = ArrayType::GetSize(type) * GetRowBytes(ArrayType::GetChildType(type));
+		const auto size = ArrayType::GetSize(type);
+		const auto child = GetRowBytes(ArrayType::GetChildType(type));
+		bytes = (child > 0 && size > MAX_EMPTY_BYTES / child) ? MAX_EMPTY_BYTES : size * child;
 	} else if (type.InternalType() == PhysicalType::LIST) {
-		bytes += GetRowBytes(ListType::GetChildType(type));
+		bytes = SaturatingAdd(bytes, GetRowBytes(ListType::GetChildType(type)));
 	} else if (type.InternalType() == PhysicalType::STRUCT) {
 		for (const auto &child : StructType::GetChildTypes(type)) {
-			bytes += GetRowBytes(child.second);
+			bytes = SaturatingAdd(bytes, GetRowBytes(child.second));
 		}
 	}
 	return bytes;
@@ -30,11 +38,10 @@ idx_t GetRowBytes(const LogicalType &type) {
 // Every thread has a batch for every consumer. So a table with hundreds of columns or with long arrays gets batches
 // with fewer rows.
 idx_t GetCapacity(const vector<LogicalType> &types) {
-	constexpr idx_t MAX_EMPTY_BYTES = 256ULL * 1024ULL;
 	constexpr idx_t MIN_ROWS = 128;
 	idx_t row_bytes = 1;
 	for (const auto &type : types) {
-		row_bytes += GetRowBytes(type);
+		row_bytes = SaturatingAdd(row_bytes, GetRowBytes(type));
 	}
 	return MinValue<idx_t>(MaxValue(MAX_EMPTY_BYTES / row_bytes, MIN_ROWS), STANDARD_VECTOR_SIZE);
 }

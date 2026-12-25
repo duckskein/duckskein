@@ -40,7 +40,7 @@ QueryExchanges::QueryExchanges(DatabaseInstance &db_p, idx_t position_p, idx_t p
 		const auto is_participant = [&](idx_t participant) {
 			return participant < participant_count;
 		};
-		if (state.exchange.id != i || state.exchange.producers.empty() ||
+		if (state.exchange.id != i || state.exchange.producers.empty() || state.exchange.consumers.empty() ||
 		    !std::all_of(state.exchange.producers.begin(), state.exchange.producers.end(), is_participant) ||
 		    !std::all_of(state.exchange.consumers.begin(), state.exchange.consumers.end(), is_participant)) {
 			ThrowUnexpectedMessage("the description of an exchange is not valid");

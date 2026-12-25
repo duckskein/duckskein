@@ -946,6 +946,16 @@ TEST_CASE("Rows wait for each other, but neither the first nor large ones (DSK-E
 		batch.Flush(send);
 		REQUIRE(batches.empty());
 	}
+	SECTION("deeply nested arrays saturate row byte estimate without overflowing") {
+		const auto arr1 = LogicalType::ARRAY(LogicalType::BOOLEAN, 65535);
+		const auto arr2 = LogicalType::ARRAY(LogicalType::ARRAY(LogicalType::BOOLEAN, 65536), 65535);
+		const auto arr3 =
+		    LogicalType::ARRAY(LogicalType::ARRAY(LogicalType::ARRAY(LogicalType::BOOLEAN, 65536), 65536), 65535);
+		const auto arr4 = LogicalType::ARRAY(
+		    LogicalType::ARRAY(LogicalType::ARRAY(LogicalType::ARRAY(LogicalType::BOOLEAN, 65536), 65536), 65536),
+		    65535);
+		REQUIRE_NOTHROW(RowBatch(allocator, {arr4, arr3, arr2, arr1}));
+	}
 }
 
 TEST_CASE("Participants only accept messages about their exchanges", "[exchange]") {
@@ -1003,19 +1013,29 @@ TEST_CASE("Participants only accept messages about their exchanges", "[exchange]
 	RequireError([&]() { worker.HandleMessage(0, MessageType::EXCHANGE_END, AllocatedData()); }, "MALFORMED_ROWS");
 	RequireError([&]() { worker.HandleMessage(0, MessageType::EXCHANGE_ROWS, message(0)); }, "MALFORMED_ROWS");
 
-	for (idx_t change = 0; change < 4; change++) {
+	for (idx_t change = 0; change < 5; change++) {
 		auto invalid = plan;
 		if (change == 0) {
 			invalid[1].id = 5;
 		} else if (change == 1) {
 			invalid[1].producers.clear();
 		} else if (change == 2) {
+			invalid[1].consumers.clear();
+		} else if (change == 3) {
 			invalid[1].producers = {3};
 		} else {
 			invalid[1].consumers = {3};
 		}
 		RequireError([&]() { QueryExchanges exchanges(*db.instance, 1, 3, invalid, 1, ""); }, "UNEXPECTED_MESSAGE");
 	}
+	// SendToAll on an ExchangeOutput with no consumers resets the chunk safely without OOB access.
+	ExchangeOutput empty_output(0, {}, 1024, BufferAllocator::Get(*db.instance));
+	auto one_row = make_uniq<DataChunk>();
+	one_row->Initialize(BufferAllocator::Get(*db.instance), {LogicalType::INTEGER});
+	one_row->SetValue(0, 0, Value::INTEGER(1));
+	one_row->SetCardinality(1);
+	empty_output.SendToAll(one_row);
+	REQUIRE(one_row->size() == 0);
 }
 
 TEST_CASE("SpoolWriter releases its block buffer on Finish", "[exchange]") {

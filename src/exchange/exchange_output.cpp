@@ -92,6 +92,10 @@ void ExchangeOutput::Send(idx_t consumer_idx, unique_ptr<DataChunk> &chunk) {
 }
 
 void ExchangeOutput::SendToAll(unique_ptr<DataChunk> &chunk) {
+	if (consumers.empty()) {
+		chunk->Reset();
+		return;
+	}
 	rows_sent[0] += chunk->size();
 	const bool any_remote = std::any_of(consumers.begin(), consumers.end(),
 	                                    [](const ConsumerState &consumer) { return !consumer.target.input; });

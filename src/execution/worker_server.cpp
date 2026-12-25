@@ -38,6 +38,7 @@ void WorkerServer::Stop() {
 	if (accept_thread.joinable()) {
 		accept_thread.join();
 	}
+	listener.Close();
 	{
 		std::lock_guard<std::mutex> guard(lock);
 		for (auto &connection : connections) {

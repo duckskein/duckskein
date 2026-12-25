@@ -68,6 +68,8 @@ public:
 	unique_ptr<TcpStream> Accept();
 	// May be called by another thread.
 	void Stop();
+	// Closes the listening socket. Must only be called after Accept() has returned.
+	void Close();
 
 private:
 	const unique_ptr<Impl> impl;
