@@ -876,6 +876,82 @@ TEST_CASE("Workers aggregate unions although the last digits depend on the order
 	tables.Cluster().Compare("SELECT len(list(d))" + rows);
 }
 
+TEST_CASE("Workers aggregate their rows before grouping sets are formed (DSK-OPT-036)", "[queries]") {
+	TestTables tables;
+	tables.Create("t", 6000, "i, i % 4 AS a, if(i % 5 = 0, NULL, i % 3) AS b, 's' || i % 2 AS c, i / 4 AS d");
+	// The groups of the finest set, of which each Worker has all
+	constexpr idx_t GROUPS = 16;
+	for (const string aggregates : {
+	         "count(*), sum(i), avg(d)",
+	         "min(i), max(d), stddev(i) IS NULL",
+	         "sum(i) FILTER (WHERE i % 7 = 1), grouping(a)",
+	     }) {
+		for (const string sets : {"ROLLUP (a, b)", "CUBE (a, b)", "GROUPING SETS ((a, b), (b), ())"}) {
+			const auto query = "SELECT a, b, " + aggregates + " FROM t GROUP BY " + sets;
+			INFO(query);
+			tables.Cluster().Compare(query);
+			for (const auto rows : tables.RowsSent(query)) {
+				REQUIRE(rows <= 3 * GROUPS);
+			}
+		}
+	}
+	tables.Cluster().Compare("SELECT a, count(DISTINCT i), sum(i) FROM t GROUP BY ROLLUP (a)");
+	tables.Cluster().Compare("SELECT a, median(i), string_agg(c, ',' ORDER BY i) FROM t GROUP BY ROLLUP (a)");
+	// DuckDB aggregates below the join.
+	tables.Cluster().Compare("SELECT x.a, sum(x.d), count(*) FROM t x JOIN t y USING (b) WHERE y.i < 9 GROUP BY x.a");
+}
+
+TEST_CASE("Workers only send rows that a LIMIT can return (DSK-OPT-037)", "[queries]") {
+	constexpr idx_t ROWS = 90000;
+	TestTables tables;
+	tables.Create("t", ROWS, "i, i % 100 AS a, 's' || i AS s");
+	auto &cluster = tables.Cluster();
+	// Whether the Workers have a limit of their own, below the one for the whole result
+	const auto is_divided = [&](const string &query) {
+		const auto plan = GetPlan(*cluster.RunDistributed("EXPLAIN " + query));
+		INFO(plan);
+		const auto last_limit = plan.rfind("Limit: ");
+		const auto exchange = plan.find("Exchange: 0");
+		REQUIRE(last_limit != string::npos);
+		REQUIRE(exchange != string::npos);
+		return last_limit > exchange;
+	};
+	SECTION("In the order of the files") {
+		for (const string query : {
+		         "SELECT i, s FROM t LIMIT 10",
+		         "SELECT i, s FROM t WHERE a = 7 LIMIT 10 OFFSET 500",
+		         "SELECT i, s FROM t WHERE i > 80000 LIMIT 10 OFFSET 9990",
+		     }) {
+			cluster.Compare(query, true);
+			REQUIRE(is_divided(query));
+		}
+		// Every thread of a Worker would keep that many rows.
+		const string many_rows = "SELECT i, s FROM t WHERE a < 90 LIMIT 20000 OFFSET 40000";
+		cluster.Compare(many_rows, true);
+		REQUIRE_FALSE(is_divided(many_rows));
+		cluster.Compare("SELECT i, s FROM t OFFSET 89000", true);
+	}
+	SECTION("In any order") {
+		Run(cluster.Coordinator(), "SET preserve_insertion_order = false");
+		for (const string limit : {"LIMIT 10", "LIMIT 10 OFFSET 50", "LIMIT 20000 OFFSET 40000", "LIMIT 90000"}) {
+			const auto query = "SELECT count(*), count(DISTINCT i) FROM (SELECT i FROM t WHERE a < 90 " + limit + ")";
+			cluster.Compare(query);
+			REQUIRE(is_divided(query));
+		}
+	}
+	SECTION("Limits that are no constants") {
+		for (const string limit : {
+		         "LIMIT (SELECT count(*) FROM t WHERE i < 5)",
+		         "LIMIT 5 OFFSET (SELECT count(*) FROM t WHERE i < 5)",
+		         "LIMIT 1%",
+		         "OFFSET 5",
+		         "LIMIT 4611686018427387904 OFFSET 5",
+		     }) {
+			cluster.Compare("SELECT count(*) FROM (FROM t " + limit + ")");
+		}
+	}
+}
+
 TEST_CASE("Rows with NULL as join key do not burden one Worker (DSK-OPT-033)", "[queries]") {
 	constexpr idx_t ROWS = 6000;
 	TestTables tables;

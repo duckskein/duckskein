@@ -8,6 +8,8 @@
 #include "duckdb/execution/operator/aggregate/physical_perfecthash_aggregate.hpp"
 #include "duckdb/execution/operator/aggregate/physical_ungrouped_aggregate.hpp"
 #include "duckdb/execution/operator/aggregate/physical_window.hpp"
+#include "duckdb/execution/operator/helper/physical_limit.hpp"
+#include "duckdb/execution/operator/helper/physical_streaming_limit.hpp"
 #include "duckdb/execution/operator/join/physical_asof_join.hpp"
 #include "duckdb/execution/operator/join/physical_hash_join.hpp"
 #include "duckdb/execution/operator/order/physical_top_n.hpp"
@@ -348,6 +350,14 @@ Fragment Fragmenter::Place(PhysicalOperator &op, bool order_matters) {
 		return PlaceLimitedDistinct(op.Cast<PhysicalLimitedDistinct>());
 	case PhysicalOperatorType::TOP_N:
 		return PlaceTopN(op.Cast<PhysicalTopN>());
+	case PhysicalOperatorType::LIMIT: {
+		const auto &limit = op.Cast<PhysicalLimit>();
+		return PlaceLimit(op, limit.limit_val, limit.offset_val, order_matters);
+	}
+	case PhysicalOperatorType::STREAMING_LIMIT: {
+		const auto &limit = op.Cast<PhysicalStreamingLimit>();
+		return PlaceLimit(op, limit.limit_val, limit.offset_val, order_matters);
+	}
 	case PhysicalOperatorType::WINDOW:
 		return PlaceWindow(op.Cast<PhysicalWindow>());
 	case PhysicalOperatorType::COPY_TO_FILE:
@@ -752,6 +762,33 @@ Fragment Fragmenter::PlaceTopN(PhysicalTopN &op) {
 		child.root = first;
 	}
 	return PlaceOnOne(op, {child}, false);
+}
+
+Fragment Fragmenter::PlaceLimit(PhysicalOperator &op, const BoundLimitNode &limit, const BoundLimitNode &offset,
+                                bool order_matters) {
+	// Each thread keeps this many rows if their order counts. DuckDB has the same limit.
+	constexpr idx_t MAX_ORDERED_ROWS = 10000;
+	auto child = PlaceChild(op, 0, order_matters);
+	const bool has_offset = offset.Type() != LimitNodeType::UNSET;
+	if (child.distribution != Distribution::PARTITIONED || limit.Type() != LimitNodeType::CONSTANT_VALUE ||
+	    (has_offset && offset.Type() != LimitNodeType::CONSTANT_VALUE)) {
+		return PlaceOnOne(op, {child}, order_matters);
+	}
+	const auto rows = limit.GetConstantValue() + (has_offset ? offset.GetConstantValue() : 0);
+	const bool ordered =
+	    NeedsOrderedInput(op, 0, order_matters) && PhysicalPlanGenerator::PreserveInsertionOrder(context, child.root);
+	if (rows <= (ordered ? MAX_ORDERED_ROWS : PhysicalLimit::MAX_LIMIT_VALUE)) {
+		// Every Worker sends only rows that can be in the result.
+		auto first_rows = BoundLimitNode::ConstantValue(NumericCast<int64_t>(rows));
+		const auto cardinality = MinValue(rows, child.root.get().estimated_cardinality);
+		auto &first = ordered ? static_cast<PhysicalOperator &>(physical_plan.Make<PhysicalLimit>(
+		                            op.types, std::move(first_rows), BoundLimitNode(), cardinality))
+		                      : physical_plan.Make<PhysicalStreamingLimit>(op.types, std::move(first_rows),
+		                                                                   BoundLimitNode(), cardinality, true);
+		first.children.push_back(child.root);
+		child.root = first;
+	}
+	return PlaceOnOne(op, {child}, order_matters);
 }
 
 Fragment Fragmenter::PlaceWindow(PhysicalWindow &op) {

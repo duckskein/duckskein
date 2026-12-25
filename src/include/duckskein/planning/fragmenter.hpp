@@ -14,6 +14,7 @@ class PhysicalPartitionedAggregate;
 class PhysicalPlan;
 class PhysicalTopN;
 class PhysicalWindow;
+struct BoundLimitNode;
 
 namespace duckskein {
 
@@ -82,6 +83,8 @@ private:
 	Fragment PlaceAggregate(PhysicalOperator &op, Fragment child);
 	Fragment PlaceLimitedDistinct(PhysicalLimitedDistinct &op);
 	Fragment PlaceTopN(PhysicalTopN &op);
+	Fragment PlaceLimit(PhysicalOperator &op, const BoundLimitNode &limit, const BoundLimitNode &offset,
+	                    bool order_matters);
 	Fragment PlaceWindow(PhysicalWindow &op);
 	Fragment PlaceCopy(PhysicalCopyToFile &copy);
 	// One participant runs `op`, and gets all rows of its children.
