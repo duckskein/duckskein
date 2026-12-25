@@ -13,7 +13,7 @@ is taken over from upstream, which has it after v2.0.1.
 Seam: NATIVE_COMBINED_STATE_SPILL
 Seam-Tests: DSK-OPT-031
 Seam-Upstream: https://github.com/duckdb/duckdb/commit/d7ad865177
-Seam-Removal: the DuckDB release that DuckSkein is based on has this commit
+Seam-Removal: upstream release includes this commit
 
 diff --git a/src/execution/aggregate_state_spilling.cpp b/src/execution/aggregate_state_spilling.cpp
 index 8d2ab96a029..371d6f50bdb 100644

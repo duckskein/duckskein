@@ -64,7 +64,7 @@ index 6395e504c2c..a9780e7a4b2 100644
  	return std::move(data);
  }
 diff --git a/extension/parquet/read_single_parquet_file.cpp b/extension/parquet/read_single_parquet_file.cpp
-index a476ef70a35..f4bae0cf3c5 100644
+index a476ef70a35..8388e8bc911 100644
 --- a/extension/parquet/read_single_parquet_file.cpp
 +++ b/extension/parquet/read_single_parquet_file.cpp
 @@ -1,5 +1,7 @@
@@ -75,6 +75,15 @@ index a476ef70a35..f4bae0cf3c5 100644
  #include "parquet_multi_file_info.hpp"
  #include "duckdb/common/enum_util.hpp"
  #include "parquet_reader.hpp"
+@@ -147,7 +149,7 @@ static unique_ptr<FunctionData> ReadSingleParquetFileBind(ClientContext &context
+ 	if (file_input.expected_bind_data) {
+ 		// expressions pushed into the scan after the schema was bound are read from this file in the same way
+ 		auto &expected = file_input.expected_bind_data->Cast<ReadSingleParquetFileData>();
+-		if (expected.file.path == result->file.path) {
++		if (!file_input.multi_file_scan || expected.file.path == result->file.path) {
+ 			for (auto &entry : expected.projection_expressions) {
+ 				result->AddProjectionExpression(entry.first, entry.second);
+ 				if (entry.first < return_types.size()) {
 @@ -422,6 +424,10 @@ static vector<column_t> ReadSingleParquetFileRowIdColumns(ClientContext &context
  static unique_ptr<BaseStatistics>
  ReadSingleParquetFileStatistics(ClientContext &context, const FunctionData *bind_data_p, column_t column_index) {
@@ -86,7 +95,7 @@ index a476ef70a35..f4bae0cf3c5 100644
  	if (IsVirtualColumn(column_index)) {
  		return ParquetReader::ReadVirtualColumnStatistics(context, parquet_data.options, parquet_data.metadata,
  		                                                  column_index);
-@@ -458,6 +464,35 @@ static vector<PartitionStatistics> ReadSingleParquetFilePartitionStats(ClientCon
+@@ -458,6 +464,34 @@ static vector<PartitionStatistics> ReadSingleParquetFilePartitionStats(ClientCon
  	return result;
  }
  
@@ -112,9 +121,8 @@ index a476ef70a35..f4bae0cf3c5 100644
 +	result->parquet_types = deserializer.ReadProperty<vector<LogicalType>>(103, "parquet_types");
 +	result->columns = deserializer.ReadProperty<vector<MultiFileColumnDefinition>>(104, "columns");
 +	result->cardinality = deserializer.ReadProperty<optional_idx>(105, "cardinality");
-+	result->projection_expressions =
-+	    deserializer.ReadProperty<unordered_map<idx_t, ParquetReaderProjectionExpression>>(106,
-+	                                                                                       "projection_expressions");
++	result->projection_expressions = deserializer.ReadProperty<unordered_map<idx_t, ParquetReaderProjectionExpression>>(
++	    106, "projection_expressions");
 +	result->options.variant_legacy_encoding = deserializer.ReadProperty<bool>(107, "variant_legacy_encoding");
 +	return std::move(result);
 +}
@@ -122,7 +130,7 @@ index a476ef70a35..f4bae0cf3c5 100644
  bool ParquetScanFunction::ProjectionExpressionPushdown(ClientContext &context,
                                                         const TableFunctionProjectionExpressionInput &input) {
  	if (input.expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
-@@ -573,6 +608,8 @@ TableFunctionMultiFileSettings ParquetScanFunction::GetMultiFileSettings() {
+@@ -573,6 +607,8 @@ TableFunctionMultiFileSettings ParquetScanFunction::GetMultiFileSettings() {
  	// the order the filters are best applied in is learned while reading, and carries over to the next file
  	settings.reuses_local_state = true;
  	settings.reports_bytes_scanned = true;
@@ -689,10 +697,10 @@ index 26426f4edd9..baf9e186033 100644
                                       JoinType join_type, idx_t estimated_cardinality,
 diff --git a/src/execution/physical_plan_codec.cpp b/src/execution/physical_plan_codec.cpp
 new file mode 100644
-index 00000000000..4ffb31733c9
+index 00000000000..993a690da10
 --- /dev/null
 +++ b/src/execution/physical_plan_codec.cpp
-@@ -0,0 +1,1342 @@
+@@ -0,0 +1,1355 @@
 +#include "duckdb/execution/physical_plan_codec.hpp"
 +
 +#include "duckdb/catalog/catalog_entry/copy_function_catalog_entry.hpp"
@@ -1387,7 +1395,7 @@ index 00000000000..4ffb31733c9
 +	return result;
 +}
 +
-+vector<unique_ptr<Expression>> DeserializeGroupedAggregates(Deserializer &deserializer) {
++vector<unique_ptr<Expression>> DeserializeGroupedAggregates(Deserializer &deserializer, idx_t child_columns) {
 +	auto aggregates = DeserializeExpressions(deserializer, 200, "aggregates", ExpressionClass::BOUND_AGGREGATE);
 +	auto filter_columns = deserializer.ReadProperty<vector<optional_idx>>(201, "filter_columns");
 +	if (filter_columns.size() != aggregates.size()) {
@@ -1404,12 +1412,21 @@ index 00000000000..4ffb31733c9
 +		if (!filter) {
 +			continue;
 +		}
-+		if (filter->GetExpressionClass() != ExpressionClass::BOUND_REF || !filter_columns[i].IsValid()) {
-+			throw SerializationException("Physical plan codec: aggregate filter is not a column");
++		if (filter->GetExpressionClass() != ExpressionClass::BOUND_REF || !filter_columns[i].IsValid() ||
++		    filter_columns[i].GetIndex() >= child_columns) {
++			throw SerializationException("Physical plan codec: aggregate filter is not a valid column");
 +		}
 +		filter->Cast<BoundReferenceExpression>().IndexMutable() = filter_columns[i].GetIndex();
 +	}
 +	return aggregates;
++}
++
++void CheckGroupColumnReferences(const vector<unique_ptr<Expression>> &groups, idx_t child_columns) {
++	for (const auto &group : groups) {
++		if (group->Cast<BoundReferenceExpression>().Index() >= child_columns) {
++			throw SerializationException("Physical plan codec: group column index is out of range");
++		}
++	}
 +}
 +
 +template <class SET>
@@ -1433,8 +1450,10 @@ index 00000000000..4ffb31733c9
 +}
 +
 +PhysicalOperator &DeserializeHashAggregate(Deserializer &deserializer, OperatorFields &op, PhysicalPlan &plan) {
-+	auto aggregates = DeserializeGroupedAggregates(deserializer);
++	const idx_t child_columns = op.children[0].get().types.size();
++	auto aggregates = DeserializeGroupedAggregates(deserializer, child_columns);
 +	auto groups = DeserializeExpressions(deserializer, 202, "groups", ExpressionClass::BOUND_REF);
++	CheckGroupColumnReferences(groups, child_columns);
 +	auto grouping_sets = deserializer.ReadProperty<vector<GroupingSet>>(203, "grouping_sets");
 +	auto grouping_functions =
 +	    deserializer.ReadProperty<vector<unsafe_vector<ProjectionIndex>>>(204, "grouping_functions");
@@ -1461,8 +1480,10 @@ index 00000000000..4ffb31733c9
 +}
 +
 +PhysicalOperator &DeserializePerfectHashAggregate(Deserializer &deserializer, OperatorFields &op, PhysicalPlan &plan) {
-+	auto aggregates = DeserializeGroupedAggregates(deserializer);
++	const idx_t child_columns = op.children[0].get().types.size();
++	auto aggregates = DeserializeGroupedAggregates(deserializer, child_columns);
 +	auto groups = DeserializeExpressions(deserializer, 202, "groups", ExpressionClass::BOUND_REF);
++	CheckGroupColumnReferences(groups, child_columns);
 +	auto group_minima = deserializer.ReadProperty<vector<Value>>(203, "group_minima");
 +	auto required_bits = deserializer.ReadProperty<vector<idx_t>>(204, "required_bits");
 +	if (groups.empty() || group_minima.size() != groups.size() || required_bits.size() != groups.size()) {
@@ -3406,18 +3427,22 @@ index 777a56fe732..471ad0e93c3 100644
      test_appender_api.cpp
 diff --git a/test/api/test_physical_plan_codec.cpp b/test/api/test_physical_plan_codec.cpp
 new file mode 100644
-index 00000000000..4c3e348041a
+index 00000000000..f40e1af1b7e
 --- /dev/null
 +++ b/test/api/test_physical_plan_codec.cpp
-@@ -0,0 +1,864 @@
+@@ -0,0 +1,934 @@
 +#include "catch.hpp"
 +#include "test_helpers.hpp"
 +
 +#include "duckdb/common/serializer/binary_deserializer.hpp"
 +#include "duckdb/common/serializer/binary_serializer.hpp"
 +#include "duckdb/common/serializer/memory_stream.hpp"
++#include "duckdb/execution/operator/aggregate/physical_hash_aggregate.hpp"
 +#include "duckdb/execution/operator/aggregate/physical_perfecthash_aggregate.hpp"
 +#include "duckdb/execution/operator/aggregate/physical_window.hpp"
++#include "duckdb/common/multi_file/multi_file_list.hpp"
++#include "duckdb/common/multi_file/multi_file_states.hpp"
++#include "duckdb/planner/expression/bound_reference_expression.hpp"
 +#include "duckdb/execution/operator/join/physical_hash_join.hpp"
 +#include "duckdb/execution/operator/order/physical_top_n.hpp"
 +#include "duckdb/execution/operator/projection/physical_projection.hpp"
@@ -4273,6 +4298,72 @@ index 00000000000..4c3e348041a
 +		perfect.required_bits = saved;
 +		REQUIRE_NOTHROW(Decode(*con.context, Encode(*con.context, plan->Root())));
 +	});
++}
++
++TEST_CASE("Test that the physical plan codec validates aggregate group column indices", "[api][physical_plan_codec]") {
++	DuckDB db(nullptr);
++	Connection con(db);
++	REQUIRE_NO_FAIL(
++	    con.Query("CREATE TABLE t AS SELECT 'g' || i AS s, (i % 4)::TINYINT AS k, i AS v FROM range(100) r(i)"));
++	con.context->RunFunctionInTransaction([&]() {
++		auto hash_plan = PlanQuery(*con.context, "SELECT s, sum(v) FROM t GROUP BY s");
++		auto hashes = FindOperators<PhysicalHashAggregate>(hash_plan->Root());
++		REQUIRE(hashes.size() == 1);
++		auto &hash_ref = hashes[0].get().grouped_aggregate_data.groups[0]->Cast<BoundReferenceExpression>();
++		const auto saved_hash = hash_ref.Index();
++		for (const idx_t bad_idx : {idx_t(100), idx_t(1ULL << 28), NumericLimits<idx_t>::Maximum()}) {
++			hash_ref.IndexMutable() = bad_idx;
++			const auto bytes = Encode(*con.context, hash_plan->Root());
++			REQUIRE_THROWS_AS(Decode(*con.context, bytes), SerializationException);
++		}
++		hash_ref.IndexMutable() = saved_hash;
++		REQUIRE_NOTHROW(Decode(*con.context, Encode(*con.context, hash_plan->Root())));
++
++		auto perfect_plan = PlanQuery(*con.context, "SELECT k, sum(v) FROM t GROUP BY k");
++		auto perfects = FindOperators<PhysicalPerfectHashAggregate>(perfect_plan->Root());
++		REQUIRE(perfects.size() == 1);
++		auto &perfect_ref = perfects[0].get().groups[0]->Cast<BoundReferenceExpression>();
++		const auto saved_perfect = perfect_ref.Index();
++		for (const idx_t bad_idx : {idx_t(100), idx_t(1ULL << 28), NumericLimits<idx_t>::Maximum()}) {
++			perfect_ref.IndexMutable() = bad_idx;
++			const auto bytes = Encode(*con.context, perfect_plan->Root());
++			REQUIRE_THROWS_AS(Decode(*con.context, bytes), SerializationException);
++		}
++		perfect_ref.IndexMutable() = saved_perfect;
++		REQUIRE_NOTHROW(Decode(*con.context, Encode(*con.context, perfect_plan->Root())));
++	});
++}
++
++TEST_CASE("Test that single-file Parquet strlen pushdown survives path canonicalization",
++          "[api][physical_plan_codec]") {
++	DuckDB db(nullptr);
++	Connection con(db);
++	const auto abs_path = TestCreatePath("codec_strlen_rel.parquet");
++	REQUIRE_NO_FAIL(con.Query("COPY (SELECT (10000 + i)::VARCHAR AS s FROM range(4096) r(i)) TO '" + abs_path +
++	                          "' (ROW_GROUP_SIZE 2048)"));
++	con.context->RunFunctionInTransaction([&]() {
++		auto plan = PlanQuery(*con.context, "SELECT sum(strlen(s)) FROM '" + abs_path + "'");
++		auto scans = FindOperators<PhysicalTableScan>(plan->Root());
++		REQUIRE(scans.size() == 1);
++		auto &bind_data = scans[0].get().bind_data->Cast<MultiFileBindData>();
++		// Simulate canonicalizing the path in file_list (e.g. relative -> absolute) without matching schema_bind_data.
++		auto files = bind_data.file_list->GetAllFiles();
++		REQUIRE(files.size() == 1);
++		files[0].path = "//" + files[0].path;
++		bind_data.file_list = make_shared_ptr<SimpleMultiFileList>(std::move(files));
++		bind_data.initial_reader.reset();
++		const auto bytes = Encode(*con.context, plan->Root());
++		auto restored = Decode(*con.context, bytes);
++		// Restoring must preserve BYTE_LENGTH pushdown and return BIGINT strlen values, not VARCHAR cast to BIGINT.
++		auto restored_scans = FindOperators<PhysicalTableScan>(restored->Root());
++		REQUIRE(restored_scans.size() == 1);
++		REQUIRE(restored_scans[0].get().types[0] == LogicalType::BIGINT);
++	});
++	// End-to-end execution check with a different syntactic path pointing to the same file via symlink / double slash.
++	REQUIRE_NO_FAIL(con.Query("SET debug_verify_physical_plan_codec = true"));
++	auto res = con.Query("SELECT sum(strlen(s)) FROM '" + abs_path + "'");
++	REQUIRE_NO_FAIL(*res);
++	REQUIRE(CHECK_COLUMN(res, 0, {20480}));
 +}
 diff --git a/test/configs/verify_physical_plan_codec.json b/test/configs/verify_physical_plan_codec.json
 new file mode 100644
