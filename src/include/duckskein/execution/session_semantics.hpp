@@ -1,6 +1,7 @@
 #pragma once
 
 #include "duckdb/common/string.hpp"
+#include "duckdb/common/types/value.hpp"
 #include "duckdb/common/vector.hpp"
 
 namespace duckdb {
@@ -11,7 +12,7 @@ namespace duckskein {
 
 struct SessionSemanticsEntry {
 	string name;
-	string value;
+	Value value;
 };
 
 // The settings of the Coordinator session that change results or errors, and that DuckDB reads while a plan is restored

@@ -261,6 +261,30 @@ TEST_CASE("The session semantics manifest makes a Worker session equal to the Co
 	}
 }
 
+TEST_CASE("A setting of the Coordinator session can be NULL (DSK-IR-008)", "[duckskein][plan_ir]") {
+	DuckDB db(nullptr);
+	Connection coordinator(db);
+	Connection worker(db);
+	vector<string> nulls;
+	for (const auto &name : SessionSemanticsManifest::SettingNames()) {
+		// DuckDB refuses it for some settings.
+		coordinator.Query("SET SESSION " + name + " = NULL");
+		Value value;
+		REQUIRE(static_cast<bool>(coordinator.context->TryGetCurrentSetting(Identifier(name), value)));
+		if (value.IsNull()) {
+			nulls.push_back(name);
+		}
+	}
+	REQUIRE(nulls.size() >= 8);
+	SessionSemanticsManifest::CaptureFromContext(*coordinator.context).Apply(*worker.context);
+	for (const auto &name : nulls) {
+		INFO(name);
+		Value value;
+		REQUIRE(static_cast<bool>(worker.context->TryGetCurrentSetting(Identifier(name), value)));
+		REQUIRE(value.IsNull());
+	}
+}
+
 TEST_CASE("A Worker refuses session settings that it cannot apply (DSK-IR-008)", "[duckskein][plan_ir]") {
 	DuckDB db(nullptr);
 	Connection con(db);

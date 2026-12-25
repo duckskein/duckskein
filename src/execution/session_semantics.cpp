@@ -70,7 +70,7 @@ SessionSemanticsManifest SessionSemanticsManifest::CaptureFromContext(ClientCont
 	for (const auto &name : SettingNames()) {
 		Value value;
 		if (context.TryGetCurrentSetting(Identifier(name), value)) {
-			manifest.entries.push_back({name, value.ToString()});
+			manifest.entries.push_back({name, std::move(value)});
 		}
 	}
 	return manifest;
@@ -80,7 +80,7 @@ void SessionSemanticsManifest::Apply(ClientContext &context) const {
 	idx_t next = 0;
 	for (const auto &name : SettingNames()) {
 		if (next < entries.size() && entries[next].name == name) {
-			SetForSession(context, Identifier(name), Value(entries[next].value));
+			SetForSession(context, Identifier(name), entries[next].value);
 			next++;
 			continue;
 		}

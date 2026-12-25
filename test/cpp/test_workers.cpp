@@ -442,6 +442,9 @@ TEST_CASE("The time limit of a statement stops the Workers (DSK-FAIL-005)", "[wo
 	const auto error = fixture.cluster.FailDistributed(
 	    "SELECT sum(hash(i, u, v)) FROM source, unnest(range(100000)) t(u), unnest(range(1000)) s(v)");
 	REQUIRE_THAT(error, Contains("Query exceeded maximum execution time"));
+	// NULL means that there is no limit, too.
+	Run(fixture.cluster.Coordinator(), "SET max_execution_time = NULL");
+	fixture.cluster.RunDistributed("SELECT count(*) FROM source");
 	Run(fixture.cluster.Coordinator(), "SET max_execution_time = 0");
 	fixture.CheckCluster();
 }
