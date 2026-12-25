@@ -65,8 +65,12 @@ public:
 	}
 	SinkResultType Sink(ExecutionContext &, DataChunk &chunk, OperatorSinkInput &input) const override {
 		auto &state = input.global_state.Cast<CoordinatorStageGlobalState>();
-		if (!state.query->WaitUntilReady(input.interrupt_state)) {
+		const auto ready = state.query->WaitUntilReady(input.interrupt_state);
+		if (ready == CoordinatorQuery::ReadyState::BLOCKED) {
 			return SinkResultType::BLOCKED;
+		}
+		if (ready == CoordinatorQuery::ReadyState::FAILED) {
+			return SinkResultType::FINISHED;
 		}
 		auto &output = state.output;
 		if (!output.CanSend(input.interrupt_state)) {
@@ -82,8 +86,12 @@ public:
 	}
 	SinkCombineResultType Combine(ExecutionContext &, OperatorSinkCombineInput &input) const override {
 		auto &state = input.global_state.Cast<CoordinatorStageGlobalState>();
-		if (!state.query->WaitUntilReady(input.interrupt_state)) {
+		const auto ready = state.query->WaitUntilReady(input.interrupt_state);
+		if (ready == CoordinatorQuery::ReadyState::BLOCKED) {
 			return SinkCombineResultType::BLOCKED;
+		}
+		if (ready == CoordinatorQuery::ReadyState::FAILED) {
+			return SinkCombineResultType::FINISHED;
 		}
 		auto &output = state.output;
 		if (output.IsClosed()) {

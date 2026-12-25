@@ -46,10 +46,13 @@ public:
 	const shared_ptr<ExchangeOutput> &GetOutput(uint32_t exchange) const {
 		return exchanges.GetOutput(exchange);
 	}
+	enum class ReadyState : uint8_t { READY, BLOCKED, FAILED };
+
 	// Must be called when the Coordinator has sent all rows of a stage that it runs itself.
 	void FinishStage(uint32_t stage);
-	// Returns false and registers `interrupt_state` until all Workers send QUERY_READY or the query ends/fails.
-	bool WaitUntilReady(const InterruptState &interrupt_state);
+	// Reports whether all Workers sent QUERY_READY (READY), the query failed or is stopping (FAILED), or registers
+	// `interrupt_state` until one of those transitions occurs (BLOCKED).
+	ReadyState WaitUntilReady(const InterruptState &interrupt_state);
 	// Adds the keys that a participant has for a runtime filter. The filter goes to the Workers when it is complete.
 	void AddFilterKeys(idx_t participant, RuntimeFilterMessage contribution);
 

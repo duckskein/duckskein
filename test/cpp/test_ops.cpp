@@ -2,15 +2,23 @@
 #include "test_cluster.hpp"
 
 #include "duckdb/common/file_system.hpp"
+#include "duckdb/execution/execution_context.hpp"
+#include "duckdb/execution/operator/scan/physical_dummy_scan.hpp"
+#include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/main/query_result_stream.hpp"
+#include "duckdb/parallel/interrupt.hpp"
+#include "duckdb/parallel/thread_context.hpp"
 #include "duckskein/cluster/cluster_manager.hpp"
 #include "duckskein/common/error.hpp"
 #include "duckskein/common/metrics.hpp"
 #include "duckskein/exchange/exchange_input.hpp"
 #include "duckskein/exchange/exchange_output.hpp"
 #include "duckskein/exchange/spool.hpp"
+#include "duckskein/execution/coordinator_query.hpp"
+#include "duckskein/execution/coordinator_stage.hpp"
 #include "duckskein/execution/query_messages.hpp"
 #include "duckskein/network/tcp_transport.hpp"
+#include "duckskein/planning/distributed_plan.hpp"
 #include "duckskein_extension.hpp"
 
 #include <atomic>
@@ -2121,6 +2129,232 @@ TEST_CASE("CoordinatorStage broadcast join hitting Worker admission limit report
 	}
 }
 
+TEST_CASE("CoordinatorStage ready gate and FinishStage send zero frames when Worker fails before QUERY_READY "
+          "(DSK-FAIL-014)",
+          "[ops][admission]") {
+	std::mutex gate_lock;
+	std::condition_variable gate_cv;
+	bool start_received = false;
+	bool send_failure = false;
+	bool send_ready = false;
+	bool done_reading = false;
+	vector<MessageType> received_after_start;
+
+	TcpListener mock_listener(Endpoint::Parse("127.0.0.1:0"), TransportSettings());
+	const auto mock_ep = mock_listener.BoundEndpoint().ToString();
+	std::thread mock_thread([&]() {
+		while (auto stream = mock_listener.Accept()) {
+			try {
+				Frame frame;
+				if (!stream->ReadFrame(Allocator::DefaultAllocator(), frame, Link::DEFAULT_TIMEOUT_MS)) {
+					continue;
+				}
+				if (static_cast<MessageType>(frame.type) != MessageType::START_QUERY) {
+					continue;
+				}
+				bool reject = false;
+				{
+					std::unique_lock<std::mutex> lk(gate_lock);
+					start_received = true;
+					gate_cv.notify_all();
+					gate_cv.wait(lk, [&]() { return send_failure || send_ready; });
+					reject = send_failure;
+				}
+				if (reject) {
+					const auto err = MakeDuckSkeinError(DuckSkeinErrorClass::RESOURCE_EXHAUSTED,
+					                                    "MAX_CONCURRENT_QUERIES_EXCEEDED", "busy");
+					WriteMessage(*stream, MessageType::QUERY_FAILED, QueryFailedMessage {err});
+				} else {
+					stream->WriteFrame(static_cast<uint16_t>(MessageType::QUERY_READY), nullptr, 0,
+					                   Link::DEFAULT_TIMEOUT_MS);
+				}
+				while (stream->ReadFrame(Allocator::DefaultAllocator(), frame, Link::DEFAULT_TIMEOUT_MS)) {
+					const auto msg_type = static_cast<MessageType>(frame.type);
+					{
+						std::lock_guard<std::mutex> lk(gate_lock);
+						received_after_start.push_back(msg_type);
+					}
+					if (msg_type == MessageType::STOP_QUERY) {
+						stream->WriteFrame(static_cast<uint16_t>(MessageType::QUERY_STOPPED), nullptr, 0,
+						                   Link::DEFAULT_TIMEOUT_MS);
+						break;
+					}
+				}
+				{
+					std::lock_guard<std::mutex> lk(gate_lock);
+					done_reading = true;
+				}
+				gate_cv.notify_all();
+			} catch (const std::exception &) {
+			}
+		}
+	});
+	struct ListenerGuard {
+		std::mutex &lock;
+		std::condition_variable &cv;
+		bool &send_failure;
+		TcpListener &listener;
+		std::thread &thread;
+		~ListenerGuard() {
+			{
+				std::lock_guard<std::mutex> lk(lock);
+				send_failure = true;
+			}
+			cv.notify_all();
+			listener.Stop();
+			if (thread.joinable()) {
+				thread.join();
+			}
+		}
+	} guard {gate_lock, gate_cv, send_failure, mock_listener, mock_thread};
+
+	DuckDB db(nullptr);
+	db.LoadStaticExtension<DuckskeinExtension>();
+	Connection conn(db);
+	ResultStream active_stmt(conn.Submit("SELECT 1"));
+
+	auto plan = make_shared_ptr<DistributedPlan>();
+	plan->cluster_name = "unit";
+	plan->workers = {mock_ep};
+	Stage stage;
+	stage.id = 0;
+	stage.participants = {plan->Coordinator()};
+	plan->stages.push_back(std::move(stage));
+	Exchange exchange;
+	exchange.id = 0;
+	exchange.producers = {plan->Coordinator()};
+	exchange.consumers = {0};
+	exchange.types = {LogicalType::BIGINT};
+	plan->exchanges.push_back(std::move(exchange));
+
+	auto &ctx = *conn.context;
+	auto state = CoordinatorState::Get(ctx);
+	auto query = state->GetQuery(ctx, plan);
+
+	{
+		std::unique_lock<std::mutex> lk(gate_lock);
+		gate_cv.wait(lk, [&]() { return start_received; });
+	}
+
+	PhysicalPlan phys_plan(Allocator::DefaultAllocator());
+	auto &dummy_rest = phys_plan.Make<PhysicalDummyScan>(vector<LogicalType> {LogicalType::BIGINT}, 1);
+	auto &dummy_root = phys_plan.Make<PhysicalDummyScan>(vector<LogicalType> {LogicalType::BIGINT}, 1);
+	vector<CoordinatorStageInput> stage_inputs {{dummy_root, 0}};
+	auto &coord_stage =
+	    phys_plan.Make<CoordinatorStage>(dummy_rest, std::move(stage_inputs), plan).Cast<CoordinatorStage>();
+	const auto &stage_sink = coord_stage.GetChildren()[1].get();
+
+	auto gstate = stage_sink.GetGlobalSinkState(ctx);
+	ThreadContext thread_ctx(ctx);
+	ExecutionContext exec_ctx(ctx, thread_ctx, nullptr);
+	auto lstate = stage_sink.GetLocalSinkState(exec_ctx);
+
+	DataChunk chunk;
+	chunk.Initialize(Allocator::DefaultAllocator(), {LogicalType::BIGINT});
+	chunk.data[0].SetValue(0, Value::BIGINT(42));
+	chunk.SetChildCardinality(1);
+
+	auto signal = make_shared_ptr<InterruptDoneSignalState>();
+	InterruptState waiter(signal);
+
+	// Before QUERY_READY, WaitUntilReady returns BLOCKED, Sink/Combine block, and FinishStage sends nothing.
+	REQUIRE(query->WaitUntilReady(waiter) == CoordinatorQuery::ReadyState::BLOCKED);
+	OperatorSinkInput sink_input {*gstate, *lstate, waiter};
+	REQUIRE(stage_sink.Sink(exec_ctx, chunk, sink_input) == SinkResultType::BLOCKED);
+	OperatorSinkCombineInput combine_input {*gstate, *lstate, waiter};
+	REQUIRE(stage_sink.Combine(exec_ctx, combine_input) == SinkCombineResultType::BLOCKED);
+	query->FinishStage(0);
+	REQUIRE(query->GetOutput(0)->BytesSent() == 0);
+
+	// Worker rejects with RESOURCE_EXHAUSTED before QUERY_READY.
+	{
+		std::lock_guard<std::mutex> lk(gate_lock);
+		send_failure = true;
+	}
+	gate_cv.notify_all();
+	signal->Await();
+
+	// After failure, WaitUntilReady returns FAILED, Sink/Combine return FINISHED without sending, and FinishStage
+	// sends nothing.
+	REQUIRE(query->WaitUntilReady(waiter) == CoordinatorQuery::ReadyState::FAILED);
+	REQUIRE(stage_sink.Sink(exec_ctx, chunk, sink_input) == SinkResultType::FINISHED);
+	REQUIRE(stage_sink.Combine(exec_ctx, combine_input) == SinkCombineResultType::FINISHED);
+	query->FinishStage(0);
+	REQUIRE(query->GetOutput(0)->BytesSent() == 0);
+
+	gstate.reset();
+	query.reset();
+	state->StatementEnd(ctx, nullptr);
+	active_stmt.Close();
+
+	{
+		std::unique_lock<std::mutex> lk(gate_lock);
+		gate_cv.wait(lk, [&]() { return done_reading; });
+		for (const auto msg : received_after_start) {
+			REQUIRE(msg != MessageType::EXCHANGE_ROWS);
+			REQUIRE(msg != MessageType::EXCHANGE_END);
+		}
+	}
+
+	// Second query on the same mock Worker: QUERY_READY transitions WaitUntilReady to READY and allows Sink/Combine/
+	// FinishStage to send EXCHANGE_ROWS and EXCHANGE_END.
+	{
+		std::lock_guard<std::mutex> lk(gate_lock);
+		start_received = false;
+		send_failure = false;
+		send_ready = false;
+		done_reading = false;
+		received_after_start.clear();
+	}
+	ResultStream active_ready(conn.Submit("SELECT 1"));
+	auto ready_query = state->GetQuery(ctx, plan);
+	{
+		std::unique_lock<std::mutex> lk(gate_lock);
+		gate_cv.wait(lk, [&]() { return start_received; });
+	}
+	auto ready_signal = make_shared_ptr<InterruptDoneSignalState>();
+	InterruptState ready_waiter(ready_signal);
+	REQUIRE(ready_query->WaitUntilReady(ready_waiter) == CoordinatorQuery::ReadyState::BLOCKED);
+	{
+		std::lock_guard<std::mutex> lk(gate_lock);
+		send_ready = true;
+	}
+	gate_cv.notify_all();
+	ready_signal->Await();
+	REQUIRE(ready_query->WaitUntilReady(ready_waiter) == CoordinatorQuery::ReadyState::READY);
+
+	auto ready_gstate = stage_sink.GetGlobalSinkState(ctx);
+	auto ready_lstate = stage_sink.GetLocalSinkState(exec_ctx);
+	OperatorSinkInput ready_sink_input {*ready_gstate, *ready_lstate, ready_waiter};
+	OperatorSinkCombineInput ready_combine_input {*ready_gstate, *ready_lstate, ready_waiter};
+	REQUIRE(stage_sink.Sink(exec_ctx, chunk, ready_sink_input) == SinkResultType::NEED_MORE_INPUT);
+	REQUIRE(stage_sink.Combine(exec_ctx, ready_combine_input) == SinkCombineResultType::FINISHED);
+	ready_query->FinishStage(0);
+	const auto bytes_after_finish = ready_query->GetOutput(0)->BytesSent();
+	REQUIRE(bytes_after_finish > 0);
+
+	// When all consumers close while the query is still READY, Combine returns FINISHED without sending.
+	ready_query->GetOutput(0)->CloseConsumer(0);
+	auto closed_lstate = stage_sink.GetLocalSinkState(exec_ctx);
+	OperatorSinkCombineInput closed_combine_input {*ready_gstate, *closed_lstate, ready_waiter};
+	REQUIRE(stage_sink.Combine(exec_ctx, closed_combine_input) == SinkCombineResultType::FINISHED);
+	REQUIRE(ready_query->GetOutput(0)->BytesSent() == bytes_after_finish);
+
+	ready_gstate.reset();
+	ready_query.reset();
+	state->StatementEnd(ctx, nullptr);
+	active_ready.Close();
+
+	{
+		std::unique_lock<std::mutex> lk(gate_lock);
+		gate_cv.wait(lk, [&]() { return done_reading; });
+		REQUIRE(std::find(received_after_start.begin(), received_after_start.end(), MessageType::EXCHANGE_ROWS) !=
+		        received_after_start.end());
+		REQUIRE(std::find(received_after_start.begin(), received_after_start.end(), MessageType::EXCHANGE_END) !=
+		        received_after_start.end());
+	}
+}
+
 TEST_CASE("Streaming completion metrics handle large TopN, GROUPING SETS, CTE hash join, and undecided race "
           "(DSK-IFACE-015)",
           "[ops][streaming]") {
@@ -2485,6 +2719,148 @@ TEST_CASE("Streaming completion metrics handle large TopN, GROUPING SETS, CTE ha
 			        before.at("coordinator_queries_cancelled").value + 1);
 			REQUIRE(after.at("coordinator_queries_succeeded").value ==
 			        before.at("coordinator_queries_succeeded").value);
+		}
+		Run(coord, "SET threads = 2");
+	}
+
+	SECTION("Buffered CTE hash join abandoned mid-probe always counts as cancelled") {
+		OpsFixture fixture(3);
+		auto &coord = fixture.cluster.Coordinator();
+
+		// Probe 1 (deterministic): threads = 1, 100,000-row probe table, 64MB streaming buffer.
+		// Fetching 32 chunks (65,536 rows < 100,000) stalls P_probe at PIPELINE_BROADCAST_HIGH_WATERMARK_CHUNKS while
+		// MP_build has already completed (completed + 2 == total). Closing mid-probe must count as cancelled.
+		Run(coord, "SET threads = 1");
+		{
+			const auto before = ReadMetrics(coord);
+			Connection client(fixture.cluster.Instance(0));
+			Run(client, "CREATE TEMP TABLE local_big AS SELECT 0 AS i FROM range(100000)");
+			Run(client, "SET duckskein_execution = 'force'");
+			Run(client, "SET max_streaming_buffer_size = '64MB'");
+			ResultStream stream(
+			    client.Submit("WITH c AS MATERIALIZED (SELECT l.i, s.c FROM local_big l INNER JOIN "
+			                  "(SELECT 0 AS i, count(*) AS c FROM fact) s ON l.i = s.i) SELECT * FROM c"));
+			idx_t rows = 0;
+			for (idx_t c = 0; c < 32; c++) {
+				auto chunk = fetch_one_chunk_via_try_fetch(stream);
+				REQUIRE(chunk);
+				rows += chunk->size();
+			}
+			REQUIRE(rows == 65536);
+			stream.Close();
+			const auto after = ReadMetrics(coord);
+			REQUIRE(after.at("coordinator_queries_started").value ==
+			        before.at("coordinator_queries_started").value + 1);
+			REQUIRE(after.at("coordinator_queries_cancelled").value ==
+			        before.at("coordinator_queries_cancelled").value + 1);
+			REQUIRE(after.at("coordinator_queries_succeeded").value ==
+			        before.at("coordinator_queries_succeeded").value);
+		}
+
+		// Case B: reading all 10 rows of a small INNER JOIN inside MATERIALIZED CTE without a trailing EOF fetch still
+		// counts as succeeded at both threads = 1 and threads = 4.
+		for (const idx_t threads : {idx_t(1), idx_t(4)}) {
+			Run(coord, StringUtil::Format("SET threads = %llu", threads));
+			{
+				const auto before = ReadMetrics(coord);
+				Connection client(fixture.cluster.Instance(0));
+				Run(client, "CREATE TEMP TABLE local_ten AS SELECT 0 AS i FROM range(10)");
+				Run(client, "SET duckskein_execution = 'force'");
+				ResultStream stream(
+				    client.Submit("WITH c AS MATERIALIZED (SELECT l.i, s.c FROM local_ten l INNER JOIN "
+				                  "(SELECT 0 AS i, count(*) AS c FROM fact) s ON l.i = s.i) SELECT * FROM c"));
+				auto chunk = fetch_one_chunk_via_try_fetch(stream);
+				REQUIRE(chunk);
+				REQUIRE(chunk->size() == 10);
+				stream.Close();
+				const auto after = ReadMetrics(coord);
+				REQUIRE(after.at("coordinator_queries_succeeded").value ==
+				        before.at("coordinator_queries_succeeded").value + 1);
+				REQUIRE(after.at("coordinator_queries_cancelled").value ==
+				        before.at("coordinator_queries_cancelled").value);
+			}
+		}
+
+		// Probe 2: threads = 4, tiny streaming buffer, distributed ExchangeSource probe JOIN local build inside
+		// MATERIALIZED CTE. Fetching 1 chunk and closing must always count as cancelled.
+		Run(coord, "SET threads = 4");
+		for (idx_t iter = 0; iter < 5; iter++) {
+			const auto before = ReadMetrics(coord);
+			Connection client(fixture.cluster.Instance(0));
+			Run(client, "CREATE TEMP TABLE local_t AS SELECT 0 AS i");
+			Run(client, "SET duckskein_execution = 'force'");
+			Run(client, "SET max_streaming_buffer_size = '1B'");
+			ResultStream stream(client.Submit("WITH c AS MATERIALIZED (SELECT f.i, l.i AS li FROM fact f INNER JOIN "
+			                                  "local_t l ON (f.i * 0) = l.i) SELECT * FROM c"));
+			auto chunk = fetch_one_chunk_via_try_fetch(stream);
+			REQUIRE(chunk);
+			REQUIRE(chunk->size() > 0);
+			REQUIRE(chunk->size() < 30000);
+			stream.Close();
+			const auto after = ReadMetrics(coord);
+			INFO("Probe 2 iter=" << iter);
+			REQUIRE(after.at("coordinator_queries_started").value ==
+			        before.at("coordinator_queries_started").value + 1);
+			REQUIRE(after.at("coordinator_queries_cancelled").value ==
+			        before.at("coordinator_queries_cancelled").value + 1);
+			REQUIRE(after.at("coordinator_queries_succeeded").value ==
+			        before.at("coordinator_queries_succeeded").value);
+		}
+
+		// Single-producer Coordinator-side buffered CTE (threads = 1, preserve_insertion_order = true ->
+		// SOURCE_ORDERED) over an 11,000-row (6-chunk) sorted GROUP BY whose producer finishes all 6 chunks (< 32
+		// high watermark) and runs PhysicalCTE::Finalize() before chunk 5 is consumed: abandoning after 5 chunks hits
+		// the FINISHED-producer partial-read rejection (cancelled), while reading all 11,000 rows without a trailing
+		// EOF fetch hits the FINISHED-producer completion path (succeeded). `HAVING in_search_path(...)` keeps the
+		// sorted CTE on the Coordinator while Workers still run the distributed scan and partial aggregate.
+		Run(coord, "SET threads = 1");
+		{
+			const auto before = ReadMetrics(coord);
+			Connection client(fixture.cluster.Instance(0));
+			Run(client, "SET duckskein_execution = 'force'");
+			Run(client, "SET preserve_insertion_order = true");
+			Run(client, "SET max_streaming_buffer_size = '1B'");
+			ResultStream stream(client.Submit(
+			    "WITH c AS MATERIALIZED (SELECT i % 11000 AS k, count(*) AS cnt FROM fact GROUP BY 1 "
+			    "HAVING in_search_path(CASE WHEN count(*) IS NULL THEN '' ELSE '' END, 'main') ORDER BY 1) "
+			    "SELECT k, cnt FROM c"));
+			idx_t rows = 0;
+			for (idx_t c = 0; c < 5; c++) {
+				auto chunk = fetch_one_chunk_via_try_fetch(stream);
+				REQUIRE(chunk);
+				rows += chunk->size();
+			}
+			REQUIRE(rows < 11000);
+			stream.Close();
+			const auto after = ReadMetrics(coord);
+			REQUIRE(after.at("coordinator_queries_cancelled").value ==
+			        before.at("coordinator_queries_cancelled").value + 1);
+			REQUIRE(after.at("coordinator_queries_succeeded").value ==
+			        before.at("coordinator_queries_succeeded").value);
+		}
+		{
+			const auto before = ReadMetrics(coord);
+			Connection client(fixture.cluster.Instance(0));
+			Run(client, "SET duckskein_execution = 'force'");
+			Run(client, "SET preserve_insertion_order = true");
+			Run(client, "SET max_streaming_buffer_size = '1B'");
+			ResultStream stream(client.Submit(
+			    "WITH c AS MATERIALIZED (SELECT i % 11000 AS k, count(*) AS cnt FROM fact GROUP BY 1 "
+			    "HAVING in_search_path(CASE WHEN count(*) IS NULL THEN '' ELSE '' END, 'main') ORDER BY 1) "
+			    "SELECT k, cnt FROM c"));
+			idx_t rows = 0;
+			while (rows < 11000) {
+				auto chunk = fetch_one_chunk_via_try_fetch(stream);
+				REQUIRE(chunk);
+				rows += chunk->size();
+			}
+			REQUIRE(rows == 11000);
+			stream.Close();
+			const auto after = ReadMetrics(coord);
+			REQUIRE(after.at("coordinator_queries_succeeded").value ==
+			        before.at("coordinator_queries_succeeded").value + 1);
+			REQUIRE(after.at("coordinator_queries_cancelled").value ==
+			        before.at("coordinator_queries_cancelled").value);
 		}
 		Run(coord, "SET threads = 2");
 	}

@@ -738,9 +738,14 @@ private:
 	struct BufferedCteTrack {
 		bool checked = false;
 		bool active = false;
+		bool spill_scheduled = false;
 		shared_ptr<PipelineBroadcastExchange> exchange;
 		idx_t consumer_idx = 0;
 		optional_ptr<PhysicalOperator> spill_join;
+		// Retained until OnExchangeClose (or sink destruction) so Executor::CancelTasks()'s events.clear() cannot
+		// destroy P_spill before ExchangeSourceGlobalState::~ExchangeSourceGlobalState() observes HasSourceState(),
+		// regardless of std::vector::clear() destruction order across C++ standard libraries.
+		shared_ptr<Pipeline> spill_pipeline;
 	};
 
 	void RecordBufferedCteSource(Pipeline &pipeline) const {
@@ -766,12 +771,14 @@ private:
 		}
 		auto producers = cte_source->exchange->GetProducerPipelines();
 		optional_ptr<PhysicalOperator> spill_join;
+		shared_ptr<Pipeline> spill_pipeline;
 		if (producers.size() == 2) {
 			for (idx_t i = 0; i < 2; i++) {
 				auto candidate_src = producers[i].get().GetSource();
 				if (candidate_src && candidate_src->type == PhysicalOperatorType::HASH_JOIN &&
 				    PipelineHasIntermediateOperator(producers[1 - i].get(), *candidate_src)) {
 					spill_join = candidate_src;
+					spill_pipeline = producers[i].get().shared_from_this();
 					break;
 				}
 			}
@@ -786,6 +793,7 @@ private:
 		buffered_cte.exchange = cte_source->exchange;
 		buffered_cte.consumer_idx = cte_source->consumer_idx;
 		buffered_cte.spill_join = spill_join;
+		buffered_cte.spill_pipeline = std::move(spill_pipeline);
 	}
 
 	// Called from OnExchangeClose after Executor::CancelTasks() has drained all tasks to zero (while PhysicalPlan
@@ -796,6 +804,8 @@ private:
 		shared_ptr<PipelineBroadcastExchange> exchange;
 		idx_t consumer_idx = 0;
 		optional_ptr<PhysicalOperator> spill_join;
+		shared_ptr<Pipeline> spill_pipeline;
+		bool spill_scheduled = false;
 		idx_t sunk_rows = 0;
 		{
 			std::lock_guard<std::mutex> guard(track_lock);
@@ -809,7 +819,21 @@ private:
 			exchange = buffered_cte.exchange;
 			consumer_idx = buffered_cte.consumer_idx;
 			spill_join = buffered_cte.spill_join;
+			spill_pipeline = buffered_cte.spill_pipeline;
+			spill_scheduled = buffered_cte.spill_scheduled;
 			sunk_rows = emitted_rows;
+		}
+		if (spill_pipeline) {
+			// P_spill has a required intra-dependency on P_probe, so P_spill->ResetSource(false) only runs after every
+			// P_probe task has finished Combine() and P_probe's PipelineEvent has completed. Because
+			// Executor::CancelTasks() has already drained all tasks to zero, HasSourceState() is final.
+			const bool has_source_state = spill_pipeline->HasSourceState();
+			std::lock_guard<std::mutex> guard(track_lock);
+			if (has_source_state) {
+				buffered_cte.spill_scheduled = true;
+			}
+			spill_scheduled = buffered_cte.spill_scheduled;
+			buffered_cte.spill_pipeline.reset();
 		}
 		ProgressData invalid_progress;
 		invalid_progress.SetInvalid();
@@ -820,8 +844,9 @@ private:
 		}
 		if (sink_prog.total > sink_prog.done) {
 			// Exchange producer_state is still ACTIVE: PhysicalCTE::Finalize() has not run, so P_spill cannot have
-			// completed yet. completed + 2 == total guarantees every other pipeline (including P_probe) completed.
-			if (!spill_join || total < 2 || completed + 2 != total) {
+			// completed yet. Require P_spill to have been scheduled (proving P_probe completed) plus completed + 2 ==
+			// total (every other MetaPipeline completed) and an empty non-spilled spill pipeline.
+			if (!spill_join || !spill_scheduled || total < 2 || completed + 2 != total) {
 				return false;
 			}
 			if (scan_prog.done != sink_prog.done || sunk_rows != static_cast<idx_t>(sink_prog.done)) {
@@ -833,7 +858,7 @@ private:
 		if (scan_prog.done != scan_prog.total || sunk_rows != static_cast<idx_t>(scan_prog.total)) {
 			return false;
 		}
-		return completed + 1 == total || (spill_join && total >= 2 && completed + 2 == total &&
+		return completed + 1 == total || (spill_join && spill_scheduled && total >= 2 && completed + 2 == total &&
 		                                  IsEmptyHashJoinSpillPipeline(context, *spill_join));
 	}
 
@@ -1719,16 +1744,25 @@ void CoordinatorQuery::HandleWindowHaloSlice(idx_t worker, WindowHaloSliceMessag
 	}
 }
 
-bool CoordinatorQuery::WaitUntilReady(const InterruptState &interrupt_state) {
+CoordinatorQuery::ReadyState CoordinatorQuery::WaitUntilReady(const InterruptState &interrupt_state) {
 	std::lock_guard<std::mutex> guard(lock);
-	if (ready_workers >= plan->workers.size() || failed || stopping) {
-		return true;
+	if (failed || stopping) {
+		return ReadyState::FAILED;
+	}
+	if (ready_workers >= plan->workers.size()) {
+		return ReadyState::READY;
 	}
 	ready_waiters.push_back(interrupt_state);
-	return false;
+	return ReadyState::BLOCKED;
 }
 
 void CoordinatorQuery::FinishStage(uint32_t stage) {
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		if (failed || stopping || ready_workers < plan->workers.size()) {
+			return;
+		}
+	}
 	auto &output = *exchanges.GetOutput(stage);
 	output.Finish();
 	AddStatistics({stage, output.RowsSent(), output.BytesSent()});
