@@ -113,8 +113,9 @@ struct JoinKeys {
 	}
 };
 
-// Returns `expression` for the hash of a row. If it fails, the join might not even need the value, for example because
-// the other side is empty. So such a row is sent with NULL as its key, and the join reports the error.
+// Returns `expression` for the hash of a row. If it fails, a join might not even need the value, for example because
+// the other side is empty. So such a row is sent with NULL as its key, and the operator that needs the value reports
+// the error.
 unique_ptr<Expression> MakeHashKey(const Expression &expression) {
 	if (!expression.CanThrow()) {
 		return expression.Copy();
@@ -629,7 +630,17 @@ Fragment Fragmenter::PlaceUnion(PhysicalOperator &op, bool order_matters) {
 }
 
 Fragment Fragmenter::PlaceAggregate(PhysicalOperator &op) {
-	auto child = PlaceChild(op, 0, false);
+	bool order_matters = NeedsOrderedInput(op, 0, false);
+	if (order_matters) {
+		// DuckDB says so for most aggregates without groups, if only because of the last digits of a sum. Its threads
+		// do not keep the order either. So it counts if the rows have to move in any case, as for list, but does not
+		// keep the Workers from aggregating them.
+		const auto aggregation = DescribeAggregation(op);
+		TwoStageAggregate split;
+		order_matters =
+		    !TrySplitAggregate(context, aggregation.groups, aggregation.aggregates, aggregation.filter_columns, split);
+	}
+	auto child = Place(op.children[0].get(), order_matters);
 	const bool reads_scan_directly = child.distribution == Distribution::SINGLE && child.inputs.empty();
 	if (op.type == PhysicalOperatorType::PARTITIONED_AGGREGATE && !reads_scan_directly) {
 		return PlaceAggregate(MakeHashAggregate(op.Cast<PhysicalPartitionedAggregate>()), std::move(child));
@@ -680,11 +691,7 @@ Fragment Fragmenter::PlaceAggregate(PhysicalOperator &op, Fragment child) {
 		child.root =
 		    make_aggregate(split.types, std::move(split.export_states), CopyAll(aggregation.groups), false, child);
 		child.hash_columns.clear();
-		Exchange exchange;
-		exchange.kind = group_columns.empty() ? ExchangeKind::GATHER : ExchangeKind::REPARTITION;
-		exchange.hash_columns = group_columns.empty() ? vector<idx_t>() : groups;
-		exchange.ordered = group_columns.empty() && NeedsOrderedInput(op, 0, false);
-		auto states = CutStage(child, std::move(exchange));
+		auto states = group_columns.empty() ? CutStage(child, ExchangeKind::GATHER) : Repartition(child, groups);
 		for (idx_t i = 0; i < aggregation.grouping_functions.size(); i++) {
 			split.results.push_back(make_uniq<BoundReferenceExpression>(LogicalType::BIGINT, split.types.size()));
 			split.types.push_back(LogicalType::BIGINT);
@@ -753,15 +760,19 @@ Fragment Fragmenter::PlaceWindow(PhysicalWindow &op) {
 	    !FindWorkerObstacle(context, op).empty()) {
 		return PlaceOnOne(op, {child}, false);
 	}
-	vector<idx_t> partition_columns;
-	for (const auto &expression : op.select_list) {
-		const auto columns = GetColumns(expression->Cast<BoundWindowExpression>().Partitions());
-		if (columns.empty() || (!partition_columns.empty() && columns != partition_columns)) {
-			return PlaceOnOne(op, {child}, false);
-		}
-		partition_columns = columns;
+	// DuckDB only puts windows with the same partitions into one operator.
+	const auto &partitions = op.select_list[0]->Cast<BoundWindowExpression>().Partitions();
+	if (partitions.empty()) {
+		return PlaceOnOne(op, {child}, false);
 	}
-	if (!IsPartitionedBy(child, partition_columns)) {
+	const auto partition_columns = GetColumns(partitions);
+	if (partition_columns.empty()) {
+		vector<unique_ptr<Expression>> keys;
+		for (const auto &partition : partitions) {
+			keys.push_back(MakeHashKey(*partition));
+		}
+		child = Repartition(child, keys, NullKeys::TOGETHER);
+	} else if (!IsPartitionedBy(child, partition_columns)) {
 		child = Repartition(child, partition_columns);
 	}
 	KeepNullKeysTogether(child);

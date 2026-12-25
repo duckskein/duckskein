@@ -836,6 +836,46 @@ TEST_CASE("Workers divide both sides of a join on expressions (DSK-OPT-032)", "[
 	}
 }
 
+TEST_CASE("Workers compute windows that are partitioned by expressions (DSK-OPT-034)", "[queries]") {
+	constexpr idx_t ROWS = 3000;
+	TestTables tables;
+	tables.Create("t", ROWS,
+	              "i, i % 100 AS a, if(i % 11 = 0, NULL, i % 7) AS b, if(i % 2 = 0, 'x', 'X') || i % 50 AS s");
+	for (const string windows : {
+	         "row_number() OVER (PARTITION BY a + 1 ORDER BY i) AS x, 0 AS y",
+	         "sum(i) OVER (PARTITION BY lower(s) ORDER BY i) AS x, 0 AS y",
+	         "row_number() OVER (PARTITION BY s COLLATE NOCASE ORDER BY i) AS x, 0 AS y",
+	         "sum(i) OVER (PARTITION BY b + 1, a ORDER BY i) AS x, count(*) OVER (PARTITION BY a, b + 1) AS y",
+	         "sum(i) OVER (PARTITION BY a, b ORDER BY i) AS x, max(i) OVER (PARTITION BY b, a) AS y",
+	     }) {
+		INFO(windows);
+		tables.Cluster().Compare("SELECT i, " + windows + " FROM t");
+		// Every row goes to one Worker, and the Coordinator gets one row from each.
+		const auto rows = tables.RowsSent("SELECT sum(x), sum(y) FROM (SELECT " + windows + " FROM t)");
+		REQUIRE(rows == vector<idx_t> {ROWS, 3});
+	}
+	// Nothing is known about where the rows are afterwards.
+	tables.Cluster().Compare(
+	    "SELECT i, sum(i) OVER (PARTITION BY a % 5 ORDER BY i), count(*) OVER (PARTITION BY a % 3), "
+	    "max(i) OVER (PARTITION BY a) FROM t");
+	REQUIRE_THAT(tables.Cluster().FailDistributed("SELECT count(*) OVER (PARTITION BY s::INTEGER) FROM t"),
+	             Contains("Could not convert string"));
+}
+
+TEST_CASE("Workers aggregate unions although the last digits depend on the order (DSK-OPT-035)", "[queries]") {
+	TestTables tables;
+	tables.Create("a", 3000, "i, i / 2 AS d");
+	tables.Create("b", 1500, "i, i / 4 AS d");
+	const string rows = " FROM (FROM a UNION ALL FROM b)";
+	for (const string aggregates : {"sum(d)", "avg(d), count(*)", "round(stddev(d), 6)", "max(d), arg_max(i, d)"}) {
+		INFO(aggregates);
+		tables.Cluster().Compare("SELECT " + aggregates + rows);
+		REQUIRE(tables.RowsSent("SELECT " + aggregates + rows) == vector<idx_t> {3});
+	}
+	// These get all rows, in the order of the inputs.
+	tables.Cluster().Compare("SELECT len(list(d))" + rows);
+}
+
 TEST_CASE("Rows with NULL as join key do not burden one Worker (DSK-OPT-033)", "[queries]") {
 	constexpr idx_t ROWS = 6000;
 	TestTables tables;
