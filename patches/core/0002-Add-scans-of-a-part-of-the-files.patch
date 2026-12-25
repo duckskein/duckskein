@@ -58,7 +58,7 @@ index 18ec4822bcf..058fac5307c 100644
  	}
  	// The current reader has rowgroups left to be scanned
 diff --git a/extension/parquet/read_single_parquet_file.cpp b/extension/parquet/read_single_parquet_file.cpp
-index 8388e8bc911..6a4043f1205 100644
+index 0651ed955fe..1c471ecfc2c 100644
 --- a/extension/parquet/read_single_parquet_file.cpp
 +++ b/extension/parquet/read_single_parquet_file.cpp
 @@ -253,7 +253,18 @@ static unique_ptr<GlobalTableFunctionState> ReadSingleParquetFileInitGlobal(Clie
@@ -81,7 +81,7 @@ index 8388e8bc911..6a4043f1205 100644
  	return std::move(result);
  }
  
-@@ -607,6 +618,7 @@ TableFunctionMultiFileSettings ParquetScanFunction::GetMultiFileSettings() {
+@@ -614,6 +625,7 @@ TableFunctionMultiFileSettings ParquetScanFunction::GetMultiFileSettings() {
  	// the order the filters are best applied in is learned while reading, and carries over to the next file
  	settings.reuses_local_state = true;
  	settings.reports_bytes_scanned = true;
@@ -289,7 +289,7 @@ index 41d315b30ac..ac422c221b0 100644
  	virtual void AddVirtualColumn(column_t virtual_column_id) {
  		throw InternalException("Reader %s does not support AddVirtualColumn", GetReaderType());
 diff --git a/src/include/duckdb/common/multi_file/multi_file_function.hpp b/src/include/duckdb/common/multi_file/multi_file_function.hpp
-index fb8969574c1..495a7d84cc8 100644
+index fb8969574c1..60958f8f6d2 100644
 --- a/src/include/duckdb/common/multi_file/multi_file_function.hpp
 +++ b/src/include/duckdb/common/multi_file/multi_file_function.hpp
 @@ -846,15 +846,24 @@ public:
@@ -323,6 +323,81 @@ index fb8969574c1..495a7d84cc8 100644
  				result->readers.push_back(make_uniq<MultiFileReaderData>(std::move(bind_data.initial_reader)));
  			}
  		}
+@@ -1184,7 +1193,11 @@ public:
+ 		auto &file_row_number_idx = bind_data.reader_bind.file_row_number_idx;
+ 		if (file_row_number_idx.IsValid() && file_row_number_idx.GetIndex() == primary_index) {
+ 			// the column is read from the row number virtual column of the reader
+-			if (!opened_a_file || bind_data.file_list->GetExpandResult() == FileExpandResult::MULTIPLE_FILES) {
++			if (!opened_a_file || bind_data.file_list->GetExpandResult() != FileExpandResult::SINGLE_FILE) {
++				return nullptr;
++			}
++			const auto first_file = bind_data.file_list->GetFirstFile();
++			if (first_file.row_groups || bind_data.initial_reader->file.path != first_file.path) {
+ 				return nullptr;
+ 			}
+ 			return bind_data.initial_reader->GetVirtualColumnStatistics(
+@@ -1223,12 +1236,23 @@ public:
+ 		if (!opened_a_file && bind_data.union_readers.empty()) {
+ 			return nullptr;
+ 		}
++		if (bind_data.file_list->IsEmpty()) {
++			return nullptr;
++		}
+ 		// NOTE: we do not want to parse the file metadata for the sole purpose of getting column statistics
+ 		const bool multiple_files = bind_data.file_list->GetExpandResult() == FileExpandResult::MULTIPLE_FILES;
+ 		// multiple files: only if every file was opened at bind (union_by_name, maximum_sample_files or
+-		// maximum_files_for_stats)
+-		if (multiple_files && bind_data.union_readers.size() != bind_data.file_list->GetTotalFileCount()) {
+-			return nullptr;
++		// maximum_files_for_stats) and matches the current file list
++		if (multiple_files) {
++			const auto files = bind_data.file_list->GetAllFiles();
++			if (bind_data.union_readers.size() != files.size()) {
++				return nullptr;
++			}
++			for (idx_t i = 0; i < files.size(); i++) {
++				if (bind_data.union_readers[i]->file.path != files[i].path) {
++					return nullptr;
++				}
++			}
+ 		}
+ 		auto get_statistics = [&](BaseUnionData &reader) {
+ 			unique_ptr<BaseStatistics> stats;
+@@ -1268,8 +1292,17 @@ public:
+ 				}
+ 			}
+ 		} else {
+-			result = bind_data.initial_reader ? bind_data.initial_reader->GetStatistics(context, col_name)
+-			                                  : bind_data.union_readers[0]->GetStatistics(context, col_name);
++			const auto first_file = bind_data.file_list->GetFirstFile();
++			if (bind_data.initial_reader) {
++				if (bind_data.initial_reader->file.path != first_file.path) {
++					return nullptr;
++				}
++				result = bind_data.initial_reader->GetStatistics(context, col_name);
++			} else if (bind_data.union_readers[0]->file.path == first_file.path) {
++				result = bind_data.union_readers[0]->GetStatistics(context, col_name);
++			} else {
++				return nullptr;
++			}
+ 			if (result && (result->GetType() != bind_data.types[primary_index] ||
+ 			               (!bind_data.file_options.bound_schema.empty() &&
+ 			                !bind_data.MatchesPhysicalColumn(primary_index, col_name, result->GetType())))) {
+@@ -1361,8 +1394,13 @@ public:
+ 		    data.file_options.union_by_name || data.union_readers.size() > 1 || !data.initial_reader;
+ 		if (!data.union_readers.empty() && opened_for_statistics &&
+ 		    data.union_readers.size() == data.file_list->GetTotalFileCount()) {
++			const auto files = data.file_list->GetAllFiles();
++			bool readers_match = data.union_readers.size() == files.size();
++			for (idx_t i = 0; readers_match && i < files.size(); i++) {
++				readers_match = data.union_readers[i]->file.path == files[i].path && !files[i].row_groups;
++			}
+ 			// check if we can get a cardinality estimate from the (already opened) union readers
+-			bool has_exact_cardinality = true;
++			bool has_exact_cardinality = readers_match;
+ 			idx_t cardinality = 0;
+ 			for (auto &union_data : data.union_readers) {
+ 				auto file_cardinality = union_data->TryGetCardinalityEstimate();
 diff --git a/src/include/duckdb/common/multi_file/table_function_multi_file.hpp b/src/include/duckdb/common/multi_file/table_function_multi_file.hpp
 index 0a229cd5f4d..036e5e55ba8 100644
 --- a/src/include/duckdb/common/multi_file/table_function_multi_file.hpp
@@ -413,10 +488,10 @@ index 471ad0e93c3..2e7975206b8 100644
      test_table_info.cpp
 diff --git a/test/api/test_partial_file_scan.cpp b/test/api/test_partial_file_scan.cpp
 new file mode 100644
-index 00000000000..772cf0329c0
+index 00000000000..9e03b121a42
 --- /dev/null
 +++ b/test/api/test_partial_file_scan.cpp
-@@ -0,0 +1,187 @@
+@@ -0,0 +1,195 @@
 +#include "catch.hpp"
 +#include "test_helpers.hpp"
 +
@@ -591,6 +666,14 @@ index 00000000000..772cf0329c0
 +	auto partial_count = fixture.Scan("SELECT count(*) FROM '" + path + "'", {FilePart(path, 0, 1, 3)});
 +	REQUIRE_NO_FAIL(*partial_count);
 +	REQUIRE(CHECK_COLUMN(partial_count, 0, {4096}));
++	// Replacing a multi-file scan's file_list with file 2 while keeping file 0's initial_reader must not use file 0's
++	// min/max statistics to prune a filter matching file 2 (i >= 25000).
++	const auto all_files = "['" + StringUtil::Join(fixture.paths, "', '") + "']";
++	auto filtered_other = fixture.Scan("SELECT count(*), sum(i) FROM read_parquet(" + all_files + ") WHERE i >= 25000",
++	                                   {FilePart(fixture.paths[2], 2, 0, 5)});
++	REQUIRE_NO_FAIL(*filtered_other);
++	REQUIRE(CHECK_COLUMN(filtered_other, 0, {5720}));
++	REQUIRE(CHECK_COLUMN(filtered_other, 1, {159356340}));
 +	fixture.replaced->pre_optimize = false;
 +	fixture.replaced->keep_initial_reader = false;
 +}

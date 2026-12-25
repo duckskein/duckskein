@@ -64,7 +64,7 @@ index 6395e504c2c..a9780e7a4b2 100644
  	return std::move(data);
  }
 diff --git a/extension/parquet/read_single_parquet_file.cpp b/extension/parquet/read_single_parquet_file.cpp
-index a476ef70a35..8388e8bc911 100644
+index a476ef70a35..0651ed955fe 100644
 --- a/extension/parquet/read_single_parquet_file.cpp
 +++ b/extension/parquet/read_single_parquet_file.cpp
 @@ -1,5 +1,7 @@
@@ -95,7 +95,7 @@ index a476ef70a35..8388e8bc911 100644
  	if (IsVirtualColumn(column_index)) {
  		return ParquetReader::ReadVirtualColumnStatistics(context, parquet_data.options, parquet_data.metadata,
  		                                                  column_index);
-@@ -458,6 +464,34 @@ static vector<PartitionStatistics> ReadSingleParquetFilePartitionStats(ClientCon
+@@ -458,6 +464,39 @@ static vector<PartitionStatistics> ReadSingleParquetFilePartitionStats(ClientCon
  	return result;
  }
  
@@ -123,6 +123,11 @@ index a476ef70a35..8388e8bc911 100644
 +	result->cardinality = deserializer.ReadProperty<optional_idx>(105, "cardinality");
 +	result->projection_expressions = deserializer.ReadProperty<unordered_map<idx_t, ParquetReaderProjectionExpression>>(
 +	    106, "projection_expressions");
++	for (const auto &entry : result->projection_expressions) {
++		if (entry.first >= result->columns.size() || entry.second.return_type != LogicalType::BIGINT) {
++			throw SerializationException("Physical plan codec: invalid Parquet projection expression");
++		}
++	}
 +	result->options.variant_legacy_encoding = deserializer.ReadProperty<bool>(107, "variant_legacy_encoding");
 +	return std::move(result);
 +}
@@ -130,7 +135,25 @@ index a476ef70a35..8388e8bc911 100644
  bool ParquetScanFunction::ProjectionExpressionPushdown(ClientContext &context,
                                                         const TableFunctionProjectionExpressionInput &input) {
  	if (input.expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
-@@ -573,6 +607,8 @@ TableFunctionMultiFileSettings ParquetScanFunction::GetMultiFileSettings() {
+@@ -474,7 +513,8 @@ bool ParquetScanFunction::ProjectionExpressionPushdown(ClientContext &context,
+ 	}
+ 	// Don't do pushdown with multiple files - the metadata of all but the first file is not available upfront, and
+ 	// the files may have their columns in a different order
+-	if (bind_data.file_list->GetExpandResult() == FileExpandResult::MULTIPLE_FILES || !bind_data.initial_reader) {
++	if (bind_data.file_list->GetExpandResult() != FileExpandResult::SINGLE_FILE || !bind_data.initial_reader ||
++	    bind_data.initial_reader->file.path != bind_data.file_list->GetFirstFile().path) {
+ 		return false;
+ 	}
+ 	const auto &column_id = input.get.GetColumnIds()[input.column_index];
+@@ -529,6 +569,7 @@ bool ParquetScanFunction::ProjectionExpressionPushdown(ClientContext &context,
+ 		reader.columns[idx].type = type;
+ 	}
+ 	auto &data = bind_data.bind_data->Cast<TableFunctionMultiFileData>();
++	data.options.multi_file_scan = false;
+ 	if (idx < data.options.expected_types.size()) {
+ 		data.options.expected_types[idx] = type;
+ 	}
+@@ -573,6 +614,8 @@ TableFunctionMultiFileSettings ParquetScanFunction::GetMultiFileSettings() {
  	// the order the filters are best applied in is learned while reading, and carries over to the next file
  	settings.reuses_local_state = true;
  	settings.reports_bytes_scanned = true;
@@ -697,10 +720,10 @@ index 26426f4edd9..baf9e186033 100644
                                       JoinType join_type, idx_t estimated_cardinality,
 diff --git a/src/execution/physical_plan_codec.cpp b/src/execution/physical_plan_codec.cpp
 new file mode 100644
-index 00000000000..993a690da10
+index 00000000000..1caff96561f
 --- /dev/null
 +++ b/src/execution/physical_plan_codec.cpp
-@@ -0,0 +1,1355 @@
+@@ -0,0 +1,1413 @@
 +#include "duckdb/execution/physical_plan_codec.hpp"
 +
 +#include "duckdb/catalog/catalog_entry/copy_function_catalog_entry.hpp"
@@ -971,6 +994,9 @@ index 00000000000..993a690da10
 +			auto index = object.ReadProperty<ProjectionIndex>(100, "index");
 +			unique_ptr<TableFilter> filter;
 +			object.ReadObject(101, "filter", [&](Deserializer &entry) { filter = TableFilter::Deserialize(entry); });
++			if (!filter || filter->filter_type != TableFilterType::EXPRESSION_FILTER) {
++				throw SerializationException("Physical plan codec: invalid table filter");
++			}
 +			result->PushFilter(index, std::move(filter));
 +		});
 +	});
@@ -1067,6 +1093,24 @@ index 00000000000..993a690da10
 +	auto parameters = deserializer.ReadProperty<vector<Value>>(208, "parameters");
 +	auto virtual_columns = deserializer.ReadProperty<virtual_column_map_t>(209, "virtual_columns");
 +	auto dynamic_filters = DeserializeDynamicFilters(deserializer, 210, "dynamic_filters", state);
++	for (const auto &column_id : column_ids) {
++		if (!column_id.IsVirtualColumn() &&
++		    (column_id.GetPrimaryIndex() >= names.size() || column_id.GetPrimaryIndex() >= returned_types.size())) {
++			throw SerializationException("Physical plan codec: table scan column index is out of range");
++		}
++	}
++	for (const auto proj_id : projection_ids) {
++		if (proj_id >= column_ids.size()) {
++			throw SerializationException("Physical plan codec: table scan projection index is out of range");
++		}
++	}
++	if (table_filters) {
++		for (const auto &entry : *table_filters) {
++			if (entry.GetIndex().GetIndex() >= column_ids.size()) {
++				throw SerializationException("Physical plan codec: table scan filter index is out of range");
++			}
++		}
++	}
 +	auto &scan =
 +	    state.plan
 +	        .Make<PhysicalTableScan>(std::move(op.types), std::move(function), std::move(bind_data),
@@ -1408,6 +1452,12 @@ index 00000000000..993a690da10
 +			throw SerializationException("Physical plan codec: %s cannot be a grouped aggregate",
 +			                             aggregate.Function().GetName());
 +		}
++		for (const auto &child : aggregate.GetChildren()) {
++			if (!child || child->GetExpressionClass() != ExpressionClass::BOUND_REF ||
++			    child->Cast<BoundReferenceExpression>().Index() >= child_columns) {
++				throw SerializationException("Physical plan codec: grouped aggregate argument is not a valid column");
++			}
++		}
 +		auto &filter = aggregate.GetFilterMutable();
 +		if (!filter) {
 +			continue;
@@ -1463,6 +1513,9 @@ index 00000000000..993a690da10
 +		CheckGroupIndexes(grouping_set, groups.size());
 +	}
 +	for (auto &grouping_function : grouping_functions) {
++		if (grouping_function.size() >= sizeof(int64_t) * 8 - 1) {
++			throw SerializationException("Physical plan codec: grouping function has too many columns");
++		}
 +		CheckGroupIndexes(grouping_function, groups.size());
 +	}
 +	return plan.Make<PhysicalHashAggregate>(deserializer.Get<ClientContext &>(), std::move(op.types),
@@ -1482,6 +1535,11 @@ index 00000000000..993a690da10
 +PhysicalOperator &DeserializePerfectHashAggregate(Deserializer &deserializer, OperatorFields &op, PhysicalPlan &plan) {
 +	const idx_t child_columns = op.children[0].get().types.size();
 +	auto aggregates = DeserializeGroupedAggregates(deserializer, child_columns);
++	for (const auto &aggregate : aggregates) {
++		if (aggregate->Cast<BoundAggregateExpression>().IsDistinct()) {
++			throw SerializationException("Physical plan codec: perfect hash aggregate cannot be distinct");
++		}
++	}
 +	auto groups = DeserializeExpressions(deserializer, 202, "groups", ExpressionClass::BOUND_REF);
 +	CheckGroupColumnReferences(groups, child_columns);
 +	auto group_minima = deserializer.ReadProperty<vector<Value>>(203, "group_minima");
@@ -1533,6 +1591,9 @@ index 00000000000..993a690da10
 +
 +PhysicalOperator &DeserializeWindow(Deserializer &deserializer, OperatorFields &op, PhysicalPlan &plan) {
 +	auto select_list = DeserializeExpressions(deserializer, 200, "select_list", ExpressionClass::BOUND_WINDOW);
++	if (select_list.empty()) {
++		throw SerializationException("Physical plan codec: window has no expressions");
++	}
 +	OperatorPartitionInfo partition_info;
 +	deserializer.ReadObject(201, "partition_info",
 +	                        [&](Deserializer &object) { partition_info = DeserializePartitionInfo(object); });
@@ -1839,6 +1900,9 @@ index 00000000000..993a690da10
 +	}
 +	case PhysicalOperatorType::UNNEST: {
 +		auto select_list = DeserializeExpressions(deserializer, 200, "select_list", ExpressionClass::BOUND_UNNEST);
++		if (select_list.empty()) {
++			throw SerializationException("Physical plan codec: unnest has no expressions");
++		}
 +		return plan.Make<PhysicalUnnest>(std::move(op.types), std::move(select_list), op.estimated_cardinality);
 +	}
 +	case PhysicalOperatorType::UNION: {
@@ -1865,6 +1929,9 @@ index 00000000000..993a690da10
 +		return DeserializeAsOfJoin(deserializer, op, state);
 +	case PhysicalOperatorType::BLOCKWISE_NL_JOIN: {
 +		auto join_type = deserializer.ReadProperty<JoinType>(200, "join_type");
++		if (join_type == JoinType::MARK || join_type == JoinType::SINGLE) {
++			throw SerializationException("Physical plan codec: unsupported blockwise nested loop join type");
++		}
 +		auto condition = DeserializeExpression(deserializer, 201, "condition");
 +		return plan.Make<PhysicalBlockwiseNLJoin>(std::move(op.types), op.children[0], op.children[1],
 +		                                          std::move(condition), join_type, op.estimated_cardinality);
@@ -1877,7 +1944,21 @@ index 00000000000..993a690da10
 +	case PhysicalOperatorType::PERFECT_HASH_GROUP_BY:
 +		return DeserializePerfectHashAggregate(deserializer, op, plan);
 +	case PhysicalOperatorType::UNGROUPED_AGGREGATE: {
++		const idx_t child_columns = op.children[0].get().types.size();
 +		auto aggregates = DeserializeExpressions(deserializer, 200, "aggregates", ExpressionClass::BOUND_AGGREGATE);
++		for (const auto &expr : aggregates) {
++			auto &aggr = expr->Cast<BoundAggregateExpression>();
++			if (!aggr.IsDistinct()) {
++				continue;
++			}
++			for (const auto &child : aggr.GetChildren()) {
++				if (!child || child->GetExpressionClass() != ExpressionClass::BOUND_REF ||
++				    child->Cast<BoundReferenceExpression>().Index() >= child_columns) {
++					throw SerializationException(
++					    "Physical plan codec: distinct ungrouped aggregate argument is not a valid column");
++				}
++			}
++		}
 +		auto distinct_validity = deserializer.ReadProperty<TupleDataValidityType>(201, "distinct_validity");
 +		return plan.Make<PhysicalUngroupedAggregate>(std::move(op.types), std::move(aggregates),
 +		                                             op.estimated_cardinality, distinct_validity);
@@ -3427,10 +3508,10 @@ index 777a56fe732..471ad0e93c3 100644
      test_appender_api.cpp
 diff --git a/test/api/test_physical_plan_codec.cpp b/test/api/test_physical_plan_codec.cpp
 new file mode 100644
-index 00000000000..f40e1af1b7e
+index 00000000000..b141d776175
 --- /dev/null
 +++ b/test/api/test_physical_plan_codec.cpp
-@@ -0,0 +1,934 @@
+@@ -0,0 +1,1079 @@
 +#include "catch.hpp"
 +#include "test_helpers.hpp"
 +
@@ -3439,7 +3520,15 @@ index 00000000000..f40e1af1b7e
 +#include "duckdb/common/serializer/memory_stream.hpp"
 +#include "duckdb/execution/operator/aggregate/physical_hash_aggregate.hpp"
 +#include "duckdb/execution/operator/aggregate/physical_perfecthash_aggregate.hpp"
++#include "duckdb/execution/operator/aggregate/physical_ungrouped_aggregate.hpp"
 +#include "duckdb/execution/operator/aggregate/physical_window.hpp"
++#include "duckdb/execution/operator/join/physical_blockwise_nl_join.hpp"
++#include "duckdb/execution/operator/projection/physical_unnest.hpp"
++#include "duckdb/main/config.hpp"
++#include "duckdb/optimizer/optimizer_extension.hpp"
++#include "duckdb/planner/expression/bound_aggregate_expression.hpp"
++#include "duckdb/planner/expression/bound_constant_expression.hpp"
++#include "duckdb/planner/operator/logical_get.hpp"
 +#include "duckdb/common/multi_file/multi_file_list.hpp"
 +#include "duckdb/common/multi_file/multi_file_states.hpp"
 +#include "duckdb/planner/expression/bound_reference_expression.hpp"
@@ -3461,6 +3550,8 @@ index 00000000000..f40e1af1b7e
 +#include "duckdb/planner/filter/expression_filter.hpp"
 +#include "duckdb/planner/filter/table_filter_functions.hpp"
 +#include "duckdb/planner/planner.hpp"
++
++#include <filesystem>
 +
 +using namespace duckdb;
 +
@@ -4334,36 +4425,171 @@ index 00000000000..f40e1af1b7e
 +	});
 +}
 +
-+TEST_CASE("Test that single-file Parquet strlen pushdown survives path canonicalization",
++TEST_CASE("Test that the physical plan codec validates aggregate, scan, join, and window invariants",
 +          "[api][physical_plan_codec]") {
 +	DuckDB db(nullptr);
 +	Connection con(db);
-+	const auto abs_path = TestCreatePath("codec_strlen_rel.parquet");
-+	REQUIRE_NO_FAIL(con.Query("COPY (SELECT (10000 + i)::VARCHAR AS s FROM range(4096) r(i)) TO '" + abs_path +
-+	                          "' (ROW_GROUP_SIZE 2048)"));
++	REQUIRE_NO_FAIL(
++	    con.Query("CREATE TABLE t AS SELECT 'g' || i AS s, (i % 4)::TINYINT AS k, i AS v FROM range(100) r(i)"));
 +	con.context->RunFunctionInTransaction([&]() {
-+		auto plan = PlanQuery(*con.context, "SELECT sum(strlen(s)) FROM '" + abs_path + "'");
-+		auto scans = FindOperators<PhysicalTableScan>(plan->Root());
++		// PhysicalHashAggregate: invalid aggregate child expression, OOB child index, oversized grouping_functions.
++		auto hash_plan = PlanQuery(*con.context, "SELECT s, sum(v) FROM t GROUP BY s");
++		auto hashes = FindOperators<PhysicalHashAggregate>(hash_plan->Root());
++		REQUIRE(hashes.size() == 1);
++		auto &hash = hashes[0].get();
++		auto &aggr = hash.grouped_aggregate_data.aggregates[0]->Cast<BoundAggregateExpression>();
++		auto saved_child = std::move(aggr.GetChildrenMutable()[0]);
++		aggr.GetChildrenMutable()[0] = make_uniq<BoundConstantExpression>(Value::BIGINT(1));
++		REQUIRE_THROWS_AS(Decode(*con.context, Encode(*con.context, hash_plan->Root())), SerializationException);
++		aggr.GetChildrenMutable()[0] = make_uniq<BoundReferenceExpression>(LogicalType::BIGINT, 999);
++		REQUIRE_THROWS_AS(Decode(*con.context, Encode(*con.context, hash_plan->Root())), SerializationException);
++		aggr.GetChildrenMutable()[0] = std::move(saved_child);
++
++		auto saved_gf = hash.grouped_aggregate_data.grouping_functions;
++		hash.grouped_aggregate_data.grouping_functions = {unsafe_vector<ProjectionIndex>(64, ProjectionIndex(0))};
++		REQUIRE_THROWS_AS(Decode(*con.context, Encode(*con.context, hash_plan->Root())), SerializationException);
++		hash.grouped_aggregate_data.grouping_functions = std::move(saved_gf);
++		REQUIRE_NOTHROW(Decode(*con.context, Encode(*con.context, hash_plan->Root())));
++
++		// PhysicalPerfectHashAggregate: distinct aggregate rejected.
++		auto perfect_plan = PlanQuery(*con.context, "SELECT k, sum(v) FROM t GROUP BY k");
++		auto perfects = FindOperators<PhysicalPerfectHashAggregate>(perfect_plan->Root());
++		REQUIRE(perfects.size() == 1);
++		auto &perfect_aggr = perfects[0].get().aggregates[0]->Cast<BoundAggregateExpression>();
++		perfect_aggr.GetAggregateTypeMutable() = AggregateType::DISTINCT;
++		REQUIRE_THROWS_AS(Decode(*con.context, Encode(*con.context, perfect_plan->Root())), SerializationException);
++		perfect_aggr.GetAggregateTypeMutable() = AggregateType::NON_DISTINCT;
++		REQUIRE_NOTHROW(Decode(*con.context, Encode(*con.context, perfect_plan->Root())));
++
++		// PhysicalUngroupedAggregate: distinct aggregate with non-BOUND_REF or OOB child rejected.
++		auto ungrouped_plan = PlanQuery(*con.context, "SELECT sum(v), min(v) FROM t");
++		auto ungrouped = FindOperators<PhysicalUngroupedAggregate>(ungrouped_plan->Root());
++		REQUIRE(ungrouped.size() == 1);
++		auto &uaggr0 = ungrouped[0].get().aggregates[0]->Cast<BoundAggregateExpression>();
++		auto &uaggr1 = ungrouped[0].get().aggregates[1]->Cast<BoundAggregateExpression>();
++		uaggr0.GetAggregateTypeMutable() = AggregateType::DISTINCT;
++		uaggr1.GetAggregateTypeMutable() = AggregateType::DISTINCT;
++		auto saved_uchild = std::move(uaggr0.GetChildrenMutable()[0]);
++		uaggr0.GetChildrenMutable()[0] = make_uniq<BoundConstantExpression>(Value::BIGINT(1));
++		REQUIRE_THROWS_AS(Decode(*con.context, Encode(*con.context, ungrouped_plan->Root())), SerializationException);
++		uaggr0.GetChildrenMutable()[0] = make_uniq<BoundReferenceExpression>(LogicalType::BIGINT, 999);
++		REQUIRE_THROWS_AS(Decode(*con.context, Encode(*con.context, ungrouped_plan->Root())), SerializationException);
++		uaggr0.GetChildrenMutable()[0] = std::move(saved_uchild);
++		REQUIRE_NOTHROW(Decode(*con.context, Encode(*con.context, ungrouped_plan->Root())));
++
++		// PhysicalTableScan: OOB projection_ids, OOB column_ids, OOB table_filters index.
++		auto scan_plan = PlanQuery(*con.context, "SELECT s FROM t WHERE v > 10");
++		auto scans = FindOperators<PhysicalTableScan>(scan_plan->Root());
 +		REQUIRE(scans.size() == 1);
-+		auto &bind_data = scans[0].get().bind_data->Cast<MultiFileBindData>();
-+		// Simulate canonicalizing the path in file_list (e.g. relative -> absolute) without matching schema_bind_data.
-+		auto files = bind_data.file_list->GetAllFiles();
-+		REQUIRE(files.size() == 1);
-+		files[0].path = "//" + files[0].path;
-+		bind_data.file_list = make_shared_ptr<SimpleMultiFileList>(std::move(files));
-+		bind_data.initial_reader.reset();
-+		const auto bytes = Encode(*con.context, plan->Root());
-+		auto restored = Decode(*con.context, bytes);
-+		// Restoring must preserve BYTE_LENGTH pushdown and return BIGINT strlen values, not VARCHAR cast to BIGINT.
-+		auto restored_scans = FindOperators<PhysicalTableScan>(restored->Root());
-+		REQUIRE(restored_scans.size() == 1);
-+		REQUIRE(restored_scans[0].get().types[0] == LogicalType::BIGINT);
++		auto &scan = scans[0].get();
++		const auto saved_proj = scan.projection_ids;
++		scan.projection_ids = {9999};
++		REQUIRE_THROWS_AS(Decode(*con.context, Encode(*con.context, scan_plan->Root())), SerializationException);
++		scan.projection_ids = saved_proj;
++
++		const auto saved_cols = scan.column_ids;
++		scan.column_ids[0] = ColumnIndex(9999);
++		REQUIRE_THROWS_AS(Decode(*con.context, Encode(*con.context, scan_plan->Root())), SerializationException);
++		scan.column_ids = saved_cols;
++
++		REQUIRE(scan.table_filters != nullptr);
++		auto saved_filters = std::move(scan.table_filters);
++		scan.table_filters = make_uniq<TableFilterSet>();
++		scan.table_filters->PushFilter(
++		    ProjectionIndex(9999),
++		    make_uniq<ExpressionFilter>(make_uniq<BoundConstantExpression>(Value::BOOLEAN(true))));
++		REQUIRE_THROWS_AS(Decode(*con.context, Encode(*con.context, scan_plan->Root())), SerializationException);
++		scan.table_filters = std::move(saved_filters);
++		REQUIRE_NOTHROW(Decode(*con.context, Encode(*con.context, scan_plan->Root())));
++
++		// PhysicalUnnest: empty select_list rejected.
++		auto unnest_plan = PlanQuery(*con.context, "SELECT unnest([v, v + 1]) FROM t");
++		auto unnests = FindOperators<PhysicalUnnest>(unnest_plan->Root());
++		REQUIRE(unnests.size() == 1);
++		auto saved_unnest = std::move(unnests[0].get().select_list);
++		REQUIRE_THROWS_AS(Decode(*con.context, Encode(*con.context, unnest_plan->Root())), SerializationException);
++		unnests[0].get().select_list = std::move(saved_unnest);
++
++		// PhysicalBlockwiseNLJoin: MARK and SINGLE rejected.
++		auto bnl_plan = PlanQuery(*con.context, "SELECT a.v FROM t a JOIN t b ON a.v + b.v > 50");
++		auto bnls = FindOperators<PhysicalBlockwiseNLJoin>(bnl_plan->Root());
++		REQUIRE(bnls.size() == 1);
++		const auto saved_join_type = bnls[0].get().join_type;
++		for (const auto bad_type : {JoinType::MARK, JoinType::SINGLE}) {
++			bnls[0].get().join_type = bad_type;
++			REQUIRE_THROWS_AS(Decode(*con.context, Encode(*con.context, bnl_plan->Root())), SerializationException);
++		}
++		bnls[0].get().join_type = saved_join_type;
++
++		// PhysicalWindow: empty select_list rejected.
++		auto win_plan = PlanQuery(*con.context, "SELECT sum(v) OVER (PARTITION BY k ORDER BY v) FROM t");
++		auto wins = FindOperators<PhysicalWindow>(win_plan->Root());
++		REQUIRE(wins.size() == 1);
++		auto saved_win = std::move(wins[0].get().select_list);
++		REQUIRE_THROWS_AS(Decode(*con.context, Encode(*con.context, win_plan->Root())), SerializationException);
++		wins[0].get().select_list = std::move(saved_win);
 +	});
-+	// End-to-end execution check with a different syntactic path pointing to the same file via symlink / double slash.
++}
++
++TEST_CASE("Test that single-file and pruned Hive Parquet strlen pushdown survives path canonicalization",
++          "[api][physical_plan_codec]") {
++	struct CanonicalizeState : public OptimizerExtensionInfo {
++		bool enabled = false;
++		idx_t rewritten_scans = 0;
++
++		static void Rewrite(CanonicalizeState &state, unique_ptr<LogicalOperator> &op) {
++			if (state.enabled && op->type == LogicalOperatorType::LOGICAL_GET) {
++				auto &get = op->Cast<LogicalGet>();
++				if (auto *bind_data = dynamic_cast<MultiFileBindData *>(get.bind_data.get())) {
++					auto files = bind_data->file_list->GetAllFiles();
++					if (files.size() == 1) {
++						const auto abs = std::filesystem::absolute(files[0].path).string();
++						REQUIRE(abs != files[0].path);
++						files[0].path = abs;
++						bind_data->file_list = make_shared_ptr<SimpleMultiFileList>(std::move(files));
++						bind_data->initial_reader.reset();
++						state.rewritten_scans++;
++					}
++				}
++			}
++			for (auto &child : op->children) {
++				Rewrite(state, child);
++			}
++		}
++
++		static void Optimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
++			Rewrite(static_cast<CanonicalizeState &>(*input.info), plan);
++		}
++	};
++
++	DuckDB db(nullptr);
++	auto state = make_shared_ptr<CanonicalizeState>();
++	OptimizerExtension ext;
++	ext.optimizer_info = state;
++	ext.optimize_function = CanonicalizeState::Optimize;
++	OptimizerExtension::Register(DBConfig::GetConfig(*db.instance), std::move(ext));
++
++	Connection con(db);
++	const auto rel_path = TestCreatePath("codec_strlen_rel.parquet");
++	REQUIRE_NO_FAIL(con.Query("COPY (SELECT (10000 + i)::VARCHAR AS s FROM range(4096) r(i)) TO '" + rel_path +
++	                          "' (ROW_GROUP_SIZE 2048)"));
++	const auto hive_dir = TestCreatePath("codec_strlen_hive");
++	REQUIRE_NO_FAIL(
++	    con.Query("COPY (SELECT (i % 2)::BIGINT AS k, (10000 + i)::VARCHAR AS s FROM range(8192) r(i)) TO '" +
++	              hive_dir + "' (FORMAT PARQUET, PARTITION_BY (k), ROW_GROUP_SIZE 2048)"));
++
 +	REQUIRE_NO_FAIL(con.Query("SET debug_verify_physical_plan_codec = true"));
-+	auto res = con.Query("SELECT sum(strlen(s)) FROM '" + abs_path + "'");
-+	REQUIRE_NO_FAIL(*res);
-+	REQUIRE(CHECK_COLUMN(res, 0, {20480}));
++	state->enabled = true;
++
++	auto res_single = con.Query("SELECT sum(strlen(s)) FROM '" + rel_path + "'");
++	REQUIRE_NO_FAIL(*res_single);
++	REQUIRE(CHECK_COLUMN(res_single, 0, {20480}));
++
++	auto res_hive = con.Query("SELECT sum(strlen(s)) FROM read_parquet('" + hive_dir +
++	                          "/**/*.parquet', hive_partitioning = true) WHERE k = 0");
++	REQUIRE_NO_FAIL(*res_hive);
++	REQUIRE(CHECK_COLUMN(res_hive, 0, {20480}));
++	REQUIRE(state->rewritten_scans == 2);
 +}
 diff --git a/test/configs/verify_physical_plan_codec.json b/test/configs/verify_physical_plan_codec.json
 new file mode 100644
