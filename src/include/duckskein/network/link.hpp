@@ -72,8 +72,8 @@ public:
 	Link(const Link &) = delete;
 	Link &operator=(const Link &) = delete;
 
-	// Enqueues a message for delivery. Returns false if the link is already closed.
-	bool Send(MessageType type, shared_ptr<const MemoryStream> payload = nullptr);
+	// Enqueues a message for delivery. Returns a monotonic sequence number (> 0), or 0 if the link is already closed.
+	uint64_t Send(MessageType type, shared_ptr<const MemoryStream> payload = nullptr);
 
 	// Uses the connection until one side closes the link, and passes every received message to `handler`. Throws if
 	// the connection breaks, or what the handler throws. That does not close the link, so that the peer does not take
@@ -85,15 +85,16 @@ public:
 	void Flush();
 	// Drops the messages that are not written yet.
 	void Close();
-	// True if writing to the connection failed or Close() dropped unsent/in-flight messages.
-	bool HasWriteError() const;
-	// True when no non-heartbeat outgoing message is queued or currently being written.
-	bool OutboxEmpty() const;
+	// Closes the link and waits until any in-flight write finishes so HasWritten() reflects every completed write.
+	void CloseAndWait();
+	// True if message `seq` (returned by Send()) was written cleanly to the socket. Always false for seq == 0.
+	bool HasWritten(uint64_t seq) const;
 
 private:
 	struct OutgoingMessage {
 		MessageType type;
 		shared_ptr<const MemoryStream> payload;
+		uint64_t seq = 0;
 	};
 
 	void Write();
@@ -104,9 +105,9 @@ private:
 	mutable std::mutex lock;
 	std::condition_variable changed;
 	deque<OutgoingMessage> outbox;
+	uint64_t next_seq = 0;
+	uint64_t written_seq = 0;
 	bool writing = false;
-	bool writing_data = false;
-	bool write_failed = false;
 	unique_ptr<TcpStream> stream;
 	bool closed = false;
 	std::exception_ptr write_error;

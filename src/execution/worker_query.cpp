@@ -245,21 +245,21 @@ void WorkerQuery::ServeCoordinator(unique_ptr<TcpStream> connection) {
 		}
 	}
 	if (!received_stop_query) {
-		// Close the Coordinator link before Stop() so any racing ExchangeOutput::Finish() sees closed == true
-		// instead of reporting success after enqueueing EXCHANGE_END onto a dead link.
-		link.Close();
+		// Close the Coordinator link and wait for any in-flight write to settle before Stop(), so racing
+		// ExchangeOutput::Finish() calls cannot enqueue EXCHANGE_END onto a dead link and written_seq is final.
+		link.CloseAndWait();
 	}
 	Stop();
 	// If the connection broke without STOP_QUERY, the statement may have succeeded only if every COPY report finished
-	// and no outgoing message was dropped or failed to write.
+	// and its EXCHANGE_END frame was written to the Coordinator link.
 	bool incomplete_copy = false;
 	if (!received_stop_query) {
 		std::lock_guard<std::mutex> guard(lock);
 		incomplete_copy =
 		    !copy_reports.empty() &&
-		    (link.HasWriteError() || !link.OutboxEmpty() ||
-		     std::any_of(copy_reports.begin(), copy_reports.end(),
-		                 [](const shared_ptr<ExchangeOutput> &report) { return !report->HasFinished(); }));
+		    std::any_of(copy_reports.begin(), copy_reports.end(), [&](const shared_ptr<ExchangeOutput> &report) {
+			    return !report->HasFinished() || (report->EndSeq() != 0 && !link.HasWritten(report->EndSeq()));
+		    });
 	}
 	if (incomplete_copy) {
 		DiscardFiles();

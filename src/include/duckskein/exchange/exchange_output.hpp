@@ -67,6 +67,10 @@ public:
 	bool HasFinished() const {
 		return finished.load();
 	}
+	// Link sequence number of EXCHANGE_END for remote consumers, or 0 for local/spooled/unfinished outputs.
+	uint64_t EndSeq() const {
+		return end_seq.load();
+	}
 
 private:
 	struct ConsumerState {
@@ -93,6 +97,7 @@ private:
 
 	vector<std::atomic<idx_t>> rows_sent;
 	std::atomic<idx_t> bytes_sent {0};
+	std::atomic<uint64_t> end_seq {0};
 	std::atomic<bool> finished {false};
 };
 

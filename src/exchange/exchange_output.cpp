@@ -144,6 +144,7 @@ void ExchangeOutput::Finish() {
 	auto end = make_shared_ptr<MemoryStream>();
 	end->Write(exchange);
 	bool delivered = true;
+	uint64_t max_end_seq = 0;
 	for (auto &consumer : consumers) {
 		auto &target = consumer.target;
 		if (target.input) {
@@ -151,12 +152,18 @@ void ExchangeOutput::Finish() {
 		} else if (target.spool) {
 			target.spool->Finish();
 		} else {
-			delivered &= target.link->Send(MessageType::EXCHANGE_END, end);
+			const auto seq = target.link->Send(MessageType::EXCHANGE_END, end);
+			if (seq == 0) {
+				delivered = false;
+			} else {
+				max_end_seq = MaxValue(max_end_seq, seq);
+			}
 		}
 	}
 	std::lock_guard<std::mutex> guard(lock);
 	if (delivered && !cancelled) {
-		finished = true;
+		end_seq.store(max_end_seq);
+		finished.store(true);
 	}
 }
 
