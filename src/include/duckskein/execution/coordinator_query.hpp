@@ -17,6 +17,7 @@
 #include <thread>
 
 namespace duckdb {
+class BufferedData;
 class ClientContext;
 class FileSystem;
 
@@ -66,6 +67,11 @@ public:
 
 	// Describes the stages that the rows of an exchange went through, once the last row has arrived.
 	InsertionOrderPreservingMap<string> DescribeStages(uint32_t exchange);
+	// Marks that all Coordinator result work completed cleanly without error.
+	void MarkPipelinesCompleted();
+	bool PipelinesCompleted();
+	// Records the final query outcome metric once when the Coordinator statement finishes.
+	void RecordEnd(bool interrupted, optional_ptr<ErrorData> error);
 
 private:
 	// How long to wait for the Workers at the end of the query
@@ -85,16 +91,15 @@ private:
 
 	void ServeWorker(idx_t worker);
 	StartQueryMessage CreateStartMessage(idx_t worker) const;
-	void HandleMessage(idx_t worker, MessageType type, AllocatedData payload);
+	void HandleMessage(idx_t worker, MessageType type, AllocatedData payload, ErrorData &worker_error);
 	void HandleRangeSample(idx_t worker, RangeSampleMessage sample);
 	void HandleWindowSummary(idx_t worker, WindowSummaryMessage summary);
 	void HandleWindowHaloInfo(idx_t worker, WindowHaloInfoMessage info);
 	void HandleWindowHaloSlice(idx_t worker, WindowHaloSliceMessage slice);
 	void AddStatistics(const StageFinishedMessage &finished);
 	bool HasFinished(uint32_t stage) const;
-	void SendToWorkers(const vector<idx_t> &participants, MessageType type,
-	                   const shared_ptr<const MemoryStream> &payload);
-	bool HasStopped(idx_t worker);
+	idx_t SendToWorkers(const vector<idx_t> &participants, MessageType type,
+	                    const shared_ptr<const MemoryStream> &payload = nullptr);
 	void SetStopped(idx_t worker);
 	void Fail(const ErrorData &error);
 
@@ -183,7 +188,11 @@ private:
 	unordered_map<uint32_t, RangeState> range_states;
 	unordered_map<uint32_t, WindowPatchState> window_patch_states;
 	unordered_map<uint32_t, WindowHaloState> window_halo_states;
+	bool started = false;
+	bool outcome_recorded = false;
+	bool pipelines_completed = false;
 	bool failed = false;
+	ErrorData failure_error;
 	bool stopping = false;
 	bool threads_stopped = false;
 	struct DiscardCopyTarget {
@@ -207,7 +216,12 @@ public:
 
 	// Returns the running query of the statement, which has this plan.
 	shared_ptr<CoordinatorQuery> GetQuery(ClientContext &context, const shared_ptr<const DistributedPlan> &plan);
+	// Installs a one-shot result sink wrapper to observe root pipeline Combine() completion on streaming results.
+	void InstallResultCollector(ClientContext &context);
+	void SetResultBuffer(weak_ptr<BufferedData> buffer);
+	void OnRootPipelinesCombined(ClientContext &context);
 	OpenExchange Open(ClientContext &context, const ExchangeSourceData &source) override;
+	void OnExchangeClose(ClientContext &context) override;
 	InsertionOrderPreservingMap<string> DescribeStages(uint32_t exchange) override;
 
 	// Prepares the directory that the Workers copy to and returns an opaque handle for MarkCopyProduced. Newly written
@@ -246,6 +260,7 @@ private:
 
 	idx_t BeginCopyLocked(ClientContext &context, const string &directory, CopyOverwriteMode overwrite_mode,
 	                      string file_tag, bool transactional, bool pre_prepare);
+	void RestoreResultCollector(ClientContext &context);
 	void CommitPending(ClientContext &context, PendingCopy &pending);
 	void DiscardPending(ClientContext &context, PendingCopy &pending);
 	void CommitAllPending(ClientContext &context, bool include_transactional);
@@ -254,6 +269,8 @@ private:
 
 	std::mutex lock;
 	shared_ptr<CoordinatorQuery> query;
+	weak_ptr<BufferedData> result_buffer;
+	bool result_collector_installed = false;
 	vector<PendingCopy> active_copies;
 	vector<PendingCopy> pending_commits;
 };

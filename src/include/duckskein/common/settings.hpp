@@ -47,6 +47,9 @@ struct TransportSettings {
 	static TransportSettings Read(const DatabaseInstance &db);
 };
 
+// Maximum concurrent queries admitted by this Worker (0 disables the limit).
+idx_t GetMaxConcurrentQueries(const DatabaseInstance &db);
+
 void RegisterSettings(DBConfig &config);
 
 } // namespace duckskein

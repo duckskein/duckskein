@@ -1,5 +1,6 @@
 #include "duckskein/exchange/exchange_output.hpp"
 
+#include "duckskein/common/metrics.hpp"
 #include "duckskein/exchange/chunk_codec.hpp"
 #include "duckskein/exchange/exchange_input.hpp"
 #include "duckskein/exchange/spool.hpp"
@@ -11,8 +12,9 @@ namespace duckdb {
 namespace duckskein {
 
 ExchangeOutput::ExchangeOutput(uint32_t exchange_p, vector<Consumer> consumers_p, idx_t window_bytes_p,
-                               Allocator &allocator_p)
-    : exchange(exchange_p), window_bytes(window_bytes_p), allocator(allocator_p), rows_sent(consumers_p.size()) {
+                               Allocator &allocator_p, shared_ptr<MetricsRegistry> metrics_p)
+    : exchange(exchange_p), window_bytes(window_bytes_p), allocator(allocator_p), metrics(std::move(metrics_p)),
+      rows_sent(consumers_p.size()) {
 	for (auto &target : consumers_p) {
 		ConsumerState state;
 		state.target = std::move(target);
@@ -68,6 +70,9 @@ bool ExchangeOutput::SendMessages(ConsumerState &consumer, const vector<shared_p
 			consumer.target.link->Send(MessageType::EXCHANGE_ROWS, message);
 		}
 		bytes_sent += bytes;
+		if (metrics) {
+			metrics->AddExchangeBytesSent(bytes);
+		}
 		accepted = true;
 	}
 	return accepted;
@@ -86,18 +91,22 @@ bool ExchangeOutput::PushLocally(ConsumerState &consumer, unique_ptr<DataChunk> 
 }
 
 void ExchangeOutput::Send(idx_t consumer_idx, unique_ptr<DataChunk> &chunk) {
-	const auto count = chunk->size();
+	const auto row_count = chunk->size();
 	auto &consumer = consumers[consumer_idx];
+	bool delivered = false;
 	if (consumer.target.input) {
-		if (PushLocally(consumer, std::move(chunk))) {
-			rows_sent[consumer_idx] += count;
+		delivered = PushLocally(consumer, std::move(chunk));
+	} else {
+		delivered =
+		    SendMessages(consumer, ChunkCodec::Encode(exchange, *chunk, consumer.target.spool != nullptr, allocator));
+		chunk->Reset();
+	}
+	if (delivered) {
+		rows_sent[consumer_idx] += row_count;
+		if (metrics) {
+			metrics->AddExchangeRowsSent(row_count);
 		}
-		return;
 	}
-	if (SendMessages(consumer, ChunkCodec::Encode(exchange, *chunk, consumer.target.spool != nullptr, allocator))) {
-		rows_sent[consumer_idx] += count;
-	}
-	chunk->Reset();
 }
 
 void ExchangeOutput::SendToAll(unique_ptr<DataChunk> &chunk) {
@@ -105,32 +114,38 @@ void ExchangeOutput::SendToAll(unique_ptr<DataChunk> &chunk) {
 		chunk->Reset();
 		return;
 	}
-	const auto count = chunk->size();
-	bool any_accepted = false;
+	const auto row_count = chunk->size();
+	idx_t delivered_consumers = 0;
 	const bool any_remote = std::any_of(consumers.begin(), consumers.end(),
 	                                    [](const ConsumerState &consumer) { return !consumer.target.input; });
 	if (any_remote) {
 		const bool to_files = consumers[0].target.spool != nullptr;
 		const auto messages = ChunkCodec::Encode(exchange, *chunk, to_files, allocator);
 		for (auto &consumer : consumers) {
-			if (!consumer.target.input) {
-				any_accepted |= SendMessages(consumer, messages);
+			if (!consumer.target.input && SendMessages(consumer, messages)) {
+				delivered_consumers++;
 			}
 		}
 	}
+	bool pushed_locally = false;
 	for (auto &consumer : consumers) {
 		if (consumer.target.input) {
-			any_accepted |= PushLocally(consumer, std::move(chunk));
-			if (any_accepted) {
-				rows_sent[0] += count;
+			if (PushLocally(consumer, std::move(chunk))) {
+				delivered_consumers++;
 			}
-			return;
+			pushed_locally = true;
+			break;
 		}
 	}
-	if (any_accepted) {
-		rows_sent[0] += count;
+	if (!pushed_locally) {
+		chunk->Reset();
 	}
-	chunk->Reset();
+	if (delivered_consumers > 0) {
+		rows_sent[0] += row_count;
+		if (metrics) {
+			metrics->AddExchangeRowsSent(row_count * delivered_consumers);
+		}
+	}
 }
 
 void ExchangeOutput::Finish() {

@@ -15,6 +15,7 @@ duckskein_exchange_credit_bytes	67108864
 duckskein_exchange_spool_uri	(empty)
 duckskein_execution	on
 duckskein_insecure_plaintext	false
+duckskein_max_concurrent_queries	0
 duckskein_tls_ca_path	(empty)
 duckskein_tls_cert_path	(empty)
 duckskein_tls_key_path	(empty)
@@ -28,8 +29,11 @@ duckskein_clusters
 duckskein_create_cluster
 duckskein_drop_cluster
 duckskein_exchange
+duckskein_load_cluster
+duckskein_metrics
 duckskein_queries
 duckskein_remove_worker
+duckskein_save_cluster
 duckskein_snapshot_scan
 duckskein_start_worker
 duckskein_stop_worker
@@ -70,6 +74,27 @@ statement error
 SET SESSION duckskein_insecure_plaintext = true;
 ----
 <REGEX>:.*cannot be set locally.*|.*global.*
+
+statement error
+SET SESSION duckskein_max_concurrent_queries = 1;
+----
+<REGEX>:.*cannot be set locally.*|.*global.*
+
+statement ok
+SET GLOBAL duckskein_max_concurrent_queries = 4;
+
+query I
+SELECT current_setting('duckskein_max_concurrent_queries');
+----
+4
+
+statement ok
+SET GLOBAL duckskein_max_concurrent_queries = 0;
+
+query I
+SELECT count(*) FROM duckskein_metrics();
+----
+21
 
 # without a cluster
 

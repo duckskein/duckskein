@@ -14,6 +14,7 @@ namespace duckskein {
 
 class ExchangeInput;
 class Link;
+class MetricsRegistry;
 class SpoolWriter;
 
 // The producer side of an exchange in one participant of a query. The threads of a stage send rows, as long as no
@@ -31,7 +32,8 @@ public:
 		unique_ptr<SpoolWriter> spool;
 	};
 
-	ExchangeOutput(uint32_t exchange, vector<Consumer> consumers, idx_t window_bytes, Allocator &allocator);
+	ExchangeOutput(uint32_t exchange, vector<Consumer> consumers, idx_t window_bytes, Allocator &allocator,
+	               shared_ptr<MetricsRegistry> metrics = nullptr);
 	~ExchangeOutput();
 
 	idx_t ConsumerCount() const {
@@ -87,6 +89,7 @@ private:
 	const uint32_t exchange;
 	const idx_t window_bytes;
 	Allocator &allocator;
+	const shared_ptr<MetricsRegistry> metrics;
 
 	mutable std::mutex lock;
 	vector<ConsumerState> consumers;

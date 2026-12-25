@@ -3,6 +3,7 @@
 #include "duckdb/common/checksum.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckskein/common/error.hpp"
+#include "duckskein/common/metrics.hpp"
 #include "duckskein/exchange/chunk_codec.hpp"
 #include "duckskein/exchange/exchange.hpp"
 
@@ -140,8 +141,9 @@ optional_idx SpoolReader::ReadBlock(Allocator &allocator, AllocatedData &block) 
 // SpoolInput
 //===--------------------------------------------------------------------===//
 
-SpoolInput::SpoolInput(FileSystem &fs, Allocator &allocator_p, vector<string> paths)
-    : allocator(allocator_p), files(paths.size()) {
+SpoolInput::SpoolInput(FileSystem &fs, Allocator &allocator_p, vector<string> paths,
+                       shared_ptr<MetricsRegistry> metrics_p)
+    : allocator(allocator_p), metrics(std::move(metrics_p)), files(paths.size()) {
 	for (idx_t i = 0; i < files.size(); i++) {
 		files[i].reader = make_uniq<SpoolReader>(fs, std::move(paths[i]));
 	}
@@ -197,6 +199,9 @@ bool SpoolInput::Read(Position &position, const vector<LogicalType> &types, Data
 		                    "a message in an exchange file exceeds the block size");
 	}
 	ChunkCodec::DecodeRows(message + sizeof(uint64_t), size, types, rows, allocator);
+	if (metrics) {
+		metrics->AddExchangeBytesReceived(size);
+	}
 	position.offset += sizeof(uint64_t) + size;
 	return true;
 }

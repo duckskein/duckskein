@@ -1,9 +1,12 @@
 #include "duckskein/execution/worker_server.hpp"
 
+#include "duckdb/common/string_util.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/valid_checker.hpp"
 #include "duckskein/common/error.hpp"
+#include "duckskein/common/metrics.hpp"
+#include "duckskein/common/settings.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -13,7 +16,13 @@ namespace duckskein {
 
 WorkerServer::WorkerServer(DatabaseInstance &db_p, const Endpoint &endpoint, idx_t max_waiting_connections_p,
                            uint32_t first_message_timeout_ms_p)
-    : db(db_p), settings(TransportSettings::Read(db)), max_waiting_connections(max_waiting_connections_p),
+    : WorkerServer(db_p, endpoint, TransportSettings::Read(db_p), max_waiting_connections_p,
+                   first_message_timeout_ms_p) {
+}
+
+WorkerServer::WorkerServer(DatabaseInstance &db_p, const Endpoint &endpoint, const TransportSettings &settings_p,
+                           idx_t max_waiting_connections_p, uint32_t first_message_timeout_ms_p)
+    : db(db_p), settings(settings_p), max_waiting_connections(max_waiting_connections_p),
       first_message_timeout_ms(first_message_timeout_ms_p), listener(endpoint, settings) {
 	// The thread may start when the database is closing already, and could not get a reference to it then.
 	const weak_ptr<DatabaseInstance> weak_db = db.shared_from_this();
@@ -178,8 +187,7 @@ void WorkerServer::ReplyToHello(TcpStream &stream) {
 	reply.build_id = LocalBuildId();
 	{
 		std::lock_guard<std::mutex> guard(lock);
-		reply.active_queries = NumericCast<idx_t>(std::count_if(
-		    queries.begin(), queries.end(), [](const auto &query) { return !query.second->HasStopped(); }));
+		reply.active_queries = CountActiveQueries();
 		reply.problem = FindProblem();
 	}
 	WriteMessage(stream, MessageType::HELLO_REPLY, reply);
@@ -204,18 +212,39 @@ void WorkerServer::ServeQuery(const AllocatedData &start_message, unique_ptr<Tcp
 
 shared_ptr<WorkerQuery> WorkerServer::AdmitQuery(StartQueryMessage message) {
 	auto query = make_shared_ptr<WorkerQuery>(db, settings, std::move(message));
+	const auto max_concurrent = GetMaxConcurrentQueries(db);
+	const auto metrics = MetricsRegistry::Get(db);
 	std::lock_guard<std::mutex> guard(lock);
 	const auto problem = FindProblem();
 	if (!problem.empty()) {
+		metrics->RecordWorkerQueryRejected();
 		ThrowDuckSkeinError(DuckSkeinErrorClass::WORKER_UNAVAILABLE, "",
 		                    "cannot use the Worker " + BoundEndpoint().ToString() + ": " + problem);
 	}
+	if (max_concurrent > 0 && CountActiveQueries() >= max_concurrent) {
+		metrics->RecordWorkerQueryRejected();
+		ThrowDuckSkeinError(DuckSkeinErrorClass::RESOURCE_EXHAUSTED, "MAX_CONCURRENT_QUERIES_EXCEEDED",
+		                    StringUtil::Format("the Worker %s is at its limit of %llu concurrent queries",
+		                                       BoundEndpoint().ToString(), max_concurrent));
+	}
 	if (!queries.emplace(query->Id(), query).second) {
+		metrics->RecordWorkerQueryRejected();
 		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "DUPLICATE_QUERY",
 		                    "the Worker " + BoundEndpoint().ToString() +
 		                        " already takes part in the query; the cluster has it twice, under different names");
 	}
+	metrics->RecordWorkerQueryAdmitted();
 	return query;
+}
+
+idx_t WorkerServer::ActiveQueries() const {
+	std::lock_guard<std::mutex> guard(lock);
+	return CountActiveQueries();
+}
+
+idx_t WorkerServer::CountActiveQueries() const {
+	return NumericCast<idx_t>(
+	    std::count_if(queries.begin(), queries.end(), [](const auto &query) { return !query.second->HasStopped(); }));
 }
 
 shared_ptr<WorkerQuery> WorkerServer::FindQuery(const string &query_id) const {

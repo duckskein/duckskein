@@ -18,6 +18,7 @@
 #include "duckdb/storage/buffer_manager.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
 #include "duckskein/common/error.hpp"
+#include "duckskein/common/metrics.hpp"
 #include "duckskein/exchange/chunk_codec.hpp"
 #include "duckskein/exchange/exchange_sink.hpp"
 #include "duckskein/exchange/join_key_tap.hpp"
@@ -543,6 +544,8 @@ void WorkerQuery::DiscardFiles() {
 }
 
 void WorkerQuery::RunStage(const StageTask &task) {
+	const auto metrics = MetricsRegistry::Get(db);
+	bool stage_started = false;
 	try {
 		auto connection = Connection::CreateInternal(db);
 		{
@@ -552,8 +555,19 @@ void WorkerQuery::RunStage(const StageTask &task) {
 			}
 			contexts.push_back(connection.context);
 		}
+		stage_started = true;
+		metrics->RecordWorkerStageStarted();
 		ExecuteStage(*connection.context, task);
+		metrics->RecordWorkerStageCompleted();
 	} catch (const std::exception &ex) {
+		bool expected_stop = false;
+		{
+			std::lock_guard<std::mutex> guard(lock);
+			expected_stop = stopping;
+		}
+		if (stage_started && !expected_stop) {
+			metrics->RecordWorkerStageFailed();
+		}
 		ReportError(ErrorData(ex));
 	}
 }

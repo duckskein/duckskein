@@ -11,6 +11,8 @@
 namespace duckdb {
 namespace duckskein {
 
+class MetricsRegistry;
+
 // Exchanges can go through files on storage that all Workers share. Each producer writes one file per consumer. The
 // consumers read them once all producers have finished.
 //
@@ -82,7 +84,8 @@ public:
 		idx_t batch_index = 0;
 	};
 
-	SpoolInput(FileSystem &fs, Allocator &allocator, vector<string> paths);
+	SpoolInput(FileSystem &fs, Allocator &allocator, vector<string> paths,
+	           shared_ptr<MetricsRegistry> metrics = nullptr);
 
 	// Returns false when nothing is left.
 	bool Read(Position &position, const vector<LogicalType> &types, DataChunk &rows);
@@ -98,6 +101,7 @@ private:
 	bool SelectFile(Position &position);
 
 	Allocator &allocator;
+	const shared_ptr<MetricsRegistry> metrics;
 	std::mutex lock;
 	vector<File> files;
 };

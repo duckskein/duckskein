@@ -86,6 +86,12 @@ TransportSettings TransportSettings::Read(const DatabaseInstance &db) {
 	return result;
 }
 
+idx_t GetMaxConcurrentQueries(const DatabaseInstance &db) {
+	idx_t limit = 0;
+	ReadSetting(db, "duckskein_max_concurrent_queries", limit);
+	return limit;
+}
+
 void RegisterSettings(DBConfig &config) {
 	config.AddExtensionOption(
 	    "duckskein_execution",
@@ -108,6 +114,9 @@ void RegisterSettings(DBConfig &config) {
 	                 Value(""));
 	AddGlobalSetting(config, "duckskein_insecure_plaintext",
 	                 "Whether nodes may talk over a network without TLS. Only for development", Value::BOOLEAN(false));
+	AddGlobalSetting(config, "duckskein_max_concurrent_queries",
+	                 "Maximum number of concurrent queries admitted by this Worker (0 disables the limit)",
+	                 Value::UBIGINT(0));
 }
 
 } // namespace duckskein

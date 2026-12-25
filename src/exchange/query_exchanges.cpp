@@ -4,6 +4,7 @@
 #include "duckdb/main/database.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
 #include "duckskein/common/error.hpp"
+#include "duckskein/common/metrics.hpp"
 #include "duckskein/exchange/chunk_codec.hpp"
 #include "duckskein/exchange/spool.hpp"
 
@@ -139,9 +140,11 @@ void QueryExchanges::CreateInput(State &state, idx_t window_bytes) {
 	}
 	if (state.exchange.ordered) {
 		state.input = make_shared_ptr<OrderedExchangeInput>(std::move(producers), window_bytes,
-		                                                    TaskScheduler::GetScheduler(db).NumberOfThreads());
+		                                                    TaskScheduler::GetScheduler(db).NumberOfThreads(),
+		                                                    MetricsRegistry::Get(db));
 	} else {
-		state.input = make_shared_ptr<UnorderedExchangeInput>(std::move(producers), window_bytes);
+		state.input =
+		    make_shared_ptr<UnorderedExchangeInput>(std::move(producers), window_bytes, MetricsRegistry::Get(db));
 	}
 }
 
@@ -163,8 +166,8 @@ void QueryExchanges::CreateOutput(State &state, idx_t window_bytes) {
 		}
 		consumers.push_back(std::move(consumer));
 	}
-	state.output =
-	    make_shared_ptr<ExchangeOutput>(exchange.id, std::move(consumers), window_bytes, BufferAllocator::Get(db));
+	state.output = make_shared_ptr<ExchangeOutput>(exchange.id, std::move(consumers), window_bytes,
+	                                               BufferAllocator::Get(db), MetricsRegistry::Get(db));
 }
 
 bool QueryExchanges::ExchangesRowsWith(idx_t participant) const {
@@ -212,7 +215,8 @@ OpenExchange QueryExchanges::OpenInput(uint32_t exchange_id) const {
 		for (idx_t producer = 0; producer < state.exchange.producers.size(); producer++) {
 			files.push_back(Spool::FilePath(spool_fs, spool_directory, exchange_id, producer, consumer.GetIndex()));
 		}
-		result.spool = make_uniq<SpoolInput>(spool_fs, BufferAllocator::Get(db), std::move(files));
+		result.spool =
+		    make_uniq<SpoolInput>(spool_fs, BufferAllocator::Get(db), std::move(files), MetricsRegistry::Get(db));
 	}
 	return result;
 }

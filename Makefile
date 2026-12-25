@@ -31,3 +31,13 @@ test_native:
 .PHONY: test_fuzz
 test_fuzz:
 	python3 ${PROJ_DIR}test/fuzz/run.py ${FUZZ_ARGS}
+
+# Builds a self-contained Compute Build Python wheel with duckskein statically linked.
+.PHONY: wheel
+wheel:
+	python3 ${PROJ_DIR}scripts/build_python_wheel.py ${WHEEL_ARGS}
+
+# Runs the end-to-end Python test suite against the installed Compute Build wheel.
+.PHONY: test_python
+test_python:
+	python3 -m pytest ${PROJ_DIR}test/python/ ${PYTEST_ARGS}
