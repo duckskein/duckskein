@@ -29,7 +29,8 @@ const char *ExchangeKindName(ExchangeKind kind);
 // Maximum recursion depth for nested wire LogicalTypes (LIST/MAP/STRUCT/TUPLE/UNION/VARIANT/ARRAY).
 constexpr idx_t MAX_WIRE_TYPE_DEPTH = 64;
 
-// Validates that a wire LogicalType is concrete, structurally complete, and depth-bounded.
+// Validates that a wire LogicalType is a supported runtime SQL type, structurally complete, and depth/array-size
+// bounded.
 void ValidateWireType(const LogicalType &type, idx_t depth = 0);
 void ValidateWireTypes(const vector<LogicalType> &types);
 

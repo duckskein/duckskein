@@ -24,7 +24,11 @@ const char *ExchangeKindName(ExchangeKind kind) {
 	}
 }
 
-void ValidateWireType(const LogicalType &type, idx_t depth) {
+namespace {
+
+// Enforces the runtime SQL type allowlist and tracks the cumulative enclosing ARRAY element product (forwarded
+// unchanged through LIST/MAP/STRUCT/TUPLE/UNION because VectorCacheEntry propagates capacity unchanged across them).
+void ValidateWireTypeInternal(const LogicalType &type, idx_t depth, idx_t array_elements) {
 	if (depth > MAX_WIRE_TYPE_DEPTH) {
 		throw SerializationException("wire type nesting depth exceeds limit");
 	}
@@ -34,11 +38,46 @@ void ValidateWireType(const LogicalType &type, idx_t depth) {
 	}
 	const auto info_type = type.GetTypeInfo().type;
 	switch (type.id()) {
+	case LogicalTypeId::SQLNULL:
+	case LogicalTypeId::BOOLEAN:
+	case LogicalTypeId::TINYINT:
+	case LogicalTypeId::SMALLINT:
+	case LogicalTypeId::INTEGER:
+	case LogicalTypeId::BIGINT:
+	case LogicalTypeId::UTINYINT:
+	case LogicalTypeId::USMALLINT:
+	case LogicalTypeId::UINTEGER:
+	case LogicalTypeId::UBIGINT:
+	case LogicalTypeId::HUGEINT:
+	case LogicalTypeId::UHUGEINT:
+	case LogicalTypeId::FLOAT:
+	case LogicalTypeId::DOUBLE:
+	case LogicalTypeId::DATE:
+	case LogicalTypeId::TIME:
+	case LogicalTypeId::TIME_NS:
+	case LogicalTypeId::TIME_TZ:
+	case LogicalTypeId::TIMESTAMP:
+	case LogicalTypeId::TIMESTAMP_SEC:
+	case LogicalTypeId::TIMESTAMP_MS:
+	case LogicalTypeId::TIMESTAMP_NS:
+	case LogicalTypeId::TIMESTAMP_TZ:
+	case LogicalTypeId::TIMESTAMP_TZ_NS:
+	case LogicalTypeId::INTERVAL:
+	case LogicalTypeId::UUID:
+	case LogicalTypeId::VARCHAR:
+	case LogicalTypeId::BLOB:
+	case LogicalTypeId::BIT:
+	case LogicalTypeId::BIGNUM:
+	case LogicalTypeId::GEOMETRY:
+	case LogicalTypeId::TYPE:
+	case LogicalTypeId::DECIMAL:
+	case LogicalTypeId::ENUM:
+		break;
 	case LogicalTypeId::LIST:
 		if (info_type != LogicalTypeInfoType::LIST_TYPE_INFO) {
 			throw SerializationException("LIST wire type is missing child type info");
 		}
-		ValidateWireType(ListType::GetChildType(type), depth + 1);
+		ValidateWireTypeInternal(ListType::GetChildType(type), depth + 1, array_elements);
 		break;
 	case LogicalTypeId::MAP: {
 		if (info_type != LogicalTypeInfoType::LIST_TYPE_INFO) {
@@ -53,8 +92,8 @@ void ValidateWireType(const LogicalType &type, idx_t depth) {
 		    child_types[1].first.GetIdentifierName() != "value") {
 			throw SerializationException("MAP wire type child must have key and value fields");
 		}
-		ValidateWireType(child_types[0].second, depth + 1);
-		ValidateWireType(child_types[1].second, depth + 1);
+		ValidateWireTypeInternal(child_types[0].second, depth + 1, array_elements);
+		ValidateWireTypeInternal(child_types[1].second, depth + 1, array_elements);
 		break;
 	}
 	case LogicalTypeId::STRUCT:
@@ -63,7 +102,7 @@ void ValidateWireType(const LogicalType &type, idx_t depth) {
 			throw SerializationException("STRUCT wire type is missing child type info");
 		}
 		for (const auto &child : StructType::GetChildTypes(type)) {
-			ValidateWireType(child.second, depth + 1);
+			ValidateWireTypeInternal(child.second, depth + 1, array_elements);
 		}
 		break;
 	case LogicalTypeId::UNION: {
@@ -76,7 +115,7 @@ void ValidateWireType(const LogicalType &type, idx_t depth) {
 			throw SerializationException("UNION wire type has invalid member layout");
 		}
 		for (idx_t i = 1; i < child_types.size(); i++) {
-			ValidateWireType(child_types[i].second, depth + 1);
+			ValidateWireTypeInternal(child_types[i].second, depth + 1, array_elements);
 		}
 		break;
 	}
@@ -91,15 +130,21 @@ void ValidateWireType(const LogicalType &type, idx_t depth) {
 			throw SerializationException("ARRAY wire type is missing array type info");
 		}
 		const auto size = ArrayType::GetSize(type);
-		if (size == 0 || size > ArrayType::MAX_ARRAY_SIZE) {
+		if (size == 0 || size > ArrayType::MAX_ARRAY_SIZE || size > ArrayType::MAX_ARRAY_SIZE / array_elements) {
 			throw SerializationException("ARRAY wire type has invalid size");
 		}
-		ValidateWireType(ArrayType::GetChildType(type), depth + 1);
+		ValidateWireTypeInternal(ArrayType::GetChildType(type), depth + 1, array_elements * size);
 		break;
 	}
 	default:
-		break;
+		throw SerializationException("unsupported logical type in wire message");
 	}
+}
+
+} // namespace
+
+void ValidateWireType(const LogicalType &type, idx_t depth) {
+	ValidateWireTypeInternal(type, depth, 1);
 }
 
 void ValidateWireTypes(const vector<LogicalType> &types) {
