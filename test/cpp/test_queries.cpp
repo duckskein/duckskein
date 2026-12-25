@@ -7,6 +7,8 @@
 #include "duckdb/parser/parsed_data/create_scalar_function_info.hpp"
 
 #include <filesystem>
+#include <regex>
+#include <set>
 
 using namespace duckdb;
 using namespace duckdb::duckskein;
@@ -768,6 +770,100 @@ TEST_CASE("Rows with equal integer keys meet, whatever other rows are NULL (DSK-
 	tables.Create("b", 60000, columns);
 	tables.Cluster().Compare("SELECT k, count(*), sum(v) FROM a GROUP BY k");
 	tables.Cluster().Compare("SELECT count(*), sum(a.v), sum(b.v) FROM a JOIN b ON a.k = b.wide");
+}
+
+TEST_CASE("Workers divide both sides of a join on expressions (DSK-OPT-032)", "[queries]") {
+	constexpr idx_t ROWS = 3000;
+	TestTables tables;
+	const string columns = "i - 5 AS k, 'Key ' || i AS s, i::DOUBLE AS d, DATE '2020-01-01' + i::INTEGER AS day";
+	tables.Create("a", ROWS, columns);
+	tables.Create("b", ROWS, columns);
+	auto &cluster = tables.Cluster();
+	const string counts = "SELECT count(a.k), count(b.k), count(*), max(a.s), max(b.s) FROM a ";
+	for (const string join : {
+	         "JOIN b ON a.k + 1 = b.k + 1",
+	         "JOIN b ON lower(a.s) = lower(b.s)",
+	         "JOIN b ON a.k = b.k::DECIMAL(18, 0)",
+	         "JOIN b ON a.k + 1 = b.k + 1 AND a.s < b.s || 'x' AND a.d >= b.d",
+	         "LEFT JOIN b ON a.k + 1 = b.k * 2",
+	         "RIGHT JOIN b ON a.k + 1 = b.k * 2",
+	         "FULL JOIN b ON a.k + 1 = b.k * 2",
+	         "JOIN b ON a.k + 1 IS NOT DISTINCT FROM b.k + 1",
+	     }) {
+		INFO(join);
+		cluster.Compare(counts + join);
+		const auto rows = tables.RowsSent(counts + join);
+		// Every row goes to one Worker, and the Coordinator gets one row from each.
+		REQUIRE(rows == vector<idx_t> {ROWS, ROWS, 3});
+	}
+	// Nothing is known about where the rows are afterwards.
+	cluster.Compare("SELECT a.k, count(*), max(b.s) FROM a JOIN b ON a.k + 1 = b.k + 1 GROUP BY a.k");
+	cluster.Compare("SELECT s, k + 1, d FROM a WHERE k + 1 IN (SELECT k + 1 FROM b WHERE d > 7)");
+	cluster.Compare("SELECT s, k FROM a WHERE NOT EXISTS (FROM b WHERE b.k * 2 = a.k * 2 AND d > 70)");
+
+	SECTION("An error of a key stays the error of the join") {
+		// No row of the other side needs the key.
+		cluster.Compare("SELECT count(*) FROM a JOIN (FROM b WHERE d < 0) b ON a.s::INTEGER = b.k + 1");
+		REQUIRE_THAT(cluster.FailDistributed("SELECT count(*) FROM a JOIN b ON a.s::INTEGER = b.k + 1"),
+		             Contains("Could not convert string"));
+	}
+	SECTION("Volatile keys are computed once") {
+		cluster.Compare("SELECT count(*) FROM a JOIN b ON a.k + (random() * 0)::BIGINT = b.k + 1");
+	}
+}
+
+TEST_CASE("Rows with NULL as join key do not burden one Worker (DSK-OPT-033)", "[queries]") {
+	constexpr idx_t ROWS = 6000;
+	TestTables tables;
+	// Two of three rows have no key.
+	tables.Create("a", ROWS, "if(i % 3 = 0, i // 3, NULL) AS k, if(i % 5 > 0, i % 7, NULL) AS j, i AS v");
+	tables.Create("b", ROWS, "if(i % 3 = 0, i // 3, NULL) AS k, if(i % 5 > 0, i % 7, NULL) AS j, i AS w");
+	auto &cluster = tables.Cluster();
+	const string counts = "SELECT count(a.k), count(b.k), count(*), sum(v), sum(w) FROM a ";
+	const auto check = [&](const string &query, idx_t rows, idx_t other_rows) {
+		INFO(query);
+		cluster.Compare(query);
+		const auto text = tables.Analyze(query);
+		INFO(text);
+		const std::regex stage("Stage [01]\": \"[^,]*, (\\d+) rows, [^,]*, at most \\d+ rows by one and (\\d+) to one");
+		std::multiset<idx_t> sent;
+		for (auto match = std::sregex_iterator(text.begin(), text.end(), stage); match != std::sregex_iterator();
+		     ++match) {
+			sent.insert(std::stoull((*match)[1]));
+			// No Worker gets many more rows than the others.
+			REQUIRE(std::stoull((*match)[2]) < std::stoull((*match)[1]) / 3 * 12 / 10);
+		}
+		REQUIRE(sent == std::multiset<idx_t> {rows, other_rows});
+	};
+	check(counts + "JOIN b ON a.k = b.k", ROWS / 3, ROWS / 3);
+	check(counts + "LEFT JOIN b ON a.k = b.k", ROWS, ROWS / 3);
+	check(counts + "RIGHT JOIN b ON a.k = b.k", ROWS / 3, ROWS);
+	check(counts + "FULL JOIN b ON a.k = b.k", ROWS, ROWS);
+	check(counts + "FULL JOIN b ON a.k + 1 = b.k + 1", ROWS, ROWS);
+	check("SELECT count(k), count(*), sum(v) FROM a ANTI JOIN b USING (k)", ROWS, ROWS / 3);
+	// One of the keys is enough.
+	check(counts + "FULL JOIN b ON a.k = b.k AND a.j = b.j", ROWS, ROWS);
+
+	// These need the rows with NULL in one place.
+	for (const string query : {
+	         "SELECT a.k, count(*), sum(w) FROM a LEFT JOIN b ON a.k = b.k GROUP BY a.k",
+	         "SELECT a.k, v, count(*) OVER (PARTITION BY a.k), max(w) OVER (PARTITION BY a.k) FROM a LEFT JOIN b ON "
+	         "a.k = b.k",
+	         "SELECT count(*), sum(w), sum(c) FROM a LEFT JOIN b ON a.k = b.k "
+	         "JOIN (SELECT k, count(*) AS c FROM b GROUP BY k) c ON a.k IS NOT DISTINCT FROM c.k",
+	         "SELECT a.k, count(*) FROM a LEFT JOIN b ON a.k = b.k LEFT JOIN (FROM b WHERE w > 9) c ON a.k = c.k GROUP "
+	         "BY a.k",
+	         "SELECT DISTINCT a.k, a.j FROM a FULL JOIN b ON a.k = b.k AND a.j = b.j",
+	         "SELECT count(*), sum(w) FROM a JOIN b ON a.k IS NOT DISTINCT FROM b.k AND a.v = b.w",
+	         "SELECT count(*), sum(w) FROM a FULL JOIN b ON a.k IS NOT DISTINCT FROM b.k AND a.v = b.w",
+	         "SELECT k, count(*) FROM (SELECT a.k FROM a LEFT JOIN b ON a.k = b.k UNION ALL SELECT k FROM b) GROUP BY "
+	         "k",
+	         "SELECT count(*), sum(v), sum(w) FROM (SELECT a.k, v FROM a LEFT JOIN b ON a.k = b.k) c ASOF LEFT JOIN b "
+	         "ON "
+	         "c.k = b.k AND v >= w",
+	     }) {
+		cluster.Compare(query);
+	}
 }
 
 TEST_CASE("Rows are found again by the number of their file and row (DSK-OPT-016)", "[queries]") {

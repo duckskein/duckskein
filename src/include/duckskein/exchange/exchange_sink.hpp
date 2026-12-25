@@ -38,6 +38,7 @@ private:
 
 	const ExchangeKind kind;
 	const vector<idx_t> hash_columns;
+	const NullKeys null_keys;
 	// Of the hash columns, those with integers that are hashed as BIGINT, so that keys of different types meet
 	vector<bool> widened;
 	const shared_ptr<ExchangeOutput> output;

@@ -17,6 +17,7 @@ class ExchangeSinkLocalState : public LocalSinkState {
 public:
 	ExchangeSinkLocalState(ClientContext &context, const vector<LogicalType> &types, idx_t destinations)
 	    : hashes(LogicalType::HASH), rows(destinations), counts(destinations) {
+		sent.InitializeEmpty(types);
 		widened.Initialize(BufferAllocator::Get(context), {LogicalType::BIGINT});
 		for (auto &selection : rows) {
 			selection.Initialize(STANDARD_VECTOR_SIZE);
@@ -24,6 +25,8 @@ public:
 		}
 	}
 
+	// The columns of a chunk that are sent
+	DataChunk sent;
 	Vector hashes;
 	// Hash columns with integers, as BIGINT
 	DataChunk widened;
@@ -32,6 +35,10 @@ public:
 	// The rows of the current chunk that go to each destination.
 	vector<SelectionVector> rows;
 	vector<idx_t> counts;
+	// Of the hash columns, those that contain NULL
+	vector<UnifiedVectorFormat> nullable_keys;
+	// Where the next rows go that can go anywhere
+	idx_t next_consumer = 0;
 };
 
 // The hash tables of the consumer use the low and the high bits of the same hash. If the rows of a consumer agreed on
@@ -45,9 +52,10 @@ idx_t SelectConsumer(hash_t hash, idx_t consumer_count) {
 ExchangeSink::ExchangeSink(PreparedStatementData &statement, const Exchange &exchange,
                            shared_ptr<ExchangeOutput> output_p)
     : PhysicalResultCollector(*statement.physical_plan, statement), kind(exchange.kind),
-      hash_columns(exchange.hash_columns), output(std::move(output_p)) {
+      hash_columns(exchange.hash_columns), null_keys(exchange.null_keys), output(std::move(output_p)) {
 	for (const auto column : hash_columns) {
-		widened.push_back(types[column] != LogicalType::BIGINT && HashAlike(types[column], LogicalType::BIGINT));
+		const auto &type = plan.types[column];
+		widened.push_back(type != LogicalType::BIGINT && HashAlike(type, LogicalType::BIGINT));
 	}
 }
 
@@ -77,13 +85,23 @@ SinkResultType ExchangeSink::Sink(ExecutionContext &, DataChunk &chunk, Operator
 		return SinkResultType::FINISHED;
 	}
 
+	for (idx_t column = 0; column < types.size(); column++) {
+		state.sent.data[column].Reference(chunk.data[column]);
+	}
+	state.sent.SetChildCardinality(chunk.size());
 	const auto append = [&](idx_t destination, const SelectionVector &rows, idx_t count) {
-		state.batches[destination].Append(chunk, rows, count,
+		state.batches[destination].Append(state.sent, rows, count,
 		                                  [&](unique_ptr<DataChunk> &batch) { Send(destination, batch); });
 	};
 
-	if (kind != ExchangeKind::REPARTITION) {
-		append(0, *FlatVector::IncrementalSelectionVector(), chunk.size());
+	const auto take_turns = [&]() {
+		const auto consumer = state.next_consumer;
+		state.next_consumer = (consumer + 1) % state.batches.size();
+		return consumer;
+	};
+
+	if (hash_columns.empty()) {
+		append(take_turns(), *FlatVector::IncrementalSelectionVector(), chunk.size());
 		return SinkResultType::NEED_MORE_INPUT;
 	}
 
@@ -99,13 +117,35 @@ SinkResultType ExchangeSink::Sink(ExecutionContext &, DataChunk &chunk, Operator
 			VectorOperations::CombineHash(state.hashes, keys, chunk.size());
 		}
 	}
+	state.nullable_keys.clear();
+	if (null_keys != NullKeys::TOGETHER) {
+		for (const auto column : hash_columns) {
+			UnifiedVectorFormat key;
+			chunk.data[column].ToUnifiedFormat(key);
+			if (key.validity.CanHaveNull()) {
+				state.nullable_keys.push_back(std::move(key));
+			}
+		}
+	}
+	const auto has_null_key = [&](idx_t row) {
+		return std::any_of(state.nullable_keys.begin(), state.nullable_keys.end(), [&](const UnifiedVectorFormat &key) {
+			return !key.validity.RowIsValid(key.sel->get_index(row));
+		});
+	};
 	UnifiedVectorFormat format;
 	state.hashes.ToUnifiedFormat(format);
 	const auto hashes = UnifiedVectorFormat::GetData<hash_t>(format);
 	auto &counts = state.counts;
 	std::fill(counts.begin(), counts.end(), 0);
 	for (idx_t row = 0; row < chunk.size(); row++) {
-		const auto consumer = SelectConsumer(hashes[format.sel->get_index(row)], counts.size());
+		idx_t consumer;
+		if (!has_null_key(row)) {
+			consumer = SelectConsumer(hashes[format.sel->get_index(row)], counts.size());
+		} else if (null_keys == NullKeys::NOWHERE) {
+			continue;
+		} else {
+			consumer = take_turns();
+		}
 		state.rows[consumer].set_index(counts[consumer]++, row);
 	}
 	for (idx_t consumer = 0; consumer < counts.size(); consumer++) {

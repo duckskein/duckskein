@@ -16,6 +16,7 @@
 #include "duckdb/execution/operator/scan/physical_table_scan.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/main/client_data.hpp"
+#include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression/bound_window_expression.hpp"
 #include "duckskein/exchange/exchange_source.hpp"
@@ -97,11 +98,31 @@ JoinType GetJoinType(const PhysicalOperator &join) {
 	                                                        : static_cast<const PhysicalJoin &>(join).join_type;
 }
 
-// The columns that rows can be partitioned by on both sides so that all matches meet
+// What rows can be partitioned by on both sides so that all matches meet
 struct JoinKeys {
 	vector<idx_t> left;
 	vector<idx_t> right;
+	// Only if there are no such columns
+	vector<unique_ptr<Expression>> left_expressions;
+	vector<unique_ptr<Expression>> right_expressions;
+	// Whether NULL on one side can match NULL on the other
+	bool null_matches = false;
+
+	bool Exist() const {
+		return !left.empty() || !left_expressions.empty();
+	}
 };
+
+// Returns `expression` for the hash of a row. If it fails, the join might not even need the value, for example because
+// the other side is empty. So such a row is sent with NULL as its key, and the join reports the error.
+unique_ptr<Expression> MakeHashKey(const Expression &expression) {
+	if (!expression.CanThrow()) {
+		return expression.Copy();
+	}
+	auto result = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_TRY, expression.GetReturnType());
+	result->GetChildrenMutable().push_back(expression.Copy());
+	return std::move(result);
+}
 
 JoinKeys GetJoinKeys(const PhysicalOperator &op) {
 	JoinKeys keys;
@@ -112,9 +133,13 @@ JoinKeys GetJoinKeys(const PhysicalOperator &op) {
 	if (GetJoinType(op) == JoinType::MARK) {
 		return keys;
 	}
-	for (const auto &condition : static_cast<const PhysicalComparisonJoin &>(op).conditions) {
-		if (condition.GetComparisonType() != ExpressionType::COMPARE_EQUAL &&
-		    condition.GetComparisonType() != ExpressionType::COMPARE_NOT_DISTINCT_FROM) {
+	const auto &conditions = static_cast<const PhysicalComparisonJoin &>(op).conditions;
+	const auto is_equality = [](const JoinCondition &condition) {
+		return condition.GetComparisonType() == ExpressionType::COMPARE_EQUAL ||
+		       condition.GetComparisonType() == ExpressionType::COMPARE_NOT_DISTINCT_FROM;
+	};
+	for (const auto &condition : conditions) {
+		if (!is_equality(condition)) {
 			continue;
 		}
 		const auto left = GetSourceColumn(condition.GetLHS());
@@ -123,6 +148,17 @@ JoinKeys GetJoinKeys(const PhysicalOperator &op) {
 		    HashAlike(op.children[0].get().types[left.GetIndex()], op.children[1].get().types[right.GetIndex()])) {
 			keys.left.push_back(left.GetIndex());
 			keys.right.push_back(right.GetIndex());
+			keys.null_matches |= condition.GetComparisonType() == ExpressionType::COMPARE_NOT_DISTINCT_FROM;
+		}
+	}
+	if (!keys.left.empty()) {
+		return keys;
+	}
+	for (const auto &condition : conditions) {
+		if (is_equality(condition) && !condition.GetLHS().IsVolatile() && !condition.GetRHS().IsVolatile()) {
+			keys.left_expressions.push_back(MakeHashKey(condition.GetLHS()));
+			keys.right_expressions.push_back(MakeHashKey(condition.GetRHS()));
+			keys.null_matches |= condition.GetComparisonType() == ExpressionType::COMPARE_NOT_DISTINCT_FROM;
 		}
 	}
 	return keys;
@@ -196,8 +232,9 @@ PhysicalOperator &Fragmenter::Cut(PhysicalOperator &root) {
 	if (plan.stages.empty()) {
 		refusal = rest.coordinator_only;
 		if (refusal.empty()) {
-			rest =
-			    CutStage(rest, ExchangeKind::GATHER, {}, PhysicalPlanGenerator::PreserveInsertionOrder(context, root));
+			Exchange exchange;
+			exchange.ordered = PhysicalPlanGenerator::PreserveInsertionOrder(context, root);
+			rest = CutStage(rest, std::move(exchange));
 		}
 	}
 	for (const auto input : rest.inputs) {
@@ -473,7 +510,7 @@ bool Fragmenter::CollocateJoinSides(const PhysicalOperator &join, Fragment &left
 		return true;
 	}
 	const auto keys = GetJoinKeys(join);
-	const bool has_keys = !keys.left.empty();
+	const bool has_keys = keys.Exist();
 	const auto cost_of_copying = [&](const Fragment &copied, JoinSide side, double bytes, const Fragment &other) {
 		if (other.distribution != Distribution::PARTITIONED || !CanReplicate(type, side)) {
 			return IMPOSSIBLE;
@@ -504,6 +541,18 @@ bool Fragmenter::CollocateJoinSides(const PhysicalOperator &join, Fragment &left
 	const double move_left = cost_of_moving(left, left_partner, left_bytes);
 	const double move_right = cost_of_moving(right, right_partner, right_bytes);
 
+	const auto null_keys = [&](JoinSide side) {
+		if (keys.null_matches) {
+			return NullKeys::TOGETHER;
+		}
+		// See MakeHashKey for the NULL of an expression.
+		return keys.left.empty() || KeepsUnmatchedRows(type, side) ? NullKeys::ANYWHERE : NullKeys::NOWHERE;
+	};
+	if (keys.null_matches) {
+		// One of the sides may stay where it is.
+		KeepNullKeysTogether(left);
+		KeepNullKeysTogether(right);
+	}
 	const double best = std::min({copy_right, copy_left, move_right, move_left, move_both});
 	if (best == IMPOSSIBLE) {
 		return false;
@@ -518,15 +567,18 @@ bool Fragmenter::CollocateJoinSides(const PhysicalOperator &join, Fragment &left
 		}
 	} else if (best == move_right) {
 		if (right.hash_columns != right_partner) {
-			right = CutStage(right, ExchangeKind::REPARTITION, right_partner);
+			right = Repartition(right, right_partner, null_keys(JoinSide::RIGHT));
 		}
 	} else if (best == move_left) {
 		if (left.hash_columns != left_partner) {
-			left = CutStage(left, ExchangeKind::REPARTITION, left_partner);
+			left = Repartition(left, left_partner, null_keys(JoinSide::LEFT));
 		}
+	} else if (!keys.left.empty()) {
+		left = Repartition(left, keys.left, null_keys(JoinSide::LEFT));
+		right = Repartition(right, keys.right, null_keys(JoinSide::RIGHT));
 	} else {
-		left = CutStage(left, ExchangeKind::REPARTITION, keys.left);
-		right = CutStage(right, ExchangeKind::REPARTITION, keys.right);
+		left = Repartition(left, keys.left_expressions, null_keys(JoinSide::LEFT));
+		right = Repartition(right, keys.right_expressions, null_keys(JoinSide::RIGHT));
 	}
 	return true;
 }
@@ -559,7 +611,7 @@ Fragment Fragmenter::PlaceUnion(PhysicalOperator &op, bool order_matters) {
 			    i > 0 && std::any_of(child.inputs.begin(), child.inputs.end(),
 			                         [&](uint32_t input) { return plan.IsRunByCoordinator(input); });
 			if (spread || reads_from_coordinator) {
-				child = CutStage(child, ExchangeKind::REPARTITION, {0});
+				child = Repartition(child, vector<idx_t>());
 			}
 		}
 	}
@@ -628,8 +680,11 @@ Fragment Fragmenter::PlaceAggregate(PhysicalOperator &op, Fragment child) {
 		child.root =
 		    make_aggregate(split.types, std::move(split.export_states), CopyAll(aggregation.groups), false, child);
 		child.hash_columns.clear();
-		auto states = group_columns.empty() ? CutStage(child, ExchangeKind::GATHER, {}, NeedsOrderedInput(op, 0, false))
-		                                    : CutStage(child, ExchangeKind::REPARTITION, groups);
+		Exchange exchange;
+		exchange.kind = group_columns.empty() ? ExchangeKind::GATHER : ExchangeKind::REPARTITION;
+		exchange.hash_columns = group_columns.empty() ? vector<idx_t>() : groups;
+		exchange.ordered = group_columns.empty() && NeedsOrderedInput(op, 0, false);
+		auto states = CutStage(child, std::move(exchange));
 		for (idx_t i = 0; i < aggregation.grouping_functions.size(); i++) {
 			split.results.push_back(make_uniq<BoundReferenceExpression>(LogicalType::BIGINT, split.types.size()));
 			split.types.push_back(LogicalType::BIGINT);
@@ -646,8 +701,9 @@ Fragment Fragmenter::PlaceAggregate(PhysicalOperator &op, Fragment child) {
 		return PlaceOnOne(op, {child}, false);
 	}
 	if (partitioned_groups.empty()) {
-		child = CutStage(child, ExchangeKind::REPARTITION, group_columns);
+		child = Repartition(child, group_columns);
 	}
+	KeepNullKeysTogether(child);
 	Attach(op.children[0], child);
 	child.root = op;
 	child.hash_columns = partitioned_groups.empty() ? groups : partitioned_groups;
@@ -706,8 +762,9 @@ Fragment Fragmenter::PlaceWindow(PhysicalWindow &op) {
 		partition_columns = columns;
 	}
 	if (!IsPartitionedBy(child, partition_columns)) {
-		child = CutStage(child, ExchangeKind::REPARTITION, partition_columns);
+		child = Repartition(child, partition_columns);
 	}
+	KeepNullKeysTogether(child);
 	Attach(op.children[0], child);
 	ForgetFilePartitions(op);
 	child.root = op;
@@ -749,14 +806,65 @@ Fragment Fragmenter::PlaceCopy(PhysicalCopyToFile &copy) {
 
 void Fragmenter::Gather(Fragment &fragment, bool ordered) {
 	if (fragment.distribution == Distribution::PARTITIONED) {
-		ordered = ordered && PhysicalPlanGenerator::PreserveInsertionOrder(context, fragment.root);
-		fragment = CutStage(fragment, ExchangeKind::GATHER, {}, ordered);
+		Exchange exchange;
+		exchange.ordered = ordered && PhysicalPlanGenerator::PreserveInsertionOrder(context, fragment.root);
+		fragment = CutStage(fragment, std::move(exchange));
 	}
 	// Any participant has all rows of a REPLICATED fragment.
 	fragment.distribution = Distribution::SINGLE;
 }
 
-Fragment Fragmenter::CutStage(const Fragment &fragment, ExchangeKind kind, vector<idx_t> hash_columns, bool ordered) {
+void Fragmenter::KeepNullKeysTogether(const Fragment &fragment) {
+	for (const auto input : fragment.inputs) {
+		auto &null_keys = plan.exchanges[input].null_keys;
+		if (null_keys == NullKeys::ANYWHERE) {
+			null_keys = NullKeys::TOGETHER;
+		}
+	}
+}
+
+Fragment Fragmenter::Repartition(const Fragment &fragment, vector<idx_t> hash_columns, NullKeys null_keys) {
+	Exchange exchange;
+	exchange.kind = ExchangeKind::REPARTITION;
+	exchange.hash_columns = std::move(hash_columns);
+	exchange.null_keys = null_keys;
+	return CutStage(fragment, std::move(exchange));
+}
+
+Fragment Fragmenter::Repartition(Fragment fragment, const vector<unique_ptr<Expression>> &keys, NullKeys null_keys) {
+	auto &root = fragment.root.get();
+	Exchange exchange;
+	exchange.kind = ExchangeKind::REPARTITION;
+	exchange.null_keys = null_keys;
+	exchange.types = root.types;
+
+	auto types = root.types;
+	vector<unique_ptr<Expression>> columns;
+	for (const auto &type : root.types) {
+		columns.push_back(make_uniq<BoundReferenceExpression>(type, columns.size()));
+	}
+	for (const auto &key : keys) {
+		exchange.hash_columns.push_back(columns.size());
+		types.push_back(key->GetReturnType());
+		columns.push_back(key->Copy());
+	}
+	auto &projection =
+	    physical_plan.Make<PhysicalProjection>(std::move(types), std::move(columns), root.estimated_cardinality);
+	projection.children.push_back(root);
+	fragment.root = projection;
+	auto result = CutStage(fragment, std::move(exchange));
+	// The rows do not contain what they are partitioned by.
+	result.hash_columns.clear();
+	return result;
+}
+
+Fragment Fragmenter::CutStage(const Fragment &fragment, ExchangeKind kind) {
+	Exchange exchange;
+	exchange.kind = kind;
+	return CutStage(fragment, std::move(exchange));
+}
+
+Fragment Fragmenter::CutStage(const Fragment &fragment, Exchange exchange) {
 	auto &root = fragment.root.get();
 	Stage stage;
 	stage.id = NumericCast<uint32_t>(plan.stages.size());
@@ -776,21 +884,19 @@ Fragment Fragmenter::CutStage(const Fragment &fragment, ExchangeKind kind, vecto
 		stage.plans = EncodePlans(root, stage.participants);
 	}
 
-	Exchange exchange;
 	exchange.id = stage.id;
-	exchange.kind = kind;
-	exchange.hash_columns = hash_columns;
-	exchange.ordered = ordered;
-	exchange.types = root.types;
 	exchange.producers = stage.participants;
+	if (exchange.types.empty()) {
+		exchange.types = root.types;
+	}
 
 	auto distribution = Distribution::SINGLE;
-	if (kind != ExchangeKind::GATHER) {
-		distribution = kind == ExchangeKind::BROADCAST ? Distribution::REPLICATED : Distribution::PARTITIONED;
+	if (exchange.kind != ExchangeKind::GATHER) {
+		distribution = exchange.kind == ExchangeKind::BROADCAST ? Distribution::REPLICATED : Distribution::PARTITIONED;
 	}
 	auto &source = CreateExchangeSource(physical_plan, exchange, root.estimated_cardinality);
 	Fragment result(source, distribution);
-	result.hash_columns = std::move(hash_columns);
+	result.hash_columns = exchange.hash_columns;
 	result.inputs = {exchange.id};
 	plan.stages.push_back(std::move(stage));
 	plan.exchanges.push_back(std::move(exchange));

@@ -430,6 +430,24 @@ bool CanReplicate(JoinType type, JoinSide side) {
 	}
 }
 
+bool KeepsUnmatchedRows(JoinType type, JoinSide side) {
+	switch (type) {
+	case JoinType::INNER:
+	case JoinType::SEMI:
+	case JoinType::RIGHT_SEMI:
+		return false;
+	case JoinType::LEFT:
+	case JoinType::ANTI:
+	case JoinType::SINGLE:
+		return side == JoinSide::LEFT;
+	case JoinType::RIGHT:
+	case JoinType::RIGHT_ANTI:
+		return side == JoinSide::RIGHT;
+	default:
+		return true;
+	}
+}
+
 JoinColumn GetJoinColumn(const PhysicalHashJoin &join, idx_t output_column) {
 	JoinColumn result;
 	const bool only_right = join.join_type == JoinType::RIGHT_SEMI || join.join_type == JoinType::RIGHT_ANTI;

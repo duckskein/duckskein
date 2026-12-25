@@ -21,6 +21,7 @@ void Exchange::Serialize(Serializer &serializer) const {
 	serializer.WriteProperty(105, "types", types);
 	serializer.WriteProperty(106, "producers", producers);
 	serializer.WriteProperty(107, "consumers", consumers);
+	serializer.WriteProperty(108, "null_keys", static_cast<uint8_t>(null_keys));
 }
 
 Exchange Exchange::Deserialize(Deserializer &deserializer) {
@@ -37,6 +38,11 @@ Exchange Exchange::Deserialize(Deserializer &deserializer) {
 	deserializer.ReadProperty(105, "types", result.types);
 	deserializer.ReadProperty(106, "producers", result.producers);
 	deserializer.ReadProperty(107, "consumers", result.consumers);
+	const auto null_keys = deserializer.ReadProperty<uint8_t>(108, "null_keys");
+	if (null_keys > static_cast<uint8_t>(NullKeys::NOWHERE)) {
+		throw SerializationException("unknown place for rows with NULL as a key");
+	}
+	result.null_keys = static_cast<NullKeys>(null_keys);
 	return result;
 }
 

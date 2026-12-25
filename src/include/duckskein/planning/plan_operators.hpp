@@ -63,6 +63,9 @@ enum class JoinSide : uint8_t { LEFT, RIGHT };
 // other side are divided between them. The columns of the other side are then never padded with NULL.
 bool CanReplicate(JoinType type, JoinSide side);
 
+// Whether the result of a join has the rows of `side` that match nothing.
+bool KeepsUnmatchedRows(JoinType type, JoinSide side);
+
 // Where an output column of a hash join comes from, or an invalid index if it is not a copy of an input column.
 struct JoinColumn {
 	JoinSide side = JoinSide::LEFT;

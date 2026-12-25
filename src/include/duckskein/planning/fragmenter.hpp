@@ -35,7 +35,7 @@ struct Fragment {
 	reference<PhysicalOperator> root;
 	Distribution distribution;
 	// If PARTITIONED: the hash of these columns, in this order, selects the Worker that has a row. Empty if that is not
-	// known.
+	// known. Rows with NULL in one of them can be anywhere, see KeepNullKeysTogether.
 	vector<idx_t> hash_columns;
 	// The exchanges that the fragment reads
 	vector<uint32_t> inputs;
@@ -96,9 +96,14 @@ private:
 	// Returns false if one participant has to run the join.
 	bool CollocateJoinSides(const PhysicalOperator &join, Fragment &left, Fragment &right);
 
-	// Makes `fragment` a stage and returns the fragment that reads its rows.
-	Fragment CutStage(const Fragment &fragment, ExchangeKind kind, vector<idx_t> hash_columns = {},
-	                  bool ordered = false);
+	// Makes `fragment` a stage and returns the fragment that reads its rows. `exchange` says how they are sent. If it
+	// has no types, all columns are.
+	Fragment CutStage(const Fragment &fragment, Exchange exchange);
+	Fragment CutStage(const Fragment &fragment, ExchangeKind kind);
+	Fragment Repartition(const Fragment &fragment, vector<idx_t> hash_columns, NullKeys null_keys = NullKeys::TOGETHER);
+	Fragment Repartition(Fragment fragment, const vector<unique_ptr<Expression>> &keys, NullKeys null_keys);
+	// Must be called before something relies on `fragment.hash_columns` for rows with NULL.
+	void KeepNullKeysTogether(const Fragment &fragment);
 	// Brings all rows to one participant, in the order of a local run if `ordered`.
 	void Gather(Fragment &fragment, bool ordered);
 	vector<string> EncodePlans(PhysicalOperator &root, const vector<idx_t> &participants);
