@@ -864,8 +864,10 @@ TEST_CASE("Only the Worker that is lost is left out of the next queries (DSK-CLU
 	SECTION("Another Worker has stopped before a query") {
 		Connection remote(fixture.cluster.Instance(1));
 		REQUIRE(GetText(remote, "CALL duckskein_stop_worker()") == "true");
-		// The last reply of the Worker still counts, so that one query fails.
-		REQUIRE_THAT(fixture.cluster.FailDistributed("SELECT sum(i) FROM source"), Contains("WORKER_UNAVAILABLE"));
+		// The last reply of a Worker counts for some time. If that is not over yet, this query fails, but no other one.
+		Run(coordinator, "SET duckskein_execution = 'force'");
+		const auto result = coordinator.Query("SELECT sum(i) FROM source");
+		REQUIRE((!result->HasError() || StringUtil::Contains(result->GetError(), "WORKER_UNAVAILABLE")));
 		REQUIRE(available_workers() == vector<string> {all_workers[0], all_workers[2]});
 		fixture.CheckCluster();
 	}

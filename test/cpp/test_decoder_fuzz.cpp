@@ -285,10 +285,10 @@ TEST_CASE("Damaged rows are errors or other rows (DSK-IR-009)", "[fuzz]") {
 	{
 		MemoryStream stream;
 		stream.Write<uint32_t>(7);
+		stream.Write<uint32_t>(1);
 		BinarySerializer serializer(stream);
 		serializer.Begin();
-		serializer.WriteProperty<idx_t>(100, "rows", 1);
-		serializer.WriteList(101, "columns", 1, [&](Serializer::List &list, idx_t) {
+		serializer.WriteList(100, "columns", 1, [&](Serializer::List &list, idx_t) {
 			list.WriteObject([&](Serializer &) {
 				for (idx_t i = 0; i < 10000; i++) {
 					stream.Write<field_id_t>(90);
@@ -300,16 +300,16 @@ TEST_CASE("Damaged rows are errors or other rows (DSK-IR-009)", "[fuzz]") {
 		DataChunk rows;
 		REQUIRE_THROWS_WITH(
 		    ChunkCodec::DecodeRows(stream.GetData(), stream.GetPosition(), {LogicalType::INTEGER}, rows),
-		    Catch::Matchers::Contains("MALFORMED_ROWS"));
+		    Catch::Matchers::Contains("maximum object nesting depth exceeded"));
 	}
 	{
 		// Claim a 4 GiB VARCHAR byte_data_length in a tiny payload.
 		MemoryStream stream;
 		stream.Write<uint32_t>(7);
+		stream.Write<uint32_t>(1);
 		BinarySerializer serializer(stream);
 		serializer.Begin();
-		serializer.WriteProperty<idx_t>(100, "rows", 1);
-		serializer.WriteList(101, "columns", 1, [&](Serializer::List &list, idx_t) {
+		serializer.WriteList(100, "columns", 1, [&](Serializer::List &list, idx_t) {
 			list.WriteObject([&](Serializer &obj) {
 				obj.WriteProperty(100, "has_validity_mask", false);
 				obj.WriteProperty<optional_idx>(107, "byte_data_length", optional_idx(idx_t(1ULL << 32)));
@@ -321,7 +321,7 @@ TEST_CASE("Damaged rows are errors or other rows (DSK-IR-009)", "[fuzz]") {
 		DataChunk rows;
 		REQUIRE_THROWS_WITH(
 		    ChunkCodec::DecodeRows(stream.GetData(), stream.GetPosition(), {LogicalType::VARCHAR}, rows),
-		    Catch::Matchers::Contains("MALFORMED_ROWS"));
+		    Catch::Matchers::Contains("data size 4294967296 exceeds remaining stream bytes"));
 	}
 	{
 		// Claim a 4 GiB string length in a tiny HelloReply message.
