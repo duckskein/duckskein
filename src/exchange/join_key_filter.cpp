@@ -122,7 +122,7 @@ unique_ptr<Expression> MakeMayContainKey(const shared_ptr<const JoinKeyFilter> &
 }
 
 void CheckCompatibleKeyType(const LogicalType &column_type, const LogicalType &key_type) {
-	if (column_type != key_type && !IsNarrowerInteger(column_type, key_type)) {
+	if (!column_type.EqualsIncludingCollation(key_type) && !IsNarrowerInteger(column_type, key_type)) {
 		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "RUNTIME_FILTER_MISMATCH",
 		                    "runtime filter key type " + key_type.ToString() + " does not match column type " +
 		                        column_type.ToString());

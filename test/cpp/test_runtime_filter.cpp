@@ -461,19 +461,25 @@ TEST_CASE("duckskein_runtime_filter_max_wait_ms setting and wire validation (DSK
 	auto bad_neg = con.Query("SET duckskein_runtime_filter_max_wait_ms = -1");
 	REQUIRE(bad_neg->HasError());
 
-	// Wire round-trip and out-of-range rejection on StartQueryMessage.
-	for (const uint32_t wait_ms : {0u, 1000u, MAX_RUNTIME_FILTER_MAX_WAIT_MS}) {
-		StartQueryMessage start;
-		start.query_id = "q";
-		start.build_id = LocalBuildId();
-		start.position = 0;
-		start.workers = {"127.0.0.1:1000"};
-		start.runtime_filter_max_wait_ms = wait_ms;
-		const auto encoded = EncodeMessage(start);
-		auto payload = Allocator::DefaultAllocator().Allocate(encoded->GetPosition());
-		memcpy(payload.get(), encoded->GetData(), encoded->GetPosition());
-		const auto decoded = DecodeMessage<StartQueryMessage>(payload);
-		REQUIRE(decoded.runtime_filter_max_wait_ms == wait_ms);
+	// Wire round-trip (with and without tag 112 serialized_secrets) and out-of-range rejection on StartQueryMessage.
+	for (const bool with_secrets : {false, true}) {
+		for (const uint32_t wait_ms : {0u, 1000u, MAX_RUNTIME_FILTER_MAX_WAIT_MS}) {
+			StartQueryMessage start;
+			start.query_id = "q";
+			start.build_id = LocalBuildId();
+			start.position = 0;
+			start.workers = {"127.0.0.1:1000"};
+			if (with_secrets) {
+				start.serialized_secrets = {"opaque-secret-blob"};
+			}
+			start.runtime_filter_max_wait_ms = wait_ms;
+			const auto encoded = EncodeMessage(start);
+			auto payload = Allocator::DefaultAllocator().Allocate(encoded->GetPosition());
+			memcpy(payload.get(), encoded->GetData(), encoded->GetPosition());
+			const auto decoded = DecodeMessage<StartQueryMessage>(payload);
+			REQUIRE(decoded.serialized_secrets == start.serialized_secrets);
+			REQUIRE(decoded.runtime_filter_max_wait_ms == wait_ms);
+		}
 	}
 	{
 		StartQueryMessage invalid;
@@ -660,6 +666,10 @@ TEST_CASE("LateJoinKeyFilter passes rows before activation and filters after (DS
 
 		auto str_slot = make_shared_ptr<LateJoinKeyFilter>(LogicalType::VARCHAR);
 		REQUIRE_THROWS_WITH(str_slot->Activate(MakeFilter(10, 0, 5)), Contains("RUNTIME_FILTER_MISMATCH"));
+
+		auto nocase_slot = make_shared_ptr<LateJoinKeyFilter>(LogicalType::VARCHAR_COLLATION("nocase"));
+		REQUIRE_THROWS_WITH(nocase_slot->Activate(str_filter), Contains("RUNTIME_FILTER_MISMATCH"));
+		REQUIRE_FALSE(nocase_slot->IsActive());
 	}
 }
 
@@ -705,6 +715,24 @@ TEST_CASE("End-to-end joins with duckskein_runtime_filter_max_wait_ms = 0 match 
 		Run(coordinator, "SET duckskein_exchange_spool_uri = '" + tables.Directory().Path("spool_late") + "'");
 		tables.Cluster().Compare("SELECT count(*), sum(p.v) FROM probe p "
 		                         "JOIN (SELECT k FROM build GROUP BY k HAVING sum(v) = 3) b USING (k)");
+	}
+	SECTION("Propagated filters across window, order, and equijoin partners") {
+		const uint32_t wait_ms = GENERATE(0u, DEFAULT_RUNTIME_FILTER_MAX_WAIT_MS);
+		Run(coordinator, "SET duckskein_runtime_filter_max_wait_ms = " + std::to_string(wait_ms));
+		// Window partitioned by join key pushes the runtime filter past PhysicalWindow.
+		tables.Cluster().Compare("SELECT count(*), sum(w.rn) FROM "
+		                         "(SELECT k, row_number() OVER (PARTITION BY k ORDER BY v) AS rn FROM probe) w "
+		                         "JOIN " +
+		                         filtered + " b USING (k)");
+		// Pure ORDER BY subquery pushes the runtime filter past PhysicalOrder.
+		tables.Cluster().Compare("SELECT count(*), sum(o.v) FROM (SELECT k, v FROM probe ORDER BY v, k) o JOIN " +
+		                         filtered + " b USING (k)");
+		// Monotonic INNER JOIN below GROUP BY pushes the same runtime filter to both equijoin partners.
+		tables.Cluster().Compare(
+		    "SELECT count(*), sum(j.sv) FROM "
+		    "(SELECT p1.k, sum(p1.v + p2.v) AS sv FROM probe p1 JOIN probe p2 ON p1.k = p2.k GROUP BY p1.k) j "
+		    "JOIN " +
+		    filtered + " b USING (k)");
 	}
 	SECTION("NULL and NaN keys") {
 		TestTables null_tables;
