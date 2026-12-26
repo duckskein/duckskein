@@ -4,6 +4,7 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/table_function_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_transaction.hpp"
+#include "duckdb/common/checksum.hpp"
 #include "duckdb/common/file_opener.hpp"
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/local_file_system.hpp"
@@ -117,14 +118,20 @@
 #include "duckskein/planning/snapshot_scan.hpp"
 
 #include <algorithm>
+#include <arpa/inet.h>
 #include <atomic>
+#include <cerrno>
 #include <filesystem>
 #include <fstream>
 #include <future>
 #include <mutex>
+#include <netinet/in.h>
+#include <poll.h>
 #include <random>
 #include <set>
+#include <sys/socket.h>
 #include <thread>
+#include <unistd.h>
 
 using namespace duckdb;
 using namespace duckdb::duckskein;
@@ -7160,46 +7167,178 @@ TEST_CASE("SnapshotScan column-index schema checks, constant values, default cat
 			worker_con.context->RegisterFunction(signal_info);
 		}
 
-		// Produce ~6 MB of RETURN_STATS + FILE_CREATED across 2060 partitions so the loopback TCP socket buffer
-		// saturates completely when the Coordinator stops reading, leaving EXCHANGE_END unsent in Link::outbox.
-		const auto large_pq = dir.Path("broken_link_large.parquet");
-		constexpr idx_t NUM_PARTITIONS = 2060;
-		Run(worker_con, StringUtil::Format("COPY (SELECT range::BIGINT AS id, repeat('a', 1500) || '_' || range AS s, "
-		                                   "range::BIGINT AS p FROM range(%llu)) TO '%s' (FORMAT parquet)",
-		                                   NUM_PARTITIONS, large_pq));
+		// Saturate the Coordinator TCP link deterministically across both macOS and Linux (where loopback autotunes
+		// up to ~10 MiB):
+		//  1. Connect with a small SO_RCVBUF locked before connect() (disabling Linux receive-buffer autotuning).
+		//  2. Stage 0 broadcasts ~33 MiB of distinct flat strings to {Coordinator(1), Worker(0)}, stalling Link::Write
+		//     and queueing megabytes in Link::outbox before finishing local consumer Worker(0).
+		//  3. Stage 1 aggregates Stage 0 (so COPY only runs after all ~33 MiB are already queued ahead of it in
+		//     Link::outbox), writes a single Parquet file, and enqueues EXCHANGE_END behind the backlog.
+		//  4. Stage 2 signals done_promise after Stage 1's ExchangeOutput::Finish() closes the local consumer, and the
+		//     Coordinator closes the socket abruptly without sending STOP_QUERY while EXCHANGE_END is still unsent.
+		struct SmallBufferCoordinatorClient {
+			explicit SmallBufferCoordinatorClient(const Endpoint &ep)
+			    : fd(::socket(ep.is_ipv6 ? AF_INET6 : AF_INET, SOCK_STREAM, 0)) {
+				REQUIRE(fd >= 0);
+				const int small_rcvbuf = 4096;
+				REQUIRE(::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &small_rcvbuf, sizeof(small_rcvbuf)) == 0);
+#ifdef SO_NOSIGPIPE
+				const int on = 1;
+				REQUIRE(::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on)) == 0);
+#endif
+				sockaddr_in addr {};
+				addr.sin_family = AF_INET;
+				addr.sin_port = htons(ep.port);
+				REQUIRE(::inet_pton(AF_INET, ep.host.c_str(), &addr.sin_addr) == 1);
+				REQUIRE(::connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0);
+			}
+			~SmallBufferCoordinatorClient() {
+				if (fd >= 0) {
+					::close(fd);
+				}
+			}
+
+			void WriteAll(const_data_ptr_t data, idx_t bytes) const {
+#ifdef MSG_NOSIGNAL
+				constexpr int flags = MSG_NOSIGNAL;
+#else
+				constexpr int flags = 0;
+#endif
+				idx_t done = 0;
+				while (done < bytes) {
+					const auto sent = ::send(fd, data + done, bytes - done, flags);
+					if (sent > 0) {
+						done += UnsafeNumericCast<idx_t>(sent);
+					} else if (sent < 0 && errno == EINTR) {
+						continue;
+					} else {
+						FAIL("failed to write frame to worker socket");
+					}
+				}
+			}
+
+			void ReadAll(data_ptr_t out, idx_t bytes) const {
+				idx_t done = 0;
+				while (done < bytes) {
+					pollfd entry {fd, POLLIN, 0};
+					int ready;
+					do {
+						ready = ::poll(&entry, 1, static_cast<int>(Link::DEFAULT_TIMEOUT_MS));
+					} while (ready < 0 && errno == EINTR);
+					REQUIRE(ready > 0);
+					const auto got = ::recv(fd, out + done, bytes - done, 0);
+					if (got > 0) {
+						done += UnsafeNumericCast<idx_t>(got);
+					} else if (got < 0 && errno == EINTR) {
+						continue;
+					} else {
+						FAIL("unexpected EOF reading frame from worker socket");
+					}
+				}
+			}
+
+			void WriteFrame(MessageType type, const_data_ptr_t payload, idx_t payload_bytes) const {
+				data_t header[TcpStream::FRAME_HEADER_BYTES];
+				Store<uint32_t>(0x4B534B44U, header);
+				Store<uint16_t>(4, header + 4);
+				Store<uint16_t>(static_cast<uint16_t>(type), header + 6);
+				Store<uint32_t>(UnsafeNumericCast<uint32_t>(payload_bytes), header + 8);
+				Store<uint64_t>(Checksum(payload, payload_bytes), header + 12);
+				WriteAll(header, TcpStream::FRAME_HEADER_BYTES);
+				if (payload_bytes > 0) {
+					WriteAll(payload, payload_bytes);
+				}
+			}
+
+			MessageType ReadFrameType() const {
+				data_t header[TcpStream::FRAME_HEADER_BYTES];
+				ReadAll(header, TcpStream::FRAME_HEADER_BYTES);
+				REQUIRE(Load<uint32_t>(header) == 0x4B534B44U);
+				REQUIRE(Load<uint16_t>(header + 4) == 4);
+				const auto type = static_cast<MessageType>(Load<uint16_t>(header + 6));
+				idx_t remaining = Load<uint32_t>(header + 8);
+				data_t discard[4096];
+				while (remaining > 0) {
+					const auto chunk = MinValue<idx_t>(remaining, sizeof(discard));
+					ReadAll(discard, chunk);
+					remaining -= chunk;
+				}
+				return type;
+			}
+
+			int fd = -1;
+		};
+
+		const auto flood_ids_pq = dir.Path("broken_link_flood_ids.parquet");
+		Run(worker_con,
+		    "COPY (SELECT range::BIGINT AS id FROM range(8192)) TO '" + flood_ids_pq + "' (FORMAT parquet)");
 
 		const auto target_broken = dir.Path("broken_link_copy");
 		std::filesystem::create_directories(target_broken);
 
+		string flood_plan;
 		string copy_plan;
 		string latch_plan;
+		vector<LogicalType> flood_types;
 		vector<LogicalType> copy_types;
 		vector<LogicalType> latch_types;
 		Exchange ex0;
+		Exchange ex1;
 		worker_con.context->RunFunctionInTransaction([&]() {
+			auto replace_single_scan = [](PhysicalOperator &root, PhysicalOperator &replacement) {
+				idx_t replaced = 0;
+				std::function<void(PhysicalOperator &)> walk = [&](PhysicalOperator &op) {
+					for (auto &child : op.children) {
+						if (child.get().type == PhysicalOperatorType::TABLE_SCAN) {
+							child = replacement;
+							replaced++;
+						} else {
+							walk(child.get());
+						}
+					}
+				};
+				walk(root);
+				REQUIRE(replaced == 1);
+			};
 			{
 				Parser parser(*worker_con.context);
-				parser.ParseQuery("COPY (FROM read_parquet('" + large_pq + "')) TO '" + target_broken +
-				                  "' (FORMAT parquet, PARTITION_BY (p), RETURN_STATS, OVERWRITE_OR_IGNORE)");
+				// Distinct non-constant strings so Vector::Serialize emits flat ~8.4 MiB chunks (~33.6 MiB total).
+				parser.ParseQuery("SELECT repeat('x', 4096) || '_' || id::VARCHAR AS pad FROM read_parquet('" +
+				                  flood_ids_pq + "')");
 				Planner planner(*worker_con.context);
 				planner.CreatePlan(std::move(parser.statements[0]));
 				auto phys = PhysicalPlanGenerator(*worker_con.context).Plan(std::move(planner.plan));
-				copy_types = phys->Root().types;
-				copy_plan = EncodePlan(*worker_con.context, phys->Root());
+				flood_types = phys->Root().types;
+				flood_plan = EncodePlan(*worker_con.context, phys->Root());
 			}
 			ex0.id = 0;
 			ex0.kind = ExchangeKind::BROADCAST;
 			ex0.producers = {0};
 			ex0.consumers = {1, 0}; // Coordinator (1) first, local Worker (0) second
-			ex0.types = copy_types;
+			ex0.types = flood_types;
+			{
+				Parser parser(*worker_con.context);
+				parser.ParseQuery("COPY (SELECT count(*)::BIGINT AS id FROM range(1)) TO '" + target_broken +
+				                  "' (FORMAT parquet, PER_THREAD_OUTPUT, RETURN_STATS, OVERWRITE_OR_IGNORE)");
+				Planner planner(*worker_con.context);
+				planner.CreatePlan(std::move(parser.statements[0]));
+				auto phys = PhysicalPlanGenerator(*worker_con.context).Plan(std::move(planner.plan));
+				replace_single_scan(phys->Root(), CreateExchangeSource(*phys, ex0, 1));
+				copy_types = phys->Root().types;
+				copy_plan = EncodePlan(*worker_con.context, phys->Root());
+			}
+			ex1.id = 1;
+			ex1.kind = ExchangeKind::BROADCAST;
+			ex1.producers = {0};
+			ex1.consumers = {1, 0}; // Coordinator (1) first, local Worker (0) second
+			ex1.types = copy_types;
 			{
 				Parser parser(*worker_con.context);
 				parser.ParseQuery("SELECT test_signal_copy_end(count(*)) FROM range(1)");
 				Planner planner(*worker_con.context);
 				planner.CreatePlan(std::move(parser.statements[0]));
 				auto phys = PhysicalPlanGenerator(*worker_con.context).Plan(std::move(planner.plan));
-				auto &agg = phys->Root().children[0].get();
-				agg.children[0] = CreateExchangeSource(*phys, ex0, 1);
+				replace_single_scan(phys->Root(), CreateExchangeSource(*phys, ex1, 1));
 				latch_types = phys->Root().types;
 				latch_plan = EncodePlan(*worker_con.context, phys->Root());
 			}
@@ -7212,36 +7351,38 @@ TEST_CASE("SnapshotScan column-index schema checks, constant values, default cat
 		start.workers = {endpoint};
 		start.session = SessionSemanticsManifest::CaptureFromContext(*worker_con.context);
 		start.exchange_credit_bytes = 64ULL * 1024ULL * 1024ULL;
-		start.tasks.push_back(StageTask {0, copy_plan});
-		start.tasks.push_back(StageTask {1, latch_plan});
+		start.tasks.push_back(StageTask {0, flood_plan});
+		start.tasks.push_back(StageTask {1, copy_plan});
+		start.tasks.push_back(StageTask {2, latch_plan});
 		start.exchanges.push_back(ex0);
-		Exchange ex1;
-		ex1.id = 1;
-		ex1.kind = ExchangeKind::GATHER;
-		ex1.producers = {0};
-		ex1.consumers = {1};
-		ex1.types = latch_types;
-		start.exchanges.push_back(std::move(ex1));
+		start.exchanges.push_back(ex1);
+		Exchange ex2;
+		ex2.id = 2;
+		ex2.kind = ExchangeKind::GATHER;
+		ex2.producers = {0};
+		ex2.consumers = {1};
+		ex2.types = latch_types;
+		start.exchanges.push_back(std::move(ex2));
 
 		{
-			auto stream = TcpStream::Connect(Endpoint::Parse(endpoint), TransportSettings());
+			SmallBufferCoordinatorClient client(Endpoint::Parse(endpoint));
 			const auto start_buf = EncodeMessage(start);
-			stream->WriteFrame(static_cast<uint16_t>(MessageType::START_QUERY), start_buf->GetData(),
-			                   start_buf->GetPosition(), Link::DEFAULT_TIMEOUT_MS);
-			Frame frame;
+			client.WriteFrame(MessageType::START_QUERY, start_buf->GetData(), start_buf->GetPosition());
 			bool got_ready = false;
-			while (stream->ReadFrame(alloc, frame, Link::DEFAULT_TIMEOUT_MS)) {
-				if (static_cast<MessageType>(frame.type) == MessageType::QUERY_READY) {
+			while (!got_ready) {
+				const auto mtype = client.ReadFrameType();
+				REQUIRE(mtype != MessageType::QUERY_FAILED);
+				if (mtype == MessageType::QUERY_READY) {
 					got_ready = true;
-					break;
 				}
 			}
-			REQUIRE(got_ready);
-			stream->WriteFrame(static_cast<uint16_t>(MessageType::RUN_QUERY), nullptr, 0, Link::DEFAULT_TIMEOUT_MS);
-			// Do not read any frames from the socket so the TCP buffer fills up and EXCHANGE_END stays unsent in
-			// Link::outbox; wait deterministically until ExchangeOutput::Finish() has completed and unblocked Stage 1.
+			client.WriteFrame(MessageType::RUN_QUERY, nullptr, 0);
+			// Do not read any frames from the socket so the tiny SO_RCVBUF fills immediately and Stage 0's ~33 MiB
+			// backlog traps Stage 1's EXCHANGE_END in Link::outbox; wait deterministically until Stage 1's
+			// ExchangeOutput::Finish() has completed and unblocked Stage 2.
 			done_future.get();
-			// Disconnect abruptly without sending STOP_QUERY: EXCHANGE_END was never delivered to the Coordinator.
+			// Confirm Stage 1 actually created output file(s) before disconnecting abruptly without STOP_QUERY.
+			REQUIRE_FALSE(SortedFilesUnder(target_broken).empty());
 		}
 
 		// Healthy COPY controls on the same Worker:
