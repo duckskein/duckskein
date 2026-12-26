@@ -7176,27 +7176,50 @@ TEST_CASE("SnapshotScan column-index schema checks, constant values, default cat
 		//     Link::outbox), writes a single Parquet file, and enqueues EXCHANGE_END behind the backlog.
 		//  4. Stage 2 signals done_promise after Stage 1's ExchangeOutput::Finish() closes the local consumer, and the
 		//     Coordinator closes the socket abruptly without sending STOP_QUERY while EXCHANGE_END is still unsent.
+		struct ScopedFd {
+			explicit ScopedFd(int fd_p) : value(fd_p) {
+			}
+			~ScopedFd() {
+				if (value >= 0) {
+					::close(value);
+				}
+			}
+			ScopedFd(const ScopedFd &) = delete;
+			ScopedFd &operator=(const ScopedFd &) = delete;
+
+			int value = -1;
+		};
+
 		struct SmallBufferCoordinatorClient {
 			explicit SmallBufferCoordinatorClient(const Endpoint &ep)
 			    : fd(::socket(ep.is_ipv6 ? AF_INET6 : AF_INET, SOCK_STREAM, 0)) {
-				REQUIRE(fd >= 0);
+				REQUIRE(fd.value >= 0);
 				const int small_rcvbuf = 4096;
-				REQUIRE(::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &small_rcvbuf, sizeof(small_rcvbuf)) == 0);
+				REQUIRE(::setsockopt(fd.value, SOL_SOCKET, SO_RCVBUF, &small_rcvbuf, sizeof(small_rcvbuf)) == 0);
 #ifdef SO_NOSIGPIPE
 				const int on = 1;
-				REQUIRE(::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on)) == 0);
+				REQUIRE(::setsockopt(fd.value, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on)) == 0);
 #endif
 				sockaddr_in addr {};
 				addr.sin_family = AF_INET;
 				addr.sin_port = htons(ep.port);
 				REQUIRE(::inet_pton(AF_INET, ep.host.c_str(), &addr.sin_addr) == 1);
-				REQUIRE(::connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0);
-			}
-			~SmallBufferCoordinatorClient() {
-				if (fd >= 0) {
-					::close(fd);
+				if (::connect(fd.value, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0) {
+					REQUIRE(errno == EINTR);
+					pollfd entry {fd.value, POLLOUT, 0};
+					int ready;
+					do {
+						ready = ::poll(&entry, 1, static_cast<int>(Link::DEFAULT_TIMEOUT_MS));
+					} while (ready < 0 && errno == EINTR);
+					REQUIRE(ready > 0);
+					int so_error = 0;
+					socklen_t so_len = sizeof(so_error);
+					REQUIRE(::getsockopt(fd.value, SOL_SOCKET, SO_ERROR, &so_error, &so_len) == 0);
+					REQUIRE(so_error == 0);
 				}
 			}
+			SmallBufferCoordinatorClient(const SmallBufferCoordinatorClient &) = delete;
+			SmallBufferCoordinatorClient &operator=(const SmallBufferCoordinatorClient &) = delete;
 
 			void WriteAll(const_data_ptr_t data, idx_t bytes) const {
 #ifdef MSG_NOSIGNAL
@@ -7206,7 +7229,7 @@ TEST_CASE("SnapshotScan column-index schema checks, constant values, default cat
 #endif
 				idx_t done = 0;
 				while (done < bytes) {
-					const auto sent = ::send(fd, data + done, bytes - done, flags);
+					const auto sent = ::send(fd.value, data + done, bytes - done, flags);
 					if (sent > 0) {
 						done += UnsafeNumericCast<idx_t>(sent);
 					} else if (sent < 0 && errno == EINTR) {
@@ -7220,13 +7243,13 @@ TEST_CASE("SnapshotScan column-index schema checks, constant values, default cat
 			void ReadAll(data_ptr_t out, idx_t bytes) const {
 				idx_t done = 0;
 				while (done < bytes) {
-					pollfd entry {fd, POLLIN, 0};
+					pollfd entry {fd.value, POLLIN, 0};
 					int ready;
 					do {
 						ready = ::poll(&entry, 1, static_cast<int>(Link::DEFAULT_TIMEOUT_MS));
 					} while (ready < 0 && errno == EINTR);
 					REQUIRE(ready > 0);
-					const auto got = ::recv(fd, out + done, bytes - done, 0);
+					const auto got = ::recv(fd.value, out + done, bytes - done, 0);
 					if (got > 0) {
 						done += UnsafeNumericCast<idx_t>(got);
 					} else if (got < 0 && errno == EINTR) {
@@ -7266,7 +7289,7 @@ TEST_CASE("SnapshotScan column-index schema checks, constant values, default cat
 				return type;
 			}
 
-			int fd = -1;
+			ScopedFd fd;
 		};
 
 		const auto flood_ids_pq = dir.Path("broken_link_flood_ids.parquet");
@@ -7380,6 +7403,8 @@ TEST_CASE("SnapshotScan column-index schema checks, constant values, default cat
 			// Do not read any frames from the socket so the tiny SO_RCVBUF fills immediately and Stage 0's ~33 MiB
 			// backlog traps Stage 1's EXCHANGE_END in Link::outbox; wait deterministically until Stage 1's
 			// ExchangeOutput::Finish() has completed and unblocked Stage 2.
+			REQUIRE(done_future.wait_for(std::chrono::milliseconds(Link::DEFAULT_TIMEOUT_MS)) ==
+			        std::future_status::ready);
 			done_future.get();
 			// Confirm Stage 1 actually created output file(s) before disconnecting abruptly without STOP_QUERY.
 			REQUIRE_FALSE(SortedFilesUnder(target_broken).empty());
