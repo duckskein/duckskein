@@ -7,4 +7,4 @@
 [submodule "third_party/duckdb"]
 	path = third_party/duckdb
 	url = ../duckdb
-	branch = duckskein/core-v2.0.1
+	branch = duckskein/core-v2.0.1-slim

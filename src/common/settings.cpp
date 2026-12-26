@@ -1,0 +1,114 @@
+#include "duckskein/common/settings.hpp"
+
+#include "duckdb/common/string_util.hpp"
+#include "duckdb/main/client_context.hpp"
+#include "duckdb/main/config.hpp"
+#include "duckdb/main/database.hpp"
+#include "duckdb/main/settings.hpp"
+#include "duckskein/common/error.hpp"
+
+namespace duckdb {
+namespace duckskein {
+
+namespace {
+
+constexpr idx_t MIN_EXCHANGE_CREDIT_BYTES = 1ULL << 20;
+constexpr idx_t MAX_EXCHANGE_CREDIT_BYTES = 1ULL << 30;
+constexpr idx_t DEFAULT_EXCHANGE_CREDIT_BYTES = 64ULL << 20;
+
+ExecutionMode ParseExecutionMode(const string &text) {
+	const auto mode = StringUtil::Lower(text);
+	if (mode == "off") {
+		return ExecutionMode::OFF;
+	}
+	if (mode == "on") {
+		return ExecutionMode::ON;
+	}
+	if (mode == "force") {
+		return ExecutionMode::FORCE;
+	}
+	ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "INVALID_SETTING_VALUE",
+	                    "duckskein_execution must be 'off', 'on' or 'force', not '" + text + "'");
+}
+
+void CheckExecutionMode(ClientContext &, SetScope, Value &value) {
+	value = Value(StringUtil::Lower(value.ToString()));
+	ParseExecutionMode(value.ToString());
+}
+
+void CheckExchangeCredit(ClientContext &, SetScope, Value &value) {
+	const auto bytes = value.IsNull() ? 0 : value.GetValue<idx_t>();
+	if (bytes < MIN_EXCHANGE_CREDIT_BYTES || bytes > MAX_EXCHANGE_CREDIT_BYTES) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "INVALID_SETTING_VALUE",
+		                    "duckskein_exchange_credit_bytes must be between 1 MiB and 1 GiB");
+	}
+}
+
+template <class T, class SOURCE>
+void ReadSetting(const SOURCE &source, const string &name, T &result) {
+	Value value;
+	if (source.TryGetCurrentSetting(Identifier(name), value) && !value.IsNull()) {
+		result = value.GetValue<T>();
+	}
+}
+
+void AddGlobalSetting(DBConfig &config, const string &name, string description, const Value &default_value) {
+	ExtensionOption option(std::move(description), default_value.type(), nullptr, default_value, SetScope::GLOBAL,
+	                       /*is_debug_p=*/false, /*is_deprecated_p=*/false);
+	option.supports_global = true;
+	option.supports_session = false;
+	config.AddExtensionOption(Identifier(name), std::move(option));
+}
+
+} // namespace
+
+QuerySettings QuerySettings::Read(const ClientContext &context) {
+	QuerySettings result;
+	string execution = "on";
+	ReadSetting(context, "duckskein_execution", execution);
+	result.execution = ParseExecutionMode(execution);
+	ReadSetting(context, "duckskein_cluster", result.cluster);
+	result.exchange_credit_bytes = DEFAULT_EXCHANGE_CREDIT_BYTES;
+	ReadSetting(context, "duckskein_exchange_credit_bytes", result.exchange_credit_bytes);
+	ReadSetting(context, "duckskein_exchange_spool_uri", result.exchange_spool_uri);
+	return result;
+}
+
+TransportSettings TransportSettings::Read(const DatabaseInstance &db) {
+	if (!Settings::Get<EnableExternalAccessSetting>(db)) {
+		throw PermissionException("nodes cannot talk to each other: external access is disabled by configuration");
+	}
+	TransportSettings result;
+	ReadSetting(db, "duckskein_tls_cert_path", result.tls_cert_path);
+	ReadSetting(db, "duckskein_tls_key_path", result.tls_key_path);
+	ReadSetting(db, "duckskein_tls_ca_path", result.tls_ca_path);
+	ReadSetting(db, "duckskein_insecure_plaintext", result.insecure_plaintext);
+	return result;
+}
+
+void RegisterSettings(DBConfig &config) {
+	config.AddExtensionOption(
+	    "duckskein_execution",
+	    "Whether statements run on a cluster: 'on' (whatever several Workers can work on), 'off', or "
+	    "'force' (or else fail)",
+	    LogicalType::VARCHAR, Value("on"), CheckExecutionMode, SetScope::SESSION);
+	config.AddExtensionOption("duckskein_cluster", "The cluster to use if there are several", LogicalType::VARCHAR,
+	                          Value(""), nullptr, SetScope::SESSION);
+	config.AddExtensionOption("duckskein_exchange_credit_bytes",
+	                          "How many bytes of an exchange may be on their way to one node", LogicalType::UBIGINT,
+	                          Value::UBIGINT(DEFAULT_EXCHANGE_CREDIT_BYTES), CheckExchangeCredit, SetScope::SESSION);
+	config.AddExtensionOption("duckskein_exchange_spool_uri",
+	                          "A directory on shared storage. If it is set, Workers exchange rows through files there",
+	                          LogicalType::VARCHAR, Value(""), nullptr, SetScope::SESSION);
+
+	AddGlobalSetting(config, "duckskein_tls_cert_path", "The certificate of this node for mutual TLS, in PEM format",
+	                 Value(""));
+	AddGlobalSetting(config, "duckskein_tls_key_path", "The private key of the certificate, in PEM format", Value(""));
+	AddGlobalSetting(config, "duckskein_tls_ca_path", "The certificates of the authorities that this node trusts",
+	                 Value(""));
+	AddGlobalSetting(config, "duckskein_insecure_plaintext",
+	                 "Whether nodes may talk over a network without TLS. Only for development", Value::BOOLEAN(false));
+}
+
+} // namespace duckskein
+} // namespace duckdb

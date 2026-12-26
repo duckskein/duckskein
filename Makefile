@@ -4,5 +4,30 @@ EXT_NAME=duckskein
 EXT_CONFIG=${PROJ_DIR}extension_config.cmake
 DUCKDB_SRCDIR=${PROJ_DIR}third_party/duckdb
 GEN ?= ninja
+# The loadable binary resolves DuckDB symbols from the process that loads it. With its own static copy, functions and
+# types would exist twice, and plans that mix both cannot be serialized; the extension refuses to load that way.
+EXTENSION_STATIC_BUILD ?= 0
+# On Linux, executables keep their symbols to themselves by default. The shell has to share those of DuckDB.
+EXT_FLAGS += -DEXPORT_DYNAMIC_SYMBOLS=1
+# The other SQL files are parts of test/native.
+TESTS_BASE_DIRECTORY ?= test/sql/
+# A test that fails now and then is a failure. By default, the test runner repeats it in CI.
+T ?= "$(TESTS_BASE_DIRECTORY)*" --max-retries 0
 
 include third_party/extension-ci-tools/makefiles/duckdb_extension.Makefile
+
+# Runs the loadable binary and the shell of the release build as a cluster of processes.
+.PHONY: test_artifact
+test_artifact:
+	python3 ${PROJ_DIR}test/artifact/test_artifact.py
+
+# Runs the SQL tests of DuckDB with the loadable binary: first with distributed execution off, then on a cluster.
+.PHONY: test_native
+test_native:
+	python3 ${PROJ_DIR}test/native/run.py off
+	python3 ${PROJ_DIR}test/native/run.py on
+
+# Compares random statements on a cluster of the release build with local runs. FUZZ_ARGS are the options of the program.
+.PHONY: test_fuzz
+test_fuzz:
+	python3 ${PROJ_DIR}test/fuzz/run.py ${FUZZ_ARGS}

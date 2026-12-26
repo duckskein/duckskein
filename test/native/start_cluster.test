@@ -1,0 +1,15 @@
+# name: test/native/start_cluster.test
+# description: Runs before every test of the DuckDB suite: forms a cluster of this process and two worker processes
+# group: [duckskein]
+
+statement ok
+CALL duckskein_start_worker('127.0.0.1:0');
+
+statement ok
+CALL duckskein_create_cluster('native');
+
+statement ok
+CALL duckskein_add_worker('native', '{DUCKSKEIN_WORKER_1}');
+
+statement ok
+CALL duckskein_add_worker('native', '{DUCKSKEIN_WORKER_2}');

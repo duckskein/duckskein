@@ -7,26 +7,29 @@ Runs one or more coverage-instrumented binaries (compiled with `-fprofile-instr-
 `git diff` against `--base`.
 
 Examples:
-  # Run an instrumented unittest binary and enforce >= 95% changed-line coverage in duckskein:
-  python3 scripts/diff_coverage.py --base HEAD~1 --binary build/coverage/test/unittest \
-      --min-line-coverage 95 -- build/coverage/test/unittest test/sql/duckskein/load_rejects_incomplete_core.test
+  # Run the C++ tests and enforce >= 95% changed-line coverage in duckskein:
+  python3 scripts/diff_coverage.py --base HEAD~1 --paths src/ \
+      --binary build/coverage/extension/duckskein/duckskein_unittest \
+      --min-line-coverage 95 -- build/coverage/extension/duckskein/duckskein_unittest
 
   # Measure coverage for a Core seam inside third_party/duckdb:
   python3 scripts/diff_coverage.py --repo third_party/duckdb --base v2.0.1 \
       --binary third_party/duckdb/build/coverage/test/unittest \
-      --paths src/execution/operator/helper/physical_multi_sink_root.cpp \
-      --min-line-coverage 95 -- third_party/duckdb/build/coverage/test/unittest "[multi_sink_root]"
+      --paths src/execution/physical_plan_codec.cpp \
+      --min-line-coverage 95 -- third_party/duckdb/build/coverage/test/unittest "[physical_plan_codec]"
 
   # Append another test invocation onto the previous profile run:
-  python3 scripts/diff_coverage.py --base HEAD~1 --append --binary build/coverage/test/unittest \
-      -- build/coverage/test/unittest "[core_seam]"
+  python3 scripts/diff_coverage.py --base HEAD~1 --append \
+      --binary build/coverage/extension/duckskein/duckskein_unittest \
+      -- build/coverage/extension/duckskein/duckskein_unittest "[copy]"
 
   # Re-read the last run without executing tests:
   python3 scripts/diff_coverage.py --no-run --summary
 
 Exit codes:
   0  Coverage meets --min-line-coverage (and all test commands succeeded, unless --ignore-test-failures).
-  1  Coverage is below --min-line-coverage or uncovered changed lines exist (when --fail-on-uncovered is set).
+  1  Coverage is below --min-line-coverage, a changed source file is not part of the binaries, or uncovered changed
+     lines exist (when --fail-on-uncovered is set).
   2  Coverage toolchain unavailable or no instrumented profile data found.
   3  Test command or git diff failed.
 """
@@ -333,6 +336,12 @@ def main():
             encoding="utf-8",
         )
 
+    # Headers may have no code of their own, but a source file without any is not part of the binary.
+    not_built = [os.path.relpath(path, repo_root) for path in sorted(changed)
+                 if path not in file_lines and Path(path).suffix.lower() in {".c", ".cc", ".cpp", ".cxx"}]
+    if not_built:
+        sys.stderr.write(f"FAILED: the binaries contain nothing of {', '.join(not_built)}\n")
+        sys.exit(1)
     if total_lines > 0 and line_pct < args.min_line_coverage:
         sys.stderr.write(
             f"FAILED: changed-line coverage {line_pct:.2f}% is below threshold {args.min_line_coverage:.2f}%\n"

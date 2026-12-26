@@ -1,173 +1,197 @@
 # name: test/sql/duckskein/duckskein_interface.test
-# description: DSK-IFACE-001..005, DSK-CLUSTER-001..017: DuckSkein load, 23 settings, CALLs, table functions, mTLS, EXPLAIN
+# description: DSK-IFACE-001..005, DSK-CLUSTER-001, 002, 005: settings, functions and errors of the loadable extension
 # group: [duckskein]
+
+require parquet
 
 statement ok
 LOAD '{BUILD_DIRECTORY}/extension/duckskein/duckskein.duckdb_extension';
 
-# All 23 public settings registered with exact names (Design Doc 12 section 9.2).
+query II
+SELECT name, value FROM duckdb_settings() WHERE name LIKE 'duckskein_%' ORDER BY name;
+----
+duckskein_cluster	(empty)
+duckskein_exchange_credit_bytes	67108864
+duckskein_exchange_spool_uri	(empty)
+duckskein_execution	on
+duckskein_insecure_plaintext	false
+duckskein_tls_ca_path	(empty)
+duckskein_tls_cert_path	(empty)
+duckskein_tls_key_path	(empty)
+
 query I
-SELECT count(*) FROM duckdb_settings() WHERE name LIKE 'duckskein_%';
+SELECT DISTINCT function_name FROM duckdb_functions() WHERE function_name LIKE 'duckskein_%' ORDER BY ALL;
 ----
-23
+duckskein_add_worker
+duckskein_cancel_query
+duckskein_clusters
+duckskein_create_cluster
+duckskein_drop_cluster
+duckskein_exchange
+duckskein_queries
+duckskein_remove_worker
+duckskein_start_worker
+duckskein_stop_worker
+duckskein_workers
 
-# Verify key default values.
-query TTT
-SELECT
-    current_setting('duckskein_execution'),
-    current_setting('duckskein_exchange_mode'),
-    current_setting('duckskein_recursive_cte_mode');
-----
-auto	direct	auto
-
-# Validate setting bounds and cross-setting invariants.
+# only plans refer to it
 statement error
-SET duckskein_execution = 'invalid_mode';
+FROM duckskein_exchange();
 ----
-DuckSkein INVALID_ARGUMENT:
+duckskein_exchange
+
+# settings
 
 statement error
-SET duckskein_owner_loss_timeout = 2999;
+SET duckskein_execution = 'sometimes';
 ----
-DuckSkein INVALID_ARGUMENT:
+duckskein_execution must be 'off', 'on' or 'force'
+
+statement ok
+SET duckskein_execution = 'ON';
+
+query I
+SELECT current_setting('duckskein_execution');
+----
+on
 
 statement error
 SET duckskein_exchange_credit_bytes = 1024;
 ----
+duckskein_exchange_credit_bytes must be between 1 MiB and 1 GiB
+
+statement error
+SET SESSION duckskein_insecure_plaintext = true;
+----
+<REGEX>:.*cannot be set locally.*|.*global.*
+
+# without a cluster
+
+statement ok
+COPY (FROM range(10000) r(i)) TO '{TEST_DIR}/interface.parquet';
+
+query I
+SELECT sum(i) FROM '{TEST_DIR}/interface.parquet';
+----
+49995000
+
+statement ok
+SET duckskein_execution = 'force';
+
+statement error
+SELECT sum(i) FROM '{TEST_DIR}/interface.parquet';
+----
+DuckSkein CLUSTER_REQUIRED:
+
+# statements that read no data have nothing to distribute
+query I
+SELECT 42;
+----
+42
+
+# the Worker of this process
+
+query I
+CALL duckskein_stop_worker();
+----
+false
+
+query I
+CALL duckskein_start_worker('127.0.0.1:0');
+----
+<REGEX>:127\.0\.0\.1:[1-9][0-9]*
+
+statement error
+CALL duckskein_start_worker('127.0.0.1:0');
+----
+DuckSkein ROLE_ACTIVATION_FAILED:
+
+statement error
+CALL duckskein_start_worker(NULL);
+----
+DuckSkein INVALID_ARGUMENT:
+
+# clusters
+
+query II
+SELECT cluster_name, len(workers) FROM duckskein_create_cluster('prod');
+----
+prod	1
+
+statement error
+CALL duckskein_create_cluster('prod');
+----
+DuckSkein CLUSTER_ALREADY_EXISTS:
+
+statement error
+CALL duckskein_add_worker('missing', '127.0.0.1:7999');
+----
+DuckSkein CLUSTER_NOT_FOUND:
+
+statement error
+CALL duckskein_add_worker('prod', 'no endpoint');
+----
 DuckSkein INVALID_ARGUMENT:
 
 statement error
-SET duckskein_exchange_mode = 'object_store';
+CALL duckskein_remove_worker('prod', '127.0.0.1:1');
 ----
-MISSING_EXCHANGE_SPOOL_URI
+DuckSkein WORKER_NOT_FOUND:
+
+query II
+SELECT cluster_name, len(workers) FROM duckskein_clusters();
+----
+prod	1
+
+query III
+SELECT available, problem, active_queries FROM duckskein_workers('prod');
+----
+true	NULL	0
+
+# one Worker
+
+query I
+SELECT sum(i) FROM '{TEST_DIR}/interface.parquet';
+----
+49995000
+
+query II
+EXPLAIN SELECT sum(i) FROM '{TEST_DIR}/interface.parquet';
+----
+physical_plan	<REGEX>:(?s).*Exchange: 0.*
 
 statement ok
-SET duckskein_exchange_spool_uri = 'file:///tmp/duckskein_spool_test';
+CREATE TABLE stored AS FROM range(3) r(i);
+
+statement error
+FROM stored;
+----
+the statement reads no files
 
 statement ok
-SET duckskein_exchange_mode = 'object_store';
+SET duckskein_execution = 'on';
 
-statement error
-SET duckskein_exchange_spool_uri = '';
+query I
+SELECT sum(i) FROM stored;
 ----
-MISSING_EXCHANGE_SPOOL_URI
+3
 
-statement ok
-SET duckskein_exchange_mode = 'direct';
-
-statement ok
-SET duckskein_exchange_spool_uri = '';
-
-statement error
-SET duckskein_race_max_rows = 1000;
-----
-INVALID_RACE_BOUNDS
-
-statement error
-SET duckskein_recursive_assumed_rounds = 0;
-----
-DuckSkein INVALID_ARGUMENT:
-
-# Continuous profiling must reject DuckSkein EXPLAIN formats (Design Doc 12 section 8.3).
-statement error
-SET enable_profiling = 'duckskein';
-----
-DuckSkein INVALID_ARGUMENT:
-
-statement error
-SET enable_profiling = 'duckskein_json';
-----
-DuckSkein INVALID_ARGUMENT:
-
-# Local Worker loopback lifecycle (plaintext allowed on loopback by default).
-query TTI
-SELECT worker_state, endpoint, active_query_count FROM duckskein_start_worker();
-----
-READY	127.0.0.1:7400	0
-
-# Create cluster and inspect via duckskein_clusters(), duckskein_workers(), duckskein_cluster_check().
-query TTIT
-SELECT cluster_name, endpoint, worker_count, operation FROM duckskein_create_cluster('prod');
-----
-prod	127.0.0.1:7400	1	CREATE_CLUSTER
-
-query TIT
-SELECT name, worker_count, local_endpoint FROM duckskein_clusters();
-----
-prod	1	127.0.0.1:7400
-
-query TTIT
-SELECT cluster_name, endpoint, is_local, status FROM duckskein_workers('prod');
-----
-prod	127.0.0.1:7400	true	AVAILABLE
-
-query TTTTIT
-SELECT endpoint, status, protocol_version, tls_mode, catalog_parity, detail FROM duckskein_cluster_check('prod');
-----
-127.0.0.1:7400	OK	1	PLAINTEXT_LOOPBACK	true	Local Worker ready
-
-# Default non-loopback mTLS enforcement (Design Doc 12 section 3 & Doc 14 section 1).
-statement error
-CALL duckskein_add_worker('prod', '10.0.0.2:7400');
-----
-MTLS_REQUIRED_FOR_NON_LOOPBACK
-
-# Explicit transaction mutation rejection.
-statement ok
-BEGIN TRANSACTION;
-
-statement error
-CALL duckskein_drop_cluster('prod');
-----
-EXPLICIT_TRANSACTION_FORBIDDEN
-
-statement ok
-ROLLBACK;
-
-# Read-only runtime & write outcome views and error paths.
 query I
 SELECT count(*) FROM duckskein_queries();
 ----
 0
 
 query I
-SELECT count(*) FROM duckskein_last_write_outcome();
+CALL duckskein_cancel_query('no such query');
 ----
-0
-
-statement error
-CALL duckskein_cancel_query('missing-query-id');
-----
-DuckSkein INVALID_ARGUMENT:
-
-statement error
-SELECT * FROM duckskein_resolve_write('missing-write-id');
-----
-DuckSkein INVALID_ARGUMENT:
-
-# EXPLAIN (FORMAT duckskein), EXPLAIN (FORMAT duckskein_json), and EXPLAIN (ANALYZE, FORMAT duckskein_json).
-query II
-EXPLAIN (FORMAT duckskein) SELECT 42 AS answer;
-----
-physical_plan	<REGEX>:(?s).*decision=LOCAL.*snapshot_digest: [0-9a-f]{64}.*cluster: name=prod.*
+false
 
 query II
-EXPLAIN (FORMAT duckskein_json) SELECT 42 AS answer;
+SELECT cluster_name, len(workers) FROM duckskein_drop_cluster('prod');
 ----
-physical_plan	<REGEX>:(?s).*"decision":"LOCAL".*"snapshot_digest":"[0-9a-f]{64}".*
+prod	1
 
-query II
-EXPLAIN (ANALYZE, FORMAT duckskein_json) SELECT sum(i) FROM range(100) t(i);
+query I
+CALL duckskein_stop_worker(1000);
 ----
-analyzed_plan	<REGEX>:(?s).*"snapshot_digest":"[0-9a-f]{64}".*"overlay_digest":"[0-9a-f]{64}".*
-
-# Clean teardown: drop cluster and stop local Worker.
-query TIT
-SELECT cluster_name, worker_count, operation FROM duckskein_drop_cluster('prod');
-----
-prod	0	DROP_CLUSTER
-
-query TTI
-SELECT worker_state, endpoint, active_query_count FROM duckskein_stop_worker();
-----
-STOPPED	127.0.0.1:7400	0
+true

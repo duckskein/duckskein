@@ -1,0 +1,66 @@
+{
+  "description": "DSK-DIFF-002: the DuckDB suite on a cluster of three processes, with distributed execution of every statement that Workers can run parts of",
+  "on_init": "LOAD '{DUCKSKEIN_ARTIFACT_EXTENSION}'; SET duckskein_execution = 'on';",
+  "init_sqllogic": "../../test/native/start_cluster.test",
+  "env_passthrough": [
+    "DUCKSKEIN_ARTIFACT_EXTENSION",
+    "DUCKSKEIN_WORKER_1",
+    "DUCKSKEIN_WORKER_2"
+  ],
+  "skip_compiled": "true",
+  "statically_loaded_extensions": [
+    "core_functions",
+    "icu",
+    "json",
+    "parquet"
+  ],
+  "inherit_skip_tests": "../../test/configs/duckskein_off.json",
+  "skip_tests": [
+    {
+      "reason": "Reads the log, the metrics, the caches or the memory of this process about scans that run on the Workers",
+      "paths": [
+        "test/optimizer/pushdown/parquet_or_pushdown.test",
+        "test/parquet/timens_parquet.test",
+        "test/sql/copy/parquet/bloom_filter_interval.test",
+        "test/sql/copy/parquet/bloom_filter_pruned_row_groups.test",
+        "test/sql/copy/parquet/bloom_filters.test",
+        "test/sql/copy/parquet/list_contains_row_group_pruning.test",
+        "test/sql/copy/parquet/map_extract_row_group_pruning.test",
+        "test/sql/copy/parquet/multi_file/adaptive_filter_carryover.test",
+        "test/sql/copy/parquet/page_index/page_index_cache_disabled.test",
+        "test/sql/copy/parquet/page_index/page_index_prefetch.test",
+        "test/sql/copy/parquet/page_index/page_index_read.test",
+        "test/sql/copy/parquet/page_index/page_index_reference.test",
+        "test/sql/copy/parquet/parquet_expression_filter_pruning.test",
+        "test/sql/copy/parquet/parquet_prefetch_cost_model.test",
+        "test/sql/copy/parquet/parquet_prefetch_first_group_cost.test",
+        "test/sql/copy/parquet/parquet_prefetch_metrics_multifile.test",
+        "test/sql/copy/parquet/parquet_prefetch_projection.test",
+        "test/sql/copy/parquet/parquet_prefetch_row_group_outcome.test",
+        "test/sql/copy/parquet/parquet_prefetch_shared_column_chunks.test",
+        "test/sql/copy/parquet/parquet_prefetch_strategy_option.test",
+        "test/sql/copy/parquet/parquet_virtual_file_row_group_number.test",
+        "test/sql/copy/parquet/read_ahead/readahead_budget_growth.test",
+        "test/sql/copy/parquet/read_ahead/readahead_depth_learning.test",
+        "test/sql/copy/parquet/read_ahead/readahead_dynamic_pruning.test",
+        "test/sql/copy/parquet/read_ahead/readahead_dynamic_pruning_nulls_first.test",
+        "test/sql/copy/parquet/read_ahead/readahead_file_descriptor_limit.test",
+        "test/sql/copy/parquet/read_ahead/readahead_file_descriptor_limit_threads.test",
+        "test/sql/copy/parquet/read_ahead/recheck_prefetch_log.test",
+        "test/sql/copy/parquet/variant_array_row_group_pruning.test",
+        "test/sql/copy/partitioned/hive_partition_join_pushdown.test",
+        "test/sql/multi_file/multi_file_schema_filter_casts.test",
+        "test/sql/pragma/profiling/test_profiling_bytes_scanned.test",
+        "test/sql/pragma/profiling/test_profiling_bytes_scanned_csv.test",
+        "test/sql/pragma/profiling/test_profiling_bytes_scanned_secure_view.test",
+        "test/sql/types/geo/geometry_parquet_pushdown.test"
+      ]
+    },
+    {
+      "reason": "Expects an operator of a local plan that a distributed one does not have in this place",
+      "paths": [
+        "test/sql/copy/partitioned/partitioned_group_by.test"
+      ]
+    }
+  ]
+}
