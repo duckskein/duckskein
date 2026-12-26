@@ -60,7 +60,7 @@ bool EnsureSnapshotScanRegistered(DatabaseInstance &db);
 
 // Validates a decoded PhysicalTableScan when it references `duckskein_snapshot_scan` (column_ids and projection_ids
 // bounds against the deserialized MultiFileBindData). Throws SerializationException on invalid plans.
-void ValidateDecodedSnapshotScan(const PhysicalTableScan &scan);
+void ValidateDecodedSnapshotScan(ClientContext &context, const PhysicalTableScan &scan);
 
 // Attempts to flatten a custom MultiFileReader scan (e.g. DuckLake, Iceberg, Delta) into a stateless Parquet snapshot.
 // Returns false and populates `obstacle` if the scan requires catalog-dependent transforms or non-Parquet readers.

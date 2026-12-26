@@ -64,6 +64,7 @@
 #include "duckdb/planner/filter/null_filter.hpp"
 #include "duckdb/planner/filter/table_filter_functions.hpp"
 #include "duckdb/function/builtin_function_lookup.hpp"
+#include "duckdb/function/function_serialization.hpp"
 #include "duckdb/function/lambda_functions.hpp"
 #include "duckdb/planner/expression/bound_lambda_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
@@ -4863,12 +4864,12 @@ TEST_CASE("SnapshotScan codec validates default_expression, column_ids, types, n
 				const auto saved_pids = scan.projection_ids;
 				scan.bind_data = MakeSnapshotBindData(frozen, part_list);
 				scan.projection_ids = {99};
-				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(scan), SerializationException);
+				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(*con.context, scan), SerializationException);
 				scan.projection_ids = saved_pids;
 				scan.column_ids = {ColumnIndex("named_only")};
-				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(scan), SerializationException);
+				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(*con.context, scan), SerializationException);
 				scan.column_ids = {ColumnIndex(VIRTUAL_COLUMN_START + 999)};
-				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(scan), SerializationException);
+				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(*con.context, scan), SerializationException);
 				scan.column_ids = saved_cids;
 
 				// DynamicFilterPushdown defensive validation on corrupted constant_columns.
@@ -5786,7 +5787,7 @@ TEST_CASE("SnapshotScan wire types, column indexes, filters, defaults, paths, an
 
 			auto expect_col_idx_throws = [&](const ColumnIndex &bad_idx) {
 				scan.column_ids = {bad_idx};
-				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(scan), SerializationException);
+				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(*con.context, scan), SerializationException);
 			};
 
 			// Crafted PUSHDOWN_EXTRACT with empty child_indexes.
@@ -5918,7 +5919,7 @@ TEST_CASE("SnapshotScan wire types, column indexes, filters, defaults, paths, an
 			ColumnIndex valid_var_partial(5, {ColumnIndex("k")});
 			scan.column_ids = {valid_struct_pde,  valid_variant_pde, valid_struct_partial, valid_list_partial,
 			                   valid_map_partial, valid_arr_partial, valid_var_partial};
-			REQUIRE_NOTHROW(ValidateDecodedSnapshotScan(scan));
+			REQUIRE_NOTHROW(ValidateDecodedSnapshotScan(*con.context, scan));
 			scan.column_ids = saved_cids;
 			scan.projection_ids = saved_pids;
 		});
@@ -5962,7 +5963,7 @@ TEST_CASE("SnapshotScan wire types, column indexes, filters, defaults, paths, an
 				scan.table_filters->PushFilter(ProjectionIndex(0), ExpressionFilter::CreateComparisonFilter(
 				                                                       ExpressionType::COMPARE_EQUAL, Value("a")));
 				scan.bind_data = MakeSnapshotBindData(bad, part_list);
-				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(scan), SerializationException);
+				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(*con.context, scan), SerializationException);
 
 				auto &mfbd = scan.bind_data->Cast<MultiFileBindData>();
 				MultiFileDynamicPushdownInfo pinfo(*con.context, mfbd.file_options, mfbd.names, mfbd.types,
@@ -5979,14 +5980,14 @@ TEST_CASE("SnapshotScan wire types, column indexes, filters, defaults, paths, an
 				scan.column_ids = {ColumnIndex(0)};
 				scan.table_filters.reset();
 				scan.bind_data = MakeSnapshotBindData(bad, part_list);
-				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(scan), SerializationException);
+				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(*con.context, scan), SerializationException);
 			}
 			{
 				FrozenSnapshotScan bad = frozen;
 				bad.entries[0].constant_columns = {{0, Value("not_a_bigint")}};
 				scan.column_ids = {ColumnIndex(0)};
 				scan.bind_data = MakeSnapshotBindData(bad, part_list);
-				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(scan), SerializationException);
+				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(*con.context, scan), SerializationException);
 			}
 
 			// 3. Mismatched BoundReferenceExpression type in table_filters (VARCHAR ref on BIGINT column) must fail
@@ -5999,7 +6000,7 @@ TEST_CASE("SnapshotScan wire types, column indexes, filters, defaults, paths, an
 				scan.table_filters->PushFilter(ProjectionIndex(0), ExpressionFilter::CreateComparisonFilter(
 				                                                       ExpressionType::COMPARE_EQUAL, Value("bad")));
 				scan.bind_data = MakeSnapshotBindData(ok_const, part_list);
-				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(scan), SerializationException);
+				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(*con.context, scan), SerializationException);
 
 				auto &mfbd = scan.bind_data->Cast<MultiFileBindData>();
 				MultiFileDynamicPushdownInfo pinfo(*con.context, mfbd.file_options, mfbd.names, mfbd.types,
@@ -6020,7 +6021,7 @@ TEST_CASE("SnapshotScan wire types, column indexes, filters, defaults, paths, an
 				scan.table_filters->GetTableFiltersForDeserialization(dummy_deser)
 				    .emplace(ProjectionIndex(0), make_uniq<LegacyIsNullFilter>());
 			}
-			REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(scan), SerializationException);
+			REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(*con.context, scan), SerializationException);
 
 			scan.table_filters = make_uniq<TableFilterSet>();
 			scan.table_filters->PushFilter(
@@ -6028,12 +6029,12 @@ TEST_CASE("SnapshotScan wire types, column indexes, filters, defaults, paths, an
 			    make_uniq<ExpressionFilter>(BoundComparisonExpression::Create(
 			        ExpressionType::COMPARE_EQUAL, make_uniq<BoundReferenceExpression>(LogicalType::BIGINT, 1ULL),
 			        make_uniq<BoundConstantExpression>(Value::BIGINT(1)))));
-			REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(scan), SerializationException);
+			REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(*con.context, scan), SerializationException);
 
 			scan.table_filters = make_uniq<TableFilterSet>();
 			scan.table_filters->PushFilter(
 			    ProjectionIndex(0), make_uniq<ExpressionFilter>(make_uniq<BoundConstantExpression>(Value::BIGINT(1))));
-			REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(scan), SerializationException);
+			REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(*con.context, scan), SerializationException);
 
 			scan.table_filters = make_uniq<TableFilterSet>();
 			scan.table_filters->PushFilter(
@@ -6043,7 +6044,7 @@ TEST_CASE("SnapshotScan wire types, column indexes, filters, defaults, paths, an
 			                                          make_uniq<BoundReferenceExpression>(LogicalType::VARCHAR, 0ULL),
 			                                          make_uniq<BoundConstantExpression>(Value("bad"))),
 			        LogicalType::VARCHAR)));
-			REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(scan), SerializationException);
+			REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(*con.context, scan), SerializationException);
 
 			scan.table_filters = make_uniq<TableFilterSet>();
 			scan.table_filters->PushMultiColumnFilter(make_uniq<ExpressionFilter>(
@@ -6051,7 +6052,7 @@ TEST_CASE("SnapshotScan wire types, column indexes, filters, defaults, paths, an
 			                                      make_uniq<BoundReferenceExpression>(LogicalType::BIGINT, 0ULL),
 			                                      make_uniq<BoundReferenceExpression>(LogicalType::VARCHAR, 1ULL)),
 			    vector<ProjectionIndex> {ProjectionIndex(0), ProjectionIndex(0)}));
-			REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(scan), SerializationException);
+			REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(*con.context, scan), SerializationException);
 
 			// 5. Valid virtual-column constant_columns and matching single-/multi-column table_filters succeed.
 			{
@@ -6068,7 +6069,7 @@ TEST_CASE("SnapshotScan wire types, column indexes, filters, defaults, paths, an
 				                                      make_uniq<BoundReferenceExpression>(LogicalType::BIGINT, 1ULL)),
 				    vector<ProjectionIndex> {ProjectionIndex(1), ProjectionIndex(1)}));
 				scan.bind_data = MakeSnapshotBindData(ok_vcol, part_list);
-				REQUIRE_NOTHROW(ValidateDecodedSnapshotScan(scan));
+				REQUIRE_NOTHROW(ValidateDecodedSnapshotScan(*con.context, scan));
 				auto &mfbd = scan.bind_data->Cast<MultiFileBindData>();
 				MultiFileDynamicPushdownInfo pinfo(*con.context, mfbd.file_options, mfbd.names, mfbd.types,
 				                                   scan.column_ids, *scan.table_filters);
@@ -6447,7 +6448,7 @@ TEST_CASE("SnapshotScan column-index schema checks, constant values, default cat
 				bad_col.SetType(LogicalType::TINYINT);
 				scan.column_ids = {bad_col};
 				scan.table_filters.reset();
-				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(scan), SerializationException);
+				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(*con.context, scan), SerializationException);
 
 				const auto encoded = EncodePlan(*con.context, scan);
 				PhysicalPlan restored(Allocator::Get(*con.context));
@@ -6478,7 +6479,7 @@ TEST_CASE("SnapshotScan column-index schema checks, constant values, default cat
 				    ProjectionIndex(0),
 				    ExpressionFilter::CreateComparisonFilter(ExpressionType::COMPARE_EQUAL, Value::BIGINT(42)));
 
-				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(scan), SerializationException);
+				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(*con.context, scan), SerializationException);
 
 				const auto encoded = EncodePlan(*con.context, scan);
 				PhysicalPlan restored(Allocator::Get(*con.context));
@@ -6532,7 +6533,7 @@ TEST_CASE("SnapshotScan column-index schema checks, constant values, default cat
 				ser.WriteProperty<LogicalType>(4, "type", outer_t);
 			});
 			scan.column_ids = {crafted_root};
-			REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(scan), SerializationException);
+			REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(*con.context, scan), SerializationException);
 
 			const auto encoded = EncodePlan(*con.context, scan);
 			PhysicalPlan restored(Allocator::Get(*con.context));
@@ -6578,7 +6579,7 @@ TEST_CASE("SnapshotScan column-index schema checks, constant values, default cat
 				flat_map.reader_bind.schema[0].children.clear();
 				scan.bind_data = MakeSnapshotBindData(flat_map, part_list);
 				scan.column_ids = {ColumnIndex(0, {ColumnIndex(0), ColumnIndex(1)})};
-				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(scan), SerializationException);
+				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(*con.context, scan), SerializationException);
 
 				auto &flat_mfbd = scan.bind_data->Cast<MultiFileBindData>();
 				MultiFileGlobalState flat_gstate(*flat_mfbd.file_list);
@@ -6598,7 +6599,7 @@ TEST_CASE("SnapshotScan column-index schema checks, constant values, default cat
 				                                     MultiFileColumnDefinition("value", LogicalType::INTEGER)};
 				two_child_map.reader_bind.schema[0].children = two_child_map.columns[0].children;
 				scan.bind_data = MakeSnapshotBindData(two_child_map, part_list);
-				REQUIRE_NOTHROW(ValidateDecodedSnapshotScan(scan));
+				REQUIRE_NOTHROW(ValidateDecodedSnapshotScan(*con.context, scan));
 
 				auto &ok_mfbd = scan.bind_data->Cast<MultiFileBindData>();
 				MultiFileGlobalState ok_gstate(*ok_mfbd.file_list);
@@ -6651,7 +6652,7 @@ TEST_CASE("SnapshotScan column-index schema checks, constant values, default cat
 				ColumnIndex pde(0, {ColumnIndex(0)});
 				pde.SetPushdownExtractType(forged_struct);
 				scan.column_ids = {pde};
-				REQUIRE_NOTHROW(ValidateDecodedSnapshotScan(scan));
+				REQUIRE_NOTHROW(ValidateDecodedSnapshotScan(*con.context, scan));
 
 				auto &mfbd = scan.bind_data->Cast<MultiFileBindData>();
 				MultiFileGlobalState gstate(*mfbd.file_list);
@@ -6678,7 +6679,7 @@ TEST_CASE("SnapshotScan column-index schema checks, constant values, default cat
 
 				// FULL_READ child index against a VARCHAR Parquet file must throw SerializationException.
 				scan.column_ids = {ColumnIndex(0, {ColumnIndex(0)})};
-				REQUIRE_NOTHROW(ValidateDecodedSnapshotScan(scan));
+				REQUIRE_NOTHROW(ValidateDecodedSnapshotScan(*con.context, scan));
 				MultiFileReaderData rd_full(frozen.entries[0].file);
 				rd_full.reader = mfbd.multi_file_reader->CreateReader(*con.context, *gstate.global_state,
 				                                                      frozen.entries[0].file, 0, mfbd);
@@ -6752,7 +6753,7 @@ TEST_CASE("SnapshotScan column-index schema checks, constant values, default cat
 				scan.bind_data = MakeSnapshotBindData(frozen, part_list);
 				scan.projection_ids.clear();
 				scan.column_ids = {ColumnIndex(0, {ColumnIndex(1)})};
-				REQUIRE_NOTHROW(ValidateDecodedSnapshotScan(scan));
+				REQUIRE_NOTHROW(ValidateDecodedSnapshotScan(*con.context, scan));
 
 				auto &mfbd = scan.bind_data->Cast<MultiFileBindData>();
 				MultiFileGlobalState gstate(*mfbd.file_list);
@@ -7348,7 +7349,7 @@ TEST_CASE("SnapshotScan column-index schema checks, constant values, default cat
 				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
 
 				if (also_check_validate_and_pushdown) {
-					REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(scan), SerializationException);
+					REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(*con.context, scan), SerializationException);
 					scan.table_filters = make_uniq<TableFilterSet>();
 					scan.table_filters->PushFilter(
 					    ProjectionIndex(0), ExpressionFilter::CreateComparisonFilter(
@@ -7406,7 +7407,7 @@ TEST_CASE("SnapshotScan column-index schema checks, constant values, default cat
 				scan.table_filters->GetTableFiltersForDeserialization(dummy_deser)
 				    .emplace(ProjectionIndex(),
 				             ExpressionFilter::CreateComparisonFilter(ExpressionType::COMPARE_EQUAL, Value::BIGINT(1)));
-				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(scan), SerializationException);
+				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(*con.context, scan), SerializationException);
 
 				auto &mfbd = scan.bind_data->Cast<MultiFileBindData>();
 				MultiFileDynamicPushdownInfo pinfo(*con.context, mfbd.file_options, mfbd.names, mfbd.types,
@@ -7647,7 +7648,7 @@ TEST_CASE("SnapshotScan default overloads, nested FULL_READ casts, schema evolut
 				scan.bind_data = MakeSnapshotBindData(bad, part_list);
 				scan.column_ids = {ColumnIndex(0)};
 				scan.table_filters.reset();
-				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(scan), SerializationException);
+				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(*con.context, scan), SerializationException);
 
 				// Also splice the bad TUPLE value onto the wire and verify DecodePlan rejects it.
 				const auto valid_tuple = Value::TUPLE({Value::INTEGER(1), Value::INTEGER(2)});
@@ -7702,7 +7703,7 @@ TEST_CASE("SnapshotScan default overloads, nested FULL_READ casts, schema evolut
 					scan.bind_data = MakeSnapshotBindData(bad, part_list);
 					scan.column_ids = {ColumnIndex(0)};
 					scan.table_filters.reset();
-					REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(scan), SerializationException);
+					REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(*con.context, scan), SerializationException);
 				}
 			}
 
@@ -8361,7 +8362,7 @@ TEST_CASE("SnapshotScan VARIANT/MAP/lambda filter validation, bind-expression UD
 				REQUIRE(fn != nullptr);
 				auto &lambda = fn->GetChildrenMutable()[1]->Cast<BoundLambdaExpression>();
 				lambda.LambdaExprMutable().reset();
-				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(scan), SerializationException);
+				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(*con.context, scan), SerializationException);
 			}
 			// (e) BoundLambdaExpression with non-LAMBDA return type.
 			{
@@ -8371,7 +8372,7 @@ TEST_CASE("SnapshotScan VARIANT/MAP/lambda filter validation, bind-expression UD
 				REQUIRE(fn != nullptr);
 				auto &lambda = fn->GetChildrenMutable()[1]->Cast<BoundLambdaExpression>();
 				lambda.SetReturnType(LogicalType::INTEGER);
-				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(scan), SerializationException);
+				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(*con.context, scan), SerializationException);
 				const auto encoded = EncodePlan(*con.context, scan);
 				PhysicalPlan restored(Allocator::Get(*con.context));
 				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
@@ -8384,7 +8385,7 @@ TEST_CASE("SnapshotScan VARIANT/MAP/lambda filter validation, bind-expression UD
 				REQUIRE(fn != nullptr);
 				auto &lambda = fn->GetChildrenMutable()[1]->Cast<BoundLambdaExpression>();
 				lambda.CapturesMutable().push_back(nullptr);
-				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(scan), SerializationException);
+				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(*con.context, scan), SerializationException);
 			}
 			{
 				unique_ptr<PhysicalPlan> phys;
@@ -8891,7 +8892,7 @@ TEST_CASE("SnapshotScan rejects catalog-altering and mixed bind_expression UDFs,
 				auto *fn = find_lambda_fn(scan);
 				REQUIRE(fn != nullptr);
 				fn->BindInfoMutable().reset();
-				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(scan), SerializationException);
+				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(*con.context, scan), SerializationException);
 			}
 			// (c) Positive control: list_filter on SQLNULL input with null ListLambdaBindData::lambda_expr is accepted.
 			{
@@ -9080,7 +9081,7 @@ TEST_CASE("SnapshotScan rejects catalog-altering and mixed bind_expression UDFs,
 				    make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_IS_NULL, LogicalType::BOOLEAN);
 				is_null_op->GetChildrenMutable().push_back(std::move(bare_lambda));
 				ef.expr = std::move(is_null_op);
-				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(scan), SerializationException);
+				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(*con.context, scan), SerializationException);
 			}
 			// (k) Null child, non-LambdaFunctionData BindInfo, SQLNULL list lambda edge cases, and nested-lambda size
 			// budget cap.
@@ -9090,7 +9091,7 @@ TEST_CASE("SnapshotScan rejects catalog-altering and mixed bind_expression UDFs,
 				auto *fn = find_lambda_fn(scan);
 				REQUIRE(fn != nullptr);
 				fn->GetChildrenMutable().push_back(nullptr);
-				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(scan), SerializationException);
+				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(*con.context, scan), SerializationException);
 			}
 			{
 				struct BogusFunctionData : public FunctionData {
@@ -9106,7 +9107,7 @@ TEST_CASE("SnapshotScan rejects catalog-altering and mixed bind_expression UDFs,
 				auto *fn = find_lambda_fn(scan);
 				REQUIRE(fn != nullptr);
 				fn->BindInfoMutable() = make_uniq<BogusFunctionData>();
-				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(scan), SerializationException);
+				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(*con.context, scan), SerializationException);
 			}
 			// SQLNULL list_filter with non-null lambda_expr, invalid parameter_count, and OOB ref with index param.
 			{
@@ -9125,7 +9126,7 @@ TEST_CASE("SnapshotScan rejects catalog-altering and mixed bind_expression UDFs,
 				is_null_op->GetChildrenMutable().push_back(fn->Copy());
 				ef.expr = std::move(is_null_op);
 				// Non-null lambda_expr on SQLNULL list must be rejected.
-				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(scan), SerializationException);
+				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(*con.context, scan), SerializationException);
 
 				// Clear lambda_expr, then test invalid parameter_count (5) and indexed OOB ref.
 				auto *fn2 = find_lambda_fn(scan);
@@ -9133,13 +9134,13 @@ TEST_CASE("SnapshotScan rejects catalog-altering and mixed bind_expression UDFs,
 				fn2->BindInfoMutable()->Cast<ListLambdaBindData>().lambda_expr.reset();
 				auto &lc = fn2->GetChildrenMutable()[1]->Cast<BoundLambdaExpression>();
 				lc.ParameterCountMutable() = 5;
-				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(scan), SerializationException);
+				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(*con.context, scan), SerializationException);
 
 				lc.ParameterCountMutable() = 2;
 				lc.LambdaExprMutable() = BoundComparisonExpression::Create(
 				    ExpressionType::COMPARE_GREATERTHAN, make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 99),
 				    make_uniq<BoundConstantExpression>(Value::INTEGER(0)));
-				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(scan), SerializationException);
+				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(*con.context, scan), SerializationException);
 			}
 			// SQLNULL list_reduce with initial value + capture: positive control and OOB rejection.
 			{
@@ -9172,7 +9173,7 @@ TEST_CASE("SnapshotScan rejects catalog-altering and mixed bind_expression UDFs,
 				    make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_IS_NULL, LogicalType::BOOLEAN);
 				is_null_op->GetChildrenMutable().push_back(fn->Copy());
 				ef.expr = std::move(is_null_op);
-				REQUIRE_NOTHROW(ValidateDecodedSnapshotScan(scan));
+				REQUIRE_NOTHROW(ValidateDecodedSnapshotScan(*con.context, scan));
 
 				// SQLNULL list_reduce with index param (param_count = 3): strict slot checks on index (0 -> BIGINT),
 				// element (1 -> SQLNULL), and capture (3 -> INT[]) still hold while acc (2) may carry widened type.
@@ -9184,22 +9185,22 @@ TEST_CASE("SnapshotScan rejects catalog-altering and mixed bind_expression UDFs,
 				lc_idx.LambdaExprMutable() = BoundComparisonExpression::Create(
 				    ExpressionType::COMPARE_EQUAL, make_uniq<BoundReferenceExpression>(LogicalType::VARCHAR, 0),
 				    make_uniq<BoundConstantExpression>(Value("bad")));
-				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(scan), SerializationException);
+				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(*con.context, scan), SerializationException);
 				// Wrong element slot type (INTEGER instead of SQLNULL).
 				lc_idx.LambdaExprMutable() = BoundComparisonExpression::Create(
 				    ExpressionType::COMPARE_EQUAL, make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 1),
 				    make_uniq<BoundConstantExpression>(Value::INTEGER(0)));
-				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(scan), SerializationException);
+				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(*con.context, scan), SerializationException);
 				// Wrong capture slot type (VARCHAR instead of INT[]).
 				lc_idx.LambdaExprMutable() = BoundComparisonExpression::Create(
 				    ExpressionType::COMPARE_EQUAL, make_uniq<BoundReferenceExpression>(LogicalType::VARCHAR, 3),
 				    make_uniq<BoundConstantExpression>(Value("bad")));
-				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(scan), SerializationException);
+				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(*con.context, scan), SerializationException);
 				// Out-of-bounds reference index.
 				lc_idx.LambdaExprMutable() = BoundComparisonExpression::Create(
 				    ExpressionType::COMPARE_EQUAL, make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 99),
 				    make_uniq<BoundConstantExpression>(Value::INTEGER(0)));
-				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(scan), SerializationException);
+				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(*con.context, scan), SerializationException);
 				// Valid widened accumulator at slot 2 with valid index (0 -> BIGINT), element (1 -> SQLNULL), and
 				// capture (3 -> INT[]).
 				auto idx_cmp = BoundComparisonExpression::Create(
@@ -9221,7 +9222,7 @@ TEST_CASE("SnapshotScan rejects catalog-altering and mixed bind_expression UDFs,
 				all_valid->GetChildrenMutable().push_back(std::move(acc_cmp));
 				all_valid->GetChildrenMutable().push_back(std::move(cap_cmp));
 				lc_idx.LambdaExprMutable() = std::move(all_valid);
-				REQUIRE_NOTHROW(ValidateDecodedSnapshotScan(scan));
+				REQUIRE_NOTHROW(ValidateDecodedSnapshotScan(*con.context, scan));
 			}
 			// Deeply nested lambda bomb (18 levels -> 2^18 nodes across bind_info + BoundLambda child) hits node cap.
 			{
@@ -9250,7 +9251,7 @@ TEST_CASE("SnapshotScan rejects catalog-altering and mixed bind_expression UDFs,
 				    make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_IS_NULL, LogicalType::BOOLEAN);
 				is_null_top->GetChildrenMutable().push_back(std::move(bomb));
 				ef.expr = std::move(is_null_top);
-				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(scan), SerializationException);
+				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(*con.context, scan), SerializationException);
 			}
 		});
 	}
@@ -9405,10 +9406,10 @@ TEST_CASE("SnapshotScan validates BoundParameterExpression, null child expressio
 				const auto encoded = EncodePlan(*con.context, scan);
 				PhysicalPlan restored(Allocator::Get(*con.context));
 				if (expect_ok) {
-					REQUIRE_NOTHROW(ValidateDecodedSnapshotScan(scan));
+					REQUIRE_NOTHROW(ValidateDecodedSnapshotScan(*con.context, scan));
 					REQUIRE_NOTHROW(DecodePlan(*con.context, encoded, restored));
 				} else {
-					REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(scan), SerializationException);
+					REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(*con.context, scan), SerializationException);
 					REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
 				}
 			};
@@ -9508,7 +9509,7 @@ TEST_CASE("SnapshotScan validates BoundParameterExpression, null child expressio
 				auto &scan = build_frozen_scan(con, "SELECT k FROM lake_filter_children()", phys);
 				scan.table_filters = make_uniq<TableFilterSet>();
 				scan.table_filters->PushFilter(ProjectionIndex(0), make_uniq<ExpressionFilter>(std::move(filter_expr)));
-				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(scan), SerializationException);
+				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(*con.context, scan), SerializationException);
 				if (also_wire_roundtrip) {
 					const auto encoded = EncodePlan(*con.context, scan);
 					PhysicalPlan restored(Allocator::Get(*con.context));
@@ -9622,4 +9623,636 @@ TEST_CASE("SnapshotScan validates BoundParameterExpression, null child expressio
 			}
 		});
 	}
+}
+
+TEST_CASE("SnapshotScan validates invoke lambda captures without dereferencing nulls (DSK-SOURCE-018, DSK-IR-009)",
+          "[lakehouse][hardening][invoke_captures]") {
+	TestCluster cluster;
+	TestDirectory dir;
+	auto &con = cluster.Coordinator();
+	const auto pq0 = dir.Path("invoke_cap_0.parquet");
+	const auto pq1 = dir.Path("invoke_cap_1.parquet");
+	Run(con, "COPY (SELECT * FROM (VALUES ([1, 2]::INT[], 5::INT), ([3]::INT[], 1::INT)) t(l, k)) TO '" + pq0 +
+	             "' (FORMAT parquet)");
+	Run(con, "COPY (SELECT * FROM (VALUES ([4, 5, 6]::INT[], 2::INT), ([]::INT[], 4::INT)) t(l, k)) TO '" + pq1 +
+	             "' (FORMAT parquet)");
+
+	auto spec = make_shared_ptr<LakehouseTableSpec>();
+	spec->files = {OpenFileInfo(pq0), OpenFileInfo(pq1)};
+	spec->mapping = MultiFileColumnMappingMode::BY_NAME;
+	spec->schema = {MultiFileColumnDefinition("l", LogicalType::LIST(LogicalType::INTEGER)),
+	                MultiFileColumnDefinition("k", LogicalType::INTEGER)};
+	RegisterLakehouseTable(cluster.Instance(0), "lake_invoke_cap", spec);
+
+	auto build_invoke_scan = [&](const string &sql, unique_ptr<PhysicalPlan> &phys_out,
+	                             BoundFunctionExpression *&invoke_fn_out) -> PhysicalTableScan & {
+		Parser parser(*con.context);
+		parser.ParseQuery(sql);
+		Planner planner(*con.context);
+		planner.CreatePlan(std::move(parser.statements[0]));
+		Optimizer optimizer(*planner.binder, *con.context);
+		auto optimized = optimizer.Optimize(std::move(planner.plan));
+		phys_out = PhysicalPlanGenerator(*con.context).Plan(std::move(optimized));
+		std::function<PhysicalTableScan *(PhysicalOperator &)> find_scan =
+		    [&](PhysicalOperator &op) -> PhysicalTableScan * {
+			if (op.type == PhysicalOperatorType::TABLE_SCAN) {
+				return &op.Cast<PhysicalTableScan>();
+			}
+			for (auto &child : op.children) {
+				if (auto *found = find_scan(child.get())) {
+					return found;
+				}
+			}
+			return nullptr;
+		};
+		auto *scan = find_scan(phys_out->Root());
+		REQUIRE(scan != nullptr);
+		FrozenSnapshotScan frozen;
+		string obstacle;
+		REQUIRE(TryFreezeSnapshotScan(*con.context, *scan, frozen, obstacle));
+		scan->function = frozen.function;
+		auto part_list = make_shared_ptr<SimpleMultiFileList>(vector<OpenFileInfo> {frozen.entries[0].file});
+		scan->bind_data = MakeSnapshotBindData(frozen, part_list);
+		invoke_fn_out = nullptr;
+		REQUIRE(scan->table_filters != nullptr);
+		for (auto &entry : *scan->table_filters) {
+			auto &ef = entry.Filter().Cast<ExpressionFilter>();
+			ExpressionIterator::EnumerateExpression(ef.expr, [&](Expression &node) {
+				if (!invoke_fn_out && node.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+				    node.Cast<BoundFunctionExpression>().Function().HasBindLambdaCallback()) {
+					invoke_fn_out = &node.Cast<BoundFunctionExpression>();
+				}
+			});
+		}
+		REQUIRE(invoke_fn_out != nullptr);
+		return *scan;
+	};
+
+	auto install_lambda_invoke_data = [&](BoundFunctionExpression &fn, const unique_ptr<Expression> &lambda_expr) {
+		MemoryStream stream;
+		StrictFunctionSerialization write_strict;
+		BinarySerializer ser(stream);
+		ser.GetSerializationData().SetCustom(write_strict);
+		ser.Begin();
+		ser.WritePropertyWithDefault(101, "lambda_expr", lambda_expr, unique_ptr<Expression>());
+		ser.End();
+		stream.Rewind();
+
+		bound_parameter_map_t params;
+		StrictFunctionSerialization read_strict;
+		BinaryDeserializer deser(stream);
+		deser.Set<ClientContext &>(*con.context);
+		deser.Set<bound_parameter_map_t &>(params);
+		deser.GetSerializationData().SetCustom(read_strict);
+		deser.Begin();
+		fn.BindInfoMutable() = fn.Function().GetDeserializeCallback()(deser, fn.FunctionMutable());
+		deser.End();
+	};
+
+	// Positive controls: valid invoke queries with and without captures.
+	for (const auto &sql : vector<string> {
+	         "SELECT count(*) FROM lake_invoke_cap() WHERE invoke(lambda x: len(x) > 1, l)",
+	         "SELECT count(*) FROM lake_invoke_cap() WHERE invoke(lambda x: x > len(l), k)",
+	     }) {
+		Run(con, "SET duckskein_execution = 'off'");
+		const auto expected = Rows(*con.Query(sql));
+		REQUIRE(Rows(*cluster.RunDistributed(sql)) == expected);
+	}
+
+	const string invoke_sql = "SELECT l FROM lake_invoke_cap() WHERE invoke(lambda x: len(x) > 1, l)";
+	Run(con, "SET duckskein_execution = 'off'");
+	con.context->RunFunctionInTransaction([&]() {
+		// (a) Wire invoke filter with LambdaInvokeData::lambda_expr->captures = { nullptr }.
+		{
+			unique_ptr<PhysicalPlan> phys;
+			BoundFunctionExpression *fn = nullptr;
+			auto &scan = build_invoke_scan(invoke_sql, phys, fn);
+			auto bad_lambda = fn->GetChildren()[0]->Copy();
+			bad_lambda->Cast<BoundLambdaExpression>().CapturesMutable().push_back(nullptr);
+			install_lambda_invoke_data(*fn, bad_lambda);
+			REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(*con.context, scan), SerializationException);
+			const auto encoded = EncodePlan(*con.context, scan);
+			PhysicalPlan restored(Allocator::Get(*con.context));
+			REQUIRE_THROWS_WITH(DecodePlan(*con.context, encoded, restored),
+			                    Catch::Matchers::Contains("snapshot scan lambda capture cannot be null"));
+		}
+		// (b) Wire invoke filter with LambdaInvokeData::lambda_expr->captures = { IS_NULL(nullptr) }.
+		{
+			unique_ptr<PhysicalPlan> phys;
+			BoundFunctionExpression *fn = nullptr;
+			auto &scan = build_invoke_scan(invoke_sql, phys, fn);
+			auto bad_lambda = fn->GetChildren()[0]->Copy();
+			auto bad_op = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_IS_NULL, LogicalType::BOOLEAN);
+			bad_op->GetChildrenMutable().push_back(nullptr);
+			bad_lambda->Cast<BoundLambdaExpression>().CapturesMutable().push_back(std::move(bad_op));
+			install_lambda_invoke_data(*fn, bad_lambda);
+			REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(*con.context, scan), SerializationException);
+			const auto encoded = EncodePlan(*con.context, scan);
+			PhysicalPlan restored(Allocator::Get(*con.context));
+			REQUIRE_THROWS_WITH(DecodePlan(*con.context, encoded, restored),
+			                    Catch::Matchers::Contains("snapshot scan filter contains a null child expression"));
+		}
+		// (c) Wire invoke filter with LambdaInvokeData::lambda_expr->captures = { CASE(..., else=nullptr) }.
+		{
+			unique_ptr<PhysicalPlan> phys;
+			BoundFunctionExpression *fn = nullptr;
+			auto &scan = build_invoke_scan(invoke_sql, phys, fn);
+			auto bad_lambda = fn->GetChildren()[0]->Copy();
+			auto bad_case =
+			    make_uniq<BoundCaseExpression>(make_uniq<BoundConstantExpression>(Value::BOOLEAN(true)),
+			                                   make_uniq<BoundConstantExpression>(Value::BOOLEAN(true)), nullptr);
+			bad_lambda->Cast<BoundLambdaExpression>().CapturesMutable().push_back(std::move(bad_case));
+			install_lambda_invoke_data(*fn, bad_lambda);
+			REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(*con.context, scan), SerializationException);
+			const auto encoded = EncodePlan(*con.context, scan);
+			PhysicalPlan restored(Allocator::Get(*con.context));
+			REQUIRE_THROWS_WITH(DecodePlan(*con.context, encoded, restored),
+			                    Catch::Matchers::Contains("snapshot scan"));
+		}
+	});
+}
+
+TEST_CASE("SnapshotScan validates optional filter arity, types, and pause bounds (DSK-SOURCE-018, DSK-IR-009)",
+          "[lakehouse][hardening][optional_filter]") {
+	TestCluster cluster;
+	TestDirectory dir;
+	auto &con = cluster.Coordinator();
+	const auto pq0 = dir.Path("opt_filter_0.parquet");
+	const auto pq1 = dir.Path("opt_filter_1.parquet");
+	Run(con, "COPY (SELECT 1::INT AS k, 10::INT AS y, 100::DECIMAL(18, 0) AS d) TO '" + pq0 + "' (FORMAT parquet)");
+	Run(con, "COPY (SELECT 5::INT AS k, 20::INT AS y, 200::DECIMAL(18, 0) AS d) TO '" + pq1 + "' (FORMAT parquet)");
+
+	auto spec = make_shared_ptr<LakehouseTableSpec>();
+	spec->files = {OpenFileInfo(pq0), OpenFileInfo(pq1)};
+	spec->mapping = MultiFileColumnMappingMode::BY_NAME;
+	spec->schema = {MultiFileColumnDefinition("k", LogicalType::INTEGER),
+	                MultiFileColumnDefinition("y", LogicalType::INTEGER),
+	                MultiFileColumnDefinition("d", LogicalType::DECIMAL(18, 0))};
+	RegisterLakehouseTable(cluster.Instance(0), "lake_opt_filter", spec);
+
+	auto build_frozen_scan = [&](const string &sql, unique_ptr<PhysicalPlan> &phys_out) -> PhysicalTableScan & {
+		Parser parser(*con.context);
+		parser.ParseQuery(sql);
+		Planner planner(*con.context);
+		planner.CreatePlan(std::move(parser.statements[0]));
+		Optimizer optimizer(*planner.binder, *con.context);
+		auto optimized = optimizer.Optimize(std::move(planner.plan));
+		phys_out = PhysicalPlanGenerator(*con.context).Plan(std::move(optimized));
+		std::function<PhysicalTableScan *(PhysicalOperator &)> find_scan =
+		    [&](PhysicalOperator &op) -> PhysicalTableScan * {
+			if (op.type == PhysicalOperatorType::TABLE_SCAN) {
+				return &op.Cast<PhysicalTableScan>();
+			}
+			for (auto &child : op.children) {
+				if (auto *found = find_scan(child.get())) {
+					return found;
+				}
+			}
+			return nullptr;
+		};
+		auto *scan = find_scan(phys_out->Root());
+		REQUIRE(scan != nullptr);
+		FrozenSnapshotScan frozen;
+		string obstacle;
+		REQUIRE(TryFreezeSnapshotScan(*con.context, *scan, frozen, obstacle));
+		scan->function = frozen.function;
+		auto part_list = make_shared_ptr<SimpleMultiFileList>(vector<OpenFileInfo> {frozen.entries[0].file});
+		scan->bind_data = MakeSnapshotBindData(frozen, part_list);
+		return *scan;
+	};
+
+	Run(con, "SET duckskein_execution = 'off'");
+	con.context->RunFunctionInTransaction([&]() {
+		auto check_single_col = [&](const string &sql, unique_ptr<Expression> expr, bool expect_ok,
+		                            bool also_wire = true) {
+			unique_ptr<PhysicalPlan> phys;
+			auto &scan = build_frozen_scan(sql, phys);
+			scan.table_filters = make_uniq<TableFilterSet>();
+			scan.table_filters->PushFilter(ProjectionIndex(0), make_uniq<ExpressionFilter>(std::move(expr)));
+			if (expect_ok) {
+				REQUIRE_NOTHROW(ValidateDecodedSnapshotScan(*con.context, scan));
+				if (also_wire) {
+					const auto encoded = EncodePlan(*con.context, scan);
+					PhysicalPlan restored(Allocator::Get(*con.context));
+					REQUIRE_NOTHROW(DecodePlan(*con.context, encoded, restored));
+				}
+			} else {
+				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(*con.context, scan), SerializationException);
+				if (also_wire) {
+					const auto encoded = EncodePlan(*con.context, scan);
+					PhysicalPlan restored(Allocator::Get(*con.context));
+					REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+				}
+			}
+		};
+
+		// Path A: multi-param invoke lambda containing __internal_tablefilter_selectivity_optional(x) whose
+		// child_filter_expr references BoundRef(INTEGER, 1) > 2 must be rejected.
+		{
+			unique_ptr<PhysicalPlan> phys;
+			auto &scan =
+			    build_frozen_scan("SELECT k FROM lake_opt_filter() WHERE invoke(lambda x, y: x + y > 0, k, k)", phys);
+			REQUIRE(scan.table_filters != nullptr);
+			BoundFunctionExpression *invoke_fn = nullptr;
+			for (auto &entry : *scan.table_filters) {
+				auto &ef = entry.Filter().Cast<ExpressionFilter>();
+				ExpressionIterator::EnumerateExpression(ef.expr, [&](Expression &node) {
+					if (!invoke_fn && node.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+					    node.Cast<BoundFunctionExpression>().Function().HasBindLambdaCallback()) {
+						invoke_fn = &node.Cast<BoundFunctionExpression>();
+					}
+				});
+			}
+			REQUIRE(invoke_fn != nullptr);
+			auto oob_child_filter = BoundComparisonExpression::Create(
+			    ExpressionType::COMPARE_GREATERTHAN, make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 1),
+			    make_uniq<BoundConstantExpression>(Value::INTEGER(2)));
+			auto sel_opt = CreateSelectivityOptionalFilterExpression(std::move(oob_child_filter), LogicalType::INTEGER,
+			                                                         0.5f, idx_t(0));
+			invoke_fn->GetChildrenMutable()[0]->Cast<BoundLambdaExpression>().LambdaExprMutable() = std::move(sel_opt);
+			BindScalarFunctionInput rebind_input(*con.context, invoke_fn->FunctionMutable(),
+			                                     invoke_fn->GetChildrenMutable());
+			invoke_fn->BindInfoMutable() = invoke_fn->Function().GetBindCallback()(rebind_input);
+			REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(*con.context, scan), SerializationException);
+			const auto encoded = EncodePlan(*con.context, scan);
+			PhysicalPlan restored(Allocator::Get(*con.context));
+			REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+		}
+
+		// Path B: 0-child and 2-child __internal_tablefilter_selectivity_optional() must be rejected.
+		{
+			auto child_filter = BoundComparisonExpression::Create(
+			    ExpressionType::COMPARE_GREATERTHAN, make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0),
+			    make_uniq<BoundConstantExpression>(Value::INTEGER(2)));
+			auto zero_child = CreateSelectivityOptionalFilterExpression(std::move(child_filter), LogicalType::INTEGER,
+			                                                            0.5f, idx_t(0));
+			zero_child->Cast<BoundFunctionExpression>().GetChildrenMutable().clear();
+			check_single_col("SELECT k FROM lake_opt_filter()", std::move(zero_child), false, true);
+		}
+		{
+			auto child_filter = BoundComparisonExpression::Create(
+			    ExpressionType::COMPARE_GREATERTHAN, make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0),
+			    make_uniq<BoundConstantExpression>(Value::INTEGER(2)));
+			auto two_child = CreateSelectivityOptionalFilterExpression(std::move(child_filter), LogicalType::INTEGER,
+			                                                           0.5f, idx_t(0));
+			two_child->Cast<BoundFunctionExpression>().GetChildrenMutable().push_back(
+			    make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0));
+			check_single_col("SELECT k FROM lake_opt_filter()", std::move(two_child), false, false);
+		}
+
+		// Path C: DECIMAL(18, 0) column with CAST(... AS DECIMAL(4, 0)) child and BoundRef(DECIMAL(18, 0), 0) in
+		// child_filter_expr must be rejected.
+		{
+			const auto dec18 = LogicalType::DECIMAL(18, 0);
+			const auto dec4 = LogicalType::DECIMAL(4, 0);
+			auto child_filter = BoundComparisonExpression::Create(
+			    ExpressionType::COMPARE_GREATERTHAN, make_uniq<BoundReferenceExpression>(dec18, 0),
+			    make_uniq<BoundConstantExpression>(Value::DECIMAL(int64_t(2), 18, 0)));
+			auto sel_opt = CreateSelectivityOptionalFilterExpression(std::move(child_filter), dec4, 0.5f, idx_t(0));
+			auto cast_child =
+			    BoundCastExpression::AddCastToType(*con.context, make_uniq<BoundReferenceExpression>(dec18, 0), dec4);
+			sel_opt->Cast<BoundFunctionExpression>().GetChildrenMutable()[0] = std::move(cast_child);
+			check_single_col("SELECT d FROM lake_opt_filter()", std::move(sel_opt), false, true);
+		}
+
+		// Path D: non-BOOLEAN optional_child, non-BOOLEAN wrapper return, n_vectors_to_check >= 10, and null BindInfo.
+		{
+			auto non_bool_child = CreateSelectivityOptionalFilterExpression(
+			    make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0), LogicalType::INTEGER, 0.5f, idx_t(0));
+			check_single_col("SELECT k FROM lake_opt_filter()", std::move(non_bool_child), false, true);
+		}
+		{
+			auto child_filter = BoundComparisonExpression::Create(
+			    ExpressionType::COMPARE_GREATERTHAN, make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0),
+			    make_uniq<BoundConstantExpression>(Value::INTEGER(2)));
+			auto bad_ret = CreateSelectivityOptionalFilterExpression(std::move(child_filter), LogicalType::INTEGER,
+			                                                         0.5f, idx_t(0));
+			bad_ret->SetReturnType(LogicalType::INTEGER);
+			auto is_null_op =
+			    make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_IS_NULL, LogicalType::BOOLEAN);
+			is_null_op->GetChildrenMutable().push_back(std::move(bad_ret));
+			check_single_col("SELECT k FROM lake_opt_filter()", std::move(is_null_op), false, false);
+		}
+		for (const idx_t bad_vectors : vector<idx_t> {10, 100}) {
+			auto child_filter = BoundComparisonExpression::Create(
+			    ExpressionType::COMPARE_GREATERTHAN, make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0),
+			    make_uniq<BoundConstantExpression>(Value::INTEGER(2)));
+			auto bad_pause = CreateSelectivityOptionalFilterExpression(std::move(child_filter), LogicalType::INTEGER,
+			                                                           0.5f, bad_vectors);
+			check_single_col("SELECT k FROM lake_opt_filter()", std::move(bad_pause), false, true);
+		}
+		{
+			auto null_bind = CreateSelectivityOptionalFilterExpression(nullptr, LogicalType::INTEGER, 0.5f, idx_t(0));
+			null_bind->Cast<BoundFunctionExpression>().BindInfoMutable().reset();
+			check_single_col("SELECT k FROM lake_opt_filter()", std::move(null_bind), false, false);
+		}
+		{
+			auto null_opt_bind = CreateOptionalFilterExpression(nullptr, LogicalType::INTEGER);
+			null_opt_bind->Cast<BoundFunctionExpression>().BindInfoMutable().reset();
+			check_single_col("SELECT k FROM lake_opt_filter()", std::move(null_opt_bind), false, false);
+		}
+
+		// Positive controls: valid selectivity-optional (n_vectors_to_check = 0 and 9) and plain optional filters.
+		for (const idx_t ok_vectors : vector<idx_t> {0, 9}) {
+			auto child_filter = BoundComparisonExpression::Create(
+			    ExpressionType::COMPARE_GREATERTHAN, make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0),
+			    make_uniq<BoundConstantExpression>(Value::INTEGER(2)));
+			auto good_sel = CreateSelectivityOptionalFilterExpression(std::move(child_filter), LogicalType::INTEGER,
+			                                                          0.5f, ok_vectors);
+			check_single_col("SELECT k FROM lake_opt_filter()", std::move(good_sel), true, true);
+		}
+		{
+			auto child_filter = BoundComparisonExpression::Create(
+			    ExpressionType::COMPARE_GREATERTHAN, make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0),
+			    make_uniq<BoundConstantExpression>(Value::INTEGER(2)));
+			auto good_opt = CreateOptionalFilterExpression(std::move(child_filter), LogicalType::INTEGER);
+			check_single_col("SELECT k FROM lake_opt_filter()", std::move(good_opt), true, true);
+		}
+		{
+			auto empty_opt = CreateOptionalFilterExpression(nullptr, LogicalType::INTEGER);
+			check_single_col("SELECT k FROM lake_opt_filter()", std::move(empty_opt), true, true);
+		}
+	});
+}
+
+TEST_CASE("SnapshotScan validates CASE, conjunction, and operator filter types and arities (DSK-SOURCE-018, "
+          "DSK-IR-009)",
+          "[lakehouse][hardening][operator_types]") {
+	TestCluster cluster;
+	TestDirectory dir;
+	auto &con = cluster.Coordinator();
+	const auto pq0 = dir.Path("op_types_0.parquet");
+	const auto pq1 = dir.Path("op_types_1.parquet");
+	Run(con, "COPY (SELECT * FROM (VALUES (1::INT, '1'::VARCHAR, true), (2::INT, 'bad'::VARCHAR, false), "
+	         "(NULL::INT, NULL::VARCHAR, NULL::BOOLEAN)) t(k, s, b)) TO '" +
+	             pq0 + "' (FORMAT parquet)");
+	Run(con,
+	    "COPY (SELECT * FROM (VALUES (3::INT, '3'::VARCHAR, true), (5::INT, '5'::VARCHAR, false)) t(k, s, b)) TO '" +
+	        pq1 + "' (FORMAT parquet)");
+
+	auto spec = make_shared_ptr<LakehouseTableSpec>();
+	spec->files = {OpenFileInfo(pq0), OpenFileInfo(pq1)};
+	spec->mapping = MultiFileColumnMappingMode::BY_NAME;
+	spec->schema = {MultiFileColumnDefinition("k", LogicalType::INTEGER),
+	                MultiFileColumnDefinition("s", LogicalType::VARCHAR),
+	                MultiFileColumnDefinition("b", LogicalType::BOOLEAN)};
+	RegisterLakehouseTable(cluster.Instance(0), "lake_op_types", spec);
+
+	// End-to-end positive controls: valid CASE, COALESCE, NOT, TRY, IN/NOT IN, IS NULL/IS NOT NULL, AND/OR filters.
+	for (const auto &sql : vector<string> {
+	         "SELECT count(*) FROM lake_op_types() WHERE CASE WHEN k > 2 THEN k < 5 ELSE k = 1 END",
+	         "SELECT count(*) FROM lake_op_types() WHERE COALESCE(k, 0) >= 2",
+	         "SELECT count(*) FROM lake_op_types() WHERE NOT b",
+	         "SELECT count(*) FROM lake_op_types() WHERE TRY(CAST(s AS INT)) >= 3",
+	         "SELECT count(*) FROM lake_op_types() WHERE k IN (1, 3, 5)",
+	         "SELECT count(*) FROM lake_op_types() WHERE k NOT IN (2, 4)",
+	         "SELECT count(*) FROM lake_op_types() WHERE k IS NULL OR s IS NOT NULL",
+	         "SELECT count(*) FROM lake_op_types() WHERE (k >= 1 AND b) OR k = 5",
+	     }) {
+		Run(con, "SET duckskein_execution = 'off'");
+		const auto expected = Rows(*con.Query(sql));
+		REQUIRE(Rows(*cluster.RunDistributed(sql)) == expected);
+	}
+
+	auto build_frozen_scan = [&](const string &sql, unique_ptr<PhysicalPlan> &phys_out) -> PhysicalTableScan & {
+		Parser parser(*con.context);
+		parser.ParseQuery(sql);
+		Planner planner(*con.context);
+		planner.CreatePlan(std::move(parser.statements[0]));
+		Optimizer optimizer(*planner.binder, *con.context);
+		auto optimized = optimizer.Optimize(std::move(planner.plan));
+		phys_out = PhysicalPlanGenerator(*con.context).Plan(std::move(optimized));
+		std::function<PhysicalTableScan *(PhysicalOperator &)> find_scan =
+		    [&](PhysicalOperator &op) -> PhysicalTableScan * {
+			if (op.type == PhysicalOperatorType::TABLE_SCAN) {
+				return &op.Cast<PhysicalTableScan>();
+			}
+			for (auto &child : op.children) {
+				if (auto *found = find_scan(child.get())) {
+					return found;
+				}
+			}
+			return nullptr;
+		};
+		auto *scan = find_scan(phys_out->Root());
+		REQUIRE(scan != nullptr);
+		FrozenSnapshotScan frozen;
+		string obstacle;
+		REQUIRE(TryFreezeSnapshotScan(*con.context, *scan, frozen, obstacle));
+		scan->function = frozen.function;
+		auto part_list = make_shared_ptr<SimpleMultiFileList>(vector<OpenFileInfo> {frozen.entries[0].file});
+		scan->bind_data = MakeSnapshotBindData(frozen, part_list);
+		return *scan;
+	};
+
+	Run(con, "SET duckskein_execution = 'off'");
+	con.context->RunFunctionInTransaction([&]() {
+		auto check_k_filter = [&](unique_ptr<Expression> filter_expr, bool expect_ok, bool also_wire = true) {
+			unique_ptr<PhysicalPlan> phys;
+			auto &scan = build_frozen_scan("SELECT k FROM lake_op_types()", phys);
+			scan.table_filters = make_uniq<TableFilterSet>();
+			scan.table_filters->PushFilter(ProjectionIndex(0), make_uniq<ExpressionFilter>(std::move(filter_expr)));
+			if (expect_ok) {
+				REQUIRE_NOTHROW(ValidateDecodedSnapshotScan(*con.context, scan));
+				if (also_wire) {
+					const auto encoded = EncodePlan(*con.context, scan);
+					PhysicalPlan restored(Allocator::Get(*con.context));
+					REQUIRE_NOTHROW(DecodePlan(*con.context, encoded, restored));
+				}
+			} else {
+				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(*con.context, scan), SerializationException);
+				if (also_wire) {
+					const auto encoded = EncodePlan(*con.context, scan);
+					PhysicalPlan restored(Allocator::Get(*con.context));
+					REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+				}
+			}
+		};
+		auto make_k_eq = [](int32_t v) {
+			return BoundComparisonExpression::Create(ExpressionType::COMPARE_EQUAL,
+			                                         make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0),
+			                                         make_uniq<BoundConstantExpression>(Value::INTEGER(v)));
+		};
+		auto wrap_is_null = [](unique_ptr<Expression> inner) {
+			auto op = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_IS_NULL, LogicalType::BOOLEAN);
+			op->GetChildrenMutable().push_back(std::move(inner));
+			return op;
+		};
+
+		// Direct positive controls covering CASE, CONJUNCTION AND/OR, IS NULL/IS NOT NULL, NOT, COALESCE, TRY,
+		// COMPARE_IN, and COMPARE_NOT_IN.
+		{
+			auto ok_case =
+			    make_uniq<BoundCaseExpression>(make_k_eq(1), make_uniq<BoundConstantExpression>(Value::BOOLEAN(true)),
+			                                   make_uniq<BoundConstantExpression>(Value::BOOLEAN(false)));
+			check_k_filter(std::move(ok_case), true);
+		}
+		{
+			auto ok_and =
+			    make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND, make_k_eq(1), make_k_eq(2));
+			check_k_filter(std::move(ok_and), true);
+			auto ok_or =
+			    make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_OR, make_k_eq(1), make_k_eq(2));
+			check_k_filter(std::move(ok_or), true);
+		}
+		{
+			auto ok_not = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_NOT, LogicalType::BOOLEAN);
+			ok_not->GetChildrenMutable().push_back(make_k_eq(1));
+			check_k_filter(std::move(ok_not), true);
+		}
+		{
+			auto ok_try = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_TRY, LogicalType::BOOLEAN);
+			ok_try->GetChildrenMutable().push_back(make_k_eq(1));
+			check_k_filter(std::move(ok_try), true);
+		}
+		{
+			auto ok_coalesce =
+			    make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_COALESCE, LogicalType::INTEGER);
+			ok_coalesce->GetChildrenMutable().push_back(make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0));
+			ok_coalesce->GetChildrenMutable().push_back(make_uniq<BoundConstantExpression>(Value::INTEGER(0)));
+			check_k_filter(wrap_is_null(std::move(ok_coalesce)), true);
+		}
+		for (const auto op_type : vector<ExpressionType> {ExpressionType::COMPARE_IN, ExpressionType::COMPARE_NOT_IN}) {
+			auto ok_in = make_uniq<BoundOperatorExpression>(op_type, LogicalType::BOOLEAN);
+			ok_in->GetChildrenMutable().push_back(make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0));
+			ok_in->GetChildrenMutable().push_back(make_uniq<BoundConstantExpression>(Value::INTEGER(1)));
+			ok_in->GetChildrenMutable().push_back(make_uniq<BoundConstantExpression>(Value::INTEGER(3)));
+			check_k_filter(std::move(ok_in), true);
+		}
+		{
+			auto ok_not_null =
+			    make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_IS_NOT_NULL, LogicalType::BOOLEAN);
+			ok_not_null->GetChildrenMutable().push_back(make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0));
+			check_k_filter(std::move(ok_not_null), true);
+		}
+
+		// BOUND_CASE negative cases: mismatched then_expr (LIST(INT) vs INT), mismatched else_expr, non-BOOLEAN
+		// when_expr, and empty case_checks.
+		{
+			auto bad_then = make_uniq<BoundCaseExpression>(LogicalType::INTEGER);
+			BoundCaseCheck check;
+			check.when_expr = make_k_eq(1);
+			check.then_expr = make_uniq<BoundConstantExpression>(Value::LIST(LogicalType::INTEGER, {}));
+			bad_then->CaseChecksMutable().push_back(std::move(check));
+			bad_then->ElseMutable() = make_uniq<BoundConstantExpression>(Value::INTEGER(0));
+			check_k_filter(wrap_is_null(std::move(bad_then)), false);
+		}
+		{
+			auto bad_else =
+			    make_uniq<BoundCaseExpression>(make_k_eq(1), make_uniq<BoundConstantExpression>(Value::BOOLEAN(true)),
+			                                   make_uniq<BoundConstantExpression>(Value("not_bool")));
+			check_k_filter(std::move(bad_else), false);
+		}
+		{
+			auto bad_when = make_uniq<BoundCaseExpression>(make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0),
+			                                               make_uniq<BoundConstantExpression>(Value::BOOLEAN(true)),
+			                                               make_uniq<BoundConstantExpression>(Value::BOOLEAN(false)));
+			check_k_filter(std::move(bad_when), false);
+		}
+		{
+			auto empty_checks = make_uniq<BoundCaseExpression>(LogicalType::BOOLEAN);
+			empty_checks->ElseMutable() = make_uniq<BoundConstantExpression>(Value::BOOLEAN(true));
+			check_k_filter(std::move(empty_checks), false);
+		}
+
+		// BOUND_CONJUNCTION negative cases: non-BOOLEAN child, non-BOOLEAN return type, invalid ExpressionType.
+		{
+			auto bad_child =
+			    make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND, make_k_eq(1),
+			                                          make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0));
+			check_k_filter(std::move(bad_child), false);
+		}
+		{
+			auto bad_ret =
+			    make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND, make_k_eq(1), make_k_eq(2));
+			bad_ret->SetReturnType(LogicalType::INTEGER);
+			check_k_filter(wrap_is_null(std::move(bad_ret)), false, false);
+		}
+		{
+			auto bad_type =
+			    make_uniq<BoundConjunctionExpression>(ExpressionType::OPERATOR_NOT, make_k_eq(1), make_k_eq(2));
+			check_k_filter(std::move(bad_type), false);
+		}
+
+		// BOUND_OPERATOR negative cases.
+		// COALESCE mismatched child type.
+		{
+			auto bad_coalesce =
+			    make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_COALESCE, LogicalType::INTEGER);
+			bad_coalesce->GetChildrenMutable().push_back(make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0));
+			bad_coalesce->GetChildrenMutable().push_back(make_uniq<BoundConstantExpression>(Value("bad")));
+			check_k_filter(wrap_is_null(std::move(bad_coalesce)), false);
+		}
+		// IS_NULL with 2 children and with non-BOOLEAN return type.
+		{
+			auto two_is_null =
+			    make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_IS_NULL, LogicalType::BOOLEAN);
+			two_is_null->GetChildrenMutable().push_back(make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0));
+			two_is_null->GetChildrenMutable().push_back(make_uniq<BoundConstantExpression>(Value::INTEGER(1)));
+			check_k_filter(std::move(two_is_null), false);
+		}
+		{
+			auto bad_ret_is_null =
+			    make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_IS_NULL, LogicalType::INTEGER);
+			bad_ret_is_null->GetChildrenMutable().push_back(
+			    make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0));
+			check_k_filter(wrap_is_null(std::move(bad_ret_is_null)), false);
+		}
+		// OPERATOR_NOT with non-BOOLEAN child, 2 children, and non-BOOLEAN return type.
+		{
+			auto bad_not_child = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_NOT, LogicalType::BOOLEAN);
+			bad_not_child->GetChildrenMutable().push_back(make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0));
+			check_k_filter(std::move(bad_not_child), false);
+		}
+		{
+			auto two_not = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_NOT, LogicalType::BOOLEAN);
+			two_not->GetChildrenMutable().push_back(make_k_eq(1));
+			two_not->GetChildrenMutable().push_back(make_k_eq(2));
+			check_k_filter(std::move(two_not), false);
+		}
+		{
+			auto bad_ret_not = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_NOT, LogicalType::INTEGER);
+			bad_ret_not->GetChildrenMutable().push_back(make_k_eq(1));
+			check_k_filter(wrap_is_null(std::move(bad_ret_not)), false);
+		}
+		// OPERATOR_TRY with mismatched child type and with 2 children.
+		{
+			auto bad_try_type = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_TRY, LogicalType::BOOLEAN);
+			bad_try_type->GetChildrenMutable().push_back(make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0));
+			check_k_filter(std::move(bad_try_type), false);
+		}
+		{
+			auto two_try = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_TRY, LogicalType::BOOLEAN);
+			two_try->GetChildrenMutable().push_back(make_k_eq(1));
+			two_try->GetChildrenMutable().push_back(make_k_eq(2));
+			check_k_filter(std::move(two_try), false);
+		}
+		// COMPARE_IN / COMPARE_NOT_IN with < 2 children, mismatched child type, and non-BOOLEAN return type.
+		{
+			auto unary_in = make_uniq<BoundOperatorExpression>(ExpressionType::COMPARE_IN, LogicalType::BOOLEAN);
+			unary_in->GetChildrenMutable().push_back(make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0));
+			check_k_filter(std::move(unary_in), false);
+		}
+		{
+			auto bad_in_type = make_uniq<BoundOperatorExpression>(ExpressionType::COMPARE_IN, LogicalType::BOOLEAN);
+			bad_in_type->GetChildrenMutable().push_back(make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0));
+			bad_in_type->GetChildrenMutable().push_back(make_uniq<BoundConstantExpression>(Value("bad")));
+			check_k_filter(std::move(bad_in_type), false);
+		}
+		{
+			auto bad_not_in_ret =
+			    make_uniq<BoundOperatorExpression>(ExpressionType::COMPARE_NOT_IN, LogicalType::INTEGER);
+			bad_not_in_ret->GetChildrenMutable().push_back(
+			    make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0));
+			bad_not_in_ret->GetChildrenMutable().push_back(make_uniq<BoundConstantExpression>(Value::INTEGER(1)));
+			check_k_filter(wrap_is_null(std::move(bad_not_in_ret)), false);
+		}
+		// Unsupported operator ExpressionType.
+		{
+			auto unsupported_op =
+			    make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_UNPACK, LogicalType::BOOLEAN);
+			unsupported_op->GetChildrenMutable().push_back(make_k_eq(1));
+			check_k_filter(std::move(unsupported_op), false);
+		}
+	});
 }

@@ -67,7 +67,7 @@ PhysicalOperator &DecodePlan(ClientContext &context, const string &bytes, Physic
 		vector<reference<PhysicalTableScan>> scans;
 		CollectTableScans(root, scans);
 		for (auto &scan : scans) {
-			ValidateDecodedSnapshotScan(scan.get());
+			ValidateDecodedSnapshotScan(context, scan.get());
 		}
 		return root;
 	} catch (const std::exception &ex) {
