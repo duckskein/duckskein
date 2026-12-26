@@ -1065,6 +1065,8 @@ LogicalType ExpectedConstantType(const MultiFileBindData &bind_data, const Colum
 }
 
 constexpr idx_t MAX_FILTER_EXPRESSION_NODES = 65536;
+// SelectivityStats::Update asserts n_vectors_to_check < VECTOR_PAUSE (10).
+constexpr idx_t SELECTIVITY_VECTOR_PAUSE = 10;
 
 void CheckFilterNodeBudget(idx_t &visited_nodes, idx_t depth) {
 	if (depth > MAX_WIRE_TYPE_DEPTH || ++visited_nodes > MAX_FILTER_EXPRESSION_NODES) {
@@ -1231,6 +1233,7 @@ void ValidateLambdaFunctionExpression(ClientContext &context, const BoundFunctio
 	MemoryStream stream;
 	StrictFunctionSerialization write_strict;
 	BinarySerializer serializer(stream);
+	serializer.GetSerializationData().Set<ClientContext &>(context);
 	serializer.GetSerializationData().SetCustom(write_strict);
 	serializer.Begin();
 	func.Function().GetSerializeCallback()(serializer, func.BindInfo(), func.Function());
@@ -1406,13 +1409,18 @@ void ValidateFilterExpression(ClientContext &context, const Expression &expr,
 			if (children.size() != 1 || !children[0] || func.GetReturnType() != LogicalType::BOOLEAN) {
 				throw SerializationException("snapshot scan optional filter has invalid arity or return type");
 			}
+			// ExpressionFilter::EvaluateWithConstant unwraps optional filters by discarding children[0] and feeding
+			// the scan column constant directly to child_filter_expr, so children[0] must be
+			// BoundReferenceExpression(0).
+			if (children[0]->GetExpressionClass() != ExpressionClass::BOUND_REF ||
+			    children[0]->Cast<BoundReferenceExpression>().Index() != 0) {
+				throw SerializationException("snapshot scan optional filter input must be BoundReferenceExpression(0)");
+			}
 			ValidateFilterExpression(context, *children[0], check_ref, visited_nodes, depth + 1);
 			optional_ptr<const Expression> optional_child;
 			if (func_name == SelectivityOptionalFilterScalarFun::NAME) {
 				const auto *sel_data =
 				    dynamic_cast<const SelectivityOptionalFilterFunctionData *>(func.BindInfo().get());
-				// SelectivityStats::Update asserts n_vectors_to_check < VECTOR_PAUSE (10).
-				static constexpr idx_t SELECTIVITY_VECTOR_PAUSE = 10;
 				if (!sel_data || sel_data->n_vectors_to_check >= SELECTIVITY_VECTOR_PAUSE) {
 					throw SerializationException("snapshot scan selectivity optional filter metadata is invalid");
 				}
@@ -1436,6 +1444,69 @@ void ValidateFilterExpression(ClientContext &context, const Expression &expr,
 					}
 				};
 				ValidateFilterExpression(context, *optional_child, optional_check_ref, visited_nodes, depth + 1);
+			}
+			return;
+		}
+		if (func_name == DynamicFilterScalarFun::NAME) {
+			const auto &children = func.GetChildren();
+			if (children.size() != 1 || !children[0] || func.GetReturnType() != LogicalType::BOOLEAN) {
+				throw SerializationException("snapshot scan dynamic filter has invalid arity or return type");
+			}
+			ValidateFilterExpression(context, *children[0], check_ref, visited_nodes, depth + 1);
+			const auto *dyn_data = dynamic_cast<const DynamicFilterFunctionData *>(func.BindInfo().get());
+			if (!dyn_data) {
+				throw SerializationException("snapshot scan dynamic filter metadata is invalid");
+			}
+			if (dyn_data->filter_data) {
+				ExpressionType comparison_type;
+				Value constant;
+				{
+					annotated_shared_lock<annotated_shared_mutex> guard(dyn_data->filter_data->lock);
+					comparison_type = dyn_data->filter_data->comparison_type;
+					constant = dyn_data->filter_data->constant;
+				}
+				switch (comparison_type) {
+				case ExpressionType::COMPARE_EQUAL:
+				case ExpressionType::COMPARE_NOTEQUAL:
+				case ExpressionType::COMPARE_GREATERTHAN:
+				case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+				case ExpressionType::COMPARE_LESSTHAN:
+				case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+					break;
+				default:
+					throw SerializationException("snapshot scan dynamic filter has unsupported comparison type");
+				}
+				ValidateSnapshotValue(constant, depth + 1);
+				const auto &input_type = children[0]->GetReturnType();
+				// TopN initializes VARCHAR dynamic filters with an uncollated Value(""), while the sort-key input
+				// may carry a VARCHAR collation until TopN publishes a boundary value of the exact input type.
+				const bool type_matches =
+				    constant.type() == input_type ||
+				    (constant.type().id() == LogicalTypeId::VARCHAR && input_type.id() == LogicalTypeId::VARCHAR);
+				if (!type_matches) {
+					throw SerializationException("snapshot scan dynamic filter constant type mismatch");
+				}
+			}
+			return;
+		}
+		if (func_name == BloomFilterScalarFun::NAME || func_name == PrefixRangeScalarFun::NAME) {
+			const auto &children = func.GetChildren();
+			if (children.size() != 1 || !children[0] || func.GetReturnType() != LogicalType::BOOLEAN) {
+				throw SerializationException("snapshot scan runtime filter has invalid arity or return type");
+			}
+			ValidateFilterExpression(context, *children[0], check_ref, visited_nodes, depth + 1);
+			if (func_name == BloomFilterScalarFun::NAME) {
+				const auto *bf_data = dynamic_cast<const BloomFilterFunctionData *>(func.BindInfo().get());
+				if (!bf_data || bf_data->n_vectors_to_check >= SELECTIVITY_VECTOR_PAUSE) {
+					throw SerializationException("snapshot scan bloom filter metadata is invalid");
+				}
+				ValidateSnapshotType(bf_data->key_type, depth + 1);
+			} else {
+				const auto *prf_data = dynamic_cast<const PrefixRangeFunctionData *>(func.BindInfo().get());
+				if (!prf_data || prf_data->n_vectors_to_check >= SELECTIVITY_VECTOR_PAUSE) {
+					throw SerializationException("snapshot scan prefix range filter metadata is invalid");
+				}
+				ValidateSnapshotType(prf_data->key_type, depth + 1);
 			}
 			return;
 		}

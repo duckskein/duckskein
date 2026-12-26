@@ -4,16 +4,43 @@
 #include "duckdb/common/serializer/deserializer.hpp"
 #include "duckdb/common/serializer/memory_stream.hpp"
 #include "duckdb/common/serializer/serializer.hpp"
+#include "duckdb/execution/operator/order/physical_top_n.hpp"
 #include "duckdb/execution/operator/scan/physical_table_scan.hpp"
 #include "duckdb/execution/physical_plan_codec.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/planner/filter/table_filter_functions.hpp"
 #include "duckskein/common/bytes_read_stream.hpp"
 #include "duckskein/planning/plan_operators.hpp"
 #include "duckskein/planning/snapshot_scan.hpp"
 
 namespace duckdb {
 namespace duckskein {
+
+namespace {
+
+void ValidateDecodedTopNDynamicFilters(const PhysicalOperator &op) {
+	if (op.type == PhysicalOperatorType::TOP_N) {
+		const auto &top_n = op.Cast<PhysicalTopN>();
+		if (top_n.dynamic_filter) {
+			// DeserializeSortOrders rejects empty order lists and null order expressions before this check runs.
+			D_ASSERT(!top_n.orders.empty() && top_n.orders[0].expression);
+			annotated_shared_lock<annotated_shared_mutex> guard(top_n.dynamic_filter->lock);
+			const auto &order_type = top_n.orders[0].expression->GetReturnType();
+			const auto &const_type = top_n.dynamic_filter->constant.type();
+			const bool type_matches = const_type == order_type || (const_type.id() == LogicalTypeId::VARCHAR &&
+			                                                       order_type.id() == LogicalTypeId::VARCHAR);
+			if (!type_matches) {
+				throw SerializationException("decoded TopN dynamic filter type does not match first order expression");
+			}
+		}
+	}
+	for (const auto &child : op.children) {
+		ValidateDecodedTopNDynamicFilters(child.get());
+	}
+}
+
+} // namespace
 
 void RuntimeFilter::Target::Serialize(Serializer &serializer) const {
 	serializer.WriteProperty(100, "stage", stage);
@@ -64,6 +91,7 @@ PhysicalOperator &DecodePlan(ClientContext &context, const string &bytes, Physic
 		if (stream.Remaining() != 0) {
 			throw SerializationException("unexpected bytes after the plan");
 		}
+		ValidateDecodedTopNDynamicFilters(root);
 		vector<reference<PhysicalTableScan>> scans;
 		CollectTableScans(root, scans);
 		for (auto &scan : scans) {
