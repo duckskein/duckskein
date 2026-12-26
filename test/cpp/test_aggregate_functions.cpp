@@ -1,5 +1,6 @@
 #include "test_cluster.hpp"
 
+#include <cmath>
 #include <map>
 
 using namespace duckdb;
@@ -95,9 +96,25 @@ private:
 			}
 			const auto type = result->GetTypes()[0].id();
 			if (type == LogicalTypeId::DOUBLE || type == LogicalTypeId::FLOAT) {
-				// The last digits depend on the order of the additions. Exact results such as 0.0005 must not be where
-				// the rounding changes.
-				call = "round(" + call + " + 0.00012345, 3)";
+				// The last digits depend on the order of the additions. Cap significant digits so large sums such as
+				// regr_sxx (~3.5e10) are not compared at 14+ significant digits, and offset by a non-half fraction of
+				// the rounding unit so exact half-way values do not flip.
+				int decimals = 3;
+				const auto &collection = result->Collection();
+				if (collection.Count() > 0) {
+					const auto sample = collection.GetValue(0, 0);
+					if (!sample.IsNull()) {
+						const double magnitude = std::fabs(sample.GetValue<double>());
+						if (std::isfinite(magnitude) && magnitude > 0.0) {
+							const int max_sig_digits = type == LogicalTypeId::FLOAT ? 5 : 9;
+							const int order = static_cast<int>(std::floor(std::log10(magnitude)));
+							decimals = MinValue(decimals, max_sig_digits - 1 - order);
+						}
+					}
+				}
+				const double offset = 0.12345 * std::pow(10.0, -decimals);
+				call = "round(" + call + " + " + StringUtil::Format("%.12g", offset) + ", " + std::to_string(decimals) +
+				       ")";
 			}
 			if (IsWithoutOrder(call)) {
 				without_order[function].push_back(call);
