@@ -847,6 +847,108 @@ TEST_CASE("Unordered scans use bounded-load Rendezvous hashing (DSK-SOURCE-006, 
 			REQUIRE(load <= (dup_total / 3.0) * 1.15 + 1e-6);
 		}
 	}
+
+	SECTION("Overflow fallback stays strictly invariant across Worker permutations under 1-ULP load ties") {
+		const vector<string> five_workers {"10.0.0.1:4000", "10.0.0.2:4000", "10.0.0.3:4000", "10.0.0.4:4000",
+		                                   "10.0.0.5:4000"};
+		// 8 files totaling 41,600,000 B across 5 Workers (share = 8,320,000, capacity = 9,568,000).
+		// When the 3 slices of lo_rg (5,333,332 B / 3) pair with pad_lo (2,666,668 B) and the 3 slices of hi_rg
+		// (5,333,333 B / 3) pair with pad_hi (2,666,667 B), Worker loads become 8,000,000 - 2^-30, 8,000,000 (x3),
+		// and 8,000,000 + 2^-30 before the final 1,600,000 B file overflows.
+		idx_t verified_1ulp_trials = 0;
+		for (idx_t trial = 0; trial < 256; trial++) {
+			const string prefix = "ulp_t" + std::to_string(trial) + "_";
+			const string pad_lo = prefix + "pad_lo.parquet";
+			const string pad_hi = prefix + "pad_hi.parquet";
+			const string lo_rg = prefix + "lo_rg.parquet";
+			const string hi_rg = prefix + "hi_rg.parquet";
+			row_groups = {{lo_rg, 3}, {hi_rg, 3}};
+			const vector<ScanFile> files {
+			    MakeScanFile(prefix + "big0.parquet", 8000000),
+			    MakeScanFile(prefix + "big1.parquet", 8000000),
+			    MakeScanFile(prefix + "big2.parquet", 8000000),
+			    MakeScanFile(pad_lo, 2666668),
+			    MakeScanFile(pad_hi, 2666667),
+			    MakeScanFile(lo_rg, 5333332),
+			    MakeScanFile(hi_rg, 5333333),
+			    MakeScanFile(prefix + "tail.parquet", 1600000),
+			};
+			const auto base_parts = run_split(files, five_workers);
+			VerifySplitCoverage(files, base_parts, row_groups);
+			const auto base_map = MapRowGroupsToEndpoints(base_parts, five_workers, row_groups);
+
+			const string lo_worker = base_map.at({pad_lo, 0});
+			const string hi_worker = base_map.at({pad_hi, 0});
+			const bool is_1ulp_case = lo_worker != hi_worker && base_map.at({lo_rg, 0}) == lo_worker &&
+			                          base_map.at({lo_rg, 1}) == lo_worker && base_map.at({lo_rg, 2}) == lo_worker &&
+			                          base_map.at({hi_rg, 0}) == hi_worker && base_map.at({hi_rg, 1}) == hi_worker &&
+			                          base_map.at({hi_rg, 2}) == hi_worker;
+			if (!is_1ulp_case) {
+				continue;
+			}
+			verified_1ulp_trials++;
+			vector<string> perm = five_workers;
+			while (std::next_permutation(perm.begin(), perm.end())) {
+				const auto perm_parts = run_split(files, perm);
+				INFO("trial=" << trial << " perm=" << StringUtil::Join(perm, ","));
+				REQUIRE(MapRowGroupsToEndpoints(perm_parts, perm, row_groups) == base_map);
+			}
+		}
+		REQUIRE(verified_1ulp_trials > 0);
+	}
+
+	SECTION("Row-group slicing handles NumericLimits<idx_t>::Maximum() without unsigned wraparound") {
+		const idx_t max_rgs = NumericLimits<idx_t>::Maximum();
+		const vector<ScanFile> huge_file {MakeScanFile("huge.parquet", 1000)};
+		const vector<string> two_workers {"w0", "w1"};
+		idx_t opens = 0;
+		const auto parts =
+		    SplitScanFiles(huge_file, two_workers, /*ordered=*/false, [&](const vector<OpenFileInfo> &cut_files) {
+			    opens += cut_files.size();
+			    return vector<idx_t>(cut_files.size(), max_rgs);
+		    });
+		REQUIRE(opens == 1);
+		REQUIRE(parts.size() == 2);
+		vector<pair<idx_t, idx_t>> ranges;
+		for (idx_t w = 0; w < parts.size(); w++) {
+			const auto entries = parts[w]->GetAllFiles();
+			REQUIRE_FALSE(entries.empty());
+			for (idx_t e = 0; e < entries.size(); e++) {
+				REQUIRE(entries[e].path == "huge.parquet");
+				REQUIRE(entries[e].row_groups.has_value());
+				const auto rg = *entries[e].row_groups;
+				REQUIRE(rg.start < rg.end);
+				if (e > 0) {
+					REQUIRE(entries[e - 1].row_groups->end < rg.start);
+				}
+				ranges.emplace_back(rg.start, rg.end);
+			}
+		}
+		std::sort(ranges.begin(), ranges.end());
+		REQUIRE_FALSE(ranges.empty());
+		REQUIRE(ranges.front().first == 0);
+		REQUIRE(ranges.back().second == max_rgs);
+		for (idx_t i = 1; i < ranges.size(); i++) {
+			REQUIRE(ranges[i - 1].second == ranges[i].first);
+		}
+
+		// Reversed Worker order preserves the exact per-endpoint slice assignment.
+		const vector<string> rev_workers {"w1", "w0"};
+		const auto rev_parts =
+		    SplitScanFiles(huge_file, rev_workers, /*ordered=*/false, [&](const vector<OpenFileInfo> &cut_files) {
+			    return vector<idx_t>(cut_files.size(), max_rgs);
+		    });
+		const auto extract_ranges = [](const shared_ptr<MultiFileList> &list) {
+			vector<pair<idx_t, idx_t>> out;
+			for (const auto &entry : list->GetAllFiles()) {
+				REQUIRE(entry.row_groups.has_value());
+				out.emplace_back(entry.row_groups->start, entry.row_groups->end);
+			}
+			return out;
+		};
+		REQUIRE(extract_ranges(rev_parts[0]) == extract_ranges(parts[1]));
+		REQUIRE(extract_ranges(rev_parts[1]) == extract_ranges(parts[0]));
+	}
 }
 
 TEST_CASE(

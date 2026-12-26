@@ -57,7 +57,7 @@ vector<idx_t> CountRowGroups(ClientContext &context, const PhysicalTableScan &sc
 // that would otherwise make the parts too uneven. Only those files are passed to `count_row_groups`, which has to open
 // them.
 vector<shared_ptr<MultiFileList>>
-SplitScanFiles(vector<ScanFile> files, const vector<string> &workers, bool ordered,
+SplitScanFiles(const vector<ScanFile> &files, const vector<string> &workers, bool ordered,
                const std::function<vector<idx_t>(const vector<OpenFileInfo> &)> &count_row_groups);
 
 // Returns the output columns of `scan` whose value is a single Hive partition constant per file.

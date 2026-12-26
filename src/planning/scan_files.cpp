@@ -112,28 +112,29 @@ BoundedLoadAssignment AssignBoundedLoad(const vector<ScanUnit> &units, idx_t fil
 
 	for (idx_t u = 0; u < units.size(); u++) {
 		const auto &unit = units[u];
-		idx_t best = DConstants::INVALID_INDEX;
+		idx_t chosen = DConstants::INVALID_INDEX;
 		uint64_t best_score = 0;
-		idx_t fallback = 0;
-		uint64_t fallback_score = 0;
 		for (idx_t w = 0; w < worker_count; w++) {
-			const uint64_t score = RendezvousScore(unit.hash, worker_hashes[w]);
 			if (result.worker_loads[w] + unit.bytes <= capacity + LOAD_EPSILON) {
-				if (best == DConstants::INVALID_INDEX || beats(score, w, best_score, best)) {
-					best = w;
+				const uint64_t score = RendezvousScore(unit.hash, worker_hashes[w]);
+				if (chosen == DConstants::INVALID_INDEX || beats(score, w, best_score, chosen)) {
+					chosen = w;
 					best_score = score;
 				}
 			}
-			if (w == 0 || result.worker_loads[w] + LOAD_EPSILON < result.worker_loads[fallback] ||
-			    (std::abs(result.worker_loads[w] - result.worker_loads[fallback]) <= LOAD_EPSILON &&
-			     beats(score, w, fallback_score, fallback))) {
-				fallback = w;
-				fallback_score = score;
-			}
 		}
-		idx_t chosen = best;
 		if (chosen == DConstants::INVALID_INDEX) {
-			chosen = fallback;
+			// Anchor ties to the exact minimum load so fallback selection is independent of Worker order.
+			const double min_load = *std::min_element(result.worker_loads.begin(), result.worker_loads.end());
+			for (idx_t w = 0; w < worker_count; w++) {
+				if (result.worker_loads[w] <= min_load + LOAD_EPSILON) {
+					const uint64_t score = RendezvousScore(unit.hash, worker_hashes[w]);
+					if (chosen == DConstants::INVALID_INDEX || beats(score, w, best_score, chosen)) {
+						chosen = w;
+						best_score = score;
+					}
+				}
+			}
 			result.overflowed = true;
 			result.overflowed_files[unit.orig_file_idx] = true;
 		}
@@ -169,10 +170,11 @@ vector<ScanUnit> BuildScanUnits(const vector<ScanFile> &files, const vector<doub
 		}
 		const idx_t stride = ChooseRowGroupStride(rgs, file_bytes[i], share);
 		const double rg_bytes = file_bytes[i] / static_cast<double>(rgs);
-		for (idx_t start = 0; start < rgs; start += stride) {
-			const idx_t end = MinValue<idx_t>(start + stride, rgs);
+		for (idx_t start = 0; start < rgs;) {
+			const idx_t end = (rgs - start > stride) ? (start + stride) : rgs;
 			const double slice_bytes = static_cast<double>(end - start) * rg_bytes;
 			units.push_back(ScanUnit {i, start, end, slice_bytes, HashScanUnit(files[i].file.path, start, end)});
+			start = end;
 		}
 	}
 	// Deterministic LPT order (largest first, path tie-break) makes assignment invariant to input file list order.
@@ -551,7 +553,7 @@ vector<idx_t> CountRowGroups(ClientContext &context, const PhysicalTableScan &sc
 }
 
 vector<shared_ptr<MultiFileList>>
-SplitScanFiles(vector<ScanFile> files, const vector<string> &workers, bool ordered,
+SplitScanFiles(const vector<ScanFile> &files, const vector<string> &workers, bool ordered,
                const std::function<vector<idx_t>(const vector<OpenFileInfo> &)> &count_row_groups) {
 	const idx_t worker_count = workers.size();
 	if (worker_count == 0) {
@@ -568,8 +570,8 @@ SplitScanFiles(vector<ScanFile> files, const vector<string> &workers, bool order
 	if (worker_count == 1) {
 		vector<OpenFileInfo> all;
 		all.reserve(files.size());
-		for (auto &file : files) {
-			all.push_back(std::move(file.file));
+		for (const auto &file : files) {
+			all.push_back(file.file);
 		}
 		return {make_shared_ptr<SimpleMultiFileList>(std::move(all))};
 	}
