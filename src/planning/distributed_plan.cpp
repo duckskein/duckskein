@@ -8,6 +8,7 @@
 #include "duckdb/common/serializer/memory_stream.hpp"
 #include "duckdb/common/serializer/serializer.hpp"
 #include "duckdb/common/unordered_map.hpp"
+#include "duckdb/common/unordered_set.hpp"
 #include "duckdb/execution/operator/aggregate/physical_hash_aggregate.hpp"
 #include "duckdb/execution/operator/aggregate/physical_limited_distinct.hpp"
 #include "duckdb/execution/operator/aggregate/physical_perfecthash_aggregate.hpp"
@@ -107,6 +108,8 @@ void ValidateFullReadColumnChildren(const ColumnIndex &node, const LogicalType &
 	if (depth > MAX_DYNAMIC_FILTER_DEPTH) {
 		throw SerializationException("decoded FULL_READ table scan column_id exceeds maximum nesting depth");
 	}
+	unordered_set<idx_t> seen_indices;
+	unordered_set<string> seen_fields;
 	for (const auto &child : node.GetChildIndexes()) {
 		if (child.IsPushdownExtract()) {
 			throw SerializationException("decoded FULL_READ table scan column_id cannot contain PUSHDOWN_EXTRACT");
@@ -119,10 +122,16 @@ void ValidateFullReadColumnChildren(const ColumnIndex &node, const LogicalType &
 			if (!child.HasPrimaryIndex() || child.GetPrimaryIndex() >= fields.size()) {
 				throw SerializationException("decoded FULL_READ STRUCT table scan column_id child is invalid");
 			}
+			if (!seen_indices.insert(child.GetPrimaryIndex()).second) {
+				throw SerializationException("decoded scan column index has duplicate child index");
+			}
 			ValidateFullReadColumnChildren(child, fields[child.GetPrimaryIndex()].second, depth + 1);
 		} else if (cur_type.id() == LogicalTypeId::VARIANT) {
 			if (child.HasPrimaryIndex()) {
 				throw SerializationException("decoded FULL_READ VARIANT table scan column_id child must be named");
+			}
+			if (!seen_fields.insert(child.GetFieldName()).second) {
+				throw SerializationException("decoded scan column index has duplicate field name");
 			}
 			ValidateFullReadColumnChildren(child, cur_type, depth + 1);
 		} else {
@@ -279,6 +288,9 @@ void ValidateJoinFilterPushdown(const PhysicalComparisonJoin &join,
 					throw SerializationException("decoded STORAGE_ONLY join filter pushdown column is invalid");
 				}
 			} else if (col.mode == JoinFilterPushdownMode::RECONSTRUCT_EXPRESSION) {
+				if (col.runtime_filter_casts.size() > MAX_DYNAMIC_FILTER_DEPTH) {
+					throw SerializationException("decoded join filter pushdown cast chain exceeds maximum depth");
+				}
 				LogicalType cur_type = col.storage_type;
 				for (const auto &cast : col.runtime_filter_casts) {
 					ValidateSnapshotType(cast.target_type);

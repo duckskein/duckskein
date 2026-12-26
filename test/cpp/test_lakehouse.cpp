@@ -13462,15 +13462,51 @@ TEST_CASE("DecodePlan validates canonical virtual columns, unfiltered scans, joi
 				PhysicalPlan restored(Allocator::Get(*con.context));
 				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
 			}
+			// Positive boundary control: 64 alternating {BIGINT, INTEGER} cast steps (== MAX_DYNAMIC_FILTER_DEPTH).
+			{
+				auto phys = plan_query(join_sql);
+				auto &join = find_join_in(phys->Root());
+				auto &casts = join.filter_pushdown->probe_info[0].columns[0].runtime_filter_casts;
+				casts.clear();
+				for (idx_t step = 0; step < 32; step++) {
+					casts.emplace_back(LogicalType::BIGINT, RuntimeFilterCastMode::DEFAULT_CAST);
+					casts.emplace_back(LogicalType::INTEGER, RuntimeFilterCastMode::DEFAULT_CAST);
+				}
+				REQUIRE(casts.size() == 64);
+				const auto encoded = EncodePlan(*con.context, phys->Root());
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_NOTHROW(DecodePlan(*con.context, encoded, restored));
+			}
+			// Negative: 66 alternating {BIGINT, INTEGER} cast steps (> MAX_DYNAMIC_FILTER_DEPTH) must be rejected.
+			{
+				auto phys = plan_query(join_sql);
+				auto &join = find_join_in(phys->Root());
+				auto &casts = join.filter_pushdown->probe_info[0].columns[0].runtime_filter_casts;
+				casts.clear();
+				for (idx_t step = 0; step < 33; step++) {
+					casts.emplace_back(LogicalType::BIGINT, RuntimeFilterCastMode::DEFAULT_CAST);
+					casts.emplace_back(LogicalType::INTEGER, RuntimeFilterCastMode::DEFAULT_CAST);
+				}
+				REQUIRE(casts.size() == 66);
+				const auto encoded = EncodePlan(*con.context, phys->Root());
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
 		});
 	}
 
 	SECTION("FULL_READ ColumnIndex::GetChildIndexes() is recursively validated on seq_scan, read_parquet, and "
 	        "snapshot_scan") {
+		const auto nested_dup_pq = dir.Path("nested_dup_check.parquet");
 		Run(con, "SET duckskein_execution = 'off'");
+		Run(con, "COPY (SELECT {'a': 1::INT, 'b': {'c': 2::INT, 'd': 'x'}} AS st, "
+		         "{'a': 1::INT, 'b': 'y'}::VARIANT AS v, [1::INT, 2::INT] AS ls, "
+		         "MAP {'k': 1::INT} AS mp) TO '" +
+		             nested_dup_pq + "' (FORMAT parquet)");
 		con.context->RunFunctionInTransaction([&]() {
-			// Positive controls: valid FULL_READ partial struct (nested + leaf with HasType set) on seq_scan and
-			// read_parquet, and valid FULL_READ VARIANT named child on read_parquet.
+			// Positive controls: valid FULL_READ partial struct (nested + leaf with HasType set, plus distinct
+			// multiple children) on seq_scan and read_parquet, and valid FULL_READ VARIANT named children on
+			// read_parquet.
 			{
 				auto phys = plan_query("SELECT st FROM local_full_t");
 				auto &scan = find_scan_in(phys->Root());
@@ -13478,6 +13514,14 @@ TEST_CASE("DecodePlan validates canonical virtual columns, unfiltered scans, joi
 				leaf.SetType(LogicalType::INTEGER);
 				ColumnIndex nested_b(1, {std::move(leaf)});
 				scan.column_ids = {ColumnIndex(3, {ColumnIndex(0), std::move(nested_b)})};
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_NOTHROW(DecodePlan(*con.context, encoded, restored));
+			}
+			{
+				auto phys = plan_query("SELECT st FROM local_full_t");
+				auto &scan = find_scan_in(phys->Root());
+				scan.column_ids = {ColumnIndex(3, {ColumnIndex(0), ColumnIndex(1)})};
 				const auto encoded = EncodePlan(*con.context, scan);
 				PhysicalPlan restored(Allocator::Get(*con.context));
 				REQUIRE_NOTHROW(DecodePlan(*con.context, encoded, restored));
@@ -13493,7 +13537,7 @@ TEST_CASE("DecodePlan validates canonical virtual columns, unfiltered scans, joi
 			{
 				auto phys = plan_query("SELECT v FROM read_parquet('" + var_pq_path + "')");
 				auto &scan = find_scan_in(phys->Root());
-				scan.column_ids = {ColumnIndex(1, {ColumnIndex("a", {ColumnIndex("nested")})})};
+				scan.column_ids = {ColumnIndex(1, {ColumnIndex("a", {ColumnIndex("nested")}), ColumnIndex("b")})};
 				const auto encoded = EncodePlan(*con.context, scan);
 				PhysicalPlan restored(Allocator::Get(*con.context));
 				REQUIRE_NOTHROW(DecodePlan(*con.context, encoded, restored));
@@ -13531,9 +13575,13 @@ TEST_CASE("DecodePlan validates canonical virtual columns, unfiltered scans, joi
 			test_seq_col_idx(ColumnIndex(1, {ColumnIndex(0)}));
 			// Child under virtual column `rowid`.
 			test_seq_col_idx(ColumnIndex(COLUMN_IDENTIFIER_ROW_ID, {ColumnIndex(0)}));
+			// Duplicate STRUCT child primary index (top-level and nested).
+			test_seq_col_idx(ColumnIndex(3, {ColumnIndex(0), ColumnIndex(0)}));
+			test_seq_col_idx(ColumnIndex(3, {ColumnIndex(1, {ColumnIndex(0), ColumnIndex(0)})}));
 
 			// Negative cases on read_parquet: OOB STRUCT child, named STRUCT child, numeric VARIANT child,
-			// excessive FULL_READ nesting depth on VARIANT, and child under virtual column.
+			// duplicate VARIANT named children (top-level and nested), excessive FULL_READ nesting depth on VARIANT,
+			// and child under virtual column.
 			{
 				auto phys = plan_query("SELECT st FROM read_parquet('" + pq_path + "')");
 				auto &scan = find_scan_in(phys->Root());
@@ -13546,6 +13594,22 @@ TEST_CASE("DecodePlan validates canonical virtual columns, unfiltered scans, joi
 				auto phys = plan_query("SELECT v FROM read_parquet('" + var_pq_path + "')");
 				auto &scan = find_scan_in(phys->Root());
 				scan.column_ids = {ColumnIndex(1, {ColumnIndex(0)})};
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+			{
+				auto phys = plan_query("SELECT v FROM read_parquet('" + var_pq_path + "')");
+				auto &scan = find_scan_in(phys->Root());
+				scan.column_ids = {ColumnIndex(1, {ColumnIndex("a"), ColumnIndex("a")})};
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+			{
+				auto phys = plan_query("SELECT v FROM read_parquet('" + var_pq_path + "')");
+				auto &scan = find_scan_in(phys->Root());
+				scan.column_ids = {ColumnIndex(1, {ColumnIndex("a", {ColumnIndex("x"), ColumnIndex("x")})})};
 				const auto encoded = EncodePlan(*con.context, scan);
 				PhysicalPlan restored(Allocator::Get(*con.context));
 				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
@@ -13596,6 +13660,88 @@ TEST_CASE("DecodePlan validates canonical virtual columns, unfiltered scans, joi
 				const auto encoded = EncodePlan(*con.context, scan);
 				PhysicalPlan restored(Allocator::Get(*con.context));
 				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+
+			// Positive & negative duplicate child checks on duckskein_snapshot_scan (STRUCT, VARIANT, LIST, MAP).
+			{
+				const LogicalType inner_st =
+				    LogicalType::STRUCT({{"c", LogicalType::INTEGER}, {"d", LogicalType::VARCHAR}});
+				const LogicalType outer_st = LogicalType::STRUCT({{"a", LogicalType::INTEGER}, {"b", inner_st}});
+				MultiFileColumnDefinition col_mp("mp", LogicalType::MAP(LogicalType::VARCHAR, LogicalType::INTEGER));
+				col_mp.children.emplace_back("key", LogicalType::VARCHAR);
+				col_mp.children.emplace_back("value", LogicalType::INTEGER);
+
+				auto spec = make_shared_ptr<LakehouseTableSpec>();
+				spec->files = {OpenFileInfo(nested_dup_pq)};
+				spec->mapping = MultiFileColumnMappingMode::BY_NAME;
+				spec->schema = {
+				    MultiFileColumnDefinition::CreateNested("st", outer_st),
+				    MultiFileColumnDefinition("v", LogicalType::VARIANT()),
+				    MultiFileColumnDefinition::CreateNested("ls", LogicalType::LIST(LogicalType::INTEGER)),
+				    std::move(col_mp),
+				};
+				RegisterLakehouseTable(cluster.Instance(0), "lake_dup_col_check", spec);
+				auto phys = plan_query("SELECT st, v, ls, mp FROM lake_dup_col_check()");
+				auto &scan = find_scan_in(phys->Root());
+				FrozenSnapshotScan frozen;
+				string obstacle;
+				REQUIRE(TryFreezeSnapshotScan(*con.context, scan, frozen, obstacle));
+				auto part_list = make_shared_ptr<SimpleMultiFileList>(vector<OpenFileInfo> {frozen.entries[0].file});
+				scan.function = frozen.function;
+				scan.bind_data = MakeSnapshotBindData(frozen, part_list);
+				scan.projection_ids.clear();
+				scan.table_filters.reset();
+
+				// Positive controls: distinct children on STRUCT, VARIANT, LIST, and MAP pass validation.
+				scan.column_ids = {
+				    ColumnIndex(0, {ColumnIndex(0), ColumnIndex(1)}),
+				    ColumnIndex(1, {ColumnIndex("a"), ColumnIndex("b")}),
+				};
+				REQUIRE_NOTHROW(ValidateDecodedSnapshotScan(*con.context, scan));
+				{
+					const auto encoded = EncodePlan(*con.context, scan);
+					PhysicalPlan restored(Allocator::Get(*con.context));
+					REQUIRE_NOTHROW(DecodePlan(*con.context, encoded, restored));
+				}
+				scan.column_ids = {
+				    ColumnIndex(2, {ColumnIndex(0)}),
+				    ColumnIndex(3, {ColumnIndex(0), ColumnIndex(1)}),
+				};
+				REQUIRE_NOTHROW(ValidateDecodedSnapshotScan(*con.context, scan));
+
+				// Negative: duplicate STRUCT child index (top-level and nested) rejected by ValidateDecodedSnapshotScan
+				// and DecodePlan.
+				for (auto bad_st : vector<ColumnIndex> {
+				         ColumnIndex(0, {ColumnIndex(0), ColumnIndex(0)}),
+				         ColumnIndex(0, {ColumnIndex(1, {ColumnIndex(0), ColumnIndex(0)})}),
+				     }) {
+					scan.column_ids = {std::move(bad_st)};
+					REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(*con.context, scan), SerializationException);
+					const auto encoded = EncodePlan(*con.context, scan);
+					PhysicalPlan restored(Allocator::Get(*con.context));
+					REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+				}
+
+				// Negative: duplicate VARIANT field name (top-level and nested) rejected by ValidateDecodedSnapshotScan
+				// and DecodePlan.
+				for (auto bad_v : vector<ColumnIndex> {
+				         ColumnIndex(1, {ColumnIndex("a"), ColumnIndex("a")}),
+				         ColumnIndex(1, {ColumnIndex("a", {ColumnIndex("x"), ColumnIndex("x")})}),
+				     }) {
+					scan.column_ids = {std::move(bad_v)};
+					REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(*con.context, scan), SerializationException);
+					const auto encoded = EncodePlan(*con.context, scan);
+					PhysicalPlan restored(Allocator::Get(*con.context));
+					REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+				}
+
+				// Negative: duplicate LIST and MAP child indices rejected by ValidateDecodedSnapshotScan.
+				scan.column_ids = {ColumnIndex(2, {ColumnIndex(0), ColumnIndex(0)})};
+				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(*con.context, scan), SerializationException);
+				scan.column_ids = {ColumnIndex(3, {ColumnIndex(0), ColumnIndex(0)})};
+				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(*con.context, scan), SerializationException);
+				scan.column_ids = {ColumnIndex(3, {ColumnIndex(1), ColumnIndex(1)})};
+				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(*con.context, scan), SerializationException);
 			}
 		});
 	}

@@ -24,6 +24,7 @@
 #include "duckdb/common/types/hugeint.hpp"
 #include "duckdb/common/types/interval.hpp"
 #include "duckdb/common/types/variant.hpp"
+#include "duckdb/common/unordered_set.hpp"
 #include "duckdb/execution/operator/scan/physical_table_scan.hpp"
 #include "duckdb/execution/physical_plan_codec.hpp"
 #include "duckdb/function/function_serialization.hpp"
@@ -916,9 +917,18 @@ void ValidateColumnIndexNode(const ColumnIndex &col_idx, const LogicalType &cur_
 	if (col_idx.GetChildIndexes().empty()) {
 		return;
 	}
+	unordered_set<idx_t> seen_indices;
+	unordered_set<string> seen_fields;
 	for (const auto &child : col_idx.GetChildIndexes()) {
 		if (child.IsPushdownExtract()) {
 			throw SerializationException("snapshot scan FULL_READ column_id cannot contain a PUSHDOWN_EXTRACT child");
+		}
+		if (child.HasPrimaryIndex()) {
+			if (!seen_indices.insert(child.GetPrimaryIndex()).second) {
+				throw SerializationException("snapshot scan column_id has duplicate child index");
+			}
+		} else if (!seen_fields.insert(child.GetFieldName()).second) {
+			throw SerializationException("snapshot scan column_id has duplicate field name");
 		}
 		switch (cur_type.id()) {
 		case LogicalTypeId::STRUCT:
