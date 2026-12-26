@@ -1,16 +1,24 @@
 #include "duckskein/planning/join_order.hpp"
 
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/optimizer/join_order/query_graph_manager.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_window_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/logical_operator_visitor.hpp"
+#include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_cteref.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_join.hpp"
 #include "duckdb/planner/operator/logical_materialized_cte.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
+#include "duckdb/planner/operator/logical_window.hpp"
 #include "duckskein/planning/plan_operators.hpp"
 #include "duckskein/planning/scan_files.hpp"
+#include "duckskein/planning/two_stage_aggregate.hpp"
+
+#include <algorithm>
+#include <array>
 
 namespace duckdb {
 namespace duckskein {
@@ -22,6 +30,16 @@ struct StatementInfo {
 	struct Column {
 		double bytes = 0;
 		idx_t uses = 0;
+		bool is_boolean = false;
+	};
+	// Partitioning required by a LogicalAggregate (GROUP BY) or LogicalWindow (PARTITION BY) above a subtree.
+	struct RequiredDistribution {
+		vector<ColumnBinding> bindings;
+		// Table indices belonging to the join block directly below this operator (empty if separated by a barrier).
+		unordered_set<TableIndex> direct_tables;
+		// True for LogicalWindow PARTITION BY and non-2-stage-splittable LogicalAggregate (full row repartition).
+		// False for 2-stage-splittable LogicalAggregate (tie-breaker only so selective join orders are not distorted).
+		bool full_repartition = false;
 	};
 	column_binding_map_t<Column> columns;
 	// Tables, and everything made of rows that only the Coordinator can read.
@@ -32,6 +50,10 @@ struct StatementInfo {
 	// If none of a dropped side's table indices exist in the current enumerator's relation_mapping, the kept table
 	// index represents that opaque composite SEMI/ANTI join and must not be credited as Hive-partitioned.
 	unordered_map<TableIndex, vector<vector<TableIndex>>> semi_join_partners;
+	// Passthrough column-ref aliases introduced by LogicalProjection operators (projected binding -> source binding).
+	column_binding_map_t<ColumnBinding> projection_aliases;
+	// Downstream GROUP BY / WINDOW PARTITION BY requirements collected across the statement.
+	vector<RequiredDistribution> required_distributions;
 };
 
 // Join keys that must have equal values in the result have the same bit.
@@ -122,6 +144,7 @@ public:
 				key_bits.emplace(column, bit);
 			}
 		}
+		CollectInterestingKeySets();
 	}
 
 	void InitLeafPlans() override {
@@ -187,9 +210,13 @@ public:
 				if (all_known && bits != 0) {
 					const auto &leaf = *result.candidates[0].node;
 					AddCandidate(result, leaf, Placement {false, bits}, Placement {}, Placement {});
+					if ((bits & ~boolean_bits) != 0) {
+						AddInterestingKeySet(bits);
+					}
 				}
 			}
 		}
+		AddPairwiseIntersections();
 	}
 
 	bool SolveJoinOrder() override {
@@ -201,7 +228,27 @@ public:
 			relations.insert(RelationIndex(i));
 		}
 		auto &all = query_graph_manager.set_manager.GetJoinRelation(relations);
-		Choose(all, FindCheapest(results.at(all)).placement);
+		const auto &all_result = results.at(all);
+		const auto candidate_cost = [&](const Candidate &candidate) {
+			double cost = candidate.node->cost;
+			if (root_required_keys != 0) {
+				const bool satisfied =
+				    !candidate.placement.on_coordinator && candidate.placement.hash_keys != 0 &&
+				    (candidate.placement.hash_keys & root_required_keys) == candidate.placement.hash_keys;
+				if (!satisfied) {
+					cost += root_full_repartition
+					            ? CostOfMoving(candidate.node->cardinality.GetDouble() * all_result.row_bytes) +
+					                  TWO_STAGE_AGGREGATE_TIE_BREAKER
+					            : TWO_STAGE_AGGREGATE_TIE_BREAKER;
+				}
+			}
+			return cost;
+		};
+		const auto &best = *std::min_element(all_result.candidates.begin(), all_result.candidates.end(),
+		                                     [&](const Candidate &left, const Candidate &right) {
+			                                     return candidate_cost(left) < candidate_cost(right);
+		                                     });
+		Choose(all, best.placement);
 		return true;
 	}
 
@@ -225,14 +272,125 @@ protected:
 		if (result.candidates.empty()) {
 			result.row_bytes = GetRowBytes(set);
 		}
-		for (const auto &left_input : left_result.candidates) {
+		const double left_rows = left_plan.cardinality.GetDouble();
+		const double right_rows = right_plan.cardinality.GetDouble();
+		const double left_bytes = left_rows * left_result.row_bytes;
+		const double right_bytes = right_rows * right_result.row_bytes;
+		const auto best_left = FindBestInputs(left_result);
+		const auto best_right = FindBestInputs(right_result);
+
+		const auto add = [&](const Candidate &left_input, const Candidate &right_input, double cost,
+		                     Placement placement) {
+			node->cost = left_input.node->cost + right_input.node->cost + cost;
+			AddCandidate(result, *node, placement, left_input.placement, right_input.placement);
+		};
+
+		// Coordinator placement depends only on whether each side is already on the Coordinator.
+		const auto alone = static_cast<double>(worker_count);
+		for (const auto left_input : {best_left.worker, best_left.coordinator}) {
+			if (!left_input) {
+				continue;
+			}
+			for (const auto right_input : {best_right.worker, best_right.coordinator}) {
+				if (!right_input) {
+					continue;
+				}
+				const double gathered_bytes = (left_input->placement.on_coordinator ? 0 : left_bytes) +
+				                              (right_input->placement.on_coordinator ? 0 : right_bytes);
+				add(*left_input, *right_input, alone * (join_cost + CostOfMoving(gathered_bytes)), Placement {true, 0});
+			}
+		}
+
+		// DuckDB may still swap the sides of an inner join, so that the Coordinator can send either of them.
+		if (CanReplicate(type, JoinSide::RIGHT)) {
+			for (const auto right_input : {best_right.worker, best_right.coordinator}) {
+				if (!right_input) {
+					continue;
+				}
+				const bool right_on_coord = right_input->placement.on_coordinator;
+				if (keys.found && !right_on_coord && right_bytes > max_broadcast_bytes) {
+					continue;
+				}
+				const double bytes = right_on_coord ? alone * right_bytes : right_bytes;
+				const double copy_cost = join_cost + CostOfCopying(right_rows, bytes, worker_count);
+				for (const auto &left_input : left_result.candidates) {
+					if (!left_input.placement.on_coordinator) {
+						add(left_input, *right_input, copy_cost, left_input.placement);
+					}
+				}
+			}
+		}
+		if (CanReplicate(type, JoinSide::LEFT)) {
+			for (const auto left_input : {best_left.worker, best_left.coordinator}) {
+				if (!left_input) {
+					continue;
+				}
+				const bool left_on_coord = left_input->placement.on_coordinator;
+				if (keys.found && !left_on_coord && left_bytes > max_broadcast_bytes) {
+					continue;
+				}
+				const double bytes = left_on_coord ? alone * left_bytes : left_bytes;
+				const double copy_cost = join_cost + CostOfCopying(left_rows, bytes, worker_count);
+				for (const auto &right_input : right_result.candidates) {
+					if (!right_input.placement.on_coordinator) {
+						add(*left_input, right_input, copy_cost, right_input.placement);
+					}
+				}
+			}
+		}
+
+		// Hash-partitioned options require both sides on Workers and at least one equality join key.
+		if (keys.found && best_left.worker && best_right.worker) {
+			// Repartitioning both sides is independent of input hash keys, so only the cheapest Worker pair can win.
+			const auto all_left = keys.All(JoinSide::LEFT);
+			const double move_both_cost = join_cost + CostOfMoving(left_bytes + right_bytes);
+			add(*best_left.worker, *best_right.worker, move_both_cost, Placement {false, all_left});
+			if (keys.bits.size() > 1 && all_left != 0) {
+				std::array<KeySet, MAX_INTERESTING_KEYSETS> emitted;
+				idx_t emitted_count = 0;
+				for (const auto target : interesting_keysets) {
+					const KeySet sub = target & all_left;
+					if (sub == 0 || sub == all_left || (sub & ~boolean_bits) == 0) {
+						continue;
+					}
+					if (std::find(emitted.begin(), emitted.begin() + emitted_count, sub) !=
+					    emitted.begin() + emitted_count) {
+						continue;
+					}
+					emitted[emitted_count++] = sub;
+					add(*best_left.worker, *best_right.worker, move_both_cost + SUBSET_TIE_BREAKER,
+					    Placement {false, sub});
+				}
+			}
+			// Keep a pre-partitioned right side (repartition left, or zero-shuffle if left already matches).
+			const double move_left_cost = join_cost + CostOfMoving(left_bytes);
 			for (const auto &right_input : right_result.candidates) {
-				const auto add = [&](double cost, Placement placement) {
-					node->cost = left_input.node->cost + right_input.node->cost + cost;
-					AddCandidate(result, *node, placement, left_input.placement, right_input.placement);
-				};
-				JoinInputs(type, keys, left_input, left_result.row_bytes, right_input, right_result.row_bytes,
-				           join_cost, add);
+				if (right_input.placement.on_coordinator) {
+					continue;
+				}
+				const auto partner = keys.GetPartner(JoinSide::RIGHT, right_input.placement.hash_keys);
+				if (!partner) {
+					continue;
+				}
+				const Placement target {false, partner};
+				const bool best_matches = best_left.worker->placement.hash_keys == partner;
+				add(*best_left.worker, right_input, best_matches ? join_cost : move_left_cost, target);
+				if (!best_matches) {
+					const auto match =
+					    std::find_if(left_result.candidates.begin(), left_result.candidates.end(),
+					                 [&](const Candidate &candidate) { return candidate.placement == target; });
+					if (match != left_result.candidates.end()) {
+						add(*match, right_input, join_cost, target);
+					}
+				}
+			}
+			// Keep a pre-partitioned left side and repartition the cheapest right Worker input.
+			const double move_right_cost = join_cost + CostOfMoving(right_bytes);
+			for (const auto &left_input : left_result.candidates) {
+				if (!left_input.placement.on_coordinator &&
+				    keys.GetPartner(JoinSide::LEFT, left_input.placement.hash_keys)) {
+					add(left_input, *best_right.worker, move_right_cost, left_input.placement);
+				}
 			}
 		}
 		plans[set] = make_uniq<DPJoinNode>(*FindCheapest(result).node);
@@ -280,48 +438,20 @@ private:
 		return bytes;
 	}
 
-	// Calls `add` with the cost and the placement of the result for every way to bring matching rows together. The cost
-	// of the join itself is the one of DuckDB, the number of rows that it returns.
-	template <class ADD>
-	void JoinInputs(JoinType type, const JoinKeys &keys, const Candidate &left, double left_row_bytes,
-	                const Candidate &right, double right_row_bytes, double join_cost, const ADD &add) const {
-		const double left_rows = left.node->cardinality.GetDouble();
-		const double right_rows = right.node->cardinality.GetDouble();
-		const double left_bytes = left_rows * left_row_bytes;
-		const double right_bytes = right_rows * right_row_bytes;
-		const bool left_on_coordinator = left.placement.on_coordinator;
-		const bool right_on_coordinator = right.placement.on_coordinator;
+	struct BestInputs {
+		optional_ptr<const Candidate> worker;
+		optional_ptr<const Candidate> coordinator;
+	};
 
-		// What the Coordinator does alone takes as long as if every Worker did it.
-		const auto alone = static_cast<double>(worker_count);
-		const double gathered_bytes = (left_on_coordinator ? 0 : left_bytes) + (right_on_coordinator ? 0 : right_bytes);
-		add(alone * (join_cost + CostOfMoving(gathered_bytes)), Placement {true, 0});
-
-		const bool can_partition = keys.found && !left_on_coordinator && !right_on_coordinator;
-		const auto may_copy = [&](double bytes) {
-			return !can_partition || bytes <= max_broadcast_bytes;
-		};
-		// DuckDB may still swap the sides of an inner join, so that the Coordinator can send either of them.
-		if (!left_on_coordinator && CanReplicate(type, JoinSide::RIGHT) && may_copy(right_bytes)) {
-			const double bytes = right_on_coordinator ? alone * right_bytes : right_bytes;
-			add(join_cost + CostOfCopying(right_rows, bytes, worker_count), left.placement);
+	static BestInputs FindBestInputs(const PartialResult &result) {
+		BestInputs best;
+		for (const auto &candidate : result.candidates) {
+			auto &slot = candidate.placement.on_coordinator ? best.coordinator : best.worker;
+			if (!slot || candidate.node->cost < slot->node->cost) {
+				slot = candidate;
+			}
 		}
-		if (!right_on_coordinator && CanReplicate(type, JoinSide::LEFT) && may_copy(left_bytes)) {
-			const double bytes = left_on_coordinator ? alone * left_bytes : left_bytes;
-			add(join_cost + CostOfCopying(left_rows, bytes, worker_count), right.placement);
-		}
-		if (!can_partition) {
-			return;
-		}
-		// The rows go to the Worker that the hash of their keys selects. A side that is there already can stay.
-		add(join_cost + CostOfMoving(left_bytes + right_bytes), Placement {false, keys.All(JoinSide::LEFT)});
-		if (const auto partner = keys.GetPartner(JoinSide::RIGHT, right.placement.hash_keys)) {
-			const auto moved_bytes = left.placement.hash_keys == partner ? 0 : left_bytes;
-			add(join_cost + CostOfMoving(moved_bytes), Placement {false, partner});
-		}
-		if (keys.GetPartner(JoinSide::LEFT, left.placement.hash_keys)) {
-			add(join_cost + CostOfMoving(right_bytes), left.placement);
-		}
+		return best;
 	}
 
 	static void AddCandidate(PartialResult &result, const DPJoinNode &node, Placement placement, Placement left,
@@ -406,6 +536,114 @@ private:
 		return bit;
 	}
 
+	bool TryNormalize(ColumnBinding binding, ColumnBinding &normalized) const {
+		for (idx_t hops = 0; hops < 64; hops++) {
+			if (query_graph_manager.relation_manager.TryNormalizeBinding(binding, normalized)) {
+				return true;
+			}
+			const auto it = statement.projection_aliases.find(binding);
+			if (it == statement.projection_aliases.end()) {
+				return false;
+			}
+			binding = it->second;
+		}
+		return false;
+	}
+
+	void AddInterestingKeySet(KeySet set) {
+		if (interesting_keysets.size() < MAX_INTERESTING_KEYSETS &&
+		    std::find(interesting_keysets.begin(), interesting_keysets.end(), set) == interesting_keysets.end()) {
+			interesting_keysets.push_back(set);
+		}
+	}
+
+	bool IsDirectConsumer(const StatementInfo::RequiredDistribution &req) const {
+		const auto &mapping = query_graph_manager.relation_manager.relation_mapping;
+		if (req.direct_tables.empty() || req.direct_tables.size() != mapping.size()) {
+			return false;
+		}
+		return std::all_of(mapping.begin(), mapping.end(), [&](const pair<const TableIndex, RelationIndex> &entry) {
+			return req.direct_tables.count(entry.first) > 0;
+		});
+	}
+
+	void CollectInterestingKeySets() {
+		reference_map_t<JoinRelationSet, unordered_map<idx_t, KeySet>> edge_keys;
+		for (const auto &pred_ref : query_graph_manager.GetPredicateModel().GetPredicates()) {
+			const auto &predicate = pred_ref.get();
+			if ((predicate.GetComparisonType() != ExpressionType::COMPARE_EQUAL &&
+			     predicate.GetComparisonType() != ExpressionType::COMPARE_NOT_DISTINCT_FROM) ||
+			    !predicate.HasValidJoinEndpoints() || !predicate.HasValidEqualityBindings()) {
+				continue;
+			}
+			const auto &left_binding = predicate.GetEqualityBinding(true);
+			const auto &right_binding = predicate.GetEqualityBinding(false);
+			const auto left_bit = GetKeyBit(left_binding);
+			const auto right_bit = GetKeyBit(right_binding);
+			auto &per_relation = edge_keys[predicate.GetSet()];
+			if (left_bit) {
+				per_relation[left_binding.table_index.index] |= left_bit;
+			}
+			if (right_bit) {
+				per_relation[right_binding.table_index.index] |= right_bit;
+			}
+		}
+		for (const auto &col_entry : statement.columns) {
+			if (!col_entry.second.is_boolean) {
+				continue;
+			}
+			ColumnBinding normalized;
+			if (TryNormalize(col_entry.first, normalized)) {
+				const auto bit_it = key_bits.find(normalized);
+				if (bit_it != key_bits.end()) {
+					boolean_bits |= bit_it->second;
+				}
+			}
+		}
+		for (const auto &edge : edge_keys) {
+			for (const auto &rel_entry : edge.second) {
+				if ((rel_entry.second & ~boolean_bits) != 0) {
+					AddInterestingKeySet(rel_entry.second);
+				}
+			}
+		}
+		for (const auto &req : statement.required_distributions) {
+			KeySet req_bits = 0;
+			bool all_normalized = !req.bindings.empty();
+			for (const auto &binding : req.bindings) {
+				ColumnBinding normalized;
+				if (!TryNormalize(binding, normalized)) {
+					all_normalized = false;
+					break;
+				}
+				const auto bit_it = key_bits.find(normalized);
+				if (bit_it != key_bits.end()) {
+					req_bits |= bit_it->second;
+				}
+			}
+			if (!all_normalized || req_bits == 0 || (req_bits & ~boolean_bits) == 0) {
+				continue;
+			}
+			AddInterestingKeySet(req_bits);
+			if (root_required_keys == 0 && IsDirectConsumer(req)) {
+				root_required_keys = req_bits;
+				root_full_repartition = req.full_repartition;
+			}
+		}
+	}
+
+	void AddPairwiseIntersections() {
+		const idx_t base_count = interesting_keysets.size();
+		for (idx_t i = 0; i < base_count && interesting_keysets.size() < MAX_INTERESTING_KEYSETS; i++) {
+			for (idx_t j = i + 1; j < base_count && interesting_keysets.size() < MAX_INTERESTING_KEYSETS; j++) {
+				const KeySet inter = interesting_keysets[i] & interesting_keysets[j];
+				if (inter != 0 && (inter & ~boolean_bits) != 0) {
+					AddInterestingKeySet(inter);
+				}
+			}
+		}
+	}
+
 	struct Column {
 		reference<JoinRelationSet> relation;
 		double bytes;
@@ -414,12 +652,22 @@ private:
 		vector<reference<JoinRelationSet>> predicates;
 	};
 
+	// Tiny epsilon so full join keys always win when no downstream operator benefits from a strict subset.
+	static constexpr double SUBSET_TIE_BREAKER = 1e-6;
+	// Small tie-breaker for 2-stage-splittable aggregates: outweighs SUBSET_TIE_BREAKER without distorting join costs.
+	static constexpr double TWO_STAGE_AGGREGATE_TIE_BREAKER = 1.0;
+	static constexpr idx_t MAX_INTERESTING_KEYSETS = 64;
+
 	const StatementInfo &statement;
 	const idx_t worker_count;
 	const double max_broadcast_bytes;
 	vector<Column> columns;
 	column_binding_map_t<KeySet> key_bits;
 	KeySet next_key_bit = 1;
+	KeySet boolean_bits = 0;
+	vector<KeySet> interesting_keysets;
+	KeySet root_required_keys = 0;
+	bool root_full_repartition = false;
 	reference_map_t<JoinRelationSet, PartialResult> results;
 };
 
@@ -442,7 +690,41 @@ private:
 		bool on_coordinator = false;
 		vector<vector<ColumnBinding>> partition_keys;
 		vector<TableIndex> tables;
+		// Table indices that RelationManager registers when this subtree acts as a join relation.
+		unordered_set<TableIndex> output_tables;
+		// Table indices of the reorderable join block directly below this operator (empty if behind a barrier).
+		unordered_set<TableIndex> direct_tables;
 	};
+
+	// Probes whether a LogicalAggregate supports 2-stage state splitting without letting user-catalog or non-rebindable
+	// aggregates abort logical join-order optimization; Fragmenter still owns Coordinator/local fallback.
+	static bool CanSplitAggregate(ClientContext &context, const LogicalAggregate &aggr) {
+		try {
+			TwoStageAggregate split;
+			return TrySplitAggregate(context, aggr.groups, aggr.expressions, {}, split);
+		} catch (const std::exception &ex) {
+			const ErrorData error(ex);
+			if (error.Type() == ExceptionType::INTERRUPT || error.Type() == ExceptionType::INTERNAL ||
+			    error.Type() == ExceptionType::FATAL || error.Type() == ExceptionType::OUT_OF_MEMORY) {
+				throw;
+			}
+			return false;
+		}
+	}
+
+	// Extracts direct BoundColumnRefExpression bindings if every expression is a column reference and not all BOOLEAN.
+	static vector<ColumnBinding> ExtractColumnBindings(const vector<unique_ptr<Expression>> &expressions) {
+		vector<ColumnBinding> bindings;
+		bool any_non_boolean = false;
+		for (const auto &expr : expressions) {
+			if (expr->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+				return {};
+			}
+			any_non_boolean |= expr->GetReturnType().id() != LogicalTypeId::BOOLEAN;
+			bindings.push_back(expr->Cast<BoundColumnRefExpression>().Binding());
+		}
+		return any_non_boolean ? bindings : vector<ColumnBinding>();
+	}
 
 	static vector<vector<ColumnBinding>> ProjectPartitionKeys(const LogicalProjection &proj,
 	                                                          const vector<vector<ColumnBinding>> &child_keys) {
@@ -493,6 +775,8 @@ private:
 			info.on_coordinator = body_info.on_coordinator || consumer_info.on_coordinator;
 			info.tables.insert(info.tables.end(), body_info.tables.begin(), body_info.tables.end());
 			info.tables.insert(info.tables.end(), consumer_info.tables.begin(), consumer_info.tables.end());
+			info.output_tables = consumer_info.output_tables;
+			info.direct_tables = consumer_info.direct_tables;
 		} else {
 			vector<SubtreeInfo> child_infos;
 			child_infos.reserve(op.children.size());
@@ -502,6 +786,11 @@ private:
 				info.tables.insert(info.tables.end(), child_infos.back().tables.begin(),
 				                   child_infos.back().tables.end());
 			}
+			const auto union_child_output_tables = [&]() {
+				for (const auto &child_info : child_infos) {
+					info.output_tables.insert(child_info.output_tables.begin(), child_info.output_tables.end());
+				}
+			};
 			switch (op.type) {
 			case LogicalOperatorType::LOGICAL_GET:
 				info.on_coordinator = !ReadsFiles(op);
@@ -515,23 +804,84 @@ private:
 					}
 					info.tables.push_back(get.table_index);
 				}
+				info.output_tables.insert(op.Cast<LogicalGet>().table_index);
 				break;
 			case LogicalOperatorType::LOGICAL_FILTER:
 			case LogicalOperatorType::LOGICAL_SECURE_VIEW:
 				if (!child_infos.empty()) {
 					info.partition_keys = std::move(child_infos[0].partition_keys);
+					info.output_tables = std::move(child_infos[0].output_tables);
+					info.direct_tables = std::move(child_infos[0].direct_tables);
 				}
 				break;
-			case LogicalOperatorType::LOGICAL_PROJECTION:
-				if (child_infos.size() == 1 && !child_infos[0].partition_keys.empty()) {
-					const auto &proj = op.Cast<LogicalProjection>();
-					info.partition_keys = ProjectPartitionKeys(proj, child_infos[0].partition_keys);
-					if (!info.partition_keys.empty()) {
-						statement.partition_keys.emplace(proj.table_index, info.partition_keys);
+			case LogicalOperatorType::LOGICAL_PROJECTION: {
+				const auto &proj = op.Cast<LogicalProjection>();
+				for (idx_t i = 0; i < proj.expressions.size(); i++) {
+					if (proj.expressions[i]->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+						statement.projection_aliases.emplace(
+						    ColumnBinding(proj.table_index, ProjectionIndex(i)),
+						    proj.expressions[i]->Cast<BoundColumnRefExpression>().Binding());
 					}
-					info.tables.push_back(proj.table_index);
+				}
+				if (child_infos.size() == 1) {
+					info.direct_tables = std::move(child_infos[0].direct_tables);
+					if (!child_infos[0].partition_keys.empty()) {
+						info.partition_keys = ProjectPartitionKeys(proj, child_infos[0].partition_keys);
+						if (!info.partition_keys.empty()) {
+							statement.partition_keys.emplace(proj.table_index, info.partition_keys);
+						}
+						info.tables.push_back(proj.table_index);
+					}
+				}
+				info.output_tables.insert(proj.table_index);
+				break;
+			}
+			case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
+				const auto &aggr = op.Cast<LogicalAggregate>();
+				const bool single_grouping_set =
+				    aggr.grouping_functions.empty() &&
+				    (aggr.grouping_sets.empty() ||
+				     (aggr.grouping_sets.size() == 1 && aggr.grouping_sets[0].size() == aggr.groups.size()));
+				if (single_grouping_set && !aggr.groups.empty() && child_infos.size() == 1) {
+					auto bindings = ExtractColumnBindings(aggr.groups);
+					if (!bindings.empty()) {
+						const bool full_repartition = !CanSplitAggregate(context, aggr);
+						statement.required_distributions.push_back(
+						    {std::move(bindings), child_infos[0].direct_tables, full_repartition});
+					}
+				}
+				for (const auto &index : op.GetTableIndex()) {
+					info.output_tables.insert(index);
 				}
 				break;
+			}
+			case LogicalOperatorType::LOGICAL_WINDOW: {
+				if (child_infos.size() == 1) {
+					bool recorded_direct = false;
+					for (const auto &expr : op.expressions) {
+						const auto &wexpr = expr->Cast<BoundWindowExpression>();
+						if (wexpr.Partitions().empty()) {
+							continue;
+						}
+						auto bindings = ExtractColumnBindings(wexpr.Partitions());
+						if (bindings.empty()) {
+							continue;
+						}
+						if (!recorded_direct) {
+							statement.required_distributions.push_back(
+							    {std::move(bindings), child_infos[0].direct_tables, /*full_repartition=*/true});
+							recorded_direct = true;
+						} else {
+							statement.required_distributions.push_back({std::move(bindings), {}, false});
+						}
+					}
+					info.output_tables = std::move(child_infos[0].output_tables);
+				}
+				for (const auto &index : op.GetTableIndex()) {
+					info.output_tables.insert(index);
+				}
+				break;
+			}
 			case LogicalOperatorType::LOGICAL_LIMIT:
 			case LogicalOperatorType::LOGICAL_SAMPLE:
 			case LogicalOperatorType::LOGICAL_TOP_N:
@@ -544,6 +894,7 @@ private:
 						statement.partition_keys.erase(table);
 					}
 				}
+				union_child_output_tables();
 				break;
 			case LogicalOperatorType::LOGICAL_ANY_JOIN:
 				// LogicalAnyJoin is always non-reorderable (lowering to BlockwiseNLJoin) and never preserves a direct
@@ -556,6 +907,11 @@ private:
 						}
 					}
 				}
+				union_child_output_tables();
+				break;
+			case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
+				union_child_output_tables();
+				info.direct_tables = info.output_tables;
 				break;
 			case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
 			case LogicalOperatorType::LOGICAL_DELIM_JOIN:
@@ -574,19 +930,40 @@ private:
 							}
 						}
 					}
+					union_child_output_tables();
+					for (const auto &index : op.GetTableIndex()) {
+						info.output_tables.insert(index);
+					}
+					const bool reorderable = op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+					                         (join_type == JoinType::INNER || join_type == JoinType::LEFT ||
+					                          join_type == JoinType::SEMI || join_type == JoinType::ANTI);
+					if (reorderable) {
+						info.direct_tables = info.output_tables;
+					}
 				}
 				break;
 			case LogicalOperatorType::LOGICAL_CTE_REF: {
 				const auto &ref = op.Cast<LogicalCTERef>();
 				const auto it = cte_on_coordinator.find(ref.cte_index);
 				info.on_coordinator = it == cte_on_coordinator.end() ? true : it->second;
+				info.output_tables.insert(ref.table_index);
 				break;
 			}
 			case LogicalOperatorType::LOGICAL_DELIM_GET:
 				info.on_coordinator = true;
+				for (const auto &index : op.GetTableIndex()) {
+					info.output_tables.insert(index);
+				}
 				break;
-			default:
+			default: {
+				const auto own = op.GetTableIndex();
+				if (!own.empty()) {
+					info.output_tables.insert(own.begin(), own.end());
+				} else {
+					union_child_output_tables();
+				}
 				break;
+			}
 			}
 		}
 		for (const auto &index : op.GetTableIndex()) {
@@ -603,6 +980,7 @@ private:
 				    auto &used = statement.columns[column.Binding()];
 				    used.bytes = EstimateValueBytes(column.GetReturnType());
 				    used.uses++;
+				    used.is_boolean |= column.GetReturnType().id() == LogicalTypeId::BOOLEAN;
 			    });
 		});
 		return info;
