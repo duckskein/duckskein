@@ -727,7 +727,9 @@ bool WorkerQuery::ExecuteStage(ClientContext &context, const StageTask &task) {
 			                                          BufferManager::GetBufferManager(db));
 		}
 		const idx_t rows_materialized = collection->Count();
-		materialized->Publish(std::move(collection));
+		if (!materialized->Publish(std::move(collection)) || IsStopping()) {
+			return false;
+		}
 		exchanges.GetLink(Coordinator())
 		    .Send(MessageType::STAGE_FINISHED,
 		          EncodeMessage(StageFinishedMessage {task.stage, {rows_materialized}, 0}));

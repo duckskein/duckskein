@@ -192,6 +192,7 @@ def test_builtin_duckskein_surface() -> None:
             "duckskein_queries",
             "duckskein_remove_worker",
             "duckskein_save_cluster",
+            "duckskein_snapshot_scan",
             "duckskein_start_worker",
             "duckskein_stop_worker",
             "duckskein_workers",

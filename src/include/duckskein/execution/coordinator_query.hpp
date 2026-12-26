@@ -243,7 +243,7 @@ public:
 	// Returns the running query of the statement, which has this plan.
 	shared_ptr<CoordinatorQuery> GetQuery(ClientContext &context, const shared_ptr<const DistributedPlan> &plan);
 	// Installs a one-shot result sink wrapper to observe root pipeline Combine() completion on streaming results.
-	void InstallResultCollector(ClientContext &context);
+	void InstallResultCollector(ClientContext &context, bool has_copy = false);
 	void SetResultBuffer(weak_ptr<BufferedData> buffer);
 	void SetCompletionCheck(weak_ptr<const CompletionCheck> check);
 	void OnRootPipelinesCombined(ClientContext &context);

@@ -1,5 +1,6 @@
 #include "duckskein/execution/coordinator_query.hpp"
 
+#include "duckdb/catalog/catalog.hpp"
 #include "duckdb/common/local_file_system.hpp"
 #include "duckdb/common/path.hpp"
 #include "duckdb/common/types/uuid.hpp"
@@ -1972,7 +1973,7 @@ shared_ptr<CoordinatorQuery> CoordinatorState::GetQuery(ClientContext &context,
 	return query;
 }
 
-void CoordinatorState::InstallResultCollector(ClientContext &context) {
+void CoordinatorState::InstallResultCollector(ClientContext &context, bool has_copy) {
 	auto &config = ClientConfig::GetConfig(context);
 	std::lock_guard<std::mutex> guard(lock);
 	if (result_collector_installed || config.get_result_collector) {
@@ -1980,10 +1981,20 @@ void CoordinatorState::InstallResultCollector(ClientContext &context) {
 	}
 	result_collector_installed = true;
 	weak_ptr<CoordinatorState> weak_self = context.registered_state->Get<CoordinatorState>(STATE_KEY);
-	config.get_result_collector = [weak_self](ClientContext &ctx,
-	                                          PreparedStatementData &data) -> unique_ptr<PhysicalOperator> {
+	config.get_result_collector = [weak_self, has_copy](ClientContext &ctx,
+	                                                    PreparedStatementData &data) -> unique_ptr<PhysicalOperator> {
 		if (auto self = weak_self.lock()) {
 			self->RestoreResultCollector(ctx);
+			if ((has_copy || data.statement_type == StatementType::COPY_STATEMENT) && data.properties.IsReadOnly()) {
+				// Binder::BindCopyTo leaves modified_databases empty because COPY writes files rather than catalog
+				// tables. Registering TEMP_CATALOG marks the statement non-read-only so ClientContext::AbortInternal
+				// invalidates an explicit transaction when a streaming COPY is closed without reaching EOF, while
+				// remaining permitted inside read-only and single-database transactions.
+				auto &temp_catalog = Catalog::GetCatalog(ctx, TEMP_CATALOG);
+				StatementProperties::ModificationInfo info;
+				info.identity = {temp_catalog.GetOid(), temp_catalog.GetCatalogVersion(ctx)};
+				data.properties.modified_databases.emplace(temp_catalog.GetName(), info);
+			}
 			self->BeginTrackedStatement(!data.properties.IsReadOnly());
 		}
 		return CreateDistributedResultSink(ctx, data);

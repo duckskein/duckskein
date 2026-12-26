@@ -13,16 +13,19 @@
 #include "duckdb/main/valid_checker.hpp"
 #include "duckdb/parallel/interrupt.hpp"
 #include "duckdb/parallel/thread_context.hpp"
+#include "duckdb/storage/buffer_manager.hpp"
 #include "duckskein/cluster/cluster_manager.hpp"
 #include "duckskein/common/error.hpp"
 #include "duckskein/common/metrics.hpp"
 #include "duckskein/exchange/chunk_codec.hpp"
 #include "duckskein/exchange/exchange_input.hpp"
 #include "duckskein/exchange/exchange_output.hpp"
+#include "duckskein/exchange/materialized_exchange.hpp"
 #include "duckskein/exchange/spool.hpp"
 #include "duckskein/execution/coordinator_query.hpp"
 #include "duckskein/execution/coordinator_stage.hpp"
 #include "duckskein/execution/query_messages.hpp"
+#include "duckskein/execution/window_exchange.hpp"
 #include "duckskein/network/tcp_transport.hpp"
 #include "duckskein/planning/distributed_plan.hpp"
 #include "duckskein_extension.hpp"
@@ -4100,9 +4103,9 @@ TEST_CASE("Streaming completion under CoordinatorStage and RANGE wait failure ac
 	}
 }
 
-TEST_CASE("Post-rebase interaction fixes: admission pre-check, streaming write cleanup/metrics, exchange accounting, "
-          "and cancelled stage completion (DSK-FAIL-014, DSK-IFACE-015, DSK-WRITE-021)",
-          "[ops][audit_fixes]") {
+TEST_CASE("Worker admission pre-checks, streaming write lifecycle, exchange accounting, and cancelled stage completion "
+          "(DSK-FAIL-014, DSK-IFACE-015, DSK-WRITE-021, DSK-EXCHANGE-004, DSK-EXCHANGE-020)",
+          "[ops]") {
 	auto register_s3_secret_type = [](DuckDB &db) {
 		SecretType secret_type;
 		secret_type.name = Identifier("s3");
@@ -4203,20 +4206,20 @@ TEST_CASE("Post-rebase interaction fixes: admission pre-check, streaming write c
 		return encoded;
 	};
 
-	SECTION("DEF-01: Invalidated Worker DB with mTLS remote spool and secret returns WORKER_UNAVAILABLE") {
+	SECTION("Invalidated Worker database with mTLS remote spool and secret returns WORKER_UNAVAILABLE") {
 		TestCertificates certs;
 		TestDirectory spool_backing;
 		OpsFixture fixture(3, certs.Node());
-		const string remote_prefix = "s3://audit-spool/";
+		const string remote_prefix = "s3://remote-spool/";
 		for (idx_t i = 0; i < 3; i++) {
 			register_s3_secret_type(fixture.cluster.Instance(i));
 			FileSystem::GetFileSystem(*fixture.cluster.Instance(i).instance)
 			    .RegisterSubSystem(make_uniq<MappedRemoteSpoolFS>(remote_prefix, spool_backing.Path()));
 		}
 		auto &coord = fixture.cluster.Coordinator();
-		Run(coord, "CREATE SECRET s3_spool (TYPE s3, SCOPE 's3://audit-spool/', KEY_ID 'k1', SECRET 's1')");
+		Run(coord, "CREATE SECRET s3_spool (TYPE s3, SCOPE 's3://remote-spool/', KEY_ID 'k1', SECRET 's1')");
 		Run(coord, "SET duckskein_execution = 'force'");
-		Run(coord, "SET duckskein_exchange_spool_uri = 's3://audit-spool/run'");
+		Run(coord, "SET duckskein_exchange_spool_uri = 's3://remote-spool/run'");
 		// Warm up availability cache so Worker 1 is selected for the upcoming distributed query.
 		REQUIRE(GetText(coord, "SELECT count(*) FROM fact") == "30000");
 
@@ -4236,7 +4239,7 @@ TEST_CASE("Post-rebase interaction fixes: admission pre-check, streaming write c
 		             Contains("false") && Contains("simulated fatal db error"));
 	}
 
-	SECTION("DEF-01: Full or duplicate Worker with remote spool and malformed secret rejects before WorkerQuery") {
+	SECTION("Full or duplicate Worker with remote spool and malformed secret rejects before WorkerQuery") {
 		TestCertificates certs;
 		TestCluster cluster(1, 2, certs.Node());
 		Connection worker_conn(cluster.Instance(0));
@@ -4252,7 +4255,7 @@ TEST_CASE("Post-rebase interaction fixes: admission pre-check, streaming write c
 		{
 			RawCoordinator full_client(w0_ep, certs.Node());
 			auto rejected_msg = RawCoordinator::StartMessage("rejected-over-limit", {w0_ep});
-			rejected_msg.spool_directory = "s3://audit-spool/q2";
+			rejected_msg.spool_directory = "s3://remote-spool/q2";
 			rejected_msg.serialized_secrets = {"not-a-valid-secret-payload"};
 			full_client.Send(MessageType::START_QUERY, RawCoordinator::Encode(rejected_msg));
 			REQUIRE_THAT(full_client.WaitForError(),
@@ -4264,7 +4267,7 @@ TEST_CASE("Post-rebase interaction fixes: admission pre-check, streaming write c
 		{
 			RawCoordinator dup_client(w0_ep, certs.Node());
 			auto dup_msg = RawCoordinator::StartMessage("hold-slot", {w0_ep});
-			dup_msg.spool_directory = "s3://audit-spool/q3";
+			dup_msg.spool_directory = "s3://remote-spool/q3";
 			dup_msg.serialized_secrets = {"not-a-valid-secret-payload"};
 			dup_client.Send(MessageType::START_QUERY, RawCoordinator::Encode(dup_msg));
 			REQUIRE_THAT(dup_client.WaitForError(), Contains("DUPLICATE_QUERY"));
@@ -4274,7 +4277,7 @@ TEST_CASE("Post-rebase interaction fixes: admission pre-check, streaming write c
 		REQUIRE(holder.WaitFor(MessageType::QUERY_STOPPED));
 	}
 
-	SECTION("DEF-02: Explicit-transaction abandoned streaming OVERWRITE COPY discards files and keeps old files") {
+	SECTION("Explicit-transaction abandoned streaming OVERWRITE COPY before fetch discards files and keeps old files") {
 		OpsFixture fixture(3);
 		TestDirectory out_dir;
 		auto &coord = fixture.cluster.Coordinator();
@@ -4318,7 +4321,166 @@ TEST_CASE("Post-rebase interaction fixes: admission pre-check, streaming write c
 		Run(client, "ROLLBACK");
 	}
 
-	SECTION("DEF-03: Autocommit abandoned streaming COPY, INSERT, and CTAS after first fetch record cancelled") {
+	SECTION("Explicit-transaction abandoned streaming OVERWRITE COPY after first fetch discards files and records "
+	        "cancelled") {
+		OpsFixture fixture(3);
+		TestDirectory out_dir;
+		auto &coord = fixture.cluster.Coordinator();
+
+		const auto target = out_dir.Path("tx_overwrite_after_fetch");
+		std::filesystem::create_directories(target);
+		const auto old_file = target + "/old.parquet";
+		Run(coord, "COPY (SELECT -1::BIGINT AS i) TO '" + old_file + "' (FORMAT parquet)");
+		REQUIRE(std::filesystem::exists(old_file));
+
+		Connection client(fixture.cluster.Instance(0));
+		Run(client, "SET duckskein_execution = 'force'");
+		Run(client, "BEGIN");
+		const auto before = ReadMetrics(coord);
+
+		ResultStream stream(client.Submit("COPY (SELECT i FROM fact) TO '" + target +
+		                                  "' (FORMAT parquet, PER_THREAD_OUTPUT, OVERWRITE)"));
+		auto chunk = stream.Fetch();
+		REQUIRE(chunk);
+		REQUIRE(chunk->size() == 1);
+		// Close without trailing EOF Fetch(): must discard new files, keep old.parquet, invalidate tx, and record
+		// cancelled rather than succeeded.
+		stream.Close();
+
+		const auto after = ReadMetrics(coord);
+		REQUIRE(after.at("coordinator_queries_started").value == before.at("coordinator_queries_started").value + 1);
+		REQUIRE(after.at("coordinator_queries_cancelled").value ==
+		        before.at("coordinator_queries_cancelled").value + 1);
+		REQUIRE(after.at("coordinator_queries_succeeded").value == before.at("coordinator_queries_succeeded").value);
+		REQUIRE(after.at("coordinator_queries_failed").value == before.at("coordinator_queries_failed").value);
+		REQUIRE(std::filesystem::exists(old_file));
+		REQUIRE(list_files(target) == vector<string> {"old.parquet"});
+		REQUIRE_THAT(GetError(client, "SELECT 1"), Contains("aborted"));
+		Run(client, "ROLLBACK");
+		REQUIRE(list_files(target) == vector<string> {"old.parquet"});
+
+		// Consuming explicit-tx streaming OVERWRITE COPY through EOF Fetch() commits and records succeeded.
+		Run(client, "BEGIN");
+		const auto before_ok = ReadMetrics(coord);
+		ResultStream ok_stream(client.Submit("COPY (SELECT i FROM fact) TO '" + target +
+		                                     "' (FORMAT parquet, PER_THREAD_OUTPUT, OVERWRITE)"));
+		idx_t count_rows = 0;
+		while (auto c = ok_stream.Fetch()) {
+			count_rows += c->size();
+		}
+		REQUIRE(count_rows == 1);
+		ok_stream.Close();
+		const auto after_ok = ReadMetrics(coord);
+		REQUIRE(after_ok.at("coordinator_queries_succeeded").value ==
+		        before_ok.at("coordinator_queries_succeeded").value + 1);
+		REQUIRE(after_ok.at("coordinator_queries_cancelled").value ==
+		        before_ok.at("coordinator_queries_cancelled").value);
+		REQUIRE_FALSE(std::filesystem::exists(old_file));
+		REQUIRE(!list_files(target).empty());
+		Run(client, "COMMIT");
+	}
+
+	SECTION("Explicit-transaction abandoned streaming RETURN_STATS COPY after first fetch discards files and records "
+	        "cancelled") {
+		OpsFixture fixture(3);
+		TestDirectory out_dir;
+		auto &coord = fixture.cluster.Coordinator();
+
+		Connection client(fixture.cluster.Instance(0));
+		Run(client, "SET duckskein_execution = 'force'");
+
+		// 1. Two EOF-fetched streaming RETURN_STATS COPYs inside BEGIN ... COMMIT succeed and preserve all files.
+		const auto committed_dir1 = out_dir.Path("tx_stats_ok_1");
+		const auto committed_dir2 = out_dir.Path("tx_stats_ok_2");
+		Run(client, "BEGIN");
+		const auto before_commit = ReadMetrics(coord);
+		for (const auto &dir : vector<string> {committed_dir1, committed_dir2}) {
+			ResultStream ok_stream(client.Submit("COPY (SELECT i FROM fact) TO '" + dir +
+			                                     "' (FORMAT parquet, PER_THREAD_OUTPUT, RETURN_STATS)"));
+			idx_t stats_rows = 0;
+			while (auto c = ok_stream.Fetch()) {
+				stats_rows += c->size();
+			}
+			REQUIRE(stats_rows > 0);
+			ok_stream.Close();
+		}
+		Run(client, "COMMIT");
+		const auto after_commit = ReadMetrics(coord);
+		REQUIRE(after_commit.at("coordinator_queries_succeeded").value ==
+		        before_commit.at("coordinator_queries_succeeded").value + 2);
+		REQUIRE(after_commit.at("coordinator_queries_cancelled").value ==
+		        before_commit.at("coordinator_queries_cancelled").value);
+		REQUIRE(!list_files(committed_dir1).empty());
+		REQUIRE(!list_files(committed_dir2).empty());
+
+		// 2. Abandoning a 1-chunk RETURN_STATS COPY via Fetch(); Close(); inside BEGIN discards uncommitted files,
+		// invalidates the transaction, and records coordinator_queries_cancelled (not succeeded).
+		const auto prior_dir = out_dir.Path("tx_stats_prior");
+		const auto abandoned_dir = out_dir.Path("tx_stats_abandoned");
+		Run(client, "BEGIN");
+		{
+			ResultStream prior_stream(client.Submit("COPY (SELECT i FROM fact) TO '" + prior_dir +
+			                                        "' (FORMAT parquet, PER_THREAD_OUTPUT, RETURN_STATS)"));
+			while (prior_stream.Fetch()) {
+			}
+			prior_stream.Close();
+			REQUIRE(!list_files(prior_dir).empty());
+		}
+		const auto before_abandon = ReadMetrics(coord);
+		{
+			ResultStream abandon_stream(client.Submit("COPY (SELECT i FROM fact) TO '" + abandoned_dir +
+			                                          "' (FORMAT parquet, PER_THREAD_OUTPUT, RETURN_STATS)"));
+			auto chunk = abandon_stream.Fetch();
+			REQUIRE(chunk);
+			REQUIRE(chunk->size() > 0);
+			abandon_stream.Close();
+		}
+		const auto after_abandon = ReadMetrics(coord);
+		REQUIRE(after_abandon.at("coordinator_queries_cancelled").value ==
+		        before_abandon.at("coordinator_queries_cancelled").value + 1);
+		REQUIRE(after_abandon.at("coordinator_queries_succeeded").value ==
+		        before_abandon.at("coordinator_queries_succeeded").value);
+		REQUIRE(after_abandon.at("coordinator_queries_failed").value ==
+		        before_abandon.at("coordinator_queries_failed").value);
+		REQUIRE(list_files(abandoned_dir).empty());
+		REQUIRE(list_files(prior_dir).empty());
+		REQUIRE_THAT(GetError(client, "SELECT 1"), Contains("aborted"));
+		Run(client, "ROLLBACK");
+
+		// 3. A failed COPY inside BEGIN records coordinator_queries_failed (not cancelled) and discards its files.
+		const auto fail_dir = out_dir.Path("tx_copy_fail");
+		Run(client, "BEGIN");
+		const auto before_fail = ReadMetrics(coord);
+		const auto copy_err = GetError(client, "COPY (SELECT ('bad' || i)::INTEGER AS x FROM fact) TO '" + fail_dir +
+		                                           "' (FORMAT parquet, PER_THREAD_OUTPUT, RETURN_STATS)");
+		REQUIRE_THAT(copy_err, Contains("Conversion Error"));
+		const auto after_fail = ReadMetrics(coord);
+		REQUIRE(after_fail.at("coordinator_queries_failed").value ==
+		        before_fail.at("coordinator_queries_failed").value + 1);
+		REQUIRE(after_fail.at("coordinator_queries_cancelled").value ==
+		        before_fail.at("coordinator_queries_cancelled").value);
+		REQUIRE(list_files(fail_dir).empty());
+		Run(client, "ROLLBACK");
+
+		// 4. Read-only SELECT stream inside BEGIN closed after popping its final row still succeeds and keeps tx valid.
+		Run(client, "BEGIN");
+		const auto before_ro = ReadMetrics(coord);
+		{
+			ResultStream ro_stream(client.Submit("SELECT count(*) FROM fact"));
+			auto chunk = ro_stream.Fetch();
+			REQUIRE(chunk);
+			REQUIRE(chunk->size() == 1);
+			ro_stream.Close();
+		}
+		const auto after_ro = ReadMetrics(coord);
+		REQUIRE(after_ro.at("coordinator_queries_succeeded").value ==
+		        before_ro.at("coordinator_queries_succeeded").value + 1);
+		REQUIRE(after_ro.at("coordinator_queries_cancelled").value ==
+		        before_ro.at("coordinator_queries_cancelled").value);
+		Run(client, "COMMIT");
+	}
+
+	SECTION("Autocommit abandoned streaming COPY, INSERT, and CTAS after first fetch record cancelled") {
 		OpsFixture fixture(3);
 		TestDirectory out_dir;
 		auto &coord = fixture.cluster.Coordinator();
@@ -4424,7 +4586,7 @@ TEST_CASE("Post-rebase interaction fixes: admission pre-check, streaming write c
 		}
 	}
 
-	SECTION("DEF-03: Explicit-transaction abandoned streaming INSERT after first fetch records cancelled") {
+	SECTION("Explicit-transaction abandoned streaming INSERT after first fetch records cancelled") {
 		OpsFixture fixture(3);
 		auto &coord = fixture.cluster.Coordinator();
 		Run(coord, "CREATE TABLE tx_dst(i BIGINT)");
@@ -4449,7 +4611,7 @@ TEST_CASE("Post-rebase interaction fixes: admission pre-check, streaming write c
 		REQUIRE(GetText(coord, "SELECT count(*) FROM tx_dst") == "0");
 	}
 
-	SECTION("DEF-04: ExchangeOutput Send and SendToAll count zero rows and bytes on closed Link") {
+	SECTION("ExchangeOutput Send and SendToAll count zero rows and bytes on closed Link") {
 		DuckDB db(nullptr);
 		db.LoadStaticExtension<DuckskeinExtension>();
 		Connection conn(db);
@@ -4523,7 +4685,7 @@ TEST_CASE("Post-rebase interaction fixes: admission pre-check, streaming write c
 		}
 	}
 
-	SECTION("DEF-05: Multi-frame >64 MiB split counts exact delivered rows when consumer closes between frames") {
+	SECTION("Multi-frame >64 MiB split counts exact delivered rows when consumer closes between frames") {
 		DuckDB db(nullptr);
 		db.LoadStaticExtension<DuckskeinExtension>();
 		Connection conn(db);
@@ -4630,7 +4792,7 @@ TEST_CASE("Post-rebase interaction fixes: admission pre-check, streaming write c
 		}
 	}
 
-	SECTION("DEF-06: Ordered GATHER stage parked on credit cancelled via STOP_QUERY does not complete") {
+	SECTION("Ordered GATHER stage parked on credit cancelled via STOP_QUERY does not complete") {
 		TestCluster cluster(1);
 		TestDirectory data_dir;
 		Connection worker_conn(cluster.Instance(0));
@@ -4698,7 +4860,7 @@ TEST_CASE("Post-rebase interaction fixes: admission pre-check, streaming write c
 		REQUIRE(after.at("worker_stages_failed").value == before.at("worker_stages_failed").value);
 	}
 
-	SECTION("DEF-06: RANGE stage parked on credit cancelled via STOP_QUERY does not complete") {
+	SECTION("RANGE stage parked on credit cancelled via STOP_QUERY does not complete") {
 		TestCluster cluster(1);
 		TestDirectory data_dir;
 		Connection worker_conn(cluster.Instance(0));
@@ -4763,5 +4925,121 @@ TEST_CASE("Post-rebase interaction fixes: admission pre-check, streaming write c
 		REQUIRE(after.at("worker_stages_started").value == before.at("worker_stages_started").value + 1);
 		REQUIRE(after.at("worker_stages_completed").value == before.at("worker_stages_completed").value);
 		REQUIRE(after.at("worker_stages_failed").value == before.at("worker_stages_failed").value);
+	}
+
+	SECTION("MATERIALIZED window-patch stage cancelled via STOP_QUERY during ApplyWindowPatch does not complete") {
+		TestCluster cluster(1);
+		TestDirectory data_dir;
+		Connection worker_conn(cluster.Instance(0));
+		const auto w0_ep = cluster.Endpoint(0);
+		constexpr idx_t ROW_COUNT = 2000000;
+		const auto parquet_path = data_dir.Path("window_patch_rows.parquet");
+		Run(worker_conn, "COPY (SELECT range::BIGINT AS i FROM range(" + std::to_string(ROW_COUNT) + ")) TO '" +
+		                     parquet_path + "' (FORMAT parquet)");
+
+		auto start = RawCoordinator::StartMessage("materialized-window-patch-stop", {w0_ep});
+		start.position = 0;
+		start.exchange_credit_bytes = 1024ULL * 1024ULL;
+		start.session = SessionSemanticsManifest::CaptureFromContext(*worker_conn.context);
+
+		Exchange patch_ex;
+		patch_ex.id = 0;
+		patch_ex.kind = ExchangeKind::MATERIALIZED;
+		patch_ex.types = {LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::BIGINT,
+		                  LogicalType::BIGINT};
+		patch_ex.producers = {0};
+		patch_ex.consumers = {0};
+		patch_ex.reader_counts = {1};
+		patch_ex.window_patch.enabled = true;
+		patch_ex.window_patch.input_column_count = 1;
+		patch_ex.window_patch.stage_types = patch_ex.types;
+		patch_ex.window_patch.ops = {{WindowPatchKind::ADD_PREFIX_ROWS, 1, 0, 0},
+		                             {WindowPatchKind::ADD_PREFIX_ROWS, 2, 0, 0},
+		                             {WindowPatchKind::ADD_PREFIX_ROWS, 3, 0, 0},
+		                             {WindowPatchKind::ADD_PREFIX_ROWS, 4, 0, 0}};
+		start.exchanges.push_back(std::move(patch_ex));
+		start.tasks.push_back(
+		    {0, encode_simple_plan(worker_conn, "SELECT i, i AS a, i AS b, i AS c, i AS d FROM read_parquet('" +
+		                                            parquet_path + "')")});
+
+		const auto before = ReadMetrics(worker_conn);
+		auto &bm = BufferManager::GetBufferManager(*cluster.Instance(0).instance);
+		RawCoordinator raw(w0_ep);
+		raw.Send(MessageType::START_QUERY, RawCoordinator::Encode(start));
+		REQUIRE(raw.WaitFor(MessageType::QUERY_READY));
+		raw.Send(MessageType::RUN_QUERY, "");
+		REQUIRE(raw.WaitFor(MessageType::WINDOW_SUMMARY));
+
+		// Wait until ApplyWindowPatch allocates its first BufferManager output block, guaranteeing ExecuteStage has
+		// exited the WINDOW_PATCH wait and is inside ApplyWindowPatch before STOP_QUERY arrives.
+		const idx_t mem_before = bm.GetUsedMemory();
+		WindowPatchData patch;
+		patch.total_rows = ROW_COUNT + 1;
+		patch.prefix_rows = 1;
+		raw.Send(MessageType::WINDOW_PATCH, RawCoordinator::Encode(WindowPatchMessage {0, std::move(patch)}));
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+		while (bm.GetUsedMemory() <= mem_before && std::chrono::steady_clock::now() < deadline) {
+			std::this_thread::yield();
+		}
+		REQUIRE(bm.GetUsedMemory() > mem_before);
+
+		raw.Send(MessageType::STOP_QUERY, RawCoordinator::Encode(StopQueryMessage()));
+		bool saw_stage_finished = false;
+		while (true) {
+			MessageType mtype;
+			idx_t payload_bytes = 0;
+			REQUIRE(raw.ReadFrame(mtype, payload_bytes));
+			if (mtype == MessageType::STAGE_FINISHED) {
+				saw_stage_finished = true;
+			}
+			if (mtype == MessageType::QUERY_STOPPED) {
+				break;
+			}
+		}
+		REQUIRE_FALSE(saw_stage_finished);
+
+		const auto after = ReadMetrics(worker_conn);
+		REQUIRE(after.at("worker_stages_started").value == before.at("worker_stages_started").value + 1);
+		REQUIRE(after.at("worker_stages_completed").value == before.at("worker_stages_completed").value);
+		REQUIRE(after.at("worker_stages_failed").value == before.at("worker_stages_failed").value);
+	}
+
+	SECTION("MaterializedExchange::Publish returns false after Fail and true normally or with zero readers") {
+		DuckDB db(nullptr);
+		Connection conn(db);
+		const auto make_collection = [&]() {
+			auto coll = make_uniq<ColumnDataCollection>(Allocator::DefaultAllocator(),
+			                                            vector<LogicalType> {LogicalType::BIGINT});
+			auto result = Run(conn, "SELECT range::BIGINT FROM range(10)");
+			while (auto chunk = result->Fetch()) {
+				coll->Append(*chunk);
+			}
+			return coll;
+		};
+
+		// Normal publish with expected_readers > 0 returns true and retains collection until readers close.
+		{
+			auto ex = make_shared_ptr<MaterializedExchange>(1);
+			REQUIRE(ex->Publish(make_collection()));
+			REQUIRE(ex->HasCollection());
+			auto reader = ex->OpenReader();
+			reader->Close();
+			REQUIRE_FALSE(ex->HasCollection());
+		}
+
+		// Publish with expected_readers == 0 returns true and drops collection immediately.
+		{
+			auto ex = make_shared_ptr<MaterializedExchange>(0);
+			REQUIRE(ex->Publish(make_collection()));
+			REQUIRE_FALSE(ex->HasCollection());
+		}
+
+		// Publish after Fail returns false and drops collection immediately (with readers > 0 and == 0).
+		for (const idx_t expected_readers : vector<idx_t> {1, 0}) {
+			auto ex = make_shared_ptr<MaterializedExchange>(expected_readers);
+			ex->Fail(ErrorData(InterruptException()));
+			REQUIRE_FALSE(ex->Publish(make_collection()));
+			REQUIRE_FALSE(ex->HasCollection());
+		}
 	}
 }
