@@ -514,6 +514,8 @@ TEST_CASE("Damaged messages about a query are errors (DSK-IR-009)", "[fuzz]") {
 			});
 			serializer.WriteProperty(110, "filters", vector<RuntimeFilter>());
 			serializer.WriteProperty(111, "new_directory", string());
+			serializer.WriteProperty(112, "serialized_secrets", vector<string>());
+			serializer.WriteProperty(113, "exchange_compression", true);
 			serializer.End();
 			auto payload = Allocator::DefaultAllocator().Allocate(stream.GetPosition());
 			memcpy(payload.get(), stream.GetData(), stream.GetPosition());
@@ -967,6 +969,7 @@ TEST_CASE("Damaged rows are errors or other rows (DSK-IR-009)", "[fuzz]") {
 		MemoryStream stream;
 		stream.Write<uint32_t>(7);
 		stream.Write<uint32_t>(1);
+		stream.Write<uint8_t>(ChunkCodec::CODEC_RAW);
 		BinarySerializer serializer(stream);
 		serializer.Begin();
 		serializer.WriteList(100, "columns", 1, [&](Serializer::List &list, idx_t) {
@@ -988,6 +991,7 @@ TEST_CASE("Damaged rows are errors or other rows (DSK-IR-009)", "[fuzz]") {
 		MemoryStream stream;
 		stream.Write<uint32_t>(7);
 		stream.Write<uint32_t>(1);
+		stream.Write<uint8_t>(ChunkCodec::CODEC_RAW);
 		BinarySerializer serializer(stream);
 		serializer.Begin();
 		serializer.WriteList(100, "columns", 1, [&](Serializer::List &list, idx_t) {
@@ -1003,6 +1007,116 @@ TEST_CASE("Damaged rows are errors or other rows (DSK-IR-009)", "[fuzz]") {
 		REQUIRE_THROWS_WITH(
 		    ChunkCodec::DecodeRows(stream.GetData(), stream.GetPosition(), {LogicalType::VARCHAR}, rows),
 		    Catch::Matchers::Contains("data size 4294967296 exceeds remaining stream bytes"));
+	}
+	// Targeted malformed LZ4 wire frames.
+	{
+		const auto require_malformed = [](const string &bytes, const vector<LogicalType> &col_types,
+		                                  Allocator &alloc = Allocator::DefaultAllocator()) {
+			DataChunk rows;
+			REQUIRE_THROWS_WITH(
+			    ChunkCodec::DecodeRows(const_data_ptr_cast(bytes.data()), bytes.size(), col_types, rows, alloc),
+			    Catch::Matchers::Contains("MALFORMED_ROWS"));
+		};
+		// Independent LZ4 block spec encoder for all-literal blocks (no match tokens).
+		const auto make_lz4_literal_block = [](const string &raw) {
+			string block;
+			if (raw.size() < 15) {
+				block.push_back(static_cast<char>(raw.size() << 4));
+			} else {
+				block.push_back(static_cast<char>(0xF0));
+				idx_t rem = raw.size() - 15;
+				while (rem >= 255) {
+					block.push_back(static_cast<char>(0xFF));
+					rem -= 255;
+				}
+				block.push_back(static_cast<char>(rem));
+			}
+			block += raw;
+			return block;
+		};
+		const auto make_header = [](uint32_t exchange, uint32_t row_count) {
+			string out(ChunkCodec::HEADER_BYTES, '\0');
+			Store<uint32_t>(exchange, data_ptr_cast(&out[0]));
+			Store<uint32_t>(row_count, data_ptr_cast(&out[sizeof(uint32_t)]));
+			return out;
+		};
+		const auto make_lz4_frame = [&](uint32_t exchange, uint32_t row_count, uint32_t uncompressed_size,
+		                                const string &lz4_payload) {
+			string out = make_header(exchange, row_count);
+			out.push_back(static_cast<char>(ChunkCodec::CODEC_LZ4));
+			const idx_t off = out.size();
+			out.resize(off + sizeof(uint32_t));
+			Store<uint32_t>(uncompressed_size, data_ptr_cast(&out[off]));
+			out += lz4_payload;
+			return out;
+		};
+
+		const vector<LogicalType> one_int {LogicalType::INTEGER};
+		// 1. Header-only (missing codec byte).
+		require_malformed(make_header(7, 1), one_int);
+
+		// 2. Unknown codec tags.
+		for (const uint8_t bad_codec : {uint8_t(2), uint8_t(255)}) {
+			string frame = make_header(7, 1);
+			frame.push_back(static_cast<char>(bad_codec));
+			frame += "payload";
+			require_malformed(frame, one_int);
+		}
+
+		// 3. LZ4 truncated header (missing uncompressed_size or compressed bytes).
+		for (idx_t extra = 0; extra <= sizeof(uint32_t); extra++) {
+			string frame = make_header(7, 1);
+			frame.push_back(static_cast<char>(ChunkCodec::CODEC_LZ4));
+			frame.append(extra, '\x01');
+			require_malformed(frame, one_int);
+		}
+
+		// 4. LZ4 uncompressed_size == 0.
+		require_malformed(make_lz4_frame(7, 1, 0, make_lz4_literal_block("x")), one_int);
+
+		// 5. LZ4 OOM bombs (0xFFFFFFFF and MAX_UNCOMPRESSED_CHUNK_BYTES + 1) rejected with ZERO allocation.
+		struct CountingData : public PrivateAllocatorData {
+			idx_t allocations = 0;
+		};
+		auto priv = make_uniq<CountingData>();
+		auto *counting = priv.get();
+		Allocator no_alloc(
+		    [](PrivateAllocatorData *p, idx_t size) -> data_ptr_t {
+			    static_cast<CountingData *>(p)->allocations++;
+			    return Allocator::DefaultAllocate(p, size);
+		    },
+		    Allocator::DefaultFree, Allocator::DefaultReallocate, std::move(priv));
+		for (const uint32_t bomb_size :
+		     {uint32_t(0xFFFFFFFFU), static_cast<uint32_t>(ChunkCodec::MAX_UNCOMPRESSED_CHUNK_BYTES + 1)}) {
+			require_malformed(make_lz4_frame(7, 1, bomb_size, make_lz4_literal_block("x")), one_int, no_alloc);
+			REQUIRE(counting->allocations == 0);
+		}
+
+		// 6. LZ4 corrupted payload / bit-flips / truncated LZ4 stream.
+		const auto valid_chunk = Run(connection, "SELECT i::INTEGER, repeat('z', 40) FROM range(200) t(i)")->Fetch();
+		const auto valid_lz4 = ChunkCodec::Encode(7, *valid_chunk, /*compressed=*/true, Allocator::DefaultAllocator());
+		REQUIRE(valid_lz4.size() == 1);
+		REQUIRE(valid_lz4[0]->GetData()[ChunkCodec::HEADER_BYTES] == ChunkCodec::CODEC_LZ4);
+		const string valid_lz4_str = ToString(*valid_lz4[0]);
+		// Truncated LZ4 stream.
+		require_malformed(valid_lz4_str.substr(0, valid_lz4_str.size() - 5), valid_chunk->GetTypes());
+		// Invalid match offset / garbage payload.
+		require_malformed(make_lz4_frame(7, 1, 64, string("\xFF\xFF\xFF\xFF\x00\x00", 6)), one_int);
+
+		// 7. LZ4 uncompressed_size mismatch (header claims larger/smaller than actual decompressed output).
+		const auto small_chunk = Run(connection, "SELECT 42::INTEGER")->Fetch();
+		const auto raw_small = ChunkCodec::Encode(7, *small_chunk, /*compressed=*/false, Allocator::DefaultAllocator());
+		const string raw_payload(const_char_ptr_cast(raw_small[0]->GetData() + ChunkCodec::HEADER_BYTES + 1),
+		                         raw_small[0]->GetPosition() - ChunkCodec::HEADER_BYTES - 1);
+		const string lit_block = make_lz4_literal_block(raw_payload);
+		require_malformed(make_lz4_frame(7, 1, NumericCast<uint32_t>(raw_payload.size() + 10), lit_block), one_int);
+		require_malformed(make_lz4_frame(7, 1, NumericCast<uint32_t>(raw_payload.size() - 1), lit_block), one_int);
+
+		// 8. LZ4 trailing garbage after valid serialized vectors inside decompressed buffer.
+		const string with_trailing = raw_payload + "TRAILING";
+		require_malformed(
+		    make_lz4_frame(7, 1, NumericCast<uint32_t>(with_trailing.size()), make_lz4_literal_block(with_trailing)),
+		    one_int);
 	}
 	{
 		// Claim a 4 GiB string length in a tiny HelloReply message.

@@ -11,6 +11,7 @@ query II
 SELECT name, value FROM duckdb_settings() WHERE name LIKE 'duckskein_%' ORDER BY name;
 ----
 duckskein_cluster	(empty)
+duckskein_exchange_compression	auto
 duckskein_exchange_credit_bytes	67108864
 duckskein_exchange_spool_uri	(empty)
 duckskein_execution	on
@@ -65,6 +66,32 @@ statement error
 SET duckskein_exchange_credit_bytes = 1024;
 ----
 duckskein_exchange_credit_bytes must be between 1 MiB and 1 GiB
+
+statement error
+SET duckskein_exchange_compression = 'lz4';
+----
+duckskein_exchange_compression must be 'auto' or 'none'
+
+statement error
+SET duckskein_exchange_compression = NULL;
+----
+duckskein_exchange_compression must be 'auto' or 'none'
+
+statement ok
+SET duckskein_exchange_compression = 'NONE';
+
+query I
+SELECT current_setting('duckskein_exchange_compression');
+----
+none
+
+statement ok
+SET duckskein_exchange_compression = 'AUTO';
+
+query I
+SELECT current_setting('duckskein_exchange_compression');
+----
+auto
 
 statement error
 SET SESSION duckskein_insecure_plaintext = true;

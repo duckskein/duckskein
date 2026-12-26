@@ -5474,8 +5474,10 @@ TEST_CASE("Remote COPY secret scoping, path traversal containment, and lifecycle
 		start.workers = {endpoint};
 		start.session = SessionSemanticsManifest::CaptureFromContext(*worker_con.context);
 		// Tiny credit window: Chunk 1 (2048 rows) sends, Chunk 2 (52 rows) blocks waiting for credit before
-		// EXCHANGE_END.
+		// EXCHANGE_END. Disable adaptive LZ4 so Chunk 1's repetitive partition stats exceed the 1 MiB credit window
+		// on the wire.
 		start.exchange_credit_bytes = 1;
+		start.exchange_compression = false;
 		StageTask task;
 		task.stage = 0;
 		task.plan = stage_plan;
@@ -5503,17 +5505,20 @@ TEST_CASE("Remote COPY secret scoping, path traversal containment, and lifecycle
 			}
 			REQUIRE(got_ready);
 			stream->WriteFrame(static_cast<uint16_t>(MessageType::RUN_QUERY), nullptr, 0, Link::DEFAULT_TIMEOUT_MS);
-			bool got_first_chunk = false;
+			idx_t rows_bytes = 0;
 			while (stream->ReadFrame(alloc, frame, Link::DEFAULT_TIMEOUT_MS)) {
 				const auto mtype = static_cast<MessageType>(frame.type);
 				if (mtype == MessageType::EXCHANGE_ROWS) {
-					got_first_chunk = true;
-					break;
+					rows_bytes += frame.payload.GetSize();
+					if (rows_bytes >= 1024ULL * 1024ULL) {
+						break;
+					}
+					continue;
 				}
 				REQUIRE(mtype != MessageType::EXCHANGE_END);
 				REQUIRE(mtype != MessageType::QUERY_FAILED);
 			}
-			REQUIRE(got_first_chunk);
+			REQUIRE(rows_bytes >= 1024ULL * 1024ULL);
 			// Disconnect abruptly BEFORE sending credit or receiving EXCHANGE_END.
 		}
 		// Stopping the worker joins the WorkerQuery thread so DiscardFiles() has completed.
@@ -6373,6 +6378,9 @@ TEST_CASE("SnapshotScan wire types, column indexes, filters, defaults, paths, an
 		start.workers = {endpoint};
 		start.session = SessionSemanticsManifest::CaptureFromContext(*worker_con.context);
 		start.exchange_credit_bytes = 1;
+		// Disable adaptive LZ4 so stage 1 Chunk 1's repetitive partition stats exceed the 1 MiB credit window on the
+		// wire and block stage 1 before EXCHANGE_END.
+		start.exchange_compression = false;
 		start.tasks.push_back(StageTask {0, plan0});
 		start.tasks.push_back(StageTask {1, plan1});
 		for (uint32_t stage_id = 0; stage_id < 2; stage_id++) {
@@ -6401,12 +6409,13 @@ TEST_CASE("SnapshotScan wire types, column indexes, filters, defaults, paths, an
 			REQUIRE(got_ready);
 			stream->WriteFrame(static_cast<uint16_t>(MessageType::RUN_QUERY), nullptr, 0, Link::DEFAULT_TIMEOUT_MS);
 			bool got_stage0_end = false;
-			bool got_stage1_rows = false;
+			idx_t stage1_rows_bytes = 0;
 			while (stream->ReadFrame(alloc, frame, Link::DEFAULT_TIMEOUT_MS)) {
 				const auto mtype = static_cast<MessageType>(frame.type);
 				if (mtype == MessageType::EXCHANGE_END && frame.payload.GetSize() >= sizeof(uint32_t)) {
 					uint32_t ex_id = 0;
 					memcpy(&ex_id, frame.payload.get(), sizeof(uint32_t));
+					REQUIRE(ex_id != 1);
 					if (ex_id == 0) {
 						got_stage0_end = true;
 					}
@@ -6414,16 +6423,16 @@ TEST_CASE("SnapshotScan wire types, column indexes, filters, defaults, paths, an
 					uint32_t ex_id = 0;
 					memcpy(&ex_id, frame.payload.get(), sizeof(uint32_t));
 					if (ex_id == 1) {
-						got_stage1_rows = true;
+						stage1_rows_bytes += frame.payload.GetSize();
 					}
 				}
 				REQUIRE(mtype != MessageType::QUERY_FAILED);
-				if (got_stage0_end && got_stage1_rows) {
+				if (got_stage0_end && stage1_rows_bytes >= 1024ULL * 1024ULL) {
 					break;
 				}
 			}
 			REQUIRE(got_stage0_end);
-			REQUIRE(got_stage1_rows);
+			REQUIRE(stage1_rows_bytes >= 1024ULL * 1024ULL);
 			// Disconnect abruptly after stage 0 finished EXCHANGE_END while stage 1 is still blocked before
 			// EXCHANGE_END.
 		}
@@ -7374,6 +7383,8 @@ TEST_CASE("SnapshotScan column-index schema checks, constant values, default cat
 		start.workers = {endpoint};
 		start.session = SessionSemanticsManifest::CaptureFromContext(*worker_con.context);
 		start.exchange_credit_bytes = 64ULL * 1024ULL * 1024ULL;
+		// Disable adaptive LZ4 so Stage 0's repetitive ~33.6 MiB flood strings saturate the Coordinator TCP buffer.
+		start.exchange_compression = false;
 		start.tasks.push_back(StageTask {0, flood_plan});
 		start.tasks.push_back(StageTask {1, copy_plan});
 		start.tasks.push_back(StageTask {2, latch_plan});
@@ -8211,6 +8222,8 @@ TEST_CASE("SnapshotScan default overloads, nested FULL_READ casts, schema evolut
 		start.workers = {endpoint};
 		start.session = SessionSemanticsManifest::CaptureFromContext(*worker_con.context);
 		start.exchange_credit_bytes = 64ULL * 1024ULL * 1024ULL;
+		// Disable adaptive LZ4 so Stage 1's repetitive ~12 MB flood strings saturate the Coordinator TCP buffer.
+		start.exchange_compression = false;
 		start.tasks.push_back(StageTask {0, copy_plan});
 		start.tasks.push_back(StageTask {1, flood_plan});
 		start.tasks.push_back(StageTask {2, latch_plan});

@@ -28,6 +28,8 @@ struct QuerySettings {
 	idx_t exchange_credit_bytes = 0;
 	// A directory on storage that all nodes share. If it is set, Workers exchange rows through files there.
 	string exchange_spool_uri;
+	// Whether rows exchanged between nodes use vector-encoding-preserving adaptive LZ4 compression.
+	bool exchange_compression = true;
 
 	static QuerySettings Read(const ClientContext &context);
 };

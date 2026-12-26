@@ -216,6 +216,9 @@ TEST_CASE("Other distributed operators give the results of a local run (DSK-DIFF
 	            ", filename = true, file_row_number = true)",
 	    },
 	    /*ordered=*/true);
+	// Disable compression so the repetitive 1000x string payload exceeds the 1 MiB credit window on the wire.
+	Run(fixture.cluster.Coordinator(), "SET duckskein_exchange_compression = 'none'");
+	fixture.CompareAll({"SELECT i, repeat(s, 1000) FROM fact"}, /*ordered=*/true);
 }
 
 TEST_CASE("Workers restore functions as they were bound (DSK-DIFF-003)", "[queries]") {
@@ -287,9 +290,14 @@ TEST_CASE("Workers join files with the tables of the Coordinator (DSK-OPT-025)",
 	}
 	SECTION("More rows than the Workers give credit for at once") {
 		Run(connection, "SET duckskein_exchange_credit_bytes = 1048576");
+		// Disable compression so repetitive wide payloads exceed the 1 MiB credit window on the wire.
+		Run(connection, "SET duckskein_exchange_compression = 'none'");
 		Run(connection, "CREATE TABLE wide AS SELECT i AS k, repeat('x', 3000) || i AS pad FROM range(2000) r(i)");
-		fixture.CompareAll({"SELECT count(*), max(pad) FROM (SELECT f.i FROM fact f, fact g WHERE f.a = g.a) "
-		                    "JOIN wide ON i = k"});
+		const string sql =
+		    "SELECT count(*), max(pad) FROM (SELECT f.i FROM fact f, fact g WHERE f.a = g.a) JOIN wide ON i = k";
+		fixture.CompareAll({sql});
+		Run(connection, "SET duckskein_exchange_compression = 'auto'");
+		fixture.CompareAll({sql});
 	}
 	SECTION("A union whose inputs the Workers read one after the other") {
 		// With few threads and large inputs, DuckDB does not even build the hash tables of the second input before the
@@ -374,6 +382,8 @@ TEST_CASE("Queries end although a Worker needs no rows of one of its inputs (DSK
 	tables.Create("c", 20000, "7::BIGINT AS k, i AS n, repeat('c', 100) || i AS s");
 	auto &coordinator = tables.Cluster().Coordinator();
 	Run(coordinator, "SET duckskein_exchange_credit_bytes = 1048576");
+	// Disable compression so repetitive padding strings exceed the 1 MiB credit window on every remote pair.
+	Run(coordinator, "SET duckskein_exchange_compression = 'none'");
 	// The last condition only makes `c` too wide for copies.
 	const string inner =
 	    "(SELECT a.k, a.s FROM a JOIN c ON a.k = c.k AND a.n = c.n % 1000 AND length(a.s) <> length(c.s)) j USING (k)";
@@ -385,6 +395,8 @@ TEST_CASE("Queries end although a Worker needs no rows of one of its inputs (DSK
 		BackgroundQuery running(coordinator, query);
 		REQUIRE(running.EndsWithin(std::chrono::seconds(60)));
 	}
+	tables.Cluster().Compare(query);
+	Run(coordinator, "SET duckskein_exchange_compression = 'auto'");
 	tables.Cluster().Compare(query);
 }
 
