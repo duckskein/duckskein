@@ -99,7 +99,7 @@ duckskein_runtime_filter_max_wait_ms must be between 0 and 3600000
 statement error
 SET duckskein_runtime_filter_max_wait_ms = -1;
 ----
-Conversion Error
+Invalid Input Error: Failed to cast value
 
 statement error
 SET duckskein_runtime_filter_max_wait_ms = 3600001;
