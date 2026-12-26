@@ -2,16 +2,21 @@
 #include "test_cluster.hpp"
 
 #include "duckdb/common/file_system.hpp"
+#include "duckdb/common/local_file_system.hpp"
 #include "duckdb/execution/execution_context.hpp"
 #include "duckdb/execution/operator/scan/physical_dummy_scan.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/main/connection_manager.hpp"
 #include "duckdb/main/query_result_stream.hpp"
+#include "duckdb/main/secret/secret.hpp"
+#include "duckdb/main/secret/secret_manager.hpp"
+#include "duckdb/main/valid_checker.hpp"
 #include "duckdb/parallel/interrupt.hpp"
 #include "duckdb/parallel/thread_context.hpp"
 #include "duckskein/cluster/cluster_manager.hpp"
 #include "duckskein/common/error.hpp"
 #include "duckskein/common/metrics.hpp"
+#include "duckskein/exchange/chunk_codec.hpp"
 #include "duckskein/exchange/exchange_input.hpp"
 #include "duckskein/exchange/exchange_output.hpp"
 #include "duckskein/exchange/spool.hpp"
@@ -24,6 +29,7 @@
 
 #include <atomic>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <future>
 #include <map>
@@ -79,6 +85,14 @@ struct MetricValue {
 	string type;
 	uint64_t value = 0;
 };
+
+std::map<string, MetricValue> ReadMetrics(DatabaseInstance &db) {
+	std::map<string, MetricValue> metrics;
+	for (const auto &entry : MetricsRegistry::Get(db)->Snapshot(db)) {
+		metrics[entry.name] = {entry.type, entry.value};
+	}
+	return metrics;
+}
 
 std::map<string, MetricValue> ReadMetrics(Connection &connection) {
 	auto result = Run(connection, "SELECT metric_name, metric_type, value FROM duckskein_metrics()");
@@ -138,8 +152,8 @@ private:
 
 class RawCoordinator {
 public:
-	explicit RawCoordinator(const string &endpoint)
-	    : stream(TcpStream::Connect(Endpoint::Parse(endpoint), TransportSettings())) {
+	explicit RawCoordinator(const string &endpoint, const TransportSettings &settings = TransportSettings())
+	    : stream(TcpStream::Connect(Endpoint::Parse(endpoint), settings)) {
 	}
 
 	template <class MESSAGE>
@@ -159,6 +173,15 @@ public:
 	void Send(MessageType type, const string &payload) {
 		stream->WriteFrame(static_cast<uint16_t>(type), const_data_ptr_cast(payload.data()), payload.size(),
 		                   Link::DEFAULT_TIMEOUT_MS);
+	}
+
+	bool ReadFrame(MessageType &type_out, idx_t &payload_bytes_out) {
+		if (!stream->ReadFrame(Allocator::DefaultAllocator(), frame, Link::DEFAULT_TIMEOUT_MS)) {
+			return false;
+		}
+		type_out = static_cast<MessageType>(frame.type);
+		payload_bytes_out = frame.payload.GetSize();
+		return true;
 	}
 
 	bool WaitFor(MessageType type) {
@@ -4074,5 +4097,671 @@ TEST_CASE("Streaming completion under CoordinatorStage and RANGE wait failure ac
 		REQUIRE(after.at("worker_stages_started").value == before.at("worker_stages_started").value + 2);
 		REQUIRE(after.at("worker_stages_completed").value == before.at("worker_stages_completed").value);
 		REQUIRE(after.at("worker_stages_failed").value == before.at("worker_stages_failed").value + 1);
+	}
+}
+
+TEST_CASE("Post-rebase interaction fixes: admission pre-check, streaming write cleanup/metrics, exchange accounting, "
+          "and cancelled stage completion (DSK-FAIL-014, DSK-IFACE-015, DSK-WRITE-021)",
+          "[ops][audit_fixes]") {
+	auto register_s3_secret_type = [](DuckDB &db) {
+		SecretType secret_type;
+		secret_type.name = Identifier("s3");
+		secret_type.deserializer = KeyValueSecret::Deserialize<KeyValueSecret>;
+		secret_type.default_provider = "config";
+		auto &sm = SecretManager::Get(*db.instance);
+		sm.RegisterSecretType(secret_type);
+
+		CreateSecretFunction create_fn;
+		create_fn.secret_type = "s3";
+		create_fn.provider = Identifier("config");
+		create_fn.named_parameters["key_id"] = LogicalType::VARCHAR;
+		create_fn.named_parameters["secret"] = LogicalType::VARCHAR;
+		create_fn.function = [](ClientContext &, CreateSecretInput &input) -> unique_ptr<BaseSecret> {
+			auto result = make_uniq<KeyValueSecret>(input.scope, input.type, input.provider, input.name);
+			result->TrySetValue("key_id", input);
+			result->TrySetValue("secret", input);
+			result->redact_keys.insert("secret");
+			return std::move(result);
+		};
+		sm.RegisterSecretFunction(std::move(create_fn), OnCreateConflict::REPLACE_ON_CONFLICT);
+	};
+
+	class MappedRemoteSpoolFS : public FileSystem {
+	public:
+		MappedRemoteSpoolFS(string prefix_p, string local_root_p)
+		    : prefix(std::move(prefix_p)), local_root(std::move(local_root_p)) {
+		}
+		bool CanHandleFile(const string &fpath) override {
+			return StringUtil::StartsWith(fpath, prefix);
+		}
+		string GetName() const override {
+			return "MappedRemoteSpoolFS";
+		}
+		bool IsLocalFileSystem() const override {
+			return false;
+		}
+		unique_ptr<FileHandle> OpenFile(const string &path, FileOpenFlags flags,
+		                                optional_ptr<FileOpener> opener = nullptr) override {
+			const auto local = ToLocal(path);
+			if (flags.OpenForWriting()) {
+				std::filesystem::create_directories(std::filesystem::path(local).parent_path());
+			}
+			return local_fs.OpenFile(local, flags, opener);
+		}
+		bool FileExists(const string &filename, optional_ptr<FileOpener>) override {
+			return local_fs.FileExists(ToLocal(filename));
+		}
+		bool DirectoryExists(const string &directory, optional_ptr<FileOpener>) override {
+			return local_fs.DirectoryExists(ToLocal(directory));
+		}
+		void CreateDirectory(const string &directory, optional_ptr<FileOpener>) override {
+			local_fs.CreateDirectoriesRecursive(ToLocal(directory));
+		}
+		bool CreateDirectoryExtended(const string &directory, const CreateDirectoryOptions &,
+		                             optional_ptr<FileOpener>) override {
+			const auto local = ToLocal(directory);
+			const bool existed = local_fs.DirectoryExists(local);
+			local_fs.CreateDirectoriesRecursive(local);
+			return !existed;
+		}
+		void RemoveDirectory(const string &directory, optional_ptr<FileOpener>) override {
+			local_fs.RemoveDirectory(ToLocal(directory));
+		}
+
+	private:
+		string ToLocal(const string &remote) const {
+			string rel = remote.substr(prefix.size());
+			while (!rel.empty() && rel.front() == '/') {
+				rel.erase(rel.begin());
+			}
+			return rel.empty() ? local_root : local_root + "/" + rel;
+		}
+		string prefix;
+		string local_root;
+		LocalFileSystem local_fs;
+	};
+
+	auto list_files = [](const string &dir_path) {
+		vector<string> files;
+		if (!std::filesystem::exists(dir_path)) {
+			return files;
+		}
+		for (const auto &entry : std::filesystem::recursive_directory_iterator(dir_path)) {
+			if (entry.is_regular_file()) {
+				files.push_back(entry.path().filename().string());
+			}
+		}
+		std::sort(files.begin(), files.end());
+		return files;
+	};
+
+	auto encode_simple_plan = [](Connection &conn, const string &sql) {
+		conn.BeginTransaction();
+		auto plan = PhysicalPlanGenerator(*conn.context).Plan(conn.ExtractPlan(sql));
+		auto encoded = EncodePlan(*conn.context, plan->Root());
+		conn.Rollback();
+		return encoded;
+	};
+
+	SECTION("DEF-01: Invalidated Worker DB with mTLS remote spool and secret returns WORKER_UNAVAILABLE") {
+		TestCertificates certs;
+		TestDirectory spool_backing;
+		OpsFixture fixture(3, certs.Node());
+		const string remote_prefix = "s3://audit-spool/";
+		for (idx_t i = 0; i < 3; i++) {
+			register_s3_secret_type(fixture.cluster.Instance(i));
+			FileSystem::GetFileSystem(*fixture.cluster.Instance(i).instance)
+			    .RegisterSubSystem(make_uniq<MappedRemoteSpoolFS>(remote_prefix, spool_backing.Path()));
+		}
+		auto &coord = fixture.cluster.Coordinator();
+		Run(coord, "CREATE SECRET s3_spool (TYPE s3, SCOPE 's3://audit-spool/', KEY_ID 'k1', SECRET 's1')");
+		Run(coord, "SET duckskein_execution = 'force'");
+		Run(coord, "SET duckskein_exchange_spool_uri = 's3://audit-spool/run'");
+		// Warm up availability cache so Worker 1 is selected for the upcoming distributed query.
+		REQUIRE(GetText(coord, "SELECT count(*) FROM fact") == "30000");
+
+		auto &worker1_db = *fixture.cluster.Instance(1).instance;
+		const auto rejected_before = ReadMetrics(worker1_db).at("worker_queries_rejected").value;
+		ValidChecker::Invalidate(worker1_db, "simulated fatal db error");
+
+		// GROUP BY forces a spooled repartition exchange carrying remote spool_directory + serialized_secrets.
+		const auto err = GetError(coord, "SELECT k, count(*) FROM fact GROUP BY k");
+		REQUIRE_THAT(err, Contains("DuckSkein WORKER_UNAVAILABLE:") && Contains("simulated fatal db error"));
+		REQUIRE(ReadMetrics(worker1_db).at("worker_queries_rejected").value == rejected_before + 1);
+
+		const auto manager = ClusterManager::Get(*fixture.cluster.Instance(0).instance);
+		REQUIRE(manager->FindAvailableWorkers(manager->GetCluster("")).size() == 2);
+		REQUIRE_THAT(GetText(coord, "SELECT available, problem FROM duckskein_workers() WHERE endpoint = '" +
+		                                fixture.cluster.Endpoint(1) + "'"),
+		             Contains("false") && Contains("simulated fatal db error"));
+	}
+
+	SECTION("DEF-01: Full or duplicate Worker with remote spool and malformed secret rejects before WorkerQuery") {
+		TestCertificates certs;
+		TestCluster cluster(1, 2, certs.Node());
+		Connection worker_conn(cluster.Instance(0));
+		const auto w0_ep = cluster.Endpoint(0);
+		Run(worker_conn, "SET GLOBAL duckskein_max_concurrent_queries = 1");
+
+		RawCoordinator holder(w0_ep, certs.Node());
+		auto hold_msg = RawCoordinator::StartMessage("hold-slot", {w0_ep});
+		holder.Send(MessageType::START_QUERY, RawCoordinator::Encode(hold_msg));
+		REQUIRE(holder.WaitFor(MessageType::QUERY_READY));
+
+		const auto rejected_before = ReadMetrics(worker_conn).at("worker_queries_rejected").value;
+		{
+			RawCoordinator full_client(w0_ep, certs.Node());
+			auto rejected_msg = RawCoordinator::StartMessage("rejected-over-limit", {w0_ep});
+			rejected_msg.spool_directory = "s3://audit-spool/q2";
+			rejected_msg.serialized_secrets = {"not-a-valid-secret-payload"};
+			full_client.Send(MessageType::START_QUERY, RawCoordinator::Encode(rejected_msg));
+			REQUIRE_THAT(full_client.WaitForError(),
+			             Contains("DuckSkein RESOURCE_EXHAUSTED:") && Contains("[MAX_CONCURRENT_QUERIES_EXCEEDED]"));
+			REQUIRE(ReadMetrics(worker_conn).at("worker_queries_rejected").value == rejected_before + 1);
+		}
+		// Raise limit and verify duplicate query ID with remote spool + malformed secret returns DUPLICATE_QUERY.
+		Run(worker_conn, "SET GLOBAL duckskein_max_concurrent_queries = 2");
+		{
+			RawCoordinator dup_client(w0_ep, certs.Node());
+			auto dup_msg = RawCoordinator::StartMessage("hold-slot", {w0_ep});
+			dup_msg.spool_directory = "s3://audit-spool/q3";
+			dup_msg.serialized_secrets = {"not-a-valid-secret-payload"};
+			dup_client.Send(MessageType::START_QUERY, RawCoordinator::Encode(dup_msg));
+			REQUIRE_THAT(dup_client.WaitForError(), Contains("DUPLICATE_QUERY"));
+			REQUIRE(ReadMetrics(worker_conn).at("worker_queries_rejected").value == rejected_before + 2);
+		}
+		holder.Send(MessageType::STOP_QUERY, RawCoordinator::Encode(StopQueryMessage()));
+		REQUIRE(holder.WaitFor(MessageType::QUERY_STOPPED));
+	}
+
+	SECTION("DEF-02: Explicit-transaction abandoned streaming OVERWRITE COPY discards files and keeps old files") {
+		OpsFixture fixture(3);
+		TestDirectory out_dir;
+		auto &coord = fixture.cluster.Coordinator();
+
+		const auto target = out_dir.Path("tx_overwrite_abandoned");
+		std::filesystem::create_directories(target);
+		const auto old_file = target + "/old.parquet";
+		Run(coord, "COPY (SELECT -1::BIGINT AS i) TO '" + old_file + "' (FORMAT parquet)");
+		REQUIRE(std::filesystem::exists(old_file));
+
+		Connection client(fixture.cluster.Instance(0));
+		Run(client, "SET duckskein_execution = 'force'");
+		Run(client, "BEGIN");
+		const auto before = ReadMetrics(coord);
+
+		ResultStream stream(client.Submit("COPY (SELECT i FROM fact) TO '" + target +
+		                                  "' (FORMAT parquet, PER_THREAD_OUTPUT, OVERWRITE)"));
+		while (true) {
+			auto state = stream.Poll();
+			if (state == QueryResultState::READY) {
+				break;
+			}
+			REQUIRE(state != QueryResultState::EXECUTION_ERROR);
+			REQUIRE(state != QueryResultState::FINISHED);
+			state = stream.ExecuteTask();
+			if (state == QueryResultState::BLOCKED || state == QueryResultState::NO_TASKS_AVAILABLE) {
+				stream.WaitForTask();
+			}
+		}
+		// Close without Fetch(): has_unread is true -> interrupted must discard active_copies and preserve old.parquet.
+		stream.Close();
+
+		const auto after = ReadMetrics(coord);
+		REQUIRE(after.at("coordinator_queries_started").value == before.at("coordinator_queries_started").value + 1);
+		REQUIRE(after.at("coordinator_queries_cancelled").value ==
+		        before.at("coordinator_queries_cancelled").value + 1);
+		REQUIRE(after.at("coordinator_queries_succeeded").value == before.at("coordinator_queries_succeeded").value);
+		REQUIRE(after.at("coordinator_queries_failed").value == before.at("coordinator_queries_failed").value);
+		REQUIRE(std::filesystem::exists(old_file));
+		REQUIRE(list_files(target) == vector<string> {"old.parquet"});
+		Run(client, "ROLLBACK");
+	}
+
+	SECTION("DEF-03: Autocommit abandoned streaming COPY, INSERT, and CTAS after first fetch record cancelled") {
+		OpsFixture fixture(3);
+		TestDirectory out_dir;
+		auto &coord = fixture.cluster.Coordinator();
+
+		// 1. Autocommit streaming COPY closed after popping 1-row Count without trailing EOF Fetch().
+		{
+			const auto target = out_dir.Path("autocommit_copy_abandoned");
+			std::filesystem::create_directories(target);
+			const auto old_file = target + "/old.parquet";
+			Run(coord, "COPY (SELECT -1::BIGINT AS i) TO '" + old_file + "' (FORMAT parquet)");
+
+			Connection client(fixture.cluster.Instance(0));
+			Run(client, "SET duckskein_execution = 'force'");
+			const auto before = ReadMetrics(coord);
+
+			ResultStream stream(client.Submit("COPY (SELECT i FROM fact) TO '" + target +
+			                                  "' (FORMAT parquet, PER_THREAD_OUTPUT, OVERWRITE)"));
+			auto chunk = stream.Fetch();
+			REQUIRE(chunk);
+			REQUIRE(chunk->size() == 1);
+			stream.Close();
+
+			const auto after = ReadMetrics(coord);
+			REQUIRE(after.at("coordinator_queries_cancelled").value ==
+			        before.at("coordinator_queries_cancelled").value + 1);
+			REQUIRE(after.at("coordinator_queries_succeeded").value ==
+			        before.at("coordinator_queries_succeeded").value);
+			REQUIRE(after.at("coordinator_queries_failed").value == before.at("coordinator_queries_failed").value);
+			REQUIRE(std::filesystem::exists(old_file));
+			REQUIRE(list_files(target) == vector<string> {"old.parquet"});
+
+			// Consuming COPY through EOF Fetch() commits and records succeeded.
+			const auto before_ok = ReadMetrics(coord);
+			ResultStream ok_stream(client.Submit("COPY (SELECT i FROM fact) TO '" + target +
+			                                     "' (FORMAT parquet, PER_THREAD_OUTPUT, OVERWRITE)"));
+			idx_t count_rows = 0;
+			while (auto c = ok_stream.Fetch()) {
+				count_rows += c->size();
+			}
+			REQUIRE(count_rows == 1);
+			ok_stream.Close();
+			const auto after_ok = ReadMetrics(coord);
+			REQUIRE(after_ok.at("coordinator_queries_succeeded").value ==
+			        before_ok.at("coordinator_queries_succeeded").value + 1);
+			REQUIRE(after_ok.at("coordinator_queries_cancelled").value ==
+			        before_ok.at("coordinator_queries_cancelled").value);
+			REQUIRE_FALSE(std::filesystem::exists(old_file));
+			REQUIRE(!list_files(target).empty());
+		}
+
+		// 2. Autocommit streaming INSERT closed after popping 1-row Count without trailing EOF Fetch().
+		{
+			Run(coord, "CREATE TABLE dst_insert(i BIGINT)");
+			Connection client(fixture.cluster.Instance(0));
+			Run(client, "SET duckskein_execution = 'force'");
+			const auto before = ReadMetrics(coord);
+
+			ResultStream stream(client.Submit("INSERT INTO dst_insert SELECT i FROM fact"));
+			auto chunk = stream.Fetch();
+			REQUIRE(chunk);
+			REQUIRE(chunk->size() == 1);
+			stream.Close();
+
+			REQUIRE(GetText(coord, "SELECT count(*) FROM dst_insert") == "0");
+			const auto after = ReadMetrics(coord);
+			REQUIRE(after.at("coordinator_queries_cancelled").value ==
+			        before.at("coordinator_queries_cancelled").value + 1);
+			REQUIRE(after.at("coordinator_queries_succeeded").value ==
+			        before.at("coordinator_queries_succeeded").value);
+
+			// Consuming INSERT through EOF Fetch() commits and records succeeded.
+			const auto before_ok = ReadMetrics(coord);
+			ResultStream ok_stream(client.Submit("INSERT INTO dst_insert SELECT i FROM fact"));
+			while (ok_stream.Fetch()) {
+			}
+			ok_stream.Close();
+			REQUIRE(GetText(coord, "SELECT count(*) FROM dst_insert") == "30000");
+			const auto after_ok = ReadMetrics(coord);
+			REQUIRE(after_ok.at("coordinator_queries_succeeded").value ==
+			        before_ok.at("coordinator_queries_succeeded").value + 1);
+			REQUIRE(after_ok.at("coordinator_queries_cancelled").value ==
+			        before_ok.at("coordinator_queries_cancelled").value);
+		}
+
+		// 3. Autocommit streaming CTAS closed after popping 1-row Count without trailing EOF Fetch().
+		{
+			Connection client(fixture.cluster.Instance(0));
+			Run(client, "SET duckskein_execution = 'force'");
+			const auto before = ReadMetrics(coord);
+
+			ResultStream stream(client.Submit("CREATE TABLE ctas_abandoned AS SELECT i FROM fact"));
+			auto chunk = stream.Fetch();
+			REQUIRE(chunk);
+			REQUIRE(chunk->size() == 1);
+			stream.Close();
+
+			REQUIRE_THAT(GetError(coord, "SELECT count(*) FROM ctas_abandoned"), Contains("does not exist"));
+			const auto after = ReadMetrics(coord);
+			REQUIRE(after.at("coordinator_queries_cancelled").value ==
+			        before.at("coordinator_queries_cancelled").value + 1);
+			REQUIRE(after.at("coordinator_queries_succeeded").value ==
+			        before.at("coordinator_queries_succeeded").value);
+		}
+	}
+
+	SECTION("DEF-03: Explicit-transaction abandoned streaming INSERT after first fetch records cancelled") {
+		OpsFixture fixture(3);
+		auto &coord = fixture.cluster.Coordinator();
+		Run(coord, "CREATE TABLE tx_dst(i BIGINT)");
+
+		Connection client(fixture.cluster.Instance(0));
+		Run(client, "SET duckskein_execution = 'force'");
+		Run(client, "BEGIN");
+		const auto before = ReadMetrics(coord);
+
+		ResultStream stream(client.Submit("INSERT INTO tx_dst SELECT i FROM fact"));
+		auto chunk = stream.Fetch();
+		REQUIRE(chunk);
+		REQUIRE(chunk->size() == 1);
+		stream.Close();
+
+		const auto after = ReadMetrics(coord);
+		REQUIRE(after.at("coordinator_queries_cancelled").value ==
+		        before.at("coordinator_queries_cancelled").value + 1);
+		REQUIRE(after.at("coordinator_queries_succeeded").value == before.at("coordinator_queries_succeeded").value);
+		REQUIRE_THAT(GetError(client, "SELECT 1"), Contains("aborted"));
+		Run(client, "ROLLBACK");
+		REQUIRE(GetText(coord, "SELECT count(*) FROM tx_dst") == "0");
+	}
+
+	SECTION("DEF-04: ExchangeOutput Send and SendToAll count zero rows and bytes on closed Link") {
+		DuckDB db(nullptr);
+		db.LoadStaticExtension<DuckskeinExtension>();
+		Connection conn(db);
+		const auto metrics = MetricsRegistry::Get(*db.instance);
+		TestDirectory dir;
+		auto &fs = FileSystem::GetFileSystem(*db.instance);
+
+		auto make_chunk = [&]() {
+			auto chunk = Run(conn, "SELECT range AS i FROM range(10)")->Fetch();
+			REQUIRE(chunk->size() == 10);
+			return chunk;
+		};
+
+		// Point-to-point Send to an already-closed Link.
+		{
+			auto closed_link = make_shared_ptr<Link>(Allocator::DefaultAllocator());
+			closed_link->Close();
+			vector<ExchangeOutput::Consumer> consumers(1);
+			consumers[0].link = closed_link;
+			ExchangeOutput out(0, std::move(consumers), 1024ULL * 1024ULL, Allocator::DefaultAllocator(), metrics);
+
+			const auto before = ReadMetrics(conn);
+			auto chunk = make_chunk();
+			out.Send(0, chunk);
+			const auto after = ReadMetrics(conn);
+			REQUIRE(out.BytesSent() == 0);
+			REQUIRE(out.RowsSent() == vector<idx_t> {0});
+			REQUIRE(out.IsClosed());
+			REQUIRE(after.at("exchange_bytes_sent").value == before.at("exchange_bytes_sent").value);
+			REQUIRE(after.at("exchange_rows_sent").value == before.at("exchange_rows_sent").value);
+		}
+
+		// Broadcast SendToAll with 2 already-closed Links.
+		{
+			vector<ExchangeOutput::Consumer> consumers(2);
+			for (idx_t i = 0; i < 2; i++) {
+				auto link = make_shared_ptr<Link>(Allocator::DefaultAllocator());
+				link->Close();
+				consumers[i].link = std::move(link);
+			}
+			ExchangeOutput out(1, std::move(consumers), 1024ULL * 1024ULL, Allocator::DefaultAllocator(), metrics);
+
+			const auto before = ReadMetrics(conn);
+			auto chunk = make_chunk();
+			out.SendToAll(chunk);
+			const auto after = ReadMetrics(conn);
+			REQUIRE(out.BytesSent() == 0);
+			REQUIRE(out.RowsSent() == vector<idx_t> {0, 0});
+			REQUIRE(out.IsClosed());
+			REQUIRE(after.at("exchange_bytes_sent").value == before.at("exchange_bytes_sent").value);
+			REQUIRE(after.at("exchange_rows_sent").value == before.at("exchange_rows_sent").value);
+		}
+
+		// Mixed SendToAll: 1 closed Link + 1 open spooled consumer counts only the open consumer.
+		{
+			auto closed_link = make_shared_ptr<Link>(Allocator::DefaultAllocator());
+			closed_link->Close();
+			vector<ExchangeOutput::Consumer> consumers(2);
+			consumers[0].spool = make_uniq<SpoolWriter>(fs, Allocator::DefaultAllocator(), dir.Path("mixed_spool"));
+			consumers[1].link = closed_link;
+			ExchangeOutput out(2, std::move(consumers), 1024ULL * 1024ULL, Allocator::DefaultAllocator(), metrics);
+
+			const auto before = ReadMetrics(conn);
+			auto chunk = make_chunk();
+			out.SendToAll(chunk);
+			const auto after = ReadMetrics(conn);
+			REQUIRE(out.BytesSent() > 0);
+			REQUIRE(out.RowsSent()[0] == 10);
+			REQUIRE(after.at("exchange_rows_sent").value == before.at("exchange_rows_sent").value + 10);
+			REQUIRE(after.at("exchange_bytes_sent").value == before.at("exchange_bytes_sent").value + out.BytesSent());
+		}
+	}
+
+	SECTION("DEF-05: Multi-frame >64 MiB split counts exact delivered rows when consumer closes between frames") {
+		DuckDB db(nullptr);
+		db.LoadStaticExtension<DuckskeinExtension>();
+		Connection conn(db);
+		const auto metrics = MetricsRegistry::Get(*db.instance);
+
+		class SinkHandle : public FileHandle {
+		public:
+			SinkHandle(FileSystem &fs, string path, FileOpenFlags flags) : FileHandle(fs, std::move(path), flags) {
+			}
+			void Close() override {
+			}
+		};
+
+		class CloseOnFirstWriteFS : public FileSystem {
+		public:
+			std::function<void()> on_first_write;
+			idx_t write_calls = 0;
+
+			string GetName() const override {
+				return "CloseOnFirstWriteFS";
+			}
+			unique_ptr<FileHandle> OpenFile(const string &path, FileOpenFlags flags,
+			                                optional_ptr<FileOpener>) override {
+				return make_uniq<SinkHandle>(*this, path, flags);
+			}
+			int64_t Write(FileHandle &, void *, int64_t nr_bytes) override {
+				write_calls++;
+				if (write_calls == 1 && on_first_write) {
+					on_first_write();
+				}
+				return nr_bytes;
+			}
+		};
+
+		// Build a 2-row ~80 MiB BLOB chunk with pseudo-random bytes so ChunkCodec::Encode splits it into 2 frames
+		// (1 row each) even with spool compression enabled.
+		constexpr idx_t ROW_BYTES = 40ULL * 1024ULL * 1024ULL;
+		auto make_huge_two_row_chunk = [&]() {
+			auto chunk = make_uniq<DataChunk>();
+			chunk->Initialize(Allocator::DefaultAllocator(), {LogicalType::BLOB}, 2);
+			uint64_t state = 0x123456789ABCDEF0ULL;
+			string payload(ROW_BYTES, '\0');
+			for (idx_t row = 0; row < 2; row++) {
+				uint64_t *words = reinterpret_cast<uint64_t *>(&payload[0]);
+				for (idx_t w = 0; w < ROW_BYTES / sizeof(uint64_t); w++) {
+					state ^= state >> 12;
+					state ^= state << 25;
+					state ^= state >> 27;
+					words[w] = state * 2685821657736338717ULL;
+				}
+				chunk->data[0].Append(Value::BLOB_RAW(payload));
+			}
+			chunk->CheckCardinality(2);
+			return chunk;
+		};
+
+		auto sample_chunk = make_huge_two_row_chunk();
+		const auto encoded_frames =
+		    ChunkCodec::Encode(0, *sample_chunk, /*compressed=*/true, Allocator::DefaultAllocator());
+		REQUIRE(encoded_frames.size() == 2);
+		const idx_t frame0_bytes = encoded_frames[0]->GetPosition();
+		REQUIRE(ChunkCodec::DecodeRowCount(encoded_frames[0]->GetData(), frame0_bytes) == 1);
+
+		// Point-to-point Send: consumer 0 closes during frame 0's block write; frame 1 is skipped.
+		{
+			CloseOnFirstWriteFS mock_fs;
+			vector<ExchangeOutput::Consumer> consumers(1);
+			consumers[0].spool = make_uniq<SpoolWriter>(mock_fs, Allocator::DefaultAllocator(), "mock://p2p_split");
+			ExchangeOutput out(0, std::move(consumers), 1024ULL * 1024ULL, Allocator::DefaultAllocator(), metrics);
+			mock_fs.on_first_write = [&]() {
+				out.CloseConsumer(0);
+			};
+
+			const auto before = ReadMetrics(conn);
+			auto chunk = make_huge_two_row_chunk();
+			out.Send(0, chunk);
+			const auto after = ReadMetrics(conn);
+			REQUIRE(mock_fs.write_calls == 1);
+			REQUIRE(out.BytesSent() == frame0_bytes);
+			REQUIRE(out.RowsSent() == vector<idx_t> {1});
+			REQUIRE(after.at("exchange_bytes_sent").value == before.at("exchange_bytes_sent").value + frame0_bytes);
+			REQUIRE(after.at("exchange_rows_sent").value == before.at("exchange_rows_sent").value + 1);
+		}
+
+		// Broadcast SendToAll: consumer 0 closes during frame 0's block write; frame 1 is skipped.
+		{
+			CloseOnFirstWriteFS mock_fs;
+			vector<ExchangeOutput::Consumer> consumers(1);
+			consumers[0].spool = make_uniq<SpoolWriter>(mock_fs, Allocator::DefaultAllocator(), "mock://bcast_split");
+			ExchangeOutput out(1, std::move(consumers), 1024ULL * 1024ULL, Allocator::DefaultAllocator(), metrics);
+			mock_fs.on_first_write = [&]() {
+				out.CloseConsumer(0);
+			};
+
+			const auto before = ReadMetrics(conn);
+			auto chunk = make_huge_two_row_chunk();
+			out.SendToAll(chunk);
+			const auto after = ReadMetrics(conn);
+			REQUIRE(mock_fs.write_calls == 1);
+			REQUIRE(out.BytesSent() == frame0_bytes);
+			REQUIRE(out.RowsSent() == vector<idx_t> {1});
+			REQUIRE(after.at("exchange_bytes_sent").value == before.at("exchange_bytes_sent").value + frame0_bytes);
+			REQUIRE(after.at("exchange_rows_sent").value == before.at("exchange_rows_sent").value + 1);
+		}
+	}
+
+	SECTION("DEF-06: Ordered GATHER stage parked on credit cancelled via STOP_QUERY does not complete") {
+		TestCluster cluster(1);
+		TestDirectory data_dir;
+		Connection worker_conn(cluster.Instance(0));
+		const auto w0_ep = cluster.Endpoint(0);
+		const auto parquet_path = data_dir.Path("ordered_rows.parquet");
+		Run(worker_conn, "COPY (SELECT range::BIGINT AS i, repeat('x', 1000) || range::VARCHAR AS s FROM range(6000)) "
+		                 "TO '" +
+		                     parquet_path + "' (FORMAT parquet)");
+
+		auto start = RawCoordinator::StartMessage("ordered-credit-stop", {w0_ep});
+		start.position = 0;
+		start.exchange_credit_bytes = 1024ULL * 1024ULL;
+		start.session = SessionSemanticsManifest::CaptureFromContext(*worker_conn.context);
+
+		Exchange gather_ex;
+		gather_ex.id = 0;
+		gather_ex.kind = ExchangeKind::GATHER;
+		gather_ex.ordered = true;
+		gather_ex.fixed_order = true;
+		gather_ex.types = {LogicalType::VARCHAR};
+		gather_ex.producers = {0};
+		gather_ex.consumers = {1};
+		start.exchanges.push_back(std::move(gather_ex));
+		// ORDER BY materializes all 6000 rows (~6 MiB) before SendInOrder pops chunk 0 (> 2 MiB > 1 MiB credit
+		// window), so chunk 1 immediately parks in SendInOrder waiting for credit.
+		start.tasks.push_back(
+		    {0, encode_simple_plan(worker_conn, "SELECT s FROM read_parquet('" + parquet_path + "') ORDER BY i")});
+
+		const auto before = ReadMetrics(worker_conn);
+		RawCoordinator raw(w0_ep);
+		raw.Send(MessageType::START_QUERY, RawCoordinator::Encode(start));
+		REQUIRE(raw.WaitFor(MessageType::QUERY_READY));
+		raw.Send(MessageType::RUN_QUERY, "");
+
+		idx_t received_row_bytes = 0;
+		while (received_row_bytes < 1024ULL * 1024ULL) {
+			MessageType mtype;
+			idx_t payload_bytes = 0;
+			REQUIRE(raw.ReadFrame(mtype, payload_bytes));
+			REQUIRE(mtype != MessageType::STAGE_FINISHED);
+			REQUIRE(mtype != MessageType::QUERY_FAILED);
+			if (mtype == MessageType::EXCHANGE_ROWS) {
+				received_row_bytes += payload_bytes;
+			}
+		}
+
+		raw.Send(MessageType::STOP_QUERY, RawCoordinator::Encode(StopQueryMessage()));
+		bool saw_stage_finished = false;
+		while (true) {
+			MessageType mtype;
+			idx_t payload_bytes = 0;
+			REQUIRE(raw.ReadFrame(mtype, payload_bytes));
+			if (mtype == MessageType::STAGE_FINISHED) {
+				saw_stage_finished = true;
+			}
+			if (mtype == MessageType::QUERY_STOPPED) {
+				break;
+			}
+		}
+		REQUIRE_FALSE(saw_stage_finished);
+
+		const auto after = ReadMetrics(worker_conn);
+		REQUIRE(after.at("worker_stages_started").value == before.at("worker_stages_started").value + 1);
+		REQUIRE(after.at("worker_stages_completed").value == before.at("worker_stages_completed").value);
+		REQUIRE(after.at("worker_stages_failed").value == before.at("worker_stages_failed").value);
+	}
+
+	SECTION("DEF-06: RANGE stage parked on credit cancelled via STOP_QUERY does not complete") {
+		TestCluster cluster(1);
+		TestDirectory data_dir;
+		Connection worker_conn(cluster.Instance(0));
+		const auto w0_ep = cluster.Endpoint(0);
+		const auto parquet_path = data_dir.Path("range_rows.parquet");
+		Run(worker_conn, "COPY (SELECT range::BIGINT AS i, repeat('y', 1000) AS s FROM range(6000)) TO '" +
+		                     parquet_path + "' (FORMAT parquet)");
+
+		auto start = RawCoordinator::StartMessage("range-credit-stop", {w0_ep});
+		start.position = 0;
+		start.exchange_credit_bytes = 1024ULL * 1024ULL;
+		start.session = SessionSemanticsManifest::CaptureFromContext(*worker_conn.context);
+
+		Exchange range_ex;
+		range_ex.id = 0;
+		range_ex.kind = ExchangeKind::RANGE;
+		range_ex.types = {LogicalType::BIGINT, LogicalType::VARCHAR};
+		range_ex.producers = {0};
+		range_ex.consumers = {1};
+		range_ex.range_keys = {{0, OrderType::ASCENDING, OrderByNullType::NULLS_LAST}};
+		range_ex.preserve_peers = true;
+		start.exchanges.push_back(std::move(range_ex));
+		start.tasks.push_back(
+		    {0, encode_simple_plan(worker_conn, "SELECT i, s FROM read_parquet('" + parquet_path + "')")});
+
+		const auto before = ReadMetrics(worker_conn);
+		RawCoordinator raw(w0_ep);
+		raw.Send(MessageType::START_QUERY, RawCoordinator::Encode(start));
+		REQUIRE(raw.WaitFor(MessageType::QUERY_READY));
+		raw.Send(MessageType::RUN_QUERY, "");
+		REQUIRE(raw.WaitFor(MessageType::RANGE_SAMPLE));
+		raw.Send(MessageType::RANGE_SPLITTERS, RawCoordinator::Encode(RangeSplittersMessage {0, {}}));
+
+		idx_t received_row_bytes = 0;
+		while (received_row_bytes < 1024ULL * 1024ULL) {
+			MessageType mtype;
+			idx_t payload_bytes = 0;
+			REQUIRE(raw.ReadFrame(mtype, payload_bytes));
+			REQUIRE(mtype != MessageType::STAGE_FINISHED);
+			REQUIRE(mtype != MessageType::QUERY_FAILED);
+			if (mtype == MessageType::EXCHANGE_ROWS) {
+				received_row_bytes += payload_bytes;
+			}
+		}
+
+		raw.Send(MessageType::STOP_QUERY, RawCoordinator::Encode(StopQueryMessage()));
+		bool saw_stage_finished = false;
+		while (true) {
+			MessageType mtype;
+			idx_t payload_bytes = 0;
+			REQUIRE(raw.ReadFrame(mtype, payload_bytes));
+			if (mtype == MessageType::STAGE_FINISHED) {
+				saw_stage_finished = true;
+			}
+			if (mtype == MessageType::QUERY_STOPPED) {
+				break;
+			}
+		}
+		REQUIRE_FALSE(saw_stage_finished);
+
+		const auto after = ReadMetrics(worker_conn);
+		REQUIRE(after.at("worker_stages_started").value == before.at("worker_stages_started").value + 1);
+		REQUIRE(after.at("worker_stages_completed").value == before.at("worker_stages_completed").value);
+		REQUIRE(after.at("worker_stages_failed").value == before.at("worker_stages_failed").value);
 	}
 }

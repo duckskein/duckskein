@@ -559,8 +559,9 @@ void WorkerQuery::RunStage(const StageTask &task) {
 		}
 		stage_started = true;
 		metrics->RecordWorkerStageStarted();
-		ExecuteStage(*connection->context, task);
-		metrics->RecordWorkerStageCompleted();
+		if (ExecuteStage(*connection->context, task)) {
+			metrics->RecordWorkerStageCompleted();
+		}
 	} catch (const std::exception &ex) {
 		const ErrorData error(ex);
 		bool expected_stop = false;
@@ -577,7 +578,12 @@ void WorkerQuery::RunStage(const StageTask &task) {
 	}
 }
 
-void WorkerQuery::ExecuteStage(ClientContext &context, const StageTask &task) {
+bool WorkerQuery::IsStopping() {
+	std::lock_guard<std::mutex> guard(lock);
+	return stopping;
+}
+
+bool WorkerQuery::ExecuteStage(ClientContext &context, const StageTask &task) {
 	context.registered_state->Insert(ExchangeProvider::STATE_KEY, make_shared_ptr<WorkerExchangeProvider>(exchanges));
 	message.session.Apply(context);
 	// The position of an error refers to the statement, which this session does not know. As JSON, the error keeps it.
@@ -725,7 +731,7 @@ void WorkerQuery::ExecuteStage(ClientContext &context, const StageTask &task) {
 		exchanges.GetLink(Coordinator())
 		    .Send(MessageType::STAGE_FINISHED,
 		          EncodeMessage(StageFinishedMessage {task.stage, {rows_materialized}, 0}));
-		return;
+		return true;
 	}
 
 	const auto &output = exchanges.GetOutput(task.stage);
@@ -767,9 +773,13 @@ void WorkerQuery::ExecuteStage(ClientContext &context, const StageTask &task) {
 		};
 		ThrowIfFailed(*context.RunInternalStatement(std::move(statement), QueryParameters()));
 	}
+	if (!output->HasFinished() || IsStopping()) {
+		return false;
+	}
 	exchanges.GetLink(Coordinator())
 	    .Send(MessageType::STAGE_FINISHED,
 	          EncodeMessage(StageFinishedMessage {task.stage, output->RowsSent(), output->BytesSent()}));
+	return true;
 }
 
 PhysicalOperator &WorkerQuery::RestorePlan(ClientContext &context, const StageTask &task, PhysicalPlan &plan) {

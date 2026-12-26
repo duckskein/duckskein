@@ -288,6 +288,7 @@ private:
 	idx_t BeginCopyLocked(ClientContext &context, const string &directory, CopyOverwriteMode overwrite_mode,
 	                      string file_tag, bool transactional, bool pre_prepare);
 	void RestoreResultCollector(ClientContext &context);
+	void BeginTrackedStatement(bool writes);
 	void CommitPending(ClientContext &context, PendingCopy &pending);
 	void DiscardPending(ClientContext &context, PendingCopy &pending);
 	void CommitAllPending(ClientContext &context, bool include_transactional);
@@ -299,6 +300,10 @@ private:
 	weak_ptr<BufferedData> result_buffer;
 	weak_ptr<const CompletionCheck> completion_check;
 	bool result_collector_installed = false;
+	bool tracks_pipelines = false;
+	bool statement_writes = false;
+	shared_ptr<CoordinatorQuery> pending_outcome_query;
+	bool pending_outcome_writes = false;
 	vector<PendingCopy> active_copies;
 	vector<PendingCopy> pending_commits;
 };

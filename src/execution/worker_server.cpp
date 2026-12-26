@@ -211,28 +211,40 @@ void WorkerServer::ServeQuery(const AllocatedData &start_message, unique_ptr<Tcp
 }
 
 shared_ptr<WorkerQuery> WorkerServer::AdmitQuery(StartQueryMessage message) {
-	auto query = make_shared_ptr<WorkerQuery>(db, settings, std::move(message));
-	const auto max_concurrent = GetMaxConcurrentQueries(db);
 	const auto metrics = MetricsRegistry::Get(db);
+	const auto check_admission = [&](const string &query_id, idx_t max_concurrent) {
+		const auto problem = FindProblem();
+		if (!problem.empty()) {
+			metrics->RecordWorkerQueryRejected();
+			ThrowDuckSkeinError(DuckSkeinErrorClass::WORKER_UNAVAILABLE, "",
+			                    "cannot use the Worker " + BoundEndpoint().ToString() + ": " + problem);
+		}
+		if (max_concurrent > 0 && CountActiveQueries() >= max_concurrent) {
+			metrics->RecordWorkerQueryRejected();
+			ThrowDuckSkeinError(DuckSkeinErrorClass::RESOURCE_EXHAUSTED, "MAX_CONCURRENT_QUERIES_EXCEEDED",
+			                    StringUtil::Format("the Worker %s is at its limit of %llu concurrent queries",
+			                                       BoundEndpoint().ToString(), max_concurrent));
+		}
+		if (queries.count(query_id) > 0) {
+			metrics->RecordWorkerQueryRejected();
+			ThrowDuckSkeinError(
+			    DuckSkeinErrorClass::EXCHANGE_FAILED, "DUPLICATE_QUERY",
+			    "the Worker " + BoundEndpoint().ToString() +
+			        " already takes part in the query; the cluster has it twice, under different names");
+		}
+	};
+	// Pre-check admission before constructing WorkerQuery (which opens a secret session/transaction for remote spools).
+	{
+		const auto max_concurrent = GetMaxConcurrentQueries(db);
+		std::lock_guard<std::mutex> guard(lock);
+		check_admission(message.query_id, max_concurrent);
+	}
+	auto query = make_shared_ptr<WorkerQuery>(db, settings, std::move(message));
+	// Re-check atomically under lock before registering, in case stopping or another query arrived concurrently.
+	const auto max_concurrent = GetMaxConcurrentQueries(db);
 	std::lock_guard<std::mutex> guard(lock);
-	const auto problem = FindProblem();
-	if (!problem.empty()) {
-		metrics->RecordWorkerQueryRejected();
-		ThrowDuckSkeinError(DuckSkeinErrorClass::WORKER_UNAVAILABLE, "",
-		                    "cannot use the Worker " + BoundEndpoint().ToString() + ": " + problem);
-	}
-	if (max_concurrent > 0 && CountActiveQueries() >= max_concurrent) {
-		metrics->RecordWorkerQueryRejected();
-		ThrowDuckSkeinError(DuckSkeinErrorClass::RESOURCE_EXHAUSTED, "MAX_CONCURRENT_QUERIES_EXCEEDED",
-		                    StringUtil::Format("the Worker %s is at its limit of %llu concurrent queries",
-		                                       BoundEndpoint().ToString(), max_concurrent));
-	}
-	if (!queries.emplace(query->Id(), query).second) {
-		metrics->RecordWorkerQueryRejected();
-		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "DUPLICATE_QUERY",
-		                    "the Worker " + BoundEndpoint().ToString() +
-		                        " already takes part in the query; the cluster has it twice, under different names");
-	}
+	check_admission(query->Id(), max_concurrent);
+	queries.emplace(query->Id(), query);
 	metrics->RecordWorkerQueryAdmitted();
 	return query;
 }

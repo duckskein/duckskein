@@ -1984,6 +1984,7 @@ void CoordinatorState::InstallResultCollector(ClientContext &context) {
 	                                          PreparedStatementData &data) -> unique_ptr<PhysicalOperator> {
 		if (auto self = weak_self.lock()) {
 			self->RestoreResultCollector(ctx);
+			self->BeginTrackedStatement(!data.properties.IsReadOnly());
 		}
 		return CreateDistributedResultSink(ctx, data);
 	};
@@ -1996,6 +1997,12 @@ void CoordinatorState::RestoreResultCollector(ClientContext &context) {
 	}
 	result_collector_installed = false;
 	ClientConfig::GetConfig(context).get_result_collector = nullptr;
+}
+
+void CoordinatorState::BeginTrackedStatement(bool writes) {
+	std::lock_guard<std::mutex> guard(lock);
+	tracks_pipelines = true;
+	statement_writes = writes;
 }
 
 void CoordinatorState::SetResultBuffer(weak_ptr<BufferedData> buffer) {
@@ -2224,6 +2231,17 @@ void CoordinatorState::DiscardCurrentQueryPending(ClientContext &context) {
 }
 
 void CoordinatorState::StatementBegin(ClientContext &context) {
+	shared_ptr<CoordinatorQuery> previous_query;
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		previous_query = std::move(pending_outcome_query);
+		pending_outcome_writes = false;
+		tracks_pipelines = false;
+		statement_writes = false;
+	}
+	if (previous_query) {
+		previous_query->RecordEnd(/*interrupted=*/false, nullptr);
+	}
 	// A prior statement in a multi-statement query finished without error; commit its non-transactional COPY outputs.
 	CommitAllPending(context, /*include_transactional=*/false);
 }
@@ -2233,6 +2251,8 @@ void CoordinatorState::StatementEnd(ClientContext &context, optional_ptr<ErrorDa
 	shared_ptr<CoordinatorQuery> ended;
 	vector<PendingCopy> copies;
 	weak_ptr<BufferedData> ended_buffer;
+	bool tracked = false;
+	bool writes = false;
 	{
 		std::lock_guard<std::mutex> guard(lock);
 		ended = std::move(query);
@@ -2242,53 +2262,77 @@ void CoordinatorState::StatementEnd(ClientContext &context, optional_ptr<ErrorDa
 		ended_buffer = std::move(result_buffer);
 		result_buffer.reset();
 		completion_check.reset();
+		tracked = tracks_pipelines;
+		tracks_pipelines = false;
+		writes = statement_writes;
+		statement_writes = false;
 	}
+	bool interrupted = false;
 	if (ended) {
 		bool has_unread = false;
 		if (auto buf = ended_buffer.lock()) {
 			has_unread =
 			    buf->Lifetime() == ResultLifetime::DRAINING && (buf->HasObservableUnit() || buf->HasBlockedSink());
 		}
-		const bool interrupted = context.IsInterrupted() || !ended->PipelinesCompleted() || has_unread;
+		interrupted = context.IsInterrupted() || (tracked && !ended->PipelinesCompleted()) || has_unread;
+	}
+	const bool discard = (error && error->HasError()) || interrupted;
+	if (ended && discard) {
 		ended->RecordEnd(interrupted, error);
 	}
-	if (copies.empty()) {
-		ended.reset();
-		return;
+	bool has_pending_copy = false;
+	if (!copies.empty()) {
+		vector<string> worker_files;
+		vector<string> query_secrets;
+		if (ended) {
+			query_secrets = ended->SerializedSecrets();
+			for (const auto &copy : copies) {
+				if (discard || !copy.produced) {
+					ended->DiscardFiles(copy.directory_path, copy.file_tag, copy.new_directory);
+				}
+			}
+			// Stop Workers and join receiver threads before capturing CreatedFiles() so late FILE_CREATED notices from
+			// failing Workers are included before CoordinatorState sweeps stragglers or commits.
+			ended->Stop();
+			worker_files = ended->CreatedFiles();
+		}
+		for (auto &copy : copies) {
+			if (copy.serialized_secrets.empty() && !query_secrets.empty()) {
+				copy.serialized_secrets = query_secrets;
+			}
+			for (const auto &path : worker_files) {
+				if (IsPathWithinDirectory(path, copy.directory_path)) {
+					copy.created_files.push_back(path);
+				}
+			}
+			if (discard || !copy.produced) {
+				DiscardPending(context, copy);
+				continue;
+			}
+			pending_commits.push_back(std::move(copy));
+			has_pending_copy = true;
+		}
 	}
-	vector<string> worker_files;
-	vector<string> query_secrets;
 	if (ended) {
-		query_secrets = ended->SerializedSecrets();
-		for (const auto &copy : copies) {
-			if (error || !copy.produced) {
-				ended->DiscardFiles(copy.directory_path, copy.file_tag, copy.new_directory);
-			}
-		}
-		// Stop Workers and join receiver threads before capturing CreatedFiles() so late FILE_CREATED notices from
-		// failing Workers are included before CoordinatorState sweeps stragglers or commits.
+		// Release Worker slots and running_queries immediately before autocommit/rollback hooks run.
 		ended->Stop();
-		worker_files = ended->CreatedFiles();
-	}
-	ended.reset();
-	for (auto &copy : copies) {
-		if (copy.serialized_secrets.empty() && !query_secrets.empty()) {
-			copy.serialized_secrets = query_secrets;
+		if (!discard) {
+			// Defer recording success until TransactionRollback/QueryEnd confirms writes were not rolled back or
+			// invalidated.
+			std::lock_guard<std::mutex> guard(lock);
+			pending_outcome_query = std::move(ended);
+			pending_outcome_writes = writes || has_pending_copy;
 		}
-		for (const auto &path : worker_files) {
-			if (IsPathWithinDirectory(path, copy.directory_path)) {
-				copy.created_files.push_back(path);
-			}
-		}
-		if (error || !copy.produced) {
-			DiscardPending(context, copy);
-			continue;
-		}
-		pending_commits.push_back(std::move(copy));
 	}
 }
 
 void CoordinatorState::QueryEnd(ClientContext &context, optional_ptr<ErrorData> error) {
+	shared_ptr<CoordinatorQuery> pending_query;
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		pending_query = std::move(pending_outcome_query);
+		pending_outcome_writes = false;
+	}
 	// An abandoned streaming query inside an explicit transaction invalidates the transaction while passing
 	// error == nullptr to QueryEnd; check transaction validity unconditionally before committing.
 	const bool has_active_tx = context.transaction.HasActiveTransaction();
@@ -2301,6 +2345,9 @@ void CoordinatorState::QueryEnd(ClientContext &context, optional_ptr<ErrorData> 
 		} else {
 			DiscardCurrentQueryPending(context);
 		}
+		if (pending_query) {
+			pending_query->RecordEnd(/*interrupted=*/tx_invalidated, error);
+		}
 		return;
 	}
 	const bool include_transactional = !has_active_tx;
@@ -2308,14 +2355,32 @@ void CoordinatorState::QueryEnd(ClientContext &context, optional_ptr<ErrorData> 
 	for (auto &pending : pending_commits) {
 		pending.from_current_query = false;
 	}
+	if (pending_query) {
+		pending_query->RecordEnd(/*interrupted=*/false, nullptr);
+	}
 }
 
 void CoordinatorState::TransactionCommit(MetaTransaction &, ClientContext &context) {
 	CommitAllPending(context, /*include_transactional=*/true);
 }
 
-void CoordinatorState::TransactionRollback(MetaTransaction &, ClientContext &context, optional_ptr<ErrorData>) {
+void CoordinatorState::TransactionRollback(MetaTransaction &transaction, ClientContext &context,
+                                           optional_ptr<ErrorData> error) {
+	const bool has_error = error && error->HasError();
+	const bool discarded_copies = !pending_commits.empty();
 	DiscardAllPending(context);
+	shared_ptr<CoordinatorQuery> pending_query;
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		if (pending_outcome_query &&
+		    (has_error || pending_outcome_writes || discarded_copies || transaction.ModifiedDatabase())) {
+			pending_query = std::move(pending_outcome_query);
+			pending_outcome_writes = false;
+		}
+	}
+	if (pending_query) {
+		pending_query->RecordEnd(/*interrupted=*/!has_error, error);
+	}
 }
 
 } // namespace duckskein

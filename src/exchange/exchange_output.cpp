@@ -57,25 +57,29 @@ bool ExchangeOutput::Reserve(ConsumerState &consumer, idx_t bytes) {
 	return true;
 }
 
-bool ExchangeOutput::SendMessages(ConsumerState &consumer, const vector<shared_ptr<const MemoryStream>> &messages) {
-	bool accepted = false;
+idx_t ExchangeOutput::SendMessages(ConsumerState &consumer, const vector<shared_ptr<const MemoryStream>> &messages) {
+	idx_t delivered_rows = 0;
 	for (const auto &message : messages) {
 		const auto bytes = message->GetPosition();
 		if (!Reserve(consumer, bytes)) {
-			return false;
+			break;
 		}
 		if (consumer.target.spool) {
 			consumer.target.spool->Append(*message);
-		} else {
-			consumer.target.link->Send(MessageType::EXCHANGE_ROWS, message);
+		} else if (consumer.target.link->Send(MessageType::EXCHANGE_ROWS, message) == 0) {
+			std::unique_lock<std::mutex> guard(lock);
+			consumer.bytes_under_way -= MinValue(bytes, consumer.bytes_under_way);
+			consumer.closed = true;
+			WakeProducers(guard);
+			break;
 		}
 		bytes_sent += bytes;
 		if (metrics) {
 			metrics->AddExchangeBytesSent(bytes);
 		}
-		accepted = true;
+		delivered_rows += ChunkCodec::DecodeRowCount(message->GetData(), bytes);
 	}
-	return accepted;
+	return delivered_rows;
 }
 
 bool ExchangeOutput::PushLocally(ConsumerState &consumer, unique_ptr<DataChunk> chunk) {
@@ -93,18 +97,20 @@ bool ExchangeOutput::PushLocally(ConsumerState &consumer, unique_ptr<DataChunk> 
 void ExchangeOutput::Send(idx_t consumer_idx, unique_ptr<DataChunk> &chunk) {
 	const auto row_count = chunk->size();
 	auto &consumer = consumers[consumer_idx];
-	bool delivered = false;
+	idx_t delivered_rows = 0;
 	if (consumer.target.input) {
-		delivered = PushLocally(consumer, std::move(chunk));
+		if (PushLocally(consumer, std::move(chunk))) {
+			delivered_rows = row_count;
+		}
 	} else {
-		delivered =
+		delivered_rows =
 		    SendMessages(consumer, ChunkCodec::Encode(exchange, *chunk, consumer.target.spool != nullptr, allocator));
 		chunk->Reset();
 	}
-	if (delivered) {
-		rows_sent[consumer_idx] += row_count;
+	if (delivered_rows > 0) {
+		rows_sent[consumer_idx] += delivered_rows;
 		if (metrics) {
-			metrics->AddExchangeRowsSent(row_count);
+			metrics->AddExchangeRowsSent(delivered_rows);
 		}
 	}
 }
@@ -115,15 +121,18 @@ void ExchangeOutput::SendToAll(unique_ptr<DataChunk> &chunk) {
 		return;
 	}
 	const auto row_count = chunk->size();
-	idx_t delivered_consumers = 0;
+	idx_t max_delivered_rows = 0;
+	idx_t total_delivered_rows = 0;
 	const bool any_remote = std::any_of(consumers.begin(), consumers.end(),
 	                                    [](const ConsumerState &consumer) { return !consumer.target.input; });
 	if (any_remote) {
 		const bool to_files = consumers[0].target.spool != nullptr;
 		const auto messages = ChunkCodec::Encode(exchange, *chunk, to_files, allocator);
 		for (auto &consumer : consumers) {
-			if (!consumer.target.input && SendMessages(consumer, messages)) {
-				delivered_consumers++;
+			if (!consumer.target.input) {
+				const auto delivered = SendMessages(consumer, messages);
+				max_delivered_rows = MaxValue(max_delivered_rows, delivered);
+				total_delivered_rows += delivered;
 			}
 		}
 	}
@@ -131,7 +140,8 @@ void ExchangeOutput::SendToAll(unique_ptr<DataChunk> &chunk) {
 	for (auto &consumer : consumers) {
 		if (consumer.target.input) {
 			if (PushLocally(consumer, std::move(chunk))) {
-				delivered_consumers++;
+				max_delivered_rows = MaxValue(max_delivered_rows, row_count);
+				total_delivered_rows += row_count;
 			}
 			pushed_locally = true;
 			break;
@@ -140,11 +150,11 @@ void ExchangeOutput::SendToAll(unique_ptr<DataChunk> &chunk) {
 	if (!pushed_locally) {
 		chunk->Reset();
 	}
-	if (delivered_consumers > 0) {
-		rows_sent[0] += row_count;
-		if (metrics) {
-			metrics->AddExchangeRowsSent(row_count * delivered_consumers);
-		}
+	if (max_delivered_rows > 0) {
+		rows_sent[0] += max_delivered_rows;
+	}
+	if (total_delivered_rows > 0 && metrics) {
+		metrics->AddExchangeRowsSent(total_delivered_rows);
 	}
 }
 

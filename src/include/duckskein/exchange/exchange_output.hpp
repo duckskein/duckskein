@@ -81,7 +81,8 @@ private:
 
 	// Counts the bytes as under way. Returns false if the consumer needs no more rows.
 	bool Reserve(ConsumerState &consumer, idx_t bytes);
-	bool SendMessages(ConsumerState &consumer, const vector<shared_ptr<const MemoryStream>> &messages);
+	// Sends encoded frames until the consumer closes or rejects a frame; returns the exact number of delivered rows.
+	idx_t SendMessages(ConsumerState &consumer, const vector<shared_ptr<const MemoryStream>> &messages);
 	bool PushLocally(ConsumerState &consumer, unique_ptr<DataChunk> chunk);
 	bool HasRoom() const;
 	void WakeProducers(std::unique_lock<std::mutex> &guard);
