@@ -4962,13 +4962,15 @@ TEST_CASE("SnapshotScan codec validates default_expression, column_ids, types, n
 			FrozenSnapshotScan frozen;
 			string obstacle;
 			REQUIRE(TryFreezeSnapshotScan(*con.context, scan, frozen, obstacle));
-			auto split = SplitScanFiles(frozen.files, 3, /*ordered=*/true, [&](const vector<OpenFileInfo> &cut) {
-				vector<idx_t> counts;
-				for (const auto &file : cut) {
-					counts.push_back(CountSnapshotFileRowGroups(*con.context, frozen, file));
-				}
-				return counts;
-			});
+			const vector<string> split_workers {"w0", "w1", "w2"};
+			auto split =
+			    SplitScanFiles(frozen.files, split_workers, /*ordered=*/true, [&](const vector<OpenFileInfo> &cut) {
+				    vector<idx_t> counts;
+				    for (const auto &file : cut) {
+					    counts.push_back(CountSnapshotFileRowGroups(*con.context, frozen, file));
+				    }
+				    return counts;
+			    });
 			REQUIRE(split.size() == 3);
 			idx_t total_sliced_deletes = 0;
 			for (idx_t w = 0; w < 3; w++) {

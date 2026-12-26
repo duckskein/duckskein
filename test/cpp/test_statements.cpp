@@ -165,18 +165,32 @@ TEST_CASE("All Workers have work if a filter only passes neighboring files (DSK-
 	TestCluster cluster;
 	TestDirectory directory;
 	auto &coordinator = cluster.Coordinator();
-	for (idx_t file = 0; file < 9; file++) {
-		Run(coordinator,
-		    StringUtil::Format("COPY (SELECT i, i %% 50 AS g FROM range(%llu, %llu) t(i)) TO '%s'", file * 1000,
-		                       file * 1000 + 1000, directory.Path(std::to_string(file) + ".parquet")));
-	}
-	const auto files = "'" + directory.Path("*.parquet") + "'";
+	// 180 sorted files of 50 rows each (9,000 rows total). Under contiguous ordered splits, the middle third
+	// (60 neighboring files, 3,000 rows) would fall entirely on one Worker; Rendezvous hashing spreads them across
+	// all 3 Workers so every Worker shares the scan work.
+	Run(coordinator, "COPY (SELECT i, i % 50 AS g, printf('%03d', i // 50) AS bucket FROM range(9000) t(i)) TO '" +
+	                     directory.Path("data") + "' (FORMAT PARQUET, PARTITION_BY (bucket))");
+	const auto files = "read_parquet('" + directory.Path("data/**/*.parquet") + "', hive_partitioning = false)";
 	const string filter = " WHERE i >= 3000 AND i < 6000";
-	const auto text = Rows(
-	    *cluster.RunDistributed("EXPLAIN ANALYZE SELECT i, count(*) OVER (PARTITION BY g) FROM " + files + filter))[0];
+	const auto text = Rows(*cluster.RunDistributed(
+	    "EXPLAIN (ANALYZE, FORMAT json) SELECT i, count(*) OVER (PARTITION BY g) FROM " + files + filter))[0];
 	INFO(text);
-	REQUIRE(StringUtil::Contains(text, "3 Workers, 3000 rows"));
-	REQUIRE(StringUtil::Contains(text, "at most 1000 rows by one"));
+	// Match the scan stage (sends 3,000 rows to the window stage, not to the single Coordinator).
+	const std::regex scan_stage(
+	    R"("Stage \d+": "3 Workers, 3000 rows, [^"]+?, at most (\d+) rows by one and (\d+) to one")");
+	bool found_scan_stage = false;
+	for (auto it = std::sregex_iterator(text.begin(), text.end(), scan_stage); it != std::sregex_iterator(); ++it) {
+		const idx_t by_one = std::stoull((*it)[1].str());
+		const idx_t to_one = std::stoull((*it)[2].str());
+		if (to_one < 3000) {
+			found_scan_stage = true;
+			// Contiguous splitting puts all 3,000 rows on one Worker; Rendezvous hashing spreads the 60 files across
+			// all 3 Workers (expected 1,000 each, P(max > 1,900) < 1e-6).
+			REQUIRE(by_one > 0);
+			REQUIRE(by_one <= 1900);
+		}
+	}
+	REQUIRE(found_scan_stage);
 	cluster.Compare("SELECT i, count(*) OVER (PARTITION BY g) FROM " + files + filter);
 	// These depend on the order of the files.
 	cluster.Compare("SELECT * FROM " + files + filter, /*ordered=*/true);

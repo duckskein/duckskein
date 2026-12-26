@@ -49,14 +49,15 @@ void EstimateRowsByFileSize(ClientContext &context, const LogicalGet &scan);
 // row groups to split by.
 vector<idx_t> CountRowGroups(ClientContext &context, const PhysicalTableScan &scan, const vector<OpenFileInfo> &files);
 
-// Splits a scan into `worker_count` parts of about the same number of bytes. If `ordered`, reading the parts one after
-// the other gives the rows in the order of a local scan. Otherwise, the Workers get the files in turns, because files
-// next to each other often have similar values, and a filter would leave all of the work to a few Workers.
-// Some parts are empty if there is not enough to split. Cuts lie between files, or between the row groups of a file
-// that would make the parts too uneven. Only those files, fewer than there are Workers, are passed to
-// `count_row_groups`, which has to open them.
+// Splits a scan into `workers.size()` parts of about the same number of bytes. If `ordered`, reading the parts one
+// after the other gives the rows in the order of a local scan. Otherwise, files are assigned to Workers by bounded-load
+// Rendezvous (HRW) hashing keyed on each file's path and each Worker's endpoint so that cache locality survives file
+// subsetting, appends, and cluster membership changes while keeping every Worker's byte share bounded.
+// Some parts are empty if there is not enough to split. Cuts lie between files, or between the row groups of files
+// that would otherwise make the parts too uneven. Only those files are passed to `count_row_groups`, which has to open
+// them.
 vector<shared_ptr<MultiFileList>>
-SplitScanFiles(vector<ScanFile> files, uint32_t worker_count, bool ordered,
+SplitScanFiles(vector<ScanFile> files, const vector<string> &workers, bool ordered,
                const std::function<vector<idx_t>(const vector<OpenFileInfo> &)> &count_row_groups);
 
 // Returns the output columns of `scan` whose value is a single Hive partition constant per file.

@@ -1,4 +1,5 @@
 #include "catch.hpp"
+#include "test_cluster.hpp"
 
 #include "duckskein/planning/scan_files.hpp"
 
@@ -17,8 +18,13 @@
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/planner.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
+#include <map>
+#include <numeric>
+#include <random>
+#include <set>
 
 using namespace duckdb;
 using namespace duckdb::duckskein;
@@ -181,8 +187,16 @@ TEST_CASE("Scans are split into parts of about equal size (DSK-SOURCE-006, DSK-S
 	// The files whose metadata was read. A file without an entry in `row_groups` has one row group.
 	vector<string> opened;
 	unordered_map<string, idx_t> row_groups;
+	const auto make_workers = [](uint32_t count) {
+		vector<string> workers;
+		workers.reserve(count);
+		for (uint32_t i = 0; i < count; i++) {
+			workers.push_back("127.0.0.1:" + std::to_string(40000 + i));
+		}
+		return workers;
+	};
 	const auto split = [&](const vector<ScanFile> &files, uint32_t worker_count, bool ordered = true) {
-		return SplitScanFiles(files, worker_count, ordered, [&](const vector<OpenFileInfo> &cut_files) {
+		return SplitScanFiles(files, make_workers(worker_count), ordered, [&](const vector<OpenFileInfo> &cut_files) {
 			vector<idx_t> counts;
 			for (const auto &info : cut_files) {
 				opened.push_back(info.path);
@@ -237,28 +251,38 @@ TEST_CASE("Scans are split into parts of about equal size (DSK-SOURCE-006, DSK-S
 		        vector<string> {"a b[0,3)", "b[3,10) c[0,7)", "c[7,10) d"});
 		REQUIRE(opened == vector<string> {"b", "c"});
 	}
-	SECTION("Without an order, every part has files from the whole list") {
+	SECTION("Without an order, files spread across workers with bounded byte balance") {
 		vector<ScanFile> files;
 		for (idx_t i = 0; i < 12; i++) {
-			files.push_back(file(std::to_string(i), 100));
+			files.push_back(file("f_" + std::to_string(i) + ".parquet", 100));
 		}
-		REQUIRE(describe(split(files, 3, /*ordered=*/false)) == vector<string> {"0 3 6 9", "1 4 7 10", "2 5 8 11"});
+		const auto parts = split(files, 3, /*ordered=*/false);
+		REQUIRE(parts.size() == 3);
 		REQUIRE(opened.empty());
-		// The sizes still decide how much a part has.
-		row_groups = {{"6", 10}, {"11", 10}};
-		files.resize(8);
-		files[0].size_bytes = 200;
-		REQUIRE(describe(split(files, 3, /*ordered=*/false)) == vector<string> {"0 3", "6 1 4", "7 2 5"});
-		files[6].size_bytes = 400;
-		REQUIRE(describe(split(files, 3, /*ordered=*/false)) == vector<string> {"0 3 6[0,2)", "6[2,10) 1", "4 7 2 5"});
-		REQUIRE(describe(split({file("a", 10), file("b", 10)}, 5, /*ordered=*/false)) ==
-		        describe(split({file("a", 10), file("b", 10)}, 5)));
+		std::set<string> seen;
+		for (const auto &part : parts) {
+			const auto entries = part->GetAllFiles();
+			REQUIRE(entries.size() >= 3);
+			REQUIRE(entries.size() <= 4);
+			for (const auto &entry : entries) {
+				REQUIRE_FALSE(entry.row_groups.has_value());
+				REQUIRE(seen.insert(entry.path).second);
+			}
+		}
+		REQUIRE(seen.size() == 12);
 	}
-	SECTION("Fewer files than workers") {
+	SECTION("Fewer files than workers and boundary worker counts") {
 		auto parts = describe(split({file("a", 10), file("b", 10)}, 5));
 		REQUIRE(parts.size() == 5);
 		REQUIRE(StringUtil::Join(parts, "") == "ab");
+		opened.clear();
 		REQUIRE(describe(split({}, 2)) == vector<string> {"", ""});
+		REQUIRE(describe(split({}, 2, /*ordered=*/false)) == vector<string> {"", ""});
+		REQUIRE(split({file("a", 10)}, 0, /*ordered=*/true).empty());
+		REQUIRE(split({file("a", 10)}, 0, /*ordered=*/false).empty());
+		REQUIRE(describe(split({file("a", 10), file("b", 20)}, 1, /*ordered=*/true)) == vector<string> {"a b"});
+		REQUIRE(describe(split({file("a", 10), file("b", 20)}, 1, /*ordered=*/false)) == vector<string> {"a b"});
+		REQUIRE(opened.empty());
 	}
 	SECTION("Thousands of files keep their order, and no part exceeds its share by more than one file") {
 		constexpr idx_t FILE_COUNT = 5000;
@@ -374,4 +398,515 @@ TEST_CASE(
 		EstimateRowsByFileSize(*fixture.con.context, get);
 		REQUIRE(tf_data.cardinality == 77);
 	});
+}
+
+namespace {
+
+ScanFile MakeScanFile(const string &path, uint64_t size_bytes, idx_t file_index = DConstants::INVALID_INDEX) {
+	OpenFileInfo info(path);
+	if (file_index != DConstants::INVALID_INDEX) {
+		info.file_index = file_index;
+	}
+	return ScanFile {std::move(info), size_bytes};
+}
+
+// Maps each whole file path to its assigned Worker endpoint string, verifying no duplicates or partial slices.
+std::map<string, string> MapWholeFilesToEndpoints(const vector<shared_ptr<MultiFileList>> &parts,
+                                                  const vector<string> &workers) {
+	REQUIRE(parts.size() == workers.size());
+	std::map<string, string> mapping;
+	for (idx_t w = 0; w < parts.size(); w++) {
+		for (const auto &entry : parts[w]->GetAllFiles()) {
+			REQUIRE_FALSE(entry.row_groups.has_value());
+			REQUIRE(mapping.emplace(entry.path, workers[w]).second);
+		}
+	}
+	return mapping;
+}
+
+// Verifies exact coverage of every file and row group across all Workers, strict non-adjacency of same-file ranges on
+// each Worker (coalescing invariant), and no redundant full-file RowGroupRange. Returns each Worker's byte load.
+vector<double> VerifySplitCoverage(const vector<ScanFile> &files, const vector<shared_ptr<MultiFileList>> &parts,
+                                   const unordered_map<string, idx_t> &row_groups) {
+	unordered_map<string, uint64_t> file_sizes;
+	unordered_map<string, idx_t> file_rgs;
+	for (const auto &f : files) {
+		file_sizes[f.file.path] = f.size_bytes;
+		const auto it = row_groups.find(f.file.path);
+		file_rgs[f.file.path] = it == row_groups.end() ? 1 : it->second;
+	}
+	unordered_map<string, vector<bool>> covered;
+	for (const auto &kv : file_rgs) {
+		covered[kv.first].assign(kv.second, false);
+	}
+	vector<double> worker_bytes(parts.size(), 0.0);
+	for (idx_t w = 0; w < parts.size(); w++) {
+		const auto entries = parts[w]->GetAllFiles();
+		for (idx_t e = 0; e < entries.size(); e++) {
+			const auto &entry = entries[e];
+			REQUIRE(file_rgs.count(entry.path) == 1);
+			const idx_t total_rgs = file_rgs[entry.path];
+			idx_t start = 0;
+			idx_t end = total_rgs;
+			if (entry.row_groups.has_value()) {
+				start = entry.row_groups->start;
+				end = entry.row_groups->end;
+				REQUIRE(start < end);
+				REQUIRE(end <= total_rgs);
+				// A full-file range must be emitted without row_groups.
+				REQUIRE_FALSE((start == 0 && end == total_rgs));
+			}
+			// Adjacent ranges of the same file on the same Worker must have been coalesced.
+			if (e > 0 && entries[e - 1].path == entry.path) {
+				REQUIRE(entries[e - 1].row_groups.has_value());
+				REQUIRE(entry.row_groups.has_value());
+				REQUIRE(entries[e - 1].row_groups->end < start);
+			}
+			for (idx_t rg = start; rg < end; rg++) {
+				REQUIRE_FALSE(covered[entry.path][rg]);
+				covered[entry.path][rg] = true;
+			}
+			worker_bytes[w] += static_cast<double>(file_sizes[entry.path]) * static_cast<double>(end - start) /
+			                   static_cast<double>(total_rgs);
+		}
+	}
+	for (const auto &kv : covered) {
+		for (idx_t rg = 0; rg < kv.second.size(); rg++) {
+			INFO(kv.first << " rg=" << rg);
+			REQUIRE(kv.second[rg]);
+		}
+	}
+	return worker_bytes;
+}
+
+// Maps each (path, rg) to its assigned Worker endpoint string for order-invariance checks on sliced splits.
+std::map<pair<string, idx_t>, string> MapRowGroupsToEndpoints(const vector<shared_ptr<MultiFileList>> &parts,
+                                                              const vector<string> &workers,
+                                                              const unordered_map<string, idx_t> &row_groups) {
+	REQUIRE(parts.size() == workers.size());
+	std::map<pair<string, idx_t>, string> mapping;
+	for (idx_t w = 0; w < parts.size(); w++) {
+		for (const auto &entry : parts[w]->GetAllFiles()) {
+			const auto it = row_groups.find(entry.path);
+			const idx_t total_rgs = it == row_groups.end() ? 1 : it->second;
+			const idx_t start = entry.row_groups ? entry.row_groups->start : 0;
+			const idx_t end = entry.row_groups ? entry.row_groups->end : total_rgs;
+			for (idx_t rg = start; rg < end; rg++) {
+				REQUIRE(mapping.emplace(make_pair(entry.path, rg), workers[w]).second);
+			}
+		}
+	}
+	return mapping;
+}
+
+} // namespace
+
+TEST_CASE("Unordered scans use bounded-load Rendezvous hashing (DSK-SOURCE-006, DSK-SOURCE-016, DSK-SOURCE-021)",
+          "[duckskein][provider]") {
+	vector<string> opened;
+	unordered_map<string, idx_t> row_groups;
+	const auto run_split = [&](const vector<ScanFile> &files, const vector<string> &workers) {
+		opened.clear();
+		return SplitScanFiles(files, workers, /*ordered=*/false, [&](const vector<OpenFileInfo> &cut_files) {
+			vector<idx_t> counts;
+			counts.reserve(cut_files.size());
+			for (const auto &info : cut_files) {
+				opened.push_back(info.path);
+				const auto it = row_groups.find(info.path);
+				counts.push_back(it == row_groups.end() ? 1 : it->second);
+			}
+			return counts;
+		});
+	};
+	const auto make_heterogeneous_files = [](idx_t count, idx_t start_id = 0) {
+		vector<ScanFile> files;
+		files.reserve(count);
+		for (idx_t i = 0; i < count; i++) {
+			const idx_t id = start_id + i;
+			const uint64_t size = (1000000ULL) * (1ULL + ((id * 7919ULL + 13ULL) % 10ULL));
+			files.push_back(MakeScanFile("s3://lake/table/part_" + std::to_string(id) + ".parquet", size, i));
+		}
+		return files;
+	};
+	const vector<string> four_workers {"10.0.0.1:4000", "10.0.0.2:4000", "10.0.0.3:4000", "10.0.0.4:4000"};
+
+	SECTION("Input file shuffling and Worker list permutations preserve the exact endpoint mapping") {
+		auto files = make_heterogeneous_files(120);
+		const auto base_parts = run_split(files, four_workers);
+		REQUIRE(opened.empty());
+		const auto base_map = MapWholeFilesToEndpoints(base_parts, four_workers);
+		REQUIRE(base_map.size() == 120);
+
+		// Intra-worker entries preserve their relative input order and original file_index.
+		for (const auto &part : base_parts) {
+			idx_t prev_idx = 0;
+			bool first = true;
+			for (const auto &entry : part->GetAllFiles()) {
+				REQUIRE(entry.file_index.IsValid());
+				if (!first) {
+					REQUIRE(entry.file_index.GetIndex() > prev_idx);
+				}
+				prev_idx = entry.file_index.GetIndex();
+				first = false;
+			}
+		}
+
+		// Reversed input files keep the exact same Worker endpoint assignment.
+		auto reversed = files;
+		std::reverse(reversed.begin(), reversed.end());
+		REQUIRE(MapWholeFilesToEndpoints(run_split(reversed, four_workers), four_workers) == base_map);
+
+		// Shuffled input files with reassigned file_index values keep the exact same Worker endpoint assignment.
+		auto shuffled = files;
+		std::mt19937 rng(42);
+		std::shuffle(shuffled.begin(), shuffled.end(), rng);
+		for (idx_t i = 0; i < shuffled.size(); i++) {
+			shuffled[i].file.file_index = i;
+		}
+		REQUIRE(MapWholeFilesToEndpoints(run_split(shuffled, four_workers), four_workers) == base_map);
+
+		// Permuting the Worker list keeps every file on the exact same Worker endpoint.
+		const vector<string> permuted_a {"10.0.0.3:4000", "10.0.0.1:4000", "10.0.0.4:4000", "10.0.0.2:4000"};
+		const vector<string> permuted_b {"10.0.0.4:4000", "10.0.0.3:4000", "10.0.0.2:4000", "10.0.0.1:4000"};
+		REQUIRE(MapWholeFilesToEndpoints(run_split(files, permuted_a), permuted_a) == base_map);
+		REQUIRE(MapWholeFilesToEndpoints(run_split(files, permuted_b), permuted_b) == base_map);
+	}
+
+	SECTION("Dropping 20% of files preserves >= 85% locality for surviving files") {
+		const auto full = make_heterogeneous_files(400);
+		const auto full_map = MapWholeFilesToEndpoints(run_split(full, four_workers), four_workers);
+		REQUIRE(opened.empty());
+
+		// Prefix drop (first 81 files pruned, intentionally not a multiple of worker count).
+		vector<ScanFile> drop_prefix(full.begin() + 81, full.end());
+		const auto prefix_map = MapWholeFilesToEndpoints(run_split(drop_prefix, four_workers), four_workers);
+		REQUIRE(opened.empty());
+		idx_t prefix_kept = 0;
+		for (const auto &kv : prefix_map) {
+			if (full_map.at(kv.first) == kv.second) {
+				prefix_kept++;
+			}
+		}
+		const double prefix_ratio = static_cast<double>(prefix_kept) / static_cast<double>(prefix_map.size());
+		INFO("prefix drop locality = " << prefix_ratio);
+		REQUIRE(prefix_ratio >= 0.85);
+
+		// Strided drop (every 5th file pruned).
+		vector<ScanFile> drop_strided;
+		for (idx_t i = 0; i < full.size(); i++) {
+			if (i % 5 != 0) {
+				drop_strided.push_back(full[i]);
+			}
+		}
+		const auto strided_map = MapWholeFilesToEndpoints(run_split(drop_strided, four_workers), four_workers);
+		REQUIRE(opened.empty());
+		idx_t strided_kept = 0;
+		for (const auto &kv : strided_map) {
+			if (full_map.at(kv.first) == kv.second) {
+				strided_kept++;
+			}
+		}
+		const double strided_ratio = static_cast<double>(strided_kept) / static_cast<double>(strided_map.size());
+		INFO("strided drop locality = " << strided_ratio);
+		REQUIRE(strided_ratio >= 0.85);
+	}
+
+	SECTION("Appending 20% new files preserves >= 85% locality for existing files") {
+		const auto initial = make_heterogeneous_files(400, 0);
+		const auto initial_map = MapWholeFilesToEndpoints(run_split(initial, four_workers), four_workers);
+		REQUIRE(opened.empty());
+
+		auto extended = initial;
+		const auto appended = make_heterogeneous_files(100, 400);
+		extended.insert(extended.end(), appended.begin(), appended.end());
+		const auto extended_map = MapWholeFilesToEndpoints(run_split(extended, four_workers), four_workers);
+		REQUIRE(opened.empty());
+
+		idx_t kept = 0;
+		for (const auto &kv : initial_map) {
+			if (extended_map.at(kv.first) == kv.second) {
+				kept++;
+			}
+		}
+		const double ratio = static_cast<double>(kept) / static_cast<double>(initial_map.size());
+		INFO("append locality = " << ratio);
+		REQUIRE(ratio >= 0.85);
+	}
+
+	SECTION("Removing any Worker (including a middle Worker) preserves >= 85% locality on surviving Workers") {
+		const auto files = make_heterogeneous_files(400);
+		const auto full_map = MapWholeFilesToEndpoints(run_split(files, four_workers), four_workers);
+		double total_bytes = 0.0;
+		for (const auto &f : files) {
+			total_bytes += static_cast<double>(f.size_bytes);
+		}
+		const double share_3 = total_bytes / 3.0;
+
+		for (idx_t removed = 0; removed < four_workers.size(); removed++) {
+			vector<string> reduced;
+			for (idx_t w = 0; w < four_workers.size(); w++) {
+				if (w != removed) {
+					reduced.push_back(four_workers[w]);
+				}
+			}
+			const auto reduced_parts = run_split(files, reduced);
+			REQUIRE(opened.empty());
+			const auto reduced_map = MapWholeFilesToEndpoints(reduced_parts, reduced);
+			const auto loads = VerifySplitCoverage(files, reduced_parts, row_groups);
+			for (const double load : loads) {
+				REQUIRE(load <= share_3 * 1.15 + 1e-6);
+			}
+
+			idx_t surviving_total = 0;
+			idx_t surviving_kept = 0;
+			for (const auto &kv : full_map) {
+				if (kv.second == four_workers[removed]) {
+					REQUIRE(reduced_map.at(kv.first) != four_workers[removed]);
+				} else {
+					surviving_total++;
+					if (reduced_map.at(kv.first) == kv.second) {
+						surviving_kept++;
+					}
+				}
+			}
+			const double ratio = static_cast<double>(surviving_kept) / static_cast<double>(surviving_total);
+			INFO("removed worker index " << removed << " surviving locality = " << ratio);
+			REQUIRE(ratio >= 0.85);
+		}
+	}
+
+	SECTION("Adding a Worker (3 -> 4) moves ~25% of files and preserves >= 70% locality") {
+		const vector<string> three_workers {"10.0.0.1:4000", "10.0.0.2:4000", "10.0.0.3:4000"};
+		const auto files = make_heterogeneous_files(400);
+		const auto before_map = MapWholeFilesToEndpoints(run_split(files, three_workers), three_workers);
+		const auto after_parts = run_split(files, four_workers);
+		REQUIRE(opened.empty());
+		const auto after_map = MapWholeFilesToEndpoints(after_parts, four_workers);
+
+		idx_t kept = 0;
+		idx_t moved_to_new = 0;
+		for (const auto &kv : before_map) {
+			if (after_map.at(kv.first) == kv.second) {
+				kept++;
+			} else if (after_map.at(kv.first) == four_workers[3]) {
+				moved_to_new++;
+			}
+		}
+		const double kept_ratio = static_cast<double>(kept) / static_cast<double>(before_map.size());
+		const double new_ratio = static_cast<double>(moved_to_new) / static_cast<double>(before_map.size());
+		INFO("scale-out kept = " << kept_ratio << ", moved_to_new = " << new_ratio);
+		REQUIRE(kept_ratio >= 0.70);
+		REQUIRE(new_ratio >= 0.15);
+		REQUIRE(new_ratio <= 0.35);
+	}
+
+	SECTION("Bounded load balance across 500 heterogeneous files (10x size variation) and 5 Workers with zero opens") {
+		const vector<string> five_workers {"10.0.0.1:4000", "10.0.0.2:4000", "10.0.0.3:4000", "10.0.0.4:4000",
+		                                   "10.0.0.5:4000"};
+		const auto files = make_heterogeneous_files(500);
+		const auto parts = run_split(files, five_workers);
+		REQUIRE(opened.empty());
+		const auto loads = VerifySplitCoverage(files, parts, row_groups);
+		const double total = std::accumulate(loads.begin(), loads.end(), 0.0);
+		const double share = total / 5.0;
+		for (const double load : loads) {
+			REQUIRE(load <= share * 1.15 + 1e-6);
+		}
+	}
+
+	SECTION("Oversized single file and multi-RG files slice, balance, and coalesce cleanly") {
+		// 1 huge file with 16 row groups across 4 Workers -> exact 4 RGs each.
+		row_groups = {{"big.parquet", 16}};
+		const vector<ScanFile> one_big {MakeScanFile("big.parquet", 1600)};
+		const auto parts_16 = run_split(one_big, four_workers);
+		REQUIRE(opened == vector<string> {"big.parquet"});
+		const auto loads_16 = VerifySplitCoverage(one_big, parts_16, row_groups);
+		for (const double load : loads_16) {
+			REQUIRE(load == Approx(400.0));
+		}
+
+		// 1 huge file with 104 row groups across 3 Workers -> tests power-of-2 stride > 1 without overflow.
+		const vector<string> three_workers {"10.0.0.1:4000", "10.0.0.2:4000", "10.0.0.3:4000"};
+		row_groups = {{"huge.parquet", 104}};
+		const vector<ScanFile> one_huge {MakeScanFile("huge.parquet", 10400)};
+		const auto parts_104 = run_split(one_huge, three_workers);
+		REQUIRE(opened == vector<string> {"huge.parquet"});
+		const auto loads_104 = VerifySplitCoverage(one_huge, parts_104, row_groups);
+		const double share_104 = 10400.0 / 3.0;
+		for (const double load : loads_104) {
+			REQUIRE(load <= share_104 * 1.15 + 1e-6);
+		}
+
+		// 4 equal files of 30 MB (10 RGs each) across 3 Workers -> opens ONLY 1 overflowing file, stays
+		// order-invariant.
+		row_groups = {{"a.parquet", 10}, {"b.parquet", 10}, {"c.parquet", 10}, {"d.parquet", 10}};
+		const vector<ScanFile> four_files {MakeScanFile("a.parquet", 30000000), MakeScanFile("b.parquet", 30000000),
+		                                   MakeScanFile("c.parquet", 30000000), MakeScanFile("d.parquet", 30000000)};
+		const auto parts_4 = run_split(four_files, three_workers);
+		REQUIRE(opened.size() == 1);
+		const auto loads_4 = VerifySplitCoverage(four_files, parts_4, row_groups);
+		for (const double load : loads_4) {
+			REQUIRE(load <= 40000000.0 * 1.15 + 1e-6);
+		}
+		auto four_reversed = four_files;
+		std::reverse(four_reversed.begin(), four_reversed.end());
+		REQUIRE(MapRowGroupsToEndpoints(run_split(four_reversed, three_workers), three_workers, row_groups) ==
+		        MapRowGroupsToEndpoints(parts_4, three_workers, row_groups));
+
+		// Mixed unsplittable + splittable: overflowing file has 1 RG while the other 3 have 10 RGs.
+		const string first_opened = opened[0];
+		row_groups[first_opened] = 1;
+		const auto parts_mixed = run_split(four_files, three_workers);
+		REQUIRE(opened.size() == 4);
+		const auto loads_mixed = VerifySplitCoverage(four_files, parts_mixed, row_groups);
+		for (const double load : loads_mixed) {
+			REQUIRE(load <= 40000000.0 * 1.15 + 1e-6);
+		}
+	}
+
+	SECTION("Whole-file coalescing clears row_groups when all slices of a file land on one Worker") {
+		// Force a 2-RG file to be sliced across 2 Workers; across several seeds at least one file has both slices on
+		// the same Worker and must be emitted without a RowGroupRange.
+		const vector<string> two_workers {"10.0.0.1:4000", "10.0.0.2:4000"};
+		bool observed_whole_coalesce = false;
+		for (idx_t trial = 0; trial < 32 && !observed_whole_coalesce; trial++) {
+			const string p0 = "t" + std::to_string(trial) + "_a.parquet";
+			const string p1 = "t" + std::to_string(trial) + "_b.parquet";
+			const string p2 = "t" + std::to_string(trial) + "_c.csv";
+			row_groups = {{p0, 2}, {p1, 2}, {p2, 1}};
+			// 3 files of 30 MB across 2 Workers (share=45, cap=51.75): third file overflows; if it is p2 (1 RG),
+			// Round 2 slices p0 and p1 into 2 slices of 15 MB each.
+			const vector<ScanFile> files {MakeScanFile(p0, 30), MakeScanFile(p1, 30), MakeScanFile(p2, 30)};
+			const auto parts = run_split(files, two_workers);
+			VerifySplitCoverage(files, parts, row_groups);
+			for (const auto &part : parts) {
+				for (const auto &entry : part->GetAllFiles()) {
+					if ((entry.path == p0 || entry.path == p1) && !entry.row_groups.has_value()) {
+						observed_whole_coalesce = true;
+					}
+				}
+			}
+		}
+		REQUIRE(observed_whole_coalesce);
+	}
+
+	SECTION("Unsplittable fallbacks and duplicate Worker endpoints behave deterministically") {
+		// Fewer unsplittable files than Workers (2 files across 5 Workers).
+		const vector<string> five_workers {"w0", "w1", "w2", "w3", "w4"};
+		const vector<ScanFile> two_csvs {MakeScanFile("a.csv", 100), MakeScanFile("b.csv", 100)};
+		const auto parts_few = run_split(two_csvs, five_workers);
+		REQUIRE(parts_few.size() == 5);
+		const auto loads_few = VerifySplitCoverage(two_csvs, parts_few, row_groups);
+		idx_t non_empty = 0;
+		for (const double load : loads_few) {
+			if (load > 0.0) {
+				non_empty++;
+				REQUIRE(load == Approx(100.0));
+			}
+		}
+		REQUIRE(non_empty == 2);
+
+		// 1 giant unsplittable file (500 MB) + 20 small files (1 MB) across 4 Workers: only giant file is opened.
+		vector<ScanFile> giant_plus_small {MakeScanFile("giant.csv", 500000000)};
+		for (idx_t i = 0; i < 20; i++) {
+			giant_plus_small.push_back(MakeScanFile("small_" + std::to_string(i) + ".parquet", 1000000));
+		}
+		const auto parts_giant = run_split(giant_plus_small, four_workers);
+		REQUIRE(opened == vector<string> {"giant.csv"});
+		const auto loads_giant = VerifySplitCoverage(giant_plus_small, parts_giant, row_groups);
+		idx_t giant_workers = 0;
+		for (const double load : loads_giant) {
+			if (load >= 500000000.0) {
+				REQUIRE(load == Approx(500000000.0));
+				giant_workers++;
+			} else {
+				REQUIRE(load <= 20000000.0);
+			}
+		}
+		REQUIRE(giant_workers == 1);
+
+		// 4 equal unsplittable files (30 MB each) across 3 Workers: falls back without dropping any file.
+		const vector<string> three_workers {"10.0.0.1:4000", "10.0.0.2:4000", "10.0.0.3:4000"};
+		const vector<ScanFile> four_csvs {MakeScanFile("c0.csv", 30), MakeScanFile("c1.csv", 30),
+		                                  MakeScanFile("c2.csv", 30), MakeScanFile("c3.csv", 30)};
+		const auto parts_csvs = run_split(four_csvs, three_workers);
+		auto loads_csvs = VerifySplitCoverage(four_csvs, parts_csvs, row_groups);
+		std::sort(loads_csvs.begin(), loads_csvs.end());
+		REQUIRE(loads_csvs[0] == Approx(30.0));
+		REQUIRE(loads_csvs[1] == Approx(30.0));
+		REQUIRE(loads_csvs[2] == Approx(60.0));
+
+		// Duplicate Worker endpoint strings still distribute files across every slot.
+		const vector<string> dup_workers {"dup:4000", "dup:4000", "dup:4000"};
+		const auto dup_files = make_heterogeneous_files(120);
+		const auto dup_parts = run_split(dup_files, dup_workers);
+		REQUIRE(opened.empty());
+		const auto dup_loads = VerifySplitCoverage(dup_files, dup_parts, row_groups);
+		const double dup_total = std::accumulate(dup_loads.begin(), dup_loads.end(), 0.0);
+		for (const double load : dup_loads) {
+			REQUIRE(load <= (dup_total / 3.0) * 1.15 + 1e-6);
+		}
+	}
+}
+
+TEST_CASE(
+    "Distributed cluster scans match local DuckDB with Rendezvous file assignment (DSK-SOURCE-006, DSK-SOURCE-016)",
+    "[duckskein][provider]") {
+	TestCluster cluster(4, 2);
+	TestDirectory dir;
+	auto &con = cluster.Coordinator();
+
+	// 12 heterogeneous Parquet files for unordered and ordered multi-file scans.
+	for (idx_t f = 0; f < 12; f++) {
+		const idx_t rows = 200 + (f % 4) * 300;
+		Run(con, StringUtil::Format(
+		             "COPY (SELECT %llu * 10000 + i AS id, (i %% 17) AS grp, 'val_' || i AS s FROM range(%llu) r(i)) "
+		             "TO '%s'",
+		             f, rows, dir.Path("multi_" + std::to_string(f) + ".parquet")));
+	}
+	// Single multi-row-group Parquet file for unordered row-group slicing across Workers.
+	Run(con, StringUtil::Format("COPY (SELECT i AS id, i %% 11 AS grp, 'rg_' || i AS s FROM range(40000) r(i)) "
+	                            "TO '%s' (ROW_GROUP_SIZE 2500)",
+	                            dir.Path("single_multi_rg.parquet")));
+
+	// Hive-partitioned datasets for verifying partition-aligned joins remain untouched.
+	for (idx_t p = 0; p < 6; p++) {
+		const auto pdir_a = dir.Path("hive_a/p=" + std::to_string(p));
+		const auto pdir_b = dir.Path("hive_b/p=" + std::to_string(p));
+		std::filesystem::create_directories(pdir_a);
+		std::filesystem::create_directories(pdir_b);
+		Run(con, StringUtil::Format("COPY (SELECT i AS k, i * 2 AS va FROM range(%llu * 100, %llu * 100 + 100) r(i)) "
+		                            "TO '%s/part.parquet'",
+		                            p, p, pdir_a));
+		Run(con, StringUtil::Format("COPY (SELECT i AS k, i * 3 AS vb FROM range(%llu * 100, %llu * 100 + 100) r(i)) "
+		                            "TO '%s/part.parquet'",
+		                            p, p, pdir_b));
+	}
+
+	const string multi = "'" + dir.Path("multi_*.parquet") + "'";
+	const string single_rg = "'" + dir.Path("single_multi_rg.parquet") + "'";
+	const string hive_a = "read_parquet('" + dir.Path("hive_a/**/*.parquet") + "', hive_partitioning = true)";
+	const string hive_b = "read_parquet('" + dir.Path("hive_b/**/*.parquet") + "', hive_partitioning = true)";
+
+	// Unordered aggregates, ORDER BY, and LIMIT over multi-file dataset.
+	cluster.Compare("SELECT count(*), sum(id), min(s), max(s) FROM read_parquet(" + multi + ")");
+	cluster.Compare("SELECT grp, count(*), sum(id) FROM read_parquet(" + multi + ") GROUP BY grp");
+	cluster.Compare("SELECT id, s FROM read_parquet(" + multi + ") ORDER BY id DESC LIMIT 25", /*ordered=*/true);
+
+	// Ordered scan (PreserveInsertionOrder = true) must keep exact local order.
+	cluster.Compare("SELECT id, s FROM read_parquet(" + multi + ")", /*ordered=*/true);
+
+	// Single multi-row-group Parquet file under unordered execution.
+	cluster.Compare("SELECT grp, count(*), sum(id) FROM read_parquet(" + single_rg + ") GROUP BY grp");
+	cluster.Compare("SELECT id, s FROM read_parquet(" + single_rg + ") ORDER BY id LIMIT 30", /*ordered=*/true);
+
+	// Explicit preserve_insertion_order = false unordered scan.
+	Run(con, "SET preserve_insertion_order = false");
+	cluster.Compare("SELECT id, grp, s FROM read_parquet(" + multi + ")");
+	cluster.Compare("SELECT id, grp FROM read_parquet(" + single_rg + ")");
+	Run(con, "SET preserve_insertion_order = true");
+
+	// Hive-partitioned colocated join (SplitScanFilesByPartition remains intact).
+	cluster.Compare("SELECT a.p, count(*), sum(a.va + b.vb) FROM " + hive_a + " a JOIN " + hive_b +
+	                " b ON a.p = b.p AND a.k = b.k GROUP BY a.p");
 }
