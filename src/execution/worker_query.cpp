@@ -893,10 +893,7 @@ PhysicalOperator &WorkerQuery::ApplyRuntimeFilters(PhysicalPlan &plan, PhysicalO
 				            : JoinKeyFilter::PutLateAbove(late, plan, root, target.column);
 			} else if (target.scan.GetIndex() < scans.size()) {
 				auto &scan = scans[target.scan.GetIndex()].get();
-				if (target.column >= scan.column_ids.size()) {
-					throw SerializationException("a runtime filter targets a column that the scan does not have");
-				}
-				const auto &column_type = scan.returned_types[scan.column_ids[target.column].GetPrimaryIndex()];
+				const auto &column_type = JoinKeyFilter::FilterColumnType(scan, target.column);
 				get_or_register(filter.id, column_type, keys, late);
 				if (keys) {
 					JoinKeyFilter::PushInto(keys, scan, target.column);

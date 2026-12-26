@@ -5,6 +5,7 @@
 #include "duckdb/common/serializer/memory_stream.hpp"
 #include "duckdb/common/vector_operations/vector_operations.hpp"
 #include "duckdb/execution/expression_executor.hpp"
+#include "duckdb/execution/operator/scan/physical_table_scan.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
@@ -15,6 +16,7 @@
 #include "duckskein/execution/query_messages.hpp"
 #include "duckskein/execution/worker_server.hpp"
 #include "duckskein/network/tcp_transport.hpp"
+#include "duckskein/planning/plan_operators.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -997,5 +999,192 @@ TEST_CASE("Worker bounds pre-scan runtime filter wait and applies late filters d
 		             Contains("RUNTIME_FILTER_MISMATCH"));
 		client.Send(MessageType::STOP_QUERY, StopQueryMessage());
 		REQUIRE(client.WaitFor(MessageType::QUERY_STOPPED, frame));
+	}
+}
+
+TEST_CASE("Runtime filter target validation rejects non-filterable scan columns (DSK-FILTER-017)", "[runtime_filter]") {
+	DBConfig config;
+	config.SetOptionByName("threads", Value::UBIGINT(1));
+	DuckDB db(nullptr, &config);
+	Connection con(db);
+	TestDirectory directory;
+
+	const auto plain_file = directory.Path("plain.parquet");
+	Run(con, "COPY (SELECT range AS k FROM range(10)) TO '" + plain_file + "'");
+	const auto struct_file = directory.Path("struct_col.parquet");
+	Run(con, "COPY (SELECT {'a': i, 'b': i + 1} AS s FROM range(10) r(i)) TO '" + struct_file + "'");
+
+	SECTION("Worker rejects virtual and pushdown-extract scan columns with SerializationException") {
+		WorkerServer server(*db.instance, Endpoint::Parse("127.0.0.1:0"));
+		const auto endpoint = server.BoundEndpoint().ToString();
+
+		const auto plan_with_scan = [&](const string &sql,
+		                                const std::function<void(const PhysicalTableScan &)> &check) {
+			con.BeginTransaction();
+			const auto plan = PhysicalPlanGenerator(*con.context).Plan(con.ExtractPlan(sql));
+			vector<reference<PhysicalTableScan>> scans;
+			CollectTableScans(plan->Root(), scans);
+			REQUIRE(scans.size() == 1);
+			check(scans[0].get());
+			const auto encoded = EncodePlan(*con.context, plan->Root());
+			con.Commit();
+			return encoded;
+		};
+
+		const auto expect_worker_rejection = [&](const string &plan_bytes, vector<LogicalType> types,
+		                                         idx_t target_column, const string &expected_error) {
+			auto start = MakeStageStart(endpoint, con, plan_bytes, std::move(types), /*max_wait_ms=*/0);
+			RuntimeFilter rf;
+			rf.id = 0;
+			rf.targets.push_back({/*stage=*/0, /*scan=*/0, target_column});
+			start.filters.push_back(std::move(rf));
+
+			FilterProtocolClient client(endpoint);
+			client.Send(MessageType::START_QUERY, start);
+			Frame frame;
+			REQUIRE(client.WaitFor(MessageType::QUERY_READY, frame));
+			client.SendEmpty(MessageType::RUN_QUERY);
+			bool got_failed = false;
+			while (client.ReadNext(frame)) {
+				const auto type = static_cast<MessageType>(frame.type);
+				if (type == MessageType::QUERY_FAILED) {
+					got_failed = true;
+					break;
+				}
+				if (type == MessageType::STAGE_FINISHED) {
+					client.Send(MessageType::STOP_QUERY, StopQueryMessage());
+					client.WaitFor(MessageType::QUERY_STOPPED, frame);
+					FAIL("expected QUERY_FAILED, but stage finished without error");
+				}
+			}
+			REQUIRE(got_failed);
+			const auto failed = DecodeMessage<QueryFailedMessage>(frame.payload);
+			INFO("Worker reported error: " << failed.error.Message());
+			REQUIRE(failed.error.Type() == ExceptionType::SERIALIZATION);
+			REQUIRE_THAT(failed.error.Message(), Contains(expected_error));
+			client.Send(MessageType::STOP_QUERY, StopQueryMessage());
+			REQUIRE(client.WaitFor(MessageType::QUERY_STOPPED, frame));
+		};
+
+		SECTION("Empty virtual column (COLUMN_IDENTIFIER_EMPTY)") {
+			const auto empty_col_plan = plan_with_scan("SELECT 1 FROM '" + plain_file + "'", [](const auto &scan) {
+				REQUIRE(scan.column_ids.size() == 1);
+				REQUIRE(scan.column_ids[0].IsEmptyColumn());
+				REQUIRE(scan.column_ids[0].IsVirtualColumn());
+			});
+			expect_worker_rejection(empty_col_plan, {LogicalType::INTEGER}, /*target_column=*/0,
+			                        "a runtime filter targets a column that the scan cannot filter");
+		}
+		SECTION("Filename virtual column (COLUMN_IDENTIFIER_FILENAME)") {
+			const auto filename_plan =
+			    plan_with_scan("SELECT filename FROM '" + plain_file + "'", [](const auto &scan) {
+				    REQUIRE(scan.column_ids.size() == 1);
+				    REQUIRE(scan.column_ids[0].IsVirtualColumn());
+				    REQUIRE_FALSE(scan.column_ids[0].IsEmptyColumn());
+			    });
+			expect_worker_rejection(filename_plan, {LogicalType::VARCHAR}, /*target_column=*/0,
+			                        "a runtime filter targets a column that the scan cannot filter");
+		}
+		SECTION("Struct pushdown-extract column") {
+			const auto struct_plan = plan_with_scan("SELECT s.a FROM '" + struct_file + "'", [](const auto &scan) {
+				REQUIRE(scan.column_ids.size() == 1);
+				REQUIRE(scan.column_ids[0].HasChildren());
+				REQUIRE(scan.column_ids[0].IsPushdownExtract());
+			});
+			expect_worker_rejection(struct_plan, {LogicalType::BIGINT}, /*target_column=*/0,
+			                        "a runtime filter targets a column that the scan cannot filter");
+		}
+		SECTION("Out-of-bounds scan column index") {
+			const auto oob_plan = plan_with_scan("SELECT k FROM '" + plain_file + "'",
+			                                     [](const auto &scan) { REQUIRE(scan.column_ids.size() == 1); });
+			expect_worker_rejection(oob_plan, {LogicalType::BIGINT}, /*target_column=*/1,
+			                        "a runtime filter targets a column that the scan does not have");
+		}
+	}
+
+	SECTION("JoinKeyFilter::PushInto and PushLateInto reject invalid scan column targets") {
+		con.BeginTransaction();
+		const auto plan =
+		    PhysicalPlanGenerator(*con.context).Plan(con.ExtractPlan("SELECT k FROM '" + plain_file + "'"));
+		vector<reference<PhysicalTableScan>> scans;
+		CollectTableScans(plan->Root(), scans);
+		REQUIRE(scans.size() == 1);
+		auto &scan = scans[0].get();
+
+		const auto keys = MakeFilter(10, 0, 5);
+		const auto slot = make_shared_ptr<LateJoinKeyFilter>(LogicalType::BIGINT);
+
+		const auto require_serialization_error = [](const std::function<void()> &fn, const string &expected) {
+			try {
+				fn();
+				FAIL("expected SerializationException containing: " << expected);
+			} catch (const SerializationException &ex) {
+				REQUIRE_THAT(ex.what(), Contains(expected));
+			} catch (const std::exception &ex) {
+				FAIL("expected SerializationException, got: " << ex.what());
+			}
+		};
+
+		const auto require_both_rejected = [&](idx_t target_column, const string &expected) {
+			scan.table_filters.reset();
+			require_serialization_error([&]() { JoinKeyFilter::PushInto(keys, scan, target_column); }, expected);
+			REQUIRE_FALSE(scan.table_filters);
+			require_serialization_error([&]() { JoinKeyFilter::PushLateInto(slot, scan, target_column); }, expected);
+			REQUIRE_FALSE(scan.table_filters);
+		};
+
+		// Out-of-bounds filter_column.
+		require_both_rejected(scan.column_ids.size(), "a runtime filter targets a column that the scan does not have");
+
+		// Virtual columns (COLUMN_IDENTIFIER_EMPTY and COLUMN_IDENTIFIER_ROW_ID).
+		scan.column_ids = {ColumnIndex(COLUMN_IDENTIFIER_EMPTY)};
+		require_both_rejected(0, "a runtime filter targets a column that the scan cannot filter");
+		scan.column_ids = {ColumnIndex(COLUMN_IDENTIFIER_ROW_ID)};
+		require_both_rejected(0, "a runtime filter targets a column that the scan cannot filter");
+
+		// Named ColumnIndex without a numeric primary index.
+		scan.column_ids = {ColumnIndex("field")};
+		REQUIRE_FALSE(scan.column_ids[0].HasPrimaryIndex());
+		require_both_rejected(0, "a runtime filter targets a column that the scan cannot filter");
+
+		// ColumnIndex with child indexes (non-pushdown-extract).
+		scan.column_ids = {ColumnIndex(0, {ColumnIndex(0)})};
+		REQUIRE(scan.column_ids[0].HasChildren());
+		REQUIRE_FALSE(scan.column_ids[0].IsPushdownExtract());
+		require_both_rejected(0, "a runtime filter targets a column that the scan cannot filter");
+
+		// Pushdown-extract ColumnIndex with child index.
+		ColumnIndex pushdown_extract(0, {ColumnIndex(0)});
+		pushdown_extract.SetType(LogicalType::STRUCT({{"a", LogicalType::BIGINT}}));
+		pushdown_extract.SetPushdownExtract();
+		scan.column_ids = {pushdown_extract};
+		REQUIRE(scan.column_ids[0].HasChildren());
+		REQUIRE(scan.column_ids[0].IsPushdownExtract());
+		require_both_rejected(0, "a runtime filter targets a column that the scan cannot filter");
+
+		// Pushdown-extract ColumnIndex without children (possible via deserialized wire payloads).
+		ColumnIndex pushdown_only = pushdown_extract;
+		pushdown_only.GetChildIndexesMutable().clear();
+		scan.column_ids = {pushdown_only};
+		REQUIRE_FALSE(scan.column_ids[0].HasChildren());
+		REQUIRE(scan.column_ids[0].IsPushdownExtract());
+		require_both_rejected(0, "a runtime filter targets a column that the scan cannot filter");
+
+		// Primary index out of bounds of returned_types.
+		scan.column_ids = {ColumnIndex(scan.returned_types.size())};
+		require_both_rejected(0, "a runtime filter targets a column that the scan cannot filter");
+
+		// Valid regular column succeeds for both PushInto and PushLateInto.
+		scan.column_ids = {ColumnIndex(0)};
+		scan.table_filters.reset();
+		REQUIRE_NOTHROW(JoinKeyFilter::PushInto(keys, scan, 0));
+		REQUIRE(scan.table_filters);
+		REQUIRE(scan.table_filters->HasFilters());
+		scan.table_filters.reset();
+		REQUIRE_NOTHROW(JoinKeyFilter::PushLateInto(slot, scan, 0));
+		REQUIRE(scan.table_filters);
+		REQUIRE(scan.table_filters->HasFilters());
+
+		con.Commit();
 	}
 }

@@ -54,6 +54,8 @@ public:
 	// Selects the keys that may be in the filter, which must have a Bloom filter. The answer for NULL means nothing.
 	idx_t Select(const Vector &keys, Vector &hashes, idx_t count, SelectionVector &result) const;
 
+	// Returns the type of `filter_column` in `scan.column_ids`, or throws SerializationException if not filterable.
+	static const LogicalType &FilterColumnType(const PhysicalTableScan &scan, idx_t filter_column);
 	// Makes a scan drop rows. `filter_column` is a position in the column ids of the scan.
 	static void PushInto(const shared_ptr<const JoinKeyFilter> &filter, PhysicalTableScan &scan, idx_t filter_column);
 	// Puts an operator above `op` that drops rows by one of their columns.

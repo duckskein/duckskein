@@ -369,13 +369,26 @@ vector<unique_ptr<Expression>> JoinKeyFilter::CreateConditions(const shared_ptr<
 	return conditions;
 }
 
+const LogicalType &JoinKeyFilter::FilterColumnType(const PhysicalTableScan &scan, idx_t filter_column) {
+	if (filter_column >= scan.column_ids.size()) {
+		throw SerializationException("a runtime filter targets a column that the scan does not have");
+	}
+	const auto &column_id = scan.column_ids[filter_column];
+	if (!column_id.HasPrimaryIndex() || column_id.IsVirtualColumn() || column_id.HasChildren() ||
+	    column_id.IsPushdownExtract() || column_id.GetPrimaryIndex() >= scan.returned_types.size()) {
+		throw SerializationException("a runtime filter targets a column that the scan cannot filter");
+	}
+	return scan.returned_types[column_id.GetPrimaryIndex()];
+}
+
 void JoinKeyFilter::PushInto(const shared_ptr<const JoinKeyFilter> &filter, PhysicalTableScan &scan,
                              idx_t filter_column) {
+	const auto &type = FilterColumnType(scan, filter_column);
+	auto conditions = CreateConditions(filter, type, 0);
 	if (!scan.table_filters) {
 		scan.table_filters = make_uniq<TableFilterSet>();
 	}
-	const auto &type = scan.returned_types[scan.column_ids[filter_column].GetPrimaryIndex()];
-	for (auto &condition : CreateConditions(filter, type, 0)) {
+	for (auto &condition : conditions) {
 		scan.table_filters->PushFilter(ProjectionIndex(filter_column),
 		                               make_uniq<ExpressionFilter>(std::move(condition)));
 	}
@@ -391,6 +404,7 @@ PhysicalOperator &JoinKeyFilter::PutAbove(const shared_ptr<const JoinKeyFilter> 
 
 void JoinKeyFilter::PushLateInto(const shared_ptr<LateJoinKeyFilter> &slot, PhysicalTableScan &scan,
                                  idx_t filter_column) {
+	(void)FilterColumnType(scan, filter_column);
 	if (!scan.table_filters) {
 		scan.table_filters = make_uniq<TableFilterSet>();
 	}
