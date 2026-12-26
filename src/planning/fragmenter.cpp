@@ -929,7 +929,7 @@ Fragment Fragmenter::PlaceFileScan(PhysicalTableScan &scan, bool order_matters) 
 		return read_all(Distribution::REPLICATED);
 	}
 	const bool ordered = order_matters && ShouldPreserveOrder(scan);
-	auto split = SplitScanFiles(files, NumericCast<uint32_t>(worker_count), ordered, count_row_groups);
+	auto split = SplitScanFiles(files, plan.workers, ordered, count_row_groups);
 	const auto active_parts = std::count_if(split.begin(), split.end(),
 	                                        [](const shared_ptr<MultiFileList> &part) { return !part->IsEmpty(); });
 	if (active_parts <= 1) {
