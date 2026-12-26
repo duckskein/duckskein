@@ -1715,7 +1715,7 @@ TEST_CASE("PlanRuntimeFilters sets allow_late accurately across operators, stage
 		Run(con, "CREATE VIEW build AS SELECT * FROM '" + directory.Path("pl_build_*.parquet") + "'");
 		Run(con, "CREATE VIEW build_sm AS SELECT * FROM '" + directory.Path("pl_small_*.parquet") + "'");
 
-		const auto plan_sql_filters = [&](const string &sql) {
+		const auto plan_sql_filters = [&](const string &sql, bool allow_eager_only = true) {
 			con.BeginTransaction();
 			auto physical = PhysicalPlanGenerator(context).Plan(con.ExtractPlan(sql));
 			DistributedPlan dplan;
@@ -1723,7 +1723,7 @@ TEST_CASE("PlanRuntimeFilters sets allow_late accurately across operators, stage
 			Fragmenter fragmenter(context, *physical, dplan);
 			auto &coord_root = fragmenter.Cut(physical->Root());
 			REQUIRE(fragmenter.Refusal().empty());
-			auto filters = PlanRuntimeFilters(dplan, fragmenter.StageRoots(), coord_root);
+			auto filters = PlanRuntimeFilters(dplan, fragmenter.StageRoots(), coord_root, allow_eager_only);
 			con.Commit();
 			return filters;
 		};
@@ -1738,11 +1738,13 @@ TEST_CASE("PlanRuntimeFilters sets allow_late accurately across operators, stage
 		};
 		for (const auto &sql : allow_queries) {
 			INFO(sql);
-			const auto filters = plan_sql_filters(sql);
-			REQUIRE(filters.size() == 1);
-			REQUIRE_FALSE(filters[0].targets.empty());
-			for (const auto &target : filters[0].targets) {
-				REQUIRE(target.allow_late);
+			for (const bool allow_eager_only : {true, false}) {
+				const auto filters = plan_sql_filters(sql, allow_eager_only);
+				REQUIRE(filters.size() == 1);
+				REQUIRE_FALSE(filters[0].targets.empty());
+				for (const auto &target : filters[0].targets) {
+					REQUIRE(target.allow_late);
+				}
 			}
 		}
 
@@ -1760,28 +1762,33 @@ TEST_CASE("PlanRuntimeFilters sets allow_late accurately across operators, stage
 		}
 		Run(con, "RESET disabled_optimizers");
 
-		// HASH_GROUP_BY over an equijoin sets allow_late = false on ALL targets (both partners).
+		// HASH_GROUP_BY over an equijoin sets allow_late = false on ALL targets (both partners), and is completely
+		// pruned when allow_eager_only = false.
 		{
-			const auto filters = plan_sql_filters(
+			const string sql =
 			    "SELECT ab.k FROM (SELECT p1.k, sum(p1.x + p2.x) AS s FROM probe p1 JOIN probe p2 ON p1.k = p2.k "
-			    "GROUP BY p1.k) ab JOIN (SELECT k FROM build_sm WHERE v % 1000 < 2) b USING (k)");
+			    "GROUP BY p1.k) ab JOIN (SELECT k FROM build_sm WHERE v % 1000 < 2) b USING (k)";
+			const auto filters = plan_sql_filters(sql);
 			REQUIRE(filters.size() == 1);
 			REQUIRE(filters[0].targets.size() >= 2);
 			for (const auto &target : filters[0].targets) {
 				REQUIRE_FALSE(target.allow_late);
 			}
+			REQUIRE(plan_sql_filters(sql, /*allow_eager_only=*/false).empty());
 		}
 
 		// Stage-root fallback below a two-stage split HASH_GROUP_BY (k * 2 cannot push into Parquet scan) gets
-		// allow_late = false.
+		// allow_late = false, and is completely pruned when allow_eager_only = false.
 		{
-			const auto filters = plan_sql_filters(
+			const string sql =
 			    "SELECT a.k FROM (SELECT k FROM (SELECT k * 2 AS k, x FROM probe) p GROUP BY k HAVING sum(x) > 0) a "
-			    "JOIN (SELECT k * 2 AS k FROM build_sm WHERE v % 1000 < 2) b USING (k)");
+			    "JOIN (SELECT k * 2 AS k FROM build_sm WHERE v % 1000 < 2) b USING (k)";
+			const auto filters = plan_sql_filters(sql);
 			REQUIRE(filters.size() == 1);
 			REQUIRE(filters[0].targets.size() == 1);
 			REQUIRE_FALSE(filters[0].targets[0].scan.IsValid());
 			REQUIRE_FALSE(filters[0].targets[0].allow_late);
+			REQUIRE(plan_sql_filters(sql, /*allow_eager_only=*/false).empty());
 		}
 	}
 
@@ -1805,6 +1812,7 @@ TEST_CASE("PlanRuntimeFilters sets allow_late accurately across operators, stage
 			auto &join = make_hash_join(pplan, s1_src, build, JoinType::INNER, out_col, 0);
 
 			const auto filters = PlanRuntimeFilters(dplan, stage_roots, join);
+			const auto pruned = PlanRuntimeFilters(dplan, stage_roots, join, /*allow_eager_only=*/false);
 			REQUIRE(filters.size() == 1);
 			REQUIRE(filters[0].targets.size() == 1);
 			const auto &t = filters[0].targets[0];
@@ -1812,9 +1820,14 @@ TEST_CASE("PlanRuntimeFilters sets allow_late accurately across operators, stage
 			if (out_col == 0) {
 				REQUIRE(t.stage == 0);
 				REQUIRE_FALSE(t.allow_late);
+				REQUIRE(pruned.empty());
 			} else {
 				REQUIRE(t.stage == 1);
 				REQUIRE(t.allow_late);
+				REQUIRE(pruned.size() == 1);
+				REQUIRE(pruned[0].targets.size() == 1);
+				REQUIRE(pruned[0].targets[0].stage == 1);
+				REQUIRE(pruned[0].targets[0].allow_late);
 			}
 		}
 
@@ -1872,6 +1885,7 @@ TEST_CASE("PlanRuntimeFilters sets allow_late accurately across operators, stage
 			auto &join = make_hash_join(pplan, s1_src, build, JoinType::INNER, out_col, 0);
 
 			const auto filters = PlanRuntimeFilters(dplan, stage_roots, join);
+			const auto pruned = PlanRuntimeFilters(dplan, stage_roots, join, /*allow_eager_only=*/false);
 			REQUIRE(filters.size() == 1);
 			REQUIRE(filters[0].targets.size() == 1);
 			const auto &t = filters[0].targets[0];
@@ -1879,9 +1893,14 @@ TEST_CASE("PlanRuntimeFilters sets allow_late accurately across operators, stage
 			if (out_col == 0) {
 				REQUIRE(t.stage == 0);
 				REQUIRE_FALSE(t.allow_late);
+				REQUIRE(pruned.empty());
 			} else {
 				REQUIRE(t.stage == 1);
 				REQUIRE(t.allow_late);
+				REQUIRE(pruned.size() == 1);
+				REQUIRE(pruned[0].targets.size() == 1);
+				REQUIRE(pruned[0].targets[0].stage == 1);
+				REQUIRE(pruned[0].targets[0].allow_late);
 			}
 		}
 
@@ -1911,6 +1930,7 @@ TEST_CASE("PlanRuntimeFilters sets allow_late accurately across operators, stage
 			auto &join = make_hash_join(pplan, s1_src, build, JoinType::INNER, out_col, 0);
 
 			const auto filters = PlanRuntimeFilters(dplan, stage_roots, join);
+			const auto pruned = PlanRuntimeFilters(dplan, stage_roots, join, /*allow_eager_only=*/false);
 			REQUIRE(filters.size() == 1);
 			REQUIRE(filters[0].targets.size() == 1);
 			const auto &t = filters[0].targets[0];
@@ -1918,9 +1938,14 @@ TEST_CASE("PlanRuntimeFilters sets allow_late accurately across operators, stage
 			if (out_col == 0) {
 				REQUIRE(t.stage == 0);
 				REQUIRE_FALSE(t.allow_late);
+				REQUIRE(pruned.empty());
 			} else {
 				REQUIRE(t.stage == 1);
 				REQUIRE(t.allow_late);
+				REQUIRE(pruned.size() == 1);
+				REQUIRE(pruned[0].targets.size() == 1);
+				REQUIRE(pruned[0].targets[0].stage == 1);
+				REQUIRE(pruned[0].targets[0].allow_late);
 			}
 		}
 
@@ -2001,6 +2026,7 @@ TEST_CASE("PlanRuntimeFilters sets allow_late accurately across operators, stage
 		auto &outer = make_hash_join(pplan, uni, build, JoinType::INNER, 0, 0);
 
 		const auto filters = PlanRuntimeFilters(dplan, stage_roots, outer);
+		const auto pruned = PlanRuntimeFilters(dplan, stage_roots, outer, /*allow_eager_only=*/false);
 		con.Commit();
 
 		REQUIRE(filters.size() == 1);
@@ -2008,6 +2034,142 @@ TEST_CASE("PlanRuntimeFilters sets allow_late accurately across operators, stage
 		REQUIRE(filters[0].targets[0].stage == 0);
 		REQUIRE(filters[0].targets[0].scan == optional_idx(0));
 		REQUIRE_FALSE(filters[0].targets[0].allow_late);
+		// Pruning runs after full DAG deduplication: even when allow_first == true visits Stage 0 first with
+		// allow_late = true, the intersected allow_late == false target is pruned.
+		REQUIRE(pruned.empty());
+	}
+
+	SECTION("allow_eager_only = false prunes mixed targets, preserves dense ids, and updates ReducesRows") {
+		// 1. Mixed filter (allow_late = false + allow_late = true) preceded by an eager-only filter and followed by a
+		//    late-eligible filter: eager-only filter is dropped, only the allow_late = true target of the mixed filter
+		//    survives, and surviving filter IDs remain densely numbered 0, 1.
+		{
+			PhysicalPlan pplan(Allocator::DefaultAllocator());
+			DistributedPlan dplan;
+			dplan.workers = {"w0", "w1", "w2"};
+			vector<reference<PhysicalOperator>> stage_roots;
+
+			const vector<LogicalType> kv_types = {LogicalType::BIGINT, LogicalType::BIGINT};
+			auto &s0_src =
+			    add_stage(pplan, dplan, stage_roots, pplan.Make<PhysicalEmptyResult>(kv_types, idx_t(30000)));
+			auto &s1_src =
+			    add_stage(pplan, dplan, stage_roots, pplan.Make<PhysicalEmptyResult>(kv_types, idx_t(30000)));
+			auto &s2_src =
+			    add_stage(pplan, dplan, stage_roots, pplan.Make<PhysicalEmptyResult>(kv_types, idx_t(30000)));
+			auto &s3_src =
+			    add_stage(pplan, dplan, stage_roots, pplan.Make<PhysicalEmptyResult>(kv_types, idx_t(30000)));
+
+			// Join 0: eager-only target on Stage 0 (below HASH_GROUP_BY).
+			auto &agg0 = make_hash_agg(pplan, s0_src);
+			auto &build0 = pplan.Make<PhysicalEmptyResult>(vector<LogicalType> {LogicalType::BIGINT}, idx_t(100));
+			auto &join0 = make_hash_join(pplan, agg0, build0, JoinType::INNER, 0, 0);
+
+			// Join 1: mixed filter over UNION(Stage 1 [allow_late = true], HASH_GROUP_BY(Stage 2) [allow_late =
+			// false]).
+			auto &agg2 = make_hash_agg(pplan, s2_src);
+			ArenaLinkedList<reference<PhysicalOperator>> mixed_children(pplan.ArenaRef());
+			mixed_children.push_back(s1_src);
+			mixed_children.push_back(agg2);
+			auto &mixed_union = pplan.Make<PhysicalUnion>(kv_types, mixed_children, idx_t(60000), true);
+			auto &build1 = pplan.Make<PhysicalEmptyResult>(vector<LogicalType> {LogicalType::BIGINT}, idx_t(100));
+			auto &join1 = make_hash_join(pplan, mixed_union, build1, JoinType::INNER, 0, 0);
+
+			// Join 2: late-eligible target on Stage 3.
+			auto &build2 = pplan.Make<PhysicalEmptyResult>(vector<LogicalType> {LogicalType::BIGINT}, idx_t(100));
+			auto &join2 = make_hash_join(pplan, s3_src, build2, JoinType::INNER, 0, 0);
+
+			ArenaLinkedList<reference<PhysicalOperator>> top_children(pplan.ArenaRef());
+			top_children.push_back(join0);
+			top_children.push_back(join1);
+			top_children.push_back(join2);
+			auto &top_union = pplan.Make<PhysicalUnion>(join0.types, top_children, idx_t(90000), true);
+
+			const auto all_filters = PlanRuntimeFilters(dplan, stage_roots, top_union, /*allow_eager_only=*/true);
+			REQUIRE(all_filters.size() == 3);
+			REQUIRE(all_filters[0].id == 0);
+			REQUIRE(all_filters[0].targets.size() == 1);
+			REQUIRE(all_filters[0].targets[0].stage == 0);
+			REQUIRE_FALSE(all_filters[0].targets[0].allow_late);
+			REQUIRE(all_filters[1].id == 1);
+			REQUIRE(all_filters[1].targets.size() == 2);
+			REQUIRE(all_filters[1].targets[0].stage == 1);
+			REQUIRE(all_filters[1].targets[0].allow_late);
+			REQUIRE(all_filters[1].targets[1].stage == 2);
+			REQUIRE_FALSE(all_filters[1].targets[1].allow_late);
+			REQUIRE(all_filters[2].id == 2);
+			REQUIRE(all_filters[2].targets.size() == 1);
+			REQUIRE(all_filters[2].targets[0].stage == 3);
+			REQUIRE(all_filters[2].targets[0].allow_late);
+
+			const auto pruned = PlanRuntimeFilters(dplan, stage_roots, top_union, /*allow_eager_only=*/false);
+			REQUIRE(pruned.size() == 2);
+			REQUIRE(pruned[0].id == 0);
+			REQUIRE(pruned[0].join == 1);
+			REQUIRE(pruned[0].targets.size() == 1);
+			REQUIRE(pruned[0].targets[0].stage == 1);
+			REQUIRE(pruned[0].targets[0].allow_late);
+			REQUIRE(pruned[1].id == 1);
+			REQUIRE(pruned[1].join == 2);
+			REQUIRE(pruned[1].targets.size() == 1);
+			REQUIRE(pruned[1].targets[0].stage == 3);
+			REQUIRE(pruned[1].targets[0].allow_late);
+		}
+
+		// 2. Downstream ReducesRows must not treat a pruned eager-only filter as reducing its build stage:
+		//    Stage 0 (unfiltered Parquet scan, 5000 rows) is targeted only by an eager-only Coordinator filter.
+		//    Stage 2 joins Stage 1 (30000 rows) against Stage 0 (5000 rows): worthwhile ONLY if Stage 0 is filtered
+		//    (5000 * 1 < 30000), NOT if unfiltered (5000 * 10 >= 30000).
+		{
+			const auto build_file = directory.Path("reduces_build.parquet");
+			const auto probe_file = directory.Path("reduces_probe.parquet");
+			Run(con, "COPY (SELECT range::BIGINT AS k, (range % 10)::BIGINT AS x FROM range(5000)) TO '" + build_file +
+			             "' (FORMAT parquet)");
+			Run(con, "COPY (SELECT range::BIGINT AS k, (range % 10)::BIGINT AS x FROM range(30000)) TO '" + probe_file +
+			             "' (FORMAT parquet)");
+
+			con.BeginTransaction();
+			auto build_plan =
+			    PhysicalPlanGenerator(context).Plan(con.ExtractPlan("SELECT k, x FROM '" + build_file + "'"));
+			auto probe_plan =
+			    PhysicalPlanGenerator(context).Plan(con.ExtractPlan("SELECT k, x FROM '" + probe_file + "'"));
+			auto &pplan = *build_plan;
+			DistributedPlan dplan;
+			dplan.workers = {"w0", "w1", "w2"};
+			vector<reference<PhysicalOperator>> stage_roots;
+
+			auto &s0_src_outer = add_stage(pplan, dplan, stage_roots, build_plan->Root());
+			auto &s0_src_inner =
+			    CreateExchangeSource(pplan, dplan.exchanges[0], build_plan->Root().estimated_cardinality);
+			auto &s1_src = add_stage(pplan, dplan, stage_roots, probe_plan->Root());
+
+			// Stage 2: inner join probing Stage 1 with unfiltered Stage 0 build side.
+			auto &inner_join = make_hash_join(pplan, s1_src, s0_src_inner, JoinType::INNER, 0, 0);
+			add_stage(pplan, dplan, stage_roots, inner_join);
+
+			// Coordinator: outer join probing HASH_GROUP_BY(Stage 0) with small build (100 rows, ReducesRows == true).
+			auto &agg = make_hash_agg(pplan, s0_src_outer);
+			auto &small_build = pplan.Make<PhysicalEmptyResult>(vector<LogicalType> {LogicalType::BIGINT}, idx_t(100));
+			auto &outer_join = make_hash_join(pplan, agg, small_build, JoinType::INNER, 0, 0);
+
+			const auto with_eager = PlanRuntimeFilters(dplan, stage_roots, outer_join, /*allow_eager_only=*/true);
+			const auto without_eager = PlanRuntimeFilters(dplan, stage_roots, outer_join, /*allow_eager_only=*/false);
+			con.Commit();
+
+			REQUIRE(with_eager.size() == 2);
+			REQUIRE(with_eager[0].id == 0);
+			REQUIRE(with_eager[0].targets.size() == 1);
+			REQUIRE(with_eager[0].targets[0].stage == 0);
+			REQUIRE_FALSE(with_eager[0].targets[0].allow_late);
+			REQUIRE(with_eager[1].id == 1);
+			REQUIRE(with_eager[1].stage == optional_idx(2));
+			REQUIRE(with_eager[1].targets.size() == 1);
+			REQUIRE(with_eager[1].targets[0].stage == 1);
+			REQUIRE(with_eager[1].targets[0].allow_late);
+
+			// With allow_eager_only = false, Filter 0 on Stage 0 is pruned, so ReducesRows(Stage 0) is false and
+			// Stage 2's inner join does not falsely believe its build side is filtered.
+			REQUIRE(without_eager.empty());
+		}
 	}
 }
 
@@ -2642,16 +2804,62 @@ TEST_CASE("End-to-end cluster aggregate, perfect hash, and window probes with sp
 		REQUIRE(Rows(*cluster.RunDistributed(union_agg_sql)) == vector<string> {"30721"});
 		REQUIRE(Rows(*cluster.RunDistributed(local_ph_sql)) == vector<string> {"42"});
 
+		const string dist_agg_probe_sql =
+		    "SELECT a.k FROM (SELECT k FROM probe GROUP BY k HAVING sqrt(sum(x)) > 0) a "
+		    "JOIN (SELECT k FROM build WHERE v + 1 = 4 AND k % 100000 = 30721) b USING (k)";
+		const string dist_win_probe_sql =
+		    "SELECT a.k FROM (SELECT k, sum(x) OVER (PARTITION BY k ORDER BY x DESC) AS s FROM probe) a "
+		    "JOIN (SELECT k FROM build WHERE v + 1 = 4 AND k % 100000 = 30721) b USING (k) WHERE sqrt(a.s) > 0";
+		cluster.Compare(dist_agg_probe_sql);
+		cluster.Compare(dist_win_probe_sql);
+		REQUIRE(Rows(*cluster.RunDistributed(dist_agg_probe_sql)) == vector<string> {"30721"});
+		REQUIRE(Rows(*cluster.RunDistributed(dist_win_probe_sql)) == vector<string> {"30721"});
+		Run(con, "SET duckskein_execution = 'force'");
 		if (wait_ms > 0) {
-			Run(con, "SET duckskein_execution = 'force'");
 			REQUIRE(StringUtil::Contains(GetPlan(*Run(con, "EXPLAIN ANALYZE " + dist_multi_queries[0])),
 			                             "Runtime Filter 0"));
 			REQUIRE(StringUtil::Contains(GetPlan(*Run(con, "EXPLAIN ANALYZE " + dist_multi_queries[3])),
 			                             "Runtime Filter 0"));
 			REQUIRE(StringUtil::Contains(GetPlan(*Run(con, "EXPLAIN ANALYZE " + local_multi_queries[0])),
 			                             "Runtime Filter 0"));
+			REQUIRE(StringUtil::Contains(GetPlan(*Run(con, "EXPLAIN ANALYZE " + local_multi_queries[1])),
+			                             "Runtime Filter 0"));
+			REQUIRE(StringUtil::Contains(GetPlan(*Run(con, "EXPLAIN ANALYZE " + local_multi_queries[3])),
+			                             "Runtime Filter 0"));
 			REQUIRE(StringUtil::Contains(GetPlan(*Run(con, "EXPLAIN ANALYZE " + local_single_queries[0])),
 			                             "Runtime Filter 0"));
+			REQUIRE(StringUtil::Contains(GetPlan(*Run(con, "EXPLAIN ANALYZE " + local_ph_sql)), "Runtime Filter 0"));
+			REQUIRE(
+			    StringUtil::Contains(GetPlan(*Run(con, "EXPLAIN ANALYZE " + dist_agg_probe_sql)), "Runtime Filter 0"));
+			REQUIRE(
+			    StringUtil::Contains(GetPlan(*Run(con, "EXPLAIN ANALYZE " + dist_win_probe_sql)), "Runtime Filter 0"));
+		} else {
+			// Eager-only targets below grouping/windowing are pruned when max_wait_ms = 0: no dead Runtime Filter
+			// is tapped, broadcast, or reported in EXPLAIN ANALYZE.
+			REQUIRE_FALSE(StringUtil::Contains(GetPlan(*Run(con, "EXPLAIN ANALYZE " + local_multi_queries[0])),
+			                                   "Runtime Filter"));
+			REQUIRE_FALSE(StringUtil::Contains(GetPlan(*Run(con, "EXPLAIN ANALYZE " + local_multi_queries[1])),
+			                                   "Runtime Filter"));
+			REQUIRE_FALSE(StringUtil::Contains(GetPlan(*Run(con, "EXPLAIN ANALYZE " + local_multi_queries[3])),
+			                                   "Runtime Filter"));
+			REQUIRE_FALSE(StringUtil::Contains(GetPlan(*Run(con, "EXPLAIN ANALYZE " + local_single_queries[0])),
+			                                   "Runtime Filter"));
+			REQUIRE_FALSE(
+			    StringUtil::Contains(GetPlan(*Run(con, "EXPLAIN ANALYZE " + local_ph_sql)), "Runtime Filter"));
+			REQUIRE_FALSE(
+			    StringUtil::Contains(GetPlan(*Run(con, "EXPLAIN ANALYZE " + dist_agg_probe_sql)), "Runtime Filter"));
+			REQUIRE_FALSE(
+			    StringUtil::Contains(GetPlan(*Run(con, "EXPLAIN ANALYZE " + dist_win_probe_sql)), "Runtime Filter"));
+			// Late-eligible probes (plain scan on the probe side across a stage boundary) remain active under
+			// max_wait_ms = 0.
+			REQUIRE(StringUtil::Contains(GetPlan(*Run(con, "EXPLAIN ANALYZE " + dist_multi_queries[0])),
+			                             "Runtime Filter 0"));
+			REQUIRE(StringUtil::Contains(GetPlan(*Run(con, "EXPLAIN ANALYZE " + dist_multi_queries[3])),
+			                             "Runtime Filter 0"));
+			REQUIRE(StringUtil::Contains(
+			    GetPlan(*Run(con, "EXPLAIN ANALYZE SELECT p.k FROM probe p JOIN (SELECT k FROM build WHERE v + 1 = 4) "
+			                      "b USING (k)")),
+			    "Runtime Filter 0"));
 		}
 	}
 }

@@ -105,8 +105,9 @@ bool CanBeKey(const LogicalType &type) {
 
 class RuntimeFilterPlanner {
 public:
-	RuntimeFilterPlanner(const DistributedPlan &plan_p, const vector<reference<PhysicalOperator>> &stage_roots_p)
-	    : plan(plan_p), stage_roots(stage_roots_p) {
+	RuntimeFilterPlanner(const DistributedPlan &plan_p, const vector<reference<PhysicalOperator>> &stage_roots_p,
+	                     bool allow_eager_only_p)
+	    : plan(plan_p), stage_roots(stage_roots_p), allow_eager_only(allow_eager_only_p) {
 	}
 
 	// Plans the filters of the joins in a stage, or in the part of the plan that is no stage.
@@ -141,6 +142,14 @@ public:
 				build_is_filtered = ReducesRows(join.children[1].get());
 				VisitedMap visited;
 				AddTargets(join.children[0].get(), probe_key.GetIndex(), filter_key_type, filter, visited);
+				if (!allow_eager_only) {
+					// Prune eager-only targets after full DAG traversal so shared targets reached via both
+					// allow_late = true and allow_late = false paths reflect their intersected allow_late value.
+					filter.targets.erase(
+					    std::remove_if(filter.targets.begin(), filter.targets.end(),
+					                   [](const RuntimeFilter::Target &target) { return !target.allow_late; }),
+					    filter.targets.end());
+				}
 				if (!filter.targets.empty()) {
 					filters.push_back(std::move(filter));
 				}
@@ -428,6 +437,7 @@ private:
 
 	const DistributedPlan &plan;
 	const vector<reference<PhysicalOperator>> &stage_roots;
+	const bool allow_eager_only = true;
 	mutable unordered_map<uint32_t, bool> stage_volatile;
 	bool build_is_filtered = false;
 };
@@ -436,8 +446,8 @@ private:
 
 vector<RuntimeFilter> PlanRuntimeFilters(const DistributedPlan &plan,
                                          const vector<reference<PhysicalOperator>> &stage_roots,
-                                         PhysicalOperator &coordinator_root) {
-	RuntimeFilterPlanner planner(plan, stage_roots);
+                                         PhysicalOperator &coordinator_root, bool allow_eager_only) {
+	RuntimeFilterPlanner planner(plan, stage_roots, allow_eager_only);
 	// Every join comes before those on its build side. It may filter their rows.
 	planner.PlanFiltersOf(optional_idx(), coordinator_root);
 	for (idx_t stage = stage_roots.size(); stage > 0; stage--) {
