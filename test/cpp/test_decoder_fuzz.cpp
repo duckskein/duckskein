@@ -211,7 +211,7 @@ StartQueryMessage MakeStartMessage(Connection &connection) {
 	start.exchanges[1].producers = {0, 1};
 	start.exchanges[1].consumers = {2};
 	start.filters.resize(1);
-	start.filters[0].targets = {{1, 0, 2}, {1, optional_idx(), 0}};
+	start.filters[0].targets = {{1, 0, 2, true}, {1, optional_idx(), 0, false}};
 	return start;
 }
 

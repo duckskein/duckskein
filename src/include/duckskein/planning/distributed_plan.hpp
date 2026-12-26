@@ -27,6 +27,9 @@ struct RuntimeFilter {
 		optional_idx scan;
 		// The position of the key in the column ids of the scan, or among the columns of the stage
 		idx_t column = 0;
+		// Whether a filter arriving after the scan starts may activate mid-scan. False below grouping or window
+		// operators, where mid-scan filtering could synthesize partial groups or partitions.
+		bool allow_late = true;
 
 		void Serialize(Serializer &serializer) const;
 		static Target Deserialize(Deserializer &deserializer);

@@ -5,18 +5,32 @@
 #include "duckdb/common/serializer/memory_stream.hpp"
 #include "duckdb/common/vector_operations/vector_operations.hpp"
 #include "duckdb/execution/expression_executor.hpp"
+#include "duckdb/execution/operator/aggregate/physical_hash_aggregate.hpp"
+#include "duckdb/execution/operator/aggregate/physical_perfecthash_aggregate.hpp"
+#include "duckdb/execution/operator/aggregate/physical_window.hpp"
+#include "duckdb/execution/operator/join/physical_hash_join.hpp"
+#include "duckdb/execution/operator/order/physical_order.hpp"
+#include "duckdb/execution/operator/projection/physical_projection.hpp"
+#include "duckdb/execution/operator/scan/physical_empty_result.hpp"
 #include "duckdb/execution/operator/scan/physical_table_scan.hpp"
+#include "duckdb/execution/operator/set/physical_union.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
+#include "duckdb/function/window_function.hpp"
 #include "duckdb/main/database.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
+#include "duckdb/planner/expression/bound_window_expression.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/storage/statistics/numeric_stats.hpp"
 #include "duckskein/common/settings.hpp"
 #include "duckskein/exchange/chunk_codec.hpp"
+#include "duckskein/exchange/exchange_source.hpp"
 #include "duckskein/exchange/join_key_filter.hpp"
 #include "duckskein/execution/query_messages.hpp"
 #include "duckskein/execution/worker_server.hpp"
 #include "duckskein/network/tcp_transport.hpp"
+#include "duckskein/planning/fragmenter.hpp"
 #include "duckskein/planning/plan_operators.hpp"
+#include "duckskein/planning/runtime_filter_planner.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -1214,5 +1228,874 @@ TEST_CASE("Runtime filter target validation rejects non-filterable scan columns 
 		REQUIRE(scan.table_filters->HasFilters());
 
 		con.Commit();
+	}
+}
+
+TEST_CASE("Late runtime filter must not synthesize partial groups or window partitions (DSK-FILTER-017)",
+          "[runtime_filter]") {
+	DBConfig config;
+	config.SetOptionByName("threads", Value::UBIGINT(1));
+	DuckDB db(nullptr, &config);
+	Connection con(db);
+	TestDirectory directory;
+
+	// Multi-RG Parquet: k = 5 has x = -10 in RG 0 and x = +15 in RG 15 (full sum = +5 > 0); matching key k = 30721
+	// has x = 16 in RG 15; k = 5000000000 at i = 32767 keeps k as BIGINT without compressed-materialization casts.
+	// Every full group/partition has sum(x) > 0, so sqrt(sum(x)) must never fail.
+	const auto probe_file = directory.Path("split_rg_probe.parquet");
+	Run(con, "COPY (SELECT CASE WHEN i = 5 OR i = 30725 THEN 5::BIGINT WHEN i = 32767 THEN 5000000000::BIGINT "
+	         "ELSE i::BIGINT END AS k, "
+	         "CASE WHEN i = 5 THEN -10::BIGINT WHEN i = 30725 THEN 15::BIGINT WHEN i = 30721 THEN 16::BIGINT "
+	         "ELSE 1::BIGINT END AS x, repeat('x', 1024) AS pad FROM range(32768) r(i)) TO '" +
+	             probe_file + "' (FORMAT parquet, ROW_GROUP_SIZE 2048)");
+	REQUIRE(std::stoull(GetText(con, "SELECT count(*) FROM parquet_metadata('" + probe_file + "')")) >= 16);
+
+	const auto build_file = directory.Path("split_rg_build.parquet");
+	Run(con, "COPY (SELECT i::BIGINT AS k, (i + 282) % 1000 AS v FROM range(100000) r(i)) TO '" + build_file +
+	             "' (FORMAT parquet)");
+	Run(con, "SET ieee_floating_point_ops = false");
+	Run(con, "CREATE VIEW probe AS SELECT * FROM '" + probe_file + "'");
+	Run(con, "CREATE VIEW build AS SELECT * FROM '" + build_file + "'");
+
+	std::function<bool(const PhysicalOperator &, PhysicalOperatorType)> has_op = [&](const PhysicalOperator &op,
+	                                                                                 PhysicalOperatorType type) {
+		if (op.type == type) {
+			return true;
+		}
+		for (const auto &child : op.children) {
+			if (has_op(child.get(), type)) {
+				return true;
+			}
+		}
+		return false;
+	};
+
+	const auto plan_filters = [&](const string &sql, optional_ptr<bool> saw_op = nullptr,
+	                              PhysicalOperatorType expected_op = PhysicalOperatorType::INVALID) {
+		con.BeginTransaction();
+		auto logical = con.ExtractPlan(sql);
+		auto physical = PhysicalPlanGenerator(*con.context).Plan(std::move(logical));
+		if (saw_op) {
+			*saw_op = has_op(physical->Root(), expected_op);
+		}
+		DistributedPlan dplan;
+		dplan.workers = {"w0", "w1", "w2"};
+		Fragmenter fragmenter(*con.context, *physical, dplan);
+		auto &coord_root = fragmenter.Cut(physical->Root());
+		REQUIRE(fragmenter.Refusal().empty());
+		auto filters = PlanRuntimeFilters(dplan, fragmenter.StageRoots(), coord_root);
+		con.Commit();
+		return filters;
+	};
+
+	WorkerServer server(*db.instance, Endpoint::Parse("127.0.0.1:0"));
+	const auto endpoint = server.BoundEndpoint().ToString();
+	const vector<LogicalType> scan_types = {LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::VARCHAR};
+	const auto scan_plan = PlanQuery(con, "SELECT k, x, pad FROM '" + probe_file + "'");
+	const auto expr_plan = PlanQuery(con, "SELECT k * 2 AS k, x, pad FROM '" + probe_file + "'");
+
+	// Runs a Worker stage paused deterministically on credit after RG 0, delivers a late filter matching only
+	// `match_key`, collects all emitted rows into `received(k, x)`, and runs `downstream_sql`.
+	const auto run_mid_scan = [&](const string &plan_bytes, RuntimeFilter::Target target, int64_t match_key,
+	                              int64_t split_key, const string &downstream_sql, bool expect_sqrt_error) {
+		auto start =
+		    MakeStageStart(endpoint, con, plan_bytes, scan_types, /*max_wait_ms=*/0, /*credit_bytes=*/1ULL << 20);
+		RuntimeFilter rf;
+		rf.id = 0;
+		rf.targets.push_back(target);
+		start.filters.push_back(std::move(rf));
+
+		FilterProtocolClient client(endpoint);
+		client.Send(MessageType::START_QUERY, start);
+		Frame frame;
+		REQUIRE(client.WaitFor(MessageType::QUERY_READY, frame));
+		client.SendEmpty(MessageType::RUN_QUERY);
+
+		Run(con, "CREATE OR REPLACE TEMP TABLE received(k BIGINT, x BIGINT)");
+		Appender appender(con, "received");
+		const auto append_chunk = [&](const AllocatedData &payload) {
+			DataChunk rows;
+			ChunkCodec::DecodeRows(payload.get(), payload.GetSize(), scan_types, rows);
+			for (idx_t i = 0; i < rows.size(); i++) {
+				appender.BeginRow();
+				appender.Append<int64_t>(rows.GetValue(0, i).GetValue<int64_t>());
+				appender.Append<int64_t>(rows.GetValue(1, i).GetValue<int64_t>());
+				appender.EndRow();
+			}
+		};
+
+		// Fill the 1 MiB credit window so RG 0 (containing split_key, x = -10) is emitted and the Worker pauses.
+		idx_t bytes_before = 0;
+		while (bytes_before < (1ULL << 20)) {
+			REQUIRE(client.ReadNext(frame));
+			REQUIRE(static_cast<MessageType>(frame.type) == MessageType::EXCHANGE_ROWS);
+			bytes_before += frame.payload.GetSize();
+			append_chunk(frame.payload);
+		}
+
+		// Deliver a late filter matching only `match_key`, then grant credit on the same FIFO link.
+		auto late_keys = MakeFilter(16, match_key, match_key + 1);
+		late_keys->Shrink(1);
+		client.Send(MessageType::RUNTIME_FILTER, RuntimeFilterMessage {0, late_keys});
+		client.SendCredit(0, 64ULL << 20);
+
+		bool finished = false;
+		while (!finished && client.ReadNext(frame)) {
+			const auto type = static_cast<MessageType>(frame.type);
+			if (type == MessageType::EXCHANGE_ROWS) {
+				client.SendCredit(0, frame.payload.GetSize());
+				append_chunk(frame.payload);
+			} else if (type == MessageType::QUERY_FAILED) {
+				FAIL(DecodeMessage<QueryFailedMessage>(frame.payload).error.Message());
+			} else if (type == MessageType::STAGE_FINISHED) {
+				finished = true;
+			}
+		}
+		REQUIRE(finished);
+		appender.Close();
+		client.Send(MessageType::STOP_QUERY, StopQueryMessage());
+		REQUIRE(client.WaitFor(MessageType::QUERY_STOPPED, frame));
+
+		auto res = con.Query(downstream_sql);
+		if (expect_sqrt_error) {
+			REQUIRE(GetText(con, "SELECT sum(x) FROM received WHERE k = " + std::to_string(split_key)) == "-10");
+			REQUIRE(res->HasError());
+			REQUIRE_THAT(res->GetError(), Contains("cannot take square root of a negative number"));
+		} else {
+			if (res->HasError()) {
+				FAIL("downstream query failed: " << res->GetError());
+			}
+			REQUIRE(GetText(con, "SELECT sum(x) FROM received WHERE k = " + std::to_string(split_key)) == "5");
+			const auto out = Rows(*res);
+			REQUIRE(std::find(out.begin(), out.end(), std::to_string(match_key)) != out.end());
+		}
+	};
+
+	SECTION("Aggregate probe below HAVING sqrt(sum(x)) > 0 disables late activation") {
+		const string sql = "SELECT a.k FROM (SELECT k FROM probe GROUP BY k HAVING sqrt(sum(x)) > 0) a "
+		                   "JOIN (SELECT k FROM build WHERE v + 1 = 4) b USING (k)";
+		bool saw_agg = false;
+		const auto filters = plan_filters(sql, &saw_agg, PhysicalOperatorType::HASH_GROUP_BY);
+		REQUIRE(saw_agg);
+		REQUIRE(filters.size() == 1);
+		REQUIRE(filters[0].targets.size() == 1);
+		REQUIRE(filters[0].targets[0].scan.IsValid());
+		REQUIRE_FALSE(filters[0].targets[0].allow_late);
+
+		const string downstream = "SELECT k FROM received GROUP BY k HAVING sqrt(sum(x)) > 0";
+		auto target = filters[0].targets[0];
+		target.stage = 0;
+		target.scan = 0;
+		target.column = 0;
+		run_mid_scan(scan_plan, target, /*match_key=*/30721, /*split_key=*/5, downstream, /*expect_sqrt_error=*/false);
+
+		// Negative control: forcing allow_late = true synthesizes partial group sum(x) = -10 and triggers sqrt error.
+		target.allow_late = true;
+		run_mid_scan(scan_plan, target, /*match_key=*/30721, /*split_key=*/5, downstream, /*expect_sqrt_error=*/true);
+	}
+
+	SECTION("Window probe below WHERE sqrt(sum(x) OVER (PARTITION BY k)) > 0 disables late activation") {
+		// Cover both an ordered window (native PhysicalWindow with default optimizers) and an unordered partition-wide
+		// window with window_self_join disabled.
+		const bool ordered_window = GENERATE(false, true);
+		if (!ordered_window) {
+			Run(con, "SET disabled_optimizers = 'window_self_join'");
+		}
+		const string win_sql =
+		    ordered_window
+		        ? "SELECT a.k FROM (SELECT k, sum(x) OVER (PARTITION BY k ORDER BY x DESC) AS s FROM probe) a "
+		          "JOIN (SELECT k FROM build WHERE v + 1 = 4) b USING (k) WHERE sqrt(a.s) > 0"
+		        : "SELECT a.k FROM (SELECT k, sum(x) OVER (PARTITION BY k) AS s FROM probe) a "
+		          "JOIN (SELECT k FROM build WHERE v + 1 = 4) b USING (k) WHERE sqrt(a.s) > 0";
+		bool saw_window = false;
+		const auto filters = plan_filters(win_sql, &saw_window, PhysicalOperatorType::WINDOW);
+		if (!ordered_window) {
+			Run(con, "RESET disabled_optimizers");
+		}
+		REQUIRE(saw_window);
+		REQUIRE(filters.size() == 1);
+		REQUIRE(filters[0].targets.size() == 1);
+		REQUIRE(filters[0].targets[0].scan.IsValid());
+		REQUIRE_FALSE(filters[0].targets[0].allow_late);
+
+		const string downstream =
+		    ordered_window
+		        ? "SELECT k FROM (SELECT k, sum(x) OVER (PARTITION BY k ORDER BY x DESC) AS s FROM received) "
+		          "WHERE sqrt(s) > 0"
+		        : "SELECT k FROM (SELECT k, sum(x) OVER (PARTITION BY k) AS s FROM received) WHERE sqrt(s) > 0";
+		auto target = filters[0].targets[0];
+		target.stage = 0;
+		target.scan = 0;
+		target.column = 0;
+		run_mid_scan(scan_plan, target, /*match_key=*/30721, /*split_key=*/5, downstream, /*expect_sqrt_error=*/false);
+
+		// Negative control: forcing allow_late = true drops RG 15 and triggers the spurious sqrt error.
+		target.allow_late = true;
+		run_mid_scan(scan_plan, target, /*match_key=*/30721, /*split_key=*/5, downstream, /*expect_sqrt_error=*/true);
+	}
+
+	SECTION("Stage-root fallback with allow_late = false skips PutLateAbove mid-scan") {
+		const string downstream = "SELECT k FROM received GROUP BY k HAVING sqrt(sum(x)) > 0";
+		RuntimeFilter::Target target {/*stage=*/0, /*scan=*/optional_idx(), /*column=*/0, /*allow_late=*/false};
+		run_mid_scan(expr_plan, target, /*match_key=*/61442, /*split_key=*/10, downstream, /*expect_sqrt_error=*/false);
+
+		target.allow_late = true;
+		run_mid_scan(expr_plan, target, /*match_key=*/61442, /*split_key=*/10, downstream, /*expect_sqrt_error=*/true);
+	}
+
+	SECTION("Eager filter arrival still applies static PushInto and PutAbove when allow_late = false") {
+		const bool stage_root = GENERATE(false, true);
+		const int64_t match_key = stage_root ? 61442 : 30721;
+		const auto &plan_bytes = stage_root ? expr_plan : scan_plan;
+
+		auto start = MakeStageStart(endpoint, con, plan_bytes, scan_types, /*max_wait_ms=*/5000);
+		RuntimeFilter rf;
+		rf.id = 0;
+		rf.targets.push_back({/*stage=*/0, stage_root ? optional_idx() : optional_idx(0), /*column=*/0,
+		                      /*allow_late=*/false});
+		start.filters.push_back(std::move(rf));
+
+		FilterProtocolClient client(endpoint);
+		client.Send(MessageType::START_QUERY, start);
+		Frame frame;
+		REQUIRE(client.WaitFor(MessageType::QUERY_READY, frame));
+		client.SendEmpty(MessageType::RUN_QUERY);
+
+		// Deliver filter promptly before the 5s wait expires so ApplyRuntimeFilters takes the eager static path.
+		auto eager_keys = MakeFilter(16, match_key, match_key + 1);
+		eager_keys->Shrink(1);
+		client.Send(MessageType::RUNTIME_FILTER, RuntimeFilterMessage {0, eager_keys});
+
+		idx_t total_rows = 0;
+		std::set<int64_t> seen_keys;
+		bool finished = false;
+		while (!finished && client.ReadNext(frame)) {
+			const auto type = static_cast<MessageType>(frame.type);
+			if (type == MessageType::EXCHANGE_ROWS) {
+				client.SendCredit(0, frame.payload.GetSize());
+				DataChunk rows;
+				ChunkCodec::DecodeRows(frame.payload.get(), frame.payload.GetSize(), scan_types, rows);
+				total_rows += rows.size();
+				for (idx_t i = 0; i < rows.size(); i++) {
+					seen_keys.insert(rows.GetValue(0, i).GetValue<int64_t>());
+				}
+			} else if (type == MessageType::QUERY_FAILED) {
+				FAIL(DecodeMessage<QueryFailedMessage>(frame.payload).error.Message());
+			} else if (type == MessageType::STAGE_FINISHED) {
+				finished = true;
+			}
+		}
+		REQUIRE(finished);
+		REQUIRE(seen_keys.count(match_key) == 1);
+		REQUIRE(seen_keys.count(stage_root ? 10 : 5) == 0);
+		REQUIRE(total_rows <= 16);
+		client.Send(MessageType::STOP_QUERY, StopQueryMessage());
+		REQUIRE(client.WaitFor(MessageType::QUERY_STOPPED, frame));
+	}
+
+	SECTION("Malformed target bounds still throw SerializationException when allow_late = false and max_wait_ms = 0") {
+		const auto small_file = directory.Path("bounds.parquet");
+		Run(con, "COPY (SELECT range AS k FROM range(10)) TO '" + small_file + "'");
+		const auto plain_plan = PlanQuery(con, "SELECT k FROM '" + small_file + "'");
+		const auto virtual_plan = PlanQuery(con, "SELECT 1 FROM '" + small_file + "'");
+
+		const auto require_rejected = [&](const string &plan_bytes, vector<LogicalType> types,
+		                                  RuntimeFilter::Target bad_target, const string &expected_msg) {
+			REQUIRE_FALSE(bad_target.allow_late);
+			auto start = MakeStageStart(endpoint, con, plan_bytes, std::move(types), /*max_wait_ms=*/0);
+			RuntimeFilter rf;
+			rf.id = 0;
+			rf.targets.push_back(bad_target);
+			start.filters.push_back(std::move(rf));
+
+			FilterProtocolClient client(endpoint);
+			client.Send(MessageType::START_QUERY, start);
+			Frame frame;
+			REQUIRE(client.WaitFor(MessageType::QUERY_READY, frame));
+			client.SendEmpty(MessageType::RUN_QUERY);
+			bool got_failed = false;
+			while (client.ReadNext(frame)) {
+				const auto type = static_cast<MessageType>(frame.type);
+				if (type == MessageType::QUERY_FAILED) {
+					got_failed = true;
+					break;
+				}
+				if (type == MessageType::STAGE_FINISHED) {
+					client.Send(MessageType::STOP_QUERY, StopQueryMessage());
+					client.WaitFor(MessageType::QUERY_STOPPED, frame);
+					FAIL("expected QUERY_FAILED, but stage finished without error");
+				}
+			}
+			REQUIRE(got_failed);
+			const auto failed = DecodeMessage<QueryFailedMessage>(frame.payload);
+			REQUIRE(failed.error.Type() == ExceptionType::SERIALIZATION);
+			REQUIRE_THAT(failed.error.Message(), Contains(expected_msg));
+			client.Send(MessageType::STOP_QUERY, StopQueryMessage());
+			REQUIRE(client.WaitFor(MessageType::QUERY_STOPPED, frame));
+		};
+
+		// target.scan >= scans.size()
+		require_rejected(plain_plan, {LogicalType::BIGINT}, {0, optional_idx(1), 0, /*allow_late=*/false},
+		                 "a runtime filter is for a scan that the stage does not have");
+		// !target.scan.IsValid() and target.column >= root.types.size()
+		require_rejected(plain_plan, {LogicalType::BIGINT}, {0, optional_idx(), 1, /*allow_late=*/false},
+		                 "a runtime filter targets a column that the stage does not have");
+		// target.scan valid and target.column >= scan.column_ids.size()
+		require_rejected(plain_plan, {LogicalType::BIGINT}, {0, optional_idx(0), 1, /*allow_late=*/false},
+		                 "a runtime filter targets a column that the scan does not have");
+		// target.scan valid and target.column is a non-filterable virtual column
+		require_rejected(virtual_plan, {LogicalType::INTEGER}, {0, optional_idx(0), 0, /*allow_late=*/false},
+		                 "a runtime filter targets a column that the scan cannot filter");
+	}
+
+	SECTION("RuntimeFilter::Target wire serialization round-trips allow_late and defaults missing tag 103 to true") {
+		const auto round_trip = [](const RuntimeFilter::Target &input, idx_t &wire_bytes) {
+			MemoryStream stream;
+			BinarySerializer serializer(stream);
+			serializer.Begin();
+			input.Serialize(serializer);
+			serializer.End();
+			wire_bytes = stream.GetPosition();
+			stream.Rewind();
+			BinaryDeserializer deserializer(stream);
+			deserializer.Begin();
+			auto decoded = RuntimeFilter::Target::Deserialize(deserializer);
+			deserializer.End();
+			return decoded;
+		};
+
+		idx_t true_bytes = 0;
+		idx_t false_bytes = 0;
+		const RuntimeFilter::Target allow_target {2, optional_idx(1), 3, /*allow_late=*/true};
+		const RuntimeFilter::Target disallow_target {2, optional_idx(), 3, /*allow_late=*/false};
+		const auto dec_allow = round_trip(allow_target, true_bytes);
+		const auto dec_disallow = round_trip(disallow_target, false_bytes);
+
+		REQUIRE(dec_allow.stage == 2);
+		REQUIRE(dec_allow.scan == optional_idx(1));
+		REQUIRE(dec_allow.column == 3);
+		REQUIRE(dec_allow.allow_late);
+
+		REQUIRE(dec_disallow.stage == 2);
+		REQUIRE_FALSE(dec_disallow.scan.IsValid());
+		REQUIRE(dec_disallow.column == 3);
+		REQUIRE_FALSE(dec_disallow.allow_late);
+		// allow_late == true is omitted by WritePropertyWithDefault, so false carries the extra field 103.
+		REQUIRE(false_bytes > true_bytes);
+
+		// Omitting tag 103 on the wire defaults allow_late to true.
+		{
+			MemoryStream stream;
+			BinarySerializer serializer(stream);
+			serializer.Begin();
+			serializer.WriteProperty<uint32_t>(100, "stage", 4);
+			serializer.WriteProperty<optional_idx>(101, "scan", optional_idx(0));
+			serializer.WriteProperty<idx_t>(102, "column", 1);
+			serializer.End();
+			stream.Rewind();
+			BinaryDeserializer deserializer(stream);
+			deserializer.Begin();
+			const auto decoded = RuntimeFilter::Target::Deserialize(deserializer);
+			deserializer.End();
+			REQUIRE(decoded.stage == 4);
+			REQUIRE(decoded.scan == optional_idx(0));
+			REQUIRE(decoded.column == 1);
+			REQUIRE(decoded.allow_late);
+		}
+		// Explicitly writing tag 103 = true also decodes as true.
+		{
+			MemoryStream stream;
+			BinarySerializer serializer(stream);
+			serializer.Begin();
+			serializer.WriteProperty<uint32_t>(100, "stage", 4);
+			serializer.WriteProperty<optional_idx>(101, "scan", optional_idx(0));
+			serializer.WriteProperty<idx_t>(102, "column", 1);
+			serializer.WriteProperty(103, "allow_late", true);
+			serializer.End();
+			stream.Rewind();
+			BinaryDeserializer deserializer(stream);
+			deserializer.Begin();
+			const auto decoded = RuntimeFilter::Target::Deserialize(deserializer);
+			deserializer.End();
+			REQUIRE(decoded.allow_late);
+		}
+		// StartQueryMessage round-trips mixed allow_late targets cleanly.
+		{
+			auto start = MakeStageStart(endpoint, con, scan_plan, scan_types, /*max_wait_ms=*/0);
+			RuntimeFilter rf;
+			rf.id = 0;
+			rf.targets.push_back({0, optional_idx(0), 0, /*allow_late=*/false});
+			rf.targets.push_back({0, optional_idx(), 0, /*allow_late=*/true});
+			start.filters.push_back(std::move(rf));
+			const auto encoded = EncodeMessage(start);
+			auto payload = Allocator::DefaultAllocator().Allocate(encoded->GetPosition());
+			memcpy(payload.get(), encoded->GetData(), encoded->GetPosition());
+			const auto decoded = DecodeMessage<StartQueryMessage>(payload);
+			REQUIRE(decoded.filters.size() == 1);
+			REQUIRE(decoded.filters[0].targets.size() == 2);
+			REQUIRE_FALSE(decoded.filters[0].targets[0].allow_late);
+			REQUIRE(decoded.filters[0].targets[1].allow_late);
+		}
+	}
+}
+
+TEST_CASE("PlanRuntimeFilters sets allow_late accurately across operators, stages, and DAGs (DSK-FILTER-017)",
+          "[runtime_filter]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+	auto &context = *con.context;
+	TestDirectory directory;
+
+	const auto make_hash_join = [&](PhysicalPlan &pplan, PhysicalOperator &left, PhysicalOperator &right,
+	                                JoinType join_type, idx_t left_col, idx_t right_col) -> PhysicalHashJoin & {
+		vector<JoinCondition> conds;
+		conds.emplace_back(make_uniq<BoundReferenceExpression>(left.types[left_col], left_col),
+		                   make_uniq<BoundReferenceExpression>(right.types[right_col], right_col),
+		                   ExpressionType::COMPARE_EQUAL);
+		vector<LogicalType> out_types = left.types;
+		out_types.insert(out_types.end(), right.types.begin(), right.types.end());
+		LogicalComparisonJoin logical(join_type);
+		logical.types = out_types;
+		return pplan
+		    .Make<PhysicalHashJoin>(logical, left, right, std::move(conds), join_type, vector<ProjectionIndex>(),
+		                            vector<ProjectionIndex>(), vector<LogicalType>(), left.estimated_cardinality,
+		                            nullptr)
+		    .Cast<PhysicalHashJoin>();
+	};
+
+	const auto add_stage = [](PhysicalPlan &pplan, DistributedPlan &dplan,
+	                          vector<reference<PhysicalOperator>> &stage_roots, PhysicalOperator &root,
+	                          bool coordinator_stage = false) -> PhysicalTableScan & {
+		Stage stage;
+		stage.id = NumericCast<uint32_t>(dplan.stages.size());
+		stage.participants = coordinator_stage ? vector<idx_t> {dplan.Coordinator()} : vector<idx_t> {0, 1, 2};
+		Exchange exchange;
+		exchange.id = stage.id;
+		exchange.kind = ExchangeKind::REPARTITION;
+		exchange.types = root.types;
+		exchange.producers = stage.participants;
+		auto &src = CreateExchangeSource(pplan, exchange, root.estimated_cardinality);
+		dplan.stages.push_back(std::move(stage));
+		dplan.exchanges.push_back(std::move(exchange));
+		stage_roots.push_back(root);
+		return src;
+	};
+
+	const auto make_hash_agg = [&](PhysicalPlan &pplan, PhysicalOperator &child) -> PhysicalOperator & {
+		vector<unique_ptr<Expression>> groups;
+		groups.push_back(make_uniq<BoundReferenceExpression>(LogicalType::BIGINT, 0));
+		auto &agg = pplan.Make<PhysicalHashAggregate>(
+		    context, vector<LogicalType> {LogicalType::BIGINT, LogicalType::BIGINT}, vector<unique_ptr<Expression>>(),
+		    std::move(groups), vector<GroupingSet>(), vector<unsafe_vector<ProjectionIndex>>(), idx_t(30000),
+		    TupleDataValidityType::CAN_HAVE_NULL_VALUES, TupleDataValidityType::CAN_HAVE_NULL_VALUES);
+		agg.children.push_back(child);
+		return agg;
+	};
+
+	SECTION("SQL plans preserve allow_late = true on row-preserving operators and set false below grouping/windowing") {
+		for (idx_t f = 0; f < 3; f++) {
+			const int64_t base = NumericCast<int64_t>(f * 20000);
+			Run(con, "COPY (SELECT (i + 1) * 100000::BIGINT AS k, (i % 100)::BIGINT AS x FROM range(" +
+			             std::to_string(base) + ", " + std::to_string(base + 20000) + ") r(i)) TO '" +
+			             directory.Path("pl_probe_" + std::to_string(f) + ".parquet") + "' (FORMAT parquet)");
+		}
+		for (idx_t f = 0; f < 3; f++) {
+			const int64_t base = NumericCast<int64_t>(f * 66667);
+			Run(con, "COPY (SELECT ((i % 60000) + 1) * 100000::BIGINT AS k, i % 1000 AS v FROM range(" +
+			             std::to_string(base) + ", " + std::to_string(base + 66667) + ") r(i)) TO '" +
+			             directory.Path("pl_build_" + std::to_string(f) + ".parquet") + "' (FORMAT parquet)");
+		}
+		for (idx_t f = 0; f < 3; f++) {
+			const int64_t base = NumericCast<int64_t>(f * 16667);
+			Run(con, "COPY (SELECT (i + 1) * 100000::BIGINT AS k, i % 1000 AS v FROM range(" + std::to_string(base) +
+			             ", " + std::to_string(base + 16667) + ") r(i)) TO '" +
+			             directory.Path("pl_small_" + std::to_string(f) + ".parquet") + "' (FORMAT parquet)");
+		}
+		Run(con, "CREATE VIEW probe AS SELECT * FROM '" + directory.Path("pl_probe_*.parquet") + "'");
+		Run(con, "CREATE VIEW build AS SELECT * FROM '" + directory.Path("pl_build_*.parquet") + "'");
+		Run(con, "CREATE VIEW build_sm AS SELECT * FROM '" + directory.Path("pl_small_*.parquet") + "'");
+
+		const auto plan_sql_filters = [&](const string &sql) {
+			con.BeginTransaction();
+			auto physical = PhysicalPlanGenerator(context).Plan(con.ExtractPlan(sql));
+			DistributedPlan dplan;
+			dplan.workers = {"w0", "w1", "w2"};
+			Fragmenter fragmenter(context, *physical, dplan);
+			auto &coord_root = fragmenter.Cut(physical->Root());
+			REQUIRE(fragmenter.Refusal().empty());
+			auto filters = PlanRuntimeFilters(dplan, fragmenter.StageRoots(), coord_root);
+			con.Commit();
+			return filters;
+		};
+
+		// Plain scan, FILTER, PROJECTION, ORDER_BY, and HASH_JOIN without grouping above all keep allow_late = true.
+		const vector<string> allow_queries = {
+		    "SELECT p.k FROM probe p JOIN (SELECT k FROM build WHERE v % 1000 < 2) b USING (k)",
+		    "SELECT p.k, p.y FROM (SELECT k, x + 1 AS y FROM probe WHERE x >= 0) p "
+		    "JOIN (SELECT k FROM build WHERE v % 1000 < 2) b USING (k)",
+		    "SELECT o.k FROM (SELECT k, x FROM probe ORDER BY x, k) o "
+		    "JOIN (SELECT k FROM build WHERE v % 1000 < 2) b USING (k)",
+		};
+		for (const auto &sql : allow_queries) {
+			INFO(sql);
+			const auto filters = plan_sql_filters(sql);
+			REQUIRE(filters.size() == 1);
+			REQUIRE_FALSE(filters[0].targets.empty());
+			for (const auto &target : filters[0].targets) {
+				REQUIRE(target.allow_late);
+			}
+		}
+
+		// Inner HASH_JOIN without grouping above keeps allow_late = true on both equijoin partners.
+		Run(con, "SET disabled_optimizers = 'join_order'");
+		{
+			const auto filters = plan_sql_filters(
+			    "SELECT ab.k, ab.s FROM (SELECT p1.k, p1.x + p2.x AS s FROM probe p1 JOIN probe p2 ON p1.k = p2.k) ab "
+			    "JOIN (SELECT k FROM build_sm WHERE v % 1000 < 2) b USING (k)");
+			REQUIRE(filters.size() == 1);
+			REQUIRE(filters[0].targets.size() >= 2);
+			for (const auto &target : filters[0].targets) {
+				REQUIRE(target.allow_late);
+			}
+		}
+		Run(con, "RESET disabled_optimizers");
+
+		// HASH_GROUP_BY over an equijoin sets allow_late = false on ALL targets (both partners).
+		{
+			const auto filters = plan_sql_filters(
+			    "SELECT ab.k FROM (SELECT p1.k, sum(p1.x + p2.x) AS s FROM probe p1 JOIN probe p2 ON p1.k = p2.k "
+			    "GROUP BY p1.k) ab JOIN (SELECT k FROM build_sm WHERE v % 1000 < 2) b USING (k)");
+			REQUIRE(filters.size() == 1);
+			REQUIRE(filters[0].targets.size() >= 2);
+			for (const auto &target : filters[0].targets) {
+				REQUIRE_FALSE(target.allow_late);
+			}
+		}
+
+		// Stage-root fallback below a two-stage split HASH_GROUP_BY (k * 2 cannot push into Parquet scan) gets
+		// allow_late = false.
+		{
+			const auto filters = plan_sql_filters(
+			    "SELECT a.k FROM (SELECT k FROM (SELECT k * 2 AS k, x FROM probe) p GROUP BY k HAVING sum(x) > 0) a "
+			    "JOIN (SELECT k * 2 AS k FROM build_sm WHERE v % 1000 < 2) b USING (k)");
+			REQUIRE(filters.size() == 1);
+			REQUIRE(filters[0].targets.size() == 1);
+			REQUIRE_FALSE(filters[0].targets[0].scan.IsValid());
+			REQUIRE_FALSE(filters[0].targets[0].allow_late);
+		}
+	}
+
+	SECTION("Stage-root fallback below vs above HASH_GROUP_BY, PERFECT_HASH_GROUP_BY, WINDOW, and ORDER_BY") {
+		// 1. Stage 0 (stage-root fallback) below Stage 1 HASH_GROUP_BY:
+		//    col 0 (group key) pushes to Stage 0 with allow_late = false;
+		//    col 1 (aggregate output) stops above HASH_GROUP_BY on Stage 1 with allow_late = true.
+		for (const idx_t out_col : {idx_t(0), idx_t(1)}) {
+			PhysicalPlan pplan(Allocator::DefaultAllocator());
+			DistributedPlan dplan;
+			dplan.workers = {"w0", "w1", "w2"};
+			vector<reference<PhysicalOperator>> stage_roots;
+
+			auto &s0_root = pplan.Make<PhysicalEmptyResult>(
+			    vector<LogicalType> {LogicalType::BIGINT, LogicalType::BIGINT}, idx_t(30000));
+			auto &s0_src = add_stage(pplan, dplan, stage_roots, s0_root);
+			auto &agg = make_hash_agg(pplan, s0_src);
+			auto &s1_src = add_stage(pplan, dplan, stage_roots, agg);
+
+			auto &build = pplan.Make<PhysicalEmptyResult>(vector<LogicalType> {LogicalType::BIGINT}, idx_t(100));
+			auto &join = make_hash_join(pplan, s1_src, build, JoinType::INNER, out_col, 0);
+
+			const auto filters = PlanRuntimeFilters(dplan, stage_roots, join);
+			REQUIRE(filters.size() == 1);
+			REQUIRE(filters[0].targets.size() == 1);
+			const auto &t = filters[0].targets[0];
+			REQUIRE_FALSE(t.scan.IsValid());
+			if (out_col == 0) {
+				REQUIRE(t.stage == 0);
+				REQUIRE_FALSE(t.allow_late);
+			} else {
+				REQUIRE(t.stage == 1);
+				REQUIRE(t.allow_late);
+			}
+		}
+
+		// 2. Stage 0 itself contains HASH_GROUP_BY over a non-pushdown leaf (no grouping above Stage 0):
+		//    the stage-root fallback sits ABOVE HASH_GROUP_BY, so allow_late stays true!
+		{
+			PhysicalPlan pplan(Allocator::DefaultAllocator());
+			DistributedPlan dplan;
+			dplan.workers = {"w0", "w1", "w2"};
+			vector<reference<PhysicalOperator>> stage_roots;
+
+			auto &leaf = pplan.Make<PhysicalEmptyResult>(vector<LogicalType> {LogicalType::BIGINT, LogicalType::BIGINT},
+			                                             idx_t(30000));
+			auto &agg = make_hash_agg(pplan, leaf);
+			auto &s0_src = add_stage(pplan, dplan, stage_roots, agg);
+
+			auto &build = pplan.Make<PhysicalEmptyResult>(vector<LogicalType> {LogicalType::BIGINT}, idx_t(100));
+			auto &join = make_hash_join(pplan, s0_src, build, JoinType::INNER, 0, 0);
+
+			const auto filters = PlanRuntimeFilters(dplan, stage_roots, join);
+			REQUIRE(filters.size() == 1);
+			REQUIRE(filters[0].targets.size() == 1);
+			REQUIRE(filters[0].targets[0].stage == 0);
+			REQUIRE_FALSE(filters[0].targets[0].scan.IsValid());
+			REQUIRE(filters[0].targets[0].allow_late);
+		}
+
+		// 3. PERFECT_HASH_GROUP_BY: col 0 pushes to Stage 0 with allow_late = false; col 1 falls back on Stage 1
+		//    above PERFECT_HASH_GROUP_BY with allow_late = true.
+		for (const idx_t out_col : {idx_t(0), idx_t(1)}) {
+			PhysicalPlan pplan(Allocator::DefaultAllocator());
+			DistributedPlan dplan;
+			dplan.workers = {"w0", "w1", "w2"};
+			vector<reference<PhysicalOperator>> stage_roots;
+
+			auto &s0_root = pplan.Make<PhysicalEmptyResult>(
+			    vector<LogicalType> {LogicalType::TINYINT, LogicalType::BIGINT}, idx_t(30000));
+			auto &s0_src = add_stage(pplan, dplan, stage_roots, s0_root);
+
+			auto stats = NumericStats::CreateUnknown(LogicalType::TINYINT);
+			NumericStats::SetMin(stats, Value::TINYINT(0));
+			NumericStats::SetMax(stats, Value::TINYINT(99));
+			vector<unique_ptr<BaseStatistics>> group_stats;
+			group_stats.push_back(stats.ToUnique());
+			vector<unique_ptr<Expression>> groups;
+			groups.push_back(make_uniq<BoundReferenceExpression>(LogicalType::TINYINT, 0));
+			auto &ph = pplan.Make<PhysicalPerfectHashAggregate>(
+			    context, vector<LogicalType> {LogicalType::TINYINT, LogicalType::BIGINT},
+			    vector<unique_ptr<Expression>>(), std::move(groups), group_stats, vector<idx_t> {7}, idx_t(30000));
+			ph.children.push_back(s0_src);
+			auto &s1_src = add_stage(pplan, dplan, stage_roots, ph);
+
+			const auto key_type = out_col == 0 ? LogicalType::TINYINT : LogicalType::BIGINT;
+			auto &build = pplan.Make<PhysicalEmptyResult>(vector<LogicalType> {key_type}, idx_t(100));
+			auto &join = make_hash_join(pplan, s1_src, build, JoinType::INNER, out_col, 0);
+
+			const auto filters = PlanRuntimeFilters(dplan, stage_roots, join);
+			REQUIRE(filters.size() == 1);
+			REQUIRE(filters[0].targets.size() == 1);
+			const auto &t = filters[0].targets[0];
+			REQUIRE_FALSE(t.scan.IsValid());
+			if (out_col == 0) {
+				REQUIRE(t.stage == 0);
+				REQUIRE_FALSE(t.allow_late);
+			} else {
+				REQUIRE(t.stage == 1);
+				REQUIRE(t.allow_late);
+			}
+		}
+
+		// 4. WINDOW partitioned by col 0: col 0 pushes to Stage 0 with allow_late = false; col 1 (window output)
+		//    falls back on Stage 1 above WINDOW with allow_late = true.
+		for (const idx_t out_col : {idx_t(0), idx_t(1)}) {
+			PhysicalPlan pplan(Allocator::DefaultAllocator());
+			DistributedPlan dplan;
+			dplan.workers = {"w0", "w1", "w2"};
+			vector<reference<PhysicalOperator>> stage_roots;
+
+			auto &s0_root = pplan.Make<PhysicalEmptyResult>(vector<LogicalType> {LogicalType::BIGINT}, idx_t(30000));
+			auto &s0_src = add_stage(pplan, dplan, stage_roots, s0_root);
+
+			auto win_fn = make_uniq<BoundWindowFunction>(
+			    WindowFunction("row_number", {}, LogicalType::BIGINT, ExpressionType::WINDOW_ROW_NUMBER));
+			auto win_expr = make_uniq<BoundWindowExpression>(LogicalType::BIGINT, nullptr, std::move(win_fn), nullptr);
+			win_expr->PartitionsMutable().push_back(make_uniq<BoundReferenceExpression>(LogicalType::BIGINT, 0));
+			vector<unique_ptr<Expression>> select_list;
+			select_list.push_back(std::move(win_expr));
+			auto &window = pplan.Make<PhysicalWindow>(vector<LogicalType> {LogicalType::BIGINT, LogicalType::BIGINT},
+			                                          std::move(select_list), idx_t(30000));
+			window.children.push_back(s0_src);
+			auto &s1_src = add_stage(pplan, dplan, stage_roots, window);
+
+			auto &build = pplan.Make<PhysicalEmptyResult>(vector<LogicalType> {LogicalType::BIGINT}, idx_t(100));
+			auto &join = make_hash_join(pplan, s1_src, build, JoinType::INNER, out_col, 0);
+
+			const auto filters = PlanRuntimeFilters(dplan, stage_roots, join);
+			REQUIRE(filters.size() == 1);
+			REQUIRE(filters[0].targets.size() == 1);
+			const auto &t = filters[0].targets[0];
+			REQUIRE_FALSE(t.scan.IsValid());
+			if (out_col == 0) {
+				REQUIRE(t.stage == 0);
+				REQUIRE_FALSE(t.allow_late);
+			} else {
+				REQUIRE(t.stage == 1);
+				REQUIRE(t.allow_late);
+			}
+		}
+
+		// 5. ORDER_BY without grouping above keeps allow_late = true on Stage 0 fallback.
+		{
+			PhysicalPlan pplan(Allocator::DefaultAllocator());
+			DistributedPlan dplan;
+			dplan.workers = {"w0", "w1", "w2"};
+			vector<reference<PhysicalOperator>> stage_roots;
+
+			auto &s0_root = pplan.Make<PhysicalEmptyResult>(
+			    vector<LogicalType> {LogicalType::BIGINT, LogicalType::BIGINT}, idx_t(30000));
+			auto &s0_src = add_stage(pplan, dplan, stage_roots, s0_root);
+
+			vector<BoundOrderByNode> orders;
+			orders.emplace_back(OrderType::ASCENDING, OrderByNullType::NULLS_LAST,
+			                    make_uniq<BoundReferenceExpression>(LogicalType::BIGINT, 1));
+			auto &order = pplan.Make<PhysicalOrder>(vector<LogicalType> {LogicalType::BIGINT, LogicalType::BIGINT},
+			                                        std::move(orders), vector<idx_t>(), idx_t(30000));
+			order.children.push_back(s0_src);
+			auto &s1_src = add_stage(pplan, dplan, stage_roots, order);
+
+			auto &build = pplan.Make<PhysicalEmptyResult>(vector<LogicalType> {LogicalType::BIGINT}, idx_t(100));
+			auto &join = make_hash_join(pplan, s1_src, build, JoinType::INNER, 0, 0);
+
+			const auto filters = PlanRuntimeFilters(dplan, stage_roots, join);
+			REQUIRE(filters.size() == 1);
+			REQUIRE(filters[0].targets.size() == 1);
+			REQUIRE(filters[0].targets[0].stage == 0);
+			REQUIRE_FALSE(filters[0].targets[0].scan.IsValid());
+			REQUIRE(filters[0].targets[0].allow_late);
+		}
+	}
+
+	SECTION("AddTarget deduplication and VisitedMap propagate allow_late = false across re-visited stages") {
+		const bool allow_first = GENERATE(true, false);
+		const bool via_coordinator_stage = GENERATE(false, true);
+
+		// Stage 0: shared leaf (tested with a real Parquet scan to verify scan-target merging, plus fallback stage).
+		const auto shared_file = directory.Path("shared_dag.parquet");
+		Run(con, "COPY (SELECT range::BIGINT AS k, (range % 10)::BIGINT AS x FROM range(30000)) TO '" + shared_file +
+		             "' (FORMAT parquet)");
+
+		con.BeginTransaction();
+		auto scan_pplan =
+		    PhysicalPlanGenerator(context).Plan(con.ExtractPlan("SELECT k, x FROM '" + shared_file + "'"));
+		auto &pplan = *scan_pplan;
+		DistributedPlan dplan;
+		dplan.workers = {"w0", "w1", "w2"};
+		vector<reference<PhysicalOperator>> stage_roots;
+
+		// Stage 0: real Parquet scan (scan target)
+		auto &s0_src = add_stage(pplan, dplan, stage_roots, pplan.Root());
+		// Stage 1: intermediate pass-through stage (either Worker or Coordinator stage) so VisitedMap must re-visit
+		// Stage 1 when the second branch arrives with allow_late = false!
+		vector<unique_ptr<Expression>> pass_exprs;
+		pass_exprs.push_back(make_uniq<BoundReferenceExpression>(LogicalType::BIGINT, 0));
+		pass_exprs.push_back(make_uniq<BoundReferenceExpression>(LogicalType::BIGINT, 1));
+		auto &pass = pplan.Make<PhysicalProjection>(vector<LogicalType> {LogicalType::BIGINT, LogicalType::BIGINT},
+		                                            std::move(pass_exprs), idx_t(30000));
+		pass.children.push_back(s0_src);
+		auto &s1_src_a = add_stage(pplan, dplan, stage_roots, pass, via_coordinator_stage);
+		auto &s1_src_b = CreateExchangeSource(pplan, dplan.exchanges[1], idx_t(30000));
+
+		// Branch A: plain pass-through (allow_late = true); Branch B: HASH_GROUP_BY (allow_late = false).
+		auto &agg_branch = make_hash_agg(pplan, s1_src_b);
+		ArenaLinkedList<reference<PhysicalOperator>> union_children(pplan.ArenaRef());
+		if (allow_first) {
+			union_children.push_back(s1_src_a);
+			union_children.push_back(agg_branch);
+		} else {
+			union_children.push_back(agg_branch);
+			union_children.push_back(s1_src_a);
+		}
+		auto &uni = pplan.Make<PhysicalUnion>(vector<LogicalType> {LogicalType::BIGINT, LogicalType::BIGINT},
+		                                      union_children, idx_t(60000), true);
+		auto &build = pplan.Make<PhysicalEmptyResult>(vector<LogicalType> {LogicalType::BIGINT}, idx_t(100));
+		auto &outer = make_hash_join(pplan, uni, build, JoinType::INNER, 0, 0);
+
+		const auto filters = PlanRuntimeFilters(dplan, stage_roots, outer);
+		con.Commit();
+
+		REQUIRE(filters.size() == 1);
+		REQUIRE(filters[0].targets.size() == 1);
+		REQUIRE(filters[0].targets[0].stage == 0);
+		REQUIRE(filters[0].targets[0].scan == optional_idx(0));
+		REQUIRE_FALSE(filters[0].targets[0].allow_late);
+	}
+}
+
+TEST_CASE("End-to-end cluster aggregate, perfect hash, and window probes with split row groups (DSK-FILTER-017)",
+          "[runtime_filter]") {
+	TestCluster cluster(3);
+	TestDirectory directory;
+	auto &con = cluster.Coordinator();
+
+	Run(con, "SET duckskein_execution = 'off'");
+	// Write 3 multi-RG Parquet files for `probe`; each file has a non-matching split-RG key with x = -10 in RG 0 and
+	// x = +15 in RG 15 (full sum = +5 > 0), and file 0 has matching key k = 30721 with x = 16 in RG 15.
+	for (idx_t f = 0; f < 3; f++) {
+		const int64_t base = NumericCast<int64_t>(f * 32768);
+		const int64_t split_k = base + 5;
+		const string file = directory.Path("probe_" + std::to_string(f) + ".parquet");
+		Run(con, "COPY (SELECT CASE WHEN i = " + std::to_string(base + 5) + " OR i = " + std::to_string(base + 30725) +
+		             " THEN " + std::to_string(split_k) + "::BIGINT WHEN i = " + std::to_string(base + 32767) +
+		             " THEN " + std::to_string(5000000000LL + NumericCast<int64_t>(f)) +
+		             "::BIGINT ELSE i::BIGINT END AS k, "
+		             "CASE WHEN i = " +
+		             std::to_string(base + 5) + " THEN -10::BIGINT WHEN i = " + std::to_string(base + 30725) +
+		             " THEN 15::BIGINT WHEN i = 30721 THEN 16::BIGINT ELSE 1::BIGINT END AS x, "
+		             "repeat('x', 256) AS pad FROM range(" +
+		             std::to_string(base) + ", " + std::to_string(base + 32768) + ") r(i)) TO '" + file +
+		             "' (FORMAT parquet, ROW_GROUP_SIZE 2048)");
+	}
+	for (idx_t f = 0; f < 3; f++) {
+		const int64_t base = NumericCast<int64_t>(f * 40000);
+		const string file = directory.Path("build_" + std::to_string(f) + ".parquet");
+		Run(con, "COPY (SELECT i::BIGINT AS k, (i + 282) % 1000 AS v FROM range(" + std::to_string(base) + ", " +
+		             std::to_string(base + 40000) + ") r(i)) TO '" + file + "' (FORMAT parquet)");
+	}
+	// Narrow TINYINT tables for PERFECT_HASH_GROUP_BY probe (k in 0..99; k = 5 has x = -10 in RG 0 and +15 in RG 15;
+	// matching key k = 42 has x = 16).
+	for (idx_t f = 0; f < 3; f++) {
+		const string file = directory.Path("ph_probe_" + std::to_string(f) + ".parquet");
+		Run(con, "COPY (SELECT (i % 100)::TINYINT AS k, "
+		         "CASE WHEN i = 5 THEN -10::BIGINT WHEN i = 30705 THEN 15::BIGINT WHEN i = 30742 THEN 16::BIGINT "
+		         "WHEN i % 100 = 5 THEN 0::BIGINT ELSE 1::BIGINT END AS x FROM range(32768) r(i)) TO '" +
+		             file + "' (FORMAT parquet, ROW_GROUP_SIZE 2048)");
+	}
+	for (idx_t f = 0; f < 3; f++) {
+		const string file = directory.Path("ph_build_" + std::to_string(f) + ".parquet");
+		Run(con, "COPY (SELECT (i % 100)::TINYINT AS k, CASE WHEN i % 100 = 42 THEN 3 ELSE 0 END AS v "
+		         "FROM range(40000) r(i)) TO '" +
+		             file + "' (FORMAT parquet)");
+	}
+	Run(con, "CREATE VIEW probe AS SELECT * FROM '" + directory.Path("probe_*.parquet") + "'");
+	Run(con, "CREATE VIEW build AS SELECT * FROM '" + directory.Path("build_*.parquet") + "'");
+	Run(con, "CREATE VIEW probe_ph AS SELECT * FROM '" + directory.Path("ph_probe_*.parquet") + "'");
+	Run(con, "CREATE VIEW build_ph AS SELECT * FROM '" + directory.Path("ph_build_*.parquet") + "'");
+	Run(con, "SET ieee_floating_point_ops = false");
+
+	// Verify that DuckDB plans Perfect Hash Group By on the narrow TINYINT aggregate query.
+	const string ph_sql = "SELECT a.k FROM (SELECT k FROM probe_ph GROUP BY k HAVING sqrt(sum(x)) > 0) a "
+	                      "JOIN (SELECT k FROM build_ph WHERE v + 1 = 4) b USING (k)";
+	REQUIRE(StringUtil::Contains(GetPlan(*Run(con, "EXPLAIN " + ph_sql)), "Perfect Hash Group By"));
+
+	const string agg_sql = "SELECT a.k FROM (SELECT k FROM probe GROUP BY k HAVING sqrt(sum(x)) > 0) a "
+	                       "JOIN (SELECT k FROM build WHERE v + 1 = 4) b USING (k)";
+	const string fallback_agg_sql =
+	    "SELECT a.k FROM (SELECT k FROM (SELECT k * 2 AS k, x FROM probe) p GROUP BY k HAVING sqrt(sum(x)) > 0) a "
+	    "JOIN (SELECT k * 2 AS k FROM build WHERE v + 1 = 4) b USING (k)";
+	const string win_sql = "SELECT a.k FROM (SELECT k, sum(x) OVER (PARTITION BY k) AS s FROM probe) a "
+	                       "JOIN (SELECT k FROM build WHERE v + 1 = 4) b USING (k) WHERE sqrt(a.s) > 0";
+	const string ordered_win_sql =
+	    "SELECT a.k FROM (SELECT k, sum(x) OVER (PARTITION BY k ORDER BY x DESC) AS s FROM probe) a "
+	    "JOIN (SELECT k FROM build WHERE v + 1 = 4) b USING (k) WHERE sqrt(a.s) > 0";
+
+	for (const uint32_t wait_ms : {0u, DEFAULT_RUNTIME_FILTER_MAX_WAIT_MS}) {
+		INFO("runtime_filter_max_wait_ms=" << wait_ms);
+		Run(con, "SET duckskein_runtime_filter_max_wait_ms = " + std::to_string(wait_ms));
+		cluster.Compare(agg_sql);
+		cluster.Compare(fallback_agg_sql);
+		cluster.Compare(win_sql);
+		cluster.Compare(ordered_win_sql);
+		cluster.Compare(ph_sql);
+
+		// Also verify genuine PhysicalWindow path for unordered sum(x) OVER (PARTITION BY k).
+		Run(con, "SET disabled_optimizers = 'window_self_join'");
+		cluster.Compare(win_sql);
+		Run(con, "RESET disabled_optimizers");
+
+		if (wait_ms == DEFAULT_RUNTIME_FILTER_MAX_WAIT_MS) {
+			Run(con, "SET duckskein_execution = 'force'");
+			REQUIRE(StringUtil::Contains(GetPlan(*Run(con, "EXPLAIN ANALYZE " + agg_sql)), "Runtime Filter 0"));
+			REQUIRE(StringUtil::Contains(GetPlan(*Run(con, "EXPLAIN ANALYZE " + ordered_win_sql)), "Runtime Filter 0"));
+		}
 	}
 }

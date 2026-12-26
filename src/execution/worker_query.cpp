@@ -858,13 +858,13 @@ PhysicalOperator &WorkerQuery::ApplyRuntimeFilters(PhysicalPlan &plan, PhysicalO
 	reference<PhysicalOperator> root = stage_root;
 	vector<reference<PhysicalTableScan>> scans;
 	CollectTableScans(root, scans);
-	const auto get_or_register = [&](uint32_t filter_id, const LogicalType &column_type,
+	const auto get_or_register = [&](uint32_t filter_id, const LogicalType &column_type, bool allow_late,
 	                                 shared_ptr<const JoinKeyFilter> &keys, shared_ptr<LateJoinKeyFilter> &late) {
 		std::lock_guard<std::mutex> guard(lock);
 		const auto entry = filters.find(filter_id);
 		if (entry != filters.end()) {
 			keys = entry->second;
-		} else {
+		} else if (allow_late) {
 			late = make_shared_ptr<LateJoinKeyFilter>(column_type);
 			late_filters[filter_id].push_back(late);
 		}
@@ -888,16 +888,19 @@ PhysicalOperator &WorkerQuery::ApplyRuntimeFilters(PhysicalPlan &plan, PhysicalO
 				if (target.column >= root.get().types.size()) {
 					throw SerializationException("a runtime filter targets a column that the stage does not have");
 				}
-				get_or_register(filter.id, root.get().types[target.column], keys, late);
-				root = keys ? JoinKeyFilter::PutAbove(keys, plan, root, target.column)
-				            : JoinKeyFilter::PutLateAbove(late, plan, root, target.column);
+				get_or_register(filter.id, root.get().types[target.column], target.allow_late, keys, late);
+				if (keys) {
+					root = JoinKeyFilter::PutAbove(keys, plan, root, target.column);
+				} else if (late) {
+					root = JoinKeyFilter::PutLateAbove(late, plan, root, target.column);
+				}
 			} else if (target.scan.GetIndex() < scans.size()) {
 				auto &scan = scans[target.scan.GetIndex()].get();
 				const auto &column_type = JoinKeyFilter::FilterColumnType(scan, target.column);
-				get_or_register(filter.id, column_type, keys, late);
+				get_or_register(filter.id, column_type, target.allow_late, keys, late);
 				if (keys) {
 					JoinKeyFilter::PushInto(keys, scan, target.column);
-				} else {
+				} else if (late) {
 					JoinKeyFilter::PushLateInto(late, scan, target.column);
 				}
 			} else {
