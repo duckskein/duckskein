@@ -234,14 +234,24 @@ void WorkerQuery::ServeCoordinator(unique_ptr<TcpStream> connection) {
 		});
 	} catch (const std::exception &ex) {
 		const ErrorData error(ex);
-		// Without a connection, there is nobody to tell.
+		// Without a connection, there is nobody to tell. If STOP_QUERY already ran, its discard_files decision and
+		// QUERY_STOPPED reply are final, so only flush the already-queued QUERY_STOPPED before returning.
 		if (error.Type() != ExceptionType::CONNECTION) {
-			// The Coordinator would take a Worker that just leaves for lost, and not use it for the next queries.
-			ReportError(error);
-			link.Flush();
-			Stop();
-			link.Send(MessageType::QUERY_STOPPED);
-			link.Flush();
+			if (received_stop_query) {
+				link.Flush();
+			} else {
+				// The Coordinator would take a Worker that just leaves for lost, and not use it for the next queries.
+				ReportError(error);
+				link.Flush();
+				Stop();
+				link.Flush();
+				if (HasIncompleteCopy(link)) {
+					DiscardFiles();
+				}
+				stopped = true;
+				link.Send(MessageType::QUERY_STOPPED);
+				link.Flush();
+			}
 		}
 	}
 	if (!received_stop_query) {
@@ -252,17 +262,10 @@ void WorkerQuery::ServeCoordinator(unique_ptr<TcpStream> connection) {
 	Stop();
 	// If the connection broke without STOP_QUERY, the statement may have succeeded only if every COPY report finished
 	// and its EXCHANGE_END frame was written to the Coordinator link.
-	bool incomplete_copy = false;
-	if (!received_stop_query) {
-		std::lock_guard<std::mutex> guard(lock);
-		incomplete_copy = !copy_reports.empty() && std::any_of(copy_reports.begin(), copy_reports.end(),
-		                                                       [&](const shared_ptr<ExchangeOutput> &report) {
-			                                                       return !report->HasWrittenEndTo(link);
-		                                                       });
-	}
-	if (incomplete_copy) {
+	if (!received_stop_query && HasIncompleteCopy(link)) {
 		DiscardFiles();
 	}
+	stopped = true;
 }
 
 void WorkerQuery::StartThread(std::function<void()> run) {
@@ -421,6 +424,7 @@ void WorkerQuery::HandleCoordinatorMessage(MessageType type, AllocatedData paylo
 		if (stop.discard_files) {
 			DiscardFiles();
 		}
+		stopped = true;
 		exchanges.GetLink(Coordinator()).Send(MessageType::QUERY_STOPPED);
 		break;
 	}
@@ -429,10 +433,15 @@ void WorkerQuery::HandleCoordinatorMessage(MessageType type, AllocatedData paylo
 	}
 }
 
+bool WorkerQuery::IsStopping() const {
+	std::lock_guard<std::mutex> guard(lock);
+	return stopping;
+}
+
 void WorkerQuery::ConnectToWorkers() {
 	// If the statement is cancelled while it starts, STOP_QUERY can come before RUN_QUERY. Nobody would wait for
 	// threads that start after that.
-	if (connected || stopped) {
+	if (connected || IsStopping()) {
 		return;
 	}
 	connected = true;
@@ -480,9 +489,9 @@ void WorkerQuery::ReportError(const ErrorData &error) {
 			return;
 		}
 		failed = true;
+		exchanges.GetLink(Coordinator()).Send(MessageType::QUERY_FAILED, EncodeMessage(QueryFailedMessage {error}));
 	}
 	changed.notify_all();
-	exchanges.GetLink(Coordinator()).Send(MessageType::QUERY_FAILED, EncodeMessage(QueryFailedMessage {error}));
 }
 
 void WorkerQuery::Abort() {
@@ -490,19 +499,22 @@ void WorkerQuery::Abort() {
 }
 
 void WorkerQuery::Stop() {
+	vector<shared_ptr<ClientContext>> to_interrupt;
 	{
 		std::lock_guard<std::mutex> guard(lock);
 		if (stopping) {
 			return;
 		}
 		stopping = true;
-		for (const auto &context : contexts) {
-			context->Interrupt();
-		}
+		to_interrupt = contexts;
 	}
 	changed.notify_all();
-	// wakes the stages that wait for rows or for credit
+	// Fail exchanges before interrupting contexts so unwinding ExchangeSourceLocalState sees the error
+	// and does not emit spurious EXCHANGE_CLOSE frames while stopping.
 	exchanges.Fail(ErrorData(InterruptException()));
+	for (const auto &context : to_interrupt) {
+		context->Interrupt();
+	}
 	for (idx_t worker = 0; worker < Coordinator(); worker++) {
 		if (worker != message.position) {
 			exchanges.GetLink(worker).Close();
@@ -516,7 +528,13 @@ void WorkerQuery::Stop() {
 	window_halo_data.clear();
 	completed_window_halos.clear();
 	contexts.clear();
-	stopped = true;
+}
+
+bool WorkerQuery::HasIncompleteCopy(const Link &link) const {
+	std::lock_guard<std::mutex> guard(lock);
+	return !copy_reports.empty() &&
+	       std::any_of(copy_reports.begin(), copy_reports.end(),
+	                   [&](const shared_ptr<ExchangeOutput> &report) { return !report->HasWrittenEndTo(link); });
 }
 
 void WorkerQuery::DiscardFiles() {
@@ -800,12 +818,17 @@ PhysicalOperator &WorkerQuery::RestorePlan(ClientContext &context, const StageTa
 			copy_reports.push_back(std::move(report));
 		}
 		CopyListener::Attach(context, root->Cast<PhysicalCopyToFile>(), [this](const string &path) {
-			{
-				std::lock_guard<std::mutex> guard(lock);
-				written_files.push_back(path);
+			// Should this process die, the Coordinator deletes the file. Flush the notice to the socket before creating
+			// the file so an abrupt Abort() cannot drop it from outbox, and refuse to create the file if the notice was
+			// not written.
+			auto &coord_link = exchanges.GetLink(Coordinator());
+			const auto seq = coord_link.Send(MessageType::FILE_CREATED, EncodeMessage(FileCreatedMessage {path}));
+			coord_link.Flush();
+			if (!coord_link.HasWritten(seq)) {
+				throw InterruptException();
 			}
-			// Should this process die, the Coordinator deletes the file.
-			exchanges.GetLink(Coordinator()).Send(MessageType::FILE_CREATED, EncodeMessage(FileCreatedMessage {path}));
+			std::lock_guard<std::mutex> guard(lock);
+			written_files.push_back(path);
 		});
 	}
 	WaitForStart(task.stage);

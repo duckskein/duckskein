@@ -3,6 +3,8 @@
 #include "duckdb/common/string_util.hpp"
 #include "duckskein/common/error.hpp"
 
+#include <algorithm>
+
 namespace duckdb {
 namespace duckskein {
 
@@ -119,7 +121,7 @@ void Link::Write() {
 
 void Link::Flush() {
 	std::unique_lock<std::mutex> guard(lock);
-	changed.wait(guard, [this]() { return closed || (outbox.empty() && !writing); });
+	changed.wait(guard, [this]() { return (closed || outbox.empty()) && !writing; });
 }
 
 void Link::Close() {
@@ -141,6 +143,17 @@ void Link::CloseAndWait() {
 bool Link::HasWritten(uint64_t seq) const {
 	std::lock_guard<std::mutex> guard(lock);
 	return seq != 0 && written_seq >= seq;
+}
+
+bool Link::IsWriting() const {
+	std::lock_guard<std::mutex> guard(lock);
+	return writing;
+}
+
+bool Link::HasPending(MessageType type) const {
+	std::lock_guard<std::mutex> guard(lock);
+	return std::any_of(outbox.begin(), outbox.end(),
+	                   [type](const OutgoingMessage &message) { return message.type == type; });
 }
 
 } // namespace duckskein

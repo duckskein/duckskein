@@ -5504,7 +5504,15 @@ TEST_CASE("Remote COPY secret scoping, path traversal containment, and lifecycle
 			REQUIRE(got_ready);
 			stream->WriteFrame(static_cast<uint16_t>(MessageType::RUN_QUERY), nullptr, 0, Link::DEFAULT_TIMEOUT_MS);
 			bool got_first_chunk = false;
+			auto next_heartbeat = std::chrono::steady_clock::now() + std::chrono::seconds(1);
 			while (stream->ReadFrame(alloc, frame, Link::DEFAULT_TIMEOUT_MS)) {
+				const auto now = std::chrono::steady_clock::now();
+				if (now >= next_heartbeat) {
+					// Keep the Worker's Link alive like a real Coordinator while 2060 partition files are written.
+					stream->WriteFrame(static_cast<uint16_t>(MessageType::HEARTBEAT), nullptr, 0,
+					                   Link::DEFAULT_TIMEOUT_MS);
+					next_heartbeat = now + std::chrono::seconds(1);
+				}
 				const auto mtype = static_cast<MessageType>(frame.type);
 				if (mtype == MessageType::EXCHANGE_ROWS) {
 					got_first_chunk = true;
@@ -6402,7 +6410,15 @@ TEST_CASE("SnapshotScan wire types, column indexes, filters, defaults, paths, an
 			stream->WriteFrame(static_cast<uint16_t>(MessageType::RUN_QUERY), nullptr, 0, Link::DEFAULT_TIMEOUT_MS);
 			bool got_stage0_end = false;
 			bool got_stage1_rows = false;
+			auto next_heartbeat = std::chrono::steady_clock::now() + std::chrono::seconds(1);
 			while (stream->ReadFrame(alloc, frame, Link::DEFAULT_TIMEOUT_MS)) {
+				const auto now = std::chrono::steady_clock::now();
+				if (now >= next_heartbeat) {
+					// Keep the Worker's Link alive like a real Coordinator while 2060 partition files are written.
+					stream->WriteFrame(static_cast<uint16_t>(MessageType::HEARTBEAT), nullptr, 0,
+					                   Link::DEFAULT_TIMEOUT_MS);
+					next_heartbeat = now + std::chrono::seconds(1);
+				}
 				const auto mtype = static_cast<MessageType>(frame.type);
 				if (mtype == MessageType::EXCHANGE_END && frame.payload.GetSize() >= sizeof(uint32_t)) {
 					uint32_t ex_id = 0;
@@ -7126,9 +7142,11 @@ TEST_CASE("SnapshotScan column-index schema checks, constant values, default cat
 		Connection worker_con(worker_db);
 		const auto endpoint = GetText(worker_con, "CALL duckskein_start_worker('127.0.0.1:0')");
 
-		// Register a deterministic latch scalar function (plain function pointer so EncodePlan can restore it) on the
-		// worker to signal when Stage 1 finishes reading Stage 0's local BROADCAST consumer (which only closes inside
-		// ExchangeOutput::Finish() AFTER EXCHANGE_END has been enqueued on the Coordinator Link).
+		// Register two deterministic latch scalar functions (plain function pointers so EncodePlan can restore them):
+		//  1. `test_gate_flood_row` lets Stage 0 emit its first small chunk so Stage 1 opens its COPY file and flushes
+		//     FILE_CREATED cleanly, then blocks until the Coordinator stops reading and releases the ~33 MiB flood.
+		//  2. `test_signal_copy_end` signals once Stage 2 finishes reading Stage 1's local BROADCAST consumer (which
+		//     only closes inside ExchangeOutput::Finish() AFTER EXCHANGE_END has been enqueued behind the flood).
 		struct CopyEndLatch {
 			static std::mutex &Lock() {
 				static std::mutex m;
@@ -7137,6 +7155,10 @@ TEST_CASE("SnapshotScan column-index schema checks, constant values, default cat
 			static std::promise<void> *&Target() {
 				static std::promise<void> *p = nullptr;
 				return p;
+			}
+			static std::shared_future<void> *&FloodGate() {
+				static std::shared_future<void> *f = nullptr;
+				return f;
 			}
 			static void Signal(DataChunk &args, ExpressionState &, Vector &result) {
 				{
@@ -7148,32 +7170,73 @@ TEST_CASE("SnapshotScan column-index schema checks, constant values, default cat
 				}
 				result.Reference(args.data[0]);
 			}
+			static void GateFlood(DataChunk &args, ExpressionState &, Vector &result) {
+				const auto count = args.size();
+				if (count == 0) {
+					return;
+				}
+				const auto ids = args.data[0].Values<int64_t>();
+				const bool is_flood = ids[0].GetValue() >= 2048;
+				if (is_flood) {
+					std::shared_future<void> gate;
+					{
+						std::lock_guard<std::mutex> guard(Lock());
+						if (auto *f = FloodGate()) {
+							gate = *f;
+						}
+					}
+					if (gate.valid()) {
+						gate.wait();
+					}
+				}
+				const string prefix(4096, 'x');
+				UnaryExecutor::Execute<int64_t, string_t>(args.data[0], result, count, [&](int64_t id) {
+					return StringVector::AddString(result,
+					                               is_flood ? (prefix + "_" + std::to_string(id)) : string("ok"));
+				});
+			}
 		};
 		std::promise<void> done_promise;
 		auto done_future = done_promise.get_future();
+		std::promise<void> flood_go_promise;
+		auto flood_go_future = flood_go_promise.get_future().share();
 		struct LatchScope {
-			explicit LatchScope(std::promise<void> *p) {
+			LatchScope(std::promise<void> *p, std::promise<void> *flood_p, std::shared_future<void> *f)
+			    : flood_promise(flood_p) {
 				std::lock_guard<std::mutex> guard(CopyEndLatch::Lock());
 				CopyEndLatch::Target() = p;
+				CopyEndLatch::FloodGate() = f;
 			}
 			~LatchScope() {
-				std::lock_guard<std::mutex> guard(CopyEndLatch::Lock());
-				CopyEndLatch::Target() = nullptr;
+				{
+					std::lock_guard<std::mutex> guard(CopyEndLatch::Lock());
+					CopyEndLatch::Target() = nullptr;
+					CopyEndLatch::FloodGate() = nullptr;
+				}
+				try {
+					flood_promise->set_value();
+				} catch (const std::future_error &) {
+				}
 			}
-		} latch_scope(&done_promise);
+			std::promise<void> *flood_promise;
+		} latch_scope(&done_promise, &flood_go_promise, &flood_go_future);
 		{
 			CreateScalarFunctionInfo signal_info(ScalarFunction("test_signal_copy_end", {LogicalType::BIGINT},
 			                                                    LogicalType::BIGINT, CopyEndLatch::Signal));
 			worker_con.context->RegisterFunction(signal_info);
+			CreateScalarFunctionInfo gate_info(ScalarFunction("test_gate_flood_row", {LogicalType::BIGINT},
+			                                                  LogicalType::VARCHAR, CopyEndLatch::GateFlood));
+			worker_con.context->RegisterFunction(gate_info);
 		}
+		Run(worker_con, "SET threads = 1");
 
 		// Saturate the Coordinator TCP link deterministically across both macOS and Linux (where loopback autotunes
 		// up to ~10 MiB):
 		//  1. Connect with a small SO_RCVBUF locked before connect() (disabling Linux receive-buffer autotuning).
-		//  2. Stage 0 broadcasts ~33 MiB of distinct flat strings to {Coordinator(1), Worker(0)}, stalling Link::Write
-		//     and queueing megabytes in Link::outbox before finishing local consumer Worker(0).
-		//  3. Stage 1 aggregates Stage 0 (so COPY only runs after all ~33 MiB are already queued ahead of it in
-		//     Link::outbox), writes a single Parquet file, and enqueues EXCHANGE_END behind the backlog.
+		//  2. Stage 0 emits its first small chunk so Stage 1 opens its single COPY file and flushes FILE_CREATED.
+		//  3. Once the Coordinator reads FILE_CREATED, it stops reading and releases Stage 0's ~33 MiB flood to
+		//     {Coordinator(1), Worker(0)}, stalling Link::Write and queueing megabytes in Link::outbox ahead of
+		//     Stage 1's EXCHANGE_END.
 		//  4. Stage 2 signals done_promise after Stage 1's ExchangeOutput::Finish() closes the local consumer, and the
 		//     Coordinator closes the socket abruptly without sending STOP_QUERY while EXCHANGE_END is still unsent.
 		struct ScopedFd {
@@ -7294,7 +7357,9 @@ TEST_CASE("SnapshotScan column-index schema checks, constant values, default cat
 
 		const auto flood_ids_pq = dir.Path("broken_link_flood_ids.parquet");
 		Run(worker_con,
-		    "COPY (SELECT range::BIGINT AS id FROM range(8192)) TO '" + flood_ids_pq + "' (FORMAT parquet)");
+		    "COPY (SELECT range::BIGINT AS id FROM range(10240)) TO '" + flood_ids_pq + "' (FORMAT parquet)");
+		const auto pad_schema_pq = dir.Path("broken_link_pad_schema.parquet");
+		Run(worker_con, "COPY (SELECT 'a'::VARCHAR AS pad) TO '" + pad_schema_pq + "' (FORMAT parquet)");
 
 		const auto target_broken = dir.Path("broken_link_copy");
 		std::filesystem::create_directories(target_broken);
@@ -7325,9 +7390,9 @@ TEST_CASE("SnapshotScan column-index schema checks, constant values, default cat
 			};
 			{
 				Parser parser(*worker_con.context);
-				// Distinct non-constant strings so Vector::Serialize emits flat ~8.4 MiB chunks (~33.6 MiB total).
-				parser.ParseQuery("SELECT repeat('x', 4096) || '_' || id::VARCHAR AS pad FROM read_parquet('" +
-				                  flood_ids_pq + "')");
+				// First chunk (0..2047) emits tiny rows so Stage 1 opens its COPY file and flushes FILE_CREATED;
+				// remaining 8192 rows emit distinct 4096-byte strings (~33.6 MiB) once the flood gate opens.
+				parser.ParseQuery("SELECT test_gate_flood_row(id) AS pad FROM read_parquet('" + flood_ids_pq + "')");
 				Planner planner(*worker_con.context);
 				planner.CreatePlan(std::move(parser.statements[0]));
 				auto phys = PhysicalPlanGenerator(*worker_con.context).Plan(std::move(planner.plan));
@@ -7341,12 +7406,13 @@ TEST_CASE("SnapshotScan column-index schema checks, constant values, default cat
 			ex0.types = flood_types;
 			{
 				Parser parser(*worker_con.context);
-				parser.ParseQuery("COPY (SELECT count(*)::BIGINT AS id FROM range(1)) TO '" + target_broken +
+				parser.ParseQuery("COPY (SELECT length(pad)::BIGINT AS id FROM read_parquet('" + pad_schema_pq +
+				                  "')) TO '" + target_broken +
 				                  "' (FORMAT parquet, PER_THREAD_OUTPUT, RETURN_STATS, OVERWRITE_OR_IGNORE)");
 				Planner planner(*worker_con.context);
 				planner.CreatePlan(std::move(parser.statements[0]));
 				auto phys = PhysicalPlanGenerator(*worker_con.context).Plan(std::move(planner.plan));
-				replace_single_scan(phys->Root(), CreateExchangeSource(*phys, ex0, 1));
+				replace_single_scan(phys->Root(), CreateExchangeSource(*phys, ex0, 10240));
 				copy_types = phys->Root().types;
 				copy_plan = EncodePlan(*worker_con.context, phys->Root());
 			}
@@ -7400,9 +7466,18 @@ TEST_CASE("SnapshotScan column-index schema checks, constant values, default cat
 				}
 			}
 			client.WriteFrame(MessageType::RUN_QUERY, nullptr, 0);
-			// Do not read any frames from the socket so the tiny SO_RCVBUF fills immediately and Stage 0's ~33 MiB
-			// backlog traps Stage 1's EXCHANGE_END in Link::outbox; wait deterministically until Stage 1's
-			// ExchangeOutput::Finish() has completed and unblocked Stage 2.
+			// Read until Stage 1 flushes FILE_CREATED (creating its single Parquet file), then stop reading and open
+			// the flood gate so Stage 0's ~33 MiB backlog fills the tiny SO_RCVBUF and traps Stage 1's EXCHANGE_END in
+			// Link::outbox until Stage 1's ExchangeOutput::Finish() unblocks Stage 2.
+			bool got_file_created = false;
+			while (!got_file_created) {
+				const auto mtype = client.ReadFrameType();
+				REQUIRE(mtype != MessageType::QUERY_FAILED);
+				if (mtype == MessageType::FILE_CREATED) {
+					got_file_created = true;
+				}
+			}
+			flood_go_promise.set_value();
 			REQUIRE(done_future.wait_for(std::chrono::milliseconds(Link::DEFAULT_TIMEOUT_MS)) ==
 			        std::future_status::ready);
 			done_future.get();

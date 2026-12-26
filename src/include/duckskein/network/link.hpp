@@ -81,7 +81,8 @@ public:
 	// writes is closed at once.
 	void Run(unique_ptr<TcpStream> connection, const handler_t &handler);
 
-	// Waits until all messages are written, or the link is closed. Must not be called before Run().
+	// Waits until all queued messages are written or the link is closed, and any in-flight write has finished.
+	// Must not be called before Run().
 	void Flush();
 	// Drops the messages that are not written yet.
 	void Close();
@@ -89,6 +90,11 @@ public:
 	void CloseAndWait();
 	// True if message `seq` (returned by Send()) was written cleanly to the socket. Always false for seq == 0.
 	bool HasWritten(uint64_t seq) const;
+	// True while the writer thread has an in-flight WriteFrame() call whose outcome is not yet reflected in
+	// HasWritten().
+	bool IsWriting() const;
+	// True if `outbox` currently contains a queued message of `type` that has not yet been popped for writing.
+	bool HasPending(MessageType type) const;
 
 private:
 	struct OutgoingMessage {

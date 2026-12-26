@@ -7,11 +7,16 @@
 #include "duckskein/network/tcp_transport.hpp"
 
 #include <arpa/inet.h>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <cstring>
 #include <future>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <thread>
 #include <unistd.h>
 
 using namespace duckdb;
@@ -607,4 +612,181 @@ TEST_CASE("A listener goes on after there was no file descriptor for a connectio
 	// Some systems have dropped the first connection.
 	const RawClient second(listener.BoundEndpoint());
 	REQUIRE(listener.Accept());
+}
+
+TEST_CASE("Link Flush waits for in-flight writes to settle on concurrent Close (link delivery)", "[network]") {
+	auto wait_until = [](const std::function<bool()> &condition) {
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+		while (!condition()) {
+			if (std::chrono::steady_clock::now() >= deadline) {
+				FAIL("timed out waiting for Link state");
+			}
+			std::this_thread::yield();
+		}
+	};
+
+	class SmallRcvBufPeer {
+	public:
+		explicit SmallRcvBufPeer(const Endpoint &endpoint) : fd(::socket(AF_INET, SOCK_STREAM, 0)) {
+			REQUIRE(fd >= 0);
+			const int small_rcvbuf = 4096;
+			REQUIRE(::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &small_rcvbuf, sizeof(small_rcvbuf)) == 0);
+			sockaddr_in address {};
+			address.sin_family = AF_INET;
+			address.sin_port = htons(endpoint.port);
+			REQUIRE(::inet_pton(AF_INET, endpoint.host.c_str(), &address.sin_addr) == 1);
+			if (::connect(fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)) != 0) {
+				REQUIRE(errno == EINTR);
+				pollfd entry {fd, POLLOUT, 0};
+				int ready;
+				do {
+					ready = ::poll(&entry, 1, static_cast<int>(TIMEOUT_MS));
+				} while (ready < 0 && errno == EINTR);
+				REQUIRE(ready > 0);
+			}
+		}
+		~SmallRcvBufPeer() {
+			Close();
+		}
+		void Close() {
+			if (fd >= 0) {
+				::close(fd);
+				fd = -1;
+			}
+		}
+		idx_t DrainToEof() const {
+			data_t buf[4096];
+			idx_t total = 0;
+			while (true) {
+				pollfd entry {fd, POLLIN, 0};
+				int ready;
+				do {
+					ready = ::poll(&entry, 1, static_cast<int>(TIMEOUT_MS));
+				} while (ready < 0 && errno == EINTR);
+				if (ready <= 0) {
+					break;
+				}
+				const auto got = ::recv(fd, buf, sizeof(buf), 0);
+				if (got > 0) {
+					total += UnsafeNumericCast<idx_t>(got);
+				} else if (got < 0 && errno == EINTR) {
+					continue;
+				} else {
+					break;
+				}
+			}
+			return total;
+		}
+
+	private:
+		int fd = -1;
+	};
+
+	auto &allocator = Allocator::DefaultAllocator();
+
+	SECTION("Flush does not return while an in-flight WriteFrame is still active after Close") {
+		TcpListener listener(Endpoint::Parse("127.0.0.1:0"), TransportSettings());
+		SmallRcvBufPeer peer(listener.BoundEndpoint());
+		auto server = listener.Accept();
+		REQUIRE(server != nullptr);
+
+		Link link(allocator, TIMEOUT_MS);
+		auto run_task = std::async(std::launch::async, [&]() {
+			return ErrorOf([&]() { link.Run(std::move(server), [](MessageType, AllocatedData) {}); });
+		});
+
+		// Ensure the writer thread is live before staging the in-flight frame.
+		const auto probe_seq = link.Send(MessageType::EXCHANGE_CREDIT);
+		link.Flush();
+		REQUIRE(link.HasWritten(probe_seq));
+		REQUIRE_FALSE(link.IsWriting());
+
+		// A 64 MiB payload keeps Link::Write inside WriteFrame (checksum + saturated 4 KiB socket) long enough
+		// that Close() arrives while writing == true.
+		auto large = make_shared_ptr<MemoryStream>(64ULL * 1024ULL * 1024ULL);
+		large->SetPosition(64ULL * 1024ULL * 1024ULL);
+		memset(large->GetData(), 0, large->GetPosition());
+
+		std::promise<void> go_flush;
+		auto go_flush_future = go_flush.get_future();
+		std::atomic<bool> entering_flush {false};
+		std::atomic<bool> writing_after_flush {true};
+		std::atomic<bool> written_large_after_flush {true};
+		std::atomic<bool> written_tail_after_flush {true};
+		uint64_t seq_large = 0;
+		uint64_t seq_tail = 0;
+
+		std::thread flusher([&]() {
+			go_flush_future.wait();
+			entering_flush.store(true);
+			link.Flush();
+			writing_after_flush.store(link.IsWriting());
+			written_large_after_flush.store(link.HasWritten(seq_large));
+			written_tail_after_flush.store(link.HasWritten(seq_tail));
+		});
+
+		seq_large = link.Send(MessageType::EXCHANGE_ROWS, std::move(large));
+		seq_tail = link.Send(MessageType::EXCHANGE_END);
+		REQUIRE(seq_large > 0);
+		REQUIRE(seq_tail > seq_large);
+		// Once EXCHANGE_ROWS is popped from outbox, Link::Write has set writing = true and entered WriteFrame().
+		wait_until([&]() { return !link.HasPending(MessageType::EXCHANGE_ROWS); });
+		REQUIRE(link.IsWriting());
+		REQUIRE(link.HasPending(MessageType::EXCHANGE_END));
+
+		go_flush.set_value();
+		wait_until([&]() { return entering_flush.load(); });
+		link.Close();
+
+		flusher.join();
+		run_task.get();
+
+		REQUIRE_FALSE(writing_after_flush.load());
+		REQUIRE_FALSE(written_large_after_flush.load());
+		REQUIRE_FALSE(written_tail_after_flush.load());
+		REQUIRE_FALSE(link.HasPending(MessageType::EXCHANGE_END));
+		REQUIRE_FALSE(link.IsWriting());
+		// A subsequent Flush() on an already-closed link returns immediately with !IsWriting().
+		link.Flush();
+		REQUIRE_FALSE(link.IsWriting());
+	}
+
+	SECTION("Flush waits for saturated outbox delivery and settles HasWritten") {
+		TcpListener listener(Endpoint::Parse("127.0.0.1:0"), TransportSettings());
+		SmallRcvBufPeer peer(listener.BoundEndpoint());
+		auto server = listener.Accept();
+		REQUIRE(server != nullptr);
+
+		Link link(allocator, TIMEOUT_MS);
+		auto run_task = std::async(std::launch::async, [&]() {
+			return ErrorOf([&]() { link.Run(std::move(server), [](MessageType, AllocatedData) {}); });
+		});
+
+		auto chunk = make_shared_ptr<MemoryStream>(1024ULL * 1024ULL);
+		chunk->SetPosition(1024ULL * 1024ULL);
+		memset(chunk->GetData(), 0, chunk->GetPosition());
+		for (idx_t i = 0; i < 16; i++) {
+			REQUIRE(link.Send(MessageType::EXCHANGE_ROWS, chunk) > 0);
+		}
+		const auto end_seq = link.Send(MessageType::EXCHANGE_END);
+		REQUIRE(end_seq > 0);
+		REQUIRE(link.HasPending(MessageType::EXCHANGE_END));
+
+		std::atomic<bool> flushed {false};
+		std::thread flusher([&]() {
+			link.Flush();
+			flushed.store(true);
+		});
+
+		auto drainer = std::async(std::launch::async, [&]() { return peer.DrainToEof(); });
+		flusher.join();
+		REQUIRE(flushed.load());
+		REQUIRE(link.HasWritten(end_seq));
+		REQUIRE_FALSE(link.HasPending(MessageType::EXCHANGE_END));
+		REQUIRE_FALSE(link.IsWriting());
+
+		link.Close();
+		run_task.get();
+		REQUIRE(drainer.get() > 16ULL * 1024ULL * 1024ULL);
+	}
 }

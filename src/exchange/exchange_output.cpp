@@ -141,17 +141,28 @@ void ExchangeOutput::Finish() {
 			return;
 		}
 	}
-	auto end = make_shared_ptr<MemoryStream>();
-	end->Write(exchange);
-	bool delivered = true;
-	vector<pair<shared_ptr<Link>, uint64_t>> sent_seqs;
 	for (auto &consumer : consumers) {
 		auto &target = consumer.target;
 		if (target.input) {
 			target.input->Finish(target.producer);
 		} else if (target.spool) {
 			target.spool->Finish();
-		} else {
+		}
+	}
+	auto end = make_shared_ptr<MemoryStream>();
+	end->Write(exchange);
+	// Send EXCHANGE_END and record remote_end_seqs / finished atomically under lock so a concurrent Cancel() cannot
+	// race after EXCHANGE_END was sent or observe finished == false after EXCHANGE_END reached the peer.
+	// Lock order: ExchangeOutput::lock -> Link::lock (matches HasWrittenEndTo).
+	std::lock_guard<std::mutex> guard(lock);
+	if (cancelled) {
+		return;
+	}
+	bool delivered = true;
+	vector<pair<shared_ptr<Link>, uint64_t>> sent_seqs;
+	for (auto &consumer : consumers) {
+		auto &target = consumer.target;
+		if (!target.input && !target.spool) {
 			const auto seq = target.link->Send(MessageType::EXCHANGE_END, end);
 			if (seq == 0) {
 				delivered = false;
@@ -160,8 +171,7 @@ void ExchangeOutput::Finish() {
 			}
 		}
 	}
-	std::lock_guard<std::mutex> guard(lock);
-	if (delivered && !cancelled) {
+	if (delivered) {
 		remote_end_seqs = std::move(sent_seqs);
 		finished.store(true);
 	}
