@@ -560,15 +560,18 @@ void WorkerQuery::RunStage(const StageTask &task) {
 		ExecuteStage(*connection.context, task);
 		metrics->RecordWorkerStageCompleted();
 	} catch (const std::exception &ex) {
+		const ErrorData error(ex);
 		bool expected_stop = false;
 		{
 			std::lock_guard<std::mutex> guard(lock);
-			expected_stop = stopping;
+			// Coordination waits (RANGE_SPLITTERS, WINDOW_*) wake on failed and throw InterruptException;
+			// treat those as expected aborts rather than a second stage failure.
+			expected_stop = stopping || (failed && error.Type() == ExceptionType::INTERRUPT);
 		}
 		if (stage_started && !expected_stop) {
 			metrics->RecordWorkerStageFailed();
 		}
-		ReportError(ErrorData(ex));
+		ReportError(error);
 	}
 }
 

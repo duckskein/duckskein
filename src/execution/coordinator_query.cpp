@@ -33,6 +33,7 @@
 #include "duckskein/common/settings.hpp"
 #include "duckskein/exchange/chunk_codec.hpp"
 #include "duckskein/exchange/spool.hpp"
+#include "duckskein/execution/coordinator_stage.hpp"
 #include "duckskein/execution/distributed_copy.hpp"
 #include "duckskein/execution/worker_connection.hpp"
 
@@ -409,7 +410,9 @@ bool ProducesAtMostOneRow(const PhysicalOperator &root) {
 optional_idx ExtractTopLevelConstantLimit(const PhysicalOperator &root) {
 	const PhysicalOperator *op = &root;
 	while (true) {
-		if (op->type == PhysicalOperatorType::CTE && op->children.size() >= 2) {
+		if (dynamic_cast<const CoordinatorStage *>(op) && !op->children.empty()) {
+			op = &op->children[0].get();
+		} else if (op->type == PhysicalOperatorType::CTE && op->children.size() >= 2) {
 			const auto &cte = op->Cast<PhysicalCTE>();
 			if (ProducesAtMostOneRow(op->children[0].get())) {
 				const PhysicalOperator *rhs = &op->children[1].get();

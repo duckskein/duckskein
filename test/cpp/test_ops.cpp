@@ -5,6 +5,7 @@
 #include "duckdb/execution/execution_context.hpp"
 #include "duckdb/execution/operator/scan/physical_dummy_scan.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
+#include "duckdb/main/connection_manager.hpp"
 #include "duckdb/main/query_result_stream.hpp"
 #include "duckdb/parallel/interrupt.hpp"
 #include "duckdb/parallel/thread_context.hpp"
@@ -3772,5 +3773,306 @@ TEST_CASE("Cluster config save/load honors session filesystem, non-seekable writ
 		REQUIRE(GetText(locker_conn, "SELECT current_setting('duckskein_max_concurrent_queries')") == "0");
 		REQUIRE(GetText(locker_conn, "SELECT count(*) FROM duckskein_clusters()") == "0");
 		REQUIRE(ClusterManager::Get(*db.instance)->WorkerEndpoint().empty());
+	}
+}
+
+TEST_CASE("Streaming completion under CoordinatorStage and RANGE wait failure accounting (DSK-IFACE-015)",
+          "[ops][streaming]") {
+	auto fetch_one_chunk_via_try_fetch = [](ResultStream &stream) -> unique_ptr<DataChunk> {
+		while (true) {
+			unique_ptr<DataChunk> chunk;
+			auto state = stream.TryFetch(chunk);
+			if (chunk) {
+				return chunk;
+			}
+			REQUIRE(state != QueryResultState::EXECUTION_ERROR);
+			if (state == QueryResultState::FINISHED) {
+				return nullptr;
+			}
+			state = stream.ExecuteTask();
+			if (state == QueryResultState::BLOCKED || state == QueryResultState::NO_TASKS_AVAILABLE) {
+				stream.WaitForTask();
+			}
+		}
+	};
+
+	auto encode_simple_plan = [](Connection &conn, const string &sql) {
+		conn.BeginTransaction();
+		auto plan = PhysicalPlanGenerator(*conn.context).Plan(conn.ExtractPlan(sql));
+		auto encoded = EncodePlan(*conn.context, plan->Root());
+		conn.Rollback();
+		return encoded;
+	};
+
+	SECTION("Streaming LIMIT 1 under root CoordinatorStage wrapping PhysicalCTE counts as succeeded") {
+		OpsFixture fixture(3);
+		auto &coord = fixture.cluster.Coordinator();
+		Run(coord, "SET threads = 1");
+
+		Connection client(fixture.cluster.Instance(0));
+		Run(client, "SET duckskein_execution = 'force'");
+		Run(client, "SET preserve_insertion_order = true");
+		Run(client, "CREATE TEMP TABLE local_bcast AS SELECT range AS i FROM range(10)");
+
+		const string sql = "WITH w AS MATERIALIZED (SELECT d.i FROM dim d JOIN local_bcast b ON d.i = b.i), "
+		                   "c AS MATERIALIZED (SELECT count(*) AS cnt FROM w) "
+		                   "(SELECT cnt AS x FROM c UNION ALL SELECT i AS x FROM w) LIMIT 1";
+		{
+			client.BeginTransaction();
+			auto exec_plan = PhysicalPlanGenerator(*client.context).Plan(client.ExtractPlan(sql));
+			const auto *coord_stage = dynamic_cast<const CoordinatorStage *>(&exec_plan->Root());
+			REQUIRE(coord_stage != nullptr);
+			REQUIRE(coord_stage->GetName() == "DUCKSKEIN_COORDINATOR_STAGE");
+			REQUIRE(coord_stage->children.size() == 1);
+			REQUIRE(coord_stage->children[0].get().type == PhysicalOperatorType::CTE);
+			const auto plan_text = exec_plan->Root().ToString();
+			REQUIRE_THAT(plan_text, Contains("Duckskein Coordinator Stage") && Contains("CTE"));
+			REQUIRE(plan_text.find("Duckskein Coordinator Stage") < plan_text.find("CTE"));
+			client.Rollback();
+			CoordinatorState::Get(*client.context)->StatementEnd(*client.context, nullptr);
+		}
+
+		const auto before = ReadMetrics(coord);
+		ResultStream stream(client.Submit(sql));
+		auto chunk = fetch_one_chunk_via_try_fetch(stream);
+		REQUIRE(chunk);
+		REQUIRE(chunk->size() == 1);
+		stream.Close();
+
+		const auto after = ReadMetrics(coord);
+		REQUIRE(after.at("coordinator_queries_started").value == before.at("coordinator_queries_started").value + 1);
+		REQUIRE(after.at("coordinator_queries_succeeded").value ==
+		        before.at("coordinator_queries_succeeded").value + 1);
+		REQUIRE(after.at("coordinator_queries_cancelled").value == before.at("coordinator_queries_cancelled").value);
+		REQUIRE(after.at("coordinator_queries_failed").value == before.at("coordinator_queries_failed").value);
+
+		// Abandoning a LIMIT 5 query under the same root CoordinatorStage after reading 1 row still counts as
+		// cancelled.
+		Run(client, "SET max_streaming_buffer_size = '1B'");
+		const string limit5_sql = "WITH w AS MATERIALIZED (SELECT d.i FROM dim d JOIN local_bcast b ON d.i = b.i), "
+		                          "c AS MATERIALIZED (SELECT count(*) AS cnt FROM w) "
+		                          "(SELECT cnt AS x FROM c UNION ALL SELECT i AS x FROM w) LIMIT 5";
+		const auto before_cancel = ReadMetrics(coord);
+		ResultStream cancel_stream(client.Submit(limit5_sql));
+		auto partial = fetch_one_chunk_via_try_fetch(cancel_stream);
+		REQUIRE(partial);
+		REQUIRE(partial->size() < 5);
+		cancel_stream.Close();
+
+		const auto after_cancel = ReadMetrics(coord);
+		REQUIRE(after_cancel.at("coordinator_queries_cancelled").value ==
+		        before_cancel.at("coordinator_queries_cancelled").value + 1);
+		REQUIRE(after_cancel.at("coordinator_queries_succeeded").value ==
+		        before_cancel.at("coordinator_queries_succeeded").value);
+
+		Run(coord, "SET threads = 2");
+	}
+
+	SECTION("Parked RANGE stage woken by peer disconnect does not increment worker_stages_failed") {
+		TestCluster cluster(1);
+		auto &worker_db = *cluster.Instance(0).instance;
+		Connection worker_conn(cluster.Instance(0));
+		const auto w0_ep = cluster.Endpoint(0);
+
+		TcpListener mock_peer(Endpoint::Parse("127.0.0.1:0"), TransportSettings());
+		const auto w1_ep = mock_peer.BoundEndpoint().ToString();
+
+		auto start = RawCoordinator::StartMessage("range-peer-close", {w0_ep, w1_ep});
+		start.position = 0;
+		start.session = SessionSemanticsManifest::CaptureFromContext(*worker_conn.context);
+		Exchange range_ex;
+		range_ex.id = 0;
+		range_ex.kind = ExchangeKind::RANGE;
+		range_ex.types = {LogicalType::BIGINT};
+		range_ex.producers = {0};
+		range_ex.consumers = {0, 1};
+		range_ex.range_keys = {{0, OrderType::ASCENDING, OrderByNullType::NULLS_LAST}};
+		range_ex.preserve_peers = true;
+		start.exchanges.push_back(std::move(range_ex));
+		start.tasks.push_back(
+		    {0, encode_simple_plan(worker_conn, "SELECT i FROM (VALUES (1::BIGINT), (2::BIGINT), (3::BIGINT)) t(i)")});
+
+		const idx_t baseline_conns = ConnectionManager::Get(worker_db).GetConnectionCount();
+		const auto before = ReadMetrics(worker_conn);
+
+		RawCoordinator raw(w0_ep);
+		raw.Send(MessageType::START_QUERY, RawCoordinator::Encode(start));
+		REQUIRE(raw.WaitFor(MessageType::QUERY_READY));
+		raw.Send(MessageType::RUN_QUERY, "");
+
+		auto peer_link = mock_peer.Accept();
+		REQUIRE(peer_link != nullptr);
+		Frame peer_frame;
+		REQUIRE(peer_link->ReadFrame(Allocator::DefaultAllocator(), peer_frame, Link::DEFAULT_TIMEOUT_MS));
+		REQUIRE(static_cast<MessageType>(peer_frame.type) == MessageType::JOIN_QUERY);
+
+		// RANGE_SAMPLE proves Stage 0 finished execution and is parked at the RANGE_SPLITTERS wait.
+		REQUIRE(raw.WaitFor(MessageType::RANGE_SAMPLE));
+
+		// Close peer w1 before STOP_QUERY so Worker 0's ServeWorker(1) calls ReportError(WORKER_LOST) and wakes
+		// Stage 0 with InterruptException while stopping is still false.
+		peer_link.reset();
+		REQUIRE_THAT(raw.WaitForError(), Contains("WORKER_LOST"));
+		while (ConnectionManager::Get(worker_db).GetConnectionCount() > baseline_conns) {
+			std::this_thread::yield();
+		}
+
+		raw.Send(MessageType::STOP_QUERY, RawCoordinator::Encode(StopQueryMessage()));
+		REQUIRE(raw.WaitFor(MessageType::QUERY_STOPPED));
+
+		const auto after = ReadMetrics(worker_conn);
+		REQUIRE(after.at("worker_stages_started").value == before.at("worker_stages_started").value + 1);
+		REQUIRE(after.at("worker_stages_completed").value == before.at("worker_stages_completed").value);
+		REQUIRE(after.at("worker_stages_failed").value == before.at("worker_stages_failed").value);
+	}
+
+	SECTION("Genuine stage failure with sibling parked RANGE stage increments worker_stages_failed by 1") {
+		TestCluster cluster(1);
+		auto &worker_db = *cluster.Instance(0).instance;
+		Connection worker_conn(cluster.Instance(0));
+		const auto w0_ep = cluster.Endpoint(0);
+
+		auto start = RawCoordinator::StartMessage("range-sibling-fail", {w0_ep});
+		start.position = 0;
+		start.session = SessionSemanticsManifest::CaptureFromContext(*worker_conn.context);
+
+		Exchange range_ex;
+		range_ex.id = 0;
+		range_ex.kind = ExchangeKind::RANGE;
+		range_ex.types = {LogicalType::BIGINT};
+		range_ex.producers = {0};
+		range_ex.consumers = {0, 1};
+		range_ex.range_keys = {{0, OrderType::ASCENDING, OrderByNullType::NULLS_LAST}};
+		range_ex.preserve_peers = true;
+		start.exchanges.push_back(std::move(range_ex));
+
+		Exchange gather_ex;
+		gather_ex.id = 1;
+		gather_ex.kind = ExchangeKind::GATHER;
+		gather_ex.types = {LogicalType::INTEGER};
+		gather_ex.producers = {0};
+		gather_ex.consumers = {1};
+		start.exchanges.push_back(std::move(gather_ex));
+
+		// Gate Stage 1 on a runtime filter so Stage 0 is guaranteed to be parked at RANGE_SPLITTERS before Stage 1
+		// executes and throws a genuine SQL error.
+		RuntimeFilter gate_filter;
+		gate_filter.id = 0;
+		gate_filter.targets.push_back({1, optional_idx(), 0});
+		start.filters.push_back(std::move(gate_filter));
+
+		start.tasks.push_back(
+		    {0, encode_simple_plan(worker_conn, "SELECT i FROM (VALUES (1::BIGINT), (2::BIGINT), (3::BIGINT)) t(i)")});
+		start.tasks.push_back(
+		    {1, encode_simple_plan(worker_conn, "SELECT ('bad' || i)::INTEGER FROM (VALUES (1::BIGINT)) t(i)")});
+
+		const idx_t baseline_conns = ConnectionManager::Get(worker_db).GetConnectionCount();
+		const auto before = ReadMetrics(worker_conn);
+
+		RawCoordinator raw(w0_ep);
+		raw.Send(MessageType::START_QUERY, RawCoordinator::Encode(start));
+		REQUIRE(raw.WaitFor(MessageType::QUERY_READY));
+		raw.Send(MessageType::RUN_QUERY, "");
+		REQUIRE(raw.WaitFor(MessageType::RANGE_SAMPLE));
+
+		auto keys = make_shared_ptr<JoinKeyFilter>(Allocator::DefaultAllocator(), LogicalType::INTEGER, 1);
+		keys->AddBounds(Value::INTEGER(0), Value::INTEGER(10));
+		keys->Shrink(1);
+		raw.Send(MessageType::RUNTIME_FILTER, RawCoordinator::Encode(RuntimeFilterMessage {0, std::move(keys)}));
+
+		REQUIRE_THAT(raw.WaitForError(), Contains("Could not convert"));
+		while (ConnectionManager::Get(worker_db).GetConnectionCount() > baseline_conns) {
+			std::this_thread::yield();
+		}
+
+		raw.Send(MessageType::STOP_QUERY, RawCoordinator::Encode(StopQueryMessage()));
+		REQUIRE(raw.WaitFor(MessageType::QUERY_STOPPED));
+
+		const auto after = ReadMetrics(worker_conn);
+		REQUIRE(after.at("worker_stages_started").value == before.at("worker_stages_started").value + 2);
+		REQUIRE(after.at("worker_stages_completed").value == before.at("worker_stages_completed").value);
+		REQUIRE(after.at("worker_stages_failed").value == before.at("worker_stages_failed").value + 1);
+	}
+
+	SECTION("Genuine non-interrupt stage error after peer disconnect still increments worker_stages_failed") {
+		TestCluster cluster(1);
+		auto &worker_db = *cluster.Instance(0).instance;
+		Connection worker_conn(cluster.Instance(0));
+		const auto w0_ep = cluster.Endpoint(0);
+
+		TcpListener mock_peer(Endpoint::Parse("127.0.0.1:0"), TransportSettings());
+		const auto w1_ep = mock_peer.BoundEndpoint().ToString();
+
+		auto start = RawCoordinator::StartMessage("range-non-interrupt-after-failed", {w0_ep, w1_ep});
+		start.position = 0;
+		start.session = SessionSemanticsManifest::CaptureFromContext(*worker_conn.context);
+
+		Exchange range_ex;
+		range_ex.id = 0;
+		range_ex.kind = ExchangeKind::RANGE;
+		range_ex.types = {LogicalType::BIGINT};
+		range_ex.producers = {0};
+		range_ex.consumers = {0, 1};
+		range_ex.range_keys = {{0, OrderType::ASCENDING, OrderByNullType::NULLS_LAST}};
+		range_ex.preserve_peers = true;
+		start.exchanges.push_back(std::move(range_ex));
+
+		Exchange gather_ex;
+		gather_ex.id = 1;
+		gather_ex.kind = ExchangeKind::GATHER;
+		gather_ex.types = {LogicalType::INTEGER};
+		gather_ex.producers = {0};
+		gather_ex.consumers = {2};
+		start.exchanges.push_back(std::move(gather_ex));
+
+		RuntimeFilter gate_filter;
+		gate_filter.id = 0;
+		gate_filter.targets.push_back({1, optional_idx(), 0});
+		start.filters.push_back(std::move(gate_filter));
+
+		start.tasks.push_back(
+		    {0, encode_simple_plan(worker_conn, "SELECT i FROM (VALUES (1::BIGINT), (2::BIGINT), (3::BIGINT)) t(i)")});
+		start.tasks.push_back(
+		    {1, encode_simple_plan(worker_conn, "SELECT ('bad' || i)::INTEGER FROM (VALUES (1::BIGINT)) t(i)")});
+
+		const idx_t baseline_conns = ConnectionManager::Get(worker_db).GetConnectionCount();
+		const auto before = ReadMetrics(worker_conn);
+
+		RawCoordinator raw(w0_ep);
+		raw.Send(MessageType::START_QUERY, RawCoordinator::Encode(start));
+		REQUIRE(raw.WaitFor(MessageType::QUERY_READY));
+		raw.Send(MessageType::RUN_QUERY, "");
+
+		auto peer_link = mock_peer.Accept();
+		REQUIRE(peer_link != nullptr);
+		Frame peer_frame;
+		REQUIRE(peer_link->ReadFrame(Allocator::DefaultAllocator(), peer_frame, Link::DEFAULT_TIMEOUT_MS));
+		REQUIRE(static_cast<MessageType>(peer_frame.type) == MessageType::JOIN_QUERY);
+		REQUIRE(raw.WaitFor(MessageType::RANGE_SAMPLE));
+
+		// Disconnect peer w1 first so failed becomes true and Stage 0 aborts with InterruptException.
+		peer_link.reset();
+		REQUIRE_THAT(raw.WaitForError(), Contains("WORKER_LOST"));
+		while (ConnectionManager::Get(worker_db).GetConnectionCount() > baseline_conns + 1) {
+			std::this_thread::yield();
+		}
+
+		// Now unblock Stage 1 while failed == true and stopping == false; its ConversionException is a genuine stage
+		// failure and must still increment worker_stages_failed by 1.
+		auto keys = make_shared_ptr<JoinKeyFilter>(Allocator::DefaultAllocator(), LogicalType::INTEGER, 1);
+		keys->AddBounds(Value::INTEGER(0), Value::INTEGER(10));
+		keys->Shrink(1);
+		raw.Send(MessageType::RUNTIME_FILTER, RawCoordinator::Encode(RuntimeFilterMessage {0, std::move(keys)}));
+		while (ConnectionManager::Get(worker_db).GetConnectionCount() > baseline_conns) {
+			std::this_thread::yield();
+		}
+
+		raw.Send(MessageType::STOP_QUERY, RawCoordinator::Encode(StopQueryMessage()));
+		REQUIRE(raw.WaitFor(MessageType::QUERY_STOPPED));
+
+		const auto after = ReadMetrics(worker_conn);
+		REQUIRE(after.at("worker_stages_started").value == before.at("worker_stages_started").value + 2);
+		REQUIRE(after.at("worker_stages_completed").value == before.at("worker_stages_completed").value);
+		REQUIRE(after.at("worker_stages_failed").value == before.at("worker_stages_failed").value + 1);
 	}
 }
