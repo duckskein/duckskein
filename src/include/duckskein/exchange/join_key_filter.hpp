@@ -1,18 +1,23 @@
 #pragma once
 
 #include "duckdb/common/allocator.hpp"
+#include "duckdb/common/enums/filter_propagate_result.hpp"
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/common/vector.hpp"
 
 #include <atomic>
+#include <mutex>
 
 namespace duckdb {
+class BaseStatistics;
 class PhysicalOperator;
 class PhysicalPlan;
 class PhysicalTableScan;
 struct SelectionVector;
 
 namespace duckskein {
+
+class LateJoinKeyFilter;
 
 // The keys on the build side of a join, in a form that drops most rows without a match before they are sent to the
 // join: the smallest and the largest key, and a Bloom filter. A NULL never matches.
@@ -30,6 +35,9 @@ public:
 	// Adds the keys of another filter of the same type. Their sizes can differ.
 	void Merge(const JoinKeyFilter &other);
 
+	const LogicalType &KeyType() const {
+		return key_type;
+	}
 	bool HasBloomFilter() const {
 		return word_count > 0;
 	}
@@ -51,12 +59,19 @@ public:
 	// Puts an operator above `op` that drops rows by one of their columns.
 	static PhysicalOperator &PutAbove(const shared_ptr<const JoinKeyFilter> &filter, PhysicalPlan &plan,
 	                                  PhysicalOperator &op, idx_t column);
+	// Makes a scan drop rows once `slot` is activated. `filter_column` is a position in the column ids of the scan.
+	static void PushLateInto(const shared_ptr<LateJoinKeyFilter> &slot, PhysicalTableScan &scan, idx_t filter_column);
+	// Puts an operator above `op` that drops rows by one of their columns once `slot` is activated.
+	static PhysicalOperator &PutLateAbove(const shared_ptr<LateJoinKeyFilter> &slot, PhysicalPlan &plan,
+	                                      PhysicalOperator &op, idx_t column);
 
 	void Serialize(Serializer &serializer) const;
 	// The deserializer has to know the database, which accounts for the memory.
 	static unique_ptr<JoinKeyFilter> Deserialize(Deserializer &deserializer);
 
 private:
+	friend class LateJoinKeyFilter;
+
 	explicit JoinKeyFilter(LogicalType key_type);
 	void AllocateWords(Allocator &allocator, idx_t count);
 	// Returns the conditions that a column has to meet.
@@ -71,6 +86,41 @@ private:
 	AllocatedData memory;
 	optional_ptr<std::atomic<uint64_t>> words;
 	idx_t word_count = 0;
+};
+
+// A runtime filter slot attached to a scan or filter operator before the join keys arrive. Passes all rows until
+// Activate() publishes the keys, after which it prunes statistics and filters remaining chunks.
+class LateJoinKeyFilter {
+public:
+	explicit LateJoinKeyFilter(LogicalType column_type);
+
+	// Publishes the arrived join keys. Thread-safe; subsequent calls are ignored.
+	void Activate(shared_ptr<const JoinKeyFilter> keys);
+
+	bool IsActive() const {
+		return active.load(std::memory_order_acquire);
+	}
+	const LogicalType &ColumnType() const {
+		return column_type;
+	}
+	// Valid only after IsActive() returns true.
+	const Expression &Condition() const {
+		return *condition;
+	}
+
+	// Evaluates statistics against the activated condition, or returns NO_PRUNING_POSSIBLE before activation.
+	FilterPropagateResult CheckStatistics(optional_ptr<const BaseStatistics> stats) const;
+
+	// Builds a filter expression referencing `column` that shares `slot`.
+	static unique_ptr<Expression> CreateExpression(const shared_ptr<LateJoinKeyFilter> &slot, idx_t column);
+
+private:
+	const LogicalType column_type;
+	std::atomic<bool> active {false};
+	std::mutex activate_lock;
+	// Written once under activate_lock before active is stored with release ordering.
+	shared_ptr<const JoinKeyFilter> filter;
+	unique_ptr<Expression> condition;
 };
 
 } // namespace duckskein

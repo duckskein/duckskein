@@ -4,6 +4,7 @@
 #include "duckdb/common/serializer/serializer.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
 #include "duckdb/common/vector_operations/vector_operations.hpp"
+#include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/execution/expression_executor_state.hpp"
 #include "duckdb/execution/operator/filter/physical_filter.hpp"
 #include "duckdb/execution/operator/scan/physical_table_scan.hpp"
@@ -11,13 +12,16 @@
 #include "duckdb/main/database.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
+#include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/filter/table_filter_functions.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
+#include "duckdb/storage/statistics/base_statistics.hpp"
 #include "duckskein/common/error.hpp"
+#include "duckskein/planning/plan_operators.hpp"
 
 #include <bitset>
 #include <cmath>
@@ -115,6 +119,68 @@ unique_ptr<Expression> MakeMayContainKey(const shared_ptr<const JoinKeyFilter> &
 	children.push_back(std::move(key));
 	return make_uniq<BoundFunctionExpression>(BoundScalarFunction(function), std::move(children),
 	                                          make_uniq<JoinKeyFilterData>(filter));
+}
+
+void CheckCompatibleKeyType(const LogicalType &column_type, const LogicalType &key_type) {
+	if (column_type != key_type && !IsNarrowerInteger(column_type, key_type)) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "RUNTIME_FILTER_MISMATCH",
+		                    "runtime filter key type " + key_type.ToString() + " does not match column type " +
+		                        column_type.ToString());
+	}
+}
+
+struct LateJoinKeyFilterData : public FunctionData {
+	explicit LateJoinKeyFilterData(shared_ptr<LateJoinKeyFilter> slot_p) : slot(std::move(slot_p)) {
+	}
+	unique_ptr<FunctionData> Copy() const override {
+		return make_uniq<LateJoinKeyFilterData>(slot);
+	}
+	bool Equals(const FunctionData &other) const override {
+		return slot.get() == other.Cast<LateJoinKeyFilterData>().slot.get();
+	}
+
+	const shared_ptr<LateJoinKeyFilter> slot;
+};
+
+struct LateJoinKeyFilterState : public FunctionLocalState {
+	static unique_ptr<FunctionLocalState> Create(ExpressionState &, const BoundFunctionExpression &, FunctionData *) {
+		return make_uniq<LateJoinKeyFilterState>();
+	}
+
+	unique_ptr<ExpressionExecutor> executor;
+	SelectionVector selected = SelectionVector(STANDARD_VECTOR_SIZE);
+};
+
+void LateMayContainKey(DataChunk &args, ExpressionState &state, Vector &result) {
+	const auto &slot = *state.expr.Cast<BoundFunctionExpression>().BindInfo()->Cast<LateJoinKeyFilterData>().slot;
+	const idx_t count = args.size();
+	if (!slot.IsActive()) {
+		result.Reference(Value::BOOLEAN(true), count_t(count));
+		return;
+	}
+	auto &local = ExecuteFunctionState::GetFunctionState(state)->Cast<LateJoinKeyFilterState>();
+	if (!local.executor) {
+		local.executor = make_uniq<ExpressionExecutor>(state.GetContext(), slot.Condition());
+	}
+	const idx_t selected = local.executor->SelectExpression(args, local.selected);
+	if (selected == 0) {
+		result.Reference(Value::BOOLEAN(false), count_t(count));
+		return;
+	}
+	if (selected == count) {
+		result.Reference(Value::BOOLEAN(true), count_t(count));
+		return;
+	}
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	auto matches = FlatVector::GetDataMutable<bool>(result);
+	std::fill_n(matches, count, false);
+	for (idx_t i = 0; i < selected; i++) {
+		matches[local.selected.get_index(i)] = true;
+	}
+}
+
+FilterPropagateResult CheckLateStatistics(const FunctionStatisticsPruneInput &input) {
+	return input.bind_data->Cast<LateJoinKeyFilterData>().slot->CheckStatistics(input.ChildStats(0));
 }
 
 } // namespace
@@ -257,6 +323,7 @@ idx_t JoinKeyFilter::Select(const Vector &keys, Vector &hashes, idx_t count, Sel
 
 vector<unique_ptr<Expression>> JoinKeyFilter::CreateConditions(const shared_ptr<const JoinKeyFilter> &filter,
                                                                const LogicalType &type, idx_t column) {
+	CheckCompatibleKeyType(type, filter->key_type);
 	const auto reference = [&]() {
 		return make_uniq<BoundReferenceExpression>(type, column);
 	};
@@ -320,6 +387,68 @@ PhysicalOperator &JoinKeyFilter::PutAbove(const shared_ptr<const JoinKeyFilter> 
 	                                         op.estimated_cardinality);
 	result.children.push_back(op);
 	return result;
+}
+
+void JoinKeyFilter::PushLateInto(const shared_ptr<LateJoinKeyFilter> &slot, PhysicalTableScan &scan,
+                                 idx_t filter_column) {
+	if (!scan.table_filters) {
+		scan.table_filters = make_uniq<TableFilterSet>();
+	}
+	scan.table_filters->PushFilter(ProjectionIndex(filter_column),
+	                               make_uniq<ExpressionFilter>(LateJoinKeyFilter::CreateExpression(slot, 0)));
+}
+
+PhysicalOperator &JoinKeyFilter::PutLateAbove(const shared_ptr<LateJoinKeyFilter> &slot, PhysicalPlan &plan,
+                                              PhysicalOperator &op, idx_t column) {
+	vector<unique_ptr<Expression>> conditions;
+	conditions.push_back(LateJoinKeyFilter::CreateExpression(slot, column));
+	auto &result = plan.Make<PhysicalFilter>(op.types, std::move(conditions), op.estimated_cardinality);
+	result.children.push_back(op);
+	return result;
+}
+
+LateJoinKeyFilter::LateJoinKeyFilter(LogicalType column_type_p) : column_type(std::move(column_type_p)) {
+}
+
+void LateJoinKeyFilter::Activate(shared_ptr<const JoinKeyFilter> keys) {
+	std::lock_guard<std::mutex> guard(activate_lock);
+	if (active.load(std::memory_order_relaxed)) {
+		return;
+	}
+	if (!keys) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "RUNTIME_FILTER_MISMATCH",
+		                    "received an empty runtime filter");
+	}
+	CheckCompatibleKeyType(column_type, keys->KeyType());
+	auto conditions = JoinKeyFilter::CreateConditions(keys, column_type, 0);
+	condition = BoundConjunctionExpression::Create(ExpressionType::CONJUNCTION_AND, std::move(conditions));
+	filter = std::move(keys);
+	active.store(true, std::memory_order_release);
+}
+
+FilterPropagateResult LateJoinKeyFilter::CheckStatistics(optional_ptr<const BaseStatistics> stats) const {
+	if (!IsActive()) {
+		return FilterPropagateResult::NO_PRUNING_POSSIBLE;
+	}
+	if (!stats) {
+		const auto unknown = BaseStatistics::CreateUnknown(column_type);
+		return ExpressionFilter::CheckExpressionStatistics(*condition, unknown);
+	}
+	return ExpressionFilter::CheckExpressionStatistics(*condition, *stats);
+}
+
+unique_ptr<Expression> LateJoinKeyFilter::CreateExpression(const shared_ptr<LateJoinKeyFilter> &slot, idx_t column) {
+	ScalarFunction function("duckskein_late_join_key_filter", {slot->ColumnType()}, LogicalType::BOOLEAN,
+	                        LateMayContainKey);
+	function.SetInitStateCallback(LateJoinKeyFilterState::Create);
+	function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	function.SetFilterPruneCallback(CheckLateStatistics);
+	// Volatile prevents dictionary expression caching from pinning pre-activation results across chunks.
+	function.SetVolatile();
+	vector<unique_ptr<Expression>> children;
+	children.push_back(make_uniq<BoundReferenceExpression>(slot->ColumnType(), column));
+	return make_uniq<BoundFunctionExpression>(BoundScalarFunction(function), std::move(children),
+	                                          make_uniq<LateJoinKeyFilterData>(slot));
 }
 
 void JoinKeyFilter::Serialize(Serializer &serializer) const {

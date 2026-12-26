@@ -44,6 +44,13 @@ void CheckExchangeCredit(ClientContext &, SetScope, Value &value) {
 	}
 }
 
+void CheckRuntimeFilterMaxWait(ClientContext &, SetScope, Value &value) {
+	if (value.IsNull() || value.GetValue<idx_t>() > MAX_RUNTIME_FILTER_MAX_WAIT_MS) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "INVALID_SETTING_VALUE",
+		                    "duckskein_runtime_filter_max_wait_ms must be between 0 and 3600000");
+	}
+}
+
 template <class T, class SOURCE>
 void ReadSetting(const SOURCE &source, const string &name, T &result) {
 	Value value;
@@ -71,6 +78,9 @@ QuerySettings QuerySettings::Read(const ClientContext &context) {
 	result.exchange_credit_bytes = DEFAULT_EXCHANGE_CREDIT_BYTES;
 	ReadSetting(context, "duckskein_exchange_credit_bytes", result.exchange_credit_bytes);
 	ReadSetting(context, "duckskein_exchange_spool_uri", result.exchange_spool_uri);
+	idx_t runtime_filter_max_wait_ms = DEFAULT_RUNTIME_FILTER_MAX_WAIT_MS;
+	ReadSetting(context, "duckskein_runtime_filter_max_wait_ms", runtime_filter_max_wait_ms);
+	result.runtime_filter_max_wait_ms = NumericCast<uint32_t>(runtime_filter_max_wait_ms);
 	return result;
 }
 
@@ -100,6 +110,10 @@ void RegisterSettings(DBConfig &config) {
 	config.AddExtensionOption("duckskein_exchange_spool_uri",
 	                          "A directory on shared storage. If it is set, Workers exchange rows through files there",
 	                          LogicalType::VARCHAR, Value(""), nullptr, SetScope::SESSION);
+	config.AddExtensionOption("duckskein_runtime_filter_max_wait_ms",
+	                          "How long a stage waits for its runtime filters after the query runs, in milliseconds",
+	                          LogicalType::UBIGINT, Value::UBIGINT(DEFAULT_RUNTIME_FILTER_MAX_WAIT_MS),
+	                          CheckRuntimeFilterMaxWait, SetScope::SESSION);
 
 	AddGlobalSetting(config, "duckskein_tls_cert_path", "The certificate of this node for mutual TLS, in PEM format",
 	                 Value(""));

@@ -465,7 +465,9 @@ CoordinatorQuery::CoordinatorQuery(ClientContext &context, shared_ptr<const Dist
     : plan(std::move(plan_p)), query_id(UUID::ToString(UUID::GenerateRandomUUID())),
       settings(TransportSettings::Read(*context.db)), session(SessionSemanticsManifest::CaptureFromContext(context)),
       transaction_start(MetaTransaction::Get(context).start_timestamp),
-      exchange_credit_bytes(GetExchangeCredit(context)), fs(FileSystem::GetFileSystem(*context.db)),
+      exchange_credit_bytes(GetExchangeCredit(context)),
+      runtime_filter_max_wait_ms(QuerySettings::Read(context).runtime_filter_max_wait_ms),
+      fs(FileSystem::GetFileSystem(*context.db)),
       spool_directory(CreateSpoolDirectory(context, FileSystem::GetFileSystem(context), *plan, query_id)),
       new_directory(std::move(new_directory_p)),
       serialized_secrets(CollectQuerySecrets(context, settings, *plan, spool_directory)),
@@ -572,6 +574,7 @@ StartQueryMessage CoordinatorQuery::CreateStartMessage(idx_t worker) const {
 	start.filters = plan->filters;
 	start.new_directory = new_directory;
 	start.serialized_secrets = serialized_secrets;
+	start.runtime_filter_max_wait_ms = runtime_filter_max_wait_ms;
 	return start;
 }
 

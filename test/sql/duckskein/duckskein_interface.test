@@ -15,6 +15,7 @@ duckskein_exchange_credit_bytes	67108864
 duckskein_exchange_spool_uri	(empty)
 duckskein_execution	on
 duckskein_insecure_plaintext	false
+duckskein_runtime_filter_max_wait_ms	1000
 duckskein_tls_ca_path	(empty)
 duckskein_tls_cert_path	(empty)
 duckskein_tls_key_path	(empty)
@@ -65,6 +66,48 @@ statement error
 SET duckskein_exchange_credit_bytes = 1024;
 ----
 duckskein_exchange_credit_bytes must be between 1 MiB and 1 GiB
+
+statement ok
+SET duckskein_runtime_filter_max_wait_ms = 0;
+
+query I
+SELECT current_setting('duckskein_runtime_filter_max_wait_ms');
+----
+0
+
+statement ok
+SET duckskein_runtime_filter_max_wait_ms = 500;
+
+query I
+SELECT current_setting('duckskein_runtime_filter_max_wait_ms');
+----
+500
+
+statement ok
+SET duckskein_runtime_filter_max_wait_ms = 3600000;
+
+query I
+SELECT current_setting('duckskein_runtime_filter_max_wait_ms');
+----
+3600000
+
+statement error
+SET duckskein_runtime_filter_max_wait_ms = NULL;
+----
+duckskein_runtime_filter_max_wait_ms must be between 0 and 3600000
+
+statement error
+SET duckskein_runtime_filter_max_wait_ms = -1;
+----
+Conversion Error
+
+statement error
+SET duckskein_runtime_filter_max_wait_ms = 3600001;
+----
+duckskein_runtime_filter_max_wait_ms must be between 0 and 3600000
+
+statement ok
+RESET duckskein_runtime_filter_max_wait_ms;
 
 statement error
 SET SESSION duckskein_insecure_plaintext = true;
