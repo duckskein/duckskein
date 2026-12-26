@@ -4864,6 +4864,8 @@ TEST_CASE("SnapshotScan codec validates default_expression, column_ids, types, n
 				ok_nested.reader_bind.schema[1].children = {MultiFileColumnDefinition("a", LogicalType::INTEGER),
 				                                            MultiFileColumnDefinition("b", LogicalType::VARCHAR)};
 				auto part_list = make_shared_ptr<SimpleMultiFileList>(vector<OpenFileInfo> {ok_nested.entries[0].file});
+				const auto saved_returned_types = scan.returned_types;
+				scan.returned_types = ok_nested.types;
 				scan.bind_data = MakeSnapshotBindData(ok_nested, part_list);
 				const auto encoded = EncodePlan(*con.context, scan);
 				PhysicalPlan restored(Allocator::Get(*con.context));
@@ -4879,6 +4881,7 @@ TEST_CASE("SnapshotScan codec validates default_expression, column_ids, types, n
 				scan.bind_data = MakeSnapshotBindData(bad_union, part_list);
 				REQUIRE_THROWS_AS(DecodePlan(*con.context, EncodePlan(*con.context, scan), restored),
 				                  SerializationException);
+				scan.returned_types = saved_returned_types;
 			}
 			// Invalid column_ids (named ColumnIndex without primary index, unknown virtual column) and OOB
 			// projection_ids fail ValidateDecodedSnapshotScan, and DynamicFilterPushdown rejects OOB/mismatched
@@ -5757,6 +5760,7 @@ TEST_CASE("SnapshotScan wire types, column indexes, filters, defaults, paths, an
 				FrozenSnapshotScan ok = frozen;
 				set_col0_type(ok, good_type);
 				auto part_list = make_shared_ptr<SimpleMultiFileList>(vector<OpenFileInfo> {ok.entries[0].file});
+				scan.returned_types = ok.types;
 				scan.bind_data = MakeSnapshotBindData(ok, part_list);
 				const auto encoded = EncodePlan(*con.context, scan);
 				PhysicalPlan restored(Allocator::Get(*con.context));
@@ -7401,6 +7405,7 @@ TEST_CASE("SnapshotScan column-index schema checks, constant values, default cat
 			                      false);
 
 			// Valid TYPE values (concrete, NULL, and nested in STRUCT) remain accepted.
+			const auto saved_returned_types = scan.returned_types;
 			for (const auto &good_val : vector<Value> {
 			         Value::TYPE(LogicalType::INTEGER),
 			         Value(LogicalType::TYPE()),
@@ -7412,6 +7417,7 @@ TEST_CASE("SnapshotScan column-index schema checks, constant values, default cat
 				ok.reader_bind.schema = ok.columns;
 				ok.entries[0].constant_columns = {{0, good_val}};
 				auto part_list = make_shared_ptr<SimpleMultiFileList>(vector<OpenFileInfo> {ok.entries[0].file});
+				scan.returned_types = ok.types;
 				scan.bind_data = MakeSnapshotBindData(ok, part_list);
 				scan.column_ids = {ColumnIndex(0)};
 				scan.table_filters.reset();
@@ -7419,6 +7425,7 @@ TEST_CASE("SnapshotScan column-index schema checks, constant values, default cat
 				PhysicalPlan restored(Allocator::Get(*con.context));
 				REQUIRE_NOTHROW(DecodePlan(*con.context, encoded, restored));
 			}
+			scan.returned_types = saved_returned_types;
 
 			// Invalid ProjectionIndex in scan.table_filters must throw SerializationException cleanly (checking
 			// IsValid() before GetIndex()) in both ValidateDecodedSnapshotScan and DynamicFilterPushdown.
@@ -7807,6 +7814,7 @@ TEST_CASE("SnapshotScan default overloads, nested FULL_READ casts, schema evolut
 			// Positive control: genuine DuckDB VARIANT values covering OBJECT, ARRAY, VARCHAR, DECIMAL, INT, BOOL,
 			// TINYINT, SMALLINT, BIGINT, HUGEINT, DOUBLE, and nested TUPLE/UNION/ARRAY/LIST/MAP decode cleanly.
 			{
+				const auto saved_returned_types = scan.returned_types;
 				for (const auto &good_val : vector<Value> {
 				         valid_variant,
 				         Value::TUPLE({Value::INTEGER(1), Value::INTEGER(2)}),
@@ -7821,6 +7829,7 @@ TEST_CASE("SnapshotScan default overloads, nested FULL_READ casts, schema evolut
 					ok.reader_bind.schema = ok.columns;
 					ok.entries[0].constant_columns = {{0, good_val}};
 					auto part_list = make_shared_ptr<SimpleMultiFileList>(vector<OpenFileInfo> {ok.entries[0].file});
+					scan.returned_types = ok.types;
 					scan.bind_data = MakeSnapshotBindData(ok, part_list);
 					scan.column_ids = {ColumnIndex(0)};
 					scan.table_filters.reset();
@@ -7828,6 +7837,7 @@ TEST_CASE("SnapshotScan default overloads, nested FULL_READ casts, schema evolut
 					PhysicalPlan restored(Allocator::Get(*con.context));
 					REQUIRE_NOTHROW(DecodePlan(*con.context, encoded, restored));
 				}
+				scan.returned_types = saved_returned_types;
 			}
 
 			// Table filter containing CAST(BoundConstantExpression(Value::TYPE(ENUM)) AS VARCHAR) = #0.
@@ -8469,6 +8479,7 @@ TEST_CASE("SnapshotScan VARIANT/MAP/lambda filter validation, bind-expression UD
 				bad.reader_bind.schema = bad.columns;
 				bad.entries[0].constant_columns = {{0, bad_val}};
 				auto part_list = make_shared_ptr<SimpleMultiFileList>(vector<OpenFileInfo> {bad.entries[0].file});
+				scan.returned_types = bad.types;
 				scan.bind_data = MakeSnapshotBindData(bad, part_list);
 				scan.column_ids = {ColumnIndex(0)};
 				scan.table_filters.reset();
@@ -8484,6 +8495,7 @@ TEST_CASE("SnapshotScan VARIANT/MAP/lambda filter validation, bind-expression UD
 				ok.reader_bind.schema = ok.columns;
 				ok.entries[0].constant_columns = {{0, good_val}};
 				auto part_list = make_shared_ptr<SimpleMultiFileList>(vector<OpenFileInfo> {ok.entries[0].file});
+				scan.returned_types = ok.types;
 				scan.bind_data = MakeSnapshotBindData(ok, part_list);
 				scan.column_ids = {ColumnIndex(0)};
 				scan.table_filters.reset();
@@ -12191,11 +12203,16 @@ TEST_CASE("DecodePlan binds BoundReferenceExpression types in non-snapshot Physi
 	         "{'a': i::INT, 'b': printf('b%04d', i)} AS st "
 	         "FROM range(0, 200) t(i)) TO '" +
 	             pq_path + "' (FORMAT parquet, ROW_GROUP_SIZE 50)");
+	const auto var_pq_path = dir.Path("scan_variant.parquet");
+	Run(con, "COPY (SELECT {a: i::INT, b: printf('v%04d', i)}::VARIANT AS v, i::INT AS k "
+	         "FROM range(0, 50) t(i)) TO '" +
+	             var_pq_path + "' (FORMAT parquet, ROW_GROUP_SIZE 25)");
 
-	// Positive controls: struct pushdown extract filter, filename virtual column filter, TopN cast-chain pushdown,
-	// and multi-column filter all run cleanly under distributed execution.
+	// Positive controls: struct pushdown extract filter, VARIANT pushdown extract filter, filename virtual column
+	// filter, TopN cast-chain pushdown, and multi-column filter all run cleanly under distributed execution.
 	for (const auto &sql : vector<string> {
 	         "SELECT st.a FROM read_parquet('" + pq_path + "') WHERE st.a > 190",
+	         "SELECT v.a::INT FROM read_parquet('" + var_pq_path + "') WHERE v.a::INT > 40",
 	         "SELECT k FROM read_parquet('" + pq_path +
 	             "', filename=true) WHERE filename LIKE '%scan_types%' AND k < 5",
 	         "SELECT k FROM read_parquet('" + pq_path + "') ORDER BY CAST(k AS BIGINT) ASC LIMIT 3",
@@ -12336,13 +12353,9 @@ TEST_CASE("DecodePlan binds BoundReferenceExpression types in non-snapshot Physi
 		}
 
 		// Malformed ColumnIndex cases on non-snapshot read_parquet with table_filters.
-		auto test_col_idx = [&](ColumnIndex bad_col, unique_ptr<Expression> filter_expr, bool expect_ok,
-		                        optional_ptr<const LogicalType> override_returned_type = nullptr) {
+		auto test_col_idx = [&](ColumnIndex bad_col, unique_ptr<Expression> filter_expr, bool expect_ok) {
 			unique_ptr<PhysicalPlan> phys;
 			auto &scan = build_plan("SELECT st FROM read_parquet('" + pq_path + "')", phys);
-			if (override_returned_type) {
-				scan.returned_types[2] = *override_returned_type;
-			}
 			scan.column_ids = {std::move(bad_col)};
 			scan.table_filters = make_uniq<TableFilterSet>();
 			scan.table_filters->PushFilter(ProjectionIndex(0), make_uniq<ExpressionFilter>(std::move(filter_expr)));
@@ -12393,14 +12406,23 @@ TEST_CASE("DecodePlan binds BoundReferenceExpression types in non-snapshot Physi
 			bad_var.GetChildIndex(0).SetType(LogicalType::INTEGER);
 			test_col_idx(std::move(bad_var), make_int_filter(), false);
 		}
-		// Valid named PUSHDOWN_EXTRACT on a VARIANT column.
+		// Valid named PUSHDOWN_EXTRACT on a real VARIANT Parquet column.
 		{
-			const auto var_type = LogicalType::VARIANT();
-			ColumnIndex ok_var(2, {ColumnIndex("a")});
-			ok_var.SetType(var_type);
-			ok_var.SetPushdownExtract();
-			ok_var.GetChildIndex(0).SetType(LogicalType::INTEGER);
-			test_col_idx(std::move(ok_var), make_int_filter(), true, &var_type);
+			unique_ptr<PhysicalPlan> phys;
+			auto &scan =
+			    build_plan("SELECT v.a::INT FROM read_parquet('" + var_pq_path + "') WHERE v.a::INT > 40", phys);
+			REQUIRE(scan.table_filters != nullptr);
+			bool has_named_variant_extract = false;
+			for (const auto &col_idx : scan.column_ids) {
+				if (col_idx.IsPushdownExtract() && col_idx.GetChildIndexes().size() == 1 &&
+				    !col_idx.GetChildIndexes()[0].HasPrimaryIndex()) {
+					has_named_variant_extract = true;
+				}
+			}
+			REQUIRE(has_named_variant_extract);
+			const auto encoded = EncodePlan(*con.context, phys->Root());
+			PhysicalPlan restored(Allocator::Get(*con.context));
+			REQUIRE_NOTHROW(DecodePlan(*con.context, encoded, restored));
 		}
 		// PUSHDOWN_EXTRACT leaf lacking type info.
 		{
@@ -12410,4 +12432,451 @@ TEST_CASE("DecodePlan binds BoundReferenceExpression types in non-snapshot Physi
 			test_col_idx(std::move(no_leaf_type), make_int_filter(), false);
 		}
 	});
+}
+
+TEST_CASE("DecodePlan validates scan type info, bind_data consistency, and BoundConjunctionExpression invariants "
+          "(DSK-SOURCE-018, DSK-IR-009)",
+          "[lakehouse][hardening][decode_plan_scan_and_conjunction]") {
+	TestCluster cluster;
+	TestDirectory dir;
+	auto &con = cluster.Coordinator();
+
+	const auto pq_path = dir.Path("bind_check.parquet");
+	Run(con, "COPY (SELECT printf('s%04d', i) AS s, i::INT AS k, "
+	         "{'a': i::INT, 'b': printf('b%04d', i)} AS st "
+	         "FROM range(0, 60) t(i)) TO '" +
+	             pq_path + "' (FORMAT parquet, ROW_GROUP_SIZE 30)");
+
+	std::filesystem::create_directories(dir.Path("hive/p=1"));
+	std::filesystem::create_directories(dir.Path("hive/p=2"));
+	Run(con, "COPY (SELECT printf('a%02d', i) AS s, i::INT AS k FROM range(0, 20) t(i)) TO '" +
+	             dir.Path("hive/p=1/part1.parquet") + "' (FORMAT parquet)");
+	Run(con,
+	    "COPY (SELECT printf('b%02d', i) AS s, i::INT AS k, (i * 10)::BIGINT AS extra FROM range(20, 40) t(i)) TO '" +
+	        dir.Path("hive/p=2/part2.parquet") + "' (FORMAT parquet)");
+	const auto hive_glob = dir.Path("hive/**/*.parquet");
+
+	Run(con, "SET duckskein_execution = 'off'");
+	Run(con, "CREATE TABLE local_scan_t(s VARCHAR, k INT, g INT GENERATED ALWAYS AS (k + 1) VIRTUAL, "
+	         "st STRUCT(a INT, b VARCHAR))");
+	Run(con, "INSERT INTO local_scan_t(s, k, st) SELECT printf('r%02d', i), i::INT, "
+	         "{'a': i::INT, 'b': printf('v%02d', i)} FROM range(0, 40) t(i)");
+
+	auto build_plan = [&](const string &sql, unique_ptr<PhysicalPlan> &phys_out) -> PhysicalTableScan & {
+		Parser parser(*con.context);
+		parser.ParseQuery(sql);
+		Planner planner(*con.context);
+		planner.CreatePlan(std::move(parser.statements[0]));
+		Optimizer optimizer(*planner.binder, *con.context);
+		auto optimized = optimizer.Optimize(std::move(planner.plan));
+		phys_out = PhysicalPlanGenerator(*con.context).Plan(std::move(optimized));
+		std::function<PhysicalTableScan *(PhysicalOperator &)> find_scan =
+		    [&](PhysicalOperator &op) -> PhysicalTableScan * {
+			if (op.type == PhysicalOperatorType::TABLE_SCAN) {
+				return &op.Cast<PhysicalTableScan>();
+			}
+			for (auto &child : op.children) {
+				if (auto *found = find_scan(child.get())) {
+					return found;
+				}
+			}
+			return nullptr;
+		};
+		auto *scan = find_scan(phys_out->Root());
+		REQUIRE(scan != nullptr);
+		return *scan;
+	};
+
+	auto make_int_filter = []() {
+		return BoundComparisonExpression::Create(ExpressionType::COMPARE_GREATERTHAN,
+		                                         make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0),
+		                                         make_uniq<BoundConstantExpression>(Value::INTEGER(5)));
+	};
+
+	SECTION("Bare STRUCT in scan returned_types or virtual_columns is rejected before StructType access") {
+		Run(con, "SET duckskein_execution = 'off'");
+		con.context->RunFunctionInTransaction([&]() {
+			// Root bare STRUCT(INVALID_TYPE_INFO) in returned_types/bind_data with PUSHDOWN_EXTRACT.
+			{
+				unique_ptr<PhysicalPlan> phys;
+				auto &scan = build_plan("SELECT st FROM read_parquet('" + pq_path + "')", phys);
+				auto &mf_bind = scan.bind_data->Cast<MultiFileBindData>();
+				const LogicalType bare_struct(LogicalTypeId::STRUCT);
+				scan.returned_types[2] = bare_struct;
+				mf_bind.types[2] = bare_struct;
+				mf_bind.columns[2].type = bare_struct;
+				ColumnIndex pe(2, {ColumnIndex(0)});
+				pe.SetType(LogicalType::STRUCT({{"a", LogicalType::INTEGER}}));
+				pe.SetPushdownExtract();
+				pe.GetChildIndex(0).SetType(LogicalType::INTEGER);
+				scan.column_ids = {std::move(pe)};
+				scan.table_filters = make_uniq<TableFilterSet>();
+				scan.table_filters->PushFilter(ProjectionIndex(0), make_uniq<ExpressionFilter>(make_int_filter()));
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+			// Nested STRUCT(outer STRUCT) where outer lacks STRUCT_TYPE_INFO, traversed by 2-level PUSHDOWN_EXTRACT.
+			{
+				unique_ptr<PhysicalPlan> phys;
+				auto &scan = build_plan("SELECT st FROM read_parquet('" + pq_path + "')", phys);
+				auto &mf_bind = scan.bind_data->Cast<MultiFileBindData>();
+				const LogicalType bare_struct(LogicalTypeId::STRUCT);
+				const LogicalType nested_bad = LogicalType::STRUCT({{"outer", bare_struct}});
+				scan.returned_types[2] = nested_bad;
+				mf_bind.types[2] = nested_bad;
+				mf_bind.columns[2].type = nested_bad;
+				ColumnIndex leaf(0);
+				leaf.SetType(LogicalType::INTEGER);
+				ColumnIndex mid(0, {std::move(leaf)});
+				mid.SetType(LogicalType::STRUCT({{"a", LogicalType::INTEGER}}));
+				mid.SetPushdownExtract();
+				ColumnIndex root_pe(2, {std::move(mid)});
+				root_pe.SetType(LogicalType::STRUCT({{"outer", LogicalType::STRUCT({{"a", LogicalType::INTEGER}})}}));
+				root_pe.SetPushdownExtract();
+				scan.column_ids = {std::move(root_pe)};
+				scan.table_filters = make_uniq<TableFilterSet>();
+				scan.table_filters->PushFilter(ProjectionIndex(0), make_uniq<ExpressionFilter>(make_int_filter()));
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+			// Bare STRUCT in scan.virtual_columns (also mirrored in bind_data.virtual_columns).
+			{
+				unique_ptr<PhysicalPlan> phys;
+				auto &scan = build_plan("SELECT k FROM read_parquet('" + pq_path + "')", phys);
+				auto &mf_bind = scan.bind_data->Cast<MultiFileBindData>();
+				const column_t custom_vcol = VIRTUAL_COLUMN_START + 100;
+				const LogicalType bare_struct(LogicalTypeId::STRUCT);
+				scan.virtual_columns[custom_vcol] = TableColumn("bad_struct_vcol", bare_struct);
+				mf_bind.virtual_columns[custom_vcol] = TableColumn("bad_struct_vcol", bare_struct);
+				scan.column_ids = {ColumnIndex(custom_vcol)};
+				scan.table_filters = make_uniq<TableFilterSet>();
+				scan.table_filters->PushFilter(ProjectionIndex(0), make_uniq<ExpressionFilter>(make_int_filter()));
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+		});
+	}
+
+	SECTION(
+	    "Scan returned_types and virtual_columns are cross-checked against MultiFileBindData and TableScanBindData") {
+		// Distributed positive controls: hive_partitioning, union_by_name, filename, file_row_number, and schema.
+		for (const auto &sql : vector<string> {
+		         "SELECT p, s, k, extra, file_row_number FROM read_parquet('" + hive_glob +
+		             "', hive_partitioning=true, union_by_name=true, filename=true, file_row_number=true) "
+		             "WHERE p = 2 AND k >= 25 AND filename LIKE '%part2%' AND file_row_number >= 5",
+		         "SELECT s, k, file_row_number FROM read_parquet('" + pq_path +
+		             "', schema=MAP {'s': {'name': 's', 'type': 'VARCHAR', 'default_value': NULL}, "
+		             "'k': {'name': 'k', 'type': 'INTEGER', 'default_value': NULL}}, "
+		             "filename=true, file_row_number=true) "
+		             "WHERE k > 40 AND filename LIKE '%bind_check%' AND file_row_number >= 0",
+		     }) {
+			Run(con, "SET duckskein_execution = 'off'");
+			const auto expected = Rows(*con.Query(sql));
+			REQUIRE(!expected.empty());
+			REQUIRE(Rows(*cluster.RunDistributed(sql)) == expected);
+		}
+
+		Run(con, "SET duckskein_execution = 'off'");
+		con.context->RunFunctionInTransaction([&]() {
+			// Positive plan-codec roundtrips for seq_scan (regular column, rowid virtual column, STRUCT extract).
+			for (const auto &sql : vector<string> {
+			         "SELECT s, k FROM local_scan_t WHERE k > 20",
+			         "SELECT rowid, k FROM local_scan_t WHERE rowid > 10 AND k > 5",
+			         "SELECT st.a FROM local_scan_t WHERE st.a > 25",
+			     }) {
+				unique_ptr<PhysicalPlan> phys;
+				(void)build_plan(sql, phys);
+				const auto encoded = EncodePlan(*con.context, phys->Root());
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_NOTHROW(DecodePlan(*con.context, encoded, restored));
+			}
+
+			// Tampered scan.returned_types[0] = INTEGER on read_parquet (s VARCHAR, k INT), both with DynamicFilter
+			// and without table_filters (protecting runtime filter pushdown via JoinKeyFilter::PushInto).
+			for (const bool with_filter : {true, false}) {
+				unique_ptr<PhysicalPlan> phys;
+				auto &scan = build_plan("SELECT s FROM read_parquet('" + pq_path + "')", phys);
+				scan.returned_types[0] = LogicalType::INTEGER;
+				if (with_filter) {
+					auto fd_int =
+					    make_shared_ptr<DynamicFilterData>(ExpressionType::COMPARE_LESSTHAN, Value::INTEGER(50));
+					scan.table_filters = make_uniq<TableFilterSet>();
+					scan.table_filters->PushFilter(
+					    ProjectionIndex(0),
+					    make_uniq<ExpressionFilter>(CreateDynamicFilterExpression(fd_int, LogicalType::INTEGER)));
+				}
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+			// Tampered scan.returned_types[0] + bind_data.types[0] = INTEGER while bind_data.columns[0].type stays
+			// VARCHAR.
+			{
+				unique_ptr<PhysicalPlan> phys;
+				auto &scan = build_plan("SELECT s FROM read_parquet('" + pq_path + "')", phys);
+				auto &mf_bind = scan.bind_data->Cast<MultiFileBindData>();
+				scan.returned_types[0] = LogicalType::INTEGER;
+				mf_bind.types[0] = LogicalType::INTEGER;
+				auto fd_int = make_shared_ptr<DynamicFilterData>(ExpressionType::COMPARE_LESSTHAN, Value::INTEGER(50));
+				scan.table_filters = make_uniq<TableFilterSet>();
+				scan.table_filters->PushFilter(
+				    ProjectionIndex(0),
+				    make_uniq<ExpressionFilter>(CreateDynamicFilterExpression(fd_int, LogicalType::INTEGER)));
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+			// Tampered reader_bind.schema: truncated shorter than non-generated column or mismatched schema column
+			// type.
+			for (const bool truncate_schema : {true, false}) {
+				unique_ptr<PhysicalPlan> phys;
+				auto &scan = build_plan("SELECT k FROM read_parquet('" + pq_path + "')", phys);
+				auto &mf_bind = scan.bind_data->Cast<MultiFileBindData>();
+				mf_bind.reader_bind.schema.clear();
+				mf_bind.reader_bind.schema.emplace_back("s", LogicalType::VARCHAR);
+				if (!truncate_schema) {
+					mf_bind.reader_bind.schema.emplace_back("k", LogicalType::VARCHAR);
+				}
+				scan.table_filters = make_uniq<TableFilterSet>();
+				scan.table_filters->PushFilter(ProjectionIndex(0), make_uniq<ExpressionFilter>(make_int_filter()));
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+			// Tampered generated column types: filename_idx != VARCHAR, file_row_number_idx != BIGINT,
+			// file_row_number_idx missing virtual column, and hive_partitioning_indexes mismatching GetHiveLogicalType.
+			{
+				unique_ptr<PhysicalPlan> phys;
+				auto &scan = build_plan("SELECT k FROM read_parquet('" + pq_path + "')", phys);
+				auto &mf_bind = scan.bind_data->Cast<MultiFileBindData>();
+				mf_bind.reader_bind.filename_idx = 1;
+				scan.table_filters = make_uniq<TableFilterSet>();
+				scan.table_filters->PushFilter(ProjectionIndex(0), make_uniq<ExpressionFilter>(make_int_filter()));
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+			{
+				unique_ptr<PhysicalPlan> phys;
+				auto &scan = build_plan("SELECT k FROM read_parquet('" + pq_path + "')", phys);
+				auto &mf_bind = scan.bind_data->Cast<MultiFileBindData>();
+				mf_bind.reader_bind.file_row_number_idx = 1;
+				scan.table_filters = make_uniq<TableFilterSet>();
+				scan.table_filters->PushFilter(ProjectionIndex(0), make_uniq<ExpressionFilter>(make_int_filter()));
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+			{
+				unique_ptr<PhysicalPlan> phys;
+				auto &scan = build_plan(
+				    "SELECT file_row_number FROM read_parquet('" + pq_path + "', file_row_number=true)", phys);
+				auto &mf_bind = scan.bind_data->Cast<MultiFileBindData>();
+				mf_bind.virtual_columns.erase(MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER);
+				scan.table_filters = make_uniq<TableFilterSet>();
+				scan.table_filters->PushFilter(ProjectionIndex(0),
+				                               make_uniq<ExpressionFilter>(BoundComparisonExpression::Create(
+				                                   ExpressionType::COMPARE_GREATERTHAN,
+				                                   make_uniq<BoundReferenceExpression>(LogicalType::BIGINT, 0),
+				                                   make_uniq<BoundConstantExpression>(Value::BIGINT(0)))));
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+			{
+				unique_ptr<PhysicalPlan> phys;
+				auto &scan = build_plan("SELECT k FROM read_parquet('" + pq_path + "')", phys);
+				auto &mf_bind = scan.bind_data->Cast<MultiFileBindData>();
+				mf_bind.reader_bind.hive_partitioning_indexes.emplace_back("p", 1);
+				scan.table_filters = make_uniq<TableFilterSet>();
+				scan.table_filters->PushFilter(ProjectionIndex(0), make_uniq<ExpressionFilter>(make_int_filter()));
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+			// Tampered scan.virtual_columns vs bind_data.virtual_columns on MultiFileBindData.
+			{
+				unique_ptr<PhysicalPlan> phys;
+				auto &scan = build_plan("SELECT filename FROM read_parquet('" + pq_path + "')", phys);
+				scan.virtual_columns[MultiFileReader::COLUMN_IDENTIFIER_FILENAME] =
+				    TableColumn("filename", LogicalType::INTEGER);
+				scan.column_ids = {ColumnIndex(MultiFileReader::COLUMN_IDENTIFIER_FILENAME)};
+				scan.table_filters = make_uniq<TableFilterSet>();
+				scan.table_filters->PushFilter(ProjectionIndex(0), make_uniq<ExpressionFilter>(make_int_filter()));
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+			// Tampered canonical virtual column types in both scan.virtual_columns and bind_data.virtual_columns.
+			for (const column_t canonical_id : vector<column_t> {
+			         MultiFileReader::COLUMN_IDENTIFIER_FILENAME,
+			         MultiFileReader::COLUMN_IDENTIFIER_FILE_INDEX,
+			         MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER,
+			         COLUMN_IDENTIFIER_EMPTY,
+			         COLUMN_IDENTIFIER_ROW_ID,
+			         COLUMN_IDENTIFIER_ROW_NUMBER,
+			     }) {
+				unique_ptr<PhysicalPlan> phys;
+				auto &scan = build_plan("SELECT k FROM read_parquet('" + pq_path + "')", phys);
+				auto &mf_bind = scan.bind_data->Cast<MultiFileBindData>();
+				scan.virtual_columns[canonical_id] = TableColumn("tampered_vcol", LogicalType::INTEGER);
+				mf_bind.virtual_columns[canonical_id] = TableColumn("tampered_vcol", LogicalType::INTEGER);
+				scan.column_ids = {ColumnIndex(canonical_id)};
+				scan.table_filters = make_uniq<TableFilterSet>();
+				scan.table_filters->PushFilter(ProjectionIndex(0), make_uniq<ExpressionFilter>(make_int_filter()));
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+			// Tampered TableScanBindData (seq_scan): returned_types mismatch, OOB logical col, generated col, and
+			// tampered virtual_columns (wrong type and unknown virtual column).
+			{
+				unique_ptr<PhysicalPlan> phys;
+				auto &scan = build_plan("SELECT s FROM local_scan_t", phys);
+				scan.returned_types[0] = LogicalType::INTEGER;
+				scan.table_filters = make_uniq<TableFilterSet>();
+				scan.table_filters->PushFilter(ProjectionIndex(0), make_uniq<ExpressionFilter>(make_int_filter()));
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+			{
+				unique_ptr<PhysicalPlan> phys;
+				auto &scan = build_plan("SELECT k FROM local_scan_t", phys);
+				const idx_t oob_idx = scan.returned_types.size();
+				scan.returned_types.push_back(LogicalType::INTEGER);
+				scan.names.push_back("bogus");
+				scan.column_ids = {ColumnIndex(oob_idx)};
+				scan.table_filters = make_uniq<TableFilterSet>();
+				scan.table_filters->PushFilter(ProjectionIndex(0), make_uniq<ExpressionFilter>(make_int_filter()));
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+			{
+				unique_ptr<PhysicalPlan> phys;
+				auto &scan = build_plan("SELECT k FROM local_scan_t", phys);
+				// Column index 2 is VIRTUAL generated column `g`.
+				scan.column_ids = {ColumnIndex(2)};
+				scan.table_filters = make_uniq<TableFilterSet>();
+				scan.table_filters->PushFilter(ProjectionIndex(0), make_uniq<ExpressionFilter>(make_int_filter()));
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+			{
+				unique_ptr<PhysicalPlan> phys;
+				auto &scan = build_plan("SELECT rowid FROM local_scan_t", phys);
+				scan.virtual_columns[COLUMN_IDENTIFIER_ROW_ID] = TableColumn("rowid", LogicalType::INTEGER);
+				scan.column_ids = {ColumnIndex(COLUMN_IDENTIFIER_ROW_ID)};
+				scan.table_filters = make_uniq<TableFilterSet>();
+				scan.table_filters->PushFilter(ProjectionIndex(0), make_uniq<ExpressionFilter>(make_int_filter()));
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+			{
+				unique_ptr<PhysicalPlan> phys;
+				auto &scan = build_plan("SELECT k FROM local_scan_t", phys);
+				const column_t bogus_vcol = VIRTUAL_COLUMN_START + 200;
+				scan.virtual_columns[bogus_vcol] = TableColumn("bogus", LogicalType::INTEGER);
+				scan.column_ids = {ColumnIndex(bogus_vcol)};
+				scan.table_filters = make_uniq<TableFilterSet>();
+				scan.table_filters->PushFilter(ProjectionIndex(0), make_uniq<ExpressionFilter>(make_int_filter()));
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+		});
+	}
+
+	SECTION("BoundConjunctionExpression invariants are enforced in PhysicalFilter and table_filters") {
+		Run(con, "SET duckskein_execution = 'off'");
+		con.context->RunFunctionInTransaction([&]() {
+			auto test_conjunction = [&](std::function<unique_ptr<Expression>()> make_expr, bool expect_ok) {
+				// On non-snapshot read_parquet table_filters.
+				{
+					unique_ptr<PhysicalPlan> phys;
+					auto &scan = build_plan("SELECT k FROM read_parquet('" + pq_path + "')", phys);
+					scan.table_filters = make_uniq<TableFilterSet>();
+					scan.table_filters->PushFilter(ProjectionIndex(0), make_uniq<ExpressionFilter>(make_expr()));
+					const auto encoded = EncodePlan(*con.context, scan);
+					PhysicalPlan restored(Allocator::Get(*con.context));
+					if (expect_ok) {
+						REQUIRE_NOTHROW(DecodePlan(*con.context, encoded, restored));
+					} else {
+						REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+					}
+				}
+				// On PhysicalFilter over read_parquet scan.
+				{
+					unique_ptr<PhysicalPlan> phys;
+					auto &scan = build_plan("SELECT k FROM read_parquet('" + pq_path + "')", phys);
+					vector<unique_ptr<Expression>> filter_list;
+					filter_list.push_back(make_expr());
+					auto &filter = phys->Make<PhysicalFilter>(scan.types, std::move(filter_list), 1);
+					filter.children.push_back(scan);
+					const auto encoded = EncodePlan(*con.context, filter);
+					PhysicalPlan restored(Allocator::Get(*con.context));
+					if (expect_ok) {
+						REQUIRE_NOTHROW(DecodePlan(*con.context, encoded, restored));
+					} else {
+						REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+					}
+				}
+			};
+
+			// Positive controls: valid CONJUNCTION_AND and CONJUNCTION_OR with two BOOLEAN children.
+			for (const auto conj_type : {ExpressionType::CONJUNCTION_AND, ExpressionType::CONJUNCTION_OR}) {
+				test_conjunction(
+				    [conj_type]() {
+					    return make_uniq<BoundConjunctionExpression>(
+					        conj_type, make_uniq<BoundConstantExpression>(Value::BOOLEAN(true)),
+					        make_uniq<BoundConstantExpression>(Value::BOOLEAN(false)));
+				    },
+				    true);
+			}
+			// Null child {true, nullptr}.
+			test_conjunction(
+			    []() {
+				    auto conj = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND);
+				    conj->GetChildrenMutable().push_back(make_uniq<BoundConstantExpression>(Value::BOOLEAN(true)));
+				    conj->GetChildrenMutable().push_back(nullptr);
+				    return conj;
+			    },
+			    false);
+			// 0 children.
+			test_conjunction([]() { return make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND); },
+			                 false);
+			// 1 child.
+			test_conjunction(
+			    []() {
+				    auto conj = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND);
+				    conj->GetChildrenMutable().push_back(make_uniq<BoundConstantExpression>(Value::BOOLEAN(true)));
+				    return conj;
+			    },
+			    false);
+			// Non-BOOLEAN children {BoundRef(INTEGER, 0), BoundRef(INTEGER, 0)}.
+			test_conjunction(
+			    []() {
+				    return make_uniq<BoundConjunctionExpression>(
+				        ExpressionType::CONJUNCTION_AND, make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0),
+				        make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0));
+			    },
+			    false);
+			// Invalid ExpressionType on BoundConjunctionExpression.
+			for (const auto bad_type : {ExpressionType::INVALID, ExpressionType::COMPARE_EQUAL}) {
+				test_conjunction(
+				    [bad_type]() {
+					    return make_uniq<BoundConjunctionExpression>(
+					        bad_type, make_uniq<BoundConstantExpression>(Value::BOOLEAN(true)),
+					        make_uniq<BoundConstantExpression>(Value::BOOLEAN(true)));
+				    },
+				    false);
+			}
+		});
+	}
 }

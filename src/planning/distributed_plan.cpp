@@ -1,6 +1,9 @@
 #include "duckskein/planning/distributed_plan.hpp"
 
+#include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/common/error_data.hpp"
+#include "duckdb/common/multi_file/multi_file_reader.hpp"
+#include "duckdb/common/multi_file/multi_file_states.hpp"
 #include "duckdb/common/serializer/deserializer.hpp"
 #include "duckdb/common/serializer/memory_stream.hpp"
 #include "duckdb/common/serializer/serializer.hpp"
@@ -30,6 +33,7 @@
 #include "duckdb/execution/physical_plan_codec.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/function/lambda_functions.hpp"
+#include "duckdb/function/table/table_scan.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_case_expression.hpp"
@@ -68,25 +72,93 @@ void RecordSharedDynamicFilterType(unordered_map<const DynamicFilterData *, Logi
 	}
 }
 
+void ValidateCanonicalVirtualColumnType(column_t col_id, const LogicalType &type) {
+	if ((col_id == MultiFileReader::COLUMN_IDENTIFIER_FILENAME && type != LogicalType::VARCHAR) ||
+	    (col_id == MultiFileReader::COLUMN_IDENTIFIER_FILE_INDEX && type != LogicalType::UBIGINT) ||
+	    (col_id == MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER && type != LogicalType::BIGINT) ||
+	    (col_id == COLUMN_IDENTIFIER_EMPTY && type != LogicalType::BOOLEAN) ||
+	    (col_id == COLUMN_IDENTIFIER_ROW_ID && type != LogicalType::BIGINT) ||
+	    (col_id == COLUMN_IDENTIFIER_ROW_NUMBER && type != LogicalType::BIGINT)) {
+		throw SerializationException("decoded table scan virtual column has an invalid canonical type");
+	}
+}
+
 LogicalType ResolveScanColumnType(const PhysicalTableScan &scan, const ColumnIndex &col_idx) {
+	const auto *mf_bind = dynamic_cast<const MultiFileBindData *>(scan.bind_data.get());
+	const auto *ts_bind = !mf_bind ? dynamic_cast<const TableScanBindData *>(scan.bind_data.get()) : nullptr;
 	if (col_idx.IsVirtualColumn()) {
-		const auto it = scan.virtual_columns.find(col_idx.GetPrimaryIndex());
+		const auto primary = col_idx.GetPrimaryIndex();
+		const auto it = scan.virtual_columns.find(primary);
 		if (it == scan.virtual_columns.end() || col_idx.IsPushdownExtract()) {
 			throw SerializationException("decoded table scan references an invalid virtual column");
+		}
+		ValidateSnapshotType(it->second.type);
+		if (mf_bind) {
+			const auto mf_it = mf_bind->virtual_columns.find(primary);
+			if (mf_it == mf_bind->virtual_columns.end() || mf_it->second.type != it->second.type) {
+				throw SerializationException("decoded multi-file scan virtual column does not match bind_data");
+			}
+			ValidateCanonicalVirtualColumnType(primary, it->second.type);
+		} else if (ts_bind) {
+			const auto table_vcols = ts_bind->table.GetVirtualColumns();
+			const auto table_it = table_vcols.find(primary);
+			if (table_it == table_vcols.end() || table_it->second.type != it->second.type) {
+				throw SerializationException("decoded table scan virtual column does not match catalog table");
+			}
 		}
 		return it->second.type;
 	}
 	// DeserializeTableScan guarantees HasPrimaryIndex() and GetPrimaryIndex() < scan.returned_types.size() for
 	// non-virtual column_ids.
 	D_ASSERT(col_idx.HasPrimaryIndex() && col_idx.GetPrimaryIndex() < scan.returned_types.size());
+	const auto primary = col_idx.GetPrimaryIndex();
+	const auto &root_type = scan.returned_types[primary];
+	ValidateSnapshotType(root_type);
+	if (mf_bind) {
+		const auto &global_columns =
+		    mf_bind->reader_bind.schema.empty() ? mf_bind->columns : mf_bind->reader_bind.schema;
+		const bool is_generated = mf_bind->IsGeneratedColumn(primary);
+		if ((!is_generated && primary >= global_columns.size()) ||
+		    (primary < global_columns.size() && global_columns[primary].type != mf_bind->types[primary]) ||
+		    primary >= mf_bind->columns.size() || mf_bind->columns[primary].type != mf_bind->types[primary]) {
+			throw SerializationException("decoded multi-file scan column type does not match bind_data schema");
+		}
+		if (is_generated) {
+			bool bad_generated =
+			    (mf_bind->reader_bind.filename_idx.IsValid() &&
+			     mf_bind->reader_bind.filename_idx.GetIndex() == primary &&
+			     mf_bind->types[primary] != LogicalType::VARCHAR) ||
+			    (mf_bind->reader_bind.file_row_number_idx.IsValid() &&
+			     mf_bind->reader_bind.file_row_number_idx.GetIndex() == primary &&
+			     (mf_bind->types[primary] != LogicalType::BIGINT ||
+			      !mf_bind->virtual_columns.count(MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER) ||
+			      mf_bind->virtual_columns.at(MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER).type !=
+			          LogicalType::BIGINT));
+			for (const auto &hp : mf_bind->reader_bind.hive_partitioning_indexes) {
+				if (hp.index == primary &&
+				    mf_bind->types[primary] != mf_bind->file_options.GetHiveLogicalType(hp.value)) {
+					bad_generated = true;
+				}
+			}
+			if (bad_generated) {
+				throw SerializationException("decoded multi-file scan generated column has an invalid type");
+			}
+		}
+	} else if (ts_bind) {
+		const auto &columns = ts_bind->table.GetColumns();
+		if (primary >= columns.LogicalColumnCount() || columns.GetColumn(LogicalIndex(primary)).Generated() ||
+		    root_type != columns.GetColumn(LogicalIndex(primary)).Type()) {
+			throw SerializationException("decoded table scan column does not match catalog table schema");
+		}
+	}
 	if (!col_idx.IsPushdownExtract()) {
 		if (col_idx.HasType()) {
 			throw SerializationException("decoded FULL_READ table scan column_id cannot carry type info");
 		}
-		return scan.returned_types[col_idx.GetPrimaryIndex()];
+		return root_type;
 	}
 	const ColumnIndex *node = &col_idx;
-	const LogicalType *cur_type = &scan.returned_types[col_idx.GetPrimaryIndex()];
+	const LogicalType *cur_type = &root_type;
 	idx_t depth = 0;
 	while (node->IsPushdownExtract()) {
 		if (++depth > MAX_DYNAMIC_FILTER_DEPTH || !node->HasType() || node->GetChildIndexes().size() != 1) {
@@ -234,11 +306,28 @@ void ValidateExpressionDynamicFilters(const Expression &expr,
 		}
 		return;
 	}
-	case ExpressionClass::BOUND_CONJUNCTION:
-		for (const auto &child : expr.Cast<BoundConjunctionExpression>().GetChildren()) {
-			visit_child(child, in_select_context, require_single_col_ref, check_ref);
+	case ExpressionClass::BOUND_CONJUNCTION: {
+		const auto &conj = expr.Cast<BoundConjunctionExpression>();
+		if ((conj.GetExpressionType() != ExpressionType::CONJUNCTION_AND &&
+		     conj.GetExpressionType() != ExpressionType::CONJUNCTION_OR) ||
+		    conj.GetReturnType() != LogicalType::BOOLEAN) {
+			throw SerializationException("decoded conjunction expression has invalid type or return type");
+		}
+		if (conj.GetChildren().size() < 2) {
+			throw SerializationException("decoded conjunction expression requires at least two children");
+		}
+		for (const auto &child : conj.GetChildren()) {
+			if (!child) {
+				throw SerializationException("decoded conjunction expression contains a null child");
+			}
+			if (child->GetReturnType() != LogicalType::BOOLEAN) {
+				throw SerializationException("decoded conjunction expression child must return BOOLEAN");
+			}
+			ValidateExpressionDynamicFilters(*child, shared_types, visited_nodes, depth + 1, in_select_context,
+			                                 require_single_col_ref, check_ref);
 		}
 		return;
+	}
 	case ExpressionClass::BOUND_OPERATOR:
 		for (const auto &child : expr.Cast<BoundOperatorExpression>().GetChildren()) {
 			visit_value(child);
@@ -326,6 +415,11 @@ void ValidateDecodedDynamicFilters(const PhysicalOperator &op,
 	switch (op.type) {
 	case PhysicalOperatorType::TABLE_SCAN: {
 		const auto &scan = op.Cast<PhysicalTableScan>();
+		if (const auto *mf_bind = dynamic_cast<const MultiFileBindData *>(scan.bind_data.get())) {
+			if (scan.returned_types != mf_bind->types) {
+				throw SerializationException("decoded multi-file scan returned_types do not match bind_data");
+			}
+		}
 		if (!scan.table_filters) {
 			break;
 		}
