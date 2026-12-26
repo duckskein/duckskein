@@ -40,7 +40,19 @@ enum class MessageType : uint16_t {
 	EXCHANGE_ROWS = 30,
 	EXCHANGE_END = 31,
 	EXCHANGE_CREDIT = 32,
-	EXCHANGE_CLOSE = 33
+	EXCHANGE_CLOSE = 33,
+
+	// Range partitioning coordination (Worker <-> Coordinator).
+	RANGE_SAMPLE = 34,
+	RANGE_SPLITTERS = 35,
+
+	// Unpartitioned window prefix patch and boundary halo coordination (Worker <-> Coordinator).
+	WINDOW_SUMMARY = 36,
+	WINDOW_PATCH = 37,
+	WINDOW_HALO_INFO = 38,
+	WINDOW_HALO_REQUEST = 39,
+	WINDOW_HALO_SLICE = 40,
+	WINDOW_HALO_DATA = 41
 };
 
 // A connection between two participants of a query. It carries everything that they tell each other, in both

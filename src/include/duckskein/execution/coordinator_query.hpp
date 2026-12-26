@@ -1,14 +1,19 @@
 #pragma once
 
 #include "duckdb/common/enums/copy_overwrite_mode.hpp"
+#include "duckdb/common/map.hpp"
+#include "duckdb/common/unordered_map.hpp"
 #include "duckdb/common/unordered_set.hpp"
 #include "duckdb/execution/operator/persistent/copy_output_lifecycle.hpp"
 #include "duckskein/exchange/query_exchanges.hpp"
+#include "duckskein/exchange/range_partition.hpp"
 #include "duckskein/execution/query_messages.hpp"
 #include "duckskein/execution/running_queries.hpp"
+#include "duckskein/execution/window_exchange.hpp"
 
 #include <condition_variable>
 #include <mutex>
+#include <set>
 #include <thread>
 
 namespace duckdb {
@@ -70,6 +75,10 @@ private:
 	void ServeWorker(idx_t worker);
 	StartQueryMessage CreateStartMessage(idx_t worker) const;
 	void HandleMessage(idx_t worker, MessageType type, AllocatedData payload);
+	void HandleRangeSample(idx_t worker, RangeSampleMessage sample);
+	void HandleWindowSummary(idx_t worker, WindowSummaryMessage summary);
+	void HandleWindowHaloInfo(idx_t worker, WindowHaloInfoMessage info);
+	void HandleWindowHaloSlice(idx_t worker, WindowHaloSliceMessage slice);
 	void AddStatistics(const StageFinishedMessage &finished);
 	bool HasFinished(uint32_t stage) const;
 	void SendToWorkers(const vector<idx_t> &participants, MessageType type,
@@ -101,6 +110,54 @@ private:
 		string description;
 	};
 
+	struct RangeState {
+		unordered_set<idx_t> contributors;
+		vector<WeightedRangeSample> samples;
+	};
+
+	struct WindowPatchState {
+		unordered_set<idx_t> contributors;
+		vector<WindowSummaryData> summaries;
+	};
+
+	struct WindowHaloSliceKey {
+		idx_t src_idx = 0;
+		idx_t target_idx = 0;
+		bool is_leading = false;
+
+		bool operator<(const WindowHaloSliceKey &other) const {
+			if (src_idx != other.src_idx) {
+				return src_idx < other.src_idx;
+			}
+			if (target_idx != other.target_idx) {
+				return target_idx < other.target_idx;
+			}
+			return is_leading < other.is_leading;
+		}
+	};
+
+	struct IncomingHaloInfo {
+		unique_ptr<ColumnDataCollection> head;
+		ColumnDataAppendState head_append;
+		unique_ptr<ColumnDataCollection> tail;
+		ColumnDataAppendState tail_append;
+		idx_t row_count = 0;
+		bool complete = false;
+	};
+
+	struct WindowHaloState {
+		unordered_set<idx_t> contributors;
+		vector<WindowHaloInfoData> infos;
+		vector<IncomingHaloInfo> incoming_infos;
+		std::set<WindowHaloSliceKey> expected_slices;
+		// By target producer index -> (source producer index -> BufferAllocator-backed chunks), preserving source
+		// order.
+		vector<map<idx_t, vector<AllocatedData>>> leading_by_target;
+		vector<map<idx_t, vector<AllocatedData>>> trailing_by_target;
+		idx_t accumulated_chunks = 0;
+		idx_t accumulated_bytes = 0;
+	};
+
 	std::mutex lock;
 	std::condition_variable changed;
 	idx_t ready_workers = 0;
@@ -109,6 +166,9 @@ private:
 	vector<bool> stopped_workers;
 	vector<StageStatistics> statistics;
 	vector<FilterState> filters;
+	unordered_map<uint32_t, RangeState> range_states;
+	unordered_map<uint32_t, WindowPatchState> window_patch_states;
+	unordered_map<uint32_t, WindowHaloState> window_halo_states;
 	bool failed = false;
 	bool stopping = false;
 	bool discard_files = false;

@@ -75,7 +75,22 @@ private:
 	std::condition_variable changed;
 	idx_t ready_stages = 0;
 	bool running = false;
+	struct IncomingWindowHalo {
+		unique_ptr<ColumnDataCollection> leading;
+		ColumnDataAppendState leading_append;
+		unique_ptr<ColumnDataCollection> trailing;
+		ColumnDataAppendState trailing_append;
+		idx_t received_chunks = 0;
+		idx_t received_bytes = 0;
+		bool complete = false;
+	};
+
 	unordered_map<uint32_t, shared_ptr<const JoinKeyFilter>> filters;
+	unordered_map<uint32_t, vector<string>> range_splitters;
+	unordered_map<uint32_t, WindowPatchData> window_patches;
+	unordered_map<uint32_t, vector<WindowHaloRangeSliceRequest>> window_halo_requests;
+	unordered_map<uint32_t, IncomingWindowHalo> window_halo_data;
+	unordered_set<uint32_t> completed_window_halos;
 	vector<shared_ptr<ClientContext>> contexts;
 	// What a COPY has written, and where it reports that
 	vector<string> written_files;

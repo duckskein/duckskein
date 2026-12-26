@@ -2,17 +2,24 @@
 
 #include "duckdb/common/multi_file/multi_file_list.hpp"
 #include "duckdb/common/reference_map.hpp"
+#include "duckdb/common/table_index.hpp"
+#include "duckdb/common/unordered_map.hpp"
 #include "duckskein/planning/distributed_plan.hpp"
 #include "duckskein/planning/plan_changes.hpp"
 #include "duckskein/planning/plan_operators.hpp"
 #include "duckskein/planning/scan_files.hpp"
 
 namespace duckdb {
+struct BoundOrderByNode;
 class ClientContext;
+class PhysicalCTE;
+class PhysicalColumnDataScan;
 class PhysicalCopyToFile;
 class PhysicalLimitedDistinct;
+class PhysicalOrder;
 class PhysicalPartitionedAggregate;
 class PhysicalPlan;
+class PhysicalStreamingWindow;
 class PhysicalTopN;
 class PhysicalWindow;
 struct BoundLimitNode;
@@ -55,6 +62,11 @@ struct Fragment {
 	vector<uint32_t> inputs;
 	// Why no Worker can run the fragment. Then it is SINGLE. Empty if a Worker can run it.
 	string coordinator_only;
+	// Whether rows are globally ordered across Workers (0 < 1 < ... < W-1) and must keep FIXED_ORDER when gathered.
+	bool fixed_order = false;
+	// Whether rows keep logical INSERTION_ORDER even when `root` was rewritten to a NO_ORDER operator (such as
+	// PhysicalPartitionedAggregate -> PhysicalHashAggregate).
+	bool preserves_insertion_order = false;
 };
 
 // Cuts a physical plan into stages for the Workers, from the scans up to the root. The Coordinator runs what is left:
@@ -86,23 +98,46 @@ public:
 	void ShowStages();
 
 private:
+	struct MaterializedCTEInfo {
+		uint32_t exchange_id = 0;
+		Distribution distribution = Distribution::PARTITIONED;
+		vector<idx_t> hash_columns;
+		bool fixed_order = false;
+	};
+
 	Fragment Place(PhysicalOperator &op, bool order_matters);
 	Fragment PlaceChild(PhysicalOperator &op, idx_t child, bool order_matters);
 	Fragment PlaceFileScan(PhysicalTableScan &scan, bool order_matters);
+	Fragment PlaceCTE(PhysicalCTE &op, bool order_matters);
+	Fragment PlaceCTEScan(PhysicalColumnDataScan &op, bool order_matters);
 	Fragment PlaceRowWise(PhysicalOperator &op, bool order_matters);
 	Fragment PlaceJoin(PhysicalOperator &op, bool order_matters);
 	Fragment PlaceUnion(PhysicalOperator &op, bool order_matters);
 	Fragment PlaceAggregate(PhysicalOperator &op);
 	Fragment PlaceAggregate(PhysicalOperator &op, Fragment child);
 	Fragment PlaceLimitedDistinct(PhysicalLimitedDistinct &op);
+	Fragment PlaceOrder(PhysicalOrder &op);
 	Fragment PlaceTopN(PhysicalTopN &op);
 	Fragment PlaceLimit(PhysicalOperator &op, const BoundLimitNode &limit, const BoundLimitNode &offset,
 	                    bool order_matters);
 	Fragment PlaceWindow(PhysicalWindow &op);
+	Fragment PlaceStreamingWindow(PhysicalStreamingWindow &op);
 	Fragment PlaceCopy(PhysicalCopyToFile &copy);
 	// One participant runs `op`, and gets all rows of its children.
 	Fragment PlaceOnOne(PhysicalOperator &op, bool order_matters);
 	Fragment PlaceOnOne(PhysicalOperator &op, vector<Fragment> children, bool order_matters);
+
+	// Unpartitioned window placement (implemented in window_placement.cpp).
+	bool TryPlaceUnpartitionedWindow(PhysicalOperator &op, const vector<unique_ptr<Expression>> &select_list,
+	                                 bool is_streaming, Fragment &child, Fragment &result);
+	Fragment PlaceClassAWindow(const vector<unique_ptr<Expression>> &select_list,
+	                           const vector<LogicalType> &output_types, idx_t estimated_cardinality, Fragment child);
+	Fragment PlaceClassBWindow(const vector<unique_ptr<Expression>> &select_list,
+	                           const vector<LogicalType> &output_types, idx_t estimated_cardinality, bool is_streaming,
+	                           Fragment child);
+	Fragment PlaceClassCWindow(const vector<unique_ptr<Expression>> &select_list,
+	                           const vector<LogicalType> &output_types, idx_t estimated_cardinality,
+	                           const WindowHaloSpec &halo_spec, Fragment child);
 
 	// A PARTITIONED_AGGREGATE gets the values of its groups from the files that the scan reads. This one computes the
 	// same from the rows of any input.
@@ -110,7 +145,8 @@ private:
 
 	// Moves the rows of the sides of a join, as few as possible, so that the Workers can join their shares of them.
 	// Returns false if one participant has to run the join.
-	bool CollocateJoinSides(const PhysicalOperator &join, Fragment &left, Fragment &right);
+	bool CollocateJoinSides(const PhysicalOperator &join, Fragment &left, Fragment &right, bool preserve_left,
+	                        bool preserve_right);
 
 	struct DeferredPlan {
 		vector<vector<shared_ptr<MultiFileList>>> splits;
@@ -124,21 +160,37 @@ private:
 	// Commits `fragment` to a balanced subset of `columns` if all deferred scans cover it.
 	bool TryCommitDeferredSubset(Fragment &fragment, const vector<idx_t> &columns);
 
+	void AddConsumers(uint32_t exchange_id, const vector<idx_t> &participants);
+	vector<uint32_t> RegisterInputExchanges(const vector<uint32_t> &inputs, const vector<idx_t> &participants);
+
 	// Makes `fragment` a stage and returns the fragment that reads its rows. `exchange` says how they are sent. If it
 	// has no types, all columns are.
 	Fragment CutStage(const Fragment &fragment, Exchange exchange);
 	Fragment CutStage(const Fragment &fragment, ExchangeKind kind);
+	// Cuts a Worker-local MATERIALIZED stage (optionally with Class B WindowPatch or Class C WindowHalo).
+	uint32_t CutMaterializedStage(const Fragment &fragment, bool ordered, bool fixed_order,
+	                              const vector<LogicalType> *override_types = nullptr,
+	                              WindowPatchSpec window_patch = {}, WindowHaloSpec window_halo = {});
+	// Creates a fresh ExchangeSource reading a MATERIALIZED exchange.
+	Fragment CreateMaterializedSource(uint32_t exchange_id, Distribution distribution, vector<idx_t> hash_columns,
+	                                  bool fixed_order, idx_t estimated_rows);
+	// Cuts a RANGE stage for `orders`, inserting a projection below RANGE when any order key is computed.
+	Fragment CutRangeStage(Fragment fragment, const vector<BoundOrderByNode> &orders, bool preserve_peers,
+	                       vector<BoundOrderByNode> &rewritten_orders, bool &added_key_columns);
 	Fragment Repartition(const Fragment &fragment, vector<idx_t> hash_columns, NullKeys null_keys = NullKeys::TOGETHER);
 	Fragment Repartition(Fragment fragment, const vector<unique_ptr<Expression>> &keys, NullKeys null_keys);
 	// Must be called before something relies on `fragment.hash_columns` for rows with NULL.
 	void KeepNullKeysTogether(const Fragment &fragment);
+	// Whether `root` or `fragment` must preserve insertion order in the current placement context.
+	bool ShouldPreserveOrder(PhysicalOperator &root) const;
+	bool ShouldPreserveOrder(const Fragment &fragment) const;
 	// Brings all rows to one participant, in the order of a local run if `ordered`.
 	void Gather(Fragment &fragment, bool ordered);
 	vector<string> EncodePlans(PhysicalOperator &root, const vector<idx_t> &participants);
 	// Lets `op` work without the partitions of the files that it was planned with, which an exchange does not keep.
 	void ForgetFilePartitions(PhysicalOperator &op);
 	// Marks the stages that `op` and the operators below it read, if they are inside of a secure view.
-	void MarkSecureStages(const PhysicalOperator &op, bool in_secure_view);
+	void MarkSecureStages(const PhysicalOperator &op, bool in_secure_view, vector<uint8_t> &visited_mask);
 	// Replaces the child of an operator with the root of the fragment that was made from it.
 	void Attach(reference<PhysicalOperator> &child, const Fragment &fragment);
 
@@ -149,12 +201,17 @@ private:
 	const double max_broadcast_bytes;
 	PlanChanges changes;
 	string refusal;
-	// The root operators of the stages, and the exchange sources that read their rows
+	// The root operators of the stages, and all exchange sources that read each stage's exchange
 	vector<reference<PhysicalOperator>> stage_roots;
-	vector<reference<PhysicalTableScan>> sources;
+	vector<vector<reference<PhysicalTableScan>>> sources;
+	// Scoped map of active Worker-materialized CTEs while placing PhysicalCTE::children[1].
+	unordered_map<TableIndex, MaterializedCTEInfo> materialized_ctes;
 	// The files that each Worker scans; one list if they all scan the same.
 	reference_map_t<const PhysicalOperator, vector<shared_ptr<MultiFileList>>> scan_files;
 	bool reads_local_files = false;
+	// True while placing UNION branches strictly before the first FIXED_ORDER branch so their INSERTION_ORDER is not
+	// downgraded to NO_ORDER under preserve_insertion_order = false.
+	bool require_insertion_order = false;
 };
 
 } // namespace duckskein

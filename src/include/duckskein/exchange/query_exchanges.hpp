@@ -1,10 +1,11 @@
 #pragma once
 
+#include "duckskein/exchange/exchange.hpp"
 #include "duckskein/exchange/exchange_input.hpp"
 #include "duckskein/exchange/exchange_output.hpp"
 #include "duckskein/exchange/exchange_source.hpp"
+#include "duckskein/exchange/materialized_exchange.hpp"
 #include "duckskein/network/link.hpp"
-#include "duckskein/exchange/exchange.hpp"
 
 namespace duckdb {
 class DatabaseInstance;
@@ -30,6 +31,7 @@ public:
 	const Exchange &Get(uint32_t exchange) const;
 	OpenExchange OpenInput(uint32_t exchange) const;
 	const shared_ptr<ExchangeOutput> &GetOutput(uint32_t exchange) const;
+	const shared_ptr<MaterializedExchange> &GetMaterialized(uint32_t exchange) const;
 
 	// Processes a message about an exchange. Throws if the sender cannot have sent it.
 	void HandleMessage(idx_t sender, MessageType type, AllocatedData payload);
@@ -42,6 +44,7 @@ private:
 		Exchange exchange;
 		shared_ptr<ExchangeInput> input;
 		shared_ptr<ExchangeOutput> output;
+		shared_ptr<MaterializedExchange> materialized;
 	};
 
 	// The Coordinator is the last one of the participants.

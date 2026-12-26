@@ -1,6 +1,7 @@
 #include "duckskein/planning/runtime_filter_planner.hpp"
 
 #include "duckdb/common/multi_file/multi_file_states.hpp"
+#include "duckdb/common/unordered_map.hpp"
 #include "duckdb/execution/operator/aggregate/physical_hash_aggregate.hpp"
 #include "duckdb/execution/operator/aggregate/physical_perfecthash_aggregate.hpp"
 #include "duckdb/execution/operator/join/physical_hash_join.hpp"
@@ -142,16 +143,27 @@ public:
 
 private:
 	// Whether something below `op` drops rows, so that the build side is likely to lack keys of the probe side. That
-	// can be another runtime filter, too.
+	// can be another runtime filter, too. Memoized per stage to avoid exponential walks on diamond CTE DAGs.
 	bool ReducesRows(PhysicalOperator &op) const {
+		unordered_map<uint32_t, bool> memo;
+		return ReducesRows(op, memo);
+	}
+
+	bool ReducesRows(PhysicalOperator &op, unordered_map<uint32_t, bool> &memo) const {
 		switch (op.type) {
 		case PhysicalOperatorType::TABLE_SCAN: {
 			const auto &scan = op.Cast<PhysicalTableScan>();
 			if (const auto exchange = TryGetExchangeSource(scan)) {
 				const auto stage = exchange->exchange;
-				return ReducesRows(stage_roots[stage].get()) ||
-				       std::any_of(filters.begin(), filters.end(),
-				                   [stage](const RuntimeFilter &filter) { return filter.IsFor(stage); });
+				const auto cached = memo.find(stage);
+				if (cached != memo.end()) {
+					return cached->second;
+				}
+				const bool reduces = ReducesRows(stage_roots[stage].get(), memo) ||
+				                     std::any_of(filters.begin(), filters.end(),
+				                                 [stage](const RuntimeFilter &filter) { return filter.IsFor(stage); });
+				memo.emplace(stage, reduces);
+				return reduces;
 			}
 			return scan.table_filters && scan.table_filters->HasFilters();
 		}
@@ -162,7 +174,7 @@ private:
 			return true;
 		default:
 			for (auto &child : op.children) {
-				if (ReducesRows(child.get())) {
+				if (ReducesRows(child.get(), memo)) {
 					return true;
 				}
 			}
@@ -189,6 +201,10 @@ private:
 	}
 
 	bool AddTargetsInStage(uint32_t stage, idx_t column, RuntimeFilter &filter) const {
+		// Never push one consumer branch's join filter into a shared MATERIALIZED stage (DSK-FILTER-007).
+		if (plan.exchanges[stage].kind == ExchangeKind::MATERIALIZED) {
+			return false;
+		}
 		auto &root = stage_roots[stage].get();
 		bool complete = AddTargets(root, column, filter);
 		if (complete || plan.IsRunByCoordinator(stage)) {

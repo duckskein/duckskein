@@ -170,9 +170,13 @@ public:
 			return native;
 		}
 		const auto coordinator = plan->Coordinator();
+		const auto has_coordinator = [coordinator](const vector<idx_t> &participants) {
+			return std::find(participants.begin(), participants.end(), coordinator) != participants.end();
+		};
 		for (auto &exchange : plan->exchanges) {
-			exchange.spooled = !placement.settings.exchange_spool_uri.empty() && exchange.consumers[0] != coordinator &&
-			                   exchange.producers[0] != coordinator;
+			exchange.spooled = !placement.settings.exchange_spool_uri.empty() &&
+			                   exchange.kind != ExchangeKind::MATERIALIZED && !exchange.consumers.empty() &&
+			                   !has_coordinator(exchange.consumers) && !has_coordinator(exchange.producers);
 		}
 		plan->filters = PlanRuntimeFilters(*plan, fragmenter.StageRoots(), *root);
 		fragmenter.KeepChanges();
@@ -243,15 +247,24 @@ string SelectWorkers(ClientContext &context, StatementPlacement &placement) {
 
 // Whether DuckDB makes a physical plan of `plan` to run or to explain it.
 bool HasPhysicalPlan(const LogicalOperator &plan) {
-	switch (plan.type) {
-	case LogicalOperatorType::LOGICAL_PREPARE:
-		// DuckDB plans a prepared statement that reads files again in every EXECUTE.
-		return false;
-	case LogicalOperatorType::LOGICAL_EXPLAIN:
-		// DuckDB turns the logical plan into SQL.
-		return plan.Cast<LogicalExplain>().explain_type != ExplainType::EXPLAIN_SQL;
-	default:
-		return true;
+	reference<const LogicalOperator> cursor(plan);
+	while (true) {
+		const auto &op = cursor.get();
+		if (op.type == LogicalOperatorType::LOGICAL_PREPARE) {
+			// DuckDB plans a prepared statement that reads files again in every EXECUTE.
+			return false;
+		}
+		if (op.type == LogicalOperatorType::LOGICAL_EXPLAIN) {
+			// DuckDB turns the logical plan into SQL.
+			if (op.Cast<LogicalExplain>().explain_type == ExplainType::EXPLAIN_SQL || op.children.empty()) {
+				return false;
+			}
+			cursor = *op.children[0];
+		} else if (op.type == LogicalOperatorType::LOGICAL_EXECUTE && !op.children.empty()) {
+			cursor = *op.children[0];
+		} else {
+			return true;
+		}
 	}
 }
 
@@ -269,21 +282,26 @@ unique_ptr<JoinOrderSearch> SearchJoinOrder(OptimizerExtensionInput &input, cons
 }
 
 void PlaceStatement(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
-	auto &context = input.context;
 	if (!HasPhysicalPlan(*plan)) {
 		return;
 	}
+	auto &context = input.context;
 	reference<unique_ptr<LogicalOperator>> statement(plan);
+	reference<unique_ptr<LogicalOperator>> cursor(plan);
 	StatementPlacement placement;
-	if (plan->type == LogicalOperatorType::LOGICAL_EXPLAIN) {
-		statement = plan->children[0];
-		placement.only_explain = plan->Cast<LogicalExplain>().explain_type == ExplainType::EXPLAIN_STANDARD;
+	while (true) {
+		if (cursor.get()->type == LogicalOperatorType::LOGICAL_EXPLAIN && !cursor.get()->children.empty()) {
+			placement.only_explain = placement.only_explain ||
+			                         cursor.get()->Cast<LogicalExplain>().explain_type == ExplainType::EXPLAIN_STANDARD;
+			cursor = cursor.get()->children[0];
+			statement = cursor;
+		} else if (cursor.get()->type == LogicalOperatorType::LOGICAL_EXECUTE && !cursor.get()->children.empty()) {
+			cursor = cursor.get()->children[0];
+		} else {
+			break;
+		}
 	}
-	if (statement.get()->type == LogicalOperatorType::LOGICAL_EXECUTE && !statement.get()->children.empty()) {
-		// DuckDB has planned the statement again, as it does for all that read files.
-		statement = statement.get()->children[0];
-	}
-	auto &root = *statement.get();
+	auto &root = *cursor.get();
 	if (!AnyOperator(root, ReadsFiles) && !AnyOperator(root, ReadsTable)) {
 		return;
 	}
@@ -299,7 +317,12 @@ void PlaceStatement(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> 
 		RunLocally(context, placement.settings, refusal);
 		return;
 	}
-	statement.get() = make_uniq<LogicalDistributedStatement>(std::move(statement.get()), std::move(placement));
+	// Unwrap rebound LogicalExecute wrappers so PhysicalExecute does not sit above the distributed root:
+	// PhysicalExecute keeps its child outside `children` and does not override GetSources(), so DuckDB's result
+	// collector misses FIXED_ORDER and BatchIndex support on the underlying ExchangeSource (scrambling rows when
+	// preserve_insertion_order = false).
+	auto inner = std::move(cursor.get());
+	statement.get() = make_uniq<LogicalDistributedStatement>(std::move(inner), std::move(placement));
 }
 
 } // namespace

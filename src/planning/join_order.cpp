@@ -4,8 +4,10 @@
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/logical_operator_visitor.hpp"
+#include "duckdb/planner/operator/logical_cteref.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_join.hpp"
+#include "duckdb/planner/operator/logical_materialized_cte.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckskein/planning/plan_operators.hpp"
 #include "duckskein/planning/scan_files.hpp"
@@ -475,91 +477,117 @@ private:
 	// partition placements (propagated through row-wise filters and views/projections).
 	SubtreeInfo ReadStatement(const LogicalOperator &op) {
 		SubtreeInfo info;
-		vector<SubtreeInfo> child_infos;
-		child_infos.reserve(op.children.size());
-		for (const auto &child : op.children) {
-			child_infos.push_back(ReadStatement(*child));
-			info.on_coordinator |= child_infos.back().on_coordinator;
-			info.tables.insert(info.tables.end(), child_infos.back().tables.begin(), child_infos.back().tables.end());
-		}
-		switch (op.type) {
-		case LogicalOperatorType::LOGICAL_GET:
-			info.on_coordinator = !ReadsFiles(op);
-			if (!info.on_coordinator) {
-				const auto &get = op.Cast<LogicalGet>();
-				EstimateRowsByFileSize(get);
-				info.partition_keys = FindBalancedLogicalPartitions(context, get, NumericCast<uint32_t>(worker_count));
-				if (!info.partition_keys.empty()) {
-					statement.partition_keys.emplace(get.table_index, info.partition_keys);
+		if (op.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE) {
+			const auto &cte = op.Cast<LogicalMaterializedCTE>();
+			const auto body_info = ReadStatement(*cte.children[0]);
+			const auto prev = cte_on_coordinator.find(cte.table_index);
+			const bool had_prev = prev != cte_on_coordinator.end();
+			const bool prev_val = had_prev ? prev->second : false;
+			cte_on_coordinator[cte.table_index] = body_info.on_coordinator;
+			const auto consumer_info = ReadStatement(*cte.children[1]);
+			if (had_prev) {
+				cte_on_coordinator[cte.table_index] = prev_val;
+			} else {
+				cte_on_coordinator.erase(cte.table_index);
+			}
+			info.on_coordinator = body_info.on_coordinator || consumer_info.on_coordinator;
+			info.tables.insert(info.tables.end(), body_info.tables.begin(), body_info.tables.end());
+			info.tables.insert(info.tables.end(), consumer_info.tables.begin(), consumer_info.tables.end());
+		} else {
+			vector<SubtreeInfo> child_infos;
+			child_infos.reserve(op.children.size());
+			for (const auto &child : op.children) {
+				child_infos.push_back(ReadStatement(*child));
+				info.on_coordinator |= child_infos.back().on_coordinator;
+				info.tables.insert(info.tables.end(), child_infos.back().tables.begin(),
+				                   child_infos.back().tables.end());
+			}
+			switch (op.type) {
+			case LogicalOperatorType::LOGICAL_GET:
+				info.on_coordinator = !ReadsFiles(op);
+				if (!info.on_coordinator) {
+					const auto &get = op.Cast<LogicalGet>();
+					EstimateRowsByFileSize(get);
+					info.partition_keys =
+					    FindBalancedLogicalPartitions(context, get, NumericCast<uint32_t>(worker_count));
+					if (!info.partition_keys.empty()) {
+						statement.partition_keys.emplace(get.table_index, info.partition_keys);
+					}
+					info.tables.push_back(get.table_index);
 				}
-				info.tables.push_back(get.table_index);
-			}
-			break;
-		case LogicalOperatorType::LOGICAL_FILTER:
-		case LogicalOperatorType::LOGICAL_SECURE_VIEW:
-			if (!child_infos.empty()) {
-				info.partition_keys = std::move(child_infos[0].partition_keys);
-			}
-			break;
-		case LogicalOperatorType::LOGICAL_PROJECTION:
-			if (child_infos.size() == 1 && !child_infos[0].partition_keys.empty()) {
-				const auto &proj = op.Cast<LogicalProjection>();
-				info.partition_keys = ProjectPartitionKeys(proj, child_infos[0].partition_keys);
-				if (!info.partition_keys.empty()) {
-					statement.partition_keys.emplace(proj.table_index, info.partition_keys);
+				break;
+			case LogicalOperatorType::LOGICAL_FILTER:
+			case LogicalOperatorType::LOGICAL_SECURE_VIEW:
+				if (!child_infos.empty()) {
+					info.partition_keys = std::move(child_infos[0].partition_keys);
 				}
-				info.tables.push_back(proj.table_index);
-			}
-			break;
-		case LogicalOperatorType::LOGICAL_LIMIT:
-		case LogicalOperatorType::LOGICAL_SAMPLE:
-		case LogicalOperatorType::LOGICAL_TOP_N:
-		case LogicalOperatorType::LOGICAL_ORDER_BY:
-		case LogicalOperatorType::LOGICAL_DISTINCT:
-			// An ordering, deduplicating, or row-slicing operator directly over a single scan (not over a join)
-			// breaks its file partitioning.
-			if (child_infos.size() == 1 && !child_infos[0].partition_keys.empty()) {
-				for (const auto &table : child_infos[0].tables) {
-					statement.partition_keys.erase(table);
+				break;
+			case LogicalOperatorType::LOGICAL_PROJECTION:
+				if (child_infos.size() == 1 && !child_infos[0].partition_keys.empty()) {
+					const auto &proj = op.Cast<LogicalProjection>();
+					info.partition_keys = ProjectPartitionKeys(proj, child_infos[0].partition_keys);
+					if (!info.partition_keys.empty()) {
+						statement.partition_keys.emplace(proj.table_index, info.partition_keys);
+					}
+					info.tables.push_back(proj.table_index);
 				}
-			}
-			break;
-		case LogicalOperatorType::LOGICAL_ANY_JOIN:
-			// LogicalAnyJoin is always non-reorderable (lowering to BlockwiseNLJoin) and never preserves a direct
-			// single-scan child's Hive partitioning, without stripping inner multi-way joins below a child optimizer.
-			for (const auto &child_info : child_infos) {
-				if (!child_info.partition_keys.empty()) {
-					for (const auto &table : child_info.tables) {
+				break;
+			case LogicalOperatorType::LOGICAL_LIMIT:
+			case LogicalOperatorType::LOGICAL_SAMPLE:
+			case LogicalOperatorType::LOGICAL_TOP_N:
+			case LogicalOperatorType::LOGICAL_ORDER_BY:
+			case LogicalOperatorType::LOGICAL_DISTINCT:
+				// An ordering, deduplicating, or row-slicing operator directly over a single scan (not over a join)
+				// breaks its file partitioning.
+				if (child_infos.size() == 1 && !child_infos[0].partition_keys.empty()) {
+					for (const auto &table : child_infos[0].tables) {
 						statement.partition_keys.erase(table);
 					}
 				}
-			}
-			break;
-		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
-		case LogicalOperatorType::LOGICAL_DELIM_JOIN:
-			if (child_infos.size() == 2) {
-				const auto join_type = op.Cast<LogicalJoin>().join_type;
-				const bool left_only = join_type == JoinType::SEMI || join_type == JoinType::ANTI;
-				const bool right_only = join_type == JoinType::RIGHT_SEMI || join_type == JoinType::RIGHT_ANTI;
-				if (left_only || right_only) {
-					const idx_t kept = left_only ? 0 : 1;
-					const idx_t dropped = left_only ? 1 : 0;
-					if (!child_infos[kept].partition_keys.empty() && !child_infos[dropped].tables.empty()) {
-						for (const auto &table : child_infos[kept].tables) {
-							if (statement.partition_keys.count(table)) {
-								statement.semi_join_partners[table].push_back(child_infos[dropped].tables);
+				break;
+			case LogicalOperatorType::LOGICAL_ANY_JOIN:
+				// LogicalAnyJoin is always non-reorderable (lowering to BlockwiseNLJoin) and never preserves a direct
+				// single-scan child's Hive partitioning, without stripping inner multi-way joins below a child
+				// optimizer.
+				for (const auto &child_info : child_infos) {
+					if (!child_info.partition_keys.empty()) {
+						for (const auto &table : child_info.tables) {
+							statement.partition_keys.erase(table);
+						}
+					}
+				}
+				break;
+			case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+			case LogicalOperatorType::LOGICAL_DELIM_JOIN:
+				if (child_infos.size() == 2) {
+					const auto join_type = op.Cast<LogicalJoin>().join_type;
+					const bool left_only = join_type == JoinType::SEMI || join_type == JoinType::ANTI;
+					const bool right_only = join_type == JoinType::RIGHT_SEMI || join_type == JoinType::RIGHT_ANTI;
+					if (left_only || right_only) {
+						const idx_t kept = left_only ? 0 : 1;
+						const idx_t dropped = left_only ? 1 : 0;
+						if (!child_infos[kept].partition_keys.empty() && !child_infos[dropped].tables.empty()) {
+							for (const auto &table : child_infos[kept].tables) {
+								if (statement.partition_keys.count(table)) {
+									statement.semi_join_partners[table].push_back(child_infos[dropped].tables);
+								}
 							}
 						}
 					}
 				}
+				break;
+			case LogicalOperatorType::LOGICAL_CTE_REF: {
+				const auto &ref = op.Cast<LogicalCTERef>();
+				const auto it = cte_on_coordinator.find(ref.cte_index);
+				info.on_coordinator = it == cte_on_coordinator.end() ? true : it->second;
+				break;
 			}
-			break;
-		case LogicalOperatorType::LOGICAL_CTE_REF:
-		case LogicalOperatorType::LOGICAL_DELIM_GET:
-			info.on_coordinator = true;
-			break;
-		default:
-			break;
+			case LogicalOperatorType::LOGICAL_DELIM_GET:
+				info.on_coordinator = true;
+				break;
+			default:
+				break;
+			}
 		}
 		for (const auto &index : op.GetTableIndex()) {
 			info.tables.push_back(index);
@@ -584,6 +612,7 @@ private:
 	const idx_t worker_count;
 	const double max_broadcast_bytes;
 	StatementInfo statement;
+	unordered_map<TableIndex, bool> cte_on_coordinator;
 };
 
 } // namespace

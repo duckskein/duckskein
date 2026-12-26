@@ -35,6 +35,163 @@ FileCreatedMessage FileCreatedMessage::Deserialize(Deserializer &deserializer) {
 	return result;
 }
 
+namespace {
+
+constexpr idx_t MAX_RANGE_SAMPLE_COUNT = 4096;
+constexpr idx_t MAX_RANGE_SPLITTER_COUNT = 65536;
+constexpr idx_t MAX_RANGE_PAYLOAD_BYTES = 16ULL * 1024ULL * 1024ULL;
+constexpr idx_t MAX_HALO_REQUEST_COUNT = 65536;
+
+void CheckBoundedStrings(const vector<string> &items, idx_t max_count, idx_t max_bytes, const char *label) {
+	if (items.size() > max_count) {
+		throw SerializationException("too many %s", label);
+	}
+	idx_t total_bytes = 0;
+	for (const auto &item : items) {
+		if (item.size() > max_bytes - total_bytes) {
+			throw SerializationException("%s exceed maximum byte size", label);
+		}
+		total_bytes += item.size();
+	}
+}
+
+} // namespace
+
+void RangeSampleMessage::Serialize(Serializer &serializer) const {
+	serializer.WriteProperty(100, "exchange", exchange);
+	serializer.WriteProperty(101, "total_rows", total_rows);
+	serializer.WriteProperty(102, "keys", keys);
+}
+
+RangeSampleMessage RangeSampleMessage::Deserialize(Deserializer &deserializer) {
+	RangeSampleMessage result;
+	deserializer.ReadProperty(100, "exchange", result.exchange);
+	deserializer.ReadProperty(101, "total_rows", result.total_rows);
+	deserializer.ReadProperty(102, "keys", result.keys);
+	CheckBoundedStrings(result.keys, MAX_RANGE_SAMPLE_COUNT, MAX_RANGE_PAYLOAD_BYTES, "range sample keys");
+	if (result.total_rows == 0 && !result.keys.empty()) {
+		throw SerializationException("range sample row count and key list are inconsistent");
+	}
+	return result;
+}
+
+void RangeSplittersMessage::Serialize(Serializer &serializer) const {
+	serializer.WriteProperty(100, "exchange", exchange);
+	serializer.WriteProperty(101, "splitters", splitters);
+}
+
+RangeSplittersMessage RangeSplittersMessage::Deserialize(Deserializer &deserializer) {
+	RangeSplittersMessage result;
+	deserializer.ReadProperty(100, "exchange", result.exchange);
+	deserializer.ReadProperty(101, "splitters", result.splitters);
+	CheckBoundedStrings(result.splitters, MAX_RANGE_SPLITTER_COUNT, MAX_RANGE_PAYLOAD_BYTES, "range splitters");
+	for (idx_t i = 1; i < result.splitters.size(); i++) {
+		if (UnsignedByteLess(result.splitters[i], result.splitters[i - 1])) {
+			throw SerializationException("range splitters are not monotonic");
+		}
+	}
+	return result;
+}
+
+void WindowSummaryMessage::Serialize(Serializer &serializer) const {
+	serializer.WriteProperty(100, "stage", stage);
+	serializer.WriteObject(101, "summary", [&](Serializer &object) { summary.Serialize(object); });
+}
+
+WindowSummaryMessage WindowSummaryMessage::Deserialize(Deserializer &deserializer) {
+	WindowSummaryMessage result;
+	deserializer.ReadProperty(100, "stage", result.stage);
+	deserializer.ReadObject(101, "summary",
+	                        [&](Deserializer &object) { result.summary = WindowSummaryData::Deserialize(object); });
+	return result;
+}
+
+void WindowPatchMessage::Serialize(Serializer &serializer) const {
+	serializer.WriteProperty(100, "stage", stage);
+	serializer.WriteObject(101, "patch", [&](Serializer &object) { patch.Serialize(object); });
+}
+
+WindowPatchMessage WindowPatchMessage::Deserialize(Deserializer &deserializer) {
+	WindowPatchMessage result;
+	deserializer.ReadProperty(100, "stage", result.stage);
+	deserializer.ReadObject(101, "patch",
+	                        [&](Deserializer &object) { result.patch = WindowPatchData::Deserialize(object); });
+	return result;
+}
+
+void WindowHaloInfoMessage::Serialize(Serializer &serializer) const {
+	serializer.WriteProperty(100, "stage", stage);
+	serializer.WriteObject(101, "info", [&](Serializer &object) { info.Serialize(object); });
+	serializer.WriteProperty(102, "has_more", has_more);
+}
+
+WindowHaloInfoMessage WindowHaloInfoMessage::Deserialize(Deserializer &deserializer) {
+	WindowHaloInfoMessage result;
+	deserializer.ReadProperty(100, "stage", result.stage);
+	deserializer.ReadObject(101, "info",
+	                        [&](Deserializer &object) { result.info = WindowHaloInfoData::Deserialize(object); });
+	deserializer.ReadPropertyWithDefault(102, "has_more", result.has_more);
+	if (result.has_more && result.info.head_chunks.empty() && result.info.tail_chunks.empty()) {
+		throw SerializationException("empty continuation window halo info frame");
+	}
+	return result;
+}
+
+void WindowHaloRequestMessage::Serialize(Serializer &serializer) const {
+	serializer.WriteProperty(100, "stage", stage);
+	serializer.WriteProperty(101, "requests", requests);
+}
+
+WindowHaloRequestMessage WindowHaloRequestMessage::Deserialize(Deserializer &deserializer) {
+	WindowHaloRequestMessage result;
+	deserializer.ReadProperty(100, "stage", result.stage);
+	deserializer.ReadProperty(101, "requests", result.requests);
+	if (result.requests.size() > MAX_HALO_REQUEST_COUNT) {
+		throw SerializationException("too many window halo range requests");
+	}
+	return result;
+}
+
+void WindowHaloSliceMessage::Serialize(Serializer &serializer) const {
+	serializer.WriteProperty(100, "stage", stage);
+	serializer.WriteProperty(101, "target_producer_idx", target_producer_idx);
+	serializer.WriteProperty(102, "is_leading", is_leading);
+	serializer.WriteProperty(103, "chunks", chunks);
+	serializer.WriteProperty(104, "has_more", has_more);
+}
+
+WindowHaloSliceMessage WindowHaloSliceMessage::Deserialize(Deserializer &deserializer) {
+	WindowHaloSliceMessage result;
+	deserializer.ReadProperty(100, "stage", result.stage);
+	deserializer.ReadProperty(101, "target_producer_idx", result.target_producer_idx);
+	deserializer.ReadProperty(102, "is_leading", result.is_leading);
+	deserializer.ReadProperty(103, "chunks", result.chunks);
+	deserializer.ReadPropertyWithDefault(104, "has_more", result.has_more);
+	ValidateHaloFrameChunks(result.chunks, {}, "slice");
+	if (result.has_more && result.chunks.empty()) {
+		throw SerializationException("empty continuation window halo slice frame");
+	}
+	return result;
+}
+
+void WindowHaloDataMessage::Serialize(Serializer &serializer) const {
+	serializer.WriteProperty(100, "stage", stage);
+	serializer.WriteObject(101, "delivery", [&](Serializer &object) { delivery.Serialize(object); });
+	serializer.WriteProperty(102, "has_more", has_more);
+}
+
+WindowHaloDataMessage WindowHaloDataMessage::Deserialize(Deserializer &deserializer) {
+	WindowHaloDataMessage result;
+	deserializer.ReadProperty(100, "stage", result.stage);
+	deserializer.ReadObject(101, "delivery",
+	                        [&](Deserializer &object) { result.delivery = WindowHaloDelivery::Deserialize(object); });
+	deserializer.ReadPropertyWithDefault(102, "has_more", result.has_more);
+	if (result.has_more && result.delivery.leading_chunks.empty() && result.delivery.trailing_chunks.empty()) {
+		throw SerializationException("empty continuation window halo data frame");
+	}
+	return result;
+}
+
 void ThrowMalformedMessage(const std::exception &error) {
 	ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "MALFORMED_MESSAGE", ErrorData(error).RawMessage());
 }

@@ -2,31 +2,41 @@
 
 #include "duckdb/common/local_file_system.hpp"
 #include "duckdb/common/multi_file/multi_file_states.hpp"
+#include "duckdb/common/types/column/column_data_collection.hpp"
+#include "duckdb/common/unordered_set.hpp"
 #include "duckdb/execution/operator/aggregate/physical_hash_aggregate.hpp"
 #include "duckdb/execution/operator/aggregate/physical_limited_distinct.hpp"
 #include "duckdb/execution/operator/aggregate/physical_partitioned_aggregate.hpp"
 #include "duckdb/execution/operator/aggregate/physical_perfecthash_aggregate.hpp"
+#include "duckdb/execution/operator/aggregate/physical_streaming_window.hpp"
 #include "duckdb/execution/operator/aggregate/physical_ungrouped_aggregate.hpp"
 #include "duckdb/execution/operator/aggregate/physical_window.hpp"
 #include "duckdb/execution/operator/helper/physical_limit.hpp"
 #include "duckdb/execution/operator/helper/physical_streaming_limit.hpp"
 #include "duckdb/execution/operator/join/physical_asof_join.hpp"
+#include "duckdb/execution/operator/join/physical_delim_join.hpp"
 #include "duckdb/execution/operator/join/physical_hash_join.hpp"
+#include "duckdb/execution/operator/order/physical_order.hpp"
 #include "duckdb/execution/operator/order/physical_top_n.hpp"
 #include "duckdb/execution/operator/persistent/physical_copy_to_file.hpp"
 #include "duckdb/execution/operator/projection/physical_projection.hpp"
+#include "duckdb/execution/operator/scan/physical_column_data_scan.hpp"
 #include "duckdb/execution/operator/scan/physical_table_scan.hpp"
+#include "duckdb/execution/operator/set/physical_cte.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/main/client_data.hpp"
+#include "duckdb/main/settings.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression/bound_window_expression.hpp"
+#include "duckdb/storage/buffer_manager.hpp"
 #include "duckskein/exchange/exchange_source.hpp"
 #include "duckskein/execution/coordinator_stage.hpp"
 #include "duckskein/execution/distributed_copy.hpp"
-#include "duckskein/planning/two_stage_aggregate.hpp"
 #include "duckskein/planning/scan_files.hpp"
+#include "duckskein/planning/two_stage_aggregate.hpp"
 
+#include <algorithm>
 #include <limits>
 
 namespace duckdb {
@@ -86,6 +96,42 @@ vector<unique_ptr<Expression>> CopyAll(const vector<unique_ptr<Expression>> &exp
 		result.push_back(expression->Copy());
 	}
 	return result;
+}
+
+bool SubtreeScansCTE(const PhysicalOperator &op, TableIndex cte_index) {
+	if (op.type == PhysicalOperatorType::CTE_SCAN && op.Cast<PhysicalColumnDataScan>().cte_index == cte_index) {
+		return true;
+	}
+	if ((op.type == PhysicalOperatorType::LEFT_DELIM_JOIN || op.type == PhysicalOperatorType::RIGHT_DELIM_JOIN) &&
+	    SubtreeScansCTE(op.Cast<PhysicalDelimJoin>().join, cte_index)) {
+		return true;
+	}
+	for (const auto &child : op.children) {
+		if (SubtreeScansCTE(child.get(), cte_index)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+// Returns true if any subtree that PlaceOnOne does not traverse (RECURSIVE_CTE / RECURSIVE_KEY_CTE recursive member
+// `children[1]`, or `PhysicalDelimJoin::join`) scans `cte_index`. Such an outer CTE must stay on the Coordinator so
+// the unvisited scan still sees its materialized table.
+bool HasUnvisitedCTEScan(const PhysicalOperator &op, TableIndex cte_index) {
+	if ((op.type == PhysicalOperatorType::RECURSIVE_CTE || op.type == PhysicalOperatorType::RECURSIVE_KEY_CTE) &&
+	    op.children.size() > 1 && SubtreeScansCTE(op.children[1].get(), cte_index)) {
+		return true;
+	}
+	if ((op.type == PhysicalOperatorType::LEFT_DELIM_JOIN || op.type == PhysicalOperatorType::RIGHT_DELIM_JOIN) &&
+	    SubtreeScansCTE(op.Cast<PhysicalDelimJoin>().join, cte_index)) {
+		return true;
+	}
+	for (const auto &child : op.children) {
+		if (HasUnvisitedCTEScan(child.get(), cte_index)) {
+			return true;
+		}
+	}
+	return false;
 }
 
 idx_t EstimateRowsBeforeFilters(ClientContext &context, const PhysicalTableScan &scan) {
@@ -270,6 +316,129 @@ Aggregation DescribeAggregation(const PhysicalOperator &op) {
 	}
 }
 
+// Restores a boolean flag when leaving scope.
+struct ScopedFlag {
+	bool &flag;
+	bool saved;
+	ScopedFlag(bool &flag_p, bool value) : flag(flag_p), saved(flag_p) {
+		flag = value;
+	}
+	~ScopedFlag() {
+		flag = saved;
+	}
+};
+
+OrderPreservationType FragmentOrder(const Fragment &fragment) {
+	if (fragment.fixed_order) {
+		return OrderPreservationType::FIXED_ORDER;
+	}
+	if (fragment.preserves_insertion_order) {
+		return OrderPreservationType::INSERTION_ORDER;
+	}
+	return PhysicalPlanGenerator::OrderPreservationRecursive(fragment.root);
+}
+
+// Whether a single-participant operator's output has a fixed order that must survive preserve_insertion_order = false.
+bool HasFixedOrder(const PhysicalOperator &op, const vector<Fragment> &children) {
+	if (op.IsSource()) {
+		if (op.SourceOrder() == OrderPreservationType::FIXED_ORDER) {
+			return true;
+		}
+		// PhysicalLimit preserves its input's fixed order (its SourceOrder() defaults to INSERTION_ORDER because
+		// locally ParallelSource() is false, which does not hold across an exchange).
+		return op.type == PhysicalOperatorType::LIMIT && !children.empty() && children[0].fixed_order;
+	}
+	if (op.type == PhysicalOperatorType::STREAMING_LIMIT) {
+		return !op.Cast<PhysicalStreamingLimit>().parallel && !children.empty() && children[0].fixed_order;
+	}
+	if (op.type == PhysicalOperatorType::CTE) {
+		return children.size() == 2 && FragmentOrder(children[1]) == OrderPreservationType::FIXED_ORDER;
+	}
+	if (op.type == PhysicalOperatorType::UNION || children.size() == 2) {
+		// Match DuckDB's OrderPreservationRecursive: the first non-INSERTION_ORDER child determines the order
+		// (covering UNION and non-source joins).
+		for (const auto &child : children) {
+			const auto preservation = FragmentOrder(child);
+			if (preservation == OrderPreservationType::FIXED_ORDER) {
+				return true;
+			}
+			if (preservation == OrderPreservationType::NO_ORDER) {
+				return false;
+			}
+		}
+		return false;
+	}
+	return op.OperatorOrder() != OrderPreservationType::NO_ORDER && children.size() == 1 && children[0].fixed_order;
+}
+
+class InsertionOrderBarrierSinkState : public GlobalSinkState {
+public:
+	InsertionOrderBarrierSinkState(ClientContext &context, const vector<LogicalType> &types)
+	    : rows(BufferManager::GetBufferManager(context), types) {
+		rows.InitializeAppend(append_state);
+	}
+
+	ColumnDataCollection rows;
+	ColumnDataAppendState append_state;
+};
+
+class InsertionOrderBarrierSourceState : public GlobalSourceState {
+public:
+	explicit InsertionOrderBarrierSourceState(const ColumnDataCollection &rows) {
+		rows.InitializeScan(scan_state);
+	}
+
+	ColumnDataScanState scan_state;
+};
+
+// Coordinator-local sink/source barrier that restores INSERTION_ORDER on a Coordinator-only fragment whose root was
+// rewritten to a NO_ORDER operator (such as PhysicalPartitionedAggregate -> PhysicalHashAggregate).
+class InsertionOrderBarrier : public PhysicalOperator {
+public:
+	static constexpr const PhysicalOperatorType TYPE = PhysicalOperatorType::EXTENSION;
+
+	InsertionOrderBarrier(PhysicalPlan &physical_plan, PhysicalOperator &child)
+	    : PhysicalOperator(physical_plan, TYPE, child.types, child.estimated_cardinality) {
+		children.push_back(child);
+	}
+
+	string GetName() const override {
+		return "DUCKSKEIN_INSERTION_ORDER_BARRIER";
+	}
+	bool IsSink() const override {
+		return true;
+	}
+	bool ParallelSink() const override {
+		return false;
+	}
+	bool IsSource() const override {
+		return true;
+	}
+	bool ParallelSource() const override {
+		return false;
+	}
+	OrderPreservationType SourceOrder() const override {
+		return OrderPreservationType::INSERTION_ORDER;
+	}
+	unique_ptr<GlobalSinkState> GetGlobalSinkState(ClientContext &context) const override {
+		return make_uniq<InsertionOrderBarrierSinkState>(context, types);
+	}
+	SinkResultType Sink(ExecutionContext &, DataChunk &chunk, OperatorSinkInput &input) const override {
+		auto &state = input.global_state.Cast<InsertionOrderBarrierSinkState>();
+		state.rows.Append(state.append_state, chunk);
+		return SinkResultType::NEED_MORE_INPUT;
+	}
+	unique_ptr<GlobalSourceState> GetGlobalSourceState(ClientContext &) const override {
+		return make_uniq<InsertionOrderBarrierSourceState>(sink_state->Cast<InsertionOrderBarrierSinkState>().rows);
+	}
+	SourceResultType GetDataInternal(ExecutionContext &, DataChunk &chunk, OperatorSourceInput &input) const override {
+		auto &gstate = sink_state->Cast<InsertionOrderBarrierSinkState>();
+		auto &source = input.global_state.Cast<InsertionOrderBarrierSourceState>();
+		gstate.rows.Scan(source.scan_state, chunk);
+		return chunk.size() == 0 ? SourceResultType::FINISHED : SourceResultType::HAVE_MORE_OUTPUT;
+	}
+};
+
 } // namespace
 
 Fragmenter::Fragmenter(ClientContext &context_p, PhysicalPlan &physical_plan_p, DistributedPlan &plan_p)
@@ -284,79 +453,200 @@ PhysicalOperator &Fragmenter::Cut(PhysicalOperator &root) {
 		refusal = rest.coordinator_only;
 		if (refusal.empty()) {
 			Exchange exchange;
-			exchange.ordered = PhysicalPlanGenerator::PreserveInsertionOrder(context, root);
+			exchange.ordered = rest.fixed_order || ShouldPreserveOrder(rest);
+			exchange.fixed_order = rest.fixed_order;
 			rest = CutStage(rest, std::move(exchange));
 		}
 	}
 	for (const auto input : rest.inputs) {
-		plan.exchanges[input].consumers = {plan.Coordinator()};
+		AddConsumers(input, {plan.Coordinator()});
 	}
-	MarkSecureStages(rest.root, /*in_secure_view=*/false);
+	vector<uint8_t> visited_mask(plan.stages.size(), 0);
+	MarkSecureStages(rest.root, /*in_secure_view=*/false, visited_mask);
 	return rest.root;
 }
 
-void Fragmenter::MarkSecureStages(const PhysicalOperator &op, bool in_secure_view) {
+void Fragmenter::MarkSecureStages(const PhysicalOperator &op, bool in_secure_view, vector<uint8_t> &visited_mask) {
 	if (op.type == PhysicalOperatorType::TABLE_SCAN) {
 		if (const auto source = TryGetExchangeSource(op.Cast<PhysicalTableScan>())) {
-			plan.stages[source->exchange].in_secure_view = in_secure_view;
-			MarkSecureStages(stage_roots[source->exchange], in_secure_view);
+			const auto id = source->exchange;
+			plan.stages[id].in_secure_view |= in_secure_view;
+			const uint8_t bit = in_secure_view ? 2 : 1;
+			if (!(visited_mask[id] & bit)) {
+				visited_mask[id] |= bit;
+				MarkSecureStages(stage_roots[id], in_secure_view, visited_mask);
+			}
 		}
 	}
 	for (const auto &child : op.children) {
-		MarkSecureStages(child.get(), in_secure_view || op.type == PhysicalOperatorType::SECURE_VIEW);
+		MarkSecureStages(child.get(), in_secure_view || op.type == PhysicalOperatorType::SECURE_VIEW, visited_mask);
 	}
 }
 
 void Fragmenter::SetPlan(const shared_ptr<const DistributedPlan> &shared_plan) {
 	for (const auto &exchange : plan.exchanges) {
-		if (exchange.consumers[0] == plan.Coordinator()) {
-			TryGetExchangeSource(sources[exchange.id])->plan = shared_plan;
+		if (!exchange.consumers.empty() && exchange.consumers[0] == plan.Coordinator()) {
+			for (auto &source : sources[exchange.id]) {
+				TryGetExchangeSource(source)->plan = shared_plan;
+			}
 		}
 	}
 }
 
 PhysicalOperator &Fragmenter::AddCoordinatorStages(PhysicalOperator &root,
                                                    const shared_ptr<const DistributedPlan> &shared_plan) {
-	// By stage: the exchange through which the Coordinator gets what becomes of its rows. A stage has a higher number
-	// than those that it reads from.
-	vector<uint32_t> received_through;
-	for (const auto &stage : plan.stages) {
-		received_through.push_back(stage.id);
-	}
-	vector<vector<uint32_t>> needed_by(plan.stages.size());
-	for (auto stage = plan.stages.rbegin(); stage != plan.stages.rend(); ++stage) {
-		const bool is_own = plan.IsRunByCoordinator(stage->id);
-		for (const auto input : stage->input_exchanges) {
-			received_through[input] = is_own ? input : received_through[stage->id];
+	const idx_t stage_count = plan.stages.size();
+	// For each Worker stage `e`, the set of Coordinator stages directly required to produce `e` without crossing
+	// another Coordinator stage. Stages are numbered in topological order (`input < stage.id`).
+	vector<unordered_set<uint32_t>> direct_needs(stage_count);
+	for (idx_t id = 0; id < stage_count; id++) {
+		if (plan.IsRunByCoordinator(NumericCast<uint32_t>(id))) {
+			continue;
 		}
-		if (is_own) {
-			needed_by[received_through[stage->id]].push_back(stage->id);
+		for (const auto input : plan.stages[id].input_exchanges) {
+			if (plan.IsRunByCoordinator(input)) {
+				direct_needs[id].insert(input);
+			} else {
+				direct_needs[id].insert(direct_needs[input].begin(), direct_needs[input].end());
+			}
 		}
 	}
 
-	const std::function<void(reference<PhysicalOperator> &)> visit = [&](reference<PhysicalOperator> &op) {
-		for (auto &child : op.get().children) {
-			visit(child);
+	// Collect all ExchangeSource exchange IDs appearing in each Coordinator operator tree (Coordinator stage roots
+	// [0..stage_count - 1] and the main Coordinator plan at index `main_tree`).
+	const idx_t main_tree = stage_count;
+	vector<vector<uint32_t>> tree_exchanges(stage_count + 1);
+	const std::function<void(const PhysicalOperator &, vector<uint32_t> &)> collect_sources =
+	    [&](const PhysicalOperator &op, vector<uint32_t> &out) {
+		    if (op.type == PhysicalOperatorType::TABLE_SCAN) {
+			    if (const auto source = TryGetExchangeSource(op.Cast<PhysicalTableScan>())) {
+				    out.push_back(source->exchange);
+			    }
+		    }
+		    for (const auto &child : op.children) {
+			    collect_sources(child.get(), out);
+		    }
+	    };
+	for (idx_t id = 0; id < stage_count; id++) {
+		if (plan.IsRunByCoordinator(NumericCast<uint32_t>(id))) {
+			collect_sources(stage_roots[id].get(), tree_exchanges[id]);
 		}
-		const auto source = op.get().type == PhysicalOperatorType::TABLE_SCAN
-		                        ? TryGetExchangeSource(op.get().Cast<PhysicalTableScan>())
-		                        : nullptr;
-		if (!source) {
+	}
+	collect_sources(root, tree_exchanges[main_tree]);
+
+	// Determine the single owner tree for every Coordinator stage `s`. If `s` is needed inside multiple trees (e.g.
+	// both inside a Coordinator stage root `c` and inside the main plan), promote `s` out of `c` into every exchange
+	// that depends on `c` until `s` has a single owner tree.
+	auto attached_needs = direct_needs;
+	vector<unordered_set<uint32_t>> owned_by_tree(stage_count + 1);
+	bool changed = true;
+	while (changed) {
+		changed = false;
+		for (auto &owned : owned_by_tree) {
+			owned.clear();
+		}
+		vector<vector<idx_t>> owners(stage_count);
+		for (idx_t tree = 0; tree <= main_tree; tree++) {
+			for (const auto ex_id : tree_exchanges[tree]) {
+				for (const auto coord_stage : attached_needs[ex_id]) {
+					if (owned_by_tree[tree].insert(coord_stage).second) {
+						owners[coord_stage].push_back(tree);
+					}
+				}
+			}
+		}
+		for (idx_t s = 0; s < stage_count; s++) {
+			if (owners[s].size() <= 1) {
+				continue;
+			}
+			for (const auto owner_tree : owners[s]) {
+				if (owner_tree == main_tree) {
+					continue;
+				}
+				const auto coord_owner = NumericCast<uint32_t>(owner_tree);
+				for (const auto ex_id : tree_exchanges[owner_tree]) {
+					attached_needs[ex_id].erase(NumericCast<uint32_t>(s));
+				}
+				for (idx_t ex_id = 0; ex_id < stage_count; ex_id++) {
+					if (attached_needs[ex_id].count(coord_owner)) {
+						attached_needs[ex_id].insert(NumericCast<uint32_t>(s));
+					}
+				}
+				changed = true;
+			}
+		}
+	}
+
+	// Within each owner tree, attach each Coordinator stage `s` at the lowest common ancestor (LCA) of all
+	// ExchangeSources needing `s`. CoordinatorStage::BuildPipelines enforces that `s` finishes before any consumer
+	// pipeline below that LCA starts (including join build sides on multi-consumer MATERIALIZED CTEs).
+	const auto attach_in_tree = [&](idx_t tree_id, reference<PhysicalOperator> &tree_root) {
+		const auto &owned = owned_by_tree[tree_id];
+		if (owned.empty()) {
 			return;
 		}
-		for (const auto stage : needed_by[source->exchange]) {
-			visit(stage_roots[stage]);
-			op = physical_plan.Make<CoordinatorStage>(op.get(), stage_roots[stage].get(), shared_plan, stage);
+		unordered_map<uint32_t, idx_t> total_occurrences;
+		for (const auto ex_id : tree_exchanges[tree_id]) {
+			for (const auto s : attached_needs[ex_id]) {
+				if (owned.count(s)) {
+					total_occurrences[s]++;
+				}
+			}
 		}
+		const std::function<unordered_map<uint32_t, idx_t>(reference<PhysicalOperator> &)> visit =
+		    [&](reference<PhysicalOperator> &op) {
+			    unordered_map<uint32_t, idx_t> counts;
+			    for (auto &child : op.get().children) {
+				    for (const auto &entry : visit(child)) {
+					    counts[entry.first] += entry.second;
+				    }
+			    }
+			    if (op.get().type == PhysicalOperatorType::TABLE_SCAN) {
+				    if (const auto source = TryGetExchangeSource(op.get().Cast<PhysicalTableScan>())) {
+					    for (const auto s : attached_needs[source->exchange]) {
+						    if (owned.count(s)) {
+							    counts[s]++;
+						    }
+					    }
+				    }
+			    }
+			    vector<uint32_t> ready;
+			    for (const auto &entry : counts) {
+				    if (entry.second == total_occurrences.at(entry.first)) {
+					    ready.push_back(entry.first);
+				    }
+			    }
+			    if (!ready.empty()) {
+				    // Combine all stages ready at this LCA into one CoordinatorStage so they run concurrently.
+				    std::sort(ready.begin(), ready.end());
+				    vector<CoordinatorStageInput> stage_inputs;
+				    stage_inputs.reserve(ready.size());
+				    for (const auto s : ready) {
+					    counts.erase(s);
+					    stage_inputs.push_back({stage_roots[s], s});
+				    }
+				    op = physical_plan.Make<CoordinatorStage>(op.get(), std::move(stage_inputs), shared_plan);
+			    }
+			    return counts;
+		    };
+		visit(tree_root);
 	};
+
+	for (idx_t id = 0; id < stage_count; id++) {
+		if (plan.IsRunByCoordinator(NumericCast<uint32_t>(id))) {
+			attach_in_tree(id, stage_roots[id]);
+		}
+	}
 	reference<PhysicalOperator> result(root);
-	visit(result);
+	attach_in_tree(main_tree, result);
 	return result;
 }
 
 void Fragmenter::ShowStages() {
 	for (idx_t stage = 0; stage < sources.size(); stage++) {
-		sources[stage].get().children.push_back(stage_roots[stage]);
+		if (!sources[stage].empty()) {
+			sources[stage][0].get().children.push_back(stage_roots[stage]);
+		}
 	}
 }
 
@@ -364,6 +654,10 @@ Fragment Fragmenter::Place(PhysicalOperator &op, bool order_matters) {
 	switch (op.type) {
 	case PhysicalOperatorType::TABLE_SCAN:
 		return PlaceFileScan(op.Cast<PhysicalTableScan>(), order_matters);
+	case PhysicalOperatorType::CTE:
+		return PlaceCTE(op.Cast<PhysicalCTE>(), order_matters);
+	case PhysicalOperatorType::CTE_SCAN:
+		return PlaceCTEScan(op.Cast<PhysicalColumnDataScan>(), order_matters);
 	case PhysicalOperatorType::COLUMN_DATA_SCAN:
 	case PhysicalOperatorType::DUMMY_SCAN:
 	case PhysicalOperatorType::EMPTY_RESULT: {
@@ -396,6 +690,8 @@ Fragment Fragmenter::Place(PhysicalOperator &op, bool order_matters) {
 		return PlaceAggregate(op);
 	case PhysicalOperatorType::LIMITED_DISTINCT:
 		return PlaceLimitedDistinct(op.Cast<PhysicalLimitedDistinct>());
+	case PhysicalOperatorType::ORDER_BY:
+		return PlaceOrder(op.Cast<PhysicalOrder>());
 	case PhysicalOperatorType::TOP_N:
 		return PlaceTopN(op.Cast<PhysicalTopN>());
 	case PhysicalOperatorType::LIMIT: {
@@ -408,6 +704,8 @@ Fragment Fragmenter::Place(PhysicalOperator &op, bool order_matters) {
 	}
 	case PhysicalOperatorType::WINDOW:
 		return PlaceWindow(op.Cast<PhysicalWindow>());
+	case PhysicalOperatorType::STREAMING_WINDOW:
+		return PlaceStreamingWindow(op.Cast<PhysicalStreamingWindow>());
 	case PhysicalOperatorType::COPY_TO_FILE:
 		return PlaceCopy(op.Cast<PhysicalCopyToFile>());
 	default:
@@ -415,8 +713,70 @@ Fragment Fragmenter::Place(PhysicalOperator &op, bool order_matters) {
 	}
 }
 
+bool Fragmenter::ShouldPreserveOrder(PhysicalOperator &root) const {
+	if (PhysicalPlanGenerator::PreserveInsertionOrder(context, root)) {
+		return true;
+	}
+	return require_insertion_order &&
+	       PhysicalPlanGenerator::OrderPreservationRecursive(root) == OrderPreservationType::INSERTION_ORDER;
+}
+
+bool Fragmenter::ShouldPreserveOrder(const Fragment &fragment) const {
+	if (fragment.preserves_insertion_order) {
+		return require_insertion_order || Settings::Get<PreserveInsertionOrderSetting>(context);
+	}
+	return fragment.fixed_order || ShouldPreserveOrder(fragment.root);
+}
+
 Fragment Fragmenter::PlaceChild(PhysicalOperator &op, idx_t child, bool order_matters) {
+	const bool keep_scope =
+	    require_insertion_order && !op.IsSource() && !(op.type == PhysicalOperatorType::CTE && child == 0);
+	ScopedFlag scope(require_insertion_order, keep_scope);
 	return Place(op.children[child].get(), NeedsOrderedInput(op, child, order_matters));
+}
+
+Fragment Fragmenter::PlaceCTE(PhysicalCTE &op, bool order_matters) {
+	auto body = PlaceChild(op, 0, order_matters);
+	const bool can_materialize = !op.cte_body_has_side_effects && !op.cte_scans.empty() &&
+	                             body.coordinator_only.empty() && body.distribution != Distribution::SINGLE &&
+	                             !HasUnvisitedCTEScan(op.children[1].get(), op.table_index);
+	if (!can_materialize) {
+		auto consumer = PlaceChild(op, 1, order_matters);
+		return PlaceOnOne(op, {std::move(body), std::move(consumer)}, order_matters);
+	}
+	const bool ordered = body.fixed_order || (op.preserve_order && ShouldPreserveOrder(body));
+	const uint32_t exchange_id = CutMaterializedStage(body, ordered, body.fixed_order);
+
+	// Register in a scoped map so nested CTEs and exception unwinding both keep the map consistent.
+	const auto prev = materialized_ctes.find(op.table_index);
+	const bool had_prev = prev != materialized_ctes.end();
+	const MaterializedCTEInfo prev_info = had_prev ? prev->second : MaterializedCTEInfo {};
+	materialized_ctes[op.table_index] = {exchange_id, body.distribution, body.hash_columns, body.fixed_order};
+	struct ScopeGuard {
+		unordered_map<TableIndex, MaterializedCTEInfo> &map;
+		TableIndex key;
+		bool restore;
+		MaterializedCTEInfo saved;
+		~ScopeGuard() {
+			if (restore) {
+				map[key] = saved;
+			} else {
+				map.erase(key);
+			}
+		}
+	} guard {materialized_ctes, op.table_index, had_prev, prev_info};
+
+	return Place(op.children[1].get(), order_matters);
+}
+
+Fragment Fragmenter::PlaceCTEScan(PhysicalColumnDataScan &op, bool order_matters) {
+	const auto entry = materialized_ctes.find(op.cte_index);
+	if (entry == materialized_ctes.end()) {
+		return PlaceOnOne(op, order_matters);
+	}
+	const auto &info = entry->second;
+	return CreateMaterializedSource(info.exchange_id, info.distribution, info.hash_columns, info.fixed_order,
+	                                op.estimated_cardinality);
 }
 
 Fragment Fragmenter::PlaceOnOne(PhysicalOperator &op, bool order_matters) {
@@ -434,21 +794,54 @@ Fragment Fragmenter::PlaceOnOne(PhysicalOperator &op, bool order_matters) {
 
 Fragment Fragmenter::PlaceOnOne(PhysicalOperator &op, vector<Fragment> children, bool order_matters) {
 	Fragment result(op);
+	// For non-source operators (UNION, non-source joins) with a FIXED_ORDER child, preserve INSERTION_ORDER on
+	// every earlier child and FIXED_ORDER on that child under preserve_insertion_order = false.
+	optional_idx first_fixed;
+	if (!op.IsSource() && (order_matters || require_insertion_order) && HasFixedOrder(op, children)) {
+		for (idx_t i = 0; i < children.size(); i++) {
+			if (op.type == PhysicalOperatorType::CTE && i == 0) {
+				continue;
+			}
+			if (FragmentOrder(children[i]) == OrderPreservationType::FIXED_ORDER) {
+				first_fixed = i;
+				break;
+			}
+		}
+	}
+	const bool saved_require = require_insertion_order;
+	ScopedFlag scope(require_insertion_order, saved_require);
+	bool any_preserved_insertion_order = false;
+	bool all_insertion_order = !op.IsSource();
 	for (idx_t i = 0; i < children.size(); i++) {
 		auto &child = children[i];
-		Gather(child, NeedsOrderedInput(op, i, order_matters));
+		const bool skip_cte_body = op.type == PhysicalOperatorType::CTE && i == 0;
+		const bool before_fixed = first_fixed.IsValid() && i < first_fixed.GetIndex() && !skip_cte_body;
+		const bool is_fixed_child = first_fixed.IsValid() && i == first_fixed.GetIndex();
+		require_insertion_order = saved_require || before_fixed;
+		const bool preserve_non_source =
+		    !op.IsSource() && !skip_cte_body &&
+		    (require_insertion_order || (order_matters && Settings::Get<PreserveInsertionOrderSetting>(context)));
+		const bool child_ordered = NeedsOrderedInput(op, i, order_matters) || is_fixed_child || preserve_non_source;
+		Gather(child, child_ordered);
 		Attach(op.children[i], child);
+		if (!skip_cte_body) {
+			any_preserved_insertion_order |= child.preserves_insertion_order;
+			all_insertion_order &= FragmentOrder(child) == OrderPreservationType::INSERTION_ORDER;
+		}
 		result.inputs.insert(result.inputs.end(), child.inputs.begin(), child.inputs.end());
 		if (result.coordinator_only.empty()) {
 			result.coordinator_only = child.coordinator_only;
 		}
 	}
+	require_insertion_order = saved_require;
 	if (!result.inputs.empty()) {
 		ForgetFilePartitions(op);
 	}
 	if (result.coordinator_only.empty()) {
 		result.coordinator_only = FindWorkerObstacle(context, op);
 	}
+	result.fixed_order = HasFixedOrder(op, children);
+	result.preserves_insertion_order = !result.fixed_order && all_insertion_order && any_preserved_insertion_order;
 	return result;
 }
 
@@ -484,7 +877,7 @@ Fragment Fragmenter::PlaceFileScan(PhysicalTableScan &scan, bool order_matters) 
 	if (files.size() <= 1 && EstimateRowsBeforeFilters(context, scan) <= MAX_REPLICATED_ROWS) {
 		return read_all(Distribution::REPLICATED);
 	}
-	const bool ordered = order_matters && PhysicalPlanGenerator::PreserveInsertionOrder(context, scan);
+	const bool ordered = order_matters && ShouldPreserveOrder(scan);
 	auto split = SplitScanFiles(files, NumericCast<uint32_t>(worker_count), ordered,
 	                            [&](const vector<OpenFileInfo> &cut) { return CountRowGroups(context, scan, cut); });
 	const auto active_parts = std::count_if(split.begin(), split.end(),
@@ -544,15 +937,55 @@ Fragment Fragmenter::PlaceRowWise(PhysicalOperator &op, bool order_matters) {
 		child.hash_columns.clear();
 		child.deferred_scans.clear();
 	}
+	child.fixed_order = child.fixed_order && op.OperatorOrder() != OrderPreservationType::NO_ORDER;
+	child.preserves_insertion_order =
+	    child.preserves_insertion_order && op.OperatorOrder() != OrderPreservationType::NO_ORDER;
 	child.root = op;
 	return child;
 }
 
 Fragment Fragmenter::PlaceJoin(PhysicalOperator &op, bool order_matters) {
-	auto left = PlaceChild(op, 0, order_matters);
-	auto right = PlaceChild(op, 1, order_matters);
+	bool preserve_left = false;
+	bool preserve_right = false;
+	const auto place_side = [&](idx_t child, bool child_order_matters, bool child_require_insertion_order) {
+		ScopedFlag scope(require_insertion_order, child_require_insertion_order);
+		return Place(op.children[child].get(), child_order_matters);
+	};
+	Fragment left(op.children[0].get());
+	Fragment right(op.children[1].get());
+	bool placed = false;
+	if (!op.IsSource() && (order_matters || require_insertion_order)) {
+		const auto left_order = PhysicalPlanGenerator::OrderPreservationRecursive(op.children[0].get());
+		const auto right_order = PhysicalPlanGenerator::OrderPreservationRecursive(op.children[1].get());
+		if (left_order == OrderPreservationType::FIXED_ORDER) {
+			left = place_side(0, /*child_order_matters=*/true, /*child_require_insertion_order=*/false);
+			right = place_side(1, /*child_order_matters=*/false, /*child_require_insertion_order=*/false);
+			preserve_left = true;
+			placed = true;
+		} else if (left_order == OrderPreservationType::INSERTION_ORDER &&
+		           right_order == OrderPreservationType::FIXED_ORDER) {
+			left = place_side(0, /*child_order_matters=*/true, /*child_require_insertion_order=*/true);
+			right = place_side(1, /*child_order_matters=*/true, /*child_require_insertion_order=*/false);
+			preserve_left = true;
+			preserve_right = true;
+			placed = true;
+		} else if ((require_insertion_order || Settings::Get<PreserveInsertionOrderSetting>(context)) &&
+		           left_order == OrderPreservationType::INSERTION_ORDER &&
+		           right_order == OrderPreservationType::INSERTION_ORDER) {
+			const bool keep_req = require_insertion_order;
+			left = place_side(0, /*child_order_matters=*/true, /*child_require_insertion_order=*/keep_req);
+			right = place_side(1, /*child_order_matters=*/true, /*child_require_insertion_order=*/keep_req);
+			preserve_left = true;
+			preserve_right = true;
+			placed = true;
+		}
+	}
+	if (!placed) {
+		left = PlaceChild(op, 0, order_matters);
+		right = PlaceChild(op, 1, order_matters);
+	}
 	if (!FindWorkerObstacle(context, op).empty() || !left.coordinator_only.empty() ||
-	    !CollocateJoinSides(op, left, right)) {
+	    !CollocateJoinSides(op, left, right, preserve_left, preserve_right)) {
 		return PlaceOnOne(op, {left, right}, order_matters);
 	}
 	Attach(op.children[0], left);
@@ -563,6 +996,16 @@ Fragment Fragmenter::PlaceJoin(PhysicalOperator &op, bool order_matters) {
 	Fragment result(op, left.distribution == Distribution::PARTITIONED ? left.distribution : right.distribution);
 	result.inputs = left.inputs;
 	result.inputs.insert(result.inputs.end(), right.inputs.begin(), right.inputs.end());
+	if (!op.IsSource()) {
+		const auto left_ord = FragmentOrder(left);
+		const auto right_ord = FragmentOrder(right);
+		result.fixed_order =
+		    left_ord == OrderPreservationType::FIXED_ORDER ||
+		    (left_ord == OrderPreservationType::INSERTION_ORDER && right_ord == OrderPreservationType::FIXED_ORDER);
+		result.preserves_insertion_order = !result.fixed_order && left_ord == OrderPreservationType::INSERTION_ORDER &&
+		                                   right_ord == OrderPreservationType::INSERTION_ORDER &&
+		                                   (left.preserves_insertion_order || right.preserves_insertion_order);
+	}
 	result.hash_columns = GetJoinedHashColumns(op, JoinSide::LEFT, left.hash_columns);
 	if (result.hash_columns.empty()) {
 		result.hash_columns = GetJoinedHashColumns(op, JoinSide::RIGHT, right.hash_columns);
@@ -655,7 +1098,8 @@ bool Fragmenter::TryCommitDeferredSubset(Fragment &fragment, const vector<idx_t>
 	return ok;
 }
 
-bool Fragmenter::CollocateJoinSides(const PhysicalOperator &join, Fragment &left, Fragment &right) {
+bool Fragmenter::CollocateJoinSides(const PhysicalOperator &join, Fragment &left, Fragment &right, bool preserve_left,
+                                    bool preserve_right) {
 	if (left.distribution != Distribution::PARTITIONED && right.distribution != Distribution::PARTITIONED) {
 		return left.distribution == Distribution::REPLICATED && right.distribution == Distribution::REPLICATED &&
 		       !IsVolatile(join);
@@ -669,6 +1113,17 @@ bool Fragmenter::CollocateJoinSides(const PhysicalOperator &join, Fragment &left
 	}
 	const double left_bytes = EstimateBytes(left.root);
 	const double right_bytes = EstimateBytes(right.root);
+	const auto cut_broadcast = [&](const Fragment &side, bool preserve_side_order) {
+		Exchange exchange;
+		exchange.kind = ExchangeKind::BROADCAST;
+		if (!join.IsSource() && preserve_side_order) {
+			const bool keep_fixed = side.fixed_order;
+			ScopedFlag scope(require_insertion_order, true);
+			exchange.ordered = keep_fixed || ShouldPreserveOrder(side);
+			exchange.fixed_order = keep_fixed;
+		}
+		return CutStage(side, std::move(exchange));
+	};
 	if (!right.coordinator_only.empty()) {
 		// Otherwise, the Coordinator gets the rows of the left side and joins them itself. It cannot send a left side,
 		// which the Workers would read only while somebody takes their rows. See CoordinatorStage.
@@ -676,7 +1131,7 @@ bool Fragmenter::CollocateJoinSides(const PhysicalOperator &join, Fragment &left
 		    right_bytes * static_cast<double>(worker_count) >= left_bytes) {
 			return false;
 		}
-		right = CutStage(right, ExchangeKind::BROADCAST);
+		right = cut_broadcast(right, preserve_right);
 		return true;
 	}
 	const auto keys = GetJoinKeys(join);
@@ -804,11 +1259,11 @@ bool Fragmenter::CollocateJoinSides(const PhysicalOperator &join, Fragment &left
 	}
 	if (best == copy_right) {
 		if (right.distribution != Distribution::REPLICATED) {
-			right = CutStage(right, ExchangeKind::BROADCAST);
+			right = cut_broadcast(right, preserve_right);
 		}
 	} else if (best == copy_left) {
 		if (left.distribution != Distribution::REPLICATED) {
-			left = CutStage(left, ExchangeKind::BROADCAST);
+			left = cut_broadcast(left, preserve_left);
 		}
 	} else if (best == colocate_both) {
 		CommitDeferred(left, both_left_plan);
@@ -847,11 +1302,29 @@ bool Fragmenter::CollocateJoinSides(const PhysicalOperator &join, Fragment &left
 
 Fragment Fragmenter::PlaceUnion(PhysicalOperator &op, bool order_matters) {
 	// Every Worker has a part of each input, so that together they do not have the rows in the order of the inputs.
-	const bool ordered = order_matters && PhysicalPlanGenerator::PreserveInsertionOrder(context, op);
+	const bool effective_order_matters = order_matters || require_insertion_order;
+	const bool ordered = effective_order_matters && ShouldPreserveOrder(op);
+	const bool has_fixed_union = effective_order_matters && PhysicalPlanGenerator::OrderPreservationRecursive(op) ==
+	                                                            OrderPreservationType::FIXED_ORDER;
+	idx_t first_fixed = op.children.size();
+	if (has_fixed_union) {
+		for (idx_t i = 0; i < op.children.size(); i++) {
+			if (PhysicalPlanGenerator::OrderPreservationRecursive(op.children[i].get()) ==
+			    OrderPreservationType::FIXED_ORDER) {
+				first_fixed = i;
+				break;
+			}
+		}
+	}
+	const bool saved_require = require_insertion_order;
+	ScopedFlag scope(require_insertion_order, saved_require);
 	vector<Fragment> children;
+	children.reserve(op.children.size());
 	for (idx_t i = 0; i < op.children.size(); i++) {
+		require_insertion_order = saved_require || (has_fixed_union && i < first_fixed);
 		children.push_back(PlaceChild(op, i, order_matters));
 	}
+	require_insertion_order = saved_require;
 	const auto have = [&](Distribution distribution) {
 		return std::any_of(children.begin(), children.end(),
 		                   [&](const Fragment &child) { return child.distribution == distribution; });
@@ -922,10 +1395,15 @@ Fragment Fragmenter::PlaceAggregate(PhysicalOperator &op) {
 		order_matters =
 		    !TrySplitAggregate(context, aggregation.groups, aggregation.aggregates, aggregation.filter_columns, split);
 	}
-	auto child = Place(op.children[0].get(), order_matters);
+	Fragment child = [&]() {
+		ScopedFlag scope(require_insertion_order, false);
+		return Place(op.children[0].get(), order_matters);
+	}();
 	const bool reads_scan_directly = child.distribution == Distribution::SINGLE && child.inputs.empty();
 	if (op.type == PhysicalOperatorType::PARTITIONED_AGGREGATE && !reads_scan_directly) {
-		return PlaceAggregate(MakeHashAggregate(op.Cast<PhysicalPartitionedAggregate>()), std::move(child));
+		auto result = PlaceAggregate(MakeHashAggregate(op.Cast<PhysicalPartitionedAggregate>()), std::move(child));
+		result.preserves_insertion_order = true;
+		return result;
 	}
 	return PlaceAggregate(op, std::move(child));
 }
@@ -1000,6 +1478,8 @@ Fragment Fragmenter::PlaceAggregate(PhysicalOperator &op, Fragment child) {
 	Attach(op.children[0], child);
 	child.root = op;
 	child.hash_columns = partitioned_groups.empty() ? groups : partitioned_groups;
+	child.fixed_order = false;
+	child.preserves_insertion_order = false;
 	return child;
 }
 
@@ -1020,6 +1500,29 @@ Fragment Fragmenter::PlaceLimitedDistinct(PhysicalLimitedDistinct &op) {
 	result.children.push_back(op);
 	child.root = op;
 	return PlaceOnOne(result, {child}, false);
+}
+
+Fragment Fragmenter::PlaceOrder(PhysicalOrder &op) {
+	auto child = PlaceChild(op, 0, false);
+	if (child.distribution != Distribution::PARTITIONED || worker_count <= 1 || op.orders.empty() ||
+	    !FindWorkerObstacle(context, op).empty()) {
+		return PlaceOnOne(op, {child}, false);
+	}
+	const idx_t orig_cols = child.root.get().types.size();
+	vector<BoundOrderByNode> rewritten_orders;
+	bool added_key_columns = false;
+	child = CutRangeStage(std::move(child), op.orders, /*preserve_peers=*/false, rewritten_orders, added_key_columns);
+	if (added_key_columns) {
+		changes.Set(op.orders, std::move(rewritten_orders));
+		if (op.projections.empty()) {
+			changes.Set(op.projections, Range(orig_cols));
+		}
+	}
+	Attach(op.children[0], child);
+	child.root = op;
+	child.hash_columns.clear();
+	child.fixed_order = true;
+	return child;
 }
 
 Fragment Fragmenter::PlaceTopN(PhysicalTopN &op) {
@@ -1051,8 +1554,7 @@ Fragment Fragmenter::PlaceLimit(PhysicalOperator &op, const BoundLimitNode &limi
 		return PlaceOnOne(op, {child}, order_matters);
 	}
 	const auto rows = limit.GetConstantValue() + (has_offset ? offset.GetConstantValue() : 0);
-	const bool ordered =
-	    NeedsOrderedInput(op, 0, order_matters) && PhysicalPlanGenerator::PreserveInsertionOrder(context, child.root);
+	const bool ordered = NeedsOrderedInput(op, 0, order_matters) && (child.fixed_order || ShouldPreserveOrder(child));
 	if (rows <= (ordered ? MAX_ORDERED_ROWS : PhysicalLimit::MAX_LIMIT_VALUE)) {
 		// Every Worker sends only rows that can be in the result.
 		auto first_rows = BoundLimitNode::ConstantValue(NumericCast<int64_t>(rows));
@@ -1063,14 +1565,33 @@ Fragment Fragmenter::PlaceLimit(PhysicalOperator &op, const BoundLimitNode &limi
 		                                                                   BoundLimitNode(), cardinality, true);
 		first.children.push_back(child.root);
 		child.root = first;
+		if (!ordered) {
+			child.fixed_order = false;
+		}
 	}
 	return PlaceOnOne(op, {child}, order_matters);
 }
 
 Fragment Fragmenter::PlaceWindow(PhysicalWindow &op) {
 	auto child = PlaceChild(op, 0, false);
-	if (child.distribution != Distribution::PARTITIONED || op.is_order_dependent ||
-	    !FindWorkerObstacle(context, op).empty()) {
+	if (child.distribution != Distribution::PARTITIONED || !FindWorkerObstacle(context, op).empty()) {
+		return PlaceOnOne(op, {child}, false);
+	}
+	bool all_unpartitioned = !op.select_list.empty();
+	for (const auto &expression : op.select_list) {
+		if (!expression->Cast<BoundWindowExpression>().Partitions().empty()) {
+			all_unpartitioned = false;
+			break;
+		}
+	}
+	if (all_unpartitioned && worker_count > 1) {
+		Fragment distributed(op);
+		if (TryPlaceUnpartitionedWindow(op, op.select_list, /*is_streaming=*/false, child, distributed)) {
+			return distributed;
+		}
+		return PlaceOnOne(op, {child}, false);
+	}
+	if (op.is_order_dependent) {
 		return PlaceOnOne(op, {child}, false);
 	}
 	// DuckDB only puts windows with the same partitions into one operator.
@@ -1094,7 +1615,21 @@ Fragment Fragmenter::PlaceWindow(PhysicalWindow &op) {
 		ForgetFilePartitions(op);
 	}
 	child.root = op;
+	child.fixed_order = false;
+	child.preserves_insertion_order = false;
 	return child;
+}
+
+Fragment Fragmenter::PlaceStreamingWindow(PhysicalStreamingWindow &op) {
+	auto child = PlaceChild(op, 0, true);
+	if (child.distribution == Distribution::PARTITIONED && worker_count > 1 &&
+	    FindWorkerObstacle(context, op).empty()) {
+		Fragment distributed(op);
+		if (TryPlaceUnpartitionedWindow(op, op.select_list, /*is_streaming=*/true, child, distributed)) {
+			return distributed;
+		}
+	}
+	return PlaceOnOne(op, {child}, true);
 }
 
 Fragment Fragmenter::PlaceCopy(PhysicalCopyToFile &copy) {
@@ -1133,9 +1668,20 @@ Fragment Fragmenter::PlaceCopy(PhysicalCopyToFile &copy) {
 }
 
 void Fragmenter::Gather(Fragment &fragment, bool ordered) {
-	if (fragment.distribution == Distribution::PARTITIONED) {
+	const bool restore_insertion_order =
+	    ordered && fragment.preserves_insertion_order && ShouldPreserveOrder(fragment) &&
+	    PhysicalPlanGenerator::OrderPreservationRecursive(fragment.root) == OrderPreservationType::NO_ORDER;
+	if (restore_insertion_order && !fragment.coordinator_only.empty()) {
+		auto &barrier = physical_plan.Make<InsertionOrderBarrier>(fragment.root);
+		fragment.root = barrier;
+		fragment.preserves_insertion_order = false;
+	} else if (fragment.distribution == Distribution::PARTITIONED ||
+	           (fragment.distribution == Distribution::REPLICATED && !fragment.inputs.empty()) ||
+	           restore_insertion_order) {
 		Exchange exchange;
-		exchange.ordered = ordered && PhysicalPlanGenerator::PreserveInsertionOrder(context, fragment.root);
+		const bool keep_fixed = ordered && fragment.fixed_order;
+		exchange.ordered = keep_fixed || (ordered && ShouldPreserveOrder(fragment));
+		exchange.fixed_order = keep_fixed;
 		fragment = CutStage(fragment, std::move(exchange));
 	}
 	// Any participant has all rows of a REPLICATED fragment.
@@ -1143,12 +1689,54 @@ void Fragmenter::Gather(Fragment &fragment, bool ordered) {
 }
 
 void Fragmenter::KeepNullKeysTogether(const Fragment &fragment) {
-	for (const auto input : fragment.inputs) {
-		auto &null_keys = plan.exchanges[input].null_keys;
-		if (null_keys == NullKeys::ANYWHERE) {
-			null_keys = NullKeys::TOGETHER;
+	// Walk backwards through MATERIALIZED exchanges so hash partitioning preserved across a CTE or Class A/B window
+	// still promotes upstream REPARTITION NullKeys::ANYWHERE to TOGETHER.
+	vector<uint32_t> pending = fragment.inputs;
+	unordered_set<uint32_t> visited;
+	while (!pending.empty()) {
+		const auto input = pending.back();
+		pending.pop_back();
+		if (!visited.insert(input).second) {
+			continue;
+		}
+		auto &exchange = plan.exchanges[input];
+		if (exchange.null_keys == NullKeys::ANYWHERE) {
+			exchange.null_keys = NullKeys::TOGETHER;
+		}
+		if (exchange.kind == ExchangeKind::MATERIALIZED) {
+			for (const auto upstream : plan.stages[input].input_exchanges) {
+				pending.push_back(upstream);
+			}
 		}
 	}
+}
+
+void Fragmenter::AddConsumers(uint32_t exchange_id, const vector<idx_t> &participants) {
+	auto &exchange = plan.exchanges[exchange_id];
+	if (exchange.kind == ExchangeKind::MATERIALIZED) {
+		for (const auto participant : participants) {
+			const auto it = std::find(exchange.consumers.begin(), exchange.consumers.end(), participant);
+			if (it == exchange.consumers.end()) {
+				exchange.consumers.push_back(participant);
+				exchange.reader_counts.push_back(1);
+			} else {
+				exchange.reader_counts[NumericCast<idx_t>(it - exchange.consumers.begin())]++;
+			}
+		}
+		return;
+	}
+	exchange.consumers = participants;
+}
+
+vector<uint32_t> Fragmenter::RegisterInputExchanges(const vector<uint32_t> &inputs, const vector<idx_t> &participants) {
+	vector<uint32_t> unique_inputs;
+	for (const auto input : inputs) {
+		AddConsumers(input, participants);
+		if (std::find(unique_inputs.begin(), unique_inputs.end(), input) == unique_inputs.end()) {
+			unique_inputs.push_back(input);
+		}
+	}
+	return unique_inputs;
 }
 
 Fragment Fragmenter::Repartition(const Fragment &fragment, vector<idx_t> hash_columns, NullKeys null_keys) {
@@ -1196,7 +1784,6 @@ Fragment Fragmenter::CutStage(const Fragment &fragment, Exchange exchange) {
 	auto &root = fragment.root.get();
 	Stage stage;
 	stage.id = NumericCast<uint32_t>(plan.stages.size());
-	stage.input_exchanges = fragment.inputs;
 	if (!fragment.coordinator_only.empty()) {
 		stage.participants = {plan.Coordinator()};
 	} else if (fragment.distribution == Distribution::PARTITIONED) {
@@ -1205,9 +1792,7 @@ Fragment Fragmenter::CutStage(const Fragment &fragment, Exchange exchange) {
 		// The Workers take turns.
 		stage.participants = {stage.id % worker_count};
 	}
-	for (const auto input : stage.input_exchanges) {
-		plan.exchanges[input].consumers = stage.participants;
-	}
+	stage.input_exchanges = RegisterInputExchanges(fragment.inputs, stage.participants);
 	if (fragment.coordinator_only.empty()) {
 		stage.plans = EncodePlans(root, stage.participants);
 	}
@@ -1226,10 +1811,125 @@ Fragment Fragmenter::CutStage(const Fragment &fragment, Exchange exchange) {
 	Fragment result(source, distribution);
 	result.hash_columns = exchange.hash_columns;
 	result.inputs = {exchange.id};
+	result.fixed_order = exchange.fixed_order;
 	plan.stages.push_back(std::move(stage));
 	plan.exchanges.push_back(std::move(exchange));
 	stage_roots.push_back(root);
-	sources.push_back(source);
+	sources.push_back({source});
+	return result;
+}
+
+uint32_t Fragmenter::CutMaterializedStage(const Fragment &fragment, bool ordered, bool fixed_order,
+                                          const vector<LogicalType> *override_types, WindowPatchSpec window_patch,
+                                          WindowHaloSpec window_halo) {
+	auto &root = fragment.root.get();
+	Stage stage;
+	stage.id = NumericCast<uint32_t>(plan.stages.size());
+	stage.participants = Range(worker_count);
+	stage.input_exchanges = RegisterInputExchanges(fragment.inputs, stage.participants);
+	stage.plans = EncodePlans(root, stage.participants);
+
+	Exchange exchange;
+	exchange.id = stage.id;
+	exchange.kind = ExchangeKind::MATERIALIZED;
+	exchange.ordered = ordered;
+	exchange.fixed_order = fixed_order;
+	exchange.window_patch = std::move(window_patch);
+	exchange.window_halo = std::move(window_halo);
+	exchange.types = override_types ? *override_types : root.types;
+	exchange.producers = stage.participants;
+
+	plan.stages.push_back(std::move(stage));
+	plan.exchanges.push_back(std::move(exchange));
+	stage_roots.push_back(root);
+	sources.emplace_back();
+	return stage.id;
+}
+
+Fragment Fragmenter::CreateMaterializedSource(uint32_t exchange_id, Distribution distribution,
+                                              vector<idx_t> hash_columns, bool fixed_order, idx_t estimated_rows) {
+	auto &source = CreateExchangeSource(physical_plan, plan.exchanges[exchange_id], estimated_rows);
+	sources[exchange_id].push_back(source);
+	Fragment result(source, distribution);
+	result.hash_columns = std::move(hash_columns);
+	result.inputs = {exchange_id};
+	result.fixed_order = fixed_order;
+	return result;
+}
+
+Fragment Fragmenter::CutRangeStage(Fragment fragment, const vector<BoundOrderByNode> &orders, bool preserve_peers,
+                                   vector<BoundOrderByNode> &rewritten_orders, bool &added_key_columns) {
+	vector<RangeOrderKey> range_keys;
+	range_keys.reserve(orders.size());
+	rewritten_orders.clear();
+	rewritten_orders.reserve(orders.size());
+
+	added_key_columns = false;
+	for (const auto &order : orders) {
+		if (order.expression->GetExpressionClass() != ExpressionClass::BOUND_REF) {
+			added_key_columns = true;
+			break;
+		}
+	}
+
+	if (added_key_columns) {
+		const auto &child_types = fragment.root.get().types;
+		vector<LogicalType> proj_types = child_types;
+		vector<unique_ptr<Expression>> select_list;
+		select_list.reserve(child_types.size() + orders.size());
+		for (idx_t c = 0; c < child_types.size(); c++) {
+			select_list.push_back(make_uniq<BoundReferenceExpression>(child_types[c], c));
+		}
+		for (const auto &order : orders) {
+			idx_t key_col = 0;
+			if (order.expression->GetExpressionClass() == ExpressionClass::BOUND_REF) {
+				key_col = order.expression->Cast<BoundReferenceExpression>().Index();
+			} else {
+				key_col = proj_types.size();
+				proj_types.push_back(order.expression->GetReturnType());
+				select_list.push_back(order.expression->Copy());
+			}
+			range_keys.push_back({key_col, order.type, order.null_order});
+			rewritten_orders.emplace_back(
+			    order.type, order.null_order,
+			    make_uniq<BoundReferenceExpression>(order.expression->GetReturnType(), key_col));
+		}
+		auto &proj = physical_plan.Make<PhysicalProjection>(std::move(proj_types), std::move(select_list),
+		                                                    fragment.root.get().estimated_cardinality);
+		proj.children.push_back(fragment.root);
+		fragment.root = proj;
+	} else {
+		for (const auto &order : orders) {
+			const auto key_col = order.expression->Cast<BoundReferenceExpression>().Index();
+			range_keys.push_back({key_col, order.type, order.null_order});
+			rewritten_orders.push_back(order.Copy());
+		}
+	}
+
+	auto &root = fragment.root.get();
+	Stage stage;
+	stage.id = NumericCast<uint32_t>(plan.stages.size());
+	stage.participants = Range(worker_count);
+	stage.input_exchanges = RegisterInputExchanges(fragment.inputs, stage.participants);
+	stage.plans = EncodePlans(root, stage.participants);
+
+	Exchange exchange;
+	exchange.id = stage.id;
+	exchange.kind = ExchangeKind::RANGE;
+	exchange.range_keys = std::move(range_keys);
+	exchange.preserve_peers = preserve_peers;
+	exchange.ordered = false;
+	exchange.fixed_order = false;
+	exchange.types = root.types;
+	exchange.producers = stage.participants;
+
+	auto &source = CreateExchangeSource(physical_plan, exchange, root.estimated_cardinality);
+	Fragment result(source, Distribution::PARTITIONED);
+	result.inputs = {exchange.id};
+	plan.stages.push_back(std::move(stage));
+	plan.exchanges.push_back(std::move(exchange));
+	stage_roots.push_back(root);
+	sources.push_back({source});
 	return result;
 }
 

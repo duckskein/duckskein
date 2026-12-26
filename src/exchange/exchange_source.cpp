@@ -10,6 +10,7 @@
 #include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
 #include "duckskein/exchange/chunk_codec.hpp"
+#include "duckskein/exchange/exchange.hpp"
 
 namespace duckdb {
 namespace duckskein {
@@ -18,7 +19,13 @@ namespace {
 
 struct ExchangeSourceGlobalState : public GlobalTableFunctionState {
 	ExchangeSourceGlobalState(OpenExchange exchange_p, idx_t threads)
-	    : exchange(std::move(exchange_p)), max_threads(MinValue(threads, exchange.input->MaxReaders())) {
+	    : exchange(std::move(exchange_p)),
+	      max_threads(exchange.input ? MinValue(threads, exchange.input->MaxReaders()) : threads) {
+	}
+	~ExchangeSourceGlobalState() override {
+		if (exchange.materialized) {
+			exchange.materialized->Close();
+		}
 	}
 	idx_t MaxThreads() const override {
 		return max_threads;
@@ -35,12 +42,16 @@ struct ExchangeSourceLocalState : public LocalTableFunctionState {
 	// example because the other side of a join is empty. The state of the scan would live until the end of the stage.
 	// Until then, the producers would wait for credit, and could not send rows to the other consumers either.
 	~ExchangeSourceLocalState() override {
-		input->Close(reader);
+		if (input) {
+			input->Close(reader);
+		}
 	}
 
 	const shared_ptr<ExchangeInput> input;
 	ExchangeReader reader;
 	SpoolInput::Position spool_position;
+	ColumnDataLocalScanState materialized_scan;
+	shared_ptr<ColumnDataCollection> pinned_materialized;
 	// Whether this thread has seen the end of the exchange
 	bool finished = false;
 };
@@ -68,11 +79,25 @@ void ScanExchange(ClientContext &context, TableFunctionInput &data, DataChunk &o
 	auto &global = data.global_state->Cast<ExchangeSourceGlobalState>();
 	auto &local = data.local_state->Cast<ExchangeSourceLocalState>();
 	const auto &types = data.bind_data->Cast<ExchangeSourceData>().types;
-	DataChunk decoded;
-	ExchangeRows rows;
 	if (!data.interrupt_state) {
 		throw InternalException("an exchange source has to wait for rows without a callback");
 	}
+	if (global.exchange.materialized) {
+		const auto result = global.exchange.materialized->Pop(local.materialized_scan, local.pinned_materialized,
+		                                                      output, local.reader.batch_index, *data.interrupt_state);
+		if (result == ExchangePopResult::BLOCKED) {
+			data.async_result = AsyncResultType::BLOCKED;
+			return;
+		}
+		if (result == ExchangePopResult::FINISHED) {
+			local.pinned_materialized.reset();
+			local.finished = true;
+			return;
+		}
+		return;
+	}
+	DataChunk decoded;
+	ExchangeRows rows;
 	const auto result = local.input->Pop(local.reader, rows, *data.interrupt_state);
 	if (result == ExchangePopResult::BLOCKED) {
 		data.async_result = AsyncResultType::BLOCKED;
@@ -100,6 +125,9 @@ InsertionOrderPreservingMap<string> DescribeExchangeSource(TableFunctionToString
 	const auto &source = input.bind_data->Cast<ExchangeSourceData>();
 	InsertionOrderPreservingMap<string> result;
 	result["Exchange"] = to_string(source.exchange);
+	if (source.kind != ExchangeKind::GATHER) {
+		result["Kind"] = ExchangeKindName(source.kind);
+	}
 	if (source.plan && !source.plan->IsRunByCoordinator(source.exchange)) {
 		result["Workers"] = to_string(source.plan->exchanges[source.exchange].producers.size());
 	}
@@ -118,7 +146,10 @@ void DescribeStages(TableFunctionGetMetricsInput &input) {
 	}
 }
 
-OrderPreservationType OrderPreservationOf(bool ordered) {
+OrderPreservationType OrderPreservationOf(bool ordered, bool fixed_order) {
+	if (fixed_order) {
+		return OrderPreservationType::FIXED_ORDER;
+	}
 	return ordered ? OrderPreservationType::INSERTION_ORDER : OrderPreservationType::NO_ORDER;
 }
 
@@ -128,6 +159,8 @@ void SerializeExchangeSource(Serializer &serializer, const optional_ptr<Function
 	serializer.WriteProperty(100, "exchange", source.exchange);
 	serializer.WriteProperty(101, "ordered", source.ordered);
 	serializer.WriteProperty(102, "types", source.types);
+	serializer.WriteProperty(103, "fixed_order", source.fixed_order);
+	serializer.WriteProperty(104, "kind", static_cast<uint8_t>(source.kind));
 }
 
 unique_ptr<FunctionData> DeserializeExchangeSource(Deserializer &deserializer, BoundTableFunction &function) {
@@ -135,17 +168,25 @@ unique_ptr<FunctionData> DeserializeExchangeSource(Deserializer &deserializer, B
 	deserializer.ReadProperty(100, "exchange", source->exchange);
 	deserializer.ReadProperty(101, "ordered", source->ordered);
 	deserializer.ReadProperty(102, "types", source->types);
-	function.order_preservation_type = OrderPreservationOf(source->ordered);
+	ValidateWireTypes(source->types);
+	deserializer.ReadPropertyWithDefault(103, "fixed_order", source->fixed_order);
+	uint8_t raw_kind = static_cast<uint8_t>(ExchangeKind::GATHER);
+	deserializer.ReadPropertyWithDefault(104, "kind", raw_kind);
+	if (raw_kind > static_cast<uint8_t>(ExchangeKind::RANGE)) {
+		throw SerializationException("unknown exchange source kind");
+	}
+	source->kind = static_cast<ExchangeKind>(raw_kind);
+	function.order_preservation_type = OrderPreservationOf(source->ordered, source->fixed_order);
 	return std::move(source);
 }
 
-TableFunction ExchangeSourceFunction(bool ordered) {
+TableFunction ExchangeSourceFunction(bool ordered, bool fixed_order) {
 	TableFunction function("duckskein_exchange", {}, ScanExchange, BindExchangeSource, InitExchangeSource,
 	                       InitExchangeSourceThread);
 	function.get_partition_data = GetBatchIndex;
 	function.to_string = DescribeExchangeSource;
 	function.get_metrics = DescribeStages;
-	function.order_preservation_type = OrderPreservationOf(ordered);
+	function.order_preservation_type = OrderPreservationOf(ordered, fixed_order);
 	function.SetSerializeCallback(SerializeExchangeSource);
 	function.SetDeserializeCallback(DeserializeExchangeSource);
 	return function;
@@ -156,7 +197,9 @@ TableFunction ExchangeSourceFunction(bool ordered) {
 PhysicalTableScan &CreateExchangeSource(PhysicalPlan &plan, const Exchange &exchange, idx_t estimated_rows) {
 	auto source = make_uniq<ExchangeSourceData>();
 	source->exchange = exchange.id;
+	source->kind = exchange.kind;
 	source->ordered = exchange.ordered;
+	source->fixed_order = exchange.fixed_order;
 	source->types = exchange.types;
 	vector<ColumnIndex> column_ids;
 	vector<string> names;
@@ -165,10 +208,10 @@ PhysicalTableScan &CreateExchangeSource(PhysicalPlan &plan, const Exchange &exch
 		names.push_back(StringUtil::Format("column%llu", i));
 	}
 	return plan
-	    .Make<PhysicalTableScan>(exchange.types, BoundTableFunction(ExchangeSourceFunction(exchange.ordered)),
-	                             std::move(source), exchange.types, std::move(column_ids), vector<idx_t>(),
-	                             std::move(names), nullptr, estimated_rows, ExtraOperatorInfo(), vector<Value>(),
-	                             virtual_column_map_t())
+	    .Make<PhysicalTableScan>(
+	        exchange.types, BoundTableFunction(ExchangeSourceFunction(exchange.ordered, exchange.fixed_order)),
+	        std::move(source), exchange.types, std::move(column_ids), vector<idx_t>(), std::move(names), nullptr,
+	        estimated_rows, ExtraOperatorInfo(), vector<Value>(), virtual_column_map_t())
 	    .Cast<PhysicalTableScan>();
 }
 
@@ -177,7 +220,7 @@ optional_ptr<ExchangeSourceData> TryGetExchangeSource(const PhysicalTableScan &s
 }
 
 void RegisterExchangeSource(ExtensionLoader &loader) {
-	loader.RegisterFunction(ExchangeSourceFunction(/*ordered=*/false));
+	loader.RegisterFunction(ExchangeSourceFunction(/*ordered=*/false, /*fixed_order=*/false));
 }
 
 } // namespace duckskein
