@@ -1076,7 +1076,7 @@ void CheckFilterNodeBudget(idx_t &visited_nodes, idx_t depth) {
 
 void ValidateFilterExpression(ClientContext &context, const Expression &expr,
                               const std::function<void(const BoundReferenceExpression &)> &check_ref,
-                              idx_t &visited_nodes, idx_t depth);
+                              idx_t &visited_nodes, idx_t depth, bool in_select_context);
 
 void ValidateBoundLambdaExpression(ClientContext &context, const BoundLambdaExpression &lambda,
                                    const std::function<void(const BoundReferenceExpression &)> &body_check_ref,
@@ -1085,7 +1085,8 @@ void ValidateBoundLambdaExpression(ClientContext &context, const BoundLambdaExpr
 	if (lambda.GetReturnType().id() != LogicalTypeId::LAMBDA || !lambda.LambdaExpr()) {
 		throw SerializationException("snapshot scan lambda expression must have LAMBDA return type and a body");
 	}
-	ValidateFilterExpression(context, *lambda.LambdaExpr(), body_check_ref, visited_nodes, depth + 1);
+	ValidateFilterExpression(context, *lambda.LambdaExpr(), body_check_ref, visited_nodes, depth + 1,
+	                         /*in_select_context=*/false);
 	for (const auto &capture : lambda.Captures()) {
 		if (!capture) {
 			throw SerializationException("snapshot scan lambda capture cannot be null");
@@ -1097,7 +1098,8 @@ void ValidateBoundLambdaExpression(ClientContext &context, const BoundLambdaExpr
 			ValidateSnapshotType(capture->GetReturnType(), depth + 1);
 			continue;
 		}
-		ValidateFilterExpression(context, *capture, capture_check_ref, visited_nodes, depth + 1);
+		ValidateFilterExpression(context, *capture, capture_check_ref, visited_nodes, depth + 1,
+		                         /*in_select_context=*/false);
 	}
 }
 
@@ -1133,7 +1135,8 @@ void ValidateLambdaFunctionExpression(ClientContext &context, const BoundFunctio
 		    (!is_reduce && list_bind->has_initial) || children.empty()) {
 			throw SerializationException("snapshot scan list lambda metadata is invalid");
 		}
-		ValidateFilterExpression(context, *children[0], check_ref, visited_nodes, depth + 1);
+		ValidateFilterExpression(context, *children[0], check_ref, visited_nodes, depth + 1,
+		                         /*in_select_context=*/false);
 		const auto &list_type = children[0]->GetReturnType();
 		const bool is_null_list = list_type.id() == LogicalTypeId::SQLNULL;
 		if (!is_null_list && list_type.id() != LogicalTypeId::LIST) {
@@ -1146,7 +1149,8 @@ void ValidateLambdaFunctionExpression(ClientContext &context, const BoundFunctio
 				lambda_child = children[i]->Cast<BoundLambdaExpression>();
 				continue;
 			}
-			ValidateFilterExpression(context, *children[i], check_ref, visited_nodes, depth + 1);
+			ValidateFilterExpression(context, *children[i], check_ref, visited_nodes, depth + 1,
+			                         /*in_select_context=*/false);
 			tail_types.push_back(children[i]->GetReturnType());
 		}
 		if (is_null_list) {
@@ -1217,7 +1221,8 @@ void ValidateLambdaFunctionExpression(ClientContext &context, const BoundFunctio
 			}
 		}
 		const auto lambda_check_ref = make_ref_checker(input_types);
-		ValidateFilterExpression(context, *list_bind->lambda_expr, lambda_check_ref, visited_nodes, depth + 1);
+		ValidateFilterExpression(context, *list_bind->lambda_expr, lambda_check_ref, visited_nodes, depth + 1,
+		                         /*in_select_context=*/false);
 		if (lambda_child) {
 			ValidateBoundLambdaExpression(context, *lambda_child, lambda_check_ref, check_ref, visited_nodes, depth);
 		}
@@ -1261,7 +1266,8 @@ void ValidateLambdaFunctionExpression(ClientContext &context, const BoundFunctio
 		throw SerializationException("snapshot scan invoke lambda metadata is invalid");
 	}
 	for (idx_t i = 1; i < children.size(); i++) {
-		ValidateFilterExpression(context, *children[i], check_ref, visited_nodes, depth + 1);
+		ValidateFilterExpression(context, *children[i], check_ref, visited_nodes, depth + 1,
+		                         /*in_select_context=*/false);
 	}
 	vector<LogicalType> input_types;
 	input_types.reserve(children.size() - 1);
@@ -1278,13 +1284,14 @@ void ValidateLambdaFunctionExpression(ClientContext &context, const BoundFunctio
 		ValidateBoundLambdaExpression(context, children[0]->Cast<BoundLambdaExpression>(), lambda_check_ref, check_ref,
 		                              visited_nodes, depth, /*allow_column_ref_captures=*/true);
 	} else {
-		ValidateFilterExpression(context, *children[0], check_ref, visited_nodes, depth + 1);
+		ValidateFilterExpression(context, *children[0], check_ref, visited_nodes, depth + 1,
+		                         /*in_select_context=*/false);
 	}
 }
 
 void ValidateFilterExpression(ClientContext &context, const Expression &expr,
                               const std::function<void(const BoundReferenceExpression &)> &check_ref,
-                              idx_t &visited_nodes, idx_t depth) {
+                              idx_t &visited_nodes, idx_t depth, bool in_select_context) {
 	CheckFilterNodeBudget(visited_nodes, depth);
 	ValidateSnapshotType(expr.GetReturnType(), depth);
 	switch (expr.GetExpressionClass()) {
@@ -1319,10 +1326,13 @@ void ValidateFilterExpression(ClientContext &context, const Expression &expr,
 			    check.then_expr->GetReturnType() != case_expr.GetReturnType()) {
 				throw SerializationException("snapshot scan filter CASE branch return type mismatch");
 			}
-			ValidateFilterExpression(context, *check.when_expr, check_ref, visited_nodes, depth + 1);
-			ValidateFilterExpression(context, *check.then_expr, check_ref, visited_nodes, depth + 1);
+			ValidateFilterExpression(context, *check.when_expr, check_ref, visited_nodes, depth + 1,
+			                         /*in_select_context=*/false);
+			ValidateFilterExpression(context, *check.then_expr, check_ref, visited_nodes, depth + 1,
+			                         /*in_select_context=*/false);
 		}
-		ValidateFilterExpression(context, *case_expr.ElseExpression(), check_ref, visited_nodes, depth + 1);
+		ValidateFilterExpression(context, *case_expr.ElseExpression(), check_ref, visited_nodes, depth + 1,
+		                         /*in_select_context=*/false);
 		return;
 	}
 	case ExpressionClass::BOUND_CONJUNCTION: {
@@ -1342,7 +1352,7 @@ void ValidateFilterExpression(ClientContext &context, const Expression &expr,
 			if (child->GetReturnType() != LogicalType::BOOLEAN) {
 				throw SerializationException("snapshot scan filter conjunction child must return BOOLEAN");
 			}
-			ValidateFilterExpression(context, *child, check_ref, visited_nodes, depth + 1);
+			ValidateFilterExpression(context, *child, check_ref, visited_nodes, depth + 1, in_select_context);
 		}
 		return;
 	}
@@ -1397,7 +1407,8 @@ void ValidateFilterExpression(ClientContext &context, const Expression &expr,
 			throw SerializationException("snapshot scan filter contains an unsupported operator expression");
 		}
 		for (const auto &child : children) {
-			ValidateFilterExpression(context, *child, check_ref, visited_nodes, depth + 1);
+			ValidateFilterExpression(context, *child, check_ref, visited_nodes, depth + 1,
+			                         /*in_select_context=*/false);
 		}
 		return;
 	}
@@ -1409,6 +1420,9 @@ void ValidateFilterExpression(ClientContext &context, const Expression &expr,
 			if (children.size() != 1 || !children[0] || func.GetReturnType() != LogicalType::BOOLEAN) {
 				throw SerializationException("snapshot scan optional filter has invalid arity or return type");
 			}
+			if (func_name == SelectivityOptionalFilterScalarFun::NAME && !in_select_context) {
+				throw SerializationException("snapshot scan selectivity optional filter requires a selection context");
+			}
 			// ExpressionFilter::EvaluateWithConstant unwraps optional filters by discarding children[0] and feeding
 			// the scan column constant directly to child_filter_expr, so children[0] must be
 			// BoundReferenceExpression(0).
@@ -1416,7 +1430,8 @@ void ValidateFilterExpression(ClientContext &context, const Expression &expr,
 			    children[0]->Cast<BoundReferenceExpression>().Index() != 0) {
 				throw SerializationException("snapshot scan optional filter input must be BoundReferenceExpression(0)");
 			}
-			ValidateFilterExpression(context, *children[0], check_ref, visited_nodes, depth + 1);
+			ValidateFilterExpression(context, *children[0], check_ref, visited_nodes, depth + 1,
+			                         /*in_select_context=*/false);
 			optional_ptr<const Expression> optional_child;
 			if (func_name == SelectivityOptionalFilterScalarFun::NAME) {
 				const auto *sel_data =
@@ -1443,7 +1458,9 @@ void ValidateFilterExpression(ClientContext &context, const Expression &expr,
 						throw SerializationException("snapshot scan optional filter reference index or type mismatch");
 					}
 				};
-				ValidateFilterExpression(context, *optional_child, optional_check_ref, visited_nodes, depth + 1);
+				// EvaluateWithConstant unwraps OptionalFilter in place, so optional_child inherits in_select_context.
+				ValidateFilterExpression(context, *optional_child, optional_check_ref, visited_nodes, depth + 1,
+				                         in_select_context);
 			}
 			return;
 		}
@@ -1452,40 +1469,17 @@ void ValidateFilterExpression(ClientContext &context, const Expression &expr,
 			if (children.size() != 1 || !children[0] || func.GetReturnType() != LogicalType::BOOLEAN) {
 				throw SerializationException("snapshot scan dynamic filter has invalid arity or return type");
 			}
-			ValidateFilterExpression(context, *children[0], check_ref, visited_nodes, depth + 1);
+			if (!in_select_context) {
+				throw SerializationException("snapshot scan dynamic filter requires a selection context");
+			}
+			ValidateFilterExpression(context, *children[0], check_ref, visited_nodes, depth + 1,
+			                         /*in_select_context=*/false);
 			const auto *dyn_data = dynamic_cast<const DynamicFilterFunctionData *>(func.BindInfo().get());
 			if (!dyn_data) {
 				throw SerializationException("snapshot scan dynamic filter metadata is invalid");
 			}
 			if (dyn_data->filter_data) {
-				ExpressionType comparison_type;
-				Value constant;
-				{
-					annotated_shared_lock<annotated_shared_mutex> guard(dyn_data->filter_data->lock);
-					comparison_type = dyn_data->filter_data->comparison_type;
-					constant = dyn_data->filter_data->constant;
-				}
-				switch (comparison_type) {
-				case ExpressionType::COMPARE_EQUAL:
-				case ExpressionType::COMPARE_NOTEQUAL:
-				case ExpressionType::COMPARE_GREATERTHAN:
-				case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
-				case ExpressionType::COMPARE_LESSTHAN:
-				case ExpressionType::COMPARE_LESSTHANOREQUALTO:
-					break;
-				default:
-					throw SerializationException("snapshot scan dynamic filter has unsupported comparison type");
-				}
-				ValidateSnapshotValue(constant, depth + 1);
-				const auto &input_type = children[0]->GetReturnType();
-				// TopN initializes VARCHAR dynamic filters with an uncollated Value(""), while the sort-key input
-				// may carry a VARCHAR collation until TopN publishes a boundary value of the exact input type.
-				const bool type_matches =
-				    constant.type() == input_type ||
-				    (constant.type().id() == LogicalTypeId::VARCHAR && input_type.id() == LogicalTypeId::VARCHAR);
-				if (!type_matches) {
-					throw SerializationException("snapshot scan dynamic filter constant type mismatch");
-				}
+				ValidateDynamicFilterData(*dyn_data->filter_data, children[0]->GetReturnType(), depth + 1);
 			}
 			return;
 		}
@@ -1494,7 +1488,11 @@ void ValidateFilterExpression(ClientContext &context, const Expression &expr,
 			if (children.size() != 1 || !children[0] || func.GetReturnType() != LogicalType::BOOLEAN) {
 				throw SerializationException("snapshot scan runtime filter has invalid arity or return type");
 			}
-			ValidateFilterExpression(context, *children[0], check_ref, visited_nodes, depth + 1);
+			if (!in_select_context) {
+				throw SerializationException("snapshot scan runtime filter requires a selection context");
+			}
+			ValidateFilterExpression(context, *children[0], check_ref, visited_nodes, depth + 1,
+			                         /*in_select_context=*/false);
 			if (func_name == BloomFilterScalarFun::NAME) {
 				const auto *bf_data = dynamic_cast<const BloomFilterFunctionData *>(func.BindInfo().get());
 				if (!bf_data || bf_data->n_vectors_to_check >= SELECTIVITY_VECTOR_PAUSE) {
@@ -1518,7 +1516,8 @@ void ValidateFilterExpression(ClientContext &context, const Expression &expr,
 			if (!child) {
 				throw SerializationException("snapshot scan filter contains a null child expression");
 			}
-			ValidateFilterExpression(context, *child, check_ref, visited_nodes, depth + 1);
+			ValidateFilterExpression(context, *child, check_ref, visited_nodes, depth + 1,
+			                         /*in_select_context=*/false);
 		}
 		return;
 	}
@@ -1528,9 +1527,10 @@ void ValidateFilterExpression(ClientContext &context, const Expression &expr,
 }
 
 void ValidateFilterExpression(ClientContext &context, const Expression &expr,
-                              const std::function<void(const BoundReferenceExpression &)> &check_ref) {
+                              const std::function<void(const BoundReferenceExpression &)> &check_ref,
+                              bool in_select_context) {
 	idx_t visited_nodes = 0;
-	ValidateFilterExpression(context, expr, check_ref, visited_nodes, 0);
+	ValidateFilterExpression(context, expr, check_ref, visited_nodes, 0, in_select_context);
 }
 
 void ValidateLocalColumnIndexes(ClientContext &context, const BaseFileReader &reader,
@@ -1549,16 +1549,19 @@ void ValidateLocalColumnIndexes(ClientContext &context, const BaseFileReader &re
 		if (!gid.IsPushdownExtract() || !gid.GetChildIndexes()[0].HasPrimaryIndex() || !expressions[i]) {
 			continue;
 		}
-		ValidateFilterExpression(context, *expressions[i], [&](const BoundReferenceExpression &ref) {
-			if (ref.Index() >= reader.column_indexes.size()) {
-				throw SerializationException("snapshot scan expression reference is out of bounds");
-			}
-			const auto &local_id = reader.column_indexes[ref.Index()];
-			if (local_id.IsPushdownExtract() &&
-			    local_columns[local_id.GetPrimaryIndex()].type.id() != LogicalTypeId::STRUCT) {
-				throw SerializationException("snapshot scan STRUCT PUSHDOWN_EXTRACT requires a STRUCT file column");
-			}
-		});
+		ValidateFilterExpression(
+		    context, *expressions[i],
+		    [&](const BoundReferenceExpression &ref) {
+			    if (ref.Index() >= reader.column_indexes.size()) {
+				    throw SerializationException("snapshot scan expression reference is out of bounds");
+			    }
+			    const auto &local_id = reader.column_indexes[ref.Index()];
+			    if (local_id.IsPushdownExtract() &&
+			        local_columns[local_id.GetPrimaryIndex()].type.id() != LogicalTypeId::STRUCT) {
+				    throw SerializationException("snapshot scan STRUCT PUSHDOWN_EXTRACT requires a STRUCT file column");
+			    }
+		    },
+		    /*in_select_context=*/false);
 	}
 }
 
@@ -1571,12 +1574,15 @@ void ValidateSingleColumnTableFilter(ClientContext &context, const TableFilter &
 	if (!expr_filter.expr || expr_filter.expr->GetReturnType() != LogicalType::BOOLEAN) {
 		throw SerializationException("snapshot scan table filter expression must return BOOLEAN");
 	}
-	ValidateFilterExpression(context, *expr_filter.expr, [&](const BoundReferenceExpression &ref) {
-		ValidateSnapshotType(ref.GetReturnType());
-		if (ref.Index() != 0 || ref.GetReturnType() != expected_type) {
-			throw SerializationException("snapshot scan table filter column reference type or index mismatch");
-		}
-	});
+	ValidateFilterExpression(
+	    context, *expr_filter.expr,
+	    [&](const BoundReferenceExpression &ref) {
+		    ValidateSnapshotType(ref.GetReturnType());
+		    if (ref.Index() != 0 || ref.GetReturnType() != expected_type) {
+			    throw SerializationException("snapshot scan table filter column reference type or index mismatch");
+		    }
+	    },
+	    /*in_select_context=*/true);
 }
 
 // Applies frozen positional deletes to a single file. Read-only after construction so row groups can scan in parallel.
@@ -2230,6 +2236,54 @@ void EnsureSchemaCoversColumn(FrozenSnapshotScan &frozen, idx_t col_idx) {
 
 } // namespace
 
+bool IsSupportedDynamicFilterComparison(ExpressionType type) {
+	switch (type) {
+	case ExpressionType::COMPARE_EQUAL:
+	case ExpressionType::COMPARE_NOTEQUAL:
+	case ExpressionType::COMPARE_GREATERTHAN:
+	case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+	case ExpressionType::COMPARE_LESSTHAN:
+	case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+		return true;
+	default:
+		return false;
+	}
+}
+
+bool IsCompatibleDynamicFilterConstantType(const LogicalType &const_type, const LogicalType &value_type,
+                                           bool initialized) {
+	if (const_type == value_type) {
+		return true;
+	}
+	if (initialized) {
+		return false;
+	}
+	if (const_type == LogicalType::INTEGER && value_type.id() == LogicalTypeId::SQLNULL) {
+		return true;
+	}
+	return value_type.HasAlias() && !const_type.HasAlias() && const_type == value_type.WithAlias(string());
+}
+
+void ValidateDynamicFilterData(const DynamicFilterData &filter_data, const LogicalType &value_type, idx_t depth) {
+	ExpressionType comparison_type;
+	Value constant;
+	bool initialized = false;
+	{
+		annotated_shared_lock<annotated_shared_mutex> guard(filter_data.lock);
+		comparison_type = filter_data.comparison_type;
+		constant = filter_data.constant;
+		initialized = filter_data.initialized.load();
+	}
+	if (!IsSupportedDynamicFilterComparison(comparison_type)) {
+		throw SerializationException("dynamic filter has unsupported comparison type");
+	}
+	ValidateSnapshotValue(constant, depth);
+	if ((initialized && constant.IsNull()) ||
+	    !IsCompatibleDynamicFilterConstantType(constant.type(), value_type, initialized)) {
+		throw SerializationException("dynamic filter constant type mismatch");
+	}
+}
+
 void RegisterSnapshotScan(ExtensionLoader &loader) {
 	auto parquet_entry = loader.TryGetTableFunction("parquet_scan");
 	if (!parquet_entry) {
@@ -2318,12 +2372,16 @@ void ValidateDecodedSnapshotScan(ClientContext &context, const PhysicalTableScan
 				}
 				expected_types.push_back(ExpectedConstantType(*bind_data, scan.column_ids[col_pos.GetIndex()]));
 			}
-			ValidateFilterExpression(context, *expr_filter.expr, [&](const BoundReferenceExpression &ref) {
-				ValidateSnapshotType(ref.GetReturnType());
-				if (ref.Index() >= expected_types.size() || ref.GetReturnType() != expected_types[ref.Index()]) {
-					throw SerializationException("snapshot scan multi-column filter reference type or index mismatch");
-				}
-			});
+			ValidateFilterExpression(
+			    context, *expr_filter.expr,
+			    [&](const BoundReferenceExpression &ref) {
+				    ValidateSnapshotType(ref.GetReturnType());
+				    if (ref.Index() >= expected_types.size() || ref.GetReturnType() != expected_types[ref.Index()]) {
+					    throw SerializationException(
+					        "snapshot scan multi-column filter reference type or index mismatch");
+				    }
+			    },
+			    /*in_select_context=*/true);
 		}
 	}
 }

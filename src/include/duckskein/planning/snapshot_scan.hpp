@@ -1,5 +1,6 @@
 #pragma once
 
+#include "duckdb/common/enums/expression_type.hpp"
 #include "duckdb/common/multi_file/multi_file_data.hpp"
 #include "duckdb/common/multi_file/multi_file_list.hpp"
 #include "duckdb/common/multi_file/multi_file_options.hpp"
@@ -15,6 +16,7 @@ class ClientContext;
 class DatabaseInstance;
 class ExtensionLoader;
 class PhysicalTableScan;
+struct DynamicFilterData;
 
 namespace duckskein {
 
@@ -61,6 +63,19 @@ bool EnsureSnapshotScanRegistered(DatabaseInstance &db);
 // Validates a decoded PhysicalTableScan when it references `duckskein_snapshot_scan` (column_ids and projection_ids
 // bounds against the deserialized MultiFileBindData). Throws SerializationException on invalid plans.
 void ValidateDecodedSnapshotScan(ClientContext &context, const PhysicalTableScan &scan);
+
+// Returns true iff `type` is one of the six comparison operators supported by DynamicFilterData.
+bool IsSupportedDynamicFilterComparison(ExpressionType type);
+
+// Returns true iff a DynamicFilterData constant of type `const_type` is compatible with a sort-key or scan
+// expression of type `value_type`. Before initialization, TopN seeds SQLNULL filters with INTEGER and aliased
+// types (including JSON) with the unaliased base type; once initialized, exact LogicalType equality is required.
+bool IsCompatibleDynamicFilterConstantType(const LogicalType &const_type, const LogicalType &value_type,
+                                           bool initialized);
+
+// Validates a DynamicFilterData's comparison operator, constant type/value, and compatibility with `value_type`.
+// Throws SerializationException on invalid or mismatched filter state.
+void ValidateDynamicFilterData(const DynamicFilterData &filter_data, const LogicalType &value_type, idx_t depth = 0);
 
 // Attempts to flatten a custom MultiFileReader scan (e.g. DuckLake, Iceberg, Delta) into a stateless Parquet snapshot.
 // Returns false and populates `obstacle` if the scan requires catalog-dependent transforms or non-Parquet readers.
