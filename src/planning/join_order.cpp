@@ -507,7 +507,7 @@ private:
 				info.on_coordinator = !ReadsFiles(op);
 				if (!info.on_coordinator) {
 					const auto &get = op.Cast<LogicalGet>();
-					EstimateRowsByFileSize(get);
+					EstimateRowsByFileSize(context, get);
 					info.partition_keys =
 					    FindBalancedLogicalPartitions(context, get, NumericCast<uint32_t>(worker_count));
 					if (!info.partition_keys.empty()) {

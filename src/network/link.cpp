@@ -16,7 +16,7 @@ Link::~Link() {
 	}
 }
 
-void Link::Send(MessageType type, shared_ptr<const MemoryStream> payload) {
+uint64_t Link::Send(MessageType type, shared_ptr<const MemoryStream> payload) {
 	if (payload && payload->GetPosition() > TcpStream::MAX_FRAME_PAYLOAD_BYTES) {
 		// An error of the connection would look like a lost node.
 		ThrowDuckSkeinError(
@@ -25,14 +25,17 @@ void Link::Send(MessageType type, shared_ptr<const MemoryStream> payload) {
 		                       StringUtil::BytesToHumanReadableString(payload->GetPosition()),
 		                       StringUtil::BytesToHumanReadableString(TcpStream::MAX_FRAME_PAYLOAD_BYTES)));
 	}
+	uint64_t seq = 0;
 	{
 		std::lock_guard<std::mutex> guard(lock);
 		if (closed) {
-			return;
+			return 0;
 		}
-		outbox.push_back({type, std::move(payload)});
+		seq = ++next_seq;
+		outbox.push_back({type, std::move(payload), seq});
 	}
 	changed.notify_all();
+	return seq;
 }
 
 void Link::Run(unique_ptr<TcpStream> connection, const handler_t &handler) {
@@ -83,7 +86,7 @@ void Link::Write() {
 		if (closed) {
 			return;
 		}
-		OutgoingMessage message {MessageType::HEARTBEAT, nullptr};
+		OutgoingMessage message {MessageType::HEARTBEAT, nullptr, 0};
 		if (!outbox.empty()) {
 			message = std::move(outbox.front());
 			outbox.pop_front();
@@ -99,11 +102,16 @@ void Link::Write() {
 			if (!closed) {
 				write_error = std::current_exception();
 			}
+			writing = false;
+			changed.notify_all();
 			guard.unlock();
 			Close();
 			return;
 		}
 		guard.lock();
+		if (message.seq != 0) {
+			written_seq = message.seq;
+		}
 		writing = false;
 		changed.notify_all();
 	}
@@ -122,6 +130,17 @@ void Link::Close() {
 	if (stream) {
 		stream->Close();
 	}
+}
+
+void Link::CloseAndWait() {
+	Close();
+	std::unique_lock<std::mutex> guard(lock);
+	changed.wait(guard, [this]() { return !writing; });
+}
+
+bool Link::HasWritten(uint64_t seq) const {
+	std::lock_guard<std::mutex> guard(lock);
+	return seq != 0 && written_seq >= seq;
 }
 
 } // namespace duckskein

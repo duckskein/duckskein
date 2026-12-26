@@ -1,7 +1,9 @@
 #pragma once
 
 #include "duckdb/common/enums/copy_overwrite_mode.hpp"
+#include "duckdb/common/identifier.hpp"
 #include "duckdb/execution/physical_operator.hpp"
+#include "duckdb/function/copy_function.hpp"
 
 namespace duckdb {
 class FileSystem;
@@ -18,15 +20,15 @@ bool CanSplitCopy(const PhysicalCopyToFile &copy);
 // be deleted stays.
 void DeleteCopiedFiles(FileSystem &fs, const vector<string> &files, const string &new_directory);
 
-// Stands on the Coordinator above a COPY that the Workers run. Prepares the directory before they start, and adds up
-// the rows and files that they report.
+// Stands on the Coordinator above a COPY that the Workers run. Prepares the directory before they start, gathers the
+// rows/files/statistics that they report, and coordinates commit/cleanup with the enclosing statement and transaction.
 class DistributedCopy : public PhysicalOperator {
 public:
 	static constexpr const PhysicalOperatorType TYPE = PhysicalOperatorType::EXTENSION;
-	// What each Worker reports: the number of rows, and the files
+	// What each Worker reports for count/file-list COPY modes: the number of rows, and the files.
 	static vector<LogicalType> ReportTypes();
 
-	DistributedCopy(PhysicalPlan &plan, const PhysicalCopyToFile &copy);
+	DistributedCopy(PhysicalPlan &plan, const PhysicalCopyToFile &copy, string file_tag = string());
 
 	string GetName() const override {
 		return "DISTRIBUTED_COPY_TO_FILE";
@@ -44,12 +46,17 @@ public:
 	bool IsSource() const override {
 		return true;
 	}
+	unique_ptr<GlobalSourceState> GetGlobalSourceState(ClientContext &context) const override;
 	SourceResultType GetDataInternal(ExecutionContext &context, DataChunk &chunk,
 	                                 OperatorSourceInput &input) const override;
 
 private:
 	const string directory;
 	const CopyOverwriteMode overwrite_mode;
+	const CopyFunctionReturnType return_type;
+	const vector<Identifier> query_names;
+	const vector<LogicalType> query_types;
+	const string file_tag;
 };
 
 } // namespace duckskein

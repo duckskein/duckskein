@@ -1,6 +1,7 @@
 #include "duckskein/execution/worker_query.hpp"
 
 #include "duckdb/common/multi_file/multi_file_function.hpp"
+#include "duckdb/common/path.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
 #include "duckdb/execution/operator/helper/physical_result_collector.hpp"
 #include "duckdb/execution/operator/persistent/physical_copy_to_file.hpp"
@@ -190,12 +191,27 @@ void SendInOrder(ClientContext &context, unique_ptr<QueryResult> result, const v
 	output.Finish();
 }
 
+bool IsRemotePath(const string &path) {
+	return FileSystem::IsRemoteFile(path) || !Path::FromString(path).IsLocal();
+}
+
+unique_ptr<QuerySecretSession> MaybeCreateWorkerSpoolSession(DatabaseInstance &db, const TransportSettings &settings,
+                                                             const StartQueryMessage &message) {
+	if (message.spool_directory.empty() || !IsRemotePath(message.spool_directory) ||
+	    message.serialized_secrets.empty()) {
+		return nullptr;
+	}
+	return make_uniq<QuerySecretSession>(db, settings, message.serialized_secrets);
+}
+
 } // namespace
 
 WorkerQuery::WorkerQuery(DatabaseInstance &db_p, const TransportSettings &settings_p, StartQueryMessage message_p)
     : db(db_p), settings(settings_p), message(std::move(message_p)),
+      spool_session(MaybeCreateWorkerSpoolSession(db, settings, message)),
       exchanges(db, message.position, message.workers.size() + 1, message.exchanges, message.exchange_credit_bytes,
-                message.spool_directory) {
+                message.spool_directory,
+                spool_session ? optional_ptr<FileSystem>(spool_session->GetFileSystem()) : nullptr) {
 }
 
 void WorkerQuery::ServeCoordinator(unique_ptr<TcpStream> connection) {
@@ -228,9 +244,23 @@ void WorkerQuery::ServeCoordinator(unique_ptr<TcpStream> connection) {
 			link.Flush();
 		}
 	}
+	if (!received_stop_query) {
+		// Close the Coordinator link and wait for any in-flight write to settle before Stop(), so racing
+		// ExchangeOutput::Finish() calls cannot enqueue EXCHANGE_END onto a dead link and written_seq is final.
+		link.CloseAndWait();
+	}
 	Stop();
-	// If the connection has broken, the statement may have succeeded, but not without the report of this Worker.
-	if (copy_report && copy_report->RowsSent()[0] == 0) {
+	// If the connection broke without STOP_QUERY, the statement may have succeeded only if every COPY report finished
+	// and its EXCHANGE_END frame was written to the Coordinator link.
+	bool incomplete_copy = false;
+	if (!received_stop_query) {
+		std::lock_guard<std::mutex> guard(lock);
+		incomplete_copy = !copy_reports.empty() && std::any_of(copy_reports.begin(), copy_reports.end(),
+		                                                       [&](const shared_ptr<ExchangeOutput> &report) {
+			                                                       return !report->HasWrittenEndTo(link);
+		                                                       });
+	}
+	if (incomplete_copy) {
 		DiscardFiles();
 	}
 }
@@ -385,8 +415,10 @@ void WorkerQuery::HandleCoordinatorMessage(MessageType type, AllocatedData paylo
 		break;
 	}
 	case MessageType::STOP_QUERY: {
+		const auto stop = DecodeMessage<StopQueryMessage>(payload);
+		received_stop_query = true;
 		Stop();
-		if (DecodeMessage<StopQueryMessage>(payload).discard_files) {
+		if (stop.discard_files) {
 			DiscardFiles();
 		}
 		exchanges.GetLink(Coordinator()).Send(MessageType::QUERY_STOPPED);
@@ -488,8 +520,26 @@ void WorkerQuery::Stop() {
 }
 
 void WorkerQuery::DiscardFiles() {
-	DeleteCopiedFiles(FileSystem::GetFileSystem(db), written_files, message.new_directory);
-	written_files.clear();
+	vector<string> files;
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		files = std::move(written_files);
+		written_files.clear();
+	}
+	if (files.empty()) {
+		return;
+	}
+	const bool has_remote =
+	    std::any_of(files.begin(), files.end(), [](const string &path) { return IsRemotePath(path); });
+	if (has_remote && !message.serialized_secrets.empty()) {
+		try {
+			QuerySecretSession secret_session(db, settings, message.serialized_secrets);
+			DeleteCopiedFiles(secret_session.GetFileSystem(), files, message.new_directory);
+		} catch (const std::exception &) {
+		}
+		return;
+	}
+	DeleteCopiedFiles(FileSystem::GetFileSystem(db), files, message.new_directory);
 }
 
 void WorkerQuery::RunStage(const StageTask &task) {
@@ -706,6 +756,7 @@ void WorkerQuery::ExecuteStage(ClientContext &context, const StageTask &task) {
 PhysicalOperator &WorkerQuery::RestorePlan(ClientContext &context, const StageTask &task, PhysicalPlan &plan) {
 	// before functions such as now() are bound again
 	MetaTransaction::Get(context).start_timestamp = message.transaction_start;
+	InstallQuerySecrets(context, settings, message.serialized_secrets);
 	optional_ptr<PhysicalOperator> root;
 	try {
 		root = DecodePlan(context, task.plan, plan);
@@ -743,7 +794,11 @@ PhysicalOperator &WorkerQuery::RestorePlan(ClientContext &context, const StageTa
 		}
 	}
 	if (root->type == PhysicalOperatorType::COPY_TO_FILE) {
-		copy_report = exchanges.GetOutput(task.stage);
+		auto report = exchanges.GetOutput(task.stage);
+		{
+			std::lock_guard<std::mutex> guard(lock);
+			copy_reports.push_back(std::move(report));
+		}
 		CopyListener::Attach(context, root->Cast<PhysicalCopyToFile>(), [this](const string &path) {
 			{
 				std::lock_guard<std::mutex> guard(lock);

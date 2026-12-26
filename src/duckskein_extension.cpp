@@ -8,6 +8,7 @@
 #include "duckskein/common/settings.hpp"
 #include "duckskein/exchange/exchange_source.hpp"
 #include "duckskein/interface/sql_functions.hpp"
+#include "duckskein/planning/snapshot_scan.hpp"
 #include "duckskein/planning/statement_placement.hpp"
 
 namespace duckdb {
@@ -17,6 +18,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	duckskein::RegisterSettings(DBConfig::GetConfig(loader.GetDatabaseInstance()));
 	duckskein::RegisterSqlFunctions(loader);
 	duckskein::RegisterExchangeSource(loader);
+	duckskein::RegisterSnapshotScan(loader);
 	duckskein::RegisterStatementPlacement(loader);
 }
 

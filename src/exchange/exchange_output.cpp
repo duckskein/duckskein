@@ -55,11 +55,12 @@ bool ExchangeOutput::Reserve(ConsumerState &consumer, idx_t bytes) {
 	return true;
 }
 
-void ExchangeOutput::SendMessages(ConsumerState &consumer, const vector<shared_ptr<const MemoryStream>> &messages) {
+bool ExchangeOutput::SendMessages(ConsumerState &consumer, const vector<shared_ptr<const MemoryStream>> &messages) {
+	bool accepted = false;
 	for (const auto &message : messages) {
 		const auto bytes = message->GetPosition();
 		if (!Reserve(consumer, bytes)) {
-			return;
+			return false;
 		}
 		if (consumer.target.spool) {
 			consumer.target.spool->Append(*message);
@@ -67,27 +68,35 @@ void ExchangeOutput::SendMessages(ConsumerState &consumer, const vector<shared_p
 			consumer.target.link->Send(MessageType::EXCHANGE_ROWS, message);
 		}
 		bytes_sent += bytes;
+		accepted = true;
 	}
+	return accepted;
 }
 
-void ExchangeOutput::PushLocally(ConsumerState &consumer, unique_ptr<DataChunk> chunk) {
+bool ExchangeOutput::PushLocally(ConsumerState &consumer, unique_ptr<DataChunk> chunk) {
 	ExchangeRows rows;
 	rows.count = chunk->size();
 	rows.bytes = chunk->GetAllocationSize();
 	rows.chunk = std::move(chunk);
-	if (Reserve(consumer, rows.bytes)) {
-		consumer.target.input->Push(consumer.target.producer, std::move(rows));
+	if (!Reserve(consumer, rows.bytes)) {
+		return false;
 	}
+	consumer.target.input->Push(consumer.target.producer, std::move(rows));
+	return true;
 }
 
 void ExchangeOutput::Send(idx_t consumer_idx, unique_ptr<DataChunk> &chunk) {
+	const auto count = chunk->size();
 	auto &consumer = consumers[consumer_idx];
-	rows_sent[consumer_idx] += chunk->size();
 	if (consumer.target.input) {
-		PushLocally(consumer, std::move(chunk));
+		if (PushLocally(consumer, std::move(chunk))) {
+			rows_sent[consumer_idx] += count;
+		}
 		return;
 	}
-	SendMessages(consumer, ChunkCodec::Encode(exchange, *chunk, consumer.target.spool != nullptr, allocator));
+	if (SendMessages(consumer, ChunkCodec::Encode(exchange, *chunk, consumer.target.spool != nullptr, allocator))) {
+		rows_sent[consumer_idx] += count;
+	}
 	chunk->Reset();
 }
 
@@ -96,7 +105,8 @@ void ExchangeOutput::SendToAll(unique_ptr<DataChunk> &chunk) {
 		chunk->Reset();
 		return;
 	}
-	rows_sent[0] += chunk->size();
+	const auto count = chunk->size();
+	bool any_accepted = false;
 	const bool any_remote = std::any_of(consumers.begin(), consumers.end(),
 	                                    [](const ConsumerState &consumer) { return !consumer.target.input; });
 	if (any_remote) {
@@ -104,15 +114,21 @@ void ExchangeOutput::SendToAll(unique_ptr<DataChunk> &chunk) {
 		const auto messages = ChunkCodec::Encode(exchange, *chunk, to_files, allocator);
 		for (auto &consumer : consumers) {
 			if (!consumer.target.input) {
-				SendMessages(consumer, messages);
+				any_accepted |= SendMessages(consumer, messages);
 			}
 		}
 	}
 	for (auto &consumer : consumers) {
 		if (consumer.target.input) {
-			PushLocally(consumer, std::move(chunk));
+			any_accepted |= PushLocally(consumer, std::move(chunk));
+			if (any_accepted) {
+				rows_sent[0] += count;
+			}
 			return;
 		}
+	}
+	if (any_accepted) {
+		rows_sent[0] += count;
 	}
 	chunk->Reset();
 }
@@ -127,6 +143,8 @@ void ExchangeOutput::Finish() {
 	}
 	auto end = make_shared_ptr<MemoryStream>();
 	end->Write(exchange);
+	bool delivered = true;
+	vector<pair<shared_ptr<Link>, uint64_t>> sent_seqs;
 	for (auto &consumer : consumers) {
 		auto &target = consumer.target;
 		if (target.input) {
@@ -134,9 +152,32 @@ void ExchangeOutput::Finish() {
 		} else if (target.spool) {
 			target.spool->Finish();
 		} else {
-			target.link->Send(MessageType::EXCHANGE_END, end);
+			const auto seq = target.link->Send(MessageType::EXCHANGE_END, end);
+			if (seq == 0) {
+				delivered = false;
+			} else {
+				sent_seqs.emplace_back(target.link, seq);
+			}
 		}
 	}
+	std::lock_guard<std::mutex> guard(lock);
+	if (delivered && !cancelled) {
+		remote_end_seqs = std::move(sent_seqs);
+		finished.store(true);
+	}
+}
+
+bool ExchangeOutput::HasWrittenEndTo(const Link &target) const {
+	std::lock_guard<std::mutex> guard(lock);
+	if (!finished.load()) {
+		return false;
+	}
+	for (const auto &entry : remote_end_seqs) {
+		if (entry.first.get() == &target && !target.HasWritten(entry.second)) {
+			return false;
+		}
+	}
+	return true;
 }
 
 void ExchangeOutput::WakeProducers(std::unique_lock<std::mutex> &guard) {

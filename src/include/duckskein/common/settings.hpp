@@ -39,6 +39,10 @@ struct TransportSettings {
 	string tls_ca_path;
 	bool insecure_plaintext = false;
 
+	bool HasTls() const {
+		return !tls_cert_path.empty() && !tls_key_path.empty() && !tls_ca_path.empty();
+	}
+
 	// Fails if the database may not use the network.
 	static TransportSettings Read(const DatabaseInstance &db);
 };

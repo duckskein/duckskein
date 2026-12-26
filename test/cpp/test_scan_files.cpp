@@ -297,7 +297,7 @@ idx_t EstimateRowsPerFile(ScanFixture &fixture, const string &files) {
 			op = *op.get().children[0];
 		}
 		auto &get = op.get().Cast<LogicalGet>();
-		EstimateRowsByFileSize(get);
+		EstimateRowsByFileSize(*fixture.con.context, get);
 		const auto &scan = get.bind_data->Cast<MultiFileBindData>();
 		rows = scan.bind_data->Cast<TableFunctionMultiFileData>().cardinality.GetIndex();
 	});
@@ -335,5 +335,43 @@ TEST_CASE("An empty first file does not make a scan look empty (DSK-OPT-004)", "
 	const auto estimate = EstimateRowsPerFile(fixture, "['0.parquet', '1000000.parquet']");
 	REQUIRE(estimate > 500000 / 4);
 	REQUIRE(estimate < 500000 * 4);
-	REQUIRE(EstimateRowsPerFile(fixture, "'0.parquet'") < 1000);
+	// A single empty Parquet file must preserve its exact cardinality of 0 rather than estimating from footer bytes.
+	REQUIRE(EstimateRowsPerFile(fixture, "'0.parquet'") == 0);
+}
+
+TEST_CASE(
+    "Multi-file size estimate handles wide first file and small other files without rounding to zero (DSK-OPT-004)",
+    "[duckskein][provider]") {
+	ScanFixture fixture;
+	// File 0 has 1 very wide row (~100KB); files 1 and 2 are small (1 narrow row each, ~600B).
+	// Previously `bytes / row_bytes / 3` (~0.34) rounded down to 0.
+	REQUIRE_FALSE(
+	    fixture.con.Query("COPY (SELECT repeat('x', 100000) AS s) TO 'wide0.parquet' (COMPRESSION uncompressed)")
+	        ->HasError());
+	REQUIRE_FALSE(
+	    fixture.con.Query("COPY (SELECT 'a' AS s) TO 'small1.parquet' (COMPRESSION uncompressed)")->HasError());
+	REQUIRE_FALSE(
+	    fixture.con.Query("COPY (SELECT 'b' AS s) TO 'small2.parquet' (COMPRESSION uncompressed)")->HasError());
+	const auto estimate = EstimateRowsPerFile(fixture, "['wide0.parquet', 'small1.parquet', 'small2.parquet']");
+	REQUIRE(estimate >= 1);
+
+	// Empty initial file with empty types (zero row_bytes) must leave cardinality untouched without UB.
+	REQUIRE_FALSE(fixture.con.Query("COPY (SELECT 1::INT AS a WHERE false) TO 'empty_guard.parquet'")->HasError());
+	fixture.con.context->RunFunctionInTransaction([&]() {
+		Parser parser(*fixture.con.context);
+		parser.ParseQuery("FROM read_parquet(['empty_guard.parquet', 'small1.parquet'])");
+		Planner planner(*fixture.con.context);
+		planner.CreatePlan(std::move(parser.statements[0]));
+		auto *op = planner.plan.get();
+		while (op->type != LogicalOperatorType::LOGICAL_GET) {
+			op = op->children[0].get();
+		}
+		auto &get = op->Cast<LogicalGet>();
+		auto &bind_data = get.bind_data->Cast<MultiFileBindData>();
+		bind_data.types.clear();
+		auto &tf_data = bind_data.bind_data->Cast<TableFunctionMultiFileData>();
+		tf_data.cardinality = 77;
+		EstimateRowsByFileSize(*fixture.con.context, get);
+		REQUIRE(tf_data.cardinality == 77);
+	});
 }

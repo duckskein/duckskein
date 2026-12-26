@@ -63,6 +63,12 @@ public:
 	idx_t BytesSent() const {
 		return bytes_sent;
 	}
+	// True only after Finish() delivered EXCHANGE_END without the output being cancelled.
+	bool HasFinished() const {
+		return finished.load();
+	}
+	// True only after Finish() delivered EXCHANGE_END and every EXCHANGE_END sent to `target` has been written.
+	bool HasWrittenEndTo(const Link &target) const;
 
 private:
 	struct ConsumerState {
@@ -73,8 +79,8 @@ private:
 
 	// Counts the bytes as under way. Returns false if the consumer needs no more rows.
 	bool Reserve(ConsumerState &consumer, idx_t bytes);
-	void SendMessages(ConsumerState &consumer, const vector<shared_ptr<const MemoryStream>> &messages);
-	void PushLocally(ConsumerState &consumer, unique_ptr<DataChunk> chunk);
+	bool SendMessages(ConsumerState &consumer, const vector<shared_ptr<const MemoryStream>> &messages);
+	bool PushLocally(ConsumerState &consumer, unique_ptr<DataChunk> chunk);
 	bool HasRoom() const;
 	void WakeProducers(std::unique_lock<std::mutex> &guard);
 
@@ -82,13 +88,15 @@ private:
 	const idx_t window_bytes;
 	Allocator &allocator;
 
-	std::mutex lock;
+	mutable std::mutex lock;
 	vector<ConsumerState> consumers;
 	vector<InterruptState> blocked_producers;
+	vector<pair<shared_ptr<Link>, uint64_t>> remote_end_seqs;
 	bool cancelled = false;
 
 	vector<std::atomic<idx_t>> rows_sent;
 	std::atomic<idx_t> bytes_sent {0};
+	std::atomic<bool> finished {false};
 };
 
 } // namespace duckskein

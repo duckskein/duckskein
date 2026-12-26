@@ -8,6 +8,7 @@
 #include "duckskein/planning/plan_changes.hpp"
 #include "duckskein/planning/plan_operators.hpp"
 #include "duckskein/planning/scan_files.hpp"
+#include "duckskein/planning/snapshot_scan.hpp"
 
 namespace duckdb {
 struct BoundOrderByNode;
@@ -193,6 +194,8 @@ private:
 	void MarkSecureStages(const PhysicalOperator &op, bool in_secure_view, vector<uint8_t> &visited_mask);
 	// Replaces the child of an operator with the root of the fragment that was made from it.
 	void Attach(reference<PhysicalOperator> &child, const Fragment &fragment);
+	// Records a remote file path or explicit named secret so CoordinatorQuery can forward matching secrets over TLS.
+	void RecordSecretTarget(const OpenFileInfo &file);
 
 	ClientContext &context;
 	PhysicalPlan &physical_plan;
@@ -208,6 +211,8 @@ private:
 	unordered_map<TableIndex, MaterializedCTEInfo> materialized_ctes;
 	// The files that each Worker scans; one list if they all scan the same.
 	reference_map_t<const PhysicalOperator, vector<shared_ptr<MultiFileList>>> scan_files;
+	// Custom lakehouse scans frozen into stateless Parquet snapshots on the Coordinator.
+	reference_map_t<const PhysicalOperator, FrozenSnapshotScan> frozen_scans;
 	bool reads_local_files = false;
 	// True while placing UNION branches strictly before the first FIXED_ORDER branch so their INSERTION_ORDER is not
 	// downgraded to NO_ORDER under preserve_insertion_order = false.

@@ -148,30 +148,13 @@ bool AnyExpressionOf(const PhysicalOperator &op, const ExpressionPredicate &matc
 
 // Returns what an expression needs that only the Coordinator has, or an empty string.
 string FindLocalState(const Expression &expression) {
-	static const case_insensitive_set_t SESSION_FUNCTIONS = {"nextval",
-	                                                         "currval",
-	                                                         "setval",
-	                                                         "setseed",
-	                                                         "getvariable",
-	                                                         "current_setting",
-	                                                         "current_database",
-	                                                         "current_schema",
-	                                                         "current_schemas",
-	                                                         "in_search_path",
-	                                                         "current_query",
-	                                                         "current_query_id",
-	                                                         "current_connection_id",
-	                                                         "txid_current",
-	                                                         "current_transaction_id",
-	                                                         "getenv",
-	                                                         "write_log"};
 	// The functions that a client registers through the C API carry an object of this process.
 	bool is_registered_here = false;
 	switch (expression.GetExpressionClass()) {
 	case ExpressionClass::BOUND_FUNCTION: {
 		const auto &call = expression.Cast<BoundFunctionExpression>();
 		const auto &function = call.Function();
-		if (SESSION_FUNCTIONS.count(function.GetName().GetIdentifierName())) {
+		if (IsSessionFunction(function.GetName().GetIdentifierName())) {
 			return "a function uses the state of the session";
 		}
 		if (function.HasBindLambdaCallback() && call.BindInfo()) {
@@ -255,7 +238,251 @@ string FindWorkerObstacle(ClientContext &context, const Expression &expression) 
 	return string();
 }
 
+struct EncryptionConfigFound {};
+
+// No-op Serializer base for lightweight structural inspection without allocating output buffers.
+class NullSerializer : public Serializer {
+protected:
+	void OnOptionalPropertyEnd(bool) override {
+	}
+	void OnObjectEnd() override {
+	}
+	void OnListEnd() override {
+	}
+	void OnNullableEnd() override {
+	}
+	void WriteNull() override {
+	}
+	virtual void OnNonNullValue() {
+	}
+	void WriteValue(bool) override {
+		OnNonNullValue();
+	}
+	void WriteValue(uint8_t) override {
+		OnNonNullValue();
+	}
+	void WriteValue(int8_t) override {
+		OnNonNullValue();
+	}
+	void WriteValue(uint16_t) override {
+		OnNonNullValue();
+	}
+	void WriteValue(int16_t) override {
+		OnNonNullValue();
+	}
+	void WriteValue(uint32_t) override {
+		OnNonNullValue();
+	}
+	void WriteValue(int32_t) override {
+		OnNonNullValue();
+	}
+	void WriteValue(uint64_t) override {
+		OnNonNullValue();
+	}
+	void WriteValue(int64_t) override {
+		OnNonNullValue();
+	}
+	void WriteValue(hugeint_t) override {
+		OnNonNullValue();
+	}
+	void WriteValue(uhugeint_t) override {
+		OnNonNullValue();
+	}
+	void WriteValue(float) override {
+		OnNonNullValue();
+	}
+	void WriteValue(double) override {
+		OnNonNullValue();
+	}
+	void WriteValue(const string_t) override {
+		OnNonNullValue();
+	}
+	void WriteValue(const string &) override {
+		OnNonNullValue();
+	}
+	void WriteValue(const char *) override {
+		OnNonNullValue();
+	}
+	void WriteDataPtr(const_data_ptr_t, idx_t) override {
+		OnNonNullValue();
+	}
+};
+
+// Intercepts serialized properties without allocating output buffers to detect non-null encryption_config fields.
+class EncryptionPropertyDetector : public NullSerializer {
+protected:
+	void OnPropertyBegin(const field_id_t, const char *tag) override {
+		watching_property = tag && StringUtil::CIEquals(tag, "encryption_config");
+	}
+	void OnPropertyEnd() override {
+		watching_property = false;
+	}
+	void OnOptionalPropertyBegin(const field_id_t, const char *tag, bool present) override {
+		if (present && tag && StringUtil::CIEquals(tag, "encryption_config")) {
+			throw EncryptionConfigFound();
+		}
+		watching_property = false;
+	}
+	void OnObjectBegin() override {
+		if (watching_property) {
+			throw EncryptionConfigFound();
+		}
+	}
+	void OnListBegin(idx_t) override {
+		if (watching_property) {
+			throw EncryptionConfigFound();
+		}
+	}
+	void OnNullableBegin(bool present) override {
+		if (watching_property && present) {
+			throw EncryptionConfigFound();
+		}
+		watching_property = false;
+	}
+	void WriteNull() override {
+		watching_property = false;
+	}
+	void OnNonNullValue() override {
+		if (watching_property) {
+			throw EncryptionConfigFound();
+		}
+	}
+
+private:
+	bool watching_property = false;
+};
+
+// Extracts encryption, ParquetOptions named parameters, projection expressions, and legacy flags from
+// `ReadSingleParquetFileData` without depending on Parquet internal headers.
+class ParquetBindDataInspector : public NullSerializer {
+public:
+	ParquetBindDataInspector() {
+		options.serialize_enum_as_string = true;
+		options.serialize_default_values = true;
+	}
+
+	SerializedParquetOptions result;
+
+protected:
+	void OnPropertyBegin(const field_id_t field_id, const char *) override {
+		if (depth == 0) {
+			entering_options = field_id == 101;
+			watching_projection_expressions = field_id == 106;
+			watching_variant_legacy = field_id == 107;
+		} else if (in_options && depth == 1) {
+			option_field = field_id;
+		}
+	}
+	void OnPropertyEnd() override {
+		if (depth == 0) {
+			entering_options = false;
+			watching_projection_expressions = false;
+			watching_variant_legacy = false;
+		} else if (in_options && depth == 1) {
+			option_field = 0;
+		}
+	}
+	void OnOptionalPropertyBegin(const field_id_t field_id, const char *tag, bool) override {
+		OnPropertyBegin(field_id, tag);
+	}
+	void OnOptionalPropertyEnd(bool) override {
+		OnPropertyEnd();
+	}
+	void OnObjectBegin() override {
+		depth++;
+		if (depth == 1 && entering_options) {
+			in_options = true;
+			entering_options = false;
+		}
+	}
+	void OnObjectEnd() override {
+		if (depth == 1 && in_options) {
+			in_options = false;
+			option_field = 0;
+		}
+		depth--;
+	}
+	void OnListBegin(idx_t count) override {
+		if (depth == 0 && watching_projection_expressions && count > 0) {
+			result.has_projection_expressions = true;
+		}
+	}
+	void OnNullableBegin(bool present) override {
+		if (in_options && depth == 1 && option_field == 104 && present) {
+			result.has_encryption = true;
+		}
+	}
+	void WriteValue(bool value) override {
+		if (depth == 0 && watching_variant_legacy) {
+			result.variant_legacy_encoding = value;
+		} else if (in_options && depth == 1) {
+			if (option_field == 100) {
+				result.named_parameters[Identifier("binary_as_string")] = Value::BOOLEAN(value);
+			} else if (option_field == 107) {
+				result.named_parameters[Identifier("can_have_nan")] = Value::BOOLEAN(value);
+			}
+		}
+	}
+	void WriteValue(const char *value) override {
+		if (!in_options || depth != 1 || !value) {
+			return;
+		}
+		if (option_field == 108) {
+			result.named_parameters[Identifier("prefetch_strategy")] = Value(string(value));
+		} else if (option_field == 109) {
+			result.named_parameters[Identifier("utf8_validation")] = Value(string(value));
+		} else if (option_field == 110) {
+			result.named_parameters[Identifier("int96_as")] = Value(string(value));
+		}
+	}
+
+private:
+	idx_t depth = 0;
+	bool entering_options = false;
+	bool in_options = false;
+	bool watching_projection_expressions = false;
+	bool watching_variant_legacy = false;
+	field_id_t option_field = 0;
+};
+
 } // namespace
+
+bool IsSessionFunction(const string &name) {
+	static const case_insensitive_set_t SESSION_FUNCTIONS = {"nextval",
+	                                                         "currval",
+	                                                         "setval",
+	                                                         "setseed",
+	                                                         "getvariable",
+	                                                         "current_setting",
+	                                                         "current_database",
+	                                                         "current_schema",
+	                                                         "current_schemas",
+	                                                         "in_search_path",
+	                                                         "current_query",
+	                                                         "current_query_id",
+	                                                         "current_connection_id",
+	                                                         "txid_current",
+	                                                         "current_transaction_id",
+	                                                         "getenv",
+	                                                         "write_log"};
+	return SESSION_FUNCTIONS.count(name) > 0;
+}
+
+bool HasSerializedEncryptionConfig(const std::function<void(Serializer &)> &serialize_fn) {
+	EncryptionPropertyDetector detector;
+	try {
+		serialize_fn(detector);
+	} catch (const EncryptionConfigFound &) {
+		return true;
+	}
+	return false;
+}
+
+SerializedParquetOptions InspectSerializedParquetOptions(const std::function<void(Serializer &)> &serialize_fn) {
+	ParquetBindDataInspector inspector;
+	serialize_fn(inspector);
+	return std::move(inspector.result);
+}
 
 void CollectTableScans(PhysicalOperator &op, vector<reference<PhysicalTableScan>> &scans) {
 	if (op.type == PhysicalOperatorType::TABLE_SCAN) {
@@ -273,6 +500,19 @@ void CollectHashJoins(PhysicalOperator &op, vector<reference<PhysicalHashJoin>> 
 	for (auto &child : op.children) {
 		CollectHashJoins(child.get(), joins);
 	}
+}
+
+string FindExpressionObstacle(ClientContext &context, const Expression &expression) {
+	return FindWorkerObstacle(context, expression);
+}
+
+string FindExpressionObstacle(ClientContext &context, const PhysicalOperator &op) {
+	string obstacle;
+	AnyExpressionOf(op, [&](const Expression &expression) {
+		obstacle = FindWorkerObstacle(context, expression);
+		return !obstacle.empty();
+	});
+	return obstacle;
 }
 
 string FindWorkerObstacle(ClientContext &context, const PhysicalOperator &op) {
@@ -319,12 +559,7 @@ string FindWorkerObstacle(ClientContext &context, const PhysicalOperator &op) {
 	default:
 		return StringUtil::Format("only the Coordinator can run the operator %s", PhysicalOperatorToString(op.type));
 	}
-	string obstacle;
-	AnyExpressionOf(op, [&](const Expression &expression) {
-		obstacle = FindWorkerObstacle(context, expression);
-		return !obstacle.empty();
-	});
-	return obstacle;
+	return FindExpressionObstacle(context, op);
 }
 
 bool IsVolatile(const PhysicalOperator &op) {

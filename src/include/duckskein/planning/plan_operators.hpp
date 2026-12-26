@@ -3,7 +3,11 @@
 #include "duckdb/common/enums/join_type.hpp"
 #include "duckdb/common/optional_idx.hpp"
 #include "duckdb/common/types.hpp"
+#include "duckdb/common/types/value.hpp"
 #include "duckdb/common/vector.hpp"
+#include "duckdb/function/function.hpp"
+
+#include <functional>
 
 namespace duckdb {
 class ClientContext;
@@ -12,6 +16,7 @@ class LogicalOperator;
 class PhysicalHashJoin;
 class PhysicalOperator;
 class PhysicalTableScan;
+class Serializer;
 
 namespace duckskein {
 
@@ -24,6 +29,29 @@ void CollectHashJoins(PhysicalOperator &op, vector<reference<PhysicalHashJoin>> 
 
 // Returns why a Worker cannot run `op`, or an empty string if it can. Does not look at its children.
 string FindWorkerObstacle(ClientContext &context, const PhysicalOperator &op);
+
+// Returns why a Worker cannot evaluate the expressions attached directly to `op`, or an empty string if it can.
+string FindExpressionObstacle(ClientContext &context, const PhysicalOperator &op);
+
+// Returns why a Worker cannot evaluate `expression`, or an empty string if it can.
+string FindExpressionObstacle(ClientContext &context, const Expression &expression);
+
+// Whether a function name depends on Coordinator-local session state and must not execute on Workers.
+bool IsSessionFunction(const string &name);
+
+// Returns true if the given serialization callback emits a non-null `encryption_config` property.
+bool HasSerializedEncryptionConfig(const std::function<void(Serializer &)> &serialize_fn);
+
+// Summary of Parquet reader options extracted from a serialized `ReadSingleParquetFileData` payload.
+struct SerializedParquetOptions {
+	bool has_encryption = false;
+	bool has_projection_expressions = false;
+	bool variant_legacy_encoding = false;
+	named_argument_map_t named_parameters;
+};
+
+// Inspects serialized `ReadSingleParquetFileData` properties without allocating output buffers.
+SerializedParquetOptions InspectSerializedParquetOptions(const std::function<void(Serializer &)> &serialize_fn);
 
 // Whether `op` can give another result when it runs again on the same rows.
 bool IsVolatile(const PhysicalOperator &op);

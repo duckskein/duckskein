@@ -64,6 +64,14 @@ struct Stage {
 	bool in_secure_view = false;
 };
 
+// A remote file path or explicit named secret referenced by a distributed stage, used on the Coordinator to select
+// only the matching cloud storage secrets for TLS-protected forwarding to Workers.
+struct SecretTarget {
+	string path;
+	// Empty unless OpenFileInfo::extended_info explicitly named a secret.
+	string secret_name;
+};
+
 // How a statement runs. The Coordinator runs what is in no stage: the root of the physical plan, which reads the rows
 // of the last stages through exchange sources.
 struct DistributedPlan {
@@ -77,6 +85,9 @@ struct DistributedPlan {
 	// Non-empty when the statement is a distributed COPY whose target directory must be prepared before Workers start.
 	string copy_directory;
 	CopyOverwriteMode copy_overwrite_mode = CopyOverwriteMode::COPY_ERROR_ON_CONFLICT;
+	string copy_file_tag;
+	bool copy_transactional = false;
+	vector<SecretTarget> secret_targets;
 
 	idx_t Coordinator() const {
 		return workers.size();
@@ -95,6 +106,9 @@ struct DistributedPlan {
 string EncodePlan(ClientContext &context, PhysicalOperator &root);
 // Adds the operators to the plan and returns the last one.
 PhysicalOperator &DecodePlan(ClientContext &context, const string &bytes, PhysicalPlan &plan);
+// Appends a trailing slash before any URI query suffix so secrets scoped to a directory prefix (e.g. 's3://b/out/')
+// match remote directory targets written without a trailing slash ('s3://b/out').
+string DirectorySecretProbeUri(const string &uri);
 
 } // namespace duckskein
 } // namespace duckdb

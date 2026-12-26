@@ -243,9 +243,6 @@ TEST_CASE("The Coordinator writes what has to be in one piece (DSK-WRITE-017)", 
 		Run(fixture.cluster.Coordinator(), "SET threads = 1");
 		fixture.cluster.RunDistributed(fixture.CopyTo(options));
 	}
-	SECTION("Statistics of the files") {
-		options = "PER_THREAD_OUTPUT, RETURN_STATS";
-	}
 	const auto copy = fixture.CopyTo(options, query);
 	REQUIRE(!fixture.WorkersWrite(copy));
 	fixture.cluster.RunDistributed(copy);
