@@ -740,6 +740,7 @@ void RuntimeFilter::Target::Serialize(Serializer &serializer) const {
 	serializer.WriteProperty(100, "stage", stage);
 	serializer.WriteProperty(101, "scan", scan);
 	serializer.WriteProperty(102, "column", column);
+	serializer.WritePropertyWithDefault(103, "allow_late", allow_late, true);
 }
 
 RuntimeFilter::Target RuntimeFilter::Target::Deserialize(Deserializer &deserializer) {
@@ -747,6 +748,7 @@ RuntimeFilter::Target RuntimeFilter::Target::Deserialize(Deserializer &deseriali
 	deserializer.ReadProperty(100, "stage", result.stage);
 	deserializer.ReadProperty(101, "scan", result.scan);
 	deserializer.ReadProperty(102, "column", result.column);
+	deserializer.ReadPropertyWithExplicitDefault(103, "allow_late", result.allow_late, true);
 	return result;
 }
 

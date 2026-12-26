@@ -211,7 +211,7 @@ StartQueryMessage MakeStartMessage(Connection &connection) {
 	start.exchanges[1].producers = {0, 1};
 	start.exchanges[1].consumers = {2};
 	start.filters.resize(1);
-	start.filters[0].targets = {{1, 0, 2}, {1, optional_idx(), 0}};
+	start.filters[0].targets = {{1, 0, 2, true}, {1, optional_idx(), 0, false}};
 	return start;
 }
 
@@ -514,6 +514,8 @@ TEST_CASE("Damaged messages about a query are errors (DSK-IR-009)", "[fuzz]") {
 			});
 			serializer.WriteProperty(110, "filters", vector<RuntimeFilter>());
 			serializer.WriteProperty(111, "new_directory", string());
+			serializer.WritePropertyWithDefault(112, "serialized_secrets", vector<string>());
+			serializer.WriteProperty(113, "runtime_filter_max_wait_ms", DEFAULT_RUNTIME_FILTER_MAX_WAIT_MS);
 			serializer.End();
 			auto payload = Allocator::DefaultAllocator().Allocate(stream.GetPosition());
 			memcpy(payload.get(), stream.GetData(), stream.GetPosition());

@@ -29,6 +29,8 @@
 #include "duckskein/planning/plan_operators.hpp"
 #include "duckskein/planning/scan_files.hpp"
 
+#include <chrono>
+
 namespace duckdb {
 namespace duckskein {
 
@@ -285,11 +287,23 @@ void WorkerQuery::HandleCoordinatorMessage(MessageType type, AllocatedData paylo
 		break;
 	case MessageType::RUNTIME_FILTER: {
 		auto received = DecodeMessage<RuntimeFilterMessage>(payload, db);
+		shared_ptr<const JoinKeyFilter> keys = std::move(received.filter);
+		vector<shared_ptr<LateJoinKeyFilter>> to_activate;
 		{
 			std::lock_guard<std::mutex> guard(lock);
-			filters[received.id] = std::move(received.filter);
+			if (!filters.emplace(received.id, keys).second) {
+				break;
+			}
+			const auto late = late_filters.find(received.id);
+			if (late != late_filters.end()) {
+				to_activate = std::move(late->second);
+				late_filters.erase(late);
+			}
 		}
 		changed.notify_all();
+		for (const auto &slot : to_activate) {
+			slot->Activate(keys);
+		}
 		break;
 	}
 	case MessageType::RANGE_SPLITTERS: {
@@ -818,12 +832,38 @@ void WorkerQuery::WaitForStart(uint32_t stage) {
 	if (ready_stages == message.tasks.size()) {
 		exchanges.GetLink(Coordinator()).Send(MessageType::QUERY_READY);
 	}
-	const auto has_arrived = [&](const RuntimeFilter &filter) {
-		return !filter.IsFor(stage) || filters.count(filter.id) > 0;
+	changed.wait(guard, [this]() { return stopping || running; });
+	if (stopping) {
+		throw InterruptException();
+	}
+	const bool has_target = std::any_of(message.filters.begin(), message.filters.end(),
+	                                    [stage](const RuntimeFilter &filter) { return filter.IsFor(stage); });
+	if (!has_target || message.runtime_filter_max_wait_ms == 0) {
+		return;
+	}
+	const auto all_eager_only_arrived = [&]() {
+		return std::all_of(message.filters.begin(), message.filters.end(), [&](const RuntimeFilter &filter) {
+			const bool has_eager_only =
+			    std::any_of(filter.targets.begin(), filter.targets.end(), [stage](const RuntimeFilter::Target &target) {
+				    return target.stage == stage && !target.allow_late;
+			    });
+			return !has_eager_only || filters.count(filter.id) > 0;
+		});
 	};
-	changed.wait(guard, [&]() {
-		return stopping || (running && std::all_of(message.filters.begin(), message.filters.end(), has_arrived));
-	});
+	const auto all_arrived = [&]() {
+		return std::all_of(message.filters.begin(), message.filters.end(), [&](const RuntimeFilter &filter) {
+			return !filter.IsFor(stage) || filters.count(filter.id) > 0;
+		});
+	};
+	const auto deadline =
+	    std::chrono::steady_clock::now() + std::chrono::milliseconds(message.runtime_filter_max_wait_ms);
+	// Eager-only targets (allow_late == false) require cluster-wide agreement: wait unconditionally when
+	// runtime_filter_max_wait_ms > 0 so every Worker, stage, and scan applies them all-on.
+	changed.wait(guard, [&]() { return stopping || all_eager_only_arrived(); });
+	if (stopping) {
+		throw InterruptException();
+	}
+	changed.wait_until(guard, deadline, [&]() { return stopping || all_arrived(); });
 	if (stopping) {
 		throw InterruptException();
 	}
@@ -833,6 +873,22 @@ PhysicalOperator &WorkerQuery::ApplyRuntimeFilters(PhysicalPlan &plan, PhysicalO
 	reference<PhysicalOperator> root = stage_root;
 	vector<reference<PhysicalTableScan>> scans;
 	CollectTableScans(root, scans);
+	const auto get_or_register = [&](uint32_t filter_id, const LogicalType &column_type, bool allow_late,
+	                                 shared_ptr<const JoinKeyFilter> &keys, shared_ptr<LateJoinKeyFilter> &late) {
+		// Enforce cluster-wide all-off for eager-only targets when runtime_filter_max_wait_ms == 0, even if a
+		// RUNTIME_FILTER already arrived on this Worker before ApplyRuntimeFilters runs.
+		if (!allow_late && message.runtime_filter_max_wait_ms == 0) {
+			return;
+		}
+		std::lock_guard<std::mutex> guard(lock);
+		const auto entry = filters.find(filter_id);
+		if (entry != filters.end()) {
+			keys = entry->second;
+		} else if (allow_late) {
+			late = make_shared_ptr<LateJoinKeyFilter>(column_type);
+			late_filters[filter_id].push_back(late);
+		}
+	};
 	for (const auto &filter : message.filters) {
 		if (filter.stage == stage) {
 			JoinKeyTap::Insert(plan, root, filter, [this, id = filter.id, stage](ClientContext &, auto keys) {
@@ -847,21 +903,26 @@ PhysicalOperator &WorkerQuery::ApplyRuntimeFilters(PhysicalPlan &plan, PhysicalO
 				continue;
 			}
 			shared_ptr<const JoinKeyFilter> keys;
-			{
-				std::lock_guard<std::mutex> guard(lock);
-				keys = filters.at(filter.id);
-			}
+			shared_ptr<LateJoinKeyFilter> late;
 			if (!target.scan.IsValid()) {
 				if (target.column >= root.get().types.size()) {
 					throw SerializationException("a runtime filter targets a column that the stage does not have");
 				}
-				root = JoinKeyFilter::PutAbove(keys, plan, root, target.column);
+				get_or_register(filter.id, root.get().types[target.column], target.allow_late, keys, late);
+				if (keys) {
+					root = JoinKeyFilter::PutAbove(keys, plan, root, target.column);
+				} else if (late) {
+					root = JoinKeyFilter::PutLateAbove(late, plan, root, target.column);
+				}
 			} else if (target.scan.GetIndex() < scans.size()) {
 				auto &scan = scans[target.scan.GetIndex()].get();
-				if (target.column >= scan.column_ids.size()) {
-					throw SerializationException("a runtime filter targets a column that the scan does not have");
+				const auto &column_type = JoinKeyFilter::FilterColumnType(scan, target.column);
+				get_or_register(filter.id, column_type, target.allow_late, keys, late);
+				if (keys) {
+					JoinKeyFilter::PushInto(keys, scan, target.column);
+				} else if (late) {
+					JoinKeyFilter::PushLateInto(late, scan, target.column);
 				}
-				JoinKeyFilter::PushInto(keys, scan, target.column);
 			} else {
 				throw SerializationException("a runtime filter is for a scan that the stage does not have");
 			}

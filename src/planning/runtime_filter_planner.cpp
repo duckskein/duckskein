@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <map>
+#include <tuple>
 
 namespace duckdb {
 namespace duckskein {
@@ -25,10 +26,12 @@ namespace {
 
 // An output column of a scan. `primary` is true on the direct provenance of the probed key and false on equijoin
 // partner branches, which reduce work on the partner side without guaranteeing that every output row is filtered.
+// `allow_late` becomes false once traversal steps below a grouping or window operator.
 struct ScanColumn {
 	reference<PhysicalTableScan> scan;
 	idx_t column;
 	bool primary = true;
+	bool allow_late = true;
 };
 
 // JoinKeyFilter::CreateConditions handles exact type matches and integer columns narrower than the filter key type.
@@ -68,12 +71,13 @@ bool WindowPartitionsInclude(const PhysicalWindow &window, idx_t column) {
 }
 
 void AddTarget(RuntimeFilter &filter, RuntimeFilter::Target target) {
-	const bool exists = std::any_of(filter.targets.begin(), filter.targets.end(), [&](const RuntimeFilter::Target &t) {
-		return t.stage == target.stage && t.scan == target.scan && t.column == target.column;
-	});
-	if (!exists) {
-		filter.targets.push_back(target);
+	for (auto &existing : filter.targets) {
+		if (existing.stage == target.stage && existing.scan == target.scan && existing.column == target.column) {
+			existing.allow_late = existing.allow_late && target.allow_late;
+			return;
+		}
 	}
+	filter.targets.push_back(target);
 }
 
 // Returns the position in the column ids of a scan that a filter on one of its output columns must refer to. Invalid if
@@ -101,8 +105,9 @@ bool CanBeKey(const LogicalType &type) {
 
 class RuntimeFilterPlanner {
 public:
-	RuntimeFilterPlanner(const DistributedPlan &plan_p, const vector<reference<PhysicalOperator>> &stage_roots_p)
-	    : plan(plan_p), stage_roots(stage_roots_p) {
+	RuntimeFilterPlanner(const DistributedPlan &plan_p, const vector<reference<PhysicalOperator>> &stage_roots_p,
+	                     bool allow_eager_only_p)
+	    : plan(plan_p), stage_roots(stage_roots_p), allow_eager_only(allow_eager_only_p) {
 	}
 
 	// Plans the filters of the joins in a stage, or in the part of the plan that is no stage.
@@ -137,6 +142,14 @@ public:
 				build_is_filtered = ReducesRows(join.children[1].get());
 				VisitedMap visited;
 				AddTargets(join.children[0].get(), probe_key.GetIndex(), filter_key_type, filter, visited);
+				if (!allow_eager_only) {
+					// Prune eager-only targets after full DAG traversal so shared targets reached via both
+					// allow_late = true and allow_late = false paths reflect their intersected allow_late value.
+					filter.targets.erase(
+					    std::remove_if(filter.targets.begin(), filter.targets.end(),
+					                   [](const RuntimeFilter::Target &target) { return !target.allow_late; }),
+					    filter.targets.end());
+				}
 				if (!filter.targets.empty()) {
 					filters.push_back(std::move(filter));
 				}
@@ -147,7 +160,7 @@ public:
 	vector<RuntimeFilter> filters;
 
 private:
-	using VisitedMap = std::map<pair<uint32_t, idx_t>, bool>;
+	using VisitedMap = std::map<std::tuple<uint32_t, idx_t, bool>, bool>;
 
 	// Whether `op` or any operator in its input subtree (across ExchangeSources) evaluates a volatile expression.
 	// Memoized per stage to avoid exponential walks on diamond DAGs.
@@ -180,19 +193,21 @@ private:
 	// skipping volatile expressions. Returns false if the primary output path may still produce values not covered by
 	// the returned primary scans.
 	bool FindSources(PhysicalOperator &op, idx_t column, const LogicalType &filter_key_type, bool primary,
-	                 vector<ScanColumn> &sources) const {
+	                 bool allow_late, vector<ScanColumn> &sources) const {
 		if (!IsCompatibleFilterType(op.types[column], filter_key_type) || IsVolatile(op)) {
 			return false;
 		}
 		optional_idx child_column;
+		bool child_allow_late = allow_late;
 		switch (op.type) {
 		case PhysicalOperatorType::TABLE_SCAN:
-			sources.push_back({op.Cast<PhysicalTableScan>(), column, primary});
+			sources.push_back({op.Cast<PhysicalTableScan>(), column, primary, allow_late});
 			return true;
 		case PhysicalOperatorType::UNION: {
 			bool found_all = true;
 			for (auto &child : op.children) {
-				found_all = FindSources(child.get(), column, filter_key_type, primary, sources) && found_all;
+				found_all =
+				    FindSources(child.get(), column, filter_key_type, primary, allow_late, sources) && found_all;
 			}
 			return found_all;
 		}
@@ -208,9 +223,10 @@ private:
 			const auto can_filter_side = [&](JoinSide side) {
 				return side != JoinSide::RIGHT || !SubtreeHasVolatile(join.children[0].get());
 			};
-			const bool found_primary = can_filter_side(source.side) &&
-			                           FindSources(op.children[source.side == JoinSide::LEFT ? 0 : 1].get(),
-			                                       source.column.GetIndex(), filter_key_type, primary, sources);
+			const bool found_primary =
+			    can_filter_side(source.side) &&
+			    FindSources(op.children[source.side == JoinSide::LEFT ? 0 : 1].get(), source.column.GetIndex(),
+			                filter_key_type, primary, allow_late, sources);
 			if (CanPropagateToOtherSide(join.join_type, source.side) && can_filter_side(other_side)) {
 				auto &other_child = op.children[other_side == JoinSide::LEFT ? 0 : 1].get();
 				vector<idx_t> seen_partners;
@@ -231,7 +247,7 @@ private:
 						continue;
 					}
 					seen_partners.push_back(partner_idx);
-					FindSources(other_child, partner_idx, filter_key_type, /*primary=*/false, sources);
+					FindSources(other_child, partner_idx, filter_key_type, /*primary=*/false, allow_late, sources);
 				}
 			}
 			return found_primary;
@@ -249,6 +265,7 @@ private:
 			if (aggregate.grouping_sets.size() == 1 && aggregate.grouping_sets[0].size() == groups.size() &&
 			    column < groups.size()) {
 				child_column = GetSourceColumn(*groups[column]);
+				child_allow_late = false;
 			}
 			break;
 		}
@@ -256,6 +273,7 @@ private:
 			const auto &groups = op.Cast<PhysicalPerfectHashAggregate>().groups;
 			if (column < groups.size()) {
 				child_column = GetSourceColumn(*groups[column]);
+				child_allow_late = false;
 			}
 			break;
 		}
@@ -272,14 +290,15 @@ private:
 			const auto &window = op.Cast<PhysicalWindow>();
 			if (column < op.children[0].get().types.size() && WindowPartitionsInclude(window, column)) {
 				child_column = column;
+				child_allow_late = false;
 			}
 			break;
 		}
 		default:
 			break;
 		}
-		return child_column.IsValid() &&
-		       FindSources(op.children[0].get(), child_column.GetIndex(), filter_key_type, primary, sources);
+		return child_column.IsValid() && FindSources(op.children[0].get(), child_column.GetIndex(), filter_key_type,
+		                                             primary, child_allow_late, sources);
 	}
 
 	// Whether something below `op` drops rows, so that the build side is likely to lack keys of the probe side. That
@@ -347,21 +366,22 @@ private:
 	void AddTargets(PhysicalOperator &op, idx_t column, const LogicalType &filter_key_type, RuntimeFilter &filter,
 	                VisitedMap &visited) const {
 		vector<ScanColumn> sources;
-		FindSources(op, column, filter_key_type, /*primary=*/true, sources);
+		FindSources(op, column, filter_key_type, /*primary=*/true, /*allow_late=*/true, sources);
 		for (const auto &source : sources) {
 			if (const auto exchange = TryGetExchangeSource(source.scan)) {
-				AddTargetsInStage(exchange->exchange, source.column, filter_key_type, filter, visited);
+				AddTargetsInStage(exchange->exchange, source.column, filter_key_type, source.allow_late, filter,
+				                  visited);
 			}
 		}
 	}
 
-	bool AddTargetsInStage(uint32_t stage, idx_t column, const LogicalType &filter_key_type, RuntimeFilter &filter,
-	                       VisitedMap &visited) const {
+	bool AddTargetsInStage(uint32_t stage, idx_t column, const LogicalType &filter_key_type, bool allow_late,
+	                       RuntimeFilter &filter, VisitedMap &visited) const {
 		// Never push one consumer branch's join filter into a shared MATERIALIZED stage (DSK-FILTER-007).
 		if (plan.exchanges[stage].kind == ExchangeKind::MATERIALIZED) {
 			return false;
 		}
-		const auto key = std::make_pair(stage, column);
+		const auto key = std::make_tuple(stage, column, allow_late);
 		const auto cached = visited.find(key);
 		if (cached != visited.end()) {
 			return cached->second;
@@ -371,15 +391,15 @@ private:
 
 		auto &root = stage_roots[stage].get();
 		vector<ScanColumn> sources;
-		bool primary_complete = FindSources(root, column, filter_key_type, /*primary=*/true, sources);
+		bool primary_complete = FindSources(root, column, filter_key_type, /*primary=*/true, allow_late, sources);
 		const bool is_coordinator = plan.IsRunByCoordinator(stage);
 		vector<reference<PhysicalTableScan>> scans;
 		bool collected_scans = false;
 		for (const auto &source : sources) {
 			const auto &scan = source.scan.get();
 			if (const auto exchange = TryGetExchangeSource(scan)) {
-				const bool pushed =
-				    AddTargetsInStage(exchange->exchange, source.column, filter_key_type, filter, visited);
+				const bool pushed = AddTargetsInStage(exchange->exchange, source.column, filter_key_type,
+				                                      source.allow_late, filter, visited);
 				if (source.primary && !pushed) {
 					primary_complete = false;
 				}
@@ -401,7 +421,7 @@ private:
 				while (!RefersToSameObject(scans[scan_idx].get(), scan)) {
 					scan_idx++;
 				}
-				AddTarget(filter, {stage, scan_idx, filter_column.GetIndex()});
+				AddTarget(filter, {stage, scan_idx, filter_column.GetIndex(), source.allow_late});
 			}
 		}
 		if (is_coordinator) {
@@ -409,7 +429,7 @@ private:
 			return primary_complete;
 		}
 		if (!primary_complete && IsWorthwhile(filter, root)) {
-			AddTarget(filter, {stage, optional_idx(), column});
+			AddTarget(filter, {stage, optional_idx(), column, allow_late});
 		}
 		visited[key] = true;
 		return true;
@@ -417,6 +437,7 @@ private:
 
 	const DistributedPlan &plan;
 	const vector<reference<PhysicalOperator>> &stage_roots;
+	const bool allow_eager_only = true;
 	mutable unordered_map<uint32_t, bool> stage_volatile;
 	bool build_is_filtered = false;
 };
@@ -425,8 +446,8 @@ private:
 
 vector<RuntimeFilter> PlanRuntimeFilters(const DistributedPlan &plan,
                                          const vector<reference<PhysicalOperator>> &stage_roots,
-                                         PhysicalOperator &coordinator_root) {
-	RuntimeFilterPlanner planner(plan, stage_roots);
+                                         PhysicalOperator &coordinator_root, bool allow_eager_only) {
+	RuntimeFilterPlanner planner(plan, stage_roots, allow_eager_only);
 	// Every join comes before those on its build side. It may filter their rows.
 	planner.PlanFiltersOf(optional_idx(), coordinator_root);
 	for (idx_t stage = stage_roots.size(); stage > 0; stage--) {
