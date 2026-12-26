@@ -5047,6 +5047,141 @@ TEST_CASE("SnapshotScan codec validates default_expression, column_ids, types, n
 	}
 }
 
+TEST_CASE("Lakehouse snapshot scans work with unordered Rendezvous disjoint row-group slices (DSK-SOURCE-018, "
+          "DSK-SOURCE-019, DSK-SOURCE-006)",
+          "[lakehouse]") {
+	TestCluster cluster(3, 2);
+	TestDirectory dir;
+	auto &con = cluster.Coordinator();
+
+	// 16 row groups (32,768 rows at 2,048 rows/RG) with a distinct positional delete in every row group and a
+	// per-file constant column. Unordered Rendezvous assignment slices this file into non-adjacent ranges per Worker.
+	const auto mrg_pq = dir.Path("lake_16rg_del.parquet");
+	Run(con, "COPY (SELECT range::BIGINT AS id, (range % 13)::INTEGER AS grp FROM range(0, 32768)) TO '" + mrg_pq +
+	             "' (FORMAT parquet, ROW_GROUP_SIZE 2048)");
+	auto spec = make_shared_ptr<LakehouseTableSpec>();
+	spec->files = {OpenFileInfo(mrg_pq)};
+	spec->mapping = MultiFileColumnMappingMode::BY_NAME;
+	spec->schema = {MultiFileColumnDefinition("id", LogicalType::BIGINT),
+	                MultiFileColumnDefinition("grp", LogicalType::INTEGER),
+	                MultiFileColumnDefinition("part_tag", LogicalType::VARCHAR)};
+	spec->constant_columns[0] = {{2, Value("p_alpha")}};
+	for (idx_t rg = 0; rg < 16; rg++) {
+		spec->positional_deletes[0].push_back(rg * 2048 + 7 + rg);
+	}
+	RegisterLakehouseTable(cluster.Instance(0), "lake_16rg_del", spec);
+
+	// End-to-end distributed execution (unordered aggregates, constant-column filters, and ordered TopN).
+	cluster.Compare("SELECT count(*), sum(id), max(part_tag) FROM lake_16rg_del()");
+	cluster.Compare("SELECT grp, count(*), sum(id) FROM lake_16rg_del() GROUP BY grp");
+	cluster.Compare("SELECT count(*), sum(id) FROM lake_16rg_del() WHERE part_tag = 'p_alpha'");
+	cluster.Compare("SELECT count(*), sum(id) FROM lake_16rg_del() WHERE part_tag = 'p_missing'");
+	cluster.Compare("SELECT id, part_tag FROM lake_16rg_del() ORDER BY id LIMIT 25", /*ordered=*/true);
+
+	// Direct verification of disjoint row-group slices on one Worker, per-slice delete filtering, and wire validation.
+	con.context->RunFunctionInTransaction([&]() {
+		Parser parser(*con.context);
+		parser.ParseQuery("SELECT id, part_tag FROM lake_16rg_del()");
+		Planner planner(*con.context);
+		planner.CreatePlan(std::move(parser.statements[0]));
+		auto phys = PhysicalPlanGenerator(*con.context).Plan(std::move(planner.plan));
+		auto &scan = phys->Root().Cast<PhysicalTableScan>();
+		FrozenSnapshotScan frozen;
+		string obstacle;
+		REQUIRE(TryFreezeSnapshotScan(*con.context, scan, frozen, obstacle));
+
+		const vector<string> split_workers {"127.0.0.1:41001", "127.0.0.1:41002", "127.0.0.1:41003"};
+		auto split =
+		    SplitScanFiles(frozen.files, split_workers, /*ordered=*/false, [&](const vector<OpenFileInfo> &cut) {
+			    vector<idx_t> counts;
+			    for (const auto &file : cut) {
+				    counts.push_back(CountSnapshotFileRowGroups(*con.context, frozen, file));
+			    }
+			    return counts;
+		    });
+		REQUIRE(split.size() == 3);
+		bool saw_multi_slice_worker = false;
+		idx_t total_sliced_deletes = 0;
+		for (idx_t w = 0; w < 3; w++) {
+			const auto part_files = split[w]->GetAllFiles();
+			REQUIRE_FALSE(part_files.empty());
+			if (part_files.size() > 1) {
+				saw_multi_slice_worker = true;
+			}
+			scan.function = frozen.function;
+			scan.bind_data = MakeSnapshotBindData(frozen, split[w]);
+			const auto encoded = EncodePlan(*con.context, scan);
+			PhysicalPlan restored(Allocator::Get(*con.context));
+			auto &rscan = DecodePlan(*con.context, encoded, restored).Cast<PhysicalTableScan>();
+			auto &rbd = rscan.bind_data->Cast<MultiFileBindData>();
+			MultiFileGlobalState gstate(*rbd.file_list);
+			gstate.file_list.InitializeScan(gstate.file_list_scan);
+			gstate.column_indexes = rscan.column_ids;
+			gstate.op = &rscan;
+			gstate.global_state = rbd.interface->InitializeGlobalState(*con.context, rbd, gstate);
+			const auto &gcols = rbd.reader_bind.schema.empty() ? rbd.columns : rbd.reader_bind.schema;
+
+			for (idx_t s = 0; s < part_files.size(); s++) {
+				REQUIRE(part_files[s].row_groups.has_value());
+				const auto rg = *part_files[s].row_groups;
+				REQUIRE(rg.start < rg.end);
+				REQUIRE(rg.end < frozen.entries[0].row_group_offsets.size());
+				const idx_t start_row = frozen.entries[0].row_group_offsets[rg.start];
+				const idx_t end_row = frozen.entries[0].row_group_offsets[rg.end];
+				idx_t expected_slice_deletes = 0;
+				for (const auto d : spec->positional_deletes[0]) {
+					if (d >= start_row && d < end_row) {
+						expected_slice_deletes++;
+					}
+				}
+				REQUIRE(expected_slice_deletes == rg.end - rg.start);
+
+				MultiFileReaderData rdata(part_files[s]);
+				rdata.reader =
+				    rbd.multi_file_reader->CreateReader(*con.context, *gstate.global_state, part_files[s], s, rbd);
+				rdata.reader->file_list_idx = s;
+				REQUIRE(rbd.multi_file_reader->InitializeReader(rdata, rbd, gcols, rscan.column_ids, nullptr,
+				                                                *con.context,
+				                                                gstate) == ReaderInitializeType::INITIALIZED);
+				REQUIRE(rdata.reader->deletion_filter != nullptr);
+				SelectionVector sel(STANDARD_VECTOR_SIZE);
+				idx_t slice_deletes = 0;
+				for (idx_t row = 0; row < 32768; row += STANDARD_VECTOR_SIZE) {
+					const idx_t batch = MinValue<idx_t>(STANDARD_VECTOR_SIZE, 32768 - row);
+					const idx_t kept = rdata.reader->deletion_filter->Filter(NumericCast<row_t>(row), batch, sel);
+					slice_deletes += (batch - kept);
+				}
+				REQUIRE(slice_deletes == expected_slice_deletes);
+				total_sliced_deletes += slice_deletes;
+			}
+		}
+		REQUIRE(saw_multi_slice_worker);
+		REQUIRE(total_sliced_deletes == 16);
+
+		// Wire validation must still reject empty, overlapping, or mixed full-file + row-group ranges for a path.
+		const auto expect_wire_throws = [&](const vector<optional<RowGroupRange>> &ranges) {
+			vector<OpenFileInfo> bad_files;
+			for (const auto &r : ranges) {
+				OpenFileInfo fi = frozen.entries[0].file;
+				fi.row_groups = r;
+				bad_files.push_back(std::move(fi));
+			}
+			auto bad_list = make_shared_ptr<SimpleMultiFileList>(std::move(bad_files));
+			scan.function = frozen.function;
+			scan.bind_data = MakeSnapshotBindData(frozen, bad_list);
+			const auto encoded = EncodePlan(*con.context, scan);
+			PhysicalPlan restored(Allocator::Get(*con.context));
+			REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+		};
+		expect_wire_throws({RowGroupRange {2, 2}});
+		expect_wire_throws({optional<RowGroupRange>(), RowGroupRange {0, 2}});
+		expect_wire_throws({RowGroupRange {0, 2}, optional<RowGroupRange>()});
+		expect_wire_throws({RowGroupRange {1, 3}, RowGroupRange {1, 3}});
+		expect_wire_throws({RowGroupRange {0, 3}, RowGroupRange {2, 5}});
+		expect_wire_throws({RowGroupRange {2, 5}, RowGroupRange {0, 3}});
+	});
+}
+
 TEST_CASE("SnapshotScan registers lazily when parquet is loaded after duckskein (DSK-SOURCE-018)", "[lakehouse]") {
 	TestDirectory dir;
 	DBConfig config;
