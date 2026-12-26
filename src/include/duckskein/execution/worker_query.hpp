@@ -61,7 +61,8 @@ private:
 	void ExecuteStage(ClientContext &context, const StageTask &task);
 	// Adds the operators of a stage to an empty plan and returns the last one, once the stage may run.
 	PhysicalOperator &RestorePlan(ClientContext &context, const StageTask &task, PhysicalPlan &plan);
-	// Waits until the query runs, and up to runtime_filter_max_wait_ms for the stage's runtime filters.
+	// Waits until the query runs, eagerly for any non-late-eligible filters when runtime_filter_max_wait_ms > 0, and
+	// up to runtime_filter_max_wait_ms for remaining late-eligible runtime filters.
 	void WaitForStart(uint32_t stage);
 	// Returns the last operator, which can be a new one.
 	PhysicalOperator &ApplyRuntimeFilters(PhysicalPlan &plan, PhysicalOperator &stage_root, uint32_t stage);

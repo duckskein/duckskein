@@ -841,6 +841,15 @@ void WorkerQuery::WaitForStart(uint32_t stage) {
 	if (!has_target || message.runtime_filter_max_wait_ms == 0) {
 		return;
 	}
+	const auto all_eager_only_arrived = [&]() {
+		return std::all_of(message.filters.begin(), message.filters.end(), [&](const RuntimeFilter &filter) {
+			const bool has_eager_only =
+			    std::any_of(filter.targets.begin(), filter.targets.end(), [stage](const RuntimeFilter::Target &target) {
+				    return target.stage == stage && !target.allow_late;
+			    });
+			return !has_eager_only || filters.count(filter.id) > 0;
+		});
+	};
 	const auto all_arrived = [&]() {
 		return std::all_of(message.filters.begin(), message.filters.end(), [&](const RuntimeFilter &filter) {
 			return !filter.IsFor(stage) || filters.count(filter.id) > 0;
@@ -848,6 +857,12 @@ void WorkerQuery::WaitForStart(uint32_t stage) {
 	};
 	const auto deadline =
 	    std::chrono::steady_clock::now() + std::chrono::milliseconds(message.runtime_filter_max_wait_ms);
+	// Eager-only targets (allow_late == false) require cluster-wide agreement: wait unconditionally when
+	// runtime_filter_max_wait_ms > 0 so every Worker, stage, and scan applies them all-on.
+	changed.wait(guard, [&]() { return stopping || all_eager_only_arrived(); });
+	if (stopping) {
+		throw InterruptException();
+	}
 	changed.wait_until(guard, deadline, [&]() { return stopping || all_arrived(); });
 	if (stopping) {
 		throw InterruptException();
@@ -860,6 +875,11 @@ PhysicalOperator &WorkerQuery::ApplyRuntimeFilters(PhysicalPlan &plan, PhysicalO
 	CollectTableScans(root, scans);
 	const auto get_or_register = [&](uint32_t filter_id, const LogicalType &column_type, bool allow_late,
 	                                 shared_ptr<const JoinKeyFilter> &keys, shared_ptr<LateJoinKeyFilter> &late) {
+		// Enforce cluster-wide all-off for eager-only targets when runtime_filter_max_wait_ms == 0, even if a
+		// RUNTIME_FILTER already arrived on this Worker before ApplyRuntimeFilters runs.
+		if (!allow_late && message.runtime_filter_max_wait_ms == 0) {
+			return;
+		}
 		std::lock_guard<std::mutex> guard(lock);
 		const auto entry = filters.find(filter_id);
 		if (entry != filters.end()) {

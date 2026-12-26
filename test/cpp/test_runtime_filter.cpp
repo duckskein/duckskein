@@ -2011,23 +2011,520 @@ TEST_CASE("PlanRuntimeFilters sets allow_late accurately across operators, stage
 	}
 }
 
-TEST_CASE("End-to-end cluster aggregate, perfect hash, and window probes with split row groups (DSK-FILTER-017)",
+TEST_CASE("All-or-nothing agreement for allow_late = false runtime filters (DSK-FILTER-017)", "[runtime_filter]") {
+	DBConfig config;
+	config.SetOptionByName("threads", Value::UBIGINT(1));
+	DuckDB db0(nullptr, &config);
+	DuckDB db1(nullptr, &config);
+	Connection con0(db0);
+	TestDirectory directory;
+
+	// Key k = 5 is split across Worker 0 (x = -10) and Worker 1 (x = +15) so global sum(x) = +5 > 0.
+	// If Worker 1 drops (5, +15) while Worker 0 emits (5, -10), downstream sqrt(sum(x)) fails!
+	const auto file_w0 = directory.Path("probe_w0.parquet");
+	const auto file_w1 = directory.Path("probe_w1.parquet");
+	Run(con0, "COPY (SELECT 5::BIGINT AS k, -10::BIGINT AS x) TO '" + file_w0 + "' (FORMAT parquet)");
+	Run(con0, "COPY (SELECT * FROM (VALUES (5::BIGINT, 15::BIGINT), (30721::BIGINT, 16::BIGINT)) t(k, x)) TO '" +
+	              file_w1 + "' (FORMAT parquet)");
+	Run(con0, "SET ieee_floating_point_ops = false");
+
+	WorkerServer server0(*db0.instance, Endpoint::Parse("127.0.0.1:0"));
+	WorkerServer server1(*db1.instance, Endpoint::Parse("127.0.0.1:0"));
+	const auto ep0 = server0.BoundEndpoint().ToString();
+	const auto ep1 = server1.BoundEndpoint().ToString();
+	const vector<LogicalType> kv_types = {LogicalType::BIGINT, LogicalType::BIGINT};
+
+	const auto make_two_worker_start = [&](idx_t position, const string &plan_bytes, uint32_t max_wait_ms,
+	                                       const RuntimeFilter &rf) {
+		StartQueryMessage start;
+		start.query_id = "rf-all-or-nothing-" + std::to_string(position);
+		start.build_id = LocalBuildId();
+		start.position = position;
+		start.workers = {ep0, ep1};
+		start.session = SessionSemanticsManifest::CaptureFromContext(*con0.context);
+		start.exchange_credit_bytes = 1ULL << 20;
+		start.runtime_filter_max_wait_ms = max_wait_ms;
+		Exchange exchange;
+		exchange.id = 0;
+		exchange.types = kv_types;
+		exchange.producers = {0, 1};
+		exchange.consumers = {2};
+		start.exchanges.push_back(std::move(exchange));
+		start.tasks.push_back({0, plan_bytes});
+		start.filters.push_back(rf);
+		return start;
+	};
+
+	SECTION("max_wait_ms = 0 skips allow_late = false on all Workers even when a filter arrives before RUN_QUERY") {
+		const bool stage_root = GENERATE(false, true);
+		const int64_t match_key = stage_root ? 61442 : 30721;
+		const int64_t split_key = stage_root ? 10 : 5;
+		const string select_prefix = stage_root ? "SELECT k * 2 AS k, x FROM '" : "SELECT k, x FROM '";
+		const auto plan0 = PlanQuery(con0, select_prefix + file_w0 + "'");
+		const auto plan1 = PlanQuery(con0, select_prefix + file_w1 + "'");
+
+		RuntimeFilter rf;
+		rf.id = 0;
+		rf.targets.push_back(
+		    {/*stage=*/0, stage_root ? optional_idx() : optional_idx(0), /*column=*/0, /*allow_late=*/false});
+
+		FilterProtocolClient client0(ep0);
+		FilterProtocolClient client1(ep1);
+		client0.Send(MessageType::START_QUERY, make_two_worker_start(0, plan0, /*max_wait_ms=*/0, rf));
+		client1.Send(MessageType::START_QUERY, make_two_worker_start(1, plan1, /*max_wait_ms=*/0, rf));
+		Frame frame;
+		REQUIRE(client0.WaitFor(MessageType::QUERY_READY, frame));
+		REQUIRE(client1.WaitFor(MessageType::QUERY_READY, frame));
+
+		// Deliver RUNTIME_FILTER 0 ONLY to Worker 1 strictly before RUN_QUERY on its FIFO link; do NOT send to
+		// Worker 0. Under max_wait_ms = 0, both Workers must agree on ALL-OFF for allow_late = false.
+		auto keys = MakeFilter(16, match_key, match_key + 1);
+		keys->Shrink(1);
+		client1.Send(MessageType::RUNTIME_FILTER, RuntimeFilterMessage {0, keys});
+		client0.SendEmpty(MessageType::RUN_QUERY);
+		client1.SendEmpty(MessageType::RUN_QUERY);
+
+		Run(con0, "CREATE OR REPLACE TEMP TABLE received(k BIGINT, x BIGINT)");
+		Appender appender(con0, "received");
+		const auto drain_worker = [&](FilterProtocolClient &client) {
+			bool finished = false;
+			while (!finished && client.ReadNext(frame)) {
+				const auto type = static_cast<MessageType>(frame.type);
+				if (type == MessageType::EXCHANGE_ROWS) {
+					DataChunk rows;
+					ChunkCodec::DecodeRows(frame.payload.get(), frame.payload.GetSize(), kv_types, rows);
+					for (idx_t i = 0; i < rows.size(); i++) {
+						appender.BeginRow();
+						appender.Append<int64_t>(rows.GetValue(0, i).GetValue<int64_t>());
+						appender.Append<int64_t>(rows.GetValue(1, i).GetValue<int64_t>());
+						appender.EndRow();
+					}
+				} else if (type == MessageType::QUERY_FAILED) {
+					FAIL(DecodeMessage<QueryFailedMessage>(frame.payload).error.Message());
+				} else if (type == MessageType::STAGE_FINISHED) {
+					finished = true;
+				}
+			}
+			REQUIRE(finished);
+		};
+		drain_worker(client0);
+		drain_worker(client1);
+		appender.Close();
+
+		client0.Send(MessageType::STOP_QUERY, StopQueryMessage());
+		client1.Send(MessageType::STOP_QUERY, StopQueryMessage());
+		REQUIRE(client0.WaitFor(MessageType::QUERY_STOPPED, frame));
+		REQUIRE(client1.WaitFor(MessageType::QUERY_STOPPED, frame));
+
+		REQUIRE(GetText(con0, "SELECT count(*) FROM received WHERE k = " + std::to_string(split_key)) == "2");
+		REQUIRE(GetText(con0, "SELECT sum(x) FROM received WHERE k = " + std::to_string(split_key)) == "5");
+		for (const string &sql : {
+		         string("SELECT k FROM received GROUP BY k HAVING sqrt(sum(x)) > 0"),
+		         string("SELECT k FROM (SELECT k, sum(x) OVER (PARTITION BY k) AS s FROM received) WHERE sqrt(s) > 0"),
+		         string("SELECT k FROM (SELECT k, sum(x) OVER (PARTITION BY k ORDER BY x DESC) AS s FROM received) "
+		                "WHERE sqrt(s) > 0"),
+		     }) {
+			INFO(sql);
+			auto res = con0.Query(sql);
+			if (res->HasError()) {
+				FAIL("downstream query failed: " << res->GetError());
+			}
+			const auto out = Rows(*res);
+			REQUIRE(std::find(out.begin(), out.end(), std::to_string(match_key)) != out.end());
+		}
+	}
+
+	SECTION("max_wait_ms > 0 waits eagerly past max_wait_ms on all Workers for allow_late = false and applies ALL-ON") {
+		const bool stage_root = GENERATE(false, true);
+		const int64_t match_key = stage_root ? 61442 : 30721;
+		const int64_t split_key = stage_root ? 10 : 5;
+		const string select_prefix = stage_root ? "SELECT k * 2 AS k, x FROM '" : "SELECT k, x FROM '";
+		const auto timer_plan = PlanQuery(con0, "SELECT 1::BIGINT");
+		const auto plan0 = PlanQuery(con0, select_prefix + file_w0 + "'");
+		const auto plan1 = PlanQuery(con0, select_prefix + file_w1 + "'");
+
+		// Stage 0 has an allow_late = true filter (Filter 1) so it finishes only after the 1 ms wait expires, acting
+		// as a deterministic barrier proving Stage 1 (allow_late = false, Filter 0) stayed blocked past max_wait_ms.
+		const auto make_two_stage_start = [&](idx_t position, const string &stage1_plan) {
+			StartQueryMessage start;
+			start.query_id = "rf-eager-all-on-" + std::to_string(position);
+			start.build_id = LocalBuildId();
+			start.position = position;
+			start.workers = {ep0, ep1};
+			start.session = SessionSemanticsManifest::CaptureFromContext(*con0.context);
+			start.exchange_credit_bytes = 1ULL << 20;
+			start.runtime_filter_max_wait_ms = 1;
+			Exchange ex0;
+			ex0.id = 0;
+			ex0.types = {LogicalType::BIGINT};
+			ex0.producers = {0, 1};
+			ex0.consumers = {2};
+			start.exchanges.push_back(std::move(ex0));
+			Exchange ex1;
+			ex1.id = 1;
+			ex1.types = kv_types;
+			ex1.producers = {0, 1};
+			ex1.consumers = {2};
+			start.exchanges.push_back(std::move(ex1));
+			start.tasks.push_back({0, timer_plan});
+			start.tasks.push_back({1, stage1_plan});
+
+			RuntimeFilter rf0;
+			rf0.id = 0;
+			rf0.targets.push_back(
+			    {/*stage=*/1, stage_root ? optional_idx() : optional_idx(0), /*column=*/0, /*allow_late=*/false});
+			start.filters.push_back(std::move(rf0));
+
+			RuntimeFilter rf1;
+			rf1.id = 1;
+			rf1.targets.push_back({/*stage=*/0, optional_idx(), /*column=*/0, /*allow_late=*/true});
+			start.filters.push_back(std::move(rf1));
+			return start;
+		};
+
+		FilterProtocolClient client0(ep0);
+		FilterProtocolClient client1(ep1);
+		client0.Send(MessageType::START_QUERY, make_two_stage_start(0, plan0));
+		client1.Send(MessageType::START_QUERY, make_two_stage_start(1, plan1));
+		Frame frame;
+		REQUIRE(client0.WaitFor(MessageType::QUERY_READY, frame));
+		REQUIRE(client1.WaitFor(MessageType::QUERY_READY, frame));
+		client0.SendEmpty(MessageType::RUN_QUERY);
+		client1.SendEmpty(MessageType::RUN_QUERY);
+
+		// Wait for Stage 0 to time out after 1 ms and finish on both Workers; neither Worker may emit Stage 1 yet.
+		bool stage1_finished[2] = {false, false};
+		vector<pair<int64_t, int64_t>> stage1_rows;
+		const auto wait_stage0 = [&](idx_t idx, FilterProtocolClient &client) {
+			bool stage0_done = false;
+			while (!stage0_done && client.ReadNext(frame)) {
+				const auto type = static_cast<MessageType>(frame.type);
+				if (type == MessageType::EXCHANGE_ROWS) {
+					if (ChunkCodec::DecodeExchange(frame.payload.get(), frame.payload.GetSize()) == 1) {
+						DataChunk rows;
+						ChunkCodec::DecodeRows(frame.payload.get(), frame.payload.GetSize(), kv_types, rows);
+						for (idx_t i = 0; i < rows.size(); i++) {
+							stage1_rows.emplace_back(rows.GetValue(0, i).GetValue<int64_t>(),
+							                         rows.GetValue(1, i).GetValue<int64_t>());
+						}
+					}
+				} else if (type == MessageType::QUERY_FAILED) {
+					FAIL(DecodeMessage<QueryFailedMessage>(frame.payload).error.Message());
+				} else if (type == MessageType::STAGE_FINISHED) {
+					const auto finished = DecodeMessage<StageFinishedMessage>(frame.payload);
+					if (finished.stage == 0) {
+						stage0_done = true;
+					} else if (finished.stage == 1) {
+						stage1_finished[idx] = true;
+					}
+				}
+			}
+			REQUIRE(stage0_done);
+		};
+		wait_stage0(0, client0);
+		wait_stage0(1, client1);
+		REQUIRE_FALSE(stage1_finished[0]);
+		REQUIRE_FALSE(stage1_finished[1]);
+		REQUIRE(stage1_rows.empty());
+
+		// Now deliver Filter 0 to both Workers; both apply eager static filtering ALL-ON and drop split_key completely.
+		auto keys = MakeFilter(16, match_key, match_key + 1);
+		keys->Shrink(1);
+		client0.Send(MessageType::RUNTIME_FILTER, RuntimeFilterMessage {0, keys});
+		client1.Send(MessageType::RUNTIME_FILTER, RuntimeFilterMessage {0, keys});
+
+		const auto drain_stage1 = [&](idx_t idx, FilterProtocolClient &client) {
+			while (!stage1_finished[idx] && client.ReadNext(frame)) {
+				const auto type = static_cast<MessageType>(frame.type);
+				if (type == MessageType::EXCHANGE_ROWS) {
+					if (ChunkCodec::DecodeExchange(frame.payload.get(), frame.payload.GetSize()) == 1) {
+						DataChunk rows;
+						ChunkCodec::DecodeRows(frame.payload.get(), frame.payload.GetSize(), kv_types, rows);
+						for (idx_t i = 0; i < rows.size(); i++) {
+							stage1_rows.emplace_back(rows.GetValue(0, i).GetValue<int64_t>(),
+							                         rows.GetValue(1, i).GetValue<int64_t>());
+						}
+					}
+				} else if (type == MessageType::QUERY_FAILED) {
+					FAIL(DecodeMessage<QueryFailedMessage>(frame.payload).error.Message());
+				} else if (type == MessageType::STAGE_FINISHED) {
+					if (DecodeMessage<StageFinishedMessage>(frame.payload).stage == 1) {
+						stage1_finished[idx] = true;
+					}
+				}
+			}
+			REQUIRE(stage1_finished[idx]);
+		};
+		drain_stage1(0, client0);
+		drain_stage1(1, client1);
+
+		client0.Send(MessageType::STOP_QUERY, StopQueryMessage());
+		client1.Send(MessageType::STOP_QUERY, StopQueryMessage());
+		REQUIRE(client0.WaitFor(MessageType::QUERY_STOPPED, frame));
+		REQUIRE(client1.WaitFor(MessageType::QUERY_STOPPED, frame));
+
+		idx_t split_count = 0;
+		idx_t match_count = 0;
+		for (const auto &row : stage1_rows) {
+			if (row.first == split_key) {
+				split_count++;
+			}
+			if (row.first == match_key) {
+				match_count++;
+			}
+		}
+		REQUIRE(split_count == 0);
+		REQUIRE(match_count == 1);
+	}
+
+	SECTION("STOP_QUERY cancels a stage waiting unconditionally for allow_late = false") {
+		const auto timer_plan = PlanQuery(con0, "SELECT 1::BIGINT");
+		const auto plan0 = PlanQuery(con0, "SELECT k, x FROM '" + file_w0 + "'");
+
+		StartQueryMessage start;
+		start.query_id = "rf-cancel-eager-only";
+		start.build_id = LocalBuildId();
+		start.position = 0;
+		start.workers = {ep0};
+		start.session = SessionSemanticsManifest::CaptureFromContext(*con0.context);
+		start.exchange_credit_bytes = 1ULL << 20;
+		start.runtime_filter_max_wait_ms = 1;
+		Exchange ex0;
+		ex0.id = 0;
+		ex0.types = {LogicalType::BIGINT};
+		ex0.producers = {0};
+		ex0.consumers = {1};
+		start.exchanges.push_back(std::move(ex0));
+		Exchange ex1;
+		ex1.id = 1;
+		ex1.types = kv_types;
+		ex1.producers = {0};
+		ex1.consumers = {1};
+		start.exchanges.push_back(std::move(ex1));
+		start.tasks.push_back({0, timer_plan});
+		start.tasks.push_back({1, plan0});
+
+		RuntimeFilter rf0;
+		rf0.id = 0;
+		rf0.targets.push_back({/*stage=*/1, optional_idx(0), /*column=*/0, /*allow_late=*/false});
+		start.filters.push_back(std::move(rf0));
+		RuntimeFilter rf1;
+		rf1.id = 1;
+		rf1.targets.push_back({/*stage=*/0, optional_idx(), /*column=*/0, /*allow_late=*/true});
+		start.filters.push_back(std::move(rf1));
+
+		FilterProtocolClient client(ep0);
+		client.Send(MessageType::START_QUERY, start);
+		Frame frame;
+		REQUIRE(client.WaitFor(MessageType::QUERY_READY, frame));
+		client.SendEmpty(MessageType::RUN_QUERY);
+
+		// Stage 0 waits out the 1 ms timeout and finishes, confirming Stage 1 is still parked in unconditional wait.
+		bool stage0_done = false;
+		bool stage1_done = false;
+		while (!stage0_done && client.ReadNext(frame)) {
+			const auto type = static_cast<MessageType>(frame.type);
+			if (type == MessageType::QUERY_FAILED) {
+				FAIL(DecodeMessage<QueryFailedMessage>(frame.payload).error.Message());
+			} else if (type == MessageType::STAGE_FINISHED) {
+				const auto finished = DecodeMessage<StageFinishedMessage>(frame.payload);
+				if (finished.stage == 0) {
+					stage0_done = true;
+				} else if (finished.stage == 1) {
+					stage1_done = true;
+				}
+			}
+		}
+		REQUIRE(stage0_done);
+		REQUIRE_FALSE(stage1_done);
+
+		const auto before_stop = std::chrono::steady_clock::now();
+		client.Send(MessageType::STOP_QUERY, StopQueryMessage());
+		bool stopped = false;
+		while (!stopped && client.ReadNext(frame)) {
+			const auto type = static_cast<MessageType>(frame.type);
+			if (type == MessageType::QUERY_FAILED) {
+				FAIL(DecodeMessage<QueryFailedMessage>(frame.payload).error.Message());
+			} else if (type == MessageType::QUERY_STOPPED) {
+				stopped = true;
+			}
+		}
+		REQUIRE(stopped);
+		const auto elapsed_ms =
+		    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - before_stop)
+		        .count();
+		REQUIRE(elapsed_ms < 5000);
+	}
+
+	SECTION("Mixed stage with allow_late = false and allow_late = true targets handles both max_wait_ms = 1 and 0") {
+		const auto mixed_file = directory.Path("mixed_targets.parquet");
+		Run(con0, "COPY (SELECT (i % 2)::BIGINT AS k0, i::BIGINT AS k1, repeat('x', 1024) AS pad "
+		          "FROM range(32768) r(i)) TO '" +
+		              mixed_file + "' (FORMAT parquet, ROW_GROUP_SIZE 2048)");
+		REQUIRE(std::stoull(GetText(con0, "SELECT count(*) FROM parquet_metadata('" + mixed_file + "')")) >= 16);
+
+		const vector<LogicalType> mixed_types = {LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::VARCHAR};
+		const auto mixed_plan = PlanQuery(con0, "SELECT k0, k1, pad FROM '" + mixed_file + "'");
+
+		const auto make_mixed_start = [&](uint32_t max_wait_ms) {
+			auto start = MakeStageStart(ep0, con0, mixed_plan, mixed_types, max_wait_ms, /*credit_bytes=*/1ULL << 20);
+			RuntimeFilter rf0;
+			rf0.id = 0;
+			rf0.targets.push_back({/*stage=*/0, optional_idx(0), /*column=*/0, /*allow_late=*/false});
+			start.filters.push_back(std::move(rf0));
+			RuntimeFilter rf1;
+			rf1.id = 1;
+			rf1.targets.push_back({/*stage=*/0, optional_idx(0), /*column=*/1, /*allow_late=*/true});
+			start.filters.push_back(std::move(rf1));
+			return start;
+		};
+
+		// Part A: max_wait_ms = 1 — deliver Filter 0 (allow_late = false) only; stage unblocks after Filter 1's 1 ms
+		// wait expires, applies eager Filter 0 (k0 = 1) and LateJoinKeyFilter for Filter 1, then activates Filter 1
+		// mid-scan via credit window.
+		{
+			FilterProtocolClient client(ep0);
+			client.Send(MessageType::START_QUERY, make_mixed_start(/*max_wait_ms=*/1));
+			Frame frame;
+			REQUIRE(client.WaitFor(MessageType::QUERY_READY, frame));
+			client.SendEmpty(MessageType::RUN_QUERY);
+
+			auto eager_k0 = MakeFilter(16, 1, 2);
+			eager_k0->Shrink(1);
+			client.Send(MessageType::RUNTIME_FILTER, RuntimeFilterMessage {0, eager_k0});
+
+			idx_t bytes_before = 0;
+			idx_t rows_before = 0;
+			idx_t k0_zero_count = 0;
+			std::set<int64_t> k1_seen;
+			while (bytes_before < (1ULL << 20)) {
+				REQUIRE(client.ReadNext(frame));
+				REQUIRE(static_cast<MessageType>(frame.type) == MessageType::EXCHANGE_ROWS);
+				bytes_before += frame.payload.GetSize();
+				DataChunk rows;
+				ChunkCodec::DecodeRows(frame.payload.get(), frame.payload.GetSize(), mixed_types, rows);
+				rows_before += rows.size();
+				for (idx_t i = 0; i < rows.size(); i++) {
+					if (rows.GetValue(0, i).GetValue<int64_t>() == 0) {
+						k0_zero_count++;
+					}
+					k1_seen.insert(rows.GetValue(1, i).GetValue<int64_t>());
+				}
+			}
+			REQUIRE(rows_before >= 512);
+			REQUIRE(k0_zero_count == 0);
+
+			auto late_k1 = MakeFilter(16, 30720, 30731);
+			late_k1->Shrink(1);
+			client.Send(MessageType::RUNTIME_FILTER, RuntimeFilterMessage {1, late_k1});
+			client.SendCredit(0, 64ULL << 20);
+
+			idx_t total_rows = rows_before;
+			bool finished = false;
+			while (!finished && client.ReadNext(frame)) {
+				const auto type = static_cast<MessageType>(frame.type);
+				if (type == MessageType::EXCHANGE_ROWS) {
+					client.SendCredit(0, frame.payload.GetSize());
+					DataChunk rows;
+					ChunkCodec::DecodeRows(frame.payload.get(), frame.payload.GetSize(), mixed_types, rows);
+					total_rows += rows.size();
+					for (idx_t i = 0; i < rows.size(); i++) {
+						if (rows.GetValue(0, i).GetValue<int64_t>() == 0) {
+							k0_zero_count++;
+						}
+						k1_seen.insert(rows.GetValue(1, i).GetValue<int64_t>());
+					}
+				} else if (type == MessageType::QUERY_FAILED) {
+					FAIL(DecodeMessage<QueryFailedMessage>(frame.payload).error.Message());
+				} else if (type == MessageType::STAGE_FINISHED) {
+					finished = true;
+				}
+			}
+			REQUIRE(finished);
+			REQUIRE(k0_zero_count == 0);
+			REQUIRE(total_rows < 8192);
+			for (int64_t k1 = 30721; k1 <= 30729; k1 += 2) {
+				REQUIRE(k1_seen.count(k1) == 1);
+			}
+			for (const auto k1 : k1_seen) {
+				REQUIRE((k1 < 8192 || (k1 >= 30720 && k1 <= 30730)));
+			}
+			client.Send(MessageType::STOP_QUERY, StopQueryMessage());
+			REQUIRE(client.WaitFor(MessageType::QUERY_STOPPED, frame));
+		}
+
+		// Part B: max_wait_ms = 0 — deliver BOTH Filter 0 and Filter 1 before RUN_QUERY; Filter 0 (allow_late = false)
+		// must still be skipped ALL-OFF while Filter 1 (allow_late = true) applies eagerly.
+		{
+			FilterProtocolClient client(ep0);
+			client.Send(MessageType::START_QUERY, make_mixed_start(/*max_wait_ms=*/0));
+			Frame frame;
+			REQUIRE(client.WaitFor(MessageType::QUERY_READY, frame));
+
+			auto k0_filter = MakeFilter(16, 1, 2);
+			k0_filter->Shrink(1);
+			auto k1_filter = MakeFilter(16, 30720, 30731);
+			k1_filter->Shrink(1);
+			client.Send(MessageType::RUNTIME_FILTER, RuntimeFilterMessage {0, k0_filter});
+			client.Send(MessageType::RUNTIME_FILTER, RuntimeFilterMessage {1, k1_filter});
+			client.SendEmpty(MessageType::RUN_QUERY);
+
+			idx_t k0_zero_count = 0;
+			idx_t k0_one_count = 0;
+			std::set<int64_t> k1_seen;
+			bool finished = false;
+			while (!finished && client.ReadNext(frame)) {
+				const auto type = static_cast<MessageType>(frame.type);
+				if (type == MessageType::EXCHANGE_ROWS) {
+					client.SendCredit(0, frame.payload.GetSize());
+					DataChunk rows;
+					ChunkCodec::DecodeRows(frame.payload.get(), frame.payload.GetSize(), mixed_types, rows);
+					for (idx_t i = 0; i < rows.size(); i++) {
+						if (rows.GetValue(0, i).GetValue<int64_t>() == 0) {
+							k0_zero_count++;
+						} else {
+							k0_one_count++;
+						}
+						k1_seen.insert(rows.GetValue(1, i).GetValue<int64_t>());
+					}
+				} else if (type == MessageType::QUERY_FAILED) {
+					FAIL(DecodeMessage<QueryFailedMessage>(frame.payload).error.Message());
+				} else if (type == MessageType::STAGE_FINISHED) {
+					finished = true;
+				}
+			}
+			REQUIRE(finished);
+			REQUIRE(k0_zero_count == 6);
+			REQUIRE(k0_one_count == 5);
+			REQUIRE(k1_seen.size() == 11);
+			for (int64_t k1 = 30720; k1 <= 30730; k1++) {
+				REQUIRE(k1_seen.count(k1) == 1);
+			}
+			client.Send(MessageType::STOP_QUERY, StopQueryMessage());
+			REQUIRE(client.WaitFor(MessageType::QUERY_STOPPED, frame));
+		}
+	}
+}
+
+TEST_CASE("End-to-end cluster aggregate, perfect hash, and window probes with split keys (DSK-FILTER-017)",
           "[runtime_filter]") {
 	TestCluster cluster(3);
 	TestDirectory directory;
 	auto &con = cluster.Coordinator();
 
 	Run(con, "SET duckskein_execution = 'off'");
-	// Write 3 multi-RG Parquet files for `probe`; each file has a non-matching split-RG key with x = -10 in RG 0 and
-	// x = +15 in RG 15 (full sum = +5 > 0), and file 0 has matching key k = 30721 with x = 16 in RG 15.
+	// Split non-matching keys k = 5, 6, 7 strictly ACROSS files/Workers: each key has x = -10 in one file's RG 0 and
+	// x = +15 in another file's RG 15 (global sum = +5 > 0). Matching key k = 30721 has x = 16 in file 0.
 	for (idx_t f = 0; f < 3; f++) {
 		const int64_t base = NumericCast<int64_t>(f * 32768);
-		const int64_t split_k = base + 5;
+		const int64_t neg_k = 5 + NumericCast<int64_t>(f);
+		const int64_t pos_k = 5 + NumericCast<int64_t>((f + 2) % 3);
 		const string file = directory.Path("probe_" + std::to_string(f) + ".parquet");
-		Run(con, "COPY (SELECT CASE WHEN i = " + std::to_string(base + 5) + " OR i = " + std::to_string(base + 30725) +
-		             " THEN " + std::to_string(split_k) + "::BIGINT WHEN i = " + std::to_string(base + 32767) +
-		             " THEN " + std::to_string(5000000000LL + NumericCast<int64_t>(f)) +
-		             "::BIGINT ELSE i::BIGINT END AS k, "
+		Run(con, "COPY (SELECT CASE WHEN i = " + std::to_string(base + 5) + " THEN " + std::to_string(neg_k) +
+		             "::BIGINT WHEN i = " + std::to_string(base + 30725) + " THEN " + std::to_string(pos_k) +
+		             "::BIGINT WHEN i = " + std::to_string(base + 32767) + " THEN " +
+		             std::to_string(5000000000LL + NumericCast<int64_t>(f)) +
+		             "::BIGINT WHEN i IN (6, 7) THEN (i + 200000)::BIGINT ELSE i::BIGINT END AS k, "
 		             "CASE WHEN i = " +
 		             std::to_string(base + 5) + " THEN -10::BIGINT WHEN i = " + std::to_string(base + 30725) +
 		             " THEN 15::BIGINT WHEN i = 30721 THEN 16::BIGINT ELSE 1::BIGINT END AS x, "
@@ -2035,19 +2532,33 @@ TEST_CASE("End-to-end cluster aggregate, perfect hash, and window probes with sp
 		             std::to_string(base) + ", " + std::to_string(base + 32768) + ") r(i)) TO '" + file +
 		             "' (FORMAT parquet, ROW_GROUP_SIZE 2048)");
 	}
+	// Single 16-RG Parquet file split across Workers via PartialFileScan: RG 0 has (5, -10), RG 15 has (5, +15) and
+	// (30721, 16).
+	const string single_probe_file = directory.Path("single_probe.parquet");
+	Run(con, "COPY (SELECT CASE WHEN i = 5 OR i = 30725 THEN 5::BIGINT WHEN i = 32767 THEN 5000000000::BIGINT "
+	         "ELSE i::BIGINT END AS k, "
+	         "CASE WHEN i = 5 THEN -10::BIGINT WHEN i = 30725 THEN 15::BIGINT WHEN i = 30721 THEN 16::BIGINT "
+	         "ELSE 1::BIGINT END AS x, repeat('x', 256) AS pad FROM range(32768) r(i)) TO '" +
+	             single_probe_file + "' (FORMAT parquet, ROW_GROUP_SIZE 2048)");
+	REQUIRE(std::stoull(GetText(con, "SELECT count(*) FROM parquet_metadata('" + single_probe_file + "')")) >= 16);
+
 	for (idx_t f = 0; f < 3; f++) {
 		const int64_t base = NumericCast<int64_t>(f * 40000);
 		const string file = directory.Path("build_" + std::to_string(f) + ".parquet");
 		Run(con, "COPY (SELECT i::BIGINT AS k, (i + 282) % 1000 AS v FROM range(" + std::to_string(base) + ", " +
 		             std::to_string(base + 40000) + ") r(i)) TO '" + file + "' (FORMAT parquet)");
 	}
-	// Narrow TINYINT tables for PERFECT_HASH_GROUP_BY probe (k in 0..99; k = 5 has x = -10 in RG 0 and +15 in RG 15;
-	// matching key k = 42 has x = 16).
+	// Narrow TINYINT tables for PERFECT_HASH_GROUP_BY probe: k = 5, 6, 7 are split strictly across files/Workers
+	// (x = -10 in one file's RG 0, x = +15 in another file's RG 15, 0 elsewhere for k in {5, 6, 7}; global sum = +5).
 	for (idx_t f = 0; f < 3; f++) {
+		const int64_t neg_i = 5 + NumericCast<int64_t>(f);
+		const int64_t pos_i = 30705 + NumericCast<int64_t>((f + 2) % 3);
 		const string file = directory.Path("ph_probe_" + std::to_string(f) + ".parquet");
 		Run(con, "COPY (SELECT (i % 100)::TINYINT AS k, "
-		         "CASE WHEN i = 5 THEN -10::BIGINT WHEN i = 30705 THEN 15::BIGINT WHEN i = 30742 THEN 16::BIGINT "
-		         "WHEN i % 100 = 5 THEN 0::BIGINT ELSE 1::BIGINT END AS x FROM range(32768) r(i)) TO '" +
+		         "CASE WHEN i = " +
+		             std::to_string(neg_i) + " THEN -10::BIGINT WHEN i = " + std::to_string(pos_i) +
+		             " THEN 15::BIGINT WHEN i = 30742 THEN 16::BIGINT "
+		             "WHEN i % 100 IN (5, 6, 7) THEN 0::BIGINT ELSE 1::BIGINT END AS x FROM range(32768) r(i)) TO '" +
 		             file + "' (FORMAT parquet, ROW_GROUP_SIZE 2048)");
 	}
 	for (idx_t f = 0; f < 3; f++) {
@@ -2057,45 +2568,90 @@ TEST_CASE("End-to-end cluster aggregate, perfect hash, and window probes with sp
 		             file + "' (FORMAT parquet)");
 	}
 	Run(con, "CREATE VIEW probe AS SELECT * FROM '" + directory.Path("probe_*.parquet") + "'");
+	Run(con, "CREATE VIEW single_probe AS SELECT * FROM '" + single_probe_file + "'");
 	Run(con, "CREATE VIEW build AS SELECT * FROM '" + directory.Path("build_*.parquet") + "'");
 	Run(con, "CREATE VIEW probe_ph AS SELECT * FROM '" + directory.Path("ph_probe_*.parquet") + "'");
 	Run(con, "CREATE VIEW build_ph AS SELECT * FROM '" + directory.Path("ph_build_*.parquet") + "'");
+	Run(con, "CREATE TABLE local_build AS SELECT 30721::BIGINT AS k");
+	Run(con, "CREATE TABLE local_build_2x AS SELECT 61442::BIGINT AS k");
+	Run(con, "CREATE TABLE local_ph_build AS SELECT 42::TINYINT AS k");
 	Run(con, "SET ieee_floating_point_ops = false");
 
-	// Verify that DuckDB plans Perfect Hash Group By on the narrow TINYINT aggregate query.
+	// Verify cross-file and single-file split-key invariants before distributed execution.
+	for (const int64_t split_k : {5LL, 6LL, 7LL}) {
+		REQUIRE(GetText(con, "SELECT count(*) FROM probe WHERE k = " + std::to_string(split_k)) == "2");
+		REQUIRE(GetText(con, "SELECT sum(x) FROM probe WHERE k = " + std::to_string(split_k)) == "5");
+		REQUIRE(GetText(con, "SELECT sum(x) FROM probe_ph WHERE k = " + std::to_string(split_k)) == "5");
+	}
+	REQUIRE(GetText(con, "SELECT count(*) FROM single_probe WHERE k = 5") == "2");
+	REQUIRE(GetText(con, "SELECT sum(x) FROM single_probe WHERE k = 5") == "5");
+
+	// Verify that DuckDB plans Perfect Hash Group By on both distributed and local build queries.
 	const string ph_sql = "SELECT a.k FROM (SELECT k FROM probe_ph GROUP BY k HAVING sqrt(sum(x)) > 0) a "
 	                      "JOIN (SELECT k FROM build_ph WHERE v + 1 = 4) b USING (k)";
+	const string local_ph_sql = "SELECT a.k FROM (SELECT k FROM probe_ph GROUP BY k HAVING sqrt(sum(x)) > 0) a "
+	                            "JOIN local_ph_build b USING (k)";
 	REQUIRE(StringUtil::Contains(GetPlan(*Run(con, "EXPLAIN " + ph_sql)), "Perfect Hash Group By"));
+	REQUIRE(StringUtil::Contains(GetPlan(*Run(con, "EXPLAIN " + local_ph_sql)), "Perfect Hash Group By"));
 
-	const string agg_sql = "SELECT a.k FROM (SELECT k FROM probe GROUP BY k HAVING sqrt(sum(x)) > 0) a "
-	                       "JOIN (SELECT k FROM build WHERE v + 1 = 4) b USING (k)";
-	const string fallback_agg_sql =
-	    "SELECT a.k FROM (SELECT k FROM (SELECT k * 2 AS k, x FROM probe) p GROUP BY k HAVING sqrt(sum(x)) > 0) a "
-	    "JOIN (SELECT k * 2 AS k FROM build WHERE v + 1 = 4) b USING (k)";
-	const string win_sql = "SELECT a.k FROM (SELECT k, sum(x) OVER (PARTITION BY k) AS s FROM probe) a "
-	                       "JOIN (SELECT k FROM build WHERE v + 1 = 4) b USING (k) WHERE sqrt(a.s) > 0";
-	const string ordered_win_sql =
-	    "SELECT a.k FROM (SELECT k, sum(x) OVER (PARTITION BY k ORDER BY x DESC) AS s FROM probe) a "
-	    "JOIN (SELECT k FROM build WHERE v + 1 = 4) b USING (k) WHERE sqrt(a.s) > 0";
+	const auto make_probe_queries = [](const string &probe_view, const string &build_subquery,
+	                                   const string &build_2x_subquery) {
+		return vector<string> {
+		    "SELECT a.k FROM (SELECT k FROM " + probe_view + " GROUP BY k HAVING sqrt(sum(x)) > 0) a JOIN " +
+		        build_subquery + " b USING (k)",
+		    "SELECT a.k FROM (SELECT k FROM (SELECT k * 2 AS k, x FROM " + probe_view +
+		        ") p GROUP BY k HAVING sqrt(sum(x)) > 0) a JOIN " + build_2x_subquery + " b USING (k)",
+		    "SELECT a.k FROM (SELECT k, sum(x) OVER (PARTITION BY k) AS s FROM " + probe_view + ") a JOIN " +
+		        build_subquery + " b USING (k) WHERE sqrt(a.s) > 0",
+		    "SELECT a.k FROM (SELECT k, sum(x) OVER (PARTITION BY k ORDER BY x DESC) AS s FROM " + probe_view +
+		        ") a JOIN " + build_subquery + " b USING (k) WHERE sqrt(a.s) > 0",
+		};
+	};
+	const string dist_build = "(SELECT k FROM build WHERE v + 1 = 4)";
+	const string dist_build_2x = "(SELECT k * 2 AS k FROM build WHERE v + 1 = 4)";
+	const auto dist_multi_queries = make_probe_queries("probe", dist_build, dist_build_2x);
+	const auto local_multi_queries = make_probe_queries("probe", "local_build", "local_build_2x");
+	const auto dist_single_queries = make_probe_queries("single_probe", dist_build, dist_build_2x);
+	const auto local_single_queries = make_probe_queries("single_probe", "local_build", "local_build_2x");
 
-	for (const uint32_t wait_ms : {0u, DEFAULT_RUNTIME_FILTER_MAX_WAIT_MS}) {
+	const string union_agg_sql =
+	    "SELECT a.k FROM (SELECT k FROM (SELECT k, x FROM '" + directory.Path("probe_0.parquet") +
+	    "' UNION ALL SELECT k, x FROM '" + directory.Path("probe_1.parquet") + "' UNION ALL SELECT k, x FROM '" +
+	    directory.Path("probe_2.parquet") + "') u GROUP BY k HAVING sqrt(sum(x)) > 0) a JOIN local_build b USING (k)";
+
+	for (const uint32_t wait_ms : {0u, 1u, DEFAULT_RUNTIME_FILTER_MAX_WAIT_MS}) {
 		INFO("runtime_filter_max_wait_ms=" << wait_ms);
 		Run(con, "SET duckskein_runtime_filter_max_wait_ms = " + std::to_string(wait_ms));
-		cluster.Compare(agg_sql);
-		cluster.Compare(fallback_agg_sql);
-		cluster.Compare(win_sql);
-		cluster.Compare(ordered_win_sql);
+		for (const auto &group : {dist_multi_queries, local_multi_queries, dist_single_queries, local_single_queries}) {
+			for (const auto &sql : group) {
+				INFO(sql);
+				cluster.Compare(sql);
+			}
+			// Also verify genuine PhysicalWindow path for unordered sum(x) OVER (PARTITION BY k).
+			Run(con, "SET disabled_optimizers = 'window_self_join'");
+			cluster.Compare(group[2]);
+			Run(con, "RESET disabled_optimizers");
+		}
+		cluster.Compare(union_agg_sql);
 		cluster.Compare(ph_sql);
+		cluster.Compare(local_ph_sql);
 
-		// Also verify genuine PhysicalWindow path for unordered sum(x) OVER (PARTITION BY k).
-		Run(con, "SET disabled_optimizers = 'window_self_join'");
-		cluster.Compare(win_sql);
-		Run(con, "RESET disabled_optimizers");
+		// Confirm non-empty exact results for local_build queries.
+		REQUIRE(Rows(*cluster.RunDistributed(local_multi_queries[0])) == vector<string> {"30721"});
+		REQUIRE(Rows(*cluster.RunDistributed(local_single_queries[0])) == vector<string> {"30721"});
+		REQUIRE(Rows(*cluster.RunDistributed(union_agg_sql)) == vector<string> {"30721"});
+		REQUIRE(Rows(*cluster.RunDistributed(local_ph_sql)) == vector<string> {"42"});
 
-		if (wait_ms == DEFAULT_RUNTIME_FILTER_MAX_WAIT_MS) {
+		if (wait_ms > 0) {
 			Run(con, "SET duckskein_execution = 'force'");
-			REQUIRE(StringUtil::Contains(GetPlan(*Run(con, "EXPLAIN ANALYZE " + agg_sql)), "Runtime Filter 0"));
-			REQUIRE(StringUtil::Contains(GetPlan(*Run(con, "EXPLAIN ANALYZE " + ordered_win_sql)), "Runtime Filter 0"));
+			REQUIRE(StringUtil::Contains(GetPlan(*Run(con, "EXPLAIN ANALYZE " + dist_multi_queries[0])),
+			                             "Runtime Filter 0"));
+			REQUIRE(StringUtil::Contains(GetPlan(*Run(con, "EXPLAIN ANALYZE " + dist_multi_queries[3])),
+			                             "Runtime Filter 0"));
+			REQUIRE(StringUtil::Contains(GetPlan(*Run(con, "EXPLAIN ANALYZE " + local_multi_queries[0])),
+			                             "Runtime Filter 0"));
+			REQUIRE(StringUtil::Contains(GetPlan(*Run(con, "EXPLAIN ANALYZE " + local_single_queries[0])),
+			                             "Runtime Filter 0"));
 		}
 	}
 }

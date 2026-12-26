@@ -31,7 +31,8 @@ struct QuerySettings {
 	idx_t exchange_credit_bytes = 0;
 	// A directory on storage that all nodes share. If it is set, Workers exchange rows through files there.
 	string exchange_spool_uri;
-	// How long a stage waits for its runtime filters after the query runs, in milliseconds
+	// How long a stage waits for late-eligible runtime filters after the query runs, in milliseconds (0 skips
+	// eager-only filters across all Workers; > 0 waits eagerly for them)
 	uint32_t runtime_filter_max_wait_ms = DEFAULT_RUNTIME_FILTER_MAX_WAIT_MS;
 
 	static QuerySettings Read(const ClientContext &context);

@@ -28,7 +28,8 @@ struct RuntimeFilter {
 		// The position of the key in the column ids of the scan, or among the columns of the stage
 		idx_t column = 0;
 		// Whether a filter arriving after the scan starts may activate mid-scan. False below grouping or window
-		// operators, where mid-scan filtering could synthesize partial groups or partitions.
+		// operators, where partial filtering could synthesize partial groups or partitions; such targets run all-off
+		// when runtime_filter_max_wait_ms == 0 and wait eagerly all-on when runtime_filter_max_wait_ms > 0.
 		bool allow_late = true;
 
 		void Serialize(Serializer &serializer) const;
