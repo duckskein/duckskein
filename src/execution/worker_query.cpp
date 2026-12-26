@@ -546,18 +546,20 @@ void WorkerQuery::DiscardFiles() {
 void WorkerQuery::RunStage(const StageTask &task) {
 	const auto metrics = MetricsRegistry::Get(db);
 	bool stage_started = false;
+	// Keep the internal Connection registered until after error/metric recording completes.
+	unique_ptr<Connection> connection;
 	try {
-		auto connection = Connection::CreateInternal(db);
+		connection = make_uniq<Connection>(Connection::CreateInternal(db));
 		{
 			std::lock_guard<std::mutex> guard(lock);
 			if (stopping) {
 				return;
 			}
-			contexts.push_back(connection.context);
+			contexts.push_back(connection->context);
 		}
 		stage_started = true;
 		metrics->RecordWorkerStageStarted();
-		ExecuteStage(*connection.context, task);
+		ExecuteStage(*connection->context, task);
 		metrics->RecordWorkerStageCompleted();
 	} catch (const std::exception &ex) {
 		const ErrorData error(ex);
