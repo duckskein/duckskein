@@ -73,6 +73,10 @@ bool IsSupportedDynamicFilterComparison(ExpressionType type);
 bool IsCompatibleDynamicFilterConstantType(const LogicalType &const_type, const LogicalType &value_type,
                                            bool initialized);
 
+// Validates that a deserialized LogicalType is concrete, well-formed, and within nesting/array bounds.
+// Throws SerializationException on malformed wire types.
+void ValidateSnapshotType(const LogicalType &type, idx_t depth = 0);
+
 // Validates a DynamicFilterData's comparison operator, constant type/value, and compatibility with `value_type`.
 // Throws SerializationException on invalid or mismatched filter state.
 void ValidateDynamicFilterData(const DynamicFilterData &filter_data, const LogicalType &value_type, idx_t depth = 0);

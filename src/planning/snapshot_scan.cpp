@@ -63,7 +63,7 @@ namespace {
 constexpr const char *SNAPSHOT_SCAN_NAME = "duckskein_snapshot_scan";
 constexpr idx_t MAX_WIRE_TYPE_DEPTH = 64;
 
-void ValidateSnapshotType(const LogicalType &type, idx_t depth = 0, idx_t array_elements = 1) {
+void ValidateSnapshotTypeImpl(const LogicalType &type, idx_t depth, idx_t array_elements) {
 	if (depth > MAX_WIRE_TYPE_DEPTH) {
 		throw SerializationException("snapshot scan type exceeds maximum nesting depth");
 	}
@@ -117,7 +117,7 @@ void ValidateSnapshotType(const LogicalType &type, idx_t depth = 0, idx_t array_
 		if (info_type != LogicalTypeInfoType::LIST_TYPE_INFO) {
 			throw SerializationException("snapshot scan LIST type lacks LIST_TYPE_INFO");
 		}
-		ValidateSnapshotType(ListType::GetChildType(type), depth + 1, array_elements);
+		ValidateSnapshotTypeImpl(ListType::GetChildType(type), depth + 1, array_elements);
 		break;
 	case LogicalTypeId::MAP: {
 		if (info_type != LogicalTypeInfoType::LIST_TYPE_INFO) {
@@ -132,8 +132,8 @@ void ValidateSnapshotType(const LogicalType &type, idx_t depth = 0, idx_t array_
 		    fields[1].first.GetIdentifierName() != "value") {
 			throw SerializationException("snapshot scan MAP child STRUCT must have 'key' and 'value' fields");
 		}
-		ValidateSnapshotType(fields[0].second, depth + 1, array_elements);
-		ValidateSnapshotType(fields[1].second, depth + 1, array_elements);
+		ValidateSnapshotTypeImpl(fields[0].second, depth + 1, array_elements);
+		ValidateSnapshotTypeImpl(fields[1].second, depth + 1, array_elements);
 		break;
 	}
 	case LogicalTypeId::STRUCT:
@@ -142,7 +142,7 @@ void ValidateSnapshotType(const LogicalType &type, idx_t depth = 0, idx_t array_
 			throw SerializationException("snapshot scan STRUCT type lacks STRUCT_TYPE_INFO");
 		}
 		for (const auto &child : StructType::GetChildTypes(type)) {
-			ValidateSnapshotType(child.second, depth + 1, array_elements);
+			ValidateSnapshotTypeImpl(child.second, depth + 1, array_elements);
 		}
 		break;
 	case LogicalTypeId::UNION: {
@@ -155,7 +155,7 @@ void ValidateSnapshotType(const LogicalType &type, idx_t depth = 0, idx_t array_
 			throw SerializationException("snapshot scan UNION type is malformed");
 		}
 		for (idx_t i = 1; i < members.size(); i++) {
-			ValidateSnapshotType(members[i].second, depth + 1, array_elements);
+			ValidateSnapshotTypeImpl(members[i].second, depth + 1, array_elements);
 		}
 		break;
 	}
@@ -173,7 +173,7 @@ void ValidateSnapshotType(const LogicalType &type, idx_t depth = 0, idx_t array_
 		if (size == 0 || size > ArrayType::MAX_ARRAY_SIZE || size > ArrayType::MAX_ARRAY_SIZE / array_elements) {
 			throw SerializationException("snapshot scan ARRAY size is out of range");
 		}
-		ValidateSnapshotType(ArrayType::GetChildType(type), depth + 1, array_elements * size);
+		ValidateSnapshotTypeImpl(ArrayType::GetChildType(type), depth + 1, array_elements * size);
 		break;
 	}
 	default:
@@ -2235,6 +2235,10 @@ void EnsureSchemaCoversColumn(FrozenSnapshotScan &frozen, idx_t col_idx) {
 }
 
 } // namespace
+
+void ValidateSnapshotType(const LogicalType &type, idx_t depth) {
+	ValidateSnapshotTypeImpl(type, depth, 1);
+}
 
 bool IsSupportedDynamicFilterComparison(ExpressionType type) {
 	switch (type) {

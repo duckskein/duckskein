@@ -24,8 +24,29 @@
 #include "duckdb/common/types/interval.hpp"
 #include "duckdb/common/types/variant.hpp"
 #include "duckdb/execution/execution_context.hpp"
+#include "duckdb/execution/operator/aggregate/physical_hash_aggregate.hpp"
+#include "duckdb/execution/operator/aggregate/physical_limited_distinct.hpp"
+#include "duckdb/execution/operator/aggregate/physical_perfecthash_aggregate.hpp"
+#include "duckdb/execution/operator/aggregate/physical_streaming_window.hpp"
+#include "duckdb/execution/operator/aggregate/physical_ungrouped_aggregate.hpp"
+#include "duckdb/execution/operator/aggregate/physical_window.hpp"
+#include "duckdb/execution/operator/filter/physical_filter.hpp"
+#include "duckdb/execution/operator/helper/physical_limit.hpp"
+#include "duckdb/execution/operator/helper/physical_streaming_limit.hpp"
+#include "duckdb/execution/operator/join/join_filter_pushdown.hpp"
+#include "duckdb/execution/operator/join/physical_asof_join.hpp"
+#include "duckdb/execution/operator/join/physical_blockwise_nl_join.hpp"
+#include "duckdb/execution/operator/join/physical_hash_join.hpp"
+#include "duckdb/execution/operator/join/physical_iejoin.hpp"
+#include "duckdb/execution/operator/join/physical_nested_loop_join.hpp"
+#include "duckdb/execution/operator/join/physical_piecewise_merge_join.hpp"
+#include "duckdb/execution/operator/order/physical_order.hpp"
 #include "duckdb/execution/operator/order/physical_top_n.hpp"
 #include "duckdb/execution/operator/persistent/physical_copy_to_file.hpp"
+#include "duckdb/execution/operator/projection/physical_projection.hpp"
+#include "duckdb/execution/operator/projection/physical_unnest.hpp"
+#include "duckdb/execution/operator/scan/physical_dummy_scan.hpp"
+#include "duckdb/execution/operator/scan/physical_expression_scan.hpp"
 #include "duckdb/execution/operator/scan/physical_table_scan.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/parallel/thread_context.hpp"
@@ -49,6 +70,7 @@
 #include "duckdb/parser/expression/type_expression.hpp"
 #include "duckdb/parser/parsed_data/create_scalar_function_info.hpp"
 #include "duckdb/parser/parser.hpp"
+#include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_between_expression.hpp"
 #include "duckdb/planner/expression/bound_case_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
@@ -61,6 +83,8 @@
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/expression/bound_parameter_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
+#include "duckdb/planner/expression/bound_unnest_expression.hpp"
+#include "duckdb/planner/expression/bound_window_expression.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/filter/null_filter.hpp"
 #include "duckdb/planner/filter/table_filter_functions.hpp"
@@ -11461,6 +11485,929 @@ TEST_CASE("SnapshotScan rejects select-only internal table filter functions outs
 			REQUIRE_FALSE(eval_filter.EvaluateWithConstant(*con.context, Value::INTEGER(10)));
 			REQUIRE(eval_filter.EvaluateWithConstant(*con.context, Value::INTEGER(2)));
 			check_single_col("SELECT k FROM lake_select_only()", std::move(not_opt), true, true);
+		}
+	});
+}
+
+TEST_CASE("DecodePlan validates table filter functions across PhysicalFilter and all expression-carrying operators "
+          "(DSK-SOURCE-018, DSK-IR-009)",
+          "[lakehouse][hardening][decode_plan_operators]") {
+	TestCluster cluster;
+	TestDirectory dir;
+	auto &con = cluster.Coordinator();
+	const auto pq_path = dir.Path("op_filters.parquet");
+	Run(con, "COPY (SELECT printf('s%04d', i) AS s, i::INT AS k, (i % 5)::INT AS g, "
+	         "[i::INT, (i + 1)::INT] AS l "
+	         "FROM range(0, 100) t(i)) TO '" +
+	             pq_path + "' (FORMAT parquet, ROW_GROUP_SIZE 50)");
+
+	auto plan_sql = [&](const string &sql) {
+		Parser parser(*con.context);
+		parser.ParseQuery(sql);
+		Planner planner(*con.context);
+		planner.CreatePlan(std::move(parser.statements[0]));
+		Optimizer optimizer(*planner.binder, *con.context);
+		auto optimized = optimizer.Optimize(std::move(planner.plan));
+		return PhysicalPlanGenerator(*con.context).Plan(std::move(optimized));
+	};
+
+	auto find_op = [](PhysicalOperator &root, PhysicalOperatorType target) -> PhysicalOperator * {
+		std::function<PhysicalOperator *(PhysicalOperator &)> walk = [&](PhysicalOperator &op) -> PhysicalOperator * {
+			if (op.type == target) {
+				return &op;
+			}
+			for (auto &child : op.children) {
+				if (auto *found = walk(child.get())) {
+					return found;
+				}
+			}
+			return nullptr;
+		};
+		return walk(root);
+	};
+
+	auto make_dyn = [&](const LogicalType &type, const Value &val, idx_t col_idx = 0) {
+		auto fd = make_shared_ptr<DynamicFilterData>(ExpressionType::COMPARE_LESSTHAN, val);
+		return CreateDynamicFilterExpression(fd, type, make_uniq<BoundReferenceExpression>(type, col_idx));
+	};
+
+	auto make_sel_opt = [&](unique_ptr<Expression> child_expr, const LogicalType &type, idx_t col_idx,
+	                        idx_t n_vectors_to_check) {
+		auto fn = CreateSelectivityOptionalFilterExpression(std::move(child_expr), type, 0.5f, n_vectors_to_check);
+		fn->Cast<BoundFunctionExpression>().GetChildrenMutable()[0] =
+		    make_uniq<BoundReferenceExpression>(type, col_idx);
+		return fn;
+	};
+
+	auto make_opt = [&](unique_ptr<Expression> child_expr, const LogicalType &type, idx_t col_idx) {
+		auto fn = CreateOptionalFilterExpression(std::move(child_expr), type);
+		fn->Cast<BoundFunctionExpression>().GetChildrenMutable()[0] =
+		    make_uniq<BoundReferenceExpression>(type, col_idx);
+		return fn;
+	};
+
+	auto check_roundtrip = [&](PhysicalOperator &root, bool expect_ok) {
+		const auto encoded = EncodePlan(*con.context, root);
+		PhysicalPlan restored(Allocator::Get(*con.context));
+		if (expect_ok) {
+			REQUIRE_NOTHROW(DecodePlan(*con.context, encoded, restored));
+		} else {
+			REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+		}
+	};
+
+	Run(con, "SET duckskein_execution = 'off'");
+	con.context->RunFunctionInTransaction([&]() {
+		// PhysicalFilter positive controls: legitimate pushed OptionalFilter and SelectivityOptionalFilter referencing
+		// column 1 (BoundRef(1)) on a 2-column child (VARCHAR, INTEGER), plus inner BoundRef(0).
+		{
+			auto phys = plan_sql("SELECT s, k FROM read_parquet('" + pq_path + "')");
+			auto &scan = phys->Root();
+			REQUIRE(scan.types.size() == 2);
+			REQUIRE(scan.types[0] == LogicalType::VARCHAR);
+			REQUIRE(scan.types[1] == LogicalType::INTEGER);
+			vector<unique_ptr<Expression>> sel;
+			sel.push_back(make_opt(make_dyn(LogicalType::INTEGER, Value::INTEGER(50), 0), LogicalType::INTEGER, 1));
+			sel.push_back(
+			    make_sel_opt(make_dyn(LogicalType::INTEGER, Value::INTEGER(40), 0), LogicalType::INTEGER, 1, 6));
+			auto &filter = phys->Make<PhysicalFilter>(scan.types, std::move(sel), 10);
+			filter.children.push_back(scan);
+			check_roundtrip(filter, true);
+		}
+
+		// PhysicalFilter negative cases: 0-child DynamicFilter, SelectivityOptionalFilter(n_vectors=10),
+		// NOT(DynamicFilter), type-mismatched BoundRef(0, INT) on VARCHAR column 0, OOB BoundRef, non-BOOLEAN expr.
+		{
+			auto make_filter_over_scan = [&](unique_ptr<Expression> expr,
+			                                 unique_ptr<PhysicalPlan> &phys_out) -> PhysicalOperator & {
+				phys_out = plan_sql("SELECT s, k FROM read_parquet('" + pq_path + "')");
+				auto &scan = phys_out->Root();
+				vector<unique_ptr<Expression>> sel;
+				sel.push_back(std::move(expr));
+				auto &filter = phys_out->Make<PhysicalFilter>(scan.types, std::move(sel), 10);
+				filter.children.push_back(scan);
+				return filter;
+			};
+
+			// 0-child DynamicFilter.
+			{
+				unique_ptr<PhysicalPlan> phys;
+				auto dyn = make_dyn(LogicalType::INTEGER, Value::INTEGER(50), 1);
+				dyn->Cast<BoundFunctionExpression>().GetChildrenMutable().clear();
+				check_roundtrip(make_filter_over_scan(std::move(dyn), phys), false);
+			}
+			// SelectivityOptionalFilter with n_vectors_to_check = 10.
+			{
+				unique_ptr<PhysicalPlan> phys;
+				auto bad_sel =
+				    make_sel_opt(make_dyn(LogicalType::INTEGER, Value::INTEGER(50), 0), LogicalType::INTEGER, 1, 10);
+				check_roundtrip(make_filter_over_scan(std::move(bad_sel), phys), false);
+			}
+			// NOT(DynamicFilter) inside PhysicalFilter (Execute context).
+			{
+				unique_ptr<PhysicalPlan> phys;
+				auto not_op = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_NOT, LogicalType::BOOLEAN);
+				not_op->GetChildrenMutable().push_back(make_dyn(LogicalType::INTEGER, Value::INTEGER(50), 1));
+				check_roundtrip(make_filter_over_scan(std::move(not_op), phys), false);
+			}
+			// Type-mismatched BoundRef(0, INT) against VARCHAR column 0.
+			{
+				unique_ptr<PhysicalPlan> phys;
+				check_roundtrip(make_filter_over_scan(make_dyn(LogicalType::INTEGER, Value::INTEGER(50), 0), phys),
+				                false);
+			}
+			// Out-of-bounds BoundRef(9, INT).
+			{
+				unique_ptr<PhysicalPlan> phys;
+				check_roundtrip(make_filter_over_scan(make_dyn(LogicalType::INTEGER, Value::INTEGER(50), 9), phys),
+				                false);
+			}
+			// Non-BOOLEAN PhysicalFilter expression.
+			{
+				unique_ptr<PhysicalPlan> phys;
+				check_roundtrip(
+				    make_filter_over_scan(make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 1), phys), false);
+			}
+		}
+
+		// PhysicalProjection::select_list hiding a DynamicFilter.
+		{
+			auto phys = plan_sql("SELECT k + 1 FROM read_parquet('" + pq_path + "')");
+			auto *proj = find_op(phys->Root(), PhysicalOperatorType::PROJECTION);
+			REQUIRE(proj != nullptr);
+			proj->Cast<PhysicalProjection>().select_list[0] = make_dyn(LogicalType::INTEGER, Value::INTEGER(10), 0);
+			check_roundtrip(phys->Root(), false);
+		}
+
+		// PhysicalUnnest::select_list (BoundUnnestExpression::Child) hiding a DynamicFilter.
+		{
+			auto phys = plan_sql("SELECT unnest(l) FROM read_parquet('" + pq_path + "')");
+			auto *unnest = find_op(phys->Root(), PhysicalOperatorType::UNNEST);
+			REQUIRE(unnest != nullptr);
+			auto &unnest_expr = unnest->Cast<PhysicalUnnest>().select_list[0]->Cast<BoundUnnestExpression>();
+			unnest_expr.ChildMutable() = make_dyn(LogicalType::INTEGER, Value::INTEGER(10), 0);
+			check_roundtrip(phys->Root(), false);
+		}
+
+		// PhysicalExpressionScan::expressions hiding a DynamicFilter.
+		{
+			auto phys = plan_sql("SELECT k FROM read_parquet('" + pq_path + "')");
+			auto &scan = phys->Root();
+			vector<vector<unique_ptr<Expression>>> rows(1);
+			rows[0].push_back(make_dyn(LogicalType::INTEGER, Value::INTEGER(1), 0));
+			auto &escan =
+			    phys->Make<PhysicalExpressionScan>(vector<LogicalType> {LogicalType::BOOLEAN}, std::move(rows), 1);
+			escan.children.push_back(scan);
+			check_roundtrip(escan, false);
+		}
+
+		// PhysicalOrder::orders hiding a DynamicFilter.
+		{
+			auto phys = plan_sql("SELECT k FROM read_parquet('" + pq_path + "') ORDER BY k");
+			auto *order = find_op(phys->Root(), PhysicalOperatorType::ORDER_BY);
+			REQUIRE(order != nullptr);
+			order->Cast<PhysicalOrder>().orders[0].expression = make_dyn(LogicalType::INTEGER, Value::INTEGER(10), 0);
+			check_roundtrip(phys->Root(), false);
+		}
+
+		// PhysicalTopN::orders hiding a DynamicFilter (even when top_n.dynamic_filter is null).
+		{
+			auto phys = plan_sql("SELECT k FROM read_parquet('" + pq_path + "') ORDER BY k LIMIT 3");
+			auto *top_n = find_op(phys->Root(), PhysicalOperatorType::TOP_N);
+			REQUIRE(top_n != nullptr);
+			auto &tn = top_n->Cast<PhysicalTopN>();
+			tn.dynamic_filter.reset();
+			tn.orders[0].expression = make_dyn(LogicalType::INTEGER, Value::INTEGER(10), 0);
+			check_roundtrip(phys->Root(), false);
+		}
+
+		// PhysicalLimit and PhysicalStreamingLimit expression limits hiding a DynamicFilter.
+		{
+			auto phys = plan_sql("SELECT k FROM read_parquet('" + pq_path + "')");
+			auto &scan = phys->Root();
+			auto &lim = phys->Make<PhysicalLimit>(
+			    scan.types, BoundLimitNode::ExpressionValue(make_dyn(LogicalType::INTEGER, Value::INTEGER(5), 0)),
+			    BoundLimitNode(), 10);
+			lim.children.push_back(scan);
+			check_roundtrip(lim, false);
+		}
+		{
+			auto phys = plan_sql("SELECT k FROM read_parquet('" + pq_path + "')");
+			auto &scan = phys->Root();
+			auto &slim = phys->Make<PhysicalStreamingLimit>(
+			    scan.types, BoundLimitNode(),
+			    BoundLimitNode::ExpressionValue(make_dyn(LogicalType::INTEGER, Value::INTEGER(5), 0)), 10, true);
+			slim.children.push_back(scan);
+			check_roundtrip(slim, false);
+		}
+
+		// PhysicalHashJoin: condition LHS, residual predicate, and filter_pushdown->min_max_aggregates.
+		{
+			const string join_sql = "SELECT a.k FROM read_parquet('" + pq_path + "') a JOIN read_parquet('" + pq_path +
+			                        "') b ON a.k = b.k AND a.g < b.g";
+			auto phys = plan_sql(join_sql);
+			auto *hj = find_op(phys->Root(), PhysicalOperatorType::HASH_JOIN);
+			REQUIRE(hj != nullptr);
+			check_roundtrip(phys->Root(), true);
+
+			// Condition LHS.
+			{
+				auto p = plan_sql(join_sql);
+				auto &j = find_op(p->Root(), PhysicalOperatorType::HASH_JOIN)->Cast<PhysicalHashJoin>();
+				j.conditions[0].LeftReference() = make_dyn(LogicalType::INTEGER, Value::INTEGER(10), 0);
+				check_roundtrip(p->Root(), false);
+			}
+			// Residual predicate.
+			{
+				auto p = plan_sql(join_sql);
+				auto &j = find_op(p->Root(), PhysicalOperatorType::HASH_JOIN)->Cast<PhysicalHashJoin>();
+				j.predicate = make_dyn(LogicalType::INTEGER, Value::INTEGER(10), 0);
+				check_roundtrip(p->Root(), false);
+			}
+			// filter_pushdown->min_max_aggregates.
+			{
+				auto p = plan_sql(join_sql);
+				auto &j = find_op(p->Root(), PhysicalOperatorType::HASH_JOIN)->Cast<PhysicalHashJoin>();
+				REQUIRE(j.filter_pushdown != nullptr);
+				REQUIRE(!j.filter_pushdown->min_max_aggregates.empty());
+				j.filter_pushdown->min_max_aggregates[0]->Cast<BoundAggregateExpression>().GetFilterMutable() =
+				    make_dyn(LogicalType::INTEGER, Value::INTEGER(10), 0);
+				check_roundtrip(p->Root(), false);
+			}
+		}
+
+		// PhysicalPiecewiseMergeJoin, PhysicalIEJoin, PhysicalAsOfJoin, PhysicalBlockwiseNLJoin,
+		// PhysicalNestedLoopJoin.
+		{
+			auto make_two_scans =
+			    [&](unique_ptr<PhysicalPlan> &phys_out) -> pair<PhysicalOperator *, PhysicalOperator *> {
+				phys_out = plan_sql("SELECT k, g FROM read_parquet('" + pq_path + "')");
+				auto &left = phys_out->Root();
+				auto &right = phys_out->Make<PhysicalDummyScan>(left.types, 1);
+				return {&left, &right};
+			};
+			// PIECEWISE_MERGE_JOIN (lhs_orders).
+			{
+				unique_ptr<PhysicalPlan> phys;
+				auto [left, right] = make_two_scans(phys);
+				auto &pmj = phys->Make<PhysicalPiecewiseMergeJoin>(left->types, JoinType::INNER, 10)
+				                .Cast<PhysicalPiecewiseMergeJoin>();
+				pmj.children.push_back(*left);
+				pmj.children.push_back(*right);
+				pmj.conditions.emplace_back(make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0),
+				                            make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0),
+				                            ExpressionType::COMPARE_LESSTHAN);
+				pmj.lhs_orders.emplace_back(OrderType::ASCENDING, OrderByNullType::NULLS_LAST,
+				                            make_dyn(LogicalType::INTEGER, Value::INTEGER(10), 0));
+				pmj.rhs_orders.emplace_back(OrderType::ASCENDING, OrderByNullType::NULLS_LAST,
+				                            make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0));
+				check_roundtrip(pmj, false);
+			}
+			// IE_JOIN (rhs_orders).
+			{
+				unique_ptr<PhysicalPlan> phys;
+				auto [left, right] = make_two_scans(phys);
+				auto &iej = phys->Make<PhysicalIEJoin>(left->types, JoinType::INNER, 10).Cast<PhysicalIEJoin>();
+				iej.children.push_back(*left);
+				iej.children.push_back(*right);
+				iej.conditions.emplace_back(make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0),
+				                            make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0),
+				                            ExpressionType::COMPARE_LESSTHAN);
+				iej.lhs_orders.emplace_back(OrderType::ASCENDING, OrderByNullType::NULLS_LAST,
+				                            make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0));
+				iej.rhs_orders.emplace_back(OrderType::ASCENDING, OrderByNullType::NULLS_LAST,
+				                            make_dyn(LogicalType::INTEGER, Value::INTEGER(10), 0));
+				check_roundtrip(iej, false);
+			}
+			// ASOF_JOIN (lhs_partitions).
+			{
+				unique_ptr<PhysicalPlan> phys;
+				auto [left, right] = make_two_scans(phys);
+				auto &asof = phys->Make<PhysicalAsOfJoin>(left->types, JoinType::INNER, 10).Cast<PhysicalAsOfJoin>();
+				asof.children.push_back(*left);
+				asof.children.push_back(*right);
+				asof.conditions.emplace_back(make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0),
+				                             make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0),
+				                             ExpressionType::COMPARE_GREATERTHANOREQUALTO);
+				asof.lhs_partitions.push_back(make_dyn(LogicalType::INTEGER, Value::INTEGER(10), 0));
+				asof.lhs_orders.emplace_back(OrderType::ASCENDING, OrderByNullType::NULLS_LAST,
+				                             make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0));
+				asof.rhs_orders.emplace_back(OrderType::ASCENDING, OrderByNullType::NULLS_LAST,
+				                             make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0));
+				check_roundtrip(asof, false);
+			}
+			// BLOCKWISE_NL_JOIN (condition).
+			{
+				unique_ptr<PhysicalPlan> phys;
+				auto [left, right] = make_two_scans(phys);
+				auto &bnl = phys->Make<PhysicalBlockwiseNLJoin>(left->types, *left, *right,
+				                                                make_dyn(LogicalType::INTEGER, Value::INTEGER(10), 0),
+				                                                JoinType::INNER, 10);
+				check_roundtrip(bnl, false);
+			}
+			// NESTED_LOOP_JOIN (condition RHS).
+			{
+				unique_ptr<PhysicalPlan> phys;
+				auto [left, right] = make_two_scans(phys);
+				auto &nlj =
+				    phys->Make<PhysicalNestedLoopJoin>(left->types, JoinType::INNER, 10).Cast<PhysicalNestedLoopJoin>();
+				nlj.children.push_back(*left);
+				nlj.children.push_back(*right);
+				nlj.conditions.emplace_back(make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0),
+				                            make_dyn(LogicalType::INTEGER, Value::INTEGER(10), 0),
+				                            ExpressionType::COMPARE_EQUAL);
+				check_roundtrip(nlj, false);
+			}
+		}
+
+		// Aggregates: PhysicalHashAggregate (order_bys), PhysicalPerfectHashAggregate (order_bys),
+		// PhysicalUngroupedAggregate (children & filter), PhysicalLimitedDistinct (groups).
+		auto attach_dyn_order = [&](BoundAggregateExpression &aggr) {
+			auto order_bys = make_uniq<BoundOrderModifier>();
+			order_bys->orders.emplace_back(OrderType::ASCENDING, OrderByNullType::NULLS_LAST,
+			                               make_dyn(LogicalType::INTEGER, Value::INTEGER(10), 0));
+			aggr.GetOrderBysMutable() = std::move(order_bys);
+		};
+		{
+			auto phys = plan_sql("SELECT s, count(*) FROM read_parquet('" + pq_path + "') GROUP BY s");
+			auto *hagg = find_op(phys->Root(), PhysicalOperatorType::HASH_GROUP_BY);
+			REQUIRE(hagg != nullptr);
+			auto &aggr = hagg->Cast<PhysicalHashAggregate>()
+			                 .grouped_aggregate_data.aggregates[0]
+			                 ->Cast<BoundAggregateExpression>();
+			attach_dyn_order(aggr);
+			check_roundtrip(phys->Root(), false);
+		}
+		{
+			auto phys = plan_sql("SELECT g, count(*) FROM read_parquet('" + pq_path + "') GROUP BY g");
+			auto *phagg = find_op(phys->Root(), PhysicalOperatorType::PERFECT_HASH_GROUP_BY);
+			if (phagg) {
+				auto &aggr =
+				    phagg->Cast<PhysicalPerfectHashAggregate>().aggregates[0]->Cast<BoundAggregateExpression>();
+				attach_dyn_order(aggr);
+				check_roundtrip(phys->Root(), false);
+			} else {
+				auto p = plan_sql("SELECT g, count(*) FROM read_parquet('" + pq_path + "') GROUP BY g");
+				auto &hagg = find_op(p->Root(), PhysicalOperatorType::HASH_GROUP_BY)->Cast<PhysicalHashAggregate>();
+				vector<unique_ptr<Expression>> aggs;
+				auto aggr_copy = hagg.grouped_aggregate_data.aggregates[0]->Copy();
+				attach_dyn_order(aggr_copy->Cast<BoundAggregateExpression>());
+				aggs.push_back(std::move(aggr_copy));
+				vector<unique_ptr<Expression>> groups;
+				groups.push_back(make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0));
+				auto stats = NumericStats::CreateUnknown(LogicalType::INTEGER);
+				NumericStats::SetMin(stats, Value::INTEGER(0));
+				NumericStats::SetMax(stats, Value::INTEGER(5));
+				vector<unique_ptr<BaseStatistics>> group_stats;
+				group_stats.push_back(stats.ToUnique());
+				auto &ph = p->Make<PhysicalPerfectHashAggregate>(*con.context, hagg.types, std::move(aggs),
+				                                                 std::move(groups), group_stats, vector<idx_t> {4}, 5);
+				ph.children.push_back(hagg.children[0]);
+				check_roundtrip(ph, false);
+			}
+		}
+		{
+			auto phys = plan_sql("SELECT sum(k) FILTER (WHERE k > 0) FROM read_parquet('" + pq_path + "')");
+			auto *uagg = find_op(phys->Root(), PhysicalOperatorType::UNGROUPED_AGGREGATE);
+			REQUIRE(uagg != nullptr);
+			uagg->Cast<PhysicalUngroupedAggregate>()
+			    .aggregates[0]
+			    ->Cast<BoundAggregateExpression>()
+			    .GetFilterMutable() = make_dyn(LogicalType::INTEGER, Value::INTEGER(10), 0);
+			check_roundtrip(phys->Root(), false);
+		}
+		{
+			auto phys = plan_sql("SELECT DISTINCT k FROM read_parquet('" + pq_path + "') LIMIT 3");
+			auto *ld = find_op(phys->Root(), PhysicalOperatorType::LIMITED_DISTINCT);
+			REQUIRE(ld != nullptr);
+			ld->Cast<PhysicalLimitedDistinct>().groups[0] = make_dyn(LogicalType::INTEGER, Value::INTEGER(10), 0);
+			check_roundtrip(phys->Root(), false);
+		}
+
+		// Windows: PhysicalWindow (BoundWindowExpression partitions/orders/children/filter/start/end/arg_orders) and
+		// PhysicalStreamingWindow.
+		{
+			const string win_sql = "SELECT sum(k ORDER BY g) FILTER (WHERE k > 0) "
+			                       "OVER (PARTITION BY s ORDER BY k ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) "
+			                       "FROM read_parquet('" +
+			                       pq_path + "')";
+			{
+				auto phys = plan_sql(win_sql);
+				auto *win = find_op(phys->Root(), PhysicalOperatorType::WINDOW);
+				REQUIRE(win != nullptr);
+				check_roundtrip(phys->Root(), true);
+				auto &wexpr = win->Cast<PhysicalWindow>().select_list[0]->Cast<BoundWindowExpression>();
+				wexpr.FilterMutable() = make_dyn(LogicalType::INTEGER, Value::INTEGER(10), 0);
+				check_roundtrip(phys->Root(), false);
+			}
+			{
+				auto phys = plan_sql(win_sql);
+				auto &wexpr = find_op(phys->Root(), PhysicalOperatorType::WINDOW)
+				                  ->Cast<PhysicalWindow>()
+				                  .select_list[0]
+				                  ->Cast<BoundWindowExpression>();
+				wexpr.ArgOrdersMutable()[0].expression = make_dyn(LogicalType::INTEGER, Value::INTEGER(10), 0);
+				check_roundtrip(phys->Root(), false);
+			}
+		}
+		{
+			auto phys = plan_sql("SELECT row_number() OVER () FROM read_parquet('" + pq_path + "')");
+			auto *swin = find_op(phys->Root(), PhysicalOperatorType::STREAMING_WINDOW);
+			REQUIRE(swin != nullptr);
+			swin->Cast<PhysicalStreamingWindow>().select_list[0]->Cast<BoundWindowExpression>().FilterMutable() =
+			    make_dyn(LogicalType::INTEGER, Value::INTEGER(10), 0);
+			check_roundtrip(phys->Root(), false);
+		}
+
+		// PhysicalCopyToFile (partition_path_expression and order_columns).
+		{
+			const auto copy_out = dir.Path("copy_out");
+			auto phys = plan_sql("COPY (SELECT k, g FROM read_parquet('" + pq_path + "')) TO '" + copy_out +
+			                     "' (FORMAT parquet, PER_THREAD_OUTPUT)");
+			auto *copy_op = find_op(phys->Root(), PhysicalOperatorType::COPY_TO_FILE);
+			REQUIRE(copy_op != nullptr);
+			copy_op->Cast<PhysicalCopyToFile>().partition_path_expression =
+			    make_dyn(LogicalType::INTEGER, Value::INTEGER(10), 0);
+			check_roundtrip(phys->Root(), false);
+		}
+		{
+			const auto copy_out = dir.Path("copy_out2");
+			auto phys = plan_sql("COPY (SELECT k, g FROM read_parquet('" + pq_path + "')) TO '" + copy_out +
+			                     "' (FORMAT parquet, PER_THREAD_OUTPUT)");
+			auto *copy_op = find_op(phys->Root(), PhysicalOperatorType::COPY_TO_FILE);
+			REQUIRE(copy_op != nullptr);
+			copy_op->Cast<PhysicalCopyToFile>().order_columns.emplace_back(
+			    OrderType::ASCENDING, OrderByNullType::NULLS_LAST,
+			    make_dyn(LogicalType::INTEGER, Value::INTEGER(10), 0));
+			check_roundtrip(phys->Root(), false);
+		}
+	});
+}
+
+TEST_CASE("DecodePlan validates lambda bodies, captures, and table filter metadata on non-snapshot scans "
+          "(DSK-SOURCE-018, DSK-IR-009)",
+          "[lakehouse][hardening][decode_plan_lambda_filters]") {
+	TestCluster cluster;
+	TestDirectory dir;
+	auto &con = cluster.Coordinator();
+	const auto pq_path = dir.Path("lambda_filters.parquet");
+	Run(con, "COPY (SELECT i::INT AS k, printf('s%04d', i) AS s, [i::INT, (i + 1)::INT] AS l "
+	         "FROM range(0, 60) t(i)) TO '" +
+	             pq_path + "' (FORMAT parquet, ROW_GROUP_SIZE 30)");
+
+	// Positive controls: valid read_parquet queries using list_filter and invoke in WHERE run distributed cleanly.
+	for (const auto &sql : vector<string> {
+	         "SELECT k FROM read_parquet('" + pq_path + "') WHERE len(list_filter(l, lambda x: x > 50)) > 0",
+	         "SELECT k FROM read_parquet('" + pq_path + "') WHERE invoke(lambda x: x + 1, k) > 55",
+	     }) {
+		Run(con, "SET duckskein_execution = 'off'");
+		const auto expected = Rows(*con.Query(sql));
+		REQUIRE(!expected.empty());
+		REQUIRE(Rows(*cluster.RunDistributed(sql)) == expected);
+	}
+
+	auto build_scan = [&](const string &sql, unique_ptr<PhysicalPlan> &phys_out) -> PhysicalTableScan & {
+		Parser parser(*con.context);
+		parser.ParseQuery(sql);
+		Planner planner(*con.context);
+		planner.CreatePlan(std::move(parser.statements[0]));
+		Optimizer optimizer(*planner.binder, *con.context);
+		auto optimized = optimizer.Optimize(std::move(planner.plan));
+		phys_out = PhysicalPlanGenerator(*con.context).Plan(std::move(optimized));
+		std::function<PhysicalTableScan *(PhysicalOperator &)> find_scan =
+		    [&](PhysicalOperator &op) -> PhysicalTableScan * {
+			if (op.type == PhysicalOperatorType::TABLE_SCAN) {
+				return &op.Cast<PhysicalTableScan>();
+			}
+			for (auto &child : op.children) {
+				if (auto *found = find_scan(child.get())) {
+					return found;
+				}
+			}
+			return nullptr;
+		};
+		auto *scan = find_scan(phys_out->Root());
+		REQUIRE(scan != nullptr);
+		return *scan;
+	};
+
+	auto make_dyn = [&]() {
+		auto fd = make_shared_ptr<DynamicFilterData>(ExpressionType::COMPARE_LESSTHAN, Value::INTEGER(10));
+		return CreateDynamicFilterExpression(fd, LogicalType::INTEGER);
+	};
+
+	auto make_cmp = [&]() {
+		return BoundComparisonExpression::Create(ExpressionType::COMPARE_GREATERTHAN,
+		                                         make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0),
+		                                         make_uniq<BoundConstantExpression>(Value::INTEGER(5)));
+	};
+
+	Run(con, "SET duckskein_execution = 'off'");
+	con.context->RunFunctionInTransaction([&]() {
+		auto check_single_col = [&](unique_ptr<Expression> expr, bool expect_ok) {
+			unique_ptr<PhysicalPlan> phys;
+			auto &scan = build_scan("SELECT k FROM read_parquet('" + pq_path + "')", phys);
+			scan.table_filters = make_uniq<TableFilterSet>();
+			scan.table_filters->PushFilter(ProjectionIndex(0), make_uniq<ExpressionFilter>(std::move(expr)));
+			const auto encoded = EncodePlan(*con.context, scan);
+			PhysicalPlan restored(Allocator::Get(*con.context));
+			if (expect_ok) {
+				REQUIRE_NOTHROW(DecodePlan(*con.context, encoded, restored));
+			} else {
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+		};
+
+		// list_filter (ListLambdaBindData) hiding DynamicFilter and SelectivityOptionalFilter(n_vectors=10).
+		for (const bool use_sel_opt : {false, true}) {
+			unique_ptr<PhysicalPlan> phys;
+			auto &scan = build_scan(
+			    "SELECT l FROM read_parquet('" + pq_path + "') WHERE len(list_filter(l, lambda x: x > 5)) > 0", phys);
+			REQUIRE(scan.table_filters != nullptr);
+			BoundFunctionExpression *lf = nullptr;
+			std::function<void(Expression &)> find_fn = [&](Expression &e) {
+				if (e.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+					auto &fn = e.Cast<BoundFunctionExpression>();
+					if (StringUtil::Lower(fn.Function().GetName().GetIdentifierName()) == "list_filter") {
+						lf = &fn;
+						return;
+					}
+					for (auto &c : fn.GetChildrenMutable()) {
+						if (c) {
+							find_fn(*c);
+						}
+					}
+				}
+			};
+			for (auto &entry : *scan.table_filters) {
+				find_fn(*entry.Filter().Cast<ExpressionFilter>().expr);
+			}
+			REQUIRE(lf != nullptr);
+			auto make_payload = [&]() -> unique_ptr<Expression> {
+				return use_sel_opt
+				           ? CreateSelectivityOptionalFilterExpression(make_cmp(), LogicalType::INTEGER, 0.5f, 10)
+				           : make_dyn();
+			};
+			lf->BindInfoMutable()->Cast<ListLambdaBindData>().lambda_expr = make_payload();
+			lf->GetChildrenMutable()[1]->Cast<BoundLambdaExpression>().LambdaExprMutable() = make_payload();
+			const auto encoded = EncodePlan(*con.context, scan);
+			PhysicalPlan restored(Allocator::Get(*con.context));
+			REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+		}
+
+		// invoke (LambdaInvokeData) hiding DynamicFilter inside lambda body (and verified round-trip).
+		{
+			unique_ptr<PhysicalPlan> phys;
+			auto &scan =
+			    build_scan("SELECT k FROM read_parquet('" + pq_path + "') WHERE invoke(lambda x: x > 5, k)", phys);
+			REQUIRE(scan.table_filters != nullptr);
+			auto &filter_expr = *(*scan.table_filters->begin()).Filter().Cast<ExpressionFilter>().expr;
+			REQUIRE(filter_expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION);
+			auto &invoke_fn = filter_expr.Cast<BoundFunctionExpression>();
+			REQUIRE(StringUtil::Lower(invoke_fn.Function().GetName().GetIdentifierName()) == "invoke");
+			// Replace BoundLambdaExpression child and re-bind via Invoke's bind callback so LambdaInvokeData carries
+			// the hidden DynamicFilter across serialization.
+			auto bad_lambda =
+			    make_uniq<BoundLambdaExpression>(ExpressionType::LAMBDA, LogicalType::LAMBDA, make_dyn(), idx_t(1));
+			invoke_fn.GetChildrenMutable()[0] = std::move(bad_lambda);
+			vector<unique_ptr<Expression>> bind_args;
+			for (auto &c : invoke_fn.GetChildren()) {
+				bind_args.push_back(c->Copy());
+			}
+			BindScalarFunctionInput bind_in(*con.context, invoke_fn.FunctionMutable(), bind_args);
+			invoke_fn.BindInfoMutable() = invoke_fn.Function().GetBindCallback()(bind_in);
+			const auto encoded = EncodePlan(*con.context, scan);
+			PhysicalPlan restored(Allocator::Get(*con.context));
+			REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+		}
+
+		// BoundLambdaExpression hiding DynamicFilter inside Captures().
+		{
+			auto lambda = make_uniq<BoundLambdaExpression>(ExpressionType::LAMBDA, LogicalType::LAMBDA,
+			                                               make_uniq<BoundConstantExpression>(Value::BOOLEAN(true)), 1);
+			lambda->CapturesMutable().push_back(make_dyn());
+			auto op = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_IS_NOT_NULL, LogicalType::BOOLEAN);
+			op->GetChildrenMutable().push_back(std::move(lambda));
+			check_single_col(std::move(op), false);
+		}
+
+		// SelectivityOptionalFilter validation on non-snapshot read_parquet scan.
+		check_single_col(CreateSelectivityOptionalFilterExpression(make_cmp(), LogicalType::INTEGER, 0.5f, 6), true);
+		check_single_col(CreateSelectivityOptionalFilterExpression(make_cmp(), LogicalType::INTEGER, 0.5f, 10), false);
+		{
+			auto zero = CreateSelectivityOptionalFilterExpression(make_cmp(), LogicalType::INTEGER, 0.5f, 6);
+			zero->Cast<BoundFunctionExpression>().GetChildrenMutable().clear();
+			check_single_col(std::move(zero), false);
+		}
+		{
+			auto non_bool_child = CreateSelectivityOptionalFilterExpression(
+			    make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0), LogicalType::INTEGER, 0.5f, 6);
+			check_single_col(std::move(non_bool_child), false);
+		}
+		{
+			auto non_ref_input = CreateSelectivityOptionalFilterExpression(make_cmp(), LogicalType::INTEGER, 0.5f, 6);
+			non_ref_input->Cast<BoundFunctionExpression>().GetChildrenMutable()[0] =
+			    BoundCastExpression::AddDefaultCastToType(make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0),
+			                                              LogicalType::BIGINT);
+			check_single_col(std::move(non_ref_input), false);
+		}
+
+		// OptionalFilter validation on non-snapshot read_parquet scan.
+		check_single_col(CreateOptionalFilterExpression(make_cmp(), LogicalType::INTEGER), true);
+		{
+			auto zero = CreateOptionalFilterExpression(make_cmp(), LogicalType::INTEGER);
+			zero->Cast<BoundFunctionExpression>().GetChildrenMutable().clear();
+			check_single_col(std::move(zero), false);
+		}
+		{
+			auto non_bool_child = CreateOptionalFilterExpression(
+			    make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0), LogicalType::INTEGER);
+			check_single_col(std::move(non_bool_child), false);
+		}
+		{
+			auto non_ref_input = CreateOptionalFilterExpression(make_cmp(), LogicalType::INTEGER);
+			non_ref_input->Cast<BoundFunctionExpression>().GetChildrenMutable()[0] =
+			    BoundCastExpression::AddDefaultCastToType(make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0),
+			                                              LogicalType::BIGINT);
+			check_single_col(std::move(non_ref_input), false);
+		}
+		// Nested under OPERATOR_NOT in a single-column scan filter, OptionalFilter must still enforce BoundRef(0)
+		// because ExpressionFilter::EvaluateWithConstant unwraps OptionalFilter at any depth.
+		{
+			auto nested_cmp = BoundComparisonExpression::Create(
+			    ExpressionType::COMPARE_GREATERTHAN, make_uniq<BoundReferenceExpression>(LogicalType::BIGINT, 0),
+			    make_uniq<BoundConstantExpression>(Value::BIGINT(5)));
+			auto non_ref_opt = CreateOptionalFilterExpression(std::move(nested_cmp), LogicalType::BIGINT);
+			non_ref_opt->Cast<BoundFunctionExpression>().GetChildrenMutable()[0] =
+			    BoundCastExpression::AddDefaultCastToType(make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0),
+			                                              LogicalType::BIGINT);
+			auto not_op = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_NOT, LogicalType::BOOLEAN);
+			not_op->GetChildrenMutable().push_back(std::move(non_ref_opt));
+			check_single_col(std::move(not_op), false);
+		}
+
+		// BloomFilter and PrefixRange validation on non-snapshot read_parquet scan.
+		for (const bool is_bloom : {true, false}) {
+			auto make_rf = [&](const LogicalType &arg_type, const LogicalType &key_type) {
+				vector<unique_ptr<Expression>> args;
+				args.push_back(make_uniq<BoundReferenceExpression>(arg_type, 0));
+				if (is_bloom) {
+					return make_uniq<BoundFunctionExpression>(
+					    BoundScalarFunction(BloomFilterScalarFun::GetFunction(key_type)), std::move(args),
+					    make_uniq<BloomFilterFunctionData>(shared_ptr<const BloomFilter>(), false, "k", key_type, 0.5f,
+					                                       idx_t(6)));
+				}
+				return make_uniq<BoundFunctionExpression>(
+				    BoundScalarFunction(PrefixRangeScalarFun::GetFunction(key_type)), std::move(args),
+				    make_uniq<PrefixRangeFunctionData>(nullptr, true, "k", key_type, 0.5f, idx_t(6)));
+			};
+			check_single_col(make_rf(LogicalType::INTEGER, LogicalType::INTEGER), true);
+			// 0 children.
+			{
+				auto zero = make_rf(LogicalType::INTEGER, LogicalType::INTEGER);
+				zero->GetChildrenMutable().clear();
+				check_single_col(std::move(zero), false);
+			}
+			// Execute context (NOT(rf)).
+			{
+				auto not_op = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_NOT, LogicalType::BOOLEAN);
+				not_op->GetChildrenMutable().push_back(make_rf(LogicalType::INTEGER, LogicalType::INTEGER));
+				check_single_col(std::move(not_op), false);
+			}
+			// Non-concrete key_type (LogicalType::UNKNOWN) survives RestoreLogicalSignature and fails type check.
+			check_single_col(make_rf(LogicalType::INTEGER, LogicalType::UNKNOWN), false);
+		}
+	});
+}
+
+TEST_CASE("DecodePlan binds BoundReferenceExpression types in non-snapshot PhysicalTableScan filters "
+          "(DSK-SOURCE-018, DSK-IR-009)",
+          "[lakehouse][hardening][decode_plan_scan_types]") {
+	TestCluster cluster;
+	TestDirectory dir;
+	auto &con = cluster.Coordinator();
+	const auto pq_path = dir.Path("scan_types.parquet");
+	Run(con, "COPY (SELECT printf('s%04d', i) AS s, i::INT AS k, "
+	         "{'a': i::INT, 'b': printf('b%04d', i)} AS st "
+	         "FROM range(0, 200) t(i)) TO '" +
+	             pq_path + "' (FORMAT parquet, ROW_GROUP_SIZE 50)");
+
+	// Positive controls: struct pushdown extract filter, filename virtual column filter, TopN cast-chain pushdown,
+	// and multi-column filter all run cleanly under distributed execution.
+	for (const auto &sql : vector<string> {
+	         "SELECT st.a FROM read_parquet('" + pq_path + "') WHERE st.a > 190",
+	         "SELECT k FROM read_parquet('" + pq_path +
+	             "', filename=true) WHERE filename LIKE '%scan_types%' AND k < 5",
+	         "SELECT k FROM read_parquet('" + pq_path + "') ORDER BY CAST(k AS BIGINT) ASC LIMIT 3",
+	         "SELECT k FROM read_parquet('" + pq_path + "') ORDER BY CAST(k AS BIGINT) DESC LIMIT 3",
+	         "SELECT s, k FROM read_parquet('" + pq_path + "') WHERE k + length(s) > 200",
+	     }) {
+		Run(con, "SET duckskein_execution = 'off'");
+		const auto expected = Rows(*con.Query(sql));
+		REQUIRE(!expected.empty());
+		REQUIRE(Rows(*cluster.RunDistributed(sql)) == expected);
+	}
+
+	auto build_plan = [&](const string &sql, unique_ptr<PhysicalPlan> &phys_out) -> PhysicalTableScan & {
+		Parser parser(*con.context);
+		parser.ParseQuery(sql);
+		Planner planner(*con.context);
+		planner.CreatePlan(std::move(parser.statements[0]));
+		Optimizer optimizer(*planner.binder, *con.context);
+		auto optimized = optimizer.Optimize(std::move(planner.plan));
+		phys_out = PhysicalPlanGenerator(*con.context).Plan(std::move(optimized));
+		std::function<PhysicalTableScan *(PhysicalOperator &)> find_scan =
+		    [&](PhysicalOperator &op) -> PhysicalTableScan * {
+			if (op.type == PhysicalOperatorType::TABLE_SCAN) {
+				return &op.Cast<PhysicalTableScan>();
+			}
+			for (auto &child : op.children) {
+				if (auto *found = find_scan(child.get())) {
+					return found;
+				}
+			}
+			return nullptr;
+		};
+		auto *scan = find_scan(phys_out->Root());
+		REQUIRE(scan != nullptr);
+		return *scan;
+	};
+
+	Run(con, "SET duckskein_execution = 'off'");
+	con.context->RunFunctionInTransaction([&]() {
+		// read_parquet (s VARCHAR, k INTEGER) + TopN(ORDER BY k) with
+		// OptionalFilter(BoundRef(VARCHAR, 0), DynamicFilter(top_n.dynamic_filter, BoundRef(INTEGER, 0))) on column 0.
+		{
+			unique_ptr<PhysicalPlan> phys;
+			auto &scan = build_plan("SELECT s, k FROM read_parquet('" + pq_path + "') ORDER BY k ASC LIMIT 3", phys);
+			std::function<PhysicalTopN *(PhysicalOperator &)> find_topn = [&](PhysicalOperator &op) -> PhysicalTopN * {
+				if (op.type == PhysicalOperatorType::TOP_N) {
+					return &op.Cast<PhysicalTopN>();
+				}
+				for (auto &child : op.children) {
+					if (auto *found = find_topn(child.get())) {
+						return found;
+					}
+				}
+				return nullptr;
+			};
+			auto *top_n_ptr = find_topn(phys->Root());
+			REQUIRE(top_n_ptr != nullptr);
+			auto &top_n = *top_n_ptr;
+			REQUIRE(top_n.dynamic_filter != nullptr);
+			scan.table_filters = make_uniq<TableFilterSet>();
+			scan.table_filters->PushFilter(
+			    ProjectionIndex(0),
+			    make_uniq<ExpressionFilter>(CreateOptionalFilterExpression(
+			        CreateDynamicFilterExpression(top_n.dynamic_filter, LogicalType::INTEGER), LogicalType::VARCHAR)));
+			const auto encoded = EncodePlan(*con.context, phys->Root());
+			PhysicalPlan restored(Allocator::Get(*con.context));
+			REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+		}
+
+		// INTEGER column k with OptionalFilter(BoundRef(INT, 0), DynamicFilter(fd_bigint, BoundRef(BIGINT, 0))).
+		{
+			unique_ptr<PhysicalPlan> phys;
+			auto &scan = build_plan("SELECT k FROM read_parquet('" + pq_path + "')", phys);
+			auto fd_bigint = make_shared_ptr<DynamicFilterData>(ExpressionType::COMPARE_LESSTHAN, Value::BIGINT(50));
+			scan.table_filters = make_uniq<TableFilterSet>();
+			scan.table_filters->PushFilter(
+			    ProjectionIndex(0),
+			    make_uniq<ExpressionFilter>(CreateOptionalFilterExpression(
+			        CreateDynamicFilterExpression(fd_bigint, LogicalType::BIGINT), LogicalType::INTEGER)));
+			const auto encoded = EncodePlan(*con.context, scan);
+			PhysicalPlan restored(Allocator::Get(*con.context));
+			REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+		}
+
+		// Direct DynamicFilter(fd_int, BoundRef(INTEGER, 0)) attached to VARCHAR column 0.
+		{
+			unique_ptr<PhysicalPlan> phys;
+			auto &scan = build_plan("SELECT s FROM read_parquet('" + pq_path + "')", phys);
+			auto fd_int = make_shared_ptr<DynamicFilterData>(ExpressionType::COMPARE_LESSTHAN, Value::INTEGER(50));
+			scan.table_filters = make_uniq<TableFilterSet>();
+			scan.table_filters->PushFilter(
+			    ProjectionIndex(0),
+			    make_uniq<ExpressionFilter>(CreateDynamicFilterExpression(fd_int, LogicalType::INTEGER)));
+			const auto encoded = EncodePlan(*con.context, scan);
+			PhysicalPlan restored(Allocator::Get(*con.context));
+			REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+		}
+
+		// Multi-column filter referencing wrong column type or OOB index.
+		{
+			unique_ptr<PhysicalPlan> phys;
+			auto &scan = build_plan("SELECT s, k FROM read_parquet('" + pq_path + "')", phys);
+			auto bad_cmp = BoundComparisonExpression::Create(
+			    ExpressionType::COMPARE_EQUAL, make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0),
+			    make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 1));
+			scan.table_filters = make_uniq<TableFilterSet>();
+			scan.table_filters->PushMultiColumnFilter(make_uniq<ExpressionFilter>(
+			    std::move(bad_cmp), vector<ProjectionIndex> {ProjectionIndex(0), ProjectionIndex(1)}));
+			const auto encoded = EncodePlan(*con.context, scan);
+			PhysicalPlan restored(Allocator::Get(*con.context));
+			REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+		}
+		{
+			unique_ptr<PhysicalPlan> phys;
+			auto &scan = build_plan("SELECT s, k FROM read_parquet('" + pq_path + "')", phys);
+			auto oob_cmp = BoundComparisonExpression::Create(
+			    ExpressionType::COMPARE_EQUAL, make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 2),
+			    make_uniq<BoundConstantExpression>(Value::INTEGER(1)));
+			scan.table_filters = make_uniq<TableFilterSet>();
+			scan.table_filters->PushMultiColumnFilter(make_uniq<ExpressionFilter>(
+			    std::move(oob_cmp), vector<ProjectionIndex> {ProjectionIndex(0), ProjectionIndex(1)}));
+			const auto encoded = EncodePlan(*con.context, scan);
+			PhysicalPlan restored(Allocator::Get(*con.context));
+			REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+		}
+
+		// Non-BOOLEAN ExpressionFilter on read_parquet scan.
+		{
+			unique_ptr<PhysicalPlan> phys;
+			auto &scan = build_plan("SELECT k FROM read_parquet('" + pq_path + "')", phys);
+			scan.table_filters = make_uniq<TableFilterSet>();
+			scan.table_filters->PushFilter(
+			    ProjectionIndex(0),
+			    make_uniq<ExpressionFilter>(make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0)));
+			const auto encoded = EncodePlan(*con.context, scan);
+			PhysicalPlan restored(Allocator::Get(*con.context));
+			REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+		}
+
+		// Malformed ColumnIndex cases on non-snapshot read_parquet with table_filters.
+		auto test_col_idx = [&](ColumnIndex bad_col, unique_ptr<Expression> filter_expr, bool expect_ok,
+		                        optional_ptr<const LogicalType> override_returned_type = nullptr) {
+			unique_ptr<PhysicalPlan> phys;
+			auto &scan = build_plan("SELECT st FROM read_parquet('" + pq_path + "')", phys);
+			if (override_returned_type) {
+				scan.returned_types[2] = *override_returned_type;
+			}
+			scan.column_ids = {std::move(bad_col)};
+			scan.table_filters = make_uniq<TableFilterSet>();
+			scan.table_filters->PushFilter(ProjectionIndex(0), make_uniq<ExpressionFilter>(std::move(filter_expr)));
+			const auto encoded = EncodePlan(*con.context, scan);
+			PhysicalPlan restored(Allocator::Get(*con.context));
+			if (expect_ok) {
+				REQUIRE_NOTHROW(DecodePlan(*con.context, encoded, restored));
+			} else {
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+		};
+
+		auto make_int_filter = []() {
+			return BoundComparisonExpression::Create(ExpressionType::COMPARE_GREATERTHAN,
+			                                         make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0),
+			                                         make_uniq<BoundConstantExpression>(Value::INTEGER(5)));
+		};
+
+		// Unknown virtual column ID.
+		test_col_idx(ColumnIndex(VIRTUAL_COLUMN_START + 999), make_int_filter(), false);
+		// FULL_READ column_id carrying SetType.
+		{
+			ColumnIndex typed_full(1);
+			typed_full.SetType(LogicalType::VARCHAR);
+			test_col_idx(std::move(typed_full), make_int_filter(), false);
+		}
+		// PUSHDOWN_EXTRACT with out-of-bounds STRUCT field index.
+		{
+			ColumnIndex bad_field(2, {ColumnIndex(99)});
+			bad_field.SetType(LogicalType::STRUCT({{"a", LogicalType::INTEGER}}));
+			bad_field.SetPushdownExtract();
+			bad_field.GetChildIndex(0).SetType(LogicalType::INTEGER);
+			test_col_idx(std::move(bad_field), make_int_filter(), false);
+		}
+		// PUSHDOWN_EXTRACT with empty children (bypass SetPushdownExtract check by clearing children after).
+		{
+			ColumnIndex empty_pe(2, {ColumnIndex(0)});
+			empty_pe.SetType(LogicalType::STRUCT({{"a", LogicalType::INTEGER}}));
+			empty_pe.SetPushdownExtract();
+			empty_pe.GetChildIndexesMutable().clear();
+			test_col_idx(std::move(empty_pe), make_int_filter(), false);
+		}
+		// Named PUSHDOWN_EXTRACT on a non-VARIANT column.
+		{
+			ColumnIndex bad_var(2, {ColumnIndex("a")});
+			bad_var.SetType(LogicalType::VARIANT());
+			bad_var.SetPushdownExtract();
+			bad_var.GetChildIndex(0).SetType(LogicalType::INTEGER);
+			test_col_idx(std::move(bad_var), make_int_filter(), false);
+		}
+		// Valid named PUSHDOWN_EXTRACT on a VARIANT column.
+		{
+			const auto var_type = LogicalType::VARIANT();
+			ColumnIndex ok_var(2, {ColumnIndex("a")});
+			ok_var.SetType(var_type);
+			ok_var.SetPushdownExtract();
+			ok_var.GetChildIndex(0).SetType(LogicalType::INTEGER);
+			test_col_idx(std::move(ok_var), make_int_filter(), true, &var_type);
+		}
+		// PUSHDOWN_EXTRACT leaf lacking type info.
+		{
+			ColumnIndex no_leaf_type(2, {ColumnIndex(0)});
+			no_leaf_type.SetType(LogicalType::STRUCT({{"a", LogicalType::INTEGER}, {"b", LogicalType::VARCHAR}}));
+			no_leaf_type.SetPushdownExtract();
+			test_col_idx(std::move(no_leaf_type), make_int_filter(), false);
 		}
 	});
 }
