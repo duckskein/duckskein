@@ -23,6 +23,9 @@ public:
 	WorkerServer(DatabaseInstance &db, const Endpoint &endpoint,
 	             idx_t max_waiting_connections = MAX_WAITING_CONNECTIONS,
 	             uint32_t first_message_timeout_ms = Link::DEFAULT_TIMEOUT_MS);
+	WorkerServer(DatabaseInstance &db, const Endpoint &endpoint, const TransportSettings &settings,
+	             idx_t max_waiting_connections = MAX_WAITING_CONNECTIONS,
+	             uint32_t first_message_timeout_ms = Link::DEFAULT_TIMEOUT_MS);
 	// Ends all queries.
 	~WorkerServer();
 
@@ -32,6 +35,7 @@ public:
 	const Endpoint &BoundEndpoint() const {
 		return listener.BoundEndpoint();
 	}
+	idx_t ActiveQueries() const;
 
 	// Refuses new queries from now on, and waits for the others, but not longer than `wait_ms`. If the statement that
 	// waits is interrupted, the Worker goes on as before, unless another one waits, too.
@@ -60,6 +64,8 @@ private:
 	shared_ptr<WorkerQuery> FindQuery(const string &query_id) const;
 	// Returns why the Worker accepts no queries, or an empty string. Must hold the lock.
 	string FindProblem() const;
+	// Counts queries that have not yet stopped. Must hold the lock.
+	idx_t CountActiveQueries() const;
 
 	DatabaseInstance &db;
 	const TransportSettings settings;

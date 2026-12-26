@@ -17,6 +17,7 @@
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckskein/cluster/cluster_manager.hpp"
 #include "duckskein/common/error.hpp"
+#include "duckskein/common/metrics.hpp"
 #include "duckskein/common/settings.hpp"
 #include "duckskein/exchange/join_key_tap.hpp"
 #include "duckskein/execution/coordinator_query.hpp"
@@ -102,9 +103,12 @@ struct StatementPlacement {
 };
 
 // Leaves a statement to DuckDB. The user asked for the cluster in `force` mode, so there it is an error.
-void RunLocally(ClientContext &context, const QuerySettings &settings, const string &refusal) {
-	if (settings.execution == ExecutionMode::FORCE) {
+void RunLocally(ClientContext &context, const StatementPlacement &placement, const string &refusal) {
+	if (placement.settings.execution == ExecutionMode::FORCE) {
 		ThrowDuckSkeinError(DuckSkeinErrorClass::UNSUPPORTED_STATEMENT, "NO_DISTRIBUTED_PLAN", refusal);
+	}
+	if (!placement.only_explain) {
+		MetricsRegistry::Get(*context.db)->RecordCoordinatorLocalFallback();
 	}
 	DUCKDB_LOG_INFO(context, "DuckSkein runs the statement locally: %s", refusal);
 }
@@ -166,7 +170,7 @@ public:
 			refusal = "no part of it would run on several Workers";
 		}
 		if (!refusal.empty()) {
-			RunLocally(context, placement.settings, refusal);
+			RunLocally(context, placement, refusal);
 			return native;
 		}
 		const auto coordinator = plan->Coordinator();
@@ -185,7 +189,7 @@ public:
 			fragmenter.ShowStages();
 			return *root;
 		}
-		CoordinatorState::Get(context);
+		CoordinatorState::Get(context)->InstallResultCollector(context, !plan->copy_directory.empty());
 		CollectFilterKeys(planner.PlanRef(), *root, fragmenter.StageRoots(), plan);
 		return fragmenter.AddCoordinatorStages(*root, plan);
 	}
@@ -314,7 +318,7 @@ void PlaceStatement(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> 
 		refusal = SelectWorkers(context, placement);
 	}
 	if (!refusal.empty()) {
-		RunLocally(context, placement.settings, refusal);
+		RunLocally(context, placement, refusal);
 		return;
 	}
 	// Unwrap rebound LogicalExecute wrappers so PhysicalExecute does not sit above the distributed root:

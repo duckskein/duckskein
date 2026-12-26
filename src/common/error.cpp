@@ -41,6 +41,8 @@ const char *ErrorClassToString(DuckSkeinErrorClass error_class) {
 		return "SNAPSHOT_INVALID";
 	case DuckSkeinErrorClass::EXCHANGE_FAILED:
 		return "EXCHANGE_FAILED";
+	case DuckSkeinErrorClass::RESOURCE_EXHAUSTED:
+		return "RESOURCE_EXHAUSTED";
 	}
 	throw InternalException("unknown error class");
 }
@@ -50,6 +52,7 @@ ExceptionType GetExceptionType(DuckSkeinErrorClass error_class) {
 	case DuckSkeinErrorClass::WORKER_UNAVAILABLE:
 	case DuckSkeinErrorClass::WORKER_LOST:
 	case DuckSkeinErrorClass::EXCHANGE_FAILED:
+	case DuckSkeinErrorClass::RESOURCE_EXHAUSTED:
 		return ExceptionType::IO;
 	case DuckSkeinErrorClass::SNAPSHOT_INVALID:
 		return ExceptionType::TRANSACTION;

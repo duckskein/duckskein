@@ -24,7 +24,8 @@ enum class DuckSkeinErrorClass : uint8_t {
 	EXECUTION_PROFILE_MISMATCH,
 	UNSUPPORTED_STATEMENT,
 	SNAPSHOT_INVALID,
-	EXCHANGE_FAILED
+	EXCHANGE_FAILED,
+	RESOURCE_EXHAUSTED
 };
 
 // Returns the DuckDB error that fits the class. `sub_code` tells apart the reasons within a class, and may be empty.

@@ -18,6 +18,7 @@
 #include "duckdb/storage/buffer_manager.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
 #include "duckskein/common/error.hpp"
+#include "duckskein/common/metrics.hpp"
 #include "duckskein/exchange/chunk_codec.hpp"
 #include "duckskein/exchange/exchange_sink.hpp"
 #include "duckskein/exchange/join_key_tap.hpp"
@@ -543,22 +544,46 @@ void WorkerQuery::DiscardFiles() {
 }
 
 void WorkerQuery::RunStage(const StageTask &task) {
+	const auto metrics = MetricsRegistry::Get(db);
+	bool stage_started = false;
+	// Keep the internal Connection registered until after error/metric recording completes.
+	unique_ptr<Connection> connection;
 	try {
-		auto connection = Connection::CreateInternal(db);
+		connection = make_uniq<Connection>(Connection::CreateInternal(db));
 		{
 			std::lock_guard<std::mutex> guard(lock);
 			if (stopping) {
 				return;
 			}
-			contexts.push_back(connection.context);
+			contexts.push_back(connection->context);
 		}
-		ExecuteStage(*connection.context, task);
+		stage_started = true;
+		metrics->RecordWorkerStageStarted();
+		if (ExecuteStage(*connection->context, task)) {
+			metrics->RecordWorkerStageCompleted();
+		}
 	} catch (const std::exception &ex) {
-		ReportError(ErrorData(ex));
+		const ErrorData error(ex);
+		bool expected_stop = false;
+		{
+			std::lock_guard<std::mutex> guard(lock);
+			// Coordination waits (RANGE_SPLITTERS, WINDOW_*) wake on failed and throw InterruptException;
+			// treat those as expected aborts rather than a second stage failure.
+			expected_stop = stopping || (failed && error.Type() == ExceptionType::INTERRUPT);
+		}
+		if (stage_started && !expected_stop) {
+			metrics->RecordWorkerStageFailed();
+		}
+		ReportError(error);
 	}
 }
 
-void WorkerQuery::ExecuteStage(ClientContext &context, const StageTask &task) {
+bool WorkerQuery::IsStopping() {
+	std::lock_guard<std::mutex> guard(lock);
+	return stopping;
+}
+
+bool WorkerQuery::ExecuteStage(ClientContext &context, const StageTask &task) {
 	context.registered_state->Insert(ExchangeProvider::STATE_KEY, make_shared_ptr<WorkerExchangeProvider>(exchanges));
 	message.session.Apply(context);
 	// The position of an error refers to the statement, which this session does not know. As JSON, the error keeps it.
@@ -702,11 +727,13 @@ void WorkerQuery::ExecuteStage(ClientContext &context, const StageTask &task) {
 			                                          BufferManager::GetBufferManager(db));
 		}
 		const idx_t rows_materialized = collection->Count();
-		materialized->Publish(std::move(collection));
+		if (!materialized->Publish(std::move(collection)) || IsStopping()) {
+			return false;
+		}
 		exchanges.GetLink(Coordinator())
 		    .Send(MessageType::STAGE_FINISHED,
 		          EncodeMessage(StageFinishedMessage {task.stage, {rows_materialized}, 0}));
-		return;
+		return true;
 	}
 
 	const auto &output = exchanges.GetOutput(task.stage);
@@ -748,9 +775,13 @@ void WorkerQuery::ExecuteStage(ClientContext &context, const StageTask &task) {
 		};
 		ThrowIfFailed(*context.RunInternalStatement(std::move(statement), QueryParameters()));
 	}
+	if (!output->HasFinished() || IsStopping()) {
+		return false;
+	}
 	exchanges.GetLink(Coordinator())
 	    .Send(MessageType::STAGE_FINISHED,
 	          EncodeMessage(StageFinishedMessage {task.stage, output->RowsSent(), output->BytesSent()}));
+	return true;
 }
 
 PhysicalOperator &WorkerQuery::RestorePlan(ClientContext &context, const StageTask &task, PhysicalPlan &plan) {

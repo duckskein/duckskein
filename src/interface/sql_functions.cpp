@@ -3,8 +3,10 @@
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "duckskein/cluster/cluster_config.hpp"
 #include "duckskein/cluster/cluster_manager.hpp"
 #include "duckskein/common/error.hpp"
+#include "duckskein/common/metrics.hpp"
 #include "duckskein/execution/running_queries.hpp"
 
 namespace duckdb {
@@ -117,6 +119,14 @@ row_list_t ListQueries(ClientContext &context, const vector<Value> &) {
 	return result;
 }
 
+row_list_t ListMetrics(ClientContext &context, const vector<Value> &) {
+	row_list_t result;
+	for (const auto &metric : MetricsRegistry::Get(*context.db)->Snapshot(*context.db)) {
+		result.push_back({Value(metric.name), Value(metric.type), Value::UBIGINT(metric.value)});
+	}
+	return result;
+}
+
 } // namespace
 
 void RegisterSqlFunctions(ExtensionLoader &loader) {
@@ -202,6 +212,36 @@ void RegisterSqlFunctions(ExtensionLoader &loader) {
 	                   });
 	cancel_query.GetSignature().AddParameter("query_id", LogicalType::VARCHAR);
 	loader.RegisterFunction(std::move(cancel_query));
+
+	loader.RegisterFunction(CreateFunction("duckskein_metrics", {"metric_name", "metric_type", "value"},
+	                                       {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::UBIGINT},
+	                                       ListMetrics));
+
+	auto save_cluster = CreateFunction("duckskein_save_cluster", {"path", "clusters_saved"},
+	                                   {LogicalType::VARCHAR, LogicalType::UBIGINT},
+	                                   [](ClientContext &context, const vector<Value> &arguments) -> row_list_t {
+		                                   const auto path = arguments[0].ToString();
+		                                   const auto count = SaveClusterConfig(context, path);
+		                                   return {{Value(path), Value::UBIGINT(count)}};
+	                                   });
+	save_cluster.GetSignature().AddParameter("path", LogicalType::VARCHAR);
+	loader.RegisterFunction(std::move(save_cluster));
+
+	auto load_cluster =
+	    CreateFunction("duckskein_load_cluster", cluster_names, cluster_types,
+	                   [](ClientContext &context, const vector<Value> &arguments) -> row_list_t {
+		                   const auto path = arguments[0].ToString();
+		                   const auto verify_workers = BooleanValue::Get(arguments[1]);
+		                   row_list_t result;
+		                   for (const auto &cluster : LoadClusterConfig(*context.db, context, path, verify_workers)) {
+			                   result.push_back(ClusterRow(cluster));
+		                   }
+		                   return result;
+	                   });
+	load_cluster.GetSignature()
+	    .AddParameter("path", LogicalType::VARCHAR)
+	    .AddParameter("verify_workers", LogicalType::BOOLEAN, Value::BOOLEAN(true));
+	loader.RegisterFunction(std::move(load_cluster));
 }
 
 } // namespace duckskein
