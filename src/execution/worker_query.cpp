@@ -211,7 +211,8 @@ WorkerQuery::WorkerQuery(DatabaseInstance &db_p, const TransportSettings &settin
       spool_session(MaybeCreateWorkerSpoolSession(db, settings, message)),
       exchanges(db, message.position, message.workers.size() + 1, message.exchanges, message.exchange_credit_bytes,
                 message.spool_directory,
-                spool_session ? optional_ptr<FileSystem>(spool_session->GetFileSystem()) : nullptr) {
+                spool_session ? optional_ptr<FileSystem>(spool_session->GetFileSystem()) : nullptr,
+                message.exchange_compression) {
 }
 
 void WorkerQuery::ServeCoordinator(unique_ptr<TcpStream> connection) {
@@ -600,7 +601,8 @@ void WorkerQuery::ExecuteStage(ClientContext &context, const StageTask &task) {
 			collection = ApplyWindowPatch(*collection, exchange.types, exchange.window_patch, patch,
 			                              BufferManager::GetBufferManager(db));
 		} else if (exchange.window_halo.enabled) {
-			auto info = ExtractWindowHaloInfo(context, *collection, exchange.window_halo, allocator);
+			auto info = ExtractWindowHaloInfo(context, *collection, exchange.window_halo, allocator,
+			                                  message.exchange_compression);
 			// Stream head/tail chunks in <= 16 MiB batches so wide-row halos never exceed the 64 MiB frame cap.
 			{
 				auto head_chunks = std::move(info.head_chunks);
@@ -654,7 +656,8 @@ void WorkerQuery::ExecuteStage(ClientContext &context, const StageTask &task) {
 					requests = std::move(window_halo_requests.at(task.stage));
 					window_halo_requests.erase(task.stage);
 				}
-				auto slices = ExtractRangeHaloSlices(context, *collection, exchange.window_halo, requests, allocator);
+				auto slices = ExtractRangeHaloSlices(context, *collection, exchange.window_halo, requests, allocator,
+				                                     message.exchange_compression);
 				for (idx_t req_idx = 0; req_idx < requests.size(); req_idx++) {
 					const auto &req = requests[req_idx];
 					auto &chunks = slices[req_idx];

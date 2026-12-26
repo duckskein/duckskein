@@ -59,6 +59,7 @@ struct StartQueryMessage {
 	string new_directory;
 	// Matching cloud storage secrets serialized for TLS-protected Worker stages (empty unless TLS is enabled).
 	vector<string> serialized_secrets;
+	bool exchange_compression = true;
 
 	void Serialize(Serializer &serializer) const;
 	static StartQueryMessage Deserialize(Deserializer &deserializer);

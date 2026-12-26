@@ -465,13 +465,16 @@ CoordinatorQuery::CoordinatorQuery(ClientContext &context, shared_ptr<const Dist
     : plan(std::move(plan_p)), query_id(UUID::ToString(UUID::GenerateRandomUUID())),
       settings(TransportSettings::Read(*context.db)), session(SessionSemanticsManifest::CaptureFromContext(context)),
       transaction_start(MetaTransaction::Get(context).start_timestamp),
-      exchange_credit_bytes(GetExchangeCredit(context)), fs(FileSystem::GetFileSystem(*context.db)),
+      exchange_credit_bytes(GetExchangeCredit(context)),
+      exchange_compression(QuerySettings::Read(context).exchange_compression),
+      fs(FileSystem::GetFileSystem(*context.db)),
       spool_directory(CreateSpoolDirectory(context, FileSystem::GetFileSystem(context), *plan, query_id)),
       new_directory(std::move(new_directory_p)),
       serialized_secrets(CollectQuerySecrets(context, settings, *plan, spool_directory)),
       spool_session(MaybeCreateSpoolSession(*context.db, settings, spool_directory, serialized_secrets)),
       exchanges(*context.db, plan->Coordinator(), plan->Coordinator() + 1, plan->exchanges, exchange_credit_bytes,
-                spool_directory, spool_session ? optional_ptr<FileSystem>(spool_session->GetFileSystem()) : nullptr),
+                spool_directory, spool_session ? optional_ptr<FileSystem>(spool_session->GetFileSystem()) : nullptr,
+                exchange_compression),
       running_queries(RunningQueries::Get(*context.db)), db(*context.db), stopped_workers(plan->workers.size(), true),
       statistics(plan->stages.size()), filters(plan->filters.size()) {
 }
@@ -572,6 +575,7 @@ StartQueryMessage CoordinatorQuery::CreateStartMessage(idx_t worker) const {
 	start.filters = plan->filters;
 	start.new_directory = new_directory;
 	start.serialized_secrets = serialized_secrets;
+	start.exchange_compression = exchange_compression;
 	return start;
 }
 
@@ -906,7 +910,7 @@ void CoordinatorQuery::HandleWindowHaloInfo(idx_t worker, WindowHaloInfoMessage 
 			const auto participant = exchange.producers[p];
 			if (participant != plan->Coordinator()) {
 				auto delivery = ComputeRowHaloDelivery(exchange.window_halo, p, ready_row_counts, ready_heads,
-				                                       ready_tails, allocator);
+				                                       ready_tails, allocator, exchange_compression);
 				SendBatchedHaloDelivery(exchanges.GetLink(participant), msg.stage, delivery.leading_chunks,
 				                        delivery.trailing_chunks, allocator);
 			}

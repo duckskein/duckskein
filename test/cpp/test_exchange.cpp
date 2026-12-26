@@ -5,8 +5,10 @@
 #include "duckdb/common/serializer/binary_serializer.hpp"
 #include "duckdb/common/serializer/memory_stream.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
 #include "duckdb/storage/storage_info.hpp"
+#include "duckskein/common/settings.hpp"
 #include "duckskein/exchange/chunk_codec.hpp"
 #include "duckskein/exchange/exchange_input.hpp"
 #include "duckskein/exchange/exchange_output.hpp"
@@ -14,7 +16,9 @@
 #include "duckskein/exchange/query_exchanges.hpp"
 #include "duckskein/exchange/row_batch.hpp"
 #include "duckskein/exchange/spool.hpp"
+#include "duckskein/execution/window_exchange.hpp"
 #include "duckskein/network/link.hpp"
+#include "duckskein_extension.hpp"
 
 #include <fstream>
 #include <future>
@@ -1053,4 +1057,716 @@ TEST_CASE("SpoolWriter releases its block buffer on Finish", "[exchange]") {
 	REQUIRE(buffer_manager.GetUsedMemory() >= before + 2 * 1024 * 1024);
 	writer.Finish();
 	REQUIRE(buffer_manager.GetUsedMemory() <= before + 64 * 1024);
+}
+
+TEST_CASE("duckskein_exchange_compression setting parses valid modes and rejects invalid values",
+          "[exchange][compress]") {
+	DuckDB db(nullptr);
+	db.LoadStaticExtension<DuckskeinExtension>();
+	Connection connection(db);
+	REQUIRE(GetText(connection, "SELECT current_setting('duckskein_exchange_compression')") == "auto");
+	REQUIRE(QuerySettings::Read(*connection.context).exchange_compression);
+
+	Run(connection, "SET duckskein_exchange_compression = 'none'");
+	REQUIRE(GetText(connection, "SELECT current_setting('duckskein_exchange_compression')") == "none");
+	REQUIRE_FALSE(QuerySettings::Read(*connection.context).exchange_compression);
+
+	Run(connection, "SET duckskein_exchange_compression = 'AUTO'");
+	REQUIRE(GetText(connection, "SELECT current_setting('duckskein_exchange_compression')") == "auto");
+	REQUIRE(QuerySettings::Read(*connection.context).exchange_compression);
+
+	Run(connection, "SET duckskein_exchange_compression = 'NONE'");
+	REQUIRE(GetText(connection, "SELECT current_setting('duckskein_exchange_compression')") == "none");
+	REQUIRE_FALSE(QuerySettings::Read(*connection.context).exchange_compression);
+
+	Run(connection, "RESET duckskein_exchange_compression");
+	REQUIRE(GetText(connection, "SELECT current_setting('duckskein_exchange_compression')") == "auto");
+	REQUIRE(QuerySettings::Read(*connection.context).exchange_compression);
+
+	for (const string &bad : {"'lz4'", "'zstd'", "'on'", "''", "NULL"}) {
+		INFO("setting value: " << bad);
+		const auto res = connection.Query("SET duckskein_exchange_compression = " + bad);
+		REQUIRE(res->HasError());
+		REQUIRE(StringUtil::Contains(res->GetError(), "INVALID_SETTING_VALUE"));
+	}
+}
+
+TEST_CASE("ChunkCodec adaptive LZ4 preserves vector encodings and rejects malformed frames "
+          "(DSK-EXCHANGE-001, DSK-EXCHANGE-004, DSK-EXCHANGE-017)",
+          "[exchange][compress]") {
+	DuckDB db(nullptr);
+	Connection connection(db);
+	auto &allocator = Allocator::DefaultAllocator();
+
+	struct AccountingData : public PrivateAllocatorData {
+		idx_t allocated_bytes = 0;
+		idx_t freed_bytes = 0;
+		idx_t live_bytes = 0;
+		idx_t peak_bytes = 0;
+		idx_t limit_bytes = NumericLimits<idx_t>::Maximum();
+	};
+	const auto make_tracking = [](AccountingData *&out_ptr, idx_t limit = NumericLimits<idx_t>::Maximum()) {
+		auto priv = make_uniq<AccountingData>();
+		priv->limit_bytes = limit;
+		out_ptr = priv.get();
+		return Allocator(
+		    [](PrivateAllocatorData *p, idx_t size) -> data_ptr_t {
+			    auto *d = static_cast<AccountingData *>(p);
+			    if (size > d->limit_bytes || d->live_bytes > d->limit_bytes - size) {
+				    throw Exception(ExceptionType::OUT_OF_MEMORY, "lz4 budget exceeded");
+			    }
+			    d->allocated_bytes += size;
+			    d->live_bytes += size;
+			    d->peak_bytes = MaxValue(d->peak_bytes, d->live_bytes);
+			    return Allocator::DefaultAllocate(p, size);
+		    },
+		    [](PrivateAllocatorData *p, data_ptr_t ptr, idx_t size) {
+			    auto *d = static_cast<AccountingData *>(p);
+			    d->freed_bytes += size;
+			    d->live_bytes -= size;
+			    Allocator::DefaultFree(p, ptr, size);
+		    },
+		    [](PrivateAllocatorData *p, data_ptr_t ptr, idx_t old_size, idx_t new_size) -> data_ptr_t {
+			    auto *d = static_cast<AccountingData *>(p);
+			    const idx_t base = d->live_bytes - old_size;
+			    if (new_size > d->limit_bytes || base > d->limit_bytes - new_size) {
+				    throw Exception(ExceptionType::OUT_OF_MEMORY, "lz4 budget exceeded");
+			    }
+			    d->freed_bytes += old_size;
+			    d->allocated_bytes += new_size;
+			    d->live_bytes = base + new_size;
+			    d->peak_bytes = MaxValue(d->peak_bytes, d->live_bytes);
+			    return Allocator::DefaultReallocate(p, ptr, old_size, new_size);
+		    },
+		    std::move(priv));
+	};
+
+	SECTION("highly compressible structured data compresses >3x with CODEC_LZ4 and round-trips bit-for-bit") {
+		const auto chunk = Chunk(
+		    connection, "SELECT i, 42 AS const_col, repeat('order_status_shipped_', 4) || (i % 10) AS status, "
+		                "CASE WHEN i % 5 = 0 THEN NULL ELSE repeat('region_europe_west_', 3) || (i % 4) END AS region, "
+		                "[i % 7, NULL, i % 3] AS lst, {'k': i % 8, 'v': repeat('tag_', 6)} AS st, "
+		                "MAP {i % 5: repeat('val_', 5)} AS mp "
+		                "FROM range(2048) t(i)");
+		const auto raw_msgs = ChunkCodec::Encode(9, *chunk, /*compressed=*/false, allocator);
+		const auto cmp_msgs = ChunkCodec::Encode(9, *chunk, /*compressed=*/true, allocator);
+		REQUIRE(raw_msgs.size() == 1);
+		REQUIRE(cmp_msgs.size() == 1);
+		REQUIRE(raw_msgs[0]->GetData()[ChunkCodec::HEADER_BYTES] == ChunkCodec::CODEC_RAW);
+		REQUIRE(cmp_msgs[0]->GetData()[ChunkCodec::HEADER_BYTES] == ChunkCodec::CODEC_LZ4);
+		REQUIRE(cmp_msgs[0]->GetPosition() * 10 < raw_msgs[0]->GetPosition() * 3);
+
+		for (const auto &msg : {raw_msgs[0], cmp_msgs[0]}) {
+			REQUIRE(ChunkCodec::DecodeExchange(msg->GetData(), msg->GetPosition()) == 9);
+			REQUIRE(ChunkCodec::DecodeRowCount(msg->GetData(), msg->GetPosition()) == 2048);
+			DataChunk decoded;
+			ChunkCodec::DecodeRows(msg->GetData(), msg->GetPosition(), chunk->GetTypes(), decoded, allocator);
+			REQUIRE(Dump(decoded) == Dump(*chunk));
+		}
+	}
+
+	SECTION("CONSTANT_VECTOR and DICTIONARY_VECTOR preserve compact encoding and round-trip cleanly") {
+		std::mt19937_64 rng(0xC0DECAFEULL);
+		const auto random_ascii = [&](idx_t len) {
+			string out(len, '\0');
+			for (idx_t i = 0; i < len; i++) {
+				out[i] = static_cast<char>(0x21 + (rng() % 94));
+			}
+			return out;
+		};
+
+		// High-entropy strings with compressible selection/int columns: CODEC_LZ4 preserves vector types.
+		{
+			DataChunk chunk;
+			chunk.Initialize(allocator, {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BIGINT});
+			const idx_t count = STANDARD_VECTOR_SIZE;
+			chunk.data[0].Reference(Value(random_ascii(120)), count_t(count));
+			REQUIRE(chunk.data[0].GetVectorType() == VectorType::CONSTANT_VECTOR);
+
+			Vector dict(LogicalType::VARCHAR, 4);
+			for (idx_t i = 0; i < 4; i++) {
+				dict.Append(Value(random_ascii(80)));
+			}
+			SelectionVector sel(count);
+			for (idx_t i = 0; i < count; i++) {
+				sel.set_index(i, i % 4);
+			}
+			chunk.data[1].Dictionary(dict, 4, sel, count);
+			REQUIRE(chunk.data[1].GetVectorType() == VectorType::DICTIONARY_VECTOR);
+
+			auto int_writer = FlatVector::Writer<int64_t>(chunk.data[2], count);
+			for (idx_t i = 0; i < count; i++) {
+				int_writer.WriteValue(static_cast<int64_t>(i % 16));
+			}
+			chunk.SetChildCardinality(count);
+
+			const auto raw_msgs = ChunkCodec::Encode(3, chunk, /*compressed=*/false, allocator);
+			const auto cmp_msgs = ChunkCodec::Encode(3, chunk, /*compressed=*/true, allocator);
+			REQUIRE(raw_msgs.size() == 1);
+			REQUIRE(cmp_msgs.size() == 1);
+			REQUIRE(cmp_msgs[0]->GetData()[ChunkCodec::HEADER_BYTES] == ChunkCodec::CODEC_LZ4);
+			REQUIRE(cmp_msgs[0]->GetPosition() * 10 < raw_msgs[0]->GetPosition());
+
+			DataChunk decoded;
+			ChunkCodec::DecodeRows(cmp_msgs[0]->GetData(), cmp_msgs[0]->GetPosition(), chunk.GetTypes(), decoded,
+			                       allocator);
+			REQUIRE(decoded.data[0].GetVectorType() == VectorType::CONSTANT_VECTOR);
+			REQUIRE(decoded.data[1].GetVectorType() == VectorType::DICTIONARY_VECTOR);
+			REQUIRE(Dump(decoded) == Dump(chunk));
+		}
+
+		// LZ4-incompressible high-entropy constant + dictionary + random BIGINT chunk: LZ4 falls back to CODEC_RAW,
+		// proving compact vector encoding alone achieves >10x reduction and preserves VectorTypes independent of LZ4.
+		{
+			DataChunk chunk;
+			chunk.Initialize(allocator, {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BIGINT});
+			const idx_t count = 512;
+			chunk.data[0].Reference(Value(random_ascii(2048)), count_t(count));
+			REQUIRE(chunk.data[0].GetVectorType() == VectorType::CONSTANT_VECTOR);
+
+			constexpr idx_t DICT_ENTRIES = 16;
+			Vector dict(LogicalType::VARCHAR, DICT_ENTRIES);
+			for (idx_t i = 0; i < DICT_ENTRIES; i++) {
+				dict.Append(Value(random_ascii(1536)));
+			}
+			SelectionVector sel(count);
+			for (idx_t i = 0; i < count; i++) {
+				sel.set_index(i, rng() % DICT_ENTRIES);
+			}
+			chunk.data[1].Dictionary(dict, DICT_ENTRIES, sel, count);
+			REQUIRE(chunk.data[1].GetVectorType() == VectorType::DICTIONARY_VECTOR);
+
+			auto int_writer = FlatVector::Writer<int64_t>(chunk.data[2], count);
+			for (idx_t i = 0; i < count; i++) {
+				int_writer.WriteValue(static_cast<int64_t>(rng()));
+			}
+			chunk.SetChildCardinality(count);
+
+			const auto raw_msgs = ChunkCodec::Encode(4, chunk, /*compressed=*/false, allocator);
+			const auto cmp_msgs = ChunkCodec::Encode(4, chunk, /*compressed=*/true, allocator);
+			REQUIRE(raw_msgs.size() == 1);
+			REQUIRE(cmp_msgs.size() == 1);
+			REQUIRE(raw_msgs[0]->GetData()[ChunkCodec::HEADER_BYTES] == ChunkCodec::CODEC_RAW);
+			REQUIRE(cmp_msgs[0]->GetData()[ChunkCodec::HEADER_BYTES] == ChunkCodec::CODEC_RAW);
+			REQUIRE(cmp_msgs[0]->GetPosition() * 10 < raw_msgs[0]->GetPosition());
+
+			DataChunk raw_decoded;
+			ChunkCodec::DecodeRows(raw_msgs[0]->GetData(), raw_msgs[0]->GetPosition(), chunk.GetTypes(), raw_decoded,
+			                       allocator);
+			REQUIRE(raw_decoded.data[0].GetVectorType() == VectorType::FLAT_VECTOR);
+			REQUIRE(raw_decoded.data[1].GetVectorType() == VectorType::FLAT_VECTOR);
+
+			DataChunk decoded;
+			ChunkCodec::DecodeRows(cmp_msgs[0]->GetData(), cmp_msgs[0]->GetPosition(), chunk.GetTypes(), decoded,
+			                       allocator);
+			REQUIRE(decoded.data[0].GetVectorType() == VectorType::CONSTANT_VECTOR);
+			REQUIRE(decoded.data[1].GetVectorType() == VectorType::DICTIONARY_VECTOR);
+			REQUIRE(Dump(decoded) == Dump(chunk));
+		}
+	}
+
+	SECTION("empty, 1-row, and small (< 1024 byte) chunks stay CODEC_RAW") {
+		DataChunk empty_chunk;
+		empty_chunk.Initialize(allocator, {LogicalType::INTEGER, LogicalType::VARCHAR});
+		const auto one_row = Chunk(connection, "SELECT 7, 'tiny'");
+		const auto small_chunk = Chunk(connection, "SELECT i::INTEGER FROM range(50) t(i)");
+
+		for (const DataChunk *c : {&empty_chunk, one_row.get(), small_chunk.get()}) {
+			const auto msgs = ChunkCodec::Encode(5, *c, /*compressed=*/true, allocator);
+			REQUIRE(msgs.size() == 1);
+			REQUIRE(msgs[0]->GetData()[ChunkCodec::HEADER_BYTES] == ChunkCodec::CODEC_RAW);
+			DataChunk decoded;
+			ChunkCodec::DecodeRows(msgs[0]->GetData(), msgs[0]->GetPosition(), c->GetTypes(), decoded, allocator);
+			REQUIRE(Dump(decoded) == Dump(*c));
+		}
+	}
+
+	SECTION("incompressible high-entropy random bytes fall back to CODEC_RAW with zero expansion") {
+		DataChunk random_chunk;
+		random_chunk.Initialize(allocator, {LogicalType::BLOB});
+		std::mt19937_64 rng(0x5A17C0DEULL);
+		for (idx_t row = 0; row < 64; row++) {
+			string bytes(256, '\0');
+			for (idx_t offset = 0; offset < bytes.size(); offset += sizeof(uint64_t)) {
+				const uint64_t val = rng();
+				memcpy(&bytes[offset], &val, sizeof(uint64_t));
+			}
+			random_chunk.data[0].Append(Value::BLOB_RAW(bytes));
+		}
+		random_chunk.SetChildCardinality(64);
+
+		const auto raw_msgs = ChunkCodec::Encode(11, random_chunk, /*compressed=*/false, allocator);
+		const auto cmp_msgs = ChunkCodec::Encode(11, random_chunk, /*compressed=*/true, allocator);
+		REQUIRE(raw_msgs.size() == 1);
+		REQUIRE(cmp_msgs.size() == 1);
+		REQUIRE(cmp_msgs[0]->GetData()[ChunkCodec::HEADER_BYTES] == ChunkCodec::CODEC_RAW);
+		REQUIRE(cmp_msgs[0]->GetPosition() == raw_msgs[0]->GetPosition());
+
+		DataChunk decoded;
+		ChunkCodec::DecodeRows(cmp_msgs[0]->GetData(), cmp_msgs[0]->GetPosition(), random_chunk.GetTypes(), decoded,
+		                       allocator);
+		REQUIRE(Dump(decoded) == Dump(random_chunk));
+	}
+
+	SECTION("adaptive LZ4 avoids half-splitting when compressed frame fits within max_message_bytes") {
+		const auto chunk = Chunk(connection, "SELECT i, repeat('compressible_payload_', 12) FROM range(1024) t(i)");
+		const auto raw_size = ChunkCodec::Encode(2, *chunk, /*compressed=*/false, allocator)[0]->GetPosition();
+		const idx_t limit = raw_size / 4;
+		const auto raw_split = ChunkCodec::Encode(2, *chunk, /*compressed=*/false, allocator, limit);
+		const auto cmp_single = ChunkCodec::Encode(2, *chunk, /*compressed=*/true, allocator, limit);
+		REQUIRE(raw_split.size() > 1);
+		REQUIRE(cmp_single.size() == 1);
+		REQUIRE(cmp_single[0]->GetData()[ChunkCodec::HEADER_BYTES] == ChunkCodec::CODEC_LZ4);
+		REQUIRE(cmp_single[0]->GetPosition() <= limit);
+
+		DataChunk decoded;
+		ChunkCodec::DecodeRows(cmp_single[0]->GetData(), cmp_single[0]->GetPosition(), chunk->GetTypes(), decoded,
+		                       allocator);
+		REQUIRE(Dump(decoded) == Dump(*chunk));
+	}
+
+	SECTION("LZ4 encode and decode account 100% memory to allocator, release all bytes, and propagate OOM") {
+		const auto chunk =
+		    Chunk(connection, "SELECT i, repeat('accounting_test_', 10) || (i % 7) FROM range(512) t(i)");
+		AccountingData *enc_stats = nullptr;
+		auto enc_alloc = make_tracking(enc_stats);
+		vector<shared_ptr<const MemoryStream>> encoded;
+		{
+			encoded = ChunkCodec::Encode(1, *chunk, /*compressed=*/true, enc_alloc);
+			REQUIRE(encoded.size() == 1);
+			REQUIRE(encoded[0]->GetData()[ChunkCodec::HEADER_BYTES] == ChunkCodec::CODEC_LZ4);
+			REQUIRE(enc_stats->allocated_bytes > 0);
+			REQUIRE(enc_stats->live_bytes > 0);
+		}
+
+		// Decode with a separate accounting allocator and verify full release on destruction.
+		AccountingData *dec_stats = nullptr;
+		auto dec_alloc = make_tracking(dec_stats);
+		{
+			DataChunk decoded;
+			ChunkCodec::DecodeRows(encoded[0]->GetData(), encoded[0]->GetPosition(), chunk->GetTypes(), decoded,
+			                       dec_alloc);
+			REQUIRE(dec_stats->allocated_bytes > 0);
+			REQUIRE(Dump(decoded) == Dump(*chunk));
+		}
+		REQUIRE(dec_stats->live_bytes == 0);
+		REQUIRE(dec_stats->allocated_bytes == dec_stats->freed_bytes);
+
+		// OOM during LZ4 decompression propagates OutOfMemoryException with zero leaks.
+		AccountingData *oom_dec_stats = nullptr;
+		auto oom_dec_alloc = make_tracking(oom_dec_stats, /*limit=*/128);
+		{
+			DataChunk failed;
+			try {
+				ChunkCodec::DecodeRows(encoded[0]->GetData(), encoded[0]->GetPosition(), chunk->GetTypes(), failed,
+				                       oom_dec_alloc);
+				FAIL("expected out-of-memory error");
+			} catch (const std::exception &ex) {
+				REQUIRE(ErrorData(ex).Type() == ExceptionType::OUT_OF_MEMORY);
+			}
+		}
+		REQUIRE(oom_dec_stats->live_bytes == 0);
+
+		// OOM during LZ4 compression propagates OutOfMemoryException with zero leaks.
+		const auto raw_size = ChunkCodec::Encode(1, *chunk, /*compressed=*/false, allocator)[0]->GetPosition();
+		AccountingData *oom_enc_stats = nullptr;
+		// Allow raw MemoryStream serialization to succeed, then fail during LZ4 scratch buffer allocation.
+		auto oom_enc_alloc = make_tracking(oom_enc_stats, NextPowerOfTwo(raw_size) + 128);
+		try {
+			ChunkCodec::Encode(1, *chunk, /*compressed=*/true, oom_enc_alloc);
+			FAIL("expected out-of-memory error");
+		} catch (const std::exception &ex) {
+			REQUIRE(ErrorData(ex).Type() == ExceptionType::OUT_OF_MEMORY);
+		}
+		REQUIRE(oom_enc_stats->live_bytes == 0);
+
+		encoded.clear();
+		REQUIRE(enc_stats->live_bytes == 0);
+		REQUIRE(enc_stats->allocated_bytes == enc_stats->freed_bytes);
+	}
+
+	SECTION("malformed CODEC_LZ4 and unknown codec frames are rejected (DSK-EXCHANGE-017)") {
+		constexpr idx_t CODEC_HEADER_BYTES = ChunkCodec::HEADER_BYTES + sizeof(uint8_t);
+		constexpr idx_t LZ4_HEADER_BYTES = CODEC_HEADER_BYTES + sizeof(uint32_t);
+
+		const auto chunk =
+		    Chunk(connection, "SELECT i, repeat('malformed_lz4_test_', 8) || (i % 9) FROM range(256) t(i)");
+		const auto types = chunk->GetTypes();
+		const auto raw_msgs = ChunkCodec::Encode(7, *chunk, /*compressed=*/false, allocator);
+		const auto lz4_msgs = ChunkCodec::Encode(7, *chunk, /*compressed=*/true, allocator);
+		REQUIRE(raw_msgs.size() == 1);
+		REQUIRE(lz4_msgs.size() == 1);
+		REQUIRE(raw_msgs[0]->GetData()[ChunkCodec::HEADER_BYTES] == ChunkCodec::CODEC_RAW);
+		REQUIRE(lz4_msgs[0]->GetData()[ChunkCodec::HEADER_BYTES] == ChunkCodec::CODEC_LZ4);
+
+		const string valid_lz4(const_char_ptr_cast(lz4_msgs[0]->GetData()), lz4_msgs[0]->GetPosition());
+		const auto orig_uncompressed_size = Load<uint32_t>(const_data_ptr_cast(&valid_lz4[CODEC_HEADER_BYTES]));
+
+		const auto require_malformed = [&](const string &frame, const string &detail, Allocator &alloc) {
+			string error;
+			try {
+				DataChunk decoded;
+				ChunkCodec::DecodeRows(const_data_ptr_cast(frame.data()), frame.size(), types, decoded, alloc);
+			} catch (const std::exception &ex) {
+				error = ErrorData(ex).RawMessage();
+			}
+			INFO("error: " << error);
+			REQUIRE(StringUtil::Contains(error, "MALFORMED_ROWS"));
+			REQUIRE(StringUtil::Contains(error, detail));
+		};
+
+		// 1. Truncated CODEC_LZ4 header (lengths HEADER_BYTES + 1 through LZ4_HEADER_BYTES).
+		for (idx_t len = ChunkCodec::HEADER_BYTES + 1; len <= LZ4_HEADER_BYTES; len++) {
+			INFO("truncated length=" << len);
+			AccountingData *stats = nullptr;
+			auto tracking = make_tracking(stats);
+			require_malformed(valid_lz4.substr(0, len), "truncated compressed rows", tracking);
+			REQUIRE(stats->allocated_bytes == 0);
+			REQUIRE(stats->live_bytes == 0);
+		}
+
+		// 2. Invalid uncompressed_size (0 and MAX_UNCOMPRESSED_CHUNK_BYTES + 1) triggers zip-bomb guard before alloc.
+		for (const uint32_t bad_size :
+		     {uint32_t(0), NumericCast<uint32_t>(ChunkCodec::MAX_UNCOMPRESSED_CHUNK_BYTES + 1)}) {
+			INFO("bad_uncompressed_size=" << bad_size);
+			string frame = valid_lz4;
+			Store<uint32_t>(bad_size, data_ptr_cast(&frame[CODEC_HEADER_BYTES]));
+			AccountingData *stats = nullptr;
+			auto tracking = make_tracking(stats);
+			require_malformed(frame, "invalid compressed rows header", tracking);
+			REQUIRE(stats->allocated_bytes == 0);
+			REQUIRE(stats->live_bytes == 0);
+		}
+
+		// 3a. Corrupted CODEC_LZ4 payload: flipped bytes inside the compressed LZ4 stream.
+		{
+			string flipped = valid_lz4;
+			for (idx_t i = LZ4_HEADER_BYTES; i < flipped.size(); i += 4) {
+				flipped[i] = static_cast<char>(flipped[i] ^ 0xFF);
+			}
+			AccountingData *stats = nullptr;
+			auto tracking = make_tracking(stats);
+			require_malformed(flipped, "corrupted compressed rows", tracking);
+			REQUIRE(stats->live_bytes == 0);
+			REQUIRE(stats->allocated_bytes == stats->freed_bytes);
+		}
+
+		// 3b. Valid LZ4 payload with mismatched uncompressed_size (+1 and -1).
+		for (const uint32_t wrong_size : {orig_uncompressed_size + 1, orig_uncompressed_size - 1}) {
+			INFO("mismatched uncompressed_size=" << wrong_size << " orig=" << orig_uncompressed_size);
+			string frame = valid_lz4;
+			Store<uint32_t>(wrong_size, data_ptr_cast(&frame[CODEC_HEADER_BYTES]));
+			AccountingData *stats = nullptr;
+			auto tracking = make_tracking(stats);
+			require_malformed(frame, "corrupted compressed rows", tracking);
+			REQUIRE(stats->live_bytes == 0);
+			REQUIRE(stats->allocated_bytes == stats->freed_bytes);
+		}
+
+		// 3c. Valid CODEC_LZ4 frame wrapping truncated DuckDB binary payload or trailing garbage byte.
+		{
+			const auto wrap_lz4_literal = [&](const string &raw_payload) {
+				string frame(LZ4_HEADER_BYTES, '\0');
+				Store<uint32_t>(7, data_ptr_cast(&frame[0]));
+				Store<uint32_t>(NumericCast<uint32_t>(chunk->size()), data_ptr_cast(&frame[sizeof(uint32_t)]));
+				frame[ChunkCodec::HEADER_BYTES] = static_cast<char>(ChunkCodec::CODEC_LZ4);
+				Store<uint32_t>(NumericCast<uint32_t>(raw_payload.size()), data_ptr_cast(&frame[CODEC_HEADER_BYTES]));
+				// Single literal-only LZ4 sequence (last sequence in a block omits the match offset).
+				if (raw_payload.size() < 15) {
+					frame.push_back(static_cast<char>(raw_payload.size() << 4));
+				} else {
+					frame.push_back(static_cast<char>(0xF0));
+					idx_t rem = raw_payload.size() - 15;
+					while (rem >= 255) {
+						frame.push_back(static_cast<char>(0xFF));
+						rem -= 255;
+					}
+					frame.push_back(static_cast<char>(rem));
+				}
+				frame.append(raw_payload);
+				return frame;
+			};
+
+			const string raw_payload(const_char_ptr_cast(raw_msgs[0]->GetData() + CODEC_HEADER_BYTES),
+			                         raw_msgs[0]->GetPosition() - CODEC_HEADER_BYTES);
+			// Positive control: unmodified DuckDB binary payload wrapped in a literal-only LZ4 frame decodes cleanly.
+			{
+				const string valid_wrapped = wrap_lz4_literal(raw_payload);
+				DataChunk decoded;
+				ChunkCodec::DecodeRows(const_data_ptr_cast(valid_wrapped.data()), valid_wrapped.size(), types, decoded,
+				                       allocator);
+				REQUIRE(Dump(decoded) == Dump(*chunk));
+			}
+			// Truncated DuckDB binary payload inside a valid LZ4 frame.
+			{
+				AccountingData *stats = nullptr;
+				auto tracking = make_tracking(stats);
+				const string trunc_frame = wrap_lz4_literal(raw_payload.substr(0, raw_payload.size() / 2));
+				string error;
+				try {
+					DataChunk decoded;
+					ChunkCodec::DecodeRows(const_data_ptr_cast(trunc_frame.data()), trunc_frame.size(), types, decoded,
+					                       tracking);
+				} catch (const std::exception &ex) {
+					error = ErrorData(ex).RawMessage();
+				}
+				INFO("error: " << error);
+				REQUIRE(StringUtil::Contains(error, "MALFORMED_ROWS"));
+				REQUIRE_FALSE(StringUtil::Contains(error, "corrupted compressed rows"));
+				REQUIRE(stats->live_bytes == 0);
+				REQUIRE(stats->allocated_bytes == stats->freed_bytes);
+			}
+			// Trailing garbage byte after valid DuckDB binary payload inside a valid LZ4 frame.
+			{
+				AccountingData *stats = nullptr;
+				auto tracking = make_tracking(stats);
+				const string trailing_frame = wrap_lz4_literal(raw_payload + "x");
+				require_malformed(trailing_frame, "unexpected bytes after the rows", tracking);
+				REQUIRE(stats->live_bytes == 0);
+				REQUIRE(stats->allocated_bytes == stats->freed_bytes);
+			}
+		}
+
+		// 4. Unknown codec byte (2 and 255).
+		for (const uint8_t bad_codec : {uint8_t(2), uint8_t(255)}) {
+			INFO("bad_codec=" << static_cast<int>(bad_codec));
+			string frame = valid_lz4;
+			frame[ChunkCodec::HEADER_BYTES] = static_cast<char>(bad_codec);
+			AccountingData *stats = nullptr;
+			auto tracking = make_tracking(stats);
+			require_malformed(frame, "unknown chunk compression codec", tracking);
+			REQUIRE(stats->allocated_bytes == 0);
+			REQUIRE(stats->live_bytes == 0);
+		}
+	}
+}
+
+TEST_CASE("Distributed queries with exchange compression match local and cut TCP bytes >= 3x", "[exchange][compress]") {
+	TestCluster cluster;
+	TestDirectory dir;
+	auto &coord = cluster.Coordinator();
+	Run(coord, "SET duckskein_execution = 'off'");
+	for (idx_t f = 0; f < 6; f++) {
+		const idx_t base = f * 8000;
+		Run(coord,
+		    StringUtil::Format(
+		        "COPY (SELECT i AS id, i %% 200 AS k, repeat('department_analytics_payload_', 3) || (i %% 17) AS "
+		        "payload, CASE WHEN i %% 9 = 0 THEN NULL ELSE (i %% 100)::DECIMAL(12, 2) END AS amount "
+		        "FROM range(%llu, %llu) t(i)) TO '%s/fact_%llu.parquet' (FORMAT parquet)",
+		        base, base + 8000, dir.Path(), f));
+	}
+	for (idx_t f = 0; f < 2; f++) {
+		const idx_t base = f * 100;
+		Run(coord, StringUtil::Format("COPY (SELECT i AS k, repeat('dimension_label_', 3) || i AS label "
+		                              "FROM range(%llu, %llu) t(i)) TO '%s/dim_%llu.parquet' (FORMAT parquet)",
+		                              base, base + 100, dir.Path(), f));
+	}
+	Run(coord, "CREATE VIEW fact_c AS FROM '" + dir.Path("fact_*.parquet") + "'");
+	Run(coord, "CREATE VIEW dim_c AS FROM '" + dir.Path("dim_*.parquet") + "'");
+
+	const vector<string> queries = {
+	    "SELECT f.k, d.label, count(*), sum(f.amount), min(f.payload) "
+	    "FROM fact_c f JOIN dim_c d ON f.k = d.k GROUP BY f.k, d.label",
+	    "SELECT id, payload, sum(amount) OVER (PARTITION BY k ORDER BY id) AS running_amt "
+	    "FROM fact_c WHERE k < 30",
+	    "WITH cte AS MATERIALIZED (SELECT k, payload, sum(amount) AS s FROM fact_c GROUP BY k, payload) "
+	    "SELECT a.k, count(*), sum(a.s + b.s) FROM cte a JOIN cte b ON a.k = b.k GROUP BY a.k",
+	};
+
+	for (const string &mode : {"auto", "none"}) {
+		Run(coord, "SET duckskein_exchange_compression = '" + mode + "'");
+		Run(coord, "RESET duckskein_exchange_spool_uri");
+		for (const auto &sql : queries) {
+			INFO("mode=" << mode << " tcp sql=" << sql);
+			cluster.Compare(sql);
+		}
+		Run(coord, "SET duckskein_exchange_spool_uri = '" + dir.Path("spool_" + mode) + "'");
+		for (const auto &sql : queries) {
+			INFO("mode=" << mode << " spool sql=" << sql);
+			cluster.Compare(sql);
+		}
+	}
+	Run(coord, "RESET duckskein_exchange_spool_uri");
+
+	// Parse total bytes sent across stages from EXPLAIN ANALYZE and assert >= 3x reduction with 'auto' vs 'none'.
+	const auto parse_sent_bytes = [](const string &explain) -> idx_t {
+		idx_t total = 0;
+		idx_t pos = 0;
+		while ((pos = explain.find(" sent,", pos)) != string::npos) {
+			const auto comma = explain.rfind(',', pos);
+			REQUIRE(comma != string::npos);
+			auto token = explain.substr(comma + 1, pos - comma - 1);
+			StringUtil::Trim(token);
+			const auto space = token.find(' ');
+			REQUIRE(space != string::npos);
+			const double val = std::stod(token.substr(0, space));
+			const string unit = token.substr(space + 1);
+			double mult = 1.0;
+			if (unit == "KiB" || unit == "KB") {
+				mult = 1024.0;
+			} else if (unit == "MiB" || unit == "MB") {
+				mult = 1024.0 * 1024.0;
+			} else if (unit == "GiB" || unit == "GB") {
+				mult = 1024.0 * 1024.0 * 1024.0;
+			}
+			total += static_cast<idx_t>(val * mult);
+			pos += 6;
+		}
+		return total;
+	};
+
+	// Wide-string shuffle join (repartition on non-column expression so all rows shuffle over TCP).
+	const string bench_sql = "SELECT count(*), min(a.payload), max(b.payload) "
+	                         "FROM fact_c a JOIN fact_c b ON a.id + 0 = b.id + 0 WHERE a.k < 80";
+	Run(coord, "SET duckskein_exchange_compression = 'none'");
+	const auto explain_none = Rows(*cluster.RunDistributed("EXPLAIN ANALYZE " + bench_sql))[0];
+	const idx_t bytes_none = parse_sent_bytes(explain_none);
+
+	Run(coord, "SET duckskein_exchange_compression = 'auto'");
+	const auto explain_auto = Rows(*cluster.RunDistributed("EXPLAIN ANALYZE " + bench_sql))[0];
+	const idx_t bytes_auto = parse_sent_bytes(explain_auto);
+
+	INFO("bytes_none=" << bytes_none << " bytes_auto=" << bytes_auto << "\nNONE:\n"
+	                   << explain_none << "\nAUTO:\n"
+	                   << explain_auto);
+	REQUIRE(bytes_none > 100000);
+	REQUIRE(bytes_auto > 0);
+	REQUIRE(bytes_auto * 3 <= bytes_none);
+}
+
+TEST_CASE("Class C window halo transfers respect exchange compression (DSK-EXCHANGE-001)", "[exchange][compress]") {
+	DuckDB db(nullptr);
+	Connection conn(db);
+	auto &allocator = Allocator::DefaultAllocator();
+	const vector<LogicalType> types = {LogicalType::BIGINT, LogicalType::VARCHAR};
+
+	const auto make_collection = [&](idx_t start_id, idx_t count) {
+		auto coll = make_uniq<ColumnDataCollection>(allocator, types);
+		auto chunk = Chunk(conn, StringUtil::Format("SELECT i::BIGINT, repeat('window_halo_compressible_payload_', 4) "
+		                                            "|| (i %% 7) FROM range(%llu, %llu) t(i)",
+		                                            start_id, start_id + count));
+		coll->Append(*chunk);
+		return coll;
+	};
+	const auto require_codec_and_ids = [&](const vector<string> &chunks, uint8_t expected_codec, idx_t expected_begin,
+	                                       idx_t expected_count) {
+		REQUIRE_FALSE(chunks.empty());
+		vector<int64_t> ids;
+		for (const auto &raw : chunks) {
+			REQUIRE(raw.size() > ChunkCodec::HEADER_BYTES);
+			REQUIRE(static_cast<uint8_t>(raw[ChunkCodec::HEADER_BYTES]) == expected_codec);
+			DataChunk decoded;
+			ChunkCodec::DecodeRows(const_data_ptr_cast(raw.data()), raw.size(), types, decoded, allocator);
+			for (idx_t r = 0; r < decoded.size(); r++) {
+				ids.push_back(BigIntValue::Get(decoded.GetValue(0, r)));
+			}
+		}
+		REQUIRE(ids.size() == expected_count);
+		for (idx_t i = 0; i < expected_count; i++) {
+			REQUIRE(ids[i] == static_cast<int64_t>(expected_begin + i));
+		}
+	};
+
+	const auto coll0 = make_collection(0, 64);
+	const auto coll1 = make_collection(64, 64);
+
+	for (const bool compressed : {false, true}) {
+		const uint8_t expected_codec = compressed ? ChunkCodec::CODEC_LZ4 : ChunkCodec::CODEC_RAW;
+
+		// ExtractWindowHaloInfo + ComputeRowHaloDelivery / ComputeRowHaloDeliveries (rows_preceding / rows_following).
+		WindowHaloSpec row_spec;
+		row_spec.enabled = true;
+		row_spec.input_types = types;
+		row_spec.rows_preceding = 32;
+		row_spec.rows_following = 32;
+		const auto info0 = ExtractWindowHaloInfo(*conn.context, *coll0, row_spec, allocator, compressed);
+		const auto info1 = ExtractWindowHaloInfo(*conn.context, *coll1, row_spec, allocator, compressed);
+		require_codec_and_ids(info0.head_chunks, expected_codec, 0, 32);
+		require_codec_and_ids(info0.tail_chunks, expected_codec, 32, 32);
+		require_codec_and_ids(info1.head_chunks, expected_codec, 64, 32);
+		require_codec_and_ids(info1.tail_chunks, expected_codec, 96, 32);
+
+		const auto deliveries = ComputeRowHaloDeliveries(row_spec, {info0, info1}, allocator, compressed);
+		REQUIRE(deliveries[0].leading_chunks.empty());
+		require_codec_and_ids(deliveries[0].trailing_chunks, expected_codec, 64, 32);
+		require_codec_and_ids(deliveries[1].leading_chunks, expected_codec, 32, 32);
+		REQUIRE(deliveries[1].trailing_chunks.empty());
+
+		// Global first/last and global_first_needs_trailing paths in ComputeRowHaloDelivery.
+		WindowHaloSpec global_spec;
+		global_spec.enabled = true;
+		global_spec.input_types = types;
+		global_spec.global_first_rows = 32;
+		global_spec.global_last_rows = 32;
+		const auto ginfo0 = ExtractWindowHaloInfo(*conn.context, *coll0, global_spec, allocator, compressed);
+		const auto ginfo1 = ExtractWindowHaloInfo(*conn.context, *coll1, global_spec, allocator, compressed);
+		const auto gdel = ComputeRowHaloDeliveries(global_spec, {ginfo0, ginfo1}, allocator, compressed);
+		require_codec_and_ids(gdel[0].trailing_chunks, expected_codec, 96, 32);
+		require_codec_and_ids(gdel[1].leading_chunks, expected_codec, 0, 32);
+
+		WindowHaloSpec nth_spec;
+		nth_spec.enabled = true;
+		nth_spec.input_types = types;
+		nth_spec.global_first_rows = 96;
+		nth_spec.global_first_needs_trailing = true;
+		const auto ninfo0 = ExtractWindowHaloInfo(*conn.context, *coll0, nth_spec, allocator, compressed);
+		const auto ninfo1 = ExtractWindowHaloInfo(*conn.context, *coll1, nth_spec, allocator, compressed);
+		const auto ndel = ComputeRowHaloDeliveries(nth_spec, {ninfo0, ninfo1}, allocator, compressed);
+		require_codec_and_ids(ndel[0].trailing_chunks, expected_codec, 64, 32);
+		require_codec_and_ids(ndel[1].leading_chunks, expected_codec, 0, 64);
+
+		// ExtractRangeHaloSlices and ExtractRangeHaloSlice.
+		WindowHaloSpec range_spec;
+		range_spec.enabled = true;
+		range_spec.input_types = types;
+		range_spec.has_range_halo = true;
+		range_spec.range_order_expr =
+		    EncodeWindowExpression(*conn.context, BoundReferenceExpression(LogicalType::BIGINT, 0));
+		WindowHaloRangeSliceRequest req;
+		req.target_producer_idx = 1;
+		req.is_leading = true;
+		const auto slices = ExtractRangeHaloSlices(*conn.context, *coll0, range_spec, {req}, allocator, compressed);
+		REQUIRE(slices.size() == 1);
+		require_codec_and_ids(slices[0], expected_codec, 0, 64);
+		const auto single_slice = ExtractRangeHaloSlice(*conn.context, *coll0, range_spec, req, allocator, compressed);
+		require_codec_and_ids(single_slice, expected_codec, 0, 64);
+	}
+
+	// Live distributed Class C sliding window queries (row-count, global, and range halos) under 'none' and 'auto'.
+	TestCluster cluster;
+	TestDirectory dir;
+	auto &coord = cluster.Coordinator();
+	Run(coord, "SET duckskein_execution = 'off'");
+	for (idx_t f = 0; f < 4; f++) {
+		const idx_t base = f * 300;
+		Run(coord, StringUtil::Format("COPY (SELECT i::BIGINT AS id, repeat('sliding_window_payload_', 4) || (i %% 11) "
+		                              "AS payload, (i %% 50)::BIGINT AS val FROM range(%llu, %llu) t(i)) TO "
+		                              "'%s/win_%llu.parquet' (FORMAT parquet)",
+		                              base, base + 300, dir.Path(), f));
+	}
+	Run(coord, "CREATE VIEW win_c AS FROM '" + dir.Path("win_*.parquet") + "'");
+
+	const vector<string> window_queries = {
+	    "SELECT id, payload, lag(payload, 3, 'none') OVER (ORDER BY id), lead(payload, 3, 'none') OVER (ORDER BY id), "
+	    "sum(val) OVER (ORDER BY id ROWS BETWEEN 3 PRECEDING AND 3 FOLLOWING) FROM win_c ORDER BY id",
+	    "SELECT id, first_value(payload) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING), "
+	    "last_value(payload) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) "
+	    "FROM win_c ORDER BY id",
+	    "SELECT id, payload, sum(val) OVER (ORDER BY id RANGE BETWEEN 15 PRECEDING AND 15 FOLLOWING) "
+	    "FROM win_c ORDER BY id",
+	};
+	for (const auto &sql : window_queries) {
+		const auto plan = Rows(*cluster.RunDistributed("EXPLAIN (FORMAT json) " + sql))[0];
+		REQUIRE(StringUtil::Contains(plan, "MATERIALIZED"));
+		const auto exchange_pos = plan.find("DUCKSKEIN_EXCHANGE");
+		const auto coord_prefix = exchange_pos == string::npos ? plan : plan.substr(0, exchange_pos);
+		REQUIRE_FALSE(StringUtil::Contains(coord_prefix, "WINDOW"));
+	}
+	for (const string &mode : {"none", "auto"}) {
+		Run(coord, "SET duckskein_exchange_compression = '" + mode + "'");
+		for (const auto &sql : window_queries) {
+			INFO("mode=" << mode << " sql=" << sql);
+			cluster.Compare(sql, /*ordered=*/true);
+		}
+	}
 }

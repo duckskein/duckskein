@@ -44,6 +44,27 @@ void CheckExchangeCredit(ClientContext &, SetScope, Value &value) {
 	}
 }
 
+bool ParseExchangeCompression(const string &text) {
+	const auto mode = StringUtil::Lower(text);
+	if (mode == "auto") {
+		return true;
+	}
+	if (mode == "none") {
+		return false;
+	}
+	ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "INVALID_SETTING_VALUE",
+	                    "duckskein_exchange_compression must be 'auto' or 'none', not '" + text + "'");
+}
+
+void CheckExchangeCompression(ClientContext &, SetScope, Value &value) {
+	if (value.IsNull()) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "INVALID_SETTING_VALUE",
+		                    "duckskein_exchange_compression must be 'auto' or 'none', not NULL");
+	}
+	value = Value(StringUtil::Lower(value.ToString()));
+	ParseExchangeCompression(value.ToString());
+}
+
 template <class T, class SOURCE>
 void ReadSetting(const SOURCE &source, const string &name, T &result) {
 	Value value;
@@ -71,6 +92,9 @@ QuerySettings QuerySettings::Read(const ClientContext &context) {
 	result.exchange_credit_bytes = DEFAULT_EXCHANGE_CREDIT_BYTES;
 	ReadSetting(context, "duckskein_exchange_credit_bytes", result.exchange_credit_bytes);
 	ReadSetting(context, "duckskein_exchange_spool_uri", result.exchange_spool_uri);
+	string compression = "auto";
+	ReadSetting(context, "duckskein_exchange_compression", compression);
+	result.exchange_compression = ParseExchangeCompression(compression);
 	return result;
 }
 
@@ -100,6 +124,9 @@ void RegisterSettings(DBConfig &config) {
 	config.AddExtensionOption("duckskein_exchange_spool_uri",
 	                          "A directory on shared storage. If it is set, Workers exchange rows through files there",
 	                          LogicalType::VARCHAR, Value(""), nullptr, SetScope::SESSION);
+	config.AddExtensionOption("duckskein_exchange_compression",
+	                          "Compression for rows exchanged between nodes: 'auto' (adaptive LZ4) or 'none'",
+	                          LogicalType::VARCHAR, Value("auto"), CheckExchangeCompression, SetScope::SESSION);
 
 	AddGlobalSetting(config, "duckskein_tls_cert_path", "The certificate of this node for mutual TLS, in PEM format",
 	                 Value(""));

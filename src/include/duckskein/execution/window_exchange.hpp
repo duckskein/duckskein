@@ -181,15 +181,16 @@ unique_ptr<Expression> DecodeWindowExpression(ClientContext &context, const stri
                                               const vector<LogicalType> &input_types);
 
 WindowHaloInfoData ExtractWindowHaloInfo(ClientContext &context, const ColumnDataCollection &collection,
-                                         const WindowHaloSpec &spec, Allocator &allocator);
+                                         const WindowHaloSpec &spec, Allocator &allocator, bool compressed = true);
 
 // Resolves multi-hop row-count / global-first / global-last halos for a single target producer from decoded
 // BufferManager-backed head/tail collections, or for all producers [0..P-1].
 WindowHaloDelivery ComputeRowHaloDelivery(const WindowHaloSpec &spec, idx_t target, const vector<idx_t> &row_counts,
                                           const vector<unique_ptr<ColumnDataCollection>> &heads,
-                                          const vector<unique_ptr<ColumnDataCollection>> &tails, Allocator &allocator);
+                                          const vector<unique_ptr<ColumnDataCollection>> &tails, Allocator &allocator,
+                                          bool compressed = true);
 vector<WindowHaloDelivery> ComputeRowHaloDeliveries(const WindowHaloSpec &spec, const vector<WindowHaloInfoData> &infos,
-                                                    Allocator &allocator);
+                                                    Allocator &allocator, bool compressed = true);
 
 // Computes per-source range slice requests across all producers [0..P-1].
 vector<vector<WindowHaloRangeSliceRequest>> ComputeRangeHaloRequests(const WindowHaloSpec &spec,
@@ -199,11 +200,11 @@ vector<vector<WindowHaloRangeSliceRequest>> ComputeRangeHaloRequests(const Windo
 // and valid-range bounds across all requests.
 vector<vector<string>> ExtractRangeHaloSlices(ClientContext &context, const ColumnDataCollection &collection,
                                               const WindowHaloSpec &spec,
-                                              const vector<WindowHaloRangeSliceRequest> &requests,
-                                              Allocator &allocator);
+                                              const vector<WindowHaloRangeSliceRequest> &requests, Allocator &allocator,
+                                              bool compressed = true);
 vector<string> ExtractRangeHaloSlice(ClientContext &context, const ColumnDataCollection &collection,
                                      const WindowHaloSpec &spec, const WindowHaloRangeSliceRequest &request,
-                                     Allocator &allocator);
+                                     Allocator &allocator, bool compressed = true);
 
 // Concatenates [leading (is_local=false), local_rows (is_local=true), trailing (is_local=false)] with a monotonic
 // BIGINT `row_seq` tie-breaker column preserving exact Stage S2 order across halos.

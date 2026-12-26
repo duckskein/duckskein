@@ -18,7 +18,8 @@ class QueryExchanges {
 public:
 	// Each consumer of an exchange accepts `credit_bytes` under way, divided among the producers.
 	QueryExchanges(DatabaseInstance &db, idx_t position, idx_t participant_count, const vector<Exchange> &exchanges,
-	               idx_t credit_bytes, string spool_directory, optional_ptr<FileSystem> spool_fs = nullptr);
+	               idx_t credit_bytes, string spool_directory, optional_ptr<FileSystem> spool_fs = nullptr,
+	               bool exchange_compression = true);
 
 	QueryExchanges(const QueryExchanges &) = delete;
 	QueryExchanges &operator=(const QueryExchanges &) = delete;
@@ -60,6 +61,7 @@ private:
 	FileSystem &spool_fs;
 	const idx_t position;
 	const string spool_directory;
+	const bool exchange_compression;
 	// Of the other participants
 	vector<shared_ptr<Link>> links;
 	// By the ids of the exchanges
