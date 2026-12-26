@@ -4,75 +4,76 @@
 #include "duckdb/common/unordered_map.hpp"
 #include "duckdb/execution/operator/aggregate/physical_hash_aggregate.hpp"
 #include "duckdb/execution/operator/aggregate/physical_perfecthash_aggregate.hpp"
+#include "duckdb/execution/operator/aggregate/physical_window.hpp"
 #include "duckdb/execution/operator/join/physical_hash_join.hpp"
+#include "duckdb/execution/operator/order/physical_order.hpp"
 #include "duckdb/execution/operator/projection/physical_projection.hpp"
 #include "duckdb/execution/operator/scan/physical_table_scan.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
+#include "duckdb/planner/expression/bound_window_expression.hpp"
 #include "duckskein/exchange/exchange_source.hpp"
 #include "duckskein/exchange/join_key_filter.hpp"
 #include "duckskein/planning/plan_operators.hpp"
+
+#include <algorithm>
+#include <map>
 
 namespace duckdb {
 namespace duckskein {
 
 namespace {
 
-// An output column of a scan
+// An output column of a scan. `primary` is true on the direct provenance of the probed key and false on equijoin
+// partner branches, which reduce work on the partner side without guaranteeing that every output row is filtered.
 struct ScanColumn {
 	reference<PhysicalTableScan> scan;
 	idx_t column;
+	bool primary = true;
 };
 
-// Finds the scan columns whose values are in `column` of `op`. Dropping the rows of a scan by such a value does nothing
-// but drop the rows of `op` with this value. Returns false if `column` may also have other values.
-bool FindSources(PhysicalOperator &op, idx_t column, vector<ScanColumn> &sources) {
-	optional_idx child_column;
-	switch (op.type) {
-	case PhysicalOperatorType::TABLE_SCAN:
-		sources.push_back({op.Cast<PhysicalTableScan>(), column});
+// JoinKeyFilter::CreateConditions handles exact type matches and integer columns narrower than the filter key type.
+bool IsCompatibleFilterType(const LogicalType &target_type, const LogicalType &filter_key_type) {
+	return target_type.EqualsIncludingCollation(filter_key_type) || IsNarrowerInteger(target_type, filter_key_type);
+}
+
+// Whether dropping rows absent from the downstream build keys on the equijoin partner side preserves semantics. Only
+// monotonic join types qualify: non-monotonic/antitonic joins (LEFT, RIGHT, ANTI, RIGHT_ANTI, MARK, SINGLE, OUTER)
+// would fabricate NULL-extended or phantom rows if the preserved side stays unfiltered.
+bool CanPropagateToOtherSide(JoinType join_type, JoinSide source_side) {
+	switch (join_type) {
+	case JoinType::INNER:
 		return true;
-	case PhysicalOperatorType::UNION: {
-		bool found_all = true;
-		for (auto &child : op.children) {
-			found_all = FindSources(child.get(), column, sources) && found_all;
-		}
-		return found_all;
-	}
-	case PhysicalOperatorType::HASH_JOIN: {
-		const auto &join = op.Cast<PhysicalHashJoin>();
-		const auto source = GetJoinColumn(join, column);
-		const auto other_side = source.side == JoinSide::LEFT ? JoinSide::RIGHT : JoinSide::LEFT;
-		if (!source.column.IsValid() || !CanReplicate(join.join_type, other_side)) {
-			return false;
-		}
-		return FindSources(op.children[source.side == JoinSide::LEFT ? 0 : 1].get(), source.column.GetIndex(), sources);
-	}
-	case PhysicalOperatorType::FILTER:
-	case PhysicalOperatorType::SECURE_VIEW:
-		child_column = column;
-		break;
-	case PhysicalOperatorType::PROJECTION:
-		child_column = GetSourceColumn(*op.Cast<PhysicalProjection>().select_list[column]);
-		break;
-	case PhysicalOperatorType::HASH_GROUP_BY: {
-		const auto &aggregate = op.Cast<PhysicalHashAggregate>();
-		const auto &groups = aggregate.grouped_aggregate_data.groups;
-		if (aggregate.grouping_sets.size() == 1 && aggregate.grouping_sets[0].size() == groups.size() &&
-		    column < groups.size()) {
-			child_column = GetSourceColumn(*groups[column]);
-		}
-		break;
-	}
-	case PhysicalOperatorType::PERFECT_HASH_GROUP_BY: {
-		const auto &groups = op.Cast<PhysicalPerfectHashAggregate>().groups;
-		if (column < groups.size()) {
-			child_column = GetSourceColumn(*groups[column]);
-		}
-		break;
-	}
+	case JoinType::SEMI:
+		return source_side == JoinSide::LEFT;
+	case JoinType::RIGHT_SEMI:
+		return source_side == JoinSide::RIGHT;
 	default:
-		break;
+		return false;
 	}
-	return child_column.IsValid() && FindSources(op.children[0].get(), child_column.GetIndex(), sources);
+}
+
+// Whether every window expression in `window` partitions by the plain input column `column`.
+bool WindowPartitionsInclude(const PhysicalWindow &window, idx_t column) {
+	if (window.select_list.empty()) {
+		return false;
+	}
+	return std::all_of(
+	    window.select_list.begin(), window.select_list.end(), [column](const unique_ptr<Expression> &expr) {
+		    const auto &partitions = expr->Cast<BoundWindowExpression>().Partitions();
+		    return std::any_of(partitions.begin(), partitions.end(), [column](const unique_ptr<Expression> &partition) {
+			    return partition->GetExpressionClass() == ExpressionClass::BOUND_REF &&
+			           partition->Cast<BoundReferenceExpression>().Index() == column;
+		    });
+	    });
+}
+
+void AddTarget(RuntimeFilter &filter, RuntimeFilter::Target target) {
+	const bool exists = std::any_of(filter.targets.begin(), filter.targets.end(), [&](const RuntimeFilter::Target &t) {
+		return t.stage == target.stage && t.scan == target.scan && t.column == target.column;
+	});
+	if (!exists) {
+		filter.targets.push_back(target);
+	}
 }
 
 // Returns the position in the column ids of a scan that a filter on one of its output columns must refer to. Invalid if
@@ -110,8 +111,10 @@ public:
 		CollectHashJoins(root, joins);
 		for (idx_t join_idx = 0; join_idx < joins.size(); join_idx++) {
 			auto &join = joins[join_idx].get();
-			// The rows of the probe side that match nothing must not be in the result.
-			if (!CanReplicate(join.join_type, JoinSide::LEFT) && join.join_type != JoinType::SEMI) {
+			// The rows of the probe side that match nothing must not be in the result, and the join itself must not
+			// evaluate volatile expressions on every probe row before matching.
+			if ((!CanReplicate(join.join_type, JoinSide::LEFT) && join.join_type != JoinType::SEMI) ||
+			    IsVolatile(join)) {
 				continue;
 			}
 			for (idx_t condition_idx = 0; condition_idx < join.conditions.size(); condition_idx++) {
@@ -124,6 +127,7 @@ public:
 				if (!probe_key.IsValid()) {
 					continue;
 				}
+				const auto &filter_key_type = condition.GetRHS().GetReturnType();
 				RuntimeFilter filter;
 				filter.id = NumericCast<uint32_t>(filters.size());
 				filter.stage = stage;
@@ -131,7 +135,8 @@ public:
 				filter.condition = condition_idx;
 				filter.estimated_keys = join.children[1].get().estimated_cardinality;
 				build_is_filtered = ReducesRows(join.children[1].get());
-				AddTargets(join.children[0].get(), probe_key.GetIndex(), filter);
+				VisitedMap visited;
+				AddTargets(join.children[0].get(), probe_key.GetIndex(), filter_key_type, filter, visited);
 				if (!filter.targets.empty()) {
 					filters.push_back(std::move(filter));
 				}
@@ -142,6 +147,141 @@ public:
 	vector<RuntimeFilter> filters;
 
 private:
+	using VisitedMap = std::map<pair<uint32_t, idx_t>, bool>;
+
+	// Whether `op` or any operator in its input subtree (across ExchangeSources) evaluates a volatile expression.
+	// Memoized per stage to avoid exponential walks on diamond DAGs.
+	bool SubtreeHasVolatile(const PhysicalOperator &op) const {
+		if (IsVolatile(op)) {
+			return true;
+		}
+		if (op.type == PhysicalOperatorType::TABLE_SCAN) {
+			if (const auto exchange = TryGetExchangeSource(op.Cast<PhysicalTableScan>())) {
+				const auto stage = exchange->exchange;
+				const auto cached = stage_volatile.find(stage);
+				if (cached != stage_volatile.end()) {
+					return cached->second;
+				}
+				const bool has_volatile = SubtreeHasVolatile(stage_roots[stage].get());
+				stage_volatile.emplace(stage, has_volatile);
+				return has_volatile;
+			}
+		}
+		for (const auto &child : op.GetChildren()) {
+			if (SubtreeHasVolatile(child.get())) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	// Finds the scan columns whose values are in `column` of `op` (plus compatible equijoin partner columns). Dropping
+	// rows of any returned scan by a value absent from the build keys preserves all matching rows of `op` without
+	// skipping volatile expressions. Returns false if the primary output path may still produce values not covered by
+	// the returned primary scans.
+	bool FindSources(PhysicalOperator &op, idx_t column, const LogicalType &filter_key_type, bool primary,
+	                 vector<ScanColumn> &sources) const {
+		if (!IsCompatibleFilterType(op.types[column], filter_key_type) || IsVolatile(op)) {
+			return false;
+		}
+		optional_idx child_column;
+		switch (op.type) {
+		case PhysicalOperatorType::TABLE_SCAN:
+			sources.push_back({op.Cast<PhysicalTableScan>(), column, primary});
+			return true;
+		case PhysicalOperatorType::UNION: {
+			bool found_all = true;
+			for (auto &child : op.children) {
+				found_all = FindSources(child.get(), column, filter_key_type, primary, sources) && found_all;
+			}
+			return found_all;
+		}
+		case PhysicalOperatorType::HASH_JOIN: {
+			const auto &join = op.Cast<PhysicalHashJoin>();
+			const auto source = GetJoinColumn(join, column);
+			const auto other_side = source.side == JoinSide::LEFT ? JoinSide::RIGHT : JoinSide::LEFT;
+			if (!source.column.IsValid() || !CanReplicate(join.join_type, other_side)) {
+				return false;
+			}
+			// Filtering a hash join's build side (children[1]) can empty it and skip the probe pipeline (children[0])
+			// via PhysicalHashJoin::EmptyResultIfRHSIsEmpty, suppressing volatile side effects in children[0].
+			const auto can_filter_side = [&](JoinSide side) {
+				return side != JoinSide::RIGHT || !SubtreeHasVolatile(join.children[0].get());
+			};
+			const bool found_primary = can_filter_side(source.side) &&
+			                           FindSources(op.children[source.side == JoinSide::LEFT ? 0 : 1].get(),
+			                                       source.column.GetIndex(), filter_key_type, primary, sources);
+			if (CanPropagateToOtherSide(join.join_type, source.side) && can_filter_side(other_side)) {
+				auto &other_child = op.children[other_side == JoinSide::LEFT ? 0 : 1].get();
+				vector<idx_t> seen_partners;
+				for (const auto &condition : join.conditions) {
+					if (condition.GetComparisonType() != ExpressionType::COMPARE_EQUAL) {
+						continue;
+					}
+					const auto &own_expr = source.side == JoinSide::LEFT ? condition.GetLHS() : condition.GetRHS();
+					const auto &other_expr = source.side == JoinSide::LEFT ? condition.GetRHS() : condition.GetLHS();
+					const auto own_col = GetSourceColumn(own_expr);
+					const auto partner_col = GetSourceColumn(other_expr);
+					if (!own_col.IsValid() || own_col.GetIndex() != source.column.GetIndex() ||
+					    !partner_col.IsValid()) {
+						continue;
+					}
+					const auto partner_idx = partner_col.GetIndex();
+					if (std::find(seen_partners.begin(), seen_partners.end(), partner_idx) != seen_partners.end()) {
+						continue;
+					}
+					seen_partners.push_back(partner_idx);
+					FindSources(other_child, partner_idx, filter_key_type, /*primary=*/false, sources);
+				}
+			}
+			return found_primary;
+		}
+		case PhysicalOperatorType::FILTER:
+		case PhysicalOperatorType::SECURE_VIEW:
+			child_column = column;
+			break;
+		case PhysicalOperatorType::PROJECTION:
+			child_column = GetSourceColumn(*op.Cast<PhysicalProjection>().select_list[column]);
+			break;
+		case PhysicalOperatorType::HASH_GROUP_BY: {
+			const auto &aggregate = op.Cast<PhysicalHashAggregate>();
+			const auto &groups = aggregate.grouped_aggregate_data.groups;
+			if (aggregate.grouping_sets.size() == 1 && aggregate.grouping_sets[0].size() == groups.size() &&
+			    column < groups.size()) {
+				child_column = GetSourceColumn(*groups[column]);
+			}
+			break;
+		}
+		case PhysicalOperatorType::PERFECT_HASH_GROUP_BY: {
+			const auto &groups = op.Cast<PhysicalPerfectHashAggregate>().groups;
+			if (column < groups.size()) {
+				child_column = GetSourceColumn(*groups[column]);
+			}
+			break;
+		}
+		case PhysicalOperatorType::ORDER_BY: {
+			const auto &order = op.Cast<PhysicalOrder>();
+			if (order.projections.empty()) {
+				child_column = column;
+			} else if (column < order.projections.size()) {
+				child_column = order.projections[column];
+			}
+			break;
+		}
+		case PhysicalOperatorType::WINDOW: {
+			const auto &window = op.Cast<PhysicalWindow>();
+			if (column < op.children[0].get().types.size() && WindowPartitionsInclude(window, column)) {
+				child_column = column;
+			}
+			break;
+		}
+		default:
+			break;
+		}
+		return child_column.IsValid() &&
+		       FindSources(op.children[0].get(), child_column.GetIndex(), filter_key_type, primary, sources);
+	}
+
 	// Whether something below `op` drops rows, so that the build side is likely to lack keys of the probe side. That
 	// can be another runtime filter, too. Memoized per stage to avoid exponential walks on diamond CTE DAGs.
 	bool ReducesRows(PhysicalOperator &op) const {
@@ -167,19 +307,33 @@ private:
 			}
 			return scan.table_filters && scan.table_filters->HasFilters();
 		}
+		case PhysicalOperatorType::EMPTY_RESULT:
 		case PhysicalOperatorType::FILTER:
 		case PhysicalOperatorType::LIMIT:
 		case PhysicalOperatorType::STREAMING_LIMIT:
 		case PhysicalOperatorType::TOP_N:
 			return true;
-		default:
-			for (auto &child : op.children) {
-				if (ReducesRows(child.get(), memo)) {
-					return true;
-				}
+		case PhysicalOperatorType::HASH_JOIN:
+		case PhysicalOperatorType::NESTED_LOOP_JOIN:
+		case PhysicalOperatorType::PIECEWISE_MERGE_JOIN:
+		case PhysicalOperatorType::IE_JOIN:
+		case PhysicalOperatorType::ASOF_JOIN: {
+			const auto join_type = static_cast<const PhysicalJoin &>(op).join_type;
+			if (join_type == JoinType::SEMI || join_type == JoinType::ANTI || join_type == JoinType::RIGHT_SEMI ||
+			    join_type == JoinType::RIGHT_ANTI) {
+				return true;
 			}
-			return false;
+			break;
 		}
+		default:
+			break;
+		}
+		for (auto &child : op.children) {
+			if (ReducesRows(child.get(), memo)) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	bool IsWorthwhile(const RuntimeFilter &filter, const PhysicalOperator &probe) const {
@@ -189,58 +343,81 @@ private:
 	}
 
 	// Follows a column of `op` through the exchanges to the stages that its values come from. Within the stage of `op`,
-	// DuckDB filters the scans itself. Returns whether every row is dropped that the filter can drop.
-	bool AddTargets(PhysicalOperator &op, idx_t column, RuntimeFilter &filter) const {
+	// DuckDB filters the scans itself.
+	void AddTargets(PhysicalOperator &op, idx_t column, const LogicalType &filter_key_type, RuntimeFilter &filter,
+	                VisitedMap &visited) const {
 		vector<ScanColumn> sources;
-		bool complete = FindSources(op, column, sources);
+		FindSources(op, column, filter_key_type, /*primary=*/true, sources);
 		for (const auto &source : sources) {
-			const auto exchange = TryGetExchangeSource(source.scan);
-			complete = exchange && AddTargetsInStage(exchange->exchange, source.column, filter) && complete;
+			if (const auto exchange = TryGetExchangeSource(source.scan)) {
+				AddTargetsInStage(exchange->exchange, source.column, filter_key_type, filter, visited);
+			}
 		}
-		return complete;
 	}
 
-	bool AddTargetsInStage(uint32_t stage, idx_t column, RuntimeFilter &filter) const {
+	bool AddTargetsInStage(uint32_t stage, idx_t column, const LogicalType &filter_key_type, RuntimeFilter &filter,
+	                       VisitedMap &visited) const {
 		// Never push one consumer branch's join filter into a shared MATERIALIZED stage (DSK-FILTER-007).
 		if (plan.exchanges[stage].kind == ExchangeKind::MATERIALIZED) {
 			return false;
 		}
-		auto &root = stage_roots[stage].get();
-		bool complete = AddTargets(root, column, filter);
-		if (complete || plan.IsRunByCoordinator(stage)) {
-			return complete;
+		const auto key = std::make_pair(stage, column);
+		const auto cached = visited.find(key);
+		if (cached != visited.end()) {
+			return cached->second;
 		}
+		// Memoize before recursing to avoid repeated walks on diamond DAGs.
+		visited.emplace(key, false);
+
+		auto &root = stage_roots[stage].get();
 		vector<ScanColumn> sources;
-		complete = FindSources(root, column, sources);
+		bool primary_complete = FindSources(root, column, filter_key_type, /*primary=*/true, sources);
+		const bool is_coordinator = plan.IsRunByCoordinator(stage);
 		vector<reference<PhysicalTableScan>> scans;
-		CollectTableScans(root, scans);
+		bool collected_scans = false;
 		for (const auto &source : sources) {
 			const auto &scan = source.scan.get();
-			if (TryGetExchangeSource(scan)) {
-				complete = false;
+			if (const auto exchange = TryGetExchangeSource(scan)) {
+				const bool pushed =
+				    AddTargetsInStage(exchange->exchange, source.column, filter_key_type, filter, visited);
+				if (source.primary && !pushed) {
+					primary_complete = false;
+				}
 				continue;
 			}
-			const auto filter_column = GetFilterColumn(scan, source.column);
+			const auto filter_column = is_coordinator ? optional_idx() : GetFilterColumn(scan, source.column);
 			if (!filter_column.IsValid()) {
-				complete = false;
+				if (source.primary) {
+					primary_complete = false;
+				}
 				continue;
 			}
 			if (IsWorthwhile(filter, scan)) {
+				if (!collected_scans) {
+					CollectTableScans(root, scans);
+					collected_scans = true;
+				}
 				idx_t scan_idx = 0;
 				while (!RefersToSameObject(scans[scan_idx].get(), scan)) {
 					scan_idx++;
 				}
-				filter.targets.push_back({stage, scan_idx, filter_column.GetIndex()});
+				AddTarget(filter, {stage, scan_idx, filter_column.GetIndex()});
 			}
 		}
-		if (!complete && IsWorthwhile(filter, root)) {
-			filter.targets.push_back({stage, optional_idx(), column});
+		if (is_coordinator) {
+			visited[key] = primary_complete;
+			return primary_complete;
 		}
+		if (!primary_complete && IsWorthwhile(filter, root)) {
+			AddTarget(filter, {stage, optional_idx(), column});
+		}
+		visited[key] = true;
 		return true;
 	}
 
 	const DistributedPlan &plan;
 	const vector<reference<PhysicalOperator>> &stage_roots;
+	mutable unordered_map<uint32_t, bool> stage_volatile;
 	bool build_is_filtered = false;
 };
 
