@@ -841,24 +841,8 @@ void ValidateColumnSchema(const MultiFileColumnDefinition &column, const Logical
 
 void ValidateVirtualColumns(const virtual_column_map_t &virtual_columns) {
 	for (const auto &entry : virtual_columns) {
-		const auto col_id = entry.first;
-		const auto &type = entry.second.type;
-		ValidateSnapshotType(type);
-		if (col_id == MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER && type != LogicalType::BIGINT) {
-			throw SerializationException("snapshot scan file_row_number virtual column must have BIGINT type");
-		}
-		if (col_id == MultiFileReader::COLUMN_IDENTIFIER_FILENAME && type != LogicalType::VARCHAR) {
-			throw SerializationException("snapshot scan filename virtual column must have VARCHAR type");
-		}
-		if (col_id == MultiFileReader::COLUMN_IDENTIFIER_FILE_INDEX && type != LogicalType::UBIGINT) {
-			throw SerializationException("snapshot scan file_index virtual column must have UBIGINT type");
-		}
-		if (col_id == COLUMN_IDENTIFIER_EMPTY && type != LogicalType::BOOLEAN) {
-			throw SerializationException("snapshot scan empty virtual column must have BOOLEAN type");
-		}
-		if (col_id == COLUMN_IDENTIFIER_ROW_ID && type != LogicalType::BIGINT) {
-			throw SerializationException("snapshot scan rowid virtual column must have BIGINT type");
-		}
+		ValidateSnapshotType(entry.second.type);
+		ValidateCanonicalVirtualColumnType(entry.first, entry.second.type, /*multi_file=*/true);
 	}
 }
 
@@ -1022,8 +1006,8 @@ void ValidateScanColumnId(const vector<LogicalType> &types, const virtual_column
 		if (it == virtual_columns.end()) {
 			throw SerializationException("snapshot scan references an unknown virtual column");
 		}
-		if (col_idx.IsPushdownExtract()) {
-			throw SerializationException("snapshot scan virtual column cannot use PUSHDOWN_EXTRACT");
+		if (col_idx.IsPushdownExtract() || col_idx.HasChildren()) {
+			throw SerializationException("snapshot scan virtual column cannot use PUSHDOWN_EXTRACT or child indexes");
 		}
 		ValidateColumnIndexNode(col_idx, it->second.type, nullptr, ColumnIndexMode::GLOBAL,
 		                        /*in_pushdown_extract=*/false);
@@ -2238,6 +2222,20 @@ void EnsureSchemaCoversColumn(FrozenSnapshotScan &frozen, idx_t col_idx) {
 
 void ValidateSnapshotType(const LogicalType &type, idx_t depth) {
 	ValidateSnapshotTypeImpl(type, depth, 1);
+}
+
+void ValidateCanonicalVirtualColumnType(column_t col_id, const LogicalType &type, bool multi_file) {
+	const bool bad_core = (col_id == COLUMN_IDENTIFIER_EMPTY && type != LogicalType::BOOLEAN) ||
+	                      (col_id == COLUMN_IDENTIFIER_ROW_ID && type != LogicalType::BIGINT) ||
+	                      (col_id == COLUMN_IDENTIFIER_ROW_NUMBER && type != LogicalType::BIGINT);
+	const bool bad_multi_file =
+	    multi_file && ((col_id == MultiFileReader::COLUMN_IDENTIFIER_FILENAME && type != LogicalType::VARCHAR) ||
+	                   (col_id == MultiFileReader::COLUMN_IDENTIFIER_FILE_INDEX && type != LogicalType::UBIGINT) ||
+	                   (col_id == MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER && type != LogicalType::BIGINT) ||
+	                   (col_id == COLUMN_IDENTIFIER_FILE_ROW_GROUP_NUMBER && type != LogicalType::UBIGINT));
+	if (bad_core || bad_multi_file) {
+		throw SerializationException("decoded table scan virtual column has an invalid canonical type");
+	}
 }
 
 bool IsSupportedDynamicFilterComparison(ExpressionType type) {

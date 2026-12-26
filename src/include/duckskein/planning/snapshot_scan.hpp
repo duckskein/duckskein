@@ -23,6 +23,9 @@ namespace duckskein {
 // Maximum total frozen positional delete offsets permitted in a single distributed snapshot scan.
 constexpr idx_t MAX_FROZEN_DELETED_ROWS = 262144;
 
+// Parquet's built-in file_row_group_number virtual column ID (ParquetReader::COLUMN_IDENTIFIER_FILE_ROW_GROUP_NUMBER).
+constexpr column_t COLUMN_IDENTIFIER_FILE_ROW_GROUP_NUMBER = UINT64_C(9223372036854775820);
+
 // Per-file snapshot metadata captured on the Coordinator so Workers can read lakehouse Parquet files without a catalog.
 struct SnapshotFileEntry {
 	OpenFileInfo file;
@@ -76,6 +79,10 @@ bool IsCompatibleDynamicFilterConstantType(const LogicalType &const_type, const 
 // Validates that a deserialized LogicalType is concrete, well-formed, and within nesting/array bounds.
 // Throws SerializationException on malformed wire types.
 void ValidateSnapshotType(const LogicalType &type, idx_t depth = 0);
+
+// Validates that built-in virtual column IDs carry their canonical DuckDB LogicalType. Multi-file/Parquet IDs
+// (starting at VIRTUAL_COLUMN_START) are checked when `multi_file` is true. Throws SerializationException on mismatch.
+void ValidateCanonicalVirtualColumnType(column_t col_id, const LogicalType &type, bool multi_file = true);
 
 // Validates a DynamicFilterData's comparison operator, constant type/value, and compatibility with `value_type`.
 // Throws SerializationException on invalid or mismatched filter state.

@@ -72,33 +72,79 @@ void RecordSharedDynamicFilterType(unordered_map<const DynamicFilterData *, Logi
 	}
 }
 
-void ValidateCanonicalVirtualColumnType(column_t col_id, const LogicalType &type) {
-	if ((col_id == MultiFileReader::COLUMN_IDENTIFIER_FILENAME && type != LogicalType::VARCHAR) ||
-	    (col_id == MultiFileReader::COLUMN_IDENTIFIER_FILE_INDEX && type != LogicalType::UBIGINT) ||
-	    (col_id == MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER && type != LogicalType::BIGINT) ||
-	    (col_id == COLUMN_IDENTIFIER_EMPTY && type != LogicalType::BOOLEAN) ||
-	    (col_id == COLUMN_IDENTIFIER_ROW_ID && type != LogicalType::BIGINT) ||
-	    (col_id == COLUMN_IDENTIFIER_ROW_NUMBER && type != LogicalType::BIGINT)) {
-		throw SerializationException("decoded table scan virtual column has an invalid canonical type");
+using ScanDynamicFilterMap = unordered_map<const DynamicTableFilterSet *, vector<vector<LogicalType>>>;
+
+void ValidateMultiFileBindColumn(const MultiFileBindData &mf_bind, idx_t primary) {
+	const auto &global_columns = mf_bind.reader_bind.schema.empty() ? mf_bind.columns : mf_bind.reader_bind.schema;
+	const bool is_generated = mf_bind.IsGeneratedColumn(primary);
+	if ((!is_generated && primary >= global_columns.size()) ||
+	    (primary < global_columns.size() && global_columns[primary].type != mf_bind.types[primary]) ||
+	    primary >= mf_bind.columns.size() || mf_bind.columns[primary].type != mf_bind.types[primary]) {
+		throw SerializationException("decoded multi-file scan column type does not match bind_data schema");
+	}
+	if (is_generated) {
+		bool bad_generated =
+		    (mf_bind.reader_bind.filename_idx.IsValid() && mf_bind.reader_bind.filename_idx.GetIndex() == primary &&
+		     mf_bind.types[primary] != LogicalType::VARCHAR) ||
+		    (mf_bind.reader_bind.file_row_number_idx.IsValid() &&
+		     mf_bind.reader_bind.file_row_number_idx.GetIndex() == primary &&
+		     (mf_bind.types[primary] != LogicalType::BIGINT ||
+		      !mf_bind.virtual_columns.count(MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER) ||
+		      mf_bind.virtual_columns.at(MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER).type !=
+		          LogicalType::BIGINT));
+		for (const auto &hp : mf_bind.reader_bind.hive_partitioning_indexes) {
+			if (hp.index == primary && mf_bind.types[primary] != mf_bind.file_options.GetHiveLogicalType(hp.value)) {
+				bad_generated = true;
+			}
+		}
+		if (bad_generated) {
+			throw SerializationException("decoded multi-file scan generated column has an invalid type");
+		}
 	}
 }
 
-LogicalType ResolveScanColumnType(const PhysicalTableScan &scan, const ColumnIndex &col_idx) {
-	const auto *mf_bind = dynamic_cast<const MultiFileBindData *>(scan.bind_data.get());
-	const auto *ts_bind = !mf_bind ? dynamic_cast<const TableScanBindData *>(scan.bind_data.get()) : nullptr;
+void ValidateFullReadColumnChildren(const ColumnIndex &node, const LogicalType &cur_type, idx_t depth) {
+	if (depth > MAX_DYNAMIC_FILTER_DEPTH) {
+		throw SerializationException("decoded FULL_READ table scan column_id exceeds maximum nesting depth");
+	}
+	for (const auto &child : node.GetChildIndexes()) {
+		if (child.IsPushdownExtract()) {
+			throw SerializationException("decoded FULL_READ table scan column_id cannot contain PUSHDOWN_EXTRACT");
+		}
+		if (child.HasType()) {
+			ValidateSnapshotType(child.GetType(), depth + 1);
+		}
+		if (cur_type.id() == LogicalTypeId::STRUCT || cur_type.id() == LogicalTypeId::TUPLE) {
+			const auto &fields = StructType::GetChildTypes(cur_type);
+			if (!child.HasPrimaryIndex() || child.GetPrimaryIndex() >= fields.size()) {
+				throw SerializationException("decoded FULL_READ STRUCT table scan column_id child is invalid");
+			}
+			ValidateFullReadColumnChildren(child, fields[child.GetPrimaryIndex()].second, depth + 1);
+		} else if (cur_type.id() == LogicalTypeId::VARIANT) {
+			if (child.HasPrimaryIndex()) {
+				throw SerializationException("decoded FULL_READ VARIANT table scan column_id child must be named");
+			}
+			ValidateFullReadColumnChildren(child, cur_type, depth + 1);
+		} else {
+			throw SerializationException("decoded FULL_READ table scan column_id cannot have child indexes");
+		}
+	}
+}
+
+LogicalType ResolveScanColumnType(const PhysicalTableScan &scan, const ColumnIndex &col_idx,
+                                  const MultiFileBindData *mf_bind, const TableScanBindData *ts_bind) {
 	if (col_idx.IsVirtualColumn()) {
 		const auto primary = col_idx.GetPrimaryIndex();
 		const auto it = scan.virtual_columns.find(primary);
-		if (it == scan.virtual_columns.end() || col_idx.IsPushdownExtract()) {
+		if (it == scan.virtual_columns.end() || col_idx.IsPushdownExtract() || col_idx.HasChildren() ||
+		    col_idx.HasType()) {
 			throw SerializationException("decoded table scan references an invalid virtual column");
 		}
-		ValidateSnapshotType(it->second.type);
 		if (mf_bind) {
 			const auto mf_it = mf_bind->virtual_columns.find(primary);
 			if (mf_it == mf_bind->virtual_columns.end() || mf_it->second.type != it->second.type) {
 				throw SerializationException("decoded multi-file scan virtual column does not match bind_data");
 			}
-			ValidateCanonicalVirtualColumnType(primary, it->second.type);
 		} else if (ts_bind) {
 			const auto table_vcols = ts_bind->table.GetVirtualColumns();
 			const auto table_it = table_vcols.find(primary);
@@ -113,38 +159,7 @@ LogicalType ResolveScanColumnType(const PhysicalTableScan &scan, const ColumnInd
 	D_ASSERT(col_idx.HasPrimaryIndex() && col_idx.GetPrimaryIndex() < scan.returned_types.size());
 	const auto primary = col_idx.GetPrimaryIndex();
 	const auto &root_type = scan.returned_types[primary];
-	ValidateSnapshotType(root_type);
-	if (mf_bind) {
-		const auto &global_columns =
-		    mf_bind->reader_bind.schema.empty() ? mf_bind->columns : mf_bind->reader_bind.schema;
-		const bool is_generated = mf_bind->IsGeneratedColumn(primary);
-		if ((!is_generated && primary >= global_columns.size()) ||
-		    (primary < global_columns.size() && global_columns[primary].type != mf_bind->types[primary]) ||
-		    primary >= mf_bind->columns.size() || mf_bind->columns[primary].type != mf_bind->types[primary]) {
-			throw SerializationException("decoded multi-file scan column type does not match bind_data schema");
-		}
-		if (is_generated) {
-			bool bad_generated =
-			    (mf_bind->reader_bind.filename_idx.IsValid() &&
-			     mf_bind->reader_bind.filename_idx.GetIndex() == primary &&
-			     mf_bind->types[primary] != LogicalType::VARCHAR) ||
-			    (mf_bind->reader_bind.file_row_number_idx.IsValid() &&
-			     mf_bind->reader_bind.file_row_number_idx.GetIndex() == primary &&
-			     (mf_bind->types[primary] != LogicalType::BIGINT ||
-			      !mf_bind->virtual_columns.count(MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER) ||
-			      mf_bind->virtual_columns.at(MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER).type !=
-			          LogicalType::BIGINT));
-			for (const auto &hp : mf_bind->reader_bind.hive_partitioning_indexes) {
-				if (hp.index == primary &&
-				    mf_bind->types[primary] != mf_bind->file_options.GetHiveLogicalType(hp.value)) {
-					bad_generated = true;
-				}
-			}
-			if (bad_generated) {
-				throw SerializationException("decoded multi-file scan generated column has an invalid type");
-			}
-		}
-	} else if (ts_bind) {
+	if (ts_bind) {
 		const auto &columns = ts_bind->table.GetColumns();
 		if (primary >= columns.LogicalColumnCount() || columns.GetColumn(LogicalIndex(primary)).Generated() ||
 		    root_type != columns.GetColumn(LogicalIndex(primary)).Type()) {
@@ -155,6 +170,7 @@ LogicalType ResolveScanColumnType(const PhysicalTableScan &scan, const ColumnInd
 		if (col_idx.HasType()) {
 			throw SerializationException("decoded FULL_READ table scan column_id cannot carry type info");
 		}
+		ValidateFullReadColumnChildren(col_idx, root_type, 0);
 		return root_type;
 	}
 	const ColumnIndex *node = &col_idx;
@@ -183,6 +199,103 @@ LogicalType ResolveScanColumnType(const PhysicalTableScan &scan, const ColumnInd
 	}
 	ValidateSnapshotType(node->GetType(), depth + 1);
 	return node->GetType();
+}
+
+bool IsJoinFilterPushdownIntegralType(const LogicalType &type) {
+	return type.IsIntegral() && GetTypeIdSize(type.InternalType()) <= GetTypeIdSize(PhysicalType::INT64);
+}
+
+bool IsValidJoinFilterCastStep(const LogicalType &src, const LogicalType &tgt) {
+	return (IsJoinFilterPushdownIntegralType(src) || src.id() == LogicalTypeId::VARIANT) &&
+	       IsJoinFilterPushdownIntegralType(tgt);
+}
+
+bool IsSupportedJoinFilterComparison(ExpressionType type) {
+	return type == ExpressionType::COMPARE_EQUAL || type == ExpressionType::COMPARE_LESSTHAN ||
+	       type == ExpressionType::COMPARE_LESSTHANOREQUALTO || type == ExpressionType::COMPARE_GREATERTHAN ||
+	       type == ExpressionType::COMPARE_GREATERTHANOREQUALTO || type == ExpressionType::COMPARE_NOT_DISTINCT_FROM;
+}
+
+void ValidateJoinFilterPushdown(const PhysicalComparisonJoin &join,
+                                const ScanDynamicFilterMap &scans_by_dynamic_filters) {
+	const auto &fp = *join.filter_pushdown;
+	if (fp.join_condition.empty() || fp.min_max_aggregates.size() != fp.join_condition.size() * 2) {
+		throw SerializationException("decoded join filter pushdown has invalid join_condition or min_max_aggregates");
+	}
+	for (idx_t j = 0; j < fp.join_condition.size(); j++) {
+		const auto cond_idx = fp.join_condition[j];
+		if (cond_idx >= join.conditions.size()) {
+			throw SerializationException("decoded join filter pushdown join_condition index is out of bounds");
+		}
+		const auto &cond = join.conditions[cond_idx];
+		if (!IsSupportedJoinFilterComparison(cond.GetComparisonType())) {
+			throw SerializationException("decoded join filter pushdown uses an unsupported comparison type");
+		}
+		const auto &lhs_type = cond.GetLHS().GetReturnType();
+		const auto &rhs_type = cond.GetRHS().GetReturnType();
+		ValidateSnapshotType(lhs_type);
+		ValidateSnapshotType(rhs_type);
+		if (lhs_type != rhs_type) {
+			throw SerializationException("decoded join filter pushdown condition LHS and RHS types do not match");
+		}
+		for (idx_t k = 0; k < 2; k++) {
+			// DeserializeFilterPushdown ensures every entry in min_max_aggregates is a non-null BOUND_AGGREGATE.
+			const auto &aggr = fp.min_max_aggregates[j * 2 + k]->Cast<BoundAggregateExpression>();
+			const char *expected_name = k == 0 ? "min" : "max";
+			if (aggr.Function().GetName() != expected_name || aggr.GetChildren().size() != 1 ||
+			    !aggr.GetChildren()[0] || aggr.Function().GetArguments().size() != 1 ||
+			    aggr.Function().GetArguments()[0] != rhs_type || aggr.GetChildren()[0]->GetReturnType() != rhs_type ||
+			    aggr.GetReturnType() != rhs_type) {
+				throw SerializationException("decoded join filter pushdown min/max aggregate does not match condition");
+			}
+		}
+	}
+	for (const auto &target : fp.probe_info) {
+		// DeserializeFilterPushdown rejects null target.dynamic_filters before this validator runs.
+		D_ASSERT(target.dynamic_filters);
+		const auto scan_it = scans_by_dynamic_filters.find(target.dynamic_filters.get());
+		if (scan_it == scans_by_dynamic_filters.end()) {
+			throw SerializationException("decoded join filter pushdown target does not match any table scan");
+		}
+		for (const auto &col : target.columns) {
+			if (col.join_filter_idx >= fp.join_condition.size()) {
+				throw SerializationException("decoded join filter pushdown join_filter_idx is out of bounds");
+			}
+			if (!col.probe_column_index.column_index.IsValid()) {
+				throw SerializationException("decoded join filter pushdown probe_column_index is invalid");
+			}
+			ValidateSnapshotType(col.storage_type);
+			const auto probe_idx = col.probe_column_index.column_index.GetIndex();
+			for (const auto &scan_column_types : scan_it->second) {
+				if (probe_idx >= scan_column_types.size() || col.storage_type != scan_column_types[probe_idx]) {
+					throw SerializationException("decoded join filter pushdown probe column index or type mismatch");
+				}
+			}
+			const auto &cond = join.conditions[fp.join_condition[col.join_filter_idx]];
+			const auto &cond_type = cond.GetRHS().GetReturnType();
+			if (col.mode == JoinFilterPushdownMode::STORAGE_ONLY) {
+				if (!col.runtime_filter_casts.empty() ||
+				    cond.GetComparisonType() == ExpressionType::COMPARE_NOT_DISTINCT_FROM) {
+					throw SerializationException("decoded STORAGE_ONLY join filter pushdown column is invalid");
+				}
+			} else if (col.mode == JoinFilterPushdownMode::RECONSTRUCT_EXPRESSION) {
+				LogicalType cur_type = col.storage_type;
+				for (const auto &cast : col.runtime_filter_casts) {
+					ValidateSnapshotType(cast.target_type);
+					if (!IsValidJoinFilterCastStep(cur_type, cast.target_type)) {
+						throw SerializationException("decoded join filter pushdown cast step is unsupported");
+					}
+					cur_type = cast.target_type;
+				}
+				if (cur_type != cond_type) {
+					throw SerializationException(
+					    "decoded RECONSTRUCT_EXPRESSION join filter pushdown type does not match condition");
+				}
+			} else {
+				throw SerializationException("decoded join filter pushdown column has invalid mode");
+			}
+		}
+	}
 }
 
 void ValidateExpressionDynamicFilters(const Expression &expr,
@@ -383,7 +496,9 @@ void ValidateExpressionDynamicFilters(const Expression &expr,
 }
 
 void ValidateDecodedDynamicFilters(const PhysicalOperator &op,
-                                   unordered_map<const DynamicFilterData *, LogicalType> &shared_types) {
+                                   unordered_map<const DynamicFilterData *, LogicalType> &shared_types,
+                                   ScanDynamicFilterMap &scans_by_dynamic_filters,
+                                   vector<const PhysicalComparisonJoin *> &joins_with_pushdown) {
 	idx_t visited_nodes = 0;
 	auto check_expr = [&](const Expression &expr, bool in_select_context, bool require_single_col_ref,
 	                      const RefChecker &check_ref) {
@@ -415,10 +530,34 @@ void ValidateDecodedDynamicFilters(const PhysicalOperator &op,
 	switch (op.type) {
 	case PhysicalOperatorType::TABLE_SCAN: {
 		const auto &scan = op.Cast<PhysicalTableScan>();
-		if (const auto *mf_bind = dynamic_cast<const MultiFileBindData *>(scan.bind_data.get())) {
+		const auto *mf_bind = dynamic_cast<const MultiFileBindData *>(scan.bind_data.get());
+		const auto *ts_bind = !mf_bind ? dynamic_cast<const TableScanBindData *>(scan.bind_data.get()) : nullptr;
+		for (const auto &type : scan.returned_types) {
+			ValidateSnapshotType(type);
+		}
+		for (const auto &entry : scan.virtual_columns) {
+			ValidateSnapshotType(entry.second.type);
+			ValidateCanonicalVirtualColumnType(entry.first, entry.second.type, /*multi_file=*/mf_bind != nullptr);
+		}
+		if (mf_bind) {
 			if (scan.returned_types != mf_bind->types) {
 				throw SerializationException("decoded multi-file scan returned_types do not match bind_data");
 			}
+			for (const auto &entry : mf_bind->virtual_columns) {
+				ValidateSnapshotType(entry.second.type);
+				ValidateCanonicalVirtualColumnType(entry.first, entry.second.type, /*multi_file=*/true);
+			}
+			for (idx_t col = 0; col < mf_bind->types.size(); col++) {
+				ValidateMultiFileBindColumn(*mf_bind, col);
+			}
+		}
+		vector<LogicalType> column_types;
+		column_types.reserve(scan.column_ids.size());
+		for (const auto &col_idx : scan.column_ids) {
+			column_types.push_back(ResolveScanColumnType(scan, col_idx, mf_bind, ts_bind));
+		}
+		if (scan.dynamic_filters) {
+			scans_by_dynamic_filters[scan.dynamic_filters.get()].push_back(column_types);
 		}
 		if (!scan.table_filters) {
 			break;
@@ -426,7 +565,7 @@ void ValidateDecodedDynamicFilters(const PhysicalOperator &op,
 		for (const auto &entry : *scan.table_filters) {
 			const auto &expr_filter = entry.Filter().Cast<ExpressionFilter>();
 			D_ASSERT(expr_filter.expr);
-			const auto expected_type = ResolveScanColumnType(scan, scan.column_ids[entry.GetIndex().GetIndex()]);
+			const auto &expected_type = column_types[entry.GetIndex().GetIndex()];
 			const RefChecker single_col_check = [&](const BoundReferenceExpression &ref) {
 				if (ref.Index() != 0 || ref.GetReturnType() != expected_type) {
 					throw SerializationException("decoded table scan filter column reference mismatch");
@@ -440,7 +579,7 @@ void ValidateDecodedDynamicFilters(const PhysicalOperator &op,
 			vector<LogicalType> expected_types;
 			expected_types.reserve(expr_filter.column_indexes.size());
 			for (const auto &col_pos : expr_filter.column_indexes) {
-				expected_types.push_back(ResolveScanColumnType(scan, scan.column_ids[col_pos.GetIndex()]));
+				expected_types.push_back(column_types[col_pos.GetIndex()]);
 			}
 			const RefChecker multi_col_check = [&](const BoundReferenceExpression &ref) {
 				if (ref.Index() >= expected_types.size() || ref.GetReturnType() != expected_types[ref.Index()]) {
@@ -510,6 +649,7 @@ void ValidateDecodedDynamicFilters(const PhysicalOperator &op,
 		check_opt(join.predicate);
 		if (join.filter_pushdown) {
 			check_list(join.filter_pushdown->min_max_aggregates);
+			joins_with_pushdown.push_back(&join);
 		}
 		if (op.type == PhysicalOperatorType::PIECEWISE_MERGE_JOIN) {
 			const auto &pmj = op.Cast<PhysicalPiecewiseMergeJoin>();
@@ -568,13 +708,18 @@ void ValidateDecodedDynamicFilters(const PhysicalOperator &op,
 		break;
 	}
 	for (const auto &child : op.children) {
-		ValidateDecodedDynamicFilters(child.get(), shared_types);
+		ValidateDecodedDynamicFilters(child.get(), shared_types, scans_by_dynamic_filters, joins_with_pushdown);
 	}
 }
 
 void ValidateDecodedDynamicFilters(const PhysicalOperator &root) {
 	unordered_map<const DynamicFilterData *, LogicalType> shared_types;
-	ValidateDecodedDynamicFilters(root, shared_types);
+	ScanDynamicFilterMap scans_by_dynamic_filters;
+	vector<const PhysicalComparisonJoin *> joins_with_pushdown;
+	ValidateDecodedDynamicFilters(root, shared_types, scans_by_dynamic_filters, joins_with_pushdown);
+	for (const auto *join : joins_with_pushdown) {
+		ValidateJoinFilterPushdown(*join, scans_by_dynamic_filters);
+	}
 }
 
 } // namespace

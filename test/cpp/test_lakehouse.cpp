@@ -12880,3 +12880,723 @@ TEST_CASE("DecodePlan validates scan type info, bind_data consistency, and Bound
 		});
 	}
 }
+
+TEST_CASE("DecodePlan validates canonical virtual columns, unfiltered scans, join filter pushdown, and FULL_READ "
+          "column children (DSK-SOURCE-018, DSK-IR-009)",
+          "[lakehouse][hardening][decode_plan_full_validation]") {
+	constexpr column_t FILE_ROW_GROUP_NUMBER_ID = UINT64_C(9223372036854775820);
+
+	TestCluster cluster;
+	TestDirectory dir;
+	auto &con = cluster.Coordinator();
+
+	const auto pq_path = dir.Path("probe.parquet");
+	Run(con, "COPY (SELECT printf('s%04d', i) AS s, i::INT AS k, "
+	         "{'a': i::INT, 'b': {'c': (i * 2)::INT, 'd': printf('d%04d', i)}} AS st "
+	         "FROM range(0, 5000) t(i)) TO '" +
+	             pq_path + "' (FORMAT parquet, ROW_GROUP_SIZE 2048)");
+
+	const auto build_pq_path = dir.Path("build.parquet");
+	Run(con, "COPY (SELECT i::INT AS bk, i::BIGINT AS bk_big, printf('b%04d', i) AS bs "
+	         "FROM range(0, 60) t(i)) TO '" +
+	             build_pq_path + "' (FORMAT parquet, ROW_GROUP_SIZE 20)");
+
+	const auto var_pq_path = dir.Path("variant_full.parquet");
+	Run(con, "COPY (SELECT i::INT AS id, {'a': i::INT, 'b': printf('v%03d', i)}::VARIANT AS v "
+	         "FROM range(0, 60) t(i)) TO '" +
+	             var_pq_path + "' (FORMAT parquet, ROW_GROUP_SIZE 20)");
+
+	std::filesystem::create_directories(dir.Path("hive2/p=1"));
+	std::filesystem::create_directories(dir.Path("hive2/p=2"));
+	Run(con, "COPY (SELECT printf('a%02d', i) AS s, i::INT AS k FROM range(0, 20) t(i)) TO '" +
+	             dir.Path("hive2/p=1/part1.parquet") + "' (FORMAT parquet)");
+	Run(con,
+	    "COPY (SELECT printf('b%02d', i) AS s, i::INT AS k, (i * 10)::BIGINT AS extra FROM range(20, 40) t(i)) TO '" +
+	        dir.Path("hive2/p=2/part2.parquet") + "' (FORMAT parquet)");
+	const auto hive_glob = dir.Path("hive2/**/*.parquet");
+
+	Run(con, "SET duckskein_execution = 'off'");
+	Run(con, "CREATE TABLE local_full_t(s VARCHAR, k INT, g INT GENERATED ALWAYS AS (k + 1) VIRTUAL, "
+	         "st STRUCT(a INT, b STRUCT(c INT, d VARCHAR)))");
+	Run(con, "INSERT INTO local_full_t(s, k, st) SELECT printf('r%02d', i), i::INT, "
+	         "{'a': i::INT, 'b': {'c': (i * 2)::INT, 'd': printf('v%02d', i)}} FROM range(0, 40) t(i)");
+
+	auto plan_query = [&](const string &sql) -> unique_ptr<PhysicalPlan> {
+		Parser parser(*con.context);
+		parser.ParseQuery(sql);
+		Planner planner(*con.context);
+		planner.CreatePlan(std::move(parser.statements[0]));
+		Optimizer optimizer(*planner.binder, *con.context);
+		auto optimized = optimizer.Optimize(std::move(planner.plan));
+		return PhysicalPlanGenerator(*con.context).Plan(std::move(optimized));
+	};
+
+	auto find_scan_in = [&](PhysicalOperator &root) -> PhysicalTableScan & {
+		std::function<PhysicalTableScan *(PhysicalOperator &)> find_scan =
+		    [&](PhysicalOperator &op) -> PhysicalTableScan * {
+			if (op.type == PhysicalOperatorType::TABLE_SCAN) {
+				return &op.Cast<PhysicalTableScan>();
+			}
+			for (auto &child : op.children) {
+				if (auto *found = find_scan(child.get())) {
+					return found;
+				}
+			}
+			return nullptr;
+		};
+		auto *scan = find_scan(root);
+		REQUIRE(scan != nullptr);
+		return *scan;
+	};
+
+	auto find_join_in = [&](PhysicalOperator &root) -> PhysicalHashJoin & {
+		std::function<PhysicalHashJoin *(PhysicalOperator &)> find_join =
+		    [&](PhysicalOperator &op) -> PhysicalHashJoin * {
+			if (op.type == PhysicalOperatorType::HASH_JOIN) {
+				return &op.Cast<PhysicalHashJoin>();
+			}
+			for (auto &child : op.children) {
+				if (auto *found = find_join(child.get())) {
+					return found;
+				}
+			}
+			return nullptr;
+		};
+		auto *join = find_join(root);
+		REQUIRE(join != nullptr);
+		return *join;
+	};
+
+	SECTION("Canonical file_row_group_number virtual column type is enforced on read_parquet and snapshot_scan") {
+		// Positive control: distributed query selecting file_row_group_number (UBIGINT) from read_parquet.
+		{
+			const string sql = "SELECT file_row_group_number, count(*), min(k), max(k) FROM read_parquet('" + pq_path +
+			                   "') GROUP BY file_row_group_number ORDER BY file_row_group_number";
+			Run(con, "SET duckskein_execution = 'off'");
+			const auto expected = Rows(*con.Query(sql));
+			REQUIRE(expected.size() == 3);
+			REQUIRE(Rows(*cluster.RunDistributed(sql)) == expected);
+		}
+
+		// Register a lakehouse table to test duckskein_snapshot_scan as well.
+		auto spec = make_shared_ptr<LakehouseTableSpec>();
+		spec->files = {OpenFileInfo(pq_path)};
+		spec->mapping = MultiFileColumnMappingMode::BY_NAME;
+		spec->schema = {MultiFileColumnDefinition("s", LogicalType::VARCHAR),
+		                MultiFileColumnDefinition("k", LogicalType::INTEGER)};
+		RegisterLakehouseTable(cluster.Instance(0), "lake_vcol_check", spec);
+
+		Run(con, "SET duckskein_execution = 'off'");
+		con.context->RunFunctionInTransaction([&]() {
+			// Positive control: filtered read_parquet selecting file_row_group_number round-trips cleanly.
+			{
+				auto phys = plan_query("SELECT file_row_group_number, k FROM read_parquet('" + pq_path +
+				                       "') WHERE file_row_group_number >= 1");
+				const auto encoded = EncodePlan(*con.context, phys->Root());
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_NOTHROW(DecodePlan(*con.context, encoded, restored));
+			}
+			// Negative: tampered COLUMN_IDENTIFIER_FILE_ROW_GROUP_NUMBER typed as VARCHAR or INTEGER on read_parquet
+			// (both filtered and unfiltered).
+			for (const auto &bad_type : {LogicalType::VARCHAR, LogicalType::INTEGER}) {
+				for (const bool with_filter : {true, false}) {
+					auto phys = plan_query("SELECT k FROM read_parquet('" + pq_path + "')");
+					auto &scan = find_scan_in(phys->Root());
+					auto &mf_bind = scan.bind_data->Cast<MultiFileBindData>();
+					scan.virtual_columns[FILE_ROW_GROUP_NUMBER_ID] = TableColumn("file_row_group_number", bad_type);
+					mf_bind.virtual_columns[FILE_ROW_GROUP_NUMBER_ID] = TableColumn("file_row_group_number", bad_type);
+					scan.column_ids = {ColumnIndex(FILE_ROW_GROUP_NUMBER_ID)};
+					if (with_filter) {
+						scan.table_filters = make_uniq<TableFilterSet>();
+						const Value cmp_val = bad_type == LogicalType::VARCHAR ? Value("a") : Value::INTEGER(1);
+						scan.table_filters->PushFilter(
+						    ProjectionIndex(0),
+						    make_uniq<ExpressionFilter>(BoundComparisonExpression::Create(
+						        ExpressionType::COMPARE_GREATERTHAN, make_uniq<BoundReferenceExpression>(bad_type, 0),
+						        make_uniq<BoundConstantExpression>(cmp_val))));
+					}
+					const auto encoded = EncodePlan(*con.context, scan);
+					PhysicalPlan restored(Allocator::Get(*con.context));
+					REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+				}
+			}
+			// Negative & positive on duckskein_snapshot_scan for FILE_ROW_GROUP_NUMBER and ROW_NUMBER.
+			{
+				auto phys = plan_query("SELECT s, k FROM lake_vcol_check()");
+				auto &scan = find_scan_in(phys->Root());
+				FrozenSnapshotScan frozen;
+				string obstacle;
+				REQUIRE(TryFreezeSnapshotScan(*con.context, scan, frozen, obstacle));
+				REQUIRE(obstacle.empty());
+				scan.function = frozen.function;
+
+				// Positive: valid UBIGINT file_row_group_number in snapshot scan.
+				{
+					FrozenSnapshotScan ok = frozen;
+					ok.virtual_columns[FILE_ROW_GROUP_NUMBER_ID] =
+					    TableColumn("file_row_group_number", LogicalType::UBIGINT);
+					auto part_list = make_shared_ptr<SimpleMultiFileList>(vector<OpenFileInfo> {ok.entries[0].file});
+					scan.virtual_columns[FILE_ROW_GROUP_NUMBER_ID] =
+					    TableColumn("file_row_group_number", LogicalType::UBIGINT);
+					scan.bind_data = MakeSnapshotBindData(ok, part_list);
+					const auto encoded = EncodePlan(*con.context, scan);
+					PhysicalPlan restored(Allocator::Get(*con.context));
+					REQUIRE_NOTHROW(DecodePlan(*con.context, encoded, restored));
+				}
+				// Negative: tampered FILE_ROW_GROUP_NUMBER (VARCHAR and INTEGER) and ROW_NUMBER (VARCHAR).
+				for (const auto &bad_entry : vector<pair<column_t, LogicalType>> {
+				         {FILE_ROW_GROUP_NUMBER_ID, LogicalType::VARCHAR},
+				         {FILE_ROW_GROUP_NUMBER_ID, LogicalType::INTEGER},
+				         {COLUMN_IDENTIFIER_ROW_NUMBER, LogicalType::VARCHAR},
+				     }) {
+					FrozenSnapshotScan bad = frozen;
+					bad.virtual_columns[bad_entry.first] = TableColumn("tampered", bad_entry.second);
+					auto part_list = make_shared_ptr<SimpleMultiFileList>(vector<OpenFileInfo> {bad.entries[0].file});
+					scan.virtual_columns[bad_entry.first] = TableColumn("tampered", bad_entry.second);
+					scan.bind_data = MakeSnapshotBindData(bad, part_list);
+					const auto encoded = EncodePlan(*con.context, scan);
+					PhysicalPlan restored(Allocator::Get(*con.context));
+					REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+				}
+			}
+		});
+	}
+
+	SECTION("Unfiltered PhysicalTableScan without table_filters still enforces bind, type, and column_ids checks") {
+		// Positive controls: unfiltered read_parquet with hive_partitioning, union_by_name, filename,
+		// file_row_number, and explicit schema.
+		for (const auto &sql : vector<string> {
+		         "SELECT p, s, k, extra, filename, file_row_number FROM read_parquet('" + hive_glob +
+		             "', hive_partitioning=true, union_by_name=true, filename=true, file_row_number=true) "
+		             "ORDER BY p, k",
+		         "SELECT s, k, filename, file_row_number FROM read_parquet('" + pq_path +
+		             "', schema=MAP {'s': {'name': 's', 'type': 'VARCHAR', 'default_value': NULL}, "
+		             "'k': {'name': 'k', 'type': 'INTEGER', 'default_value': NULL}}, "
+		             "filename=true, file_row_number=true) ORDER BY k",
+		     }) {
+			Run(con, "SET duckskein_execution = 'off'");
+			const auto expected = Rows(*con.Query(sql));
+			REQUIRE(!expected.empty());
+			REQUIRE(Rows(*cluster.RunDistributed(sql)) == expected);
+		}
+
+		Run(con, "SET duckskein_execution = 'off'");
+		con.context->RunFunctionInTransaction([&]() {
+			// Positive control: unfiltered seq_scan on table containing a VIRTUAL generated column `g`.
+			{
+				auto phys = plan_query("SELECT s, k FROM local_full_t");
+				auto &scan = find_scan_in(phys->Root());
+				REQUIRE(scan.table_filters == nullptr);
+				const auto encoded = EncodePlan(*con.context, phys->Root());
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_NOTHROW(DecodePlan(*con.context, encoded, restored));
+			}
+			// Negative (a): unfiltered read_parquet where returned_types[0] == mf_bind.types[0] == INTEGER while
+			// mf_bind.columns[0].type stays VARCHAR.
+			{
+				auto phys = plan_query("SELECT s FROM read_parquet('" + pq_path + "')");
+				auto &scan = find_scan_in(phys->Root());
+				REQUIRE(scan.table_filters == nullptr);
+				auto &mf_bind = scan.bind_data->Cast<MultiFileBindData>();
+				scan.returned_types[0] = LogicalType::INTEGER;
+				mf_bind.types[0] = LogicalType::INTEGER;
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+			// Negative (b): unfiltered read_parquet with bare STRUCT in unprojected returned_types[2] + mf_bind.
+			{
+				auto phys = plan_query("SELECT k FROM read_parquet('" + pq_path + "')");
+				auto &scan = find_scan_in(phys->Root());
+				REQUIRE(scan.table_filters == nullptr);
+				auto &mf_bind = scan.bind_data->Cast<MultiFileBindData>();
+				const LogicalType bare_struct(LogicalTypeId::STRUCT);
+				scan.returned_types[2] = bare_struct;
+				mf_bind.types[2] = bare_struct;
+				mf_bind.columns[2].type = bare_struct;
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+			// Negative (c): unfiltered read_parquet with bare STRUCT in unreferenced mf_bind.virtual_columns and
+			// tampered generated column metadata on an unprojected column.
+			{
+				auto phys = plan_query("SELECT s FROM read_parquet('" + pq_path + "')");
+				auto &scan = find_scan_in(phys->Root());
+				REQUIRE(scan.table_filters == nullptr);
+				auto &mf_bind = scan.bind_data->Cast<MultiFileBindData>();
+				mf_bind.virtual_columns[VIRTUAL_COLUMN_START + 101] =
+				    TableColumn("bad_v", LogicalType(LogicalTypeId::STRUCT));
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+			{
+				auto phys = plan_query("SELECT s FROM read_parquet('" + pq_path + "')");
+				auto &scan = find_scan_in(phys->Root());
+				REQUIRE(scan.table_filters == nullptr);
+				auto &mf_bind = scan.bind_data->Cast<MultiFileBindData>();
+				// Column 1 is `k INTEGER` (unprojected); marking it as filename_idx must be rejected unconditionally.
+				mf_bind.reader_bind.filename_idx = 1;
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+			// Negative (d): unfiltered seq_scan with tampered returned_types[0], projected VIRTUAL generated column,
+			// OOB ColumnIndex, and tampered unreferenced virtual_columns entry.
+			{
+				auto phys = plan_query("SELECT s FROM local_full_t");
+				auto &scan = find_scan_in(phys->Root());
+				REQUIRE(scan.table_filters == nullptr);
+				scan.returned_types[0] = LogicalType::INTEGER;
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+			{
+				auto phys = plan_query("SELECT k FROM local_full_t");
+				auto &scan = find_scan_in(phys->Root());
+				REQUIRE(scan.table_filters == nullptr);
+				scan.column_ids = {ColumnIndex(2)}; // VIRTUAL generated column `g`.
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+			{
+				auto phys = plan_query("SELECT k FROM local_full_t");
+				auto &scan = find_scan_in(phys->Root());
+				REQUIRE(scan.table_filters == nullptr);
+				const idx_t oob_idx = scan.returned_types.size();
+				scan.returned_types.push_back(LogicalType::INTEGER);
+				scan.names.push_back("bogus");
+				scan.column_ids = {ColumnIndex(oob_idx)};
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+			{
+				auto phys = plan_query("SELECT k FROM local_full_t");
+				auto &scan = find_scan_in(phys->Root());
+				REQUIRE(scan.table_filters == nullptr);
+				scan.virtual_columns[COLUMN_IDENTIFIER_ROW_ID] = TableColumn("rowid", LogicalType::INTEGER);
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+		});
+	}
+
+	SECTION("PhysicalComparisonJoin filter_pushdown probe_info, join_condition, and min_max_aggregates are validated") {
+		// Distributed positive controls: join with runtime filter pushdown and integral/VARIANT cast chains.
+		for (const auto &sql : vector<string> {
+		         "SELECT p.s, p.k, b.bs FROM read_parquet('" + pq_path + "') p JOIN read_parquet('" + build_pq_path +
+		             "') b ON p.k = b.bk WHERE b.bk < 10 ORDER BY p.k",
+		         "SELECT p.s, p.k, b.bk_big FROM read_parquet('" + pq_path + "') p JOIN read_parquet('" +
+		             build_pq_path + "') b ON p.k::BIGINT = b.bk_big WHERE b.bk_big < 10 ORDER BY p.k",
+		         "SELECT p.id, b.bs FROM read_parquet('" + var_pq_path + "') p JOIN read_parquet('" + build_pq_path +
+		             "') b ON p.v.a::INT = b.bk WHERE b.bk < 10 ORDER BY p.id",
+		     }) {
+			Run(con, "SET duckskein_execution = 'off'");
+			const auto expected = Rows(*con.Query(sql));
+			REQUIRE(!expected.empty());
+			REQUIRE(Rows(*cluster.RunDistributed(sql)) == expected);
+		}
+
+		const string join_sql = "SELECT p.s, p.k, b.bs FROM read_parquet('" + pq_path + "') p JOIN read_parquet('" +
+		                        build_pq_path + "') b ON p.k = b.bk WHERE b.bk < 10";
+		const string cast_join_sql = "SELECT p.s, p.k, b.bk_big FROM read_parquet('" + pq_path +
+		                             "') p JOIN read_parquet('" + build_pq_path +
+		                             "') b ON p.k::BIGINT = b.bk_big WHERE b.bk_big < 10";
+
+		Run(con, "SET duckskein_execution = 'off'");
+		con.context->RunFunctionInTransaction([&]() {
+			// Positive control: genuine self-contained PhysicalHashJoin with filter_pushdown->probe_info round-trips.
+			{
+				auto phys = plan_query(join_sql);
+				auto &join = find_join_in(phys->Root());
+				REQUIRE(join.filter_pushdown != nullptr);
+				REQUIRE(!join.filter_pushdown->probe_info.empty());
+				REQUIRE(!join.filter_pushdown->probe_info[0].columns.empty());
+				const auto encoded = EncodePlan(*con.context, phys->Root());
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_NOTHROW(DecodePlan(*con.context, encoded, restored));
+			}
+			// Positive control: genuine cast-chain PhysicalHashJoin (INT -> BIGINT) round-trips.
+			{
+				auto phys = plan_query(cast_join_sql);
+				auto &join = find_join_in(phys->Root());
+				REQUIRE(join.filter_pushdown != nullptr);
+				REQUIRE(!join.filter_pushdown->probe_info.empty());
+				const auto encoded = EncodePlan(*con.context, phys->Root());
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_NOTHROW(DecodePlan(*con.context, encoded, restored));
+			}
+			// Positive control: genuine STORAGE_ONLY join (CAST(CAST(k AS VARIANT) AS INT) = bk) round-trips.
+			{
+				auto phys =
+				    plan_query("SELECT p.s, p.k FROM read_parquet('" + pq_path + "') p JOIN read_parquet('" +
+				               build_pq_path + "') b ON CAST(CAST(p.k AS VARIANT) AS INT) = b.bk WHERE b.bk < 10");
+				auto &join = find_join_in(phys->Root());
+				REQUIRE(join.filter_pushdown != nullptr);
+				REQUIRE(!join.filter_pushdown->probe_info.empty());
+				REQUIRE(join.filter_pushdown->probe_info[0].columns[0].mode == JoinFilterPushdownMode::STORAGE_ONLY);
+				const auto encoded = EncodePlan(*con.context, phys->Root());
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_NOTHROW(DecodePlan(*con.context, encoded, restored));
+			}
+			// Positive control: empty probe_info with valid join_condition & min_max_aggregates (cross-stage join).
+			{
+				auto phys = plan_query(join_sql);
+				auto &join = find_join_in(phys->Root());
+				REQUIRE(join.filter_pushdown != nullptr);
+				join.filter_pushdown->probe_info.clear();
+				const auto encoded = EncodePlan(*con.context, phys->Root());
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_NOTHROW(DecodePlan(*con.context, encoded, restored));
+			}
+
+			// Negative (a): probe_column_index points to `s VARCHAR` while storage_type is INTEGER.
+			{
+				auto phys = plan_query(join_sql);
+				auto &join = find_join_in(phys->Root());
+				auto &probe_scan = find_scan_in(join.children[0].get());
+				REQUIRE(probe_scan.column_ids.size() >= 2);
+				// Find the column_ids position of `s` (primary index 0, VARCHAR).
+				idx_t s_pos = DConstants::INVALID_INDEX;
+				for (idx_t i = 0; i < probe_scan.column_ids.size(); i++) {
+					if (probe_scan.column_ids[i].GetPrimaryIndex() == 0) {
+						s_pos = i;
+						break;
+					}
+				}
+				REQUIRE(s_pos != DConstants::INVALID_INDEX);
+				join.filter_pushdown->probe_info[0].columns[0].probe_column_index.column_index = ProjectionIndex(s_pos);
+				const auto encoded = EncodePlan(*con.context, phys->Root());
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+			// Negative (b): OOB join_filter_idx.
+			{
+				auto phys = plan_query(join_sql);
+				auto &join = find_join_in(phys->Root());
+				join.filter_pushdown->probe_info[0].columns[0].join_filter_idx =
+				    join.filter_pushdown->join_condition.size();
+				const auto encoded = EncodePlan(*con.context, phys->Root());
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+			// Negative (c): OOB join_condition[0].
+			{
+				auto phys = plan_query(join_sql);
+				auto &join = find_join_in(phys->Root());
+				join.filter_pushdown->join_condition[0] = join.conditions.size();
+				const auto encoded = EncodePlan(*con.context, phys->Root());
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+			// Negative (d): OOB probe_column_index and invalid ProjectionIndex().
+			for (const ProjectionIndex bad_probe_idx : {ProjectionIndex(99), ProjectionIndex()}) {
+				auto phys = plan_query(join_sql);
+				auto &join = find_join_in(phys->Root());
+				join.filter_pushdown->probe_info[0].columns[0].probe_column_index.column_index = bad_probe_idx;
+				const auto encoded = EncodePlan(*con.context, phys->Root());
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+			// Negative (e): mismatched min_max_aggregates.size() and empty join_condition.
+			{
+				auto phys = plan_query(join_sql);
+				auto &join = find_join_in(phys->Root());
+				join.filter_pushdown->min_max_aggregates.pop_back();
+				const auto encoded = EncodePlan(*con.context, phys->Root());
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+			{
+				auto phys = plan_query(join_sql);
+				auto &join = find_join_in(phys->Root());
+				join.filter_pushdown->join_condition.clear();
+				join.filter_pushdown->min_max_aggregates.clear();
+				join.filter_pushdown->probe_info.clear();
+				const auto encoded = EncodePlan(*con.context, phys->Root());
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+			// Negative (f): tampered min_max_aggregates (wrong function at min slot, wrong type, wrong arity).
+			{
+				auto phys = plan_query(join_sql);
+				auto &join = find_join_in(phys->Root());
+				// Put `max` in the `min` slot (index 0).
+				join.filter_pushdown->min_max_aggregates[0] = join.filter_pushdown->min_max_aggregates[1]->Copy();
+				const auto encoded = EncodePlan(*con.context, phys->Root());
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+			{
+				auto phys = plan_query(join_sql);
+				auto &join = find_join_in(phys->Root());
+				auto str_phys = plan_query("SELECT p.s FROM read_parquet('" + pq_path + "') p JOIN read_parquet('" +
+				                           pq_path + "') b ON p.s = b.s WHERE b.k < 10");
+				auto &str_join = find_join_in(str_phys->Root());
+				REQUIRE(str_join.filter_pushdown != nullptr);
+				// Replace INTEGER min aggregate with VARCHAR min aggregate.
+				join.filter_pushdown->min_max_aggregates[0] = str_join.filter_pushdown->min_max_aggregates[0]->Copy();
+				const auto encoded = EncodePlan(*con.context, phys->Root());
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+			// Negative (g): bare STRUCT in storage_type and in runtime_filter_casts target_type.
+			{
+				auto phys = plan_query(join_sql);
+				auto &join = find_join_in(phys->Root());
+				join.filter_pushdown->probe_info[0].columns[0].storage_type = LogicalType(LogicalTypeId::STRUCT);
+				const auto encoded = EncodePlan(*con.context, phys->Root());
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+			{
+				auto phys = plan_query(join_sql);
+				auto &join = find_join_in(phys->Root());
+				join.filter_pushdown->probe_info[0].columns[0].runtime_filter_casts.emplace_back(
+				    LogicalType(LogicalTypeId::STRUCT), RuntimeFilterCastMode::DEFAULT_CAST);
+				const auto encoded = EncodePlan(*con.context, phys->Root());
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+			// Negative (h): unmatched / orphan target.dynamic_filters not owned by any decoded PhysicalTableScan.
+			// Encode a join with two distinct scan dynamic_filters (id 0 and id 1) where probe_info references id 0,
+			// and compare with probe_info referencing id 1 to locate the exact serialized dynamic_filters id byte,
+			// then rewrite it to id 2 (causing DeserializeDynamicFilters to synthesize an orphan
+			// DynamicTableFilterSet).
+			{
+				auto phys = plan_query(join_sql);
+				auto &join = find_join_in(phys->Root());
+				auto &probe_scan = find_scan_in(join.children[0].get());
+				auto &build_scan = find_scan_in(join.children[1].get());
+				REQUIRE(probe_scan.dynamic_filters != nullptr);
+				build_scan.dynamic_filters = make_shared_ptr<DynamicTableFilterSet>();
+				const auto enc_ref0 = EncodePlan(*con.context, phys->Root());
+				join.filter_pushdown->probe_info[0].dynamic_filters = build_scan.dynamic_filters;
+				const auto enc_ref1 = EncodePlan(*con.context, phys->Root());
+				REQUIRE(enc_ref0.size() == enc_ref1.size());
+				idx_t diff_pos = DConstants::INVALID_INDEX;
+				for (idx_t i = 0; i < enc_ref0.size(); i++) {
+					if (enc_ref0[i] != enc_ref1[i]) {
+						REQUIRE(diff_pos == DConstants::INVALID_INDEX);
+						diff_pos = i;
+					}
+				}
+				REQUIRE(diff_pos != DConstants::INVALID_INDEX);
+				string enc_orphan = enc_ref0;
+				enc_orphan[diff_pos] = static_cast<char>(2);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, enc_orphan, restored), SerializationException);
+			}
+			// Negative (i): invalid mode, STORAGE_ONLY with non-empty casts, STORAGE_ONLY with NOT_DISTINCT_FROM,
+			// mismatched RECONSTRUCT_EXPRESSION cast target type, non-integral cast step, and LHS/RHS type mismatch.
+			{
+				auto phys = plan_query(join_sql);
+				auto &join = find_join_in(phys->Root());
+				join.filter_pushdown->probe_info[0].columns[0].mode = static_cast<JoinFilterPushdownMode>(99);
+				const auto encoded = EncodePlan(*con.context, phys->Root());
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+			{
+				auto phys = plan_query(join_sql);
+				auto &join = find_join_in(phys->Root());
+				auto &col = join.filter_pushdown->probe_info[0].columns[0];
+				col.mode = JoinFilterPushdownMode::STORAGE_ONLY;
+				col.runtime_filter_casts.emplace_back(LogicalType::BIGINT, RuntimeFilterCastMode::DEFAULT_CAST);
+				const auto encoded = EncodePlan(*con.context, phys->Root());
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+			{
+				auto phys = plan_query("SELECT p.s, p.k FROM read_parquet('" + pq_path + "') p JOIN read_parquet('" +
+				                       build_pq_path + "') b ON p.k IS NOT DISTINCT FROM b.bk WHERE b.bk < 10");
+				auto &join = find_join_in(phys->Root());
+				REQUIRE(join.filter_pushdown != nullptr);
+				REQUIRE(!join.filter_pushdown->probe_info.empty());
+				join.filter_pushdown->probe_info[0].columns[0].mode = JoinFilterPushdownMode::STORAGE_ONLY;
+				const auto encoded = EncodePlan(*con.context, phys->Root());
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+			{
+				auto phys = plan_query(join_sql);
+				auto &join = find_join_in(phys->Root());
+				join.filter_pushdown->probe_info[0].columns[0].runtime_filter_casts.emplace_back(
+				    LogicalType::BIGINT, RuntimeFilterCastMode::DEFAULT_CAST);
+				const auto encoded = EncodePlan(*con.context, phys->Root());
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+			{
+				auto phys = plan_query(join_sql);
+				auto &join = find_join_in(phys->Root());
+				auto &casts = join.filter_pushdown->probe_info[0].columns[0].runtime_filter_casts;
+				casts.emplace_back(LogicalType::VARCHAR, RuntimeFilterCastMode::DEFAULT_CAST);
+				casts.emplace_back(LogicalType::INTEGER, RuntimeFilterCastMode::DEFAULT_CAST);
+				const auto encoded = EncodePlan(*con.context, phys->Root());
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+			{
+				auto phys = plan_query(join_sql);
+				auto &join = find_join_in(phys->Root());
+				// Tamper condition LHS expression return type so LHS != RHS.
+				join.conditions[0].LeftReference() = make_uniq<BoundReferenceExpression>(LogicalType::BIGINT, 0);
+				const auto encoded = EncodePlan(*con.context, phys->Root());
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+			{
+				auto phys = plan_query(join_sql);
+				auto &join = find_join_in(phys->Root());
+				// Tamper condition comparison type to unsupported COMPARE_NOTEQUAL.
+				join.conditions[0] =
+				    JoinCondition(join.conditions[0].GetLHS().Copy(), join.conditions[0].GetRHS().Copy(),
+				                  ExpressionType::COMPARE_NOTEQUAL);
+				const auto encoded = EncodePlan(*con.context, phys->Root());
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+		});
+	}
+
+	SECTION("FULL_READ ColumnIndex::GetChildIndexes() is recursively validated on seq_scan, read_parquet, and "
+	        "snapshot_scan") {
+		Run(con, "SET duckskein_execution = 'off'");
+		con.context->RunFunctionInTransaction([&]() {
+			// Positive controls: valid FULL_READ partial struct (nested + leaf with HasType set) on seq_scan and
+			// read_parquet, and valid FULL_READ VARIANT named child on read_parquet.
+			{
+				auto phys = plan_query("SELECT st FROM local_full_t");
+				auto &scan = find_scan_in(phys->Root());
+				ColumnIndex leaf(0);
+				leaf.SetType(LogicalType::INTEGER);
+				ColumnIndex nested_b(1, {std::move(leaf)});
+				scan.column_ids = {ColumnIndex(3, {ColumnIndex(0), std::move(nested_b)})};
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_NOTHROW(DecodePlan(*con.context, encoded, restored));
+			}
+			{
+				auto phys = plan_query("SELECT st FROM read_parquet('" + pq_path + "')");
+				auto &scan = find_scan_in(phys->Root());
+				scan.column_ids = {ColumnIndex(2, {ColumnIndex(0)})};
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_NOTHROW(DecodePlan(*con.context, encoded, restored));
+			}
+			{
+				auto phys = plan_query("SELECT v FROM read_parquet('" + var_pq_path + "')");
+				auto &scan = find_scan_in(phys->Root());
+				scan.column_ids = {ColumnIndex(1, {ColumnIndex("a", {ColumnIndex("nested")})})};
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_NOTHROW(DecodePlan(*con.context, encoded, restored));
+			}
+
+			// Negative cases on seq_scan (`local_full_t`: col 1 is `k INT`, col 3 is `st STRUCT(a, b)`):
+			auto test_seq_col_idx = [&](ColumnIndex col_idx) {
+				auto phys = plan_query("SELECT st FROM local_full_t");
+				auto &scan = find_scan_in(phys->Root());
+				scan.column_ids = {std::move(col_idx)};
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			};
+			// OOB STRUCT child index.
+			test_seq_col_idx(ColumnIndex(3, {ColumnIndex(99)}));
+			// Named child on STRUCT.
+			test_seq_col_idx(ColumnIndex(3, {ColumnIndex("a")}));
+			// FULL_READ STRUCT with PUSHDOWN_EXTRACT child.
+			{
+				ColumnIndex pe_leaf(0);
+				pe_leaf.SetType(LogicalType::INTEGER);
+				ColumnIndex pe_child(1, {std::move(pe_leaf)});
+				pe_child.SetType(LogicalType::STRUCT({{"c", LogicalType::INTEGER}, {"d", LogicalType::VARCHAR}}));
+				pe_child.SetPushdownExtract();
+				test_seq_col_idx(ColumnIndex(3, {std::move(pe_child)}));
+			}
+			// Child with bare STRUCT type under FULL_READ.
+			{
+				ColumnIndex bad_child(0);
+				bad_child.SetType(LogicalType(LogicalTypeId::STRUCT));
+				test_seq_col_idx(ColumnIndex(3, {std::move(bad_child)}));
+			}
+			// Child under scalar column `k`.
+			test_seq_col_idx(ColumnIndex(1, {ColumnIndex(0)}));
+			// Child under virtual column `rowid`.
+			test_seq_col_idx(ColumnIndex(COLUMN_IDENTIFIER_ROW_ID, {ColumnIndex(0)}));
+
+			// Negative cases on read_parquet: OOB STRUCT child, named STRUCT child, numeric VARIANT child,
+			// excessive FULL_READ nesting depth on VARIANT, and child under virtual column.
+			{
+				auto phys = plan_query("SELECT st FROM read_parquet('" + pq_path + "')");
+				auto &scan = find_scan_in(phys->Root());
+				scan.column_ids = {ColumnIndex(2, {ColumnIndex(99)})};
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+			{
+				auto phys = plan_query("SELECT v FROM read_parquet('" + var_pq_path + "')");
+				auto &scan = find_scan_in(phys->Root());
+				scan.column_ids = {ColumnIndex(1, {ColumnIndex(0)})};
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+			{
+				auto phys = plan_query("SELECT v FROM read_parquet('" + var_pq_path + "')");
+				auto &scan = find_scan_in(phys->Root());
+				ColumnIndex deep("leaf");
+				for (idx_t d = 0; d < 70; d++) {
+					deep = ColumnIndex("f", {std::move(deep)});
+				}
+				scan.column_ids = {ColumnIndex(1, {std::move(deep)})};
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+			{
+				auto phys = plan_query("SELECT filename FROM read_parquet('" + pq_path + "')");
+				auto &scan = find_scan_in(phys->Root());
+				scan.column_ids = {ColumnIndex(MultiFileReader::COLUMN_IDENTIFIER_FILENAME, {ColumnIndex(0)})};
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+
+			// Negative on duckskein_snapshot_scan: virtual column of STRUCT type with child index.
+			{
+				auto spec = make_shared_ptr<LakehouseTableSpec>();
+				spec->files = {OpenFileInfo(pq_path)};
+				spec->mapping = MultiFileColumnMappingMode::BY_NAME;
+				spec->schema = {MultiFileColumnDefinition("s", LogicalType::VARCHAR),
+				                MultiFileColumnDefinition("k", LogicalType::INTEGER)};
+				RegisterLakehouseTable(cluster.Instance(0), "lake_vcol_child_check", spec);
+				auto phys = plan_query("SELECT s, k FROM lake_vcol_child_check()");
+				auto &scan = find_scan_in(phys->Root());
+				FrozenSnapshotScan frozen;
+				string obstacle;
+				REQUIRE(TryFreezeSnapshotScan(*con.context, scan, frozen, obstacle));
+				const column_t custom_vcol = VIRTUAL_COLUMN_START + 250;
+				const LogicalType st_type = LogicalType::STRUCT({{"a", LogicalType::INTEGER}});
+				frozen.virtual_columns[custom_vcol] = TableColumn("struct_vcol", st_type);
+				scan.virtual_columns[custom_vcol] = TableColumn("struct_vcol", st_type);
+				auto part_list = make_shared_ptr<SimpleMultiFileList>(vector<OpenFileInfo> {frozen.entries[0].file});
+				scan.function = frozen.function;
+				scan.bind_data = MakeSnapshotBindData(frozen, part_list);
+				scan.column_ids = {ColumnIndex(custom_vcol, {ColumnIndex(0)})};
+				scan.table_filters.reset();
+				const auto encoded = EncodePlan(*con.context, scan);
+				PhysicalPlan restored(Allocator::Get(*con.context));
+				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+			}
+		});
+	}
+}
