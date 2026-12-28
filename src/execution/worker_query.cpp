@@ -88,6 +88,7 @@ void AppendHaloChunks(vector<unique_ptr<DataChunk>> &chunks, const vector<Logica
 	}
 	for (auto &chunk : chunks) {
 		out->Append(append_state, *chunk);
+		chunk.reset();
 	}
 }
 
@@ -354,6 +355,7 @@ void WorkerQuery::HandleCoordinatorMessage(MessageType type, AllocatedData paylo
 	}
 	case MessageType::WINDOW_HALO_DATA: {
 		auto received = DecodeMessage<WindowHaloDataMessage>(payload, db);
+		payload.Reset();
 		const auto &exchange = exchanges.Get(received.stage);
 		if (!exchange.window_halo.enabled) {
 			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "UNEXPECTED_MESSAGE",
@@ -523,11 +525,19 @@ void WorkerQuery::Stop() {
 	for (auto &thread : threads) {
 		thread.join();
 	}
-	std::unique_lock<std::mutex> guard(lock);
-	changed.wait(guard, [this]() { return connected_workers == 0; });
-	window_halo_data.clear();
-	completed_window_halos.clear();
-	contexts.clear();
+	vector<shared_ptr<ClientContext>> old_contexts;
+	{
+		std::unique_lock<std::mutex> guard(lock);
+		changed.wait(guard, [this]() { return connected_workers == 0; });
+		window_halo_data.clear();
+		completed_window_halos.clear();
+		old_contexts = std::move(contexts);
+		contexts.clear();
+	}
+	// Destroy ClientContexts outside WorkerQuery::lock so ~ClientContext() (which locks ClientContext::context_lock)
+	// cannot invert lock order against stage threads calling WaitForStart() under ClientContext::context_lock.
+	old_contexts.clear();
+	to_interrupt.clear();
 }
 
 bool WorkerQuery::HasIncompleteCopy(const Link &link) const {

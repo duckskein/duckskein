@@ -12064,6 +12064,7 @@ TEST_CASE("DecodePlan validates table filter functions across PhysicalFilter and
 				auto [left, right] = make_two_scans(phys);
 				auto &nlj =
 				    phys->Make<PhysicalNestedLoopJoin>(left->types, JoinType::INNER, 10).Cast<PhysicalNestedLoopJoin>();
+				nlj.track_unknown = false;
 				nlj.children.push_back(*left);
 				nlj.children.push_back(*right);
 				nlj.conditions.emplace_back(make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0),

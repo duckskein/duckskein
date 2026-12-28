@@ -154,8 +154,20 @@ void ValidateWireTypes(const vector<LogicalType> &types) {
 }
 
 idx_t Exchange::GetBatchIndex(idx_t producer, idx_t producer_count, idx_t batch) {
-	// A pipeline has this many numbers.
-	return producer * (PipelineBuildState::BATCH_INCREMENT / (producer_count + 1)) + batch;
+	if (producer >= producer_count) {
+		throw InternalException("exchange producer %llu is out of range for %llu producers", producer, producer_count);
+	}
+	// Reserve a bounded stride per producer instead of dividing all of BATCH_INCREMENT evenly, so multi-pipeline
+	// sinks such as PipelineBroadcastExchange over UNION ALL can sum per-pipeline batch ranges without overflow.
+	// ToPipelinePartitionData adds base + 1 and requires < base + BATCH_INCREMENT - 1, so valid indices are
+	// strictly less than BATCH_INCREMENT - 2.
+	constexpr idx_t MAX_BATCHES_PER_PRODUCER = 100000000ULL;
+	const auto stride =
+	    MinValue<idx_t>(MAX_BATCHES_PER_PRODUCER, (PipelineBuildState::BATCH_INCREMENT - 2) / producer_count);
+	if (batch >= stride) {
+		throw InternalException("exchange batch %llu exceeds per-producer batch index range %llu", batch, stride);
+	}
+	return producer * stride + batch;
 }
 
 void Exchange::Serialize(Serializer &serializer) const {
