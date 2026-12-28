@@ -106,22 +106,22 @@ private:
 		bool fixed_order = false;
 	};
 
-	Fragment Place(PhysicalOperator &op, bool order_matters);
-	Fragment PlaceChild(PhysicalOperator &op, idx_t child, bool order_matters);
+	Fragment Place(PhysicalOperator &op, bool order_matters, const vector<idx_t> &preferred = {});
+	Fragment PlaceChild(PhysicalOperator &op, idx_t child, bool order_matters, const vector<idx_t> &preferred = {});
 	Fragment PlaceFileScan(PhysicalTableScan &scan, bool order_matters);
-	Fragment PlaceCTE(PhysicalCTE &op, bool order_matters);
+	Fragment PlaceCTE(PhysicalCTE &op, bool order_matters, const vector<idx_t> &preferred);
 	Fragment PlaceCTEScan(PhysicalColumnDataScan &op, bool order_matters);
-	Fragment PlaceRowWise(PhysicalOperator &op, bool order_matters);
-	Fragment PlaceJoin(PhysicalOperator &op, bool order_matters);
-	Fragment PlaceUnion(PhysicalOperator &op, bool order_matters);
-	Fragment PlaceAggregate(PhysicalOperator &op);
-	Fragment PlaceAggregate(PhysicalOperator &op, Fragment child);
+	Fragment PlaceRowWise(PhysicalOperator &op, bool order_matters, const vector<idx_t> &preferred);
+	Fragment PlaceJoin(PhysicalOperator &op, bool order_matters, const vector<idx_t> &preferred);
+	Fragment PlaceUnion(PhysicalOperator &op, bool order_matters, const vector<idx_t> &preferred);
+	Fragment PlaceAggregate(PhysicalOperator &op, const vector<idx_t> &preferred);
+	Fragment PlaceAggregate(PhysicalOperator &op, Fragment child, const vector<idx_t> &preferred_groups);
 	Fragment PlaceLimitedDistinct(PhysicalLimitedDistinct &op);
 	Fragment PlaceOrder(PhysicalOrder &op);
 	Fragment PlaceTopN(PhysicalTopN &op);
 	Fragment PlaceLimit(PhysicalOperator &op, const BoundLimitNode &limit, const BoundLimitNode &offset,
 	                    bool order_matters);
-	Fragment PlaceWindow(PhysicalWindow &op);
+	Fragment PlaceWindow(PhysicalWindow &op, const vector<idx_t> &preferred);
 	Fragment PlaceStreamingWindow(PhysicalStreamingWindow &op);
 	Fragment PlaceCopy(PhysicalCopyToFile &copy);
 	// One participant runs `op`, and gets all rows of its children.
@@ -147,7 +147,9 @@ private:
 	// Moves the rows of the sides of a join, as few as possible, so that the Workers can join their shares of them.
 	// Returns false if one participant has to run the join.
 	bool CollocateJoinSides(const PhysicalOperator &join, Fragment &left, Fragment &right, bool preserve_left,
-	                        bool preserve_right);
+	                        bool preserve_right, const vector<idx_t> &preferred);
+	// Infers a strict subset of `candidate_cols` that `op` naturally produces (e.g. narrower child join or CTE).
+	vector<idx_t> InferNarrowKeys(const PhysicalOperator &op, const vector<idx_t> &candidate_cols) const;
 
 	struct DeferredPlan {
 		vector<vector<shared_ptr<MultiFileList>>> splits;
@@ -158,8 +160,8 @@ private:
 	bool PlanDeferred(const Fragment &fragment, const vector<idx_t> &columns, DeferredPlan &plan_out) const;
 	// Applies a validated DeferredPlan to `scan_files` and marks `fragment` as hashed by `plan.hash_columns`.
 	void CommitDeferred(Fragment &fragment, DeferredPlan &deferred_plan);
-	// Commits `fragment` to a balanced subset of `columns` if all deferred scans cover it.
-	bool TryCommitDeferredSubset(Fragment &fragment, const vector<idx_t> &columns);
+	// Commits `fragment` to a balanced subset of `columns` if all deferred scans cover it, trying `preferred` first.
+	bool TryCommitDeferredSubset(Fragment &fragment, const vector<idx_t> &columns, const vector<idx_t> &preferred = {});
 
 	void AddConsumers(uint32_t exchange_id, const vector<idx_t> &participants);
 	vector<uint32_t> RegisterInputExchanges(const vector<uint32_t> &inputs, const vector<idx_t> &participants);

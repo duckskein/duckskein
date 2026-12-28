@@ -154,16 +154,25 @@ JoinType GetJoinType(const PhysicalOperator &join) {
 struct JoinKeys {
 	vector<idx_t> left;
 	vector<idx_t> right;
+	// Per key pair in `left`/`right`: whether NULL on one side matches NULL on the other (IS NOT DISTINCT FROM).
+	vector<bool> null_matches_per_key;
 	// Only if there are no such columns
 	vector<unique_ptr<Expression>> left_expressions;
 	vector<unique_ptr<Expression>> right_expressions;
-	// Whether NULL on one side can match NULL on the other
+	// Whether NULL on one side can match NULL on the other across all keys
 	bool null_matches = false;
 
 	bool Exist() const {
 		return !left.empty() || !left_expressions.empty();
 	}
 };
+
+// Returns true if `columns` is non-empty and every column in it has type BOOLEAN (guards against 2-bucket skew).
+bool AreAllBoolean(const vector<LogicalType> &types, const vector<idx_t> &columns) {
+	return !columns.empty() && std::all_of(columns.begin(), columns.end(), [&](idx_t col) {
+		return col < types.size() && types[col].id() == LogicalTypeId::BOOLEAN;
+	});
+}
 
 // Returns `expression` for the hash of a row. If it fails, a join might not even need the value, for example because
 // the other side is empty. So such a row is sent with NULL as its key, and the operator that needs the value reports
@@ -199,9 +208,11 @@ JoinKeys GetJoinKeys(const PhysicalOperator &op) {
 		const auto right = GetSourceColumn(condition.GetRHS());
 		if (left.IsValid() && right.IsValid() &&
 		    HashAlike(op.children[0].get().types[left.GetIndex()], op.children[1].get().types[right.GetIndex()])) {
+			const bool is_not_distinct = condition.GetComparisonType() == ExpressionType::COMPARE_NOT_DISTINCT_FROM;
 			keys.left.push_back(left.GetIndex());
 			keys.right.push_back(right.GetIndex());
-			keys.null_matches |= condition.GetComparisonType() == ExpressionType::COMPARE_NOT_DISTINCT_FROM;
+			keys.null_matches_per_key.push_back(is_not_distinct);
+			keys.null_matches |= is_not_distinct;
 		}
 	}
 	if (!keys.left.empty()) {
@@ -248,11 +259,96 @@ bool HasDeferredColumn(const Fragment &fragment, idx_t column) {
 	                   });
 }
 
-// Tries `try_fn` with the full set of `indices`; if that is unbalanced and there are several, tries each single key.
+// Selects an ordered subset of join key indices from `keys` that aligns with downstream `preferred` output columns
+// on a surviving side of `join`. Rejects strict subsets composed exclusively of BOOLEAN columns.
+vector<idx_t> ChooseJoinKeyIndices(const PhysicalOperator &join, const JoinKeys &keys, const vector<idx_t> &preferred) {
+	const auto type = GetJoinType(join);
+	const bool left_survives = CanReplicate(type, JoinSide::RIGHT);
+	const bool right_survives = CanReplicate(type, JoinSide::LEFT);
+	if (join.type != PhysicalOperatorType::HASH_JOIN || preferred.empty() || keys.left.empty() ||
+	    (!left_survives && !right_survives)) {
+		return {};
+	}
+	const auto &hash_join = join.Cast<PhysicalHashJoin>();
+	const auto choose_for_side = [&](JoinSide side) {
+		vector<idx_t> chosen;
+		const auto &side_keys = side == JoinSide::LEFT ? keys.left : keys.right;
+		const auto &side_types = join.children[side == JoinSide::LEFT ? 0 : 1].get().types;
+		for (const auto out_col : preferred) {
+			D_ASSERT(out_col < join.types.size());
+			const auto source = GetJoinColumn(hash_join, out_col);
+			if (source.side != side || !source.column.IsValid()) {
+				continue;
+			}
+			const idx_t col = source.column.GetIndex();
+			for (idx_t idx = 0; idx < side_keys.size(); idx++) {
+				if (side_keys[idx] != col) {
+					continue;
+				}
+				const bool already = std::any_of(chosen.begin(), chosen.end(), [&](idx_t existing) {
+					return existing == idx || keys.left[existing] == keys.left[idx] ||
+					       keys.right[existing] == keys.right[idx];
+				});
+				if (!already) {
+					chosen.push_back(idx);
+				}
+				break;
+			}
+		}
+		if (chosen.size() < keys.left.size() && !chosen.empty()) {
+			vector<idx_t> chosen_cols;
+			chosen_cols.reserve(chosen.size());
+			for (const auto idx : chosen) {
+				chosen_cols.push_back(side_keys[idx]);
+			}
+			if (AreAllBoolean(side_types, chosen_cols)) {
+				chosen.clear();
+			}
+		}
+		return chosen;
+	};
+	auto left_chosen = left_survives ? choose_for_side(JoinSide::LEFT) : vector<idx_t>();
+	auto right_chosen = right_survives ? choose_for_side(JoinSide::RIGHT) : vector<idx_t>();
+	return right_chosen.size() > left_chosen.size() ? right_chosen : left_chosen;
+}
+
+// Maps output column hints back to input column indices of `side` through a PhysicalHashJoin.
+vector<idx_t> MapPreferredToJoinSide(const PhysicalHashJoin &join, JoinSide side, const vector<idx_t> &preferred) {
+	vector<idx_t> mapped;
+	for (const auto out_col : preferred) {
+		D_ASSERT(out_col < join.types.size());
+		const auto source = GetJoinColumn(join, out_col);
+		if (source.side == side && source.column.IsValid()) {
+			const idx_t col = source.column.GetIndex();
+			if (std::find(mapped.begin(), mapped.end(), col) == mapped.end()) {
+				mapped.push_back(col);
+			}
+		}
+	}
+	return mapped;
+}
+
+// Tries `try_fn` with preferred subsets first (preserving order), then the full `indices`, then each single key.
 template <class FN>
-bool TryKeyCombinations(const vector<idx_t> &indices, const FN &try_fn) {
+bool TryKeyCombinations(const vector<idx_t> &indices, const vector<idx_t> &preferred_indices, const FN &try_fn) {
 	if (indices.empty()) {
 		return false;
+	}
+	if (!preferred_indices.empty()) {
+		vector<idx_t> aligned;
+		for (const auto pref : preferred_indices) {
+			if (std::find(indices.begin(), indices.end(), pref) != indices.end() &&
+			    std::find(aligned.begin(), aligned.end(), pref) == aligned.end()) {
+				aligned.push_back(pref);
+			}
+		}
+		if (!aligned.empty() && try_fn(aligned)) {
+			return true;
+		}
+		if (aligned.size() > 1 &&
+		    std::any_of(aligned.begin(), aligned.end(), [&](idx_t idx) { return try_fn(vector<idx_t> {idx}); })) {
+			return true;
+		}
 	}
 	if (try_fn(indices)) {
 		return true;
@@ -654,12 +750,12 @@ void Fragmenter::ShowStages() {
 	}
 }
 
-Fragment Fragmenter::Place(PhysicalOperator &op, bool order_matters) {
+Fragment Fragmenter::Place(PhysicalOperator &op, bool order_matters, const vector<idx_t> &preferred) {
 	switch (op.type) {
 	case PhysicalOperatorType::TABLE_SCAN:
 		return PlaceFileScan(op.Cast<PhysicalTableScan>(), order_matters);
 	case PhysicalOperatorType::CTE:
-		return PlaceCTE(op.Cast<PhysicalCTE>(), order_matters);
+		return PlaceCTE(op.Cast<PhysicalCTE>(), order_matters, preferred);
 	case PhysicalOperatorType::CTE_SCAN:
 		return PlaceCTEScan(op.Cast<PhysicalColumnDataScan>(), order_matters);
 	case PhysicalOperatorType::COLUMN_DATA_SCAN:
@@ -676,7 +772,7 @@ Fragment Fragmenter::Place(PhysicalOperator &op, bool order_matters) {
 	case PhysicalOperatorType::PROJECTION:
 	case PhysicalOperatorType::SECURE_VIEW:
 	case PhysicalOperatorType::UNNEST:
-		return PlaceRowWise(op, order_matters);
+		return PlaceRowWise(op, order_matters, preferred);
 	case PhysicalOperatorType::HASH_JOIN:
 	case PhysicalOperatorType::NESTED_LOOP_JOIN:
 	case PhysicalOperatorType::PIECEWISE_MERGE_JOIN:
@@ -684,14 +780,14 @@ Fragment Fragmenter::Place(PhysicalOperator &op, bool order_matters) {
 	case PhysicalOperatorType::ASOF_JOIN:
 	case PhysicalOperatorType::BLOCKWISE_NL_JOIN:
 	case PhysicalOperatorType::CROSS_PRODUCT:
-		return PlaceJoin(op, order_matters);
+		return PlaceJoin(op, order_matters, preferred);
 	case PhysicalOperatorType::UNION:
-		return PlaceUnion(op, order_matters);
+		return PlaceUnion(op, order_matters, preferred);
 	case PhysicalOperatorType::HASH_GROUP_BY:
 	case PhysicalOperatorType::PERFECT_HASH_GROUP_BY:
 	case PhysicalOperatorType::PARTITIONED_AGGREGATE:
 	case PhysicalOperatorType::UNGROUPED_AGGREGATE:
-		return PlaceAggregate(op);
+		return PlaceAggregate(op, preferred);
 	case PhysicalOperatorType::LIMITED_DISTINCT:
 		return PlaceLimitedDistinct(op.Cast<PhysicalLimitedDistinct>());
 	case PhysicalOperatorType::ORDER_BY:
@@ -707,7 +803,7 @@ Fragment Fragmenter::Place(PhysicalOperator &op, bool order_matters) {
 		return PlaceLimit(op, limit.limit_val, limit.offset_val, order_matters);
 	}
 	case PhysicalOperatorType::WINDOW:
-		return PlaceWindow(op.Cast<PhysicalWindow>());
+		return PlaceWindow(op.Cast<PhysicalWindow>(), preferred);
 	case PhysicalOperatorType::STREAMING_WINDOW:
 		return PlaceStreamingWindow(op.Cast<PhysicalStreamingWindow>());
 	case PhysicalOperatorType::COPY_TO_FILE:
@@ -732,14 +828,14 @@ bool Fragmenter::ShouldPreserveOrder(const Fragment &fragment) const {
 	return fragment.fixed_order || ShouldPreserveOrder(fragment.root);
 }
 
-Fragment Fragmenter::PlaceChild(PhysicalOperator &op, idx_t child, bool order_matters) {
+Fragment Fragmenter::PlaceChild(PhysicalOperator &op, idx_t child, bool order_matters, const vector<idx_t> &preferred) {
 	const bool keep_scope =
 	    require_insertion_order && !op.IsSource() && !(op.type == PhysicalOperatorType::CTE && child == 0);
 	ScopedFlag scope(require_insertion_order, keep_scope);
-	return Place(op.children[child].get(), NeedsOrderedInput(op, child, order_matters));
+	return Place(op.children[child].get(), NeedsOrderedInput(op, child, order_matters), preferred);
 }
 
-Fragment Fragmenter::PlaceCTE(PhysicalCTE &op, bool order_matters) {
+Fragment Fragmenter::PlaceCTE(PhysicalCTE &op, bool order_matters, const vector<idx_t> &preferred) {
 	auto body = PlaceChild(op, 0, order_matters);
 	const bool can_materialize = !op.cte_body_has_side_effects && !op.cte_scans.empty() &&
 	                             body.coordinator_only.empty() && body.distribution != Distribution::SINGLE &&
@@ -770,7 +866,7 @@ Fragment Fragmenter::PlaceCTE(PhysicalCTE &op, bool order_matters) {
 		}
 	} guard {materialized_ctes, op.table_index, had_prev, prev_info};
 
-	return Place(op.children[1].get(), order_matters);
+	return Place(op.children[1].get(), order_matters, preferred);
 }
 
 Fragment Fragmenter::PlaceCTEScan(PhysicalColumnDataScan &op, bool order_matters) {
@@ -954,8 +1050,25 @@ Fragment Fragmenter::PlaceFileScan(PhysicalTableScan &scan, bool order_matters) 
 	return result;
 }
 
-Fragment Fragmenter::PlaceRowWise(PhysicalOperator &op, bool order_matters) {
-	auto child = PlaceChild(op, 0, order_matters);
+Fragment Fragmenter::PlaceRowWise(PhysicalOperator &op, bool order_matters, const vector<idx_t> &preferred) {
+	vector<idx_t> child_preferred;
+	if (!preferred.empty()) {
+		if (op.type == PhysicalOperatorType::FILTER || op.type == PhysicalOperatorType::SECURE_VIEW) {
+			child_preferred = preferred;
+		} else if (op.type == PhysicalOperatorType::PROJECTION) {
+			const auto &select_list = op.Cast<PhysicalProjection>().select_list;
+			for (const auto out_col : preferred) {
+				if (out_col < select_list.size() &&
+				    select_list[out_col]->GetExpressionClass() == ExpressionClass::BOUND_REF) {
+					const idx_t src = select_list[out_col]->Cast<BoundReferenceExpression>().Index();
+					if (std::find(child_preferred.begin(), child_preferred.end(), src) == child_preferred.end()) {
+						child_preferred.push_back(src);
+					}
+				}
+			}
+		}
+	}
+	auto child = PlaceChild(op, 0, order_matters, child_preferred);
 	if (child.distribution == Distribution::SINGLE || !FindWorkerObstacle(context, op).empty() ||
 	    (child.distribution == Distribution::REPLICATED && IsVolatile(op))) {
 		return PlaceOnOne(op, {child}, order_matters);
@@ -996,12 +1109,88 @@ Fragment Fragmenter::PlaceRowWise(PhysicalOperator &op, bool order_matters) {
 	return child;
 }
 
-Fragment Fragmenter::PlaceJoin(PhysicalOperator &op, bool order_matters) {
+Fragment Fragmenter::PlaceJoin(PhysicalOperator &op, bool order_matters, const vector<idx_t> &preferred) {
+	vector<idx_t> left_pref;
+	vector<idx_t> right_pref;
+	const auto join_keys = GetJoinKeys(op);
+	bool aligned_join_prefs = false;
+	if (op.type == PhysicalOperatorType::HASH_JOIN) {
+		const auto &hash_join = op.Cast<PhysicalHashJoin>();
+		const auto chosen = ChooseJoinKeyIndices(op, join_keys, preferred);
+		if (!chosen.empty()) {
+			left_pref.reserve(chosen.size());
+			right_pref.reserve(chosen.size());
+			for (const auto idx : chosen) {
+				left_pref.push_back(join_keys.left[idx]);
+				right_pref.push_back(join_keys.right[idx]);
+			}
+			aligned_join_prefs = true;
+		} else {
+			// When one side is likely broadcast, forward the parent's hint straight through to the streamed side.
+			const auto type = GetJoinType(op);
+			const double left_bytes = EstimateBytes(op.children[0].get());
+			const double right_bytes = EstimateBytes(op.children[1].get());
+			const auto left_rows = static_cast<double>(op.children[0].get().estimated_cardinality);
+			const auto right_rows = static_cast<double>(op.children[1].get().estimated_cardinality);
+			if (!preferred.empty() && CanReplicate(type, JoinSide::RIGHT) && right_bytes <= max_broadcast_bytes &&
+			    CostOfCopying(right_rows, right_bytes, worker_count) < CostOfMoving(left_bytes)) {
+				left_pref = MapPreferredToJoinSide(hash_join, JoinSide::LEFT, preferred);
+			}
+			const bool left_forwarded = !left_pref.empty();
+			if (!left_forwarded) {
+				left_pref = join_keys.left;
+			}
+			if (!preferred.empty() && CanReplicate(type, JoinSide::LEFT) && left_bytes <= max_broadcast_bytes &&
+			    CostOfCopying(left_rows, left_bytes, worker_count) < CostOfMoving(right_bytes)) {
+				right_pref = MapPreferredToJoinSide(hash_join, JoinSide::RIGHT, preferred);
+			}
+			const bool right_forwarded = !right_pref.empty();
+			if (!right_forwarded) {
+				right_pref = join_keys.right;
+			}
+			aligned_join_prefs = !left_forwarded && !right_forwarded && !join_keys.left.empty();
+		}
+		// In bushy multi-key joins (e.g. `(b JOIN c ON k1, k2) JOIN (a JOIN d ON k1) ON k1, k2, k3`), narrow both
+		// sides' hints to any stricter key subset naturally produced by either child so neither side reshuffles.
+		if (aligned_join_prefs && left_pref.size() > 1) {
+			const auto right_narrow = InferNarrowKeys(op.children[1].get(), right_pref);
+			if (!right_narrow.empty()) {
+				auto narrow_left = MapColumns(right_narrow, right_pref, left_pref);
+				if (!narrow_left.empty() && !AreAllBoolean(op.children[0].get().types, narrow_left)) {
+					left_pref = std::move(narrow_left);
+					right_pref = right_narrow;
+				}
+			}
+		}
+		if (aligned_join_prefs && left_pref.size() > 1) {
+			const auto left_narrow = InferNarrowKeys(op.children[0].get(), left_pref);
+			if (!left_narrow.empty()) {
+				auto narrow_right = MapColumns(left_narrow, left_pref, right_pref);
+				if (!narrow_right.empty() && !AreAllBoolean(op.children[1].get().types, narrow_right)) {
+					left_pref = left_narrow;
+					right_pref = std::move(narrow_right);
+				}
+			}
+		}
+	} else if (op.type == PhysicalOperatorType::ASOF_JOIN && !join_keys.left.empty()) {
+		left_pref = join_keys.left;
+		right_pref = join_keys.right;
+	}
 	bool preserve_left = false;
 	bool preserve_right = false;
 	const auto place_side = [&](idx_t child, bool child_order_matters, bool child_require_insertion_order) {
 		ScopedFlag scope(require_insertion_order, child_require_insertion_order);
-		return Place(op.children[child].get(), child_order_matters);
+		return Place(op.children[child].get(), child_order_matters, child == 0 ? left_pref : right_pref);
+	};
+	const auto refine_right_pref = [&](const Fragment &placed_left) {
+		if (!aligned_join_prefs || placed_left.hash_columns.empty()) {
+			return;
+		}
+		auto partner = MapColumns(placed_left.hash_columns, join_keys.left, join_keys.right);
+		if (!partner.empty() &&
+		    (partner.size() == join_keys.right.size() || !AreAllBoolean(op.children[1].get().types, partner))) {
+			right_pref = std::move(partner);
+		}
 	};
 	Fragment left(op.children[0].get());
 	Fragment right(op.children[1].get());
@@ -1011,12 +1200,14 @@ Fragment Fragmenter::PlaceJoin(PhysicalOperator &op, bool order_matters) {
 		const auto right_order = PhysicalPlanGenerator::OrderPreservationRecursive(op.children[1].get());
 		if (left_order == OrderPreservationType::FIXED_ORDER) {
 			left = place_side(0, /*child_order_matters=*/true, /*child_require_insertion_order=*/false);
+			refine_right_pref(left);
 			right = place_side(1, /*child_order_matters=*/false, /*child_require_insertion_order=*/false);
 			preserve_left = true;
 			placed = true;
 		} else if (left_order == OrderPreservationType::INSERTION_ORDER &&
 		           right_order == OrderPreservationType::FIXED_ORDER) {
 			left = place_side(0, /*child_order_matters=*/true, /*child_require_insertion_order=*/true);
+			refine_right_pref(left);
 			right = place_side(1, /*child_order_matters=*/true, /*child_require_insertion_order=*/false);
 			preserve_left = true;
 			preserve_right = true;
@@ -1026,6 +1217,7 @@ Fragment Fragmenter::PlaceJoin(PhysicalOperator &op, bool order_matters) {
 		           right_order == OrderPreservationType::INSERTION_ORDER) {
 			const bool keep_req = require_insertion_order;
 			left = place_side(0, /*child_order_matters=*/true, /*child_require_insertion_order=*/keep_req);
+			refine_right_pref(left);
 			right = place_side(1, /*child_order_matters=*/true, /*child_require_insertion_order=*/keep_req);
 			preserve_left = true;
 			preserve_right = true;
@@ -1033,11 +1225,12 @@ Fragment Fragmenter::PlaceJoin(PhysicalOperator &op, bool order_matters) {
 		}
 	}
 	if (!placed) {
-		left = PlaceChild(op, 0, order_matters);
-		right = PlaceChild(op, 1, order_matters);
+		left = PlaceChild(op, 0, order_matters, left_pref);
+		refine_right_pref(left);
+		right = PlaceChild(op, 1, order_matters, right_pref);
 	}
 	if (!FindWorkerObstacle(context, op).empty() || !left.coordinator_only.empty() ||
-	    !CollocateJoinSides(op, left, right, preserve_left, preserve_right)) {
+	    !CollocateJoinSides(op, left, right, preserve_left, preserve_right, preferred)) {
 		return PlaceOnOne(op, {left, right}, order_matters);
 	}
 	Attach(op.children[0], left);
@@ -1058,9 +1251,19 @@ Fragment Fragmenter::PlaceJoin(PhysicalOperator &op, bool order_matters) {
 		                                   right_ord == OrderPreservationType::INSERTION_ORDER &&
 		                                   (left.preserves_insertion_order || right.preserves_insertion_order);
 	}
-	result.hash_columns = GetJoinedHashColumns(op, JoinSide::LEFT, left.hash_columns);
-	if (result.hash_columns.empty()) {
-		result.hash_columns = GetJoinedHashColumns(op, JoinSide::RIGHT, right.hash_columns);
+	auto left_hash = GetJoinedHashColumns(op, JoinSide::LEFT, left.hash_columns);
+	auto right_hash = GetJoinedHashColumns(op, JoinSide::RIGHT, right.hash_columns);
+	const auto matches_preferred = [&](const vector<idx_t> &cols) {
+		return !cols.empty() && !preferred.empty() && std::all_of(cols.begin(), cols.end(), [&](idx_t col) {
+			return std::find(preferred.begin(), preferred.end(), col) != preferred.end();
+		});
+	};
+	if (matches_preferred(right_hash) && !matches_preferred(left_hash)) {
+		result.hash_columns = std::move(right_hash);
+	} else if (!left_hash.empty()) {
+		result.hash_columns = std::move(left_hash);
+	} else {
+		result.hash_columns = std::move(right_hash);
 	}
 	const auto propagate_deferred = [&](const Fragment &side_fragment, JoinSide side) {
 		const auto other_side = side == JoinSide::LEFT ? JoinSide::RIGHT : JoinSide::LEFT;
@@ -1128,7 +1331,8 @@ void Fragmenter::CommitDeferred(Fragment &fragment, DeferredPlan &deferred_plan)
 	fragment.deferred_scans.clear();
 }
 
-bool Fragmenter::TryCommitDeferredSubset(Fragment &fragment, const vector<idx_t> &columns) {
+bool Fragmenter::TryCommitDeferredSubset(Fragment &fragment, const vector<idx_t> &columns,
+                                         const vector<idx_t> &preferred) {
 	if (fragment.deferred_scans.empty() || !fragment.hash_columns.empty()) {
 		return false;
 	}
@@ -1141,17 +1345,116 @@ bool Fragmenter::TryCommitDeferredSubset(Fragment &fragment, const vector<idx_t>
 	if (subset.empty()) {
 		return false;
 	}
+	vector<idx_t> pref_subset;
+	for (const auto col : preferred) {
+		if (std::find(subset.begin(), subset.end(), col) != subset.end() &&
+		    std::find(pref_subset.begin(), pref_subset.end(), col) == pref_subset.end()) {
+			pref_subset.push_back(col);
+		}
+	}
+	if (pref_subset.size() < subset.size() && AreAllBoolean(fragment.root.get().types, pref_subset)) {
+		pref_subset.clear();
+	}
 	DeferredPlan deferred_plan;
 	const bool ok = TryKeyCombinations(
-	    subset, [&](const vector<idx_t> &cols) { return PlanDeferred(fragment, cols, deferred_plan); });
+	    subset, pref_subset, [&](const vector<idx_t> &cols) { return PlanDeferred(fragment, cols, deferred_plan); });
 	if (ok) {
 		CommitDeferred(fragment, deferred_plan);
 	}
 	return ok;
 }
 
+vector<idx_t> Fragmenter::InferNarrowKeys(const PhysicalOperator &op, const vector<idx_t> &candidate_cols) const {
+	if (candidate_cols.size() <= 1) {
+		return {};
+	}
+	switch (op.type) {
+	case PhysicalOperatorType::FILTER:
+	case PhysicalOperatorType::SECURE_VIEW:
+		return InferNarrowKeys(op.children[0].get(), candidate_cols);
+	case PhysicalOperatorType::PROJECTION: {
+		const auto &select_list = op.Cast<PhysicalProjection>().select_list;
+		vector<idx_t> child_candidates;
+		vector<idx_t> mapped_out;
+		for (const auto out_col : candidate_cols) {
+			if (out_col < select_list.size() &&
+			    select_list[out_col]->GetExpressionClass() == ExpressionClass::BOUND_REF) {
+				const idx_t src = select_list[out_col]->Cast<BoundReferenceExpression>().Index();
+				if (std::find(child_candidates.begin(), child_candidates.end(), src) == child_candidates.end()) {
+					child_candidates.push_back(src);
+					mapped_out.push_back(out_col);
+				}
+			}
+		}
+		const auto narrow = InferNarrowKeys(op.children[0].get(), child_candidates);
+		return MapColumns(narrow, child_candidates, mapped_out);
+	}
+	case PhysicalOperatorType::CTE_SCAN: {
+		const auto entry = materialized_ctes.find(op.Cast<PhysicalColumnDataScan>().cte_index);
+		if (entry == materialized_ctes.end() || entry->second.hash_columns.empty() ||
+		    entry->second.hash_columns.size() >= candidate_cols.size()) {
+			return {};
+		}
+		const auto &hashed = entry->second.hash_columns;
+		const bool all_in = std::all_of(hashed.begin(), hashed.end(), [&](idx_t col) {
+			return std::find(candidate_cols.begin(), candidate_cols.end(), col) != candidate_cols.end();
+		});
+		return all_in ? hashed : vector<idx_t>();
+	}
+	case PhysicalOperatorType::HASH_JOIN: {
+		const auto child_keys = GetJoinKeys(op);
+		const auto chosen = ChooseJoinKeyIndices(op, child_keys, candidate_cols);
+		if (chosen.empty()) {
+			return {};
+		}
+		const auto type = GetJoinType(op);
+		const auto map_side = [&](JoinSide side) {
+			const auto &side_keys = side == JoinSide::LEFT ? child_keys.left : child_keys.right;
+			vector<idx_t> cols;
+			cols.reserve(chosen.size());
+			for (const auto idx : chosen) {
+				cols.push_back(side_keys[idx]);
+			}
+			return GetJoinedHashColumns(op, side, cols);
+		};
+		const auto is_subset = [&](const vector<idx_t> &cols) {
+			return !cols.empty() && std::all_of(cols.begin(), cols.end(), [&](idx_t col) {
+				return std::find(candidate_cols.begin(), candidate_cols.end(), col) != candidate_cols.end();
+			});
+		};
+		auto out_cols = CanReplicate(type, JoinSide::RIGHT) ? map_side(JoinSide::LEFT) : vector<idx_t>();
+		if (!is_subset(out_cols) && CanReplicate(type, JoinSide::LEFT)) {
+			out_cols = map_side(JoinSide::RIGHT);
+		}
+		if (!is_subset(out_cols)) {
+			return {};
+		}
+		if (out_cols.size() > 1) {
+			for (idx_t side = 0; side < 2; side++) {
+				const auto &side_keys = side == 0 ? child_keys.left : child_keys.right;
+				vector<idx_t> cand;
+				cand.reserve(chosen.size());
+				for (const auto idx : chosen) {
+					cand.push_back(side_keys[idx]);
+				}
+				const auto narrow = InferNarrowKeys(op.children[side].get(), cand);
+				if (!narrow.empty()) {
+					auto mapped = MapColumns(narrow, cand, out_cols);
+					if (!mapped.empty()) {
+						return mapped;
+					}
+				}
+			}
+		}
+		return out_cols.size() < candidate_cols.size() ? out_cols : vector<idx_t>();
+	}
+	default:
+		return {};
+	}
+}
+
 bool Fragmenter::CollocateJoinSides(const PhysicalOperator &join, Fragment &left, Fragment &right, bool preserve_left,
-                                    bool preserve_right) {
+                                    bool preserve_right, const vector<idx_t> &preferred) {
 	if (left.distribution != Distribution::PARTITIONED && right.distribution != Distribution::PARTITIONED) {
 		return left.distribution == Distribution::REPLICATED && right.distribution == Distribution::REPLICATED &&
 		       !IsVolatile(join);
@@ -1216,6 +1519,8 @@ bool Fragmenter::CollocateJoinSides(const PhysicalOperator &join, Fragment &left
 	const bool right_matches_left_deferred =
 	    !right_partner.empty() && right.hash_columns.empty() && PlanDeferred(right, right_partner, right_partner_plan);
 
+	const auto preferred_key_indices = ChooseJoinKeyIndices(join, keys, preferred);
+
 	// Check if both sides can commit deferred Hive scans on a shared subset of join keys for zero network movement.
 	DeferredPlan both_left_plan;
 	DeferredPlan both_right_plan;
@@ -1237,13 +1542,13 @@ bool Fragmenter::CollocateJoinSides(const PhysicalOperator &join, Fragment &left
 			}
 			return PlanDeferred(left, lcols, both_left_plan) && PlanDeferred(right, rcols, both_right_plan);
 		};
-		can_colocate_both = TryKeyCombinations(shared, try_shared);
+		can_colocate_both = TryKeyCombinations(shared, preferred_key_indices, try_shared);
 	}
 
 	// Check one-sided deferred Hive scans: keep the Hive side local and repartition only the other side.
 	const auto plan_one_sided = [&](const Fragment &hive_side, const vector<idx_t> &hive_keys,
 	                                const vector<idx_t> &other_keys, DeferredPlan &plan_out,
-	                                vector<idx_t> &other_cols_out) {
+	                                vector<idx_t> &other_cols_out, vector<idx_t> &used_indices_out) {
 		if (hive_keys.empty() || !hive_side.hash_columns.empty() || hive_side.deferred_scans.empty()) {
 			return;
 		}
@@ -1253,7 +1558,7 @@ bool Fragmenter::CollocateJoinSides(const PhysicalOperator &join, Fragment &left
 				avail.push_back(i);
 			}
 		}
-		TryKeyCombinations(avail, [&](const vector<idx_t> &indices) {
+		TryKeyCombinations(avail, preferred_key_indices, [&](const vector<idx_t> &indices) {
 			vector<idx_t> hcols;
 			vector<idx_t> ocols;
 			for (const auto idx : indices) {
@@ -1262,6 +1567,7 @@ bool Fragmenter::CollocateJoinSides(const PhysicalOperator &join, Fragment &left
 			}
 			if (PlanDeferred(hive_side, hcols, plan_out)) {
 				other_cols_out = std::move(ocols);
+				used_indices_out = indices;
 				return true;
 			}
 			return false;
@@ -1269,13 +1575,15 @@ bool Fragmenter::CollocateJoinSides(const PhysicalOperator &join, Fragment &left
 	};
 	DeferredPlan one_left_plan;
 	vector<idx_t> one_left_right_cols;
+	vector<idx_t> one_left_indices;
 	if (!can_colocate_both && right_partner.empty()) {
-		plan_one_sided(left, keys.left, keys.right, one_left_plan, one_left_right_cols);
+		plan_one_sided(left, keys.left, keys.right, one_left_plan, one_left_right_cols, one_left_indices);
 	}
 	DeferredPlan one_right_plan;
 	vector<idx_t> one_right_left_cols;
+	vector<idx_t> one_right_indices;
 	if (!can_colocate_both && left_partner.empty()) {
-		plan_one_sided(right, keys.right, keys.left, one_right_plan, one_right_left_cols);
+		plan_one_sided(right, keys.right, keys.left, one_right_plan, one_right_left_cols, one_right_indices);
 	}
 
 	const double colocate_both = can_colocate_both ? 0.0 : IMPOSSIBLE;
@@ -1293,22 +1601,54 @@ bool Fragmenter::CollocateJoinSides(const PhysicalOperator &join, Fragment &left
 		move_right = CostOfMoving(right_bytes);
 	}
 
-	const auto null_keys = [&](JoinSide side) {
-		if (keys.null_matches) {
+	const auto null_matches_for = [&](const vector<idx_t> &indices) {
+		return std::any_of(indices.begin(), indices.end(), [&](idx_t idx) { return keys.null_matches_per_key[idx]; });
+	};
+	const auto null_matches_for_side = [&](const vector<idx_t> &used_cols, const vector<idx_t> &side_keys) {
+		for (const auto col : used_cols) {
+			const auto it = std::find(side_keys.begin(), side_keys.end(), col);
+			if (it != side_keys.end() && keys.null_matches_per_key[NumericCast<idx_t>(it - side_keys.begin())]) {
+				return true;
+			}
+		}
+		return false;
+	};
+	const auto null_keys = [&](bool matches_null, JoinSide side) {
+		if (matches_null) {
 			return NullKeys::TOGETHER;
 		}
 		// See MakeHashKey for the NULL of an expression.
 		return keys.left.empty() || KeepsUnmatchedRows(type, side) ? NullKeys::ANYWHERE : NullKeys::NOWHERE;
 	};
-	if (keys.null_matches) {
-		// One of the sides may stay where it is.
-		KeepNullKeysTogether(left);
-		KeepNullKeysTogether(right);
-	}
 	const double best = std::min({copy_right, copy_left, colocate_both, move_right, move_left, move_both});
 	if (best == IMPOSSIBLE) {
 		return false;
 	}
+	const auto collocate_one_side = [&](Fragment &staying, Fragment &moving, JoinSide moving_side,
+	                                    const vector<idx_t> &staying_keys, const vector<idx_t> &partner,
+	                                    bool matches_deferred, DeferredPlan &partner_plan, DeferredPlan &one_plan,
+	                                    const vector<idx_t> &one_cols, const vector<idx_t> &one_indices) {
+		if (matches_deferred) {
+			if (null_matches_for_side(staying.hash_columns, staying_keys)) {
+				KeepNullKeysTogether(staying);
+			}
+			CommitDeferred(moving, partner_plan);
+		} else if (!partner.empty()) {
+			const bool used_null_matches = null_matches_for_side(staying.hash_columns, staying_keys);
+			if (used_null_matches) {
+				KeepNullKeysTogether(staying);
+			}
+			if (moving.hash_columns != partner) {
+				moving = Repartition(moving, partner, null_keys(used_null_matches, moving_side));
+			} else if (used_null_matches) {
+				KeepNullKeysTogether(moving);
+			}
+		} else {
+			const bool used_null_matches = null_matches_for(one_indices);
+			CommitDeferred(staying, one_plan);
+			moving = Repartition(moving, one_cols, null_keys(used_null_matches, moving_side));
+		}
+	};
 	if (best == copy_right) {
 		if (right.distribution != Distribution::REPLICATED) {
 			right = cut_broadcast(right, preserve_right);
@@ -1321,38 +1661,36 @@ bool Fragmenter::CollocateJoinSides(const PhysicalOperator &join, Fragment &left
 		CommitDeferred(left, both_left_plan);
 		CommitDeferred(right, both_right_plan);
 	} else if (best == move_right) {
-		if (right_matches_left_deferred) {
-			CommitDeferred(right, right_partner_plan);
-		} else if (!right_partner.empty()) {
-			if (right.hash_columns != right_partner) {
-				right = Repartition(right, right_partner, null_keys(JoinSide::RIGHT));
-			}
-		} else {
-			CommitDeferred(left, one_left_plan);
-			right = Repartition(right, one_left_right_cols, null_keys(JoinSide::RIGHT));
-		}
+		collocate_one_side(left, right, JoinSide::RIGHT, keys.left, right_partner, right_matches_left_deferred,
+		                   right_partner_plan, one_left_plan, one_left_right_cols, one_left_indices);
 	} else if (best == move_left) {
-		if (left_matches_right_deferred) {
-			CommitDeferred(left, left_partner_plan);
-		} else if (!left_partner.empty()) {
-			if (left.hash_columns != left_partner) {
-				left = Repartition(left, left_partner, null_keys(JoinSide::LEFT));
-			}
-		} else {
-			CommitDeferred(right, one_right_plan);
-			left = Repartition(left, one_right_left_cols, null_keys(JoinSide::LEFT));
-		}
+		collocate_one_side(right, left, JoinSide::LEFT, keys.right, left_partner, left_matches_right_deferred,
+		                   left_partner_plan, one_right_plan, one_right_left_cols, one_right_indices);
 	} else if (!keys.left.empty()) {
-		left = Repartition(left, keys.left, null_keys(JoinSide::LEFT));
-		right = Repartition(right, keys.right, null_keys(JoinSide::RIGHT));
+		if (!preferred_key_indices.empty()) {
+			vector<idx_t> chosen_left;
+			vector<idx_t> chosen_right;
+			chosen_left.reserve(preferred_key_indices.size());
+			chosen_right.reserve(preferred_key_indices.size());
+			for (const auto idx : preferred_key_indices) {
+				chosen_left.push_back(keys.left[idx]);
+				chosen_right.push_back(keys.right[idx]);
+			}
+			const bool chosen_null_matches = null_matches_for(preferred_key_indices);
+			left = Repartition(left, std::move(chosen_left), null_keys(chosen_null_matches, JoinSide::LEFT));
+			right = Repartition(right, std::move(chosen_right), null_keys(chosen_null_matches, JoinSide::RIGHT));
+		} else {
+			left = Repartition(left, keys.left, null_keys(keys.null_matches, JoinSide::LEFT));
+			right = Repartition(right, keys.right, null_keys(keys.null_matches, JoinSide::RIGHT));
+		}
 	} else {
-		left = Repartition(left, keys.left_expressions, null_keys(JoinSide::LEFT));
-		right = Repartition(right, keys.right_expressions, null_keys(JoinSide::RIGHT));
+		left = Repartition(left, keys.left_expressions, null_keys(keys.null_matches, JoinSide::LEFT));
+		right = Repartition(right, keys.right_expressions, null_keys(keys.null_matches, JoinSide::RIGHT));
 	}
 	return true;
 }
 
-Fragment Fragmenter::PlaceUnion(PhysicalOperator &op, bool order_matters) {
+Fragment Fragmenter::PlaceUnion(PhysicalOperator &op, bool order_matters, const vector<idx_t> &preferred) {
 	// Every Worker has a part of each input, so that together they do not have the rows in the order of the inputs.
 	const bool effective_order_matters = order_matters || require_insertion_order;
 	const bool ordered = effective_order_matters && ShouldPreserveOrder(op);
@@ -1374,7 +1712,7 @@ Fragment Fragmenter::PlaceUnion(PhysicalOperator &op, bool order_matters) {
 	children.reserve(op.children.size());
 	for (idx_t i = 0; i < op.children.size(); i++) {
 		require_insertion_order = saved_require || (has_fixed_union && i < first_fixed);
-		children.push_back(PlaceChild(op, i, order_matters));
+		children.push_back(PlaceChild(op, i, order_matters, preferred));
 	}
 	require_insertion_order = saved_require;
 	const auto have = [&](Distribution distribution) {
@@ -1436,7 +1774,34 @@ Fragment Fragmenter::PlaceUnion(PhysicalOperator &op, bool order_matters) {
 	return result;
 }
 
-Fragment Fragmenter::PlaceAggregate(PhysicalOperator &op) {
+Fragment Fragmenter::PlaceAggregate(PhysicalOperator &op, const vector<idx_t> &preferred) {
+	vector<idx_t> child_preferred;
+	if (op.type == PhysicalOperatorType::PARTITIONED_AGGREGATE) {
+		child_preferred = GetColumns(op.Cast<PhysicalPartitionedAggregate>().groups);
+	} else if (op.type != PhysicalOperatorType::UNGROUPED_AGGREGATE) {
+		const auto aggregation = DescribeAggregation(op);
+		if (aggregation.grouping_sets.empty()) {
+			child_preferred = GetColumns(aggregation.groups);
+		}
+	}
+	const auto &child_types = op.children[0].get().types;
+	if (!child_preferred.empty() && !preferred.empty()) {
+		vector<idx_t> narrowed;
+		for (const auto out_col : preferred) {
+			if (out_col < child_preferred.size()) {
+				const idx_t col = child_preferred[out_col];
+				if (std::find(narrowed.begin(), narrowed.end(), col) == narrowed.end()) {
+					narrowed.push_back(col);
+				}
+			}
+		}
+		if (!narrowed.empty() && !AreAllBoolean(child_types, narrowed)) {
+			child_preferred = std::move(narrowed);
+		}
+	}
+	if (AreAllBoolean(child_types, child_preferred)) {
+		child_preferred.clear();
+	}
 	bool order_matters = NeedsOrderedInput(op, 0, false);
 	if (order_matters) {
 		// DuckDB says so for most aggregates without groups, if only because of the last digits of a sum. Its threads
@@ -1449,15 +1814,16 @@ Fragment Fragmenter::PlaceAggregate(PhysicalOperator &op) {
 	}
 	Fragment child = [&]() {
 		ScopedFlag scope(require_insertion_order, false);
-		return Place(op.children[0].get(), order_matters);
+		return Place(op.children[0].get(), order_matters, child_preferred);
 	}();
 	const bool reads_scan_directly = child.distribution == Distribution::SINGLE && child.inputs.empty();
 	if (op.type == PhysicalOperatorType::PARTITIONED_AGGREGATE && !reads_scan_directly) {
-		auto result = PlaceAggregate(MakeHashAggregate(op.Cast<PhysicalPartitionedAggregate>()), std::move(child));
+		auto result = PlaceAggregate(MakeHashAggregate(op.Cast<PhysicalPartitionedAggregate>()), std::move(child),
+		                             child_preferred);
 		result.preserves_insertion_order = true;
 		return result;
 	}
-	return PlaceAggregate(op, std::move(child));
+	return PlaceAggregate(op, std::move(child), child_preferred);
 }
 
 PhysicalOperator &Fragmenter::MakeHashAggregate(const PhysicalPartitionedAggregate &op) {
@@ -1469,7 +1835,7 @@ PhysicalOperator &Fragmenter::MakeHashAggregate(const PhysicalPartitionedAggrega
 	return result;
 }
 
-Fragment Fragmenter::PlaceAggregate(PhysicalOperator &op, Fragment child) {
+Fragment Fragmenter::PlaceAggregate(PhysicalOperator &op, Fragment child, const vector<idx_t> &preferred_groups) {
 	if (child.distribution != Distribution::PARTITIONED || !FindWorkerObstacle(context, op).empty()) {
 		return PlaceOnOne(op, {child}, false);
 	}
@@ -1496,7 +1862,8 @@ Fragment Fragmenter::PlaceAggregate(PhysicalOperator &op, Fragment child) {
 	// All rows of a group are on one Worker already if the input is partitioned by some of the groups, or its
 	// Hive-partitioned file scan(s) can divide cleanly by some of them.
 	auto partitioned_groups = MapColumns(child.hash_columns, group_columns, groups);
-	if (partitioned_groups.empty() && !group_columns.empty() && TryCommitDeferredSubset(child, group_columns)) {
+	if (partitioned_groups.empty() && !group_columns.empty() &&
+	    TryCommitDeferredSubset(child, group_columns, preferred_groups)) {
 		partitioned_groups = MapColumns(child.hash_columns, group_columns, groups);
 	}
 	TwoStageAggregate split;
@@ -1624,8 +1991,31 @@ Fragment Fragmenter::PlaceLimit(PhysicalOperator &op, const BoundLimitNode &limi
 	return PlaceOnOne(op, {child}, order_matters);
 }
 
-Fragment Fragmenter::PlaceWindow(PhysicalWindow &op) {
-	auto child = PlaceChild(op, 0, false);
+Fragment Fragmenter::PlaceWindow(PhysicalWindow &op, const vector<idx_t> &preferred) {
+	vector<idx_t> child_preferred;
+	if (!op.is_order_dependent && !op.select_list.empty()) {
+		const auto &partitions = op.select_list[0]->Cast<BoundWindowExpression>().Partitions();
+		if (!partitions.empty()) {
+			auto partition_columns = GetColumns(partitions);
+			const auto &child_types = op.children[0].get().types;
+			if (!partition_columns.empty() && !preferred.empty()) {
+				vector<idx_t> narrowed;
+				for (const auto col : preferred) {
+					if (std::find(partition_columns.begin(), partition_columns.end(), col) != partition_columns.end() &&
+					    std::find(narrowed.begin(), narrowed.end(), col) == narrowed.end()) {
+						narrowed.push_back(col);
+					}
+				}
+				if (!narrowed.empty() && !AreAllBoolean(child_types, narrowed)) {
+					partition_columns = std::move(narrowed);
+				}
+			}
+			if (!AreAllBoolean(child_types, partition_columns)) {
+				child_preferred = std::move(partition_columns);
+			}
+		}
+	}
+	auto child = PlaceChild(op, 0, false, child_preferred);
 	if (child.distribution != Distribution::PARTITIONED || !FindWorkerObstacle(context, op).empty()) {
 		return PlaceOnOne(op, {child}, false);
 	}
@@ -1658,7 +2048,8 @@ Fragment Fragmenter::PlaceWindow(PhysicalWindow &op) {
 			keys.push_back(MakeHashKey(*partition));
 		}
 		child = Repartition(child, keys, NullKeys::TOGETHER);
-	} else if (!IsPartitionedBy(child, partition_columns) && !TryCommitDeferredSubset(child, partition_columns)) {
+	} else if (!IsPartitionedBy(child, partition_columns) &&
+	           !TryCommitDeferredSubset(child, partition_columns, child_preferred)) {
 		child = Repartition(child, partition_columns);
 	}
 	KeepNullKeysTogether(child);
