@@ -59,6 +59,7 @@ struct StartQueryMessage {
 	string new_directory;
 	// Matching cloud storage secrets serialized for TLS-protected Worker stages (empty unless TLS is enabled).
 	vector<string> serialized_secrets;
+	uint32_t runtime_filter_max_wait_ms = DEFAULT_RUNTIME_FILTER_MAX_WAIT_MS;
 
 	void Serialize(Serializer &serializer) const;
 	static StartQueryMessage Deserialize(Deserializer &deserializer);

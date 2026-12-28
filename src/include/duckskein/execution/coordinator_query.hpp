@@ -104,6 +104,7 @@ private:
 	const SessionSemanticsManifest session;
 	const timestamp_t transaction_start;
 	const idx_t exchange_credit_bytes;
+	const uint32_t runtime_filter_max_wait_ms;
 	FileSystem &fs;
 	// Empty if no exchange goes through files
 	const string spool_directory;
