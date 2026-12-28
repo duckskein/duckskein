@@ -21,6 +21,7 @@
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/datetime.hpp"
 #include "duckdb/common/types/decimal.hpp"
+#include "duckdb/common/types/hash.hpp"
 #include "duckdb/common/types/hugeint.hpp"
 #include "duckdb/common/types/interval.hpp"
 #include "duckdb/common/types/variant.hpp"
@@ -53,6 +54,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <map>
 #include <mutex>
 #include <typeinfo>
 
@@ -1779,15 +1781,45 @@ bool VerifyMatchesReferenceMapping(ClientContext &context, const PhysicalTableSc
 	return true;
 }
 
+// Identifies one file or row-group slice inside a Worker's snapshot scan.
+struct SnapshotFileKey {
+	string path;
+	bool has_row_groups = false;
+	idx_t rg_start = 0;
+	idx_t rg_end = 0;
+
+	bool operator==(const SnapshotFileKey &other) const {
+		return has_row_groups == other.has_row_groups && rg_start == other.rg_start && rg_end == other.rg_end &&
+		       path == other.path;
+	}
+};
+
+struct SnapshotFileKeyHash {
+	size_t operator()(const SnapshotFileKey &key) const {
+		uint64_t h = Hash(key.path.data(), key.path.size());
+		h = CombineHash(h, Hash(key.has_row_groups));
+		h = CombineHash(h, Hash(key.rg_start));
+		h = CombineHash(h, Hash(key.rg_end));
+		return NumericCast<size_t>(h);
+	}
+};
+
+SnapshotFileKey MakeSnapshotFileKey(const OpenFileInfo &file) {
+	if (file.row_groups) {
+		return SnapshotFileKey {file.path, true, file.row_groups->start, file.row_groups->end};
+	}
+	return SnapshotFileKey {file.path, false, 0, 0};
+}
+
 // Replays per-file positional deletes and constant column overrides on Workers without a catalog connection.
 class SnapshotMultiFileReader : public MultiFileReader {
 public:
 	SnapshotMultiFileReader(vector<SnapshotFileEntry> entries_p, virtual_column_map_t virtual_columns_p)
 	    : entries(std::move(entries_p)), virtual_columns(std::move(virtual_columns_p)) {
 		function_name = SNAPSHOT_SCAN_NAME;
-		path_to_entry.reserve(entries.size());
+		entry_lookup.reserve(entries.size());
 		for (idx_t i = 0; i < entries.size(); i++) {
-			path_to_entry.emplace(entries[i].file.path, i);
+			entry_lookup.emplace(MakeSnapshotFileKey(entries[i].file), i);
 		}
 	}
 
@@ -1813,8 +1845,8 @@ public:
 		bool pruned = false;
 		for (const auto &file : all_files) {
 			bool skip = false;
-			const auto it = path_to_entry.find(file.path);
-			if (it != path_to_entry.end()) {
+			const auto it = entry_lookup.find(MakeSnapshotFileKey(file));
+			if (it != entry_lookup.end()) {
 				const auto &entry = entries[it->second];
 				for (auto &filter_entry : pushdown_info.filters) {
 					if (!filter_entry.GetIndex().IsValid()) {
@@ -1902,11 +1934,12 @@ public:
 	}
 
 private:
-	// Keyed by resolved file path rather than `file_list_idx` because DynamicFilterPushdown prunes and renumbers
-	// `SimpleMultiFileList` entries from 0 at runtime on Workers.
+	// Keyed by resolved file path and optional row-group range rather than `file_list_idx` because
+	// DynamicFilterPushdown prunes and renumbers `SimpleMultiFileList` entries from 0 at runtime on Workers, and
+	// unordered Rendezvous assignment may place disjoint row-group slices of the same file on one Worker.
 	optional_ptr<const SnapshotFileEntry> FindEntry(const BaseFileReader &reader) const {
-		const auto it = path_to_entry.find(reader.GetFileName());
-		if (it != path_to_entry.end()) {
+		const auto it = entry_lookup.find(MakeSnapshotFileKey(reader.file));
+		if (it != entry_lookup.end()) {
 			return entries[it->second];
 		}
 		return nullptr;
@@ -1914,7 +1947,7 @@ private:
 
 	vector<SnapshotFileEntry> entries;
 	virtual_column_map_t virtual_columns;
-	unordered_map<string, idx_t> path_to_entry;
+	unordered_map<SnapshotFileKey, idx_t, SnapshotFileKeyHash> entry_lookup;
 };
 
 unique_ptr<FunctionData> BindSnapshotScan(ClientContext &, TableFunctionBindInput &, vector<LogicalType> &,
@@ -1968,9 +2001,14 @@ unique_ptr<FunctionData> DeserializeSnapshotScan(Deserializer &deserializer, Bou
 	if (!info) {
 		throw SerializationException("duckskein_snapshot_scan lacks Parquet reader metadata");
 	}
+	struct SeenSnapshotFile {
+		bool full_file = false;
+		// Disjoint non-empty row-group ranges keyed by start -> end.
+		std::map<idx_t, idx_t> ranges;
+	};
 	vector<SnapshotFileEntry> entries;
 	vector<OpenFileInfo> files;
-	unordered_set<string> seen_paths;
+	unordered_map<string, SeenSnapshotFile> seen_files;
 	idx_t total_deleted_rows = 0;
 	deserializer.ReadList(100, "entries", [&](Deserializer::List &list, idx_t) {
 		list.ReadObject([&](Deserializer &object) {
@@ -1982,18 +2020,33 @@ unique_ptr<FunctionData> DeserializeSnapshotScan(Deserializer &deserializer, Bou
 			if (HasEncryptionKey(entry.file)) {
 				throw SerializationException("snapshot scan cannot carry file encryption keys");
 			}
-			if (!seen_paths.insert(entry.file.path).second) {
-				throw SerializationException("snapshot scan contains duplicate file paths");
-			}
 			entry.file.file_index = object.ReadProperty<optional_idx>(101, "file_index");
 			if (object.ReadProperty<bool>(102, "has_row_groups")) {
 				RowGroupRange row_groups;
 				row_groups.start = object.ReadProperty<idx_t>(103, "start");
 				row_groups.end = object.ReadProperty<idx_t>(104, "end");
-				if (row_groups.start > row_groups.end) {
-					throw SerializationException("snapshot scan row group range is inverted");
+				if (row_groups.start >= row_groups.end) {
+					throw SerializationException("snapshot scan row group range is empty or inverted");
 				}
 				entry.file.row_groups = row_groups;
+			}
+			auto &seen = seen_files[entry.file.path];
+			if (!entry.file.row_groups) {
+				if (seen.full_file || !seen.ranges.empty()) {
+					throw SerializationException("snapshot scan contains duplicate file paths");
+				}
+				seen.full_file = true;
+			} else {
+				if (seen.full_file) {
+					throw SerializationException("snapshot scan contains duplicate file paths");
+				}
+				const auto &rg = *entry.file.row_groups;
+				const auto it = seen.ranges.lower_bound(rg.start);
+				if ((it != seen.ranges.end() && it->first < rg.end) ||
+				    (it != seen.ranges.begin() && std::prev(it)->second > rg.start)) {
+					throw SerializationException("snapshot scan contains overlapping row group ranges");
+				}
+				seen.ranges.emplace(rg.start, rg.end);
 			}
 			object.ReadList(105, "deleted_rows", [&](Deserializer::List &rows, idx_t) {
 				if (total_deleted_rows >= MAX_FROZEN_DELETED_ROWS) {
