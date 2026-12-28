@@ -42,6 +42,10 @@ public:
 	bool HasStopped() const {
 		return stopped;
 	}
+	// Whether a message of `type` is currently queued in the Coordinator link's outbox.
+	bool HasPendingCoordinatorMessage(MessageType type) const {
+		return exchanges.GetLink(Coordinator()).HasPending(type);
+	}
 
 private:
 	idx_t Coordinator() const {
@@ -51,8 +55,10 @@ private:
 	// The thread is joined when the query stops. If it cannot start, that is an error of the query.
 	void StartThread(std::function<void()> run);
 	void HandleCoordinatorMessage(MessageType type, AllocatedData payload);
+	bool IsStopping() const;
 	void ConnectToWorkers();
 	void Stop();
+	bool HasIncompleteCopy(const Link &link) const;
 	// Deletes what a COPY has written. Its threads must have stopped.
 	void DiscardFiles();
 	void ReportError(const ErrorData &error);
@@ -73,7 +79,7 @@ private:
 	unique_ptr<QuerySecretSession> spool_session;
 	QueryExchanges exchanges;
 
-	std::mutex lock;
+	mutable std::mutex lock;
 	std::condition_variable changed;
 	idx_t ready_stages = 0;
 	bool running = false;

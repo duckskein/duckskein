@@ -26,6 +26,9 @@ public:
 	Link &GetLink(idx_t participant) {
 		return *links[participant];
 	}
+	const Link &GetLink(idx_t participant) const {
+		return *links[participant];
+	}
 	// Whether rows go directly from one of the two to the other
 	bool ExchangesRowsWith(idx_t participant) const;
 

@@ -5,9 +5,11 @@
 #include "duckdb/common/serializer/binary_serializer.hpp"
 #include "duckdb/common/serializer/memory_stream.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
+#include "duckdb/parallel/pipeline.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
 #include "duckdb/storage/storage_info.hpp"
 #include "duckskein/exchange/chunk_codec.hpp"
+#include "duckskein/exchange/exchange.hpp"
 #include "duckskein/exchange/exchange_input.hpp"
 #include "duckskein/exchange/exchange_output.hpp"
 #include "duckskein/exchange/join_key_filter.hpp"
@@ -1053,4 +1055,33 @@ TEST_CASE("SpoolWriter releases its block buffer on Finish", "[exchange]") {
 	REQUIRE(buffer_manager.GetUsedMemory() >= before + 2 * 1024 * 1024);
 	writer.Finish();
 	REQUIRE(buffer_manager.GetUsedMemory() <= before + 64 * 1024);
+}
+
+TEST_CASE("Exchange::GetBatchIndex keeps multi-pipeline ranges bounded (DSK-EXCHANGE-005)", "[exchange]") {
+	const auto p0 = Exchange::GetBatchIndex(0, 3, 0);
+	const auto p1 = Exchange::GetBatchIndex(1, 3, 0);
+	const auto p2 = Exchange::GetBatchIndex(2, 3, 0);
+	REQUIRE(p0 < p1);
+	REQUIRE(p1 < p2);
+	REQUIRE(Exchange::GetBatchIndex(0, 1, 42) == 42);
+	// Multi-pipeline sinks such as PipelineBroadcastExchange over UNION ALL sum each branch's max batch index
+	// into one BATCH_INCREMENT range, so each branch must consume only a small fraction of BATCH_INCREMENT.
+	REQUIRE(p2 * 1000 < PipelineBuildState::BATCH_INCREMENT);
+
+	// Very large producer counts clamp cleanly so result + 1 < BATCH_INCREMENT - 1 (ToPipelinePartitionData bound).
+	const idx_t huge_producers = 1000000;
+	const auto last_huge = Exchange::GetBatchIndex(huge_producers - 1, huge_producers, 0);
+	REQUIRE(last_huge < PipelineBuildState::BATCH_INCREMENT - 2);
+
+	const idx_t max_producers = PipelineBuildState::BATCH_INCREMENT - 2;
+	REQUIRE(Exchange::GetBatchIndex(max_producers - 1, max_producers, 0) == max_producers - 1);
+	REQUIRE(Exchange::GetBatchIndex(max_producers - 1, max_producers, 0) < PipelineBuildState::BATCH_INCREMENT - 2);
+
+	REQUIRE_THROWS_AS(Exchange::GetBatchIndex(0, 0, 0), InternalException);
+	REQUIRE_THROWS_AS(Exchange::GetBatchIndex(3, 3, 0), InternalException);
+	REQUIRE_THROWS_AS(Exchange::GetBatchIndex(0, 3, 100000000ULL), InternalException);
+	REQUIRE_THROWS_AS(Exchange::GetBatchIndex(0, huge_producers, PipelineBuildState::BATCH_INCREMENT),
+	                  InternalException);
+	REQUIRE_THROWS_AS(Exchange::GetBatchIndex(0, PipelineBuildState::BATCH_INCREMENT - 1, 0), InternalException);
+	REQUIRE_THROWS_AS(Exchange::GetBatchIndex(0, NumericLimits<idx_t>::Maximum(), 0), InternalException);
 }
