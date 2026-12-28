@@ -1156,12 +1156,20 @@ void ValidateVariantStruct(const Vector &variant_struct, idx_t count, bool is_sh
 			// Canonical VARIANT readers always traverse from root 0, and DuckDB's zero-copy VariantExtract legally
 			// leaves unreachable duplicate entries in values[1..] referencing the same children/blob slices as
 			// values[0]. Validate leaf payloads, disjoint blob ranges, key/child capacities, unique object keys, and
-			// strict tree/depth invariants strictly on the subgraph reachable from root 0.
+			// strict tree/depth invariants iteratively on the subgraph reachable from root 0.
 			unordered_map<uint32_t, uint8_t> node_state;
 			idx_t reachable_children = 0;
 			idx_t reachable_keys = 0;
-			std::function<void(uint32_t, idx_t)> validate_reachable = [&](uint32_t node, idx_t depth) {
-				if (depth > MAX_WIRE_TYPE_DEPTH) {
+			struct ReachFrame {
+				uint32_t node = 0;
+				idx_t depth = 0;
+				uint32_t child_start = 0;
+				uint32_t child_len = 0;
+				uint32_t next_child = 0;
+			};
+			vector<ReachFrame> stack;
+			auto push_node = [&](uint32_t node, idx_t depth) {
+				if (depth > MAX_WIRE_VARIANT_DEPTH) {
 					throw SerializationException("VARIANT value graph is cyclic or too deep");
 				}
 				const auto inserted = node_state.emplace(node, 1);
@@ -1195,10 +1203,8 @@ void ValidateVariantStruct(const Vector &variant_struct, idx_t count, bool is_sh
 							reachable_keys += range.length;
 							check_object_keys(range.start, range.length);
 						}
-						for (idx_t k = 0; k < range.length; k++) {
-							const idx_t cidx = children_child_const ? 0 : children_entry.offset + range.start + k;
-							validate_reachable(child_values_index.Get(cidx), depth + 1);
-						}
+						stack.push_back(ReachFrame {node, depth, range.start, range.length, 0});
+						return;
 					}
 				} else {
 					const idx_t payload_end = validate_leaf_payload(lookup);
@@ -1206,7 +1212,20 @@ void ValidateVariantStruct(const Vector &variant_struct, idx_t count, bool is_sh
 				}
 				node_state[node] = 2;
 			};
-			validate_reachable(0, 0);
+			push_node(0, 0);
+			while (!stack.empty()) {
+				auto &top = stack.back();
+				if (top.next_child == top.child_len) {
+					node_state[top.node] = 2;
+					stack.pop_back();
+					continue;
+				}
+				const idx_t cidx = children_child_const ? 0 : children_entry.offset + top.child_start + top.next_child;
+				const uint32_t child_node = child_values_index.Get(cidx);
+				const idx_t child_depth = top.depth + 1;
+				top.next_child++;
+				push_node(child_node, child_depth);
+			}
 			verify_disjoint_blobs();
 			continue;
 		}
@@ -1238,24 +1257,28 @@ void ValidateVariantStruct(const Vector &variant_struct, idx_t count, bool is_sh
 		}
 		unordered_set<uint32_t> visited;
 		visited.reserve(nested_ranges.size());
-		std::function<void(uint32_t, idx_t)> check_tree = [&](uint32_t node, idx_t depth) {
-			if (depth > MAX_WIRE_TYPE_DEPTH || !visited.insert(node).second) {
-				throw SerializationException("VARIANT value graph is cyclic or too deep");
-			}
-			budget.ConsumeSteps(1, "VARIANT validation work exceeds wire budget");
-			const auto it = nested_ranges.find(node);
-			if (it == nested_ranges.end() || it->second.length == 0) {
-				return;
-			}
-			const auto &range = it->second;
-			for (idx_t k = 0; k < range.length; k++) {
-				const idx_t cidx = children_child_const ? 0 : children_entry.offset + range.start + k;
-				check_tree(child_values_index.Get(cidx), depth + 1);
-			}
-		};
+		vector<pair<uint32_t, idx_t>> stack;
 		for (const auto &entry : nested_ranges) {
-			if (entry.second.length > 0 && has_parent.count(entry.first) == 0) {
-				check_tree(entry.first, 0);
+			if (entry.second.length == 0 || has_parent.count(entry.first) > 0) {
+				continue;
+			}
+			stack.emplace_back(entry.first, 0);
+			while (!stack.empty()) {
+				const auto [node, depth] = stack.back();
+				stack.pop_back();
+				if (depth > MAX_WIRE_VARIANT_DEPTH || !visited.insert(node).second) {
+					throw SerializationException("VARIANT value graph is cyclic or too deep");
+				}
+				budget.ConsumeSteps(1, "VARIANT validation work exceeds wire budget");
+				const auto it = nested_ranges.find(node);
+				if (it == nested_ranges.end() || it->second.length == 0) {
+					continue;
+				}
+				const auto &range = it->second;
+				for (idx_t k = 0; k < range.length; k++) {
+					const idx_t cidx = children_child_const ? 0 : children_entry.offset + range.start + k;
+					stack.emplace_back(child_values_index.Get(cidx), depth + 1);
+				}
 			}
 		}
 		for (const auto &entry : nested_ranges) {

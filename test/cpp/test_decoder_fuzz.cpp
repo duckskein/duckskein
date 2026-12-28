@@ -2074,7 +2074,7 @@ TEST_CASE("ChunkCodec rejects invalid boolean, sequence, shredded, and domain ve
 					                    Catch::Matchers::Contains("VARIANT value graph is not a tree"));
 				}
 
-				// Bottom-up deep chain in SHREDDED_VECTOR unshredded pool (exceeding MAX_WIRE_TYPE_DEPTH) must be
+				// Bottom-up deep chain in SHREDDED_VECTOR unshredded pool (exceeding MAX_WIRE_VARIANT_DEPTH) must be
 				// rejected instead of bypassing depth tracking.
 				{
 					auto append_varint = [](string &out, uint32_t v) {
@@ -2087,7 +2087,7 @@ TEST_CASE("ChunkCodec rejects invalid boolean, sequence, shredded, and domain ve
 					vector<Value> chain_children;
 					vector<Value> chain_values;
 					string chain_blob;
-					constexpr uint32_t CHAIN_LEN = MAX_WIRE_TYPE_DEPTH + 10;
+					constexpr uint32_t CHAIN_LEN = MAX_WIRE_VARIANT_DEPTH + 10;
 					chain_values.push_back(make_value_meta(static_cast<uint8_t>(VariantLogicalType::BOOL_TRUE), 0));
 					for (uint32_t i = 1; i < CHAIN_LEN; i++) {
 						const auto off = NumericCast<uint32_t>(chain_blob.size());
@@ -2992,22 +2992,47 @@ TEST_CASE("ChunkCodec rejects invalid boolean, sequence, shredded, and domain ve
 			require_bad_variant(mk_keys({}), mk_children({mk_child(Value(LogicalType::UINTEGER), Value::UINTEGER(0))}),
 			                    mk_values({mk_val(static_cast<uint8_t>(VariantLogicalType::ARRAY), 0)}),
 			                    mk_blob(string("\x01\x00", 2)), "VARIANT value graph is cyclic or too deep");
-			// Plain VARIANT deeper than MAX_WIRE_TYPE_DEPTH (66 nested ARRAYs) must be rejected without stack overflow.
+			// Plain VARIANT deeper than MAX_WIRE_VARIANT_DEPTH must be rejected without stack overflow, while valid
+			// nested VARIANT payloads above MAX_WIRE_TYPE_DEPTH (e.g. 104 levels from JSON::VARIANT) must round-trip.
 			{
-				constexpr uint32_t DEPTH = 66;
-				vector<Value> deep_children;
-				vector<Value> deep_values;
-				string deep_blob;
-				for (uint32_t d = 0; d < DEPTH; d++) {
-					deep_children.push_back(mk_child(Value(LogicalType::UINTEGER), Value::UINTEGER(d + 1)));
-					deep_values.push_back(mk_val(static_cast<uint8_t>(VariantLogicalType::ARRAY),
-					                             NumericCast<uint32_t>(deep_blob.size())));
-					deep_blob.push_back(static_cast<char>(1));
-					deep_blob.push_back(static_cast<char>(d));
+				auto append_varint = [](string &out, uint32_t v) {
+					while (v >= 0x80U) {
+						out.push_back(static_cast<char>((v & 0x7FU) | 0x80U));
+						v >>= 7;
+					}
+					out.push_back(static_cast<char>(v));
+				};
+				auto make_deep_array_variant = [&](uint32_t depth, vector<Value> &children, vector<Value> &values,
+				                                   string &blob) {
+					for (uint32_t d = 0; d < depth; d++) {
+						children.push_back(mk_child(Value(LogicalType::UINTEGER), Value::UINTEGER(d + 1)));
+						values.push_back(mk_val(static_cast<uint8_t>(VariantLogicalType::ARRAY),
+						                        NumericCast<uint32_t>(blob.size())));
+						append_varint(blob, 1);
+						append_varint(blob, d);
+					}
+					values.push_back(mk_val(static_cast<uint8_t>(VariantLogicalType::BOOL_TRUE), 0));
+				};
+				{
+					vector<Value> ok_children;
+					vector<Value> ok_values;
+					string ok_blob;
+					make_deep_array_variant(110, ok_children, ok_values, ok_blob);
+					auto ok_stream =
+					    make_variant_msg(mk_keys({}), mk_children(ok_children), mk_values(ok_values), mk_blob(ok_blob));
+					DataChunk decoded_ok;
+					ChunkCodec::DecodeRows(ok_stream.GetData(), ok_stream.GetPosition(), {LogicalType::VARIANT()},
+					                       decoded_ok);
+					REQUIRE(decoded_ok.size() == 1);
 				}
-				deep_values.push_back(mk_val(static_cast<uint8_t>(VariantLogicalType::BOOL_TRUE), 0));
-				require_bad_variant(mk_keys({}), mk_children(deep_children), mk_values(deep_values), mk_blob(deep_blob),
-				                    "VARIANT value graph is cyclic or too deep");
+				{
+					vector<Value> deep_children;
+					vector<Value> deep_values;
+					string deep_blob;
+					make_deep_array_variant(MAX_WIRE_VARIANT_DEPTH + 2, deep_children, deep_values, deep_blob);
+					require_bad_variant(mk_keys({}), mk_children(deep_children), mk_values(deep_values),
+					                    mk_blob(deep_blob), "VARIANT value graph is cyclic or too deep");
+				}
 			}
 			// Canonical VARIANT keys child with a validity mask (even when unreferenced by row 0) must be rejected to
 			// satisfy VariantUtils::Verify's keys_entry.validity.CannotHaveNull() invariant.

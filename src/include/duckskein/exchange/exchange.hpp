@@ -29,6 +29,10 @@ const char *ExchangeKindName(ExchangeKind kind);
 // Maximum recursion depth for nested wire LogicalTypes (LIST/MAP/STRUCT/TUPLE/UNION/VARIANT/ARRAY).
 constexpr idx_t MAX_WIRE_TYPE_DEPTH = 64;
 
+// Maximum nesting depth for wire VARIANT value graphs (matches DuckDB's JSONDeserializer::MAX_NESTING_DEPTH while
+// staying safely below thread-stack exhaustion in DuckDB's recursive VariantVisitor).
+constexpr idx_t MAX_WIRE_VARIANT_DEPTH = 256;
+
 // Validates that a wire LogicalType is a supported runtime SQL type, structurally complete, and depth/array-size
 // bounded.
 void ValidateWireType(const LogicalType &type, idx_t depth = 0);
