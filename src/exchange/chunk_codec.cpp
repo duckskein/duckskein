@@ -971,12 +971,12 @@ void ValidateVariantStruct(const Vector &variant_struct, idx_t count, bool is_sh
 				throw SerializationException("VARIANT object contains duplicate key");
 			}
 			budget.ConsumeSteps(length, "VARIANT validation work exceeds wire budget");
-			unordered_set<std::string_view> obj_keys;
+			unordered_set<string_t, StringTBlobHash> obj_keys;
 			obj_keys.reserve(length);
 			for (idx_t k = 0; k < length; k++) {
 				const idx_t cidx = children_entry.offset + children_start + k;
-				const auto key = keys_strings.Get(keys_entry.offset + child_keys_index.Get(cidx));
-				if (!obj_keys.emplace(key.GetData(), key.GetSize()).second) {
+				const auto &key = keys_strings.Get(keys_entry.offset + child_keys_index.Get(cidx));
+				if (!obj_keys.insert(key).second) {
 					throw SerializationException("VARIANT object contains duplicate key");
 				}
 			}

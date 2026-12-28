@@ -62,34 +62,17 @@ idx_t SumHaloChunkBytes(const vector<string> &chunks) {
 	return total;
 }
 
-vector<unique_ptr<DataChunk>> DecodeHaloChunks(const vector<string> &chunks, const vector<LogicalType> &types,
-                                               Allocator &allocator) {
-	vector<unique_ptr<DataChunk>> out;
-	out.reserve(chunks.size());
-	for (const auto &bytes : chunks) {
-		auto decoded = make_uniq<DataChunk>();
-		ChunkCodec::DecodeRows(const_data_ptr_cast(bytes.data()), bytes.size(), types, *decoded, allocator);
-		if (decoded->size() > 0) {
-			out.push_back(std::move(decoded));
-		}
-	}
-	return out;
-}
-
-void AppendHaloChunks(vector<unique_ptr<DataChunk>> &chunks, const vector<LogicalType> &types,
-                      BufferManager &buffer_manager, unique_ptr<ColumnDataCollection> &out,
-                      ColumnDataAppendState &append_state) {
-	if (chunks.empty()) {
+void AppendHaloChunk(DataChunk &chunk, const vector<LogicalType> &types, BufferManager &buffer_manager,
+                     unique_ptr<ColumnDataCollection> &out, ColumnDataAppendState &append_state) {
+	if (chunk.size() == 0) {
 		return;
 	}
 	if (!out) {
 		out = make_uniq<ColumnDataCollection>(buffer_manager, types);
 		out->InitializeAppend(append_state);
 	}
-	for (auto &chunk : chunks) {
-		out->Append(append_state, *chunk);
-		chunk.reset();
-	}
+	out->Append(append_state, chunk);
+	chunk.Destroy();
 }
 
 // Stands for a stage while DuckDB plans a statement. Instead of having a physical plan created, it restores the one
@@ -385,34 +368,40 @@ void WorkerQuery::HandleCoordinatorMessage(MessageType type, AllocatedData paylo
 			entry.received_bytes += frame_bytes;
 		}
 		auto &allocator = bm.GetBufferAllocator();
-		auto decoded_leading =
-		    DecodeHaloChunks(received.delivery.leading_chunks, exchange.window_halo.input_types, allocator);
-		auto decoded_trailing =
-		    DecodeHaloChunks(received.delivery.trailing_chunks, exchange.window_halo.input_types, allocator);
+		// Stream decode and append one halo chunk at a time so decoded string buffers and raw wire payloads are
+		// released immediately instead of holding all leading and trailing chunks simultaneously under tight memory.
+		auto stream_append = [&](vector<string> &raw_chunks, bool is_leading) {
+			for (auto &bytes : raw_chunks) {
+				DataChunk decoded;
+				ChunkCodec::DecodeRows(const_data_ptr_cast(bytes.data()), bytes.size(),
+				                       exchange.window_halo.input_types, decoded, allocator);
+				bytes.clear();
+				bytes.shrink_to_fit();
+				std::lock_guard<std::mutex> guard(lock);
+				auto &entry = window_halo_data[received.stage];
+				AppendHaloChunk(decoded, exchange.window_halo.input_types, bm,
+				                is_leading ? entry.leading : entry.trailing,
+				                is_leading ? entry.leading_append : entry.trailing_append);
+			}
+		};
+		stream_append(received.delivery.leading_chunks, /*is_leading=*/true);
+		stream_append(received.delivery.trailing_chunks, /*is_leading=*/false);
 		bool notify = false;
-		{
+		if (!received.has_more) {
 			std::lock_guard<std::mutex> guard(lock);
 			auto &entry = window_halo_data[received.stage];
-			// Append decoded chunks directly into persistent collections to avoid per-frame 256 KiB block
-			// amplification.
-			AppendHaloChunks(decoded_leading, exchange.window_halo.input_types, bm, entry.leading,
-			                 entry.leading_append);
-			AppendHaloChunks(decoded_trailing, exchange.window_halo.input_types, bm, entry.trailing,
-			                 entry.trailing_append);
-			if (!received.has_more) {
-				// Release ColumnDataAppendState BufferHandles immediately so BufferManager can spill completed halo
-				// collections before ExecuteStage consumes them.
-				entry.leading_append = ColumnDataAppendState {};
-				entry.trailing_append = ColumnDataAppendState {};
-				if (!entry.leading) {
-					entry.leading = make_uniq<ColumnDataCollection>(bm, exchange.window_halo.input_types);
-				}
-				if (!entry.trailing) {
-					entry.trailing = make_uniq<ColumnDataCollection>(bm, exchange.window_halo.input_types);
-				}
-				entry.complete = true;
-				notify = true;
+			// Release ColumnDataAppendState BufferHandles immediately so BufferManager can spill completed halo
+			// collections before ExecuteStage consumes them.
+			entry.leading_append = ColumnDataAppendState {};
+			entry.trailing_append = ColumnDataAppendState {};
+			if (!entry.leading) {
+				entry.leading = make_uniq<ColumnDataCollection>(bm, exchange.window_halo.input_types);
 			}
+			if (!entry.trailing) {
+				entry.trailing = make_uniq<ColumnDataCollection>(bm, exchange.window_halo.input_types);
+			}
+			entry.complete = true;
+			notify = true;
 		}
 		if (notify) {
 			changed.notify_all();
