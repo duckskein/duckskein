@@ -10,6 +10,9 @@ struct DBConfig;
 
 namespace duckskein {
 
+constexpr uint32_t DEFAULT_RUNTIME_FILTER_MAX_WAIT_MS = 1000;
+constexpr uint32_t MAX_RUNTIME_FILTER_MAX_WAIT_MS = 3600000;
+
 enum class ExecutionMode : uint8_t {
 	// Never use a cluster.
 	OFF = 0,
@@ -30,6 +33,9 @@ struct QuerySettings {
 	string exchange_spool_uri;
 	// Whether rows exchanged between nodes use vector-encoding-preserving adaptive LZ4 compression.
 	bool exchange_compression = true;
+	// How long a stage waits for late-eligible runtime filters after the query runs, in milliseconds (0 skips
+	// eager-only filters across all Workers; > 0 waits eagerly for them)
+	uint32_t runtime_filter_max_wait_ms = DEFAULT_RUNTIME_FILTER_MAX_WAIT_MS;
 
 	static QuerySettings Read(const ClientContext &context);
 };

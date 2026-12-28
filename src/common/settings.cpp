@@ -65,6 +65,13 @@ void CheckExchangeCompression(ClientContext &, SetScope, Value &value) {
 	ParseExchangeCompression(value.ToString());
 }
 
+void CheckRuntimeFilterMaxWait(ClientContext &, SetScope, Value &value) {
+	if (value.IsNull() || value.GetValue<idx_t>() > MAX_RUNTIME_FILTER_MAX_WAIT_MS) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "INVALID_SETTING_VALUE",
+		                    "duckskein_runtime_filter_max_wait_ms must be between 0 and 3600000");
+	}
+}
+
 template <class T, class SOURCE>
 void ReadSetting(const SOURCE &source, const string &name, T &result) {
 	Value value;
@@ -95,6 +102,9 @@ QuerySettings QuerySettings::Read(const ClientContext &context) {
 	string compression = "auto";
 	ReadSetting(context, "duckskein_exchange_compression", compression);
 	result.exchange_compression = ParseExchangeCompression(compression);
+	idx_t runtime_filter_max_wait_ms = DEFAULT_RUNTIME_FILTER_MAX_WAIT_MS;
+	ReadSetting(context, "duckskein_runtime_filter_max_wait_ms", runtime_filter_max_wait_ms);
+	result.runtime_filter_max_wait_ms = NumericCast<uint32_t>(runtime_filter_max_wait_ms);
 	return result;
 }
 
@@ -127,6 +137,12 @@ void RegisterSettings(DBConfig &config) {
 	config.AddExtensionOption("duckskein_exchange_compression",
 	                          "Compression for rows exchanged between nodes: 'auto' (adaptive LZ4) or 'none'",
 	                          LogicalType::VARCHAR, Value("auto"), CheckExchangeCompression, SetScope::SESSION);
+	config.AddExtensionOption(
+	    "duckskein_runtime_filter_max_wait_ms",
+	    "How long a stage waits for late-eligible runtime filters after the query runs, in milliseconds (0 skips "
+	    "eager-only filters across all Workers; > 0 waits eagerly for them)",
+	    LogicalType::UBIGINT, Value::UBIGINT(DEFAULT_RUNTIME_FILTER_MAX_WAIT_MS), CheckRuntimeFilterMaxWait,
+	    SetScope::SESSION);
 
 	AddGlobalSetting(config, "duckskein_tls_cert_path", "The certificate of this node for mutual TLS, in PEM format",
 	                 Value(""));

@@ -13,6 +13,7 @@
 #include "duckdb/common/path.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
+#include "duckdb/common/types/hash.hpp"
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/common/vector_operations/vector_operations.hpp"
 #include "duckdb/execution/operator/scan/physical_table_scan.hpp"
@@ -29,12 +30,348 @@ namespace duckskein {
 
 namespace {
 
-// The part of its share by which a Worker may read more or less before a file is cut for it.
+// The part of its share by which a Worker may read more or less before a file is cut for an ordered scan.
 constexpr double MAX_UNEVENNESS = 0.1;
+// Maximum load above an equal share before bounded-load Rendezvous hashing spills a unit or slices row groups.
+constexpr double MAX_BOUNDED_LOAD_SKEW = 0.15;
+// Floating-point comparison slack for byte-budget checks.
+constexpr double LOAD_EPSILON = 1e-9;
 // Bounds for keeping partition-aligned file assignment balanced across Workers (relative to an equal share, and as a
 // fraction of total bytes so small clusters never assign almost all data to one Worker).
 constexpr double MAX_PARTITION_SKEW = 2.0;
 constexpr double MAX_PARTITION_SHARE = 0.75;
+
+uint64_t SplitMix64(uint64_t x) {
+	x += 0x9e3779b97f4a7c15ULL;
+	x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+	x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+	return x ^ (x >> 31);
+}
+
+// Hashes a file or row-group slice by stable identity (path and slice bounds), never by input list position.
+// Whole files pass (0, 0), which cannot collide with any slice since slices satisfy rg_end > 0.
+uint64_t HashScanUnit(const string &path, idx_t rg_start, idx_t rg_end) {
+	uint64_t h = SplitMix64(Hash(path.data(), path.size()));
+	h = SplitMix64(h ^ static_cast<uint64_t>(rg_start));
+	return SplitMix64(h ^ (static_cast<uint64_t>(rg_end) * 0x9e3779b97f4a7c15ULL));
+}
+
+// Hashes each Worker endpoint string independently of vector order. Distinct endpoints keep occurrence 0 so
+// permuting or shrinking `workers` never perturbs surviving Workers' hashes; duplicate endpoints still spread evenly.
+vector<uint64_t> HashWorkers(const vector<string> &workers) {
+	vector<uint64_t> hashes;
+	hashes.reserve(workers.size());
+	unordered_map<string, uint64_t> seen;
+	seen.reserve(workers.size());
+	for (const auto &endpoint : workers) {
+		const uint64_t occurrence = seen[endpoint]++;
+		uint64_t h = SplitMix64(Hash(endpoint.data(), endpoint.size()));
+		if (occurrence > 0) {
+			h = SplitMix64(h ^ (occurrence * 0x9e3779b97f4a7c15ULL));
+		}
+		hashes.push_back(h);
+	}
+	return hashes;
+}
+
+uint64_t RendezvousScore(uint64_t unit_hash, uint64_t worker_hash) {
+	return SplitMix64(unit_hash ^ (worker_hash * 0x9e3779b97f4a7c15ULL));
+}
+
+struct ScanUnit {
+	idx_t orig_file_idx;
+	idx_t rg_start;
+	// 0 marks an unsplit whole file; otherwise [rg_start, rg_end) is a slice of row groups.
+	idx_t rg_end;
+	double bytes;
+	uint64_t hash;
+};
+
+struct BoundedLoadAssignment {
+	vector<idx_t> unit_worker;
+	vector<double> worker_loads;
+	vector<idx_t> worker_unit_counts;
+	vector<bool> overflowed_files;
+	bool overflowed = false;
+};
+
+// Assigns `units` (in deterministic LPT order) to the highest-score Worker whose load stays within `capacity`.
+// Overflowing units are placed on the least-loaded Worker (tie-broken by HRW score) and flagged for Pass 2 slicing.
+BoundedLoadAssignment AssignBoundedLoad(const vector<ScanUnit> &units, idx_t file_count, const vector<string> &workers,
+                                        const vector<uint64_t> &worker_hashes, double capacity) {
+	const idx_t worker_count = workers.size();
+	BoundedLoadAssignment result;
+	result.unit_worker.resize(units.size(), 0);
+	result.worker_loads.assign(worker_count, 0.0);
+	result.worker_unit_counts.assign(worker_count, 0);
+	result.overflowed_files.assign(file_count, false);
+
+	const auto beats = [&](uint64_t score, idx_t w, uint64_t best_score, idx_t best_w) {
+		return score > best_score || (score == best_score && workers[w] < workers[best_w]);
+	};
+
+	for (idx_t u = 0; u < units.size(); u++) {
+		const auto &unit = units[u];
+		idx_t chosen = DConstants::INVALID_INDEX;
+		uint64_t best_score = 0;
+		for (idx_t w = 0; w < worker_count; w++) {
+			if (result.worker_loads[w] + unit.bytes <= capacity + LOAD_EPSILON) {
+				const uint64_t score = RendezvousScore(unit.hash, worker_hashes[w]);
+				if (chosen == DConstants::INVALID_INDEX || beats(score, w, best_score, chosen)) {
+					chosen = w;
+					best_score = score;
+				}
+			}
+		}
+		if (chosen == DConstants::INVALID_INDEX) {
+			// Anchor ties to the exact minimum load so fallback selection is independent of Worker order.
+			const double min_load = *std::min_element(result.worker_loads.begin(), result.worker_loads.end());
+			for (idx_t w = 0; w < worker_count; w++) {
+				if (result.worker_loads[w] <= min_load + LOAD_EPSILON) {
+					const uint64_t score = RendezvousScore(unit.hash, worker_hashes[w]);
+					if (chosen == DConstants::INVALID_INDEX || beats(score, w, best_score, chosen)) {
+						chosen = w;
+						best_score = score;
+					}
+				}
+			}
+			result.overflowed = true;
+			result.overflowed_files[unit.orig_file_idx] = true;
+		}
+		result.unit_worker[u] = chosen;
+		result.worker_loads[chosen] += unit.bytes;
+		result.worker_unit_counts[chosen]++;
+	}
+	return result;
+}
+
+// Picks the largest power-of-2 row-group stride keeping each slice within MAX_BOUNDED_LOAD_SKEW * share (or one row
+// group when a single row group already exceeds that threshold), guaranteeing slices pack within the bounded ceiling.
+idx_t ChooseRowGroupStride(idx_t rg_count, double file_bytes, double share) {
+	const double rg_bytes = file_bytes / static_cast<double>(rg_count);
+	const double max_slice_bytes = MaxValue(rg_bytes, share * MAX_BOUNDED_LOAD_SKEW);
+	idx_t stride = 1;
+	while (stride <= (rg_count - 1) / 2 &&
+	       static_cast<double>(stride * 2) * rg_bytes <= max_slice_bytes + LOAD_EPSILON) {
+		stride *= 2;
+	}
+	return stride;
+}
+
+vector<ScanUnit> BuildScanUnits(const vector<ScanFile> &files, const vector<double> &file_bytes,
+                                const vector<idx_t> &row_groups, double share) {
+	vector<ScanUnit> units;
+	units.reserve(files.size());
+	for (idx_t i = 0; i < files.size(); i++) {
+		const idx_t rgs = row_groups[i];
+		if (rgs <= 1) {
+			units.push_back(ScanUnit {i, 0, 0, file_bytes[i], HashScanUnit(files[i].file.path, 0, 0)});
+			continue;
+		}
+		const idx_t stride = ChooseRowGroupStride(rgs, file_bytes[i], share);
+		const double rg_bytes = file_bytes[i] / static_cast<double>(rgs);
+		for (idx_t start = 0; start < rgs;) {
+			const idx_t end = (rgs - start > stride) ? (start + stride) : rgs;
+			const double slice_bytes = static_cast<double>(end - start) * rg_bytes;
+			units.push_back(ScanUnit {i, start, end, slice_bytes, HashScanUnit(files[i].file.path, start, end)});
+			start = end;
+		}
+	}
+	// Deterministic LPT order (largest first, path tie-break) makes assignment invariant to input file list order.
+	std::sort(units.begin(), units.end(), [&](const ScanUnit &a, const ScanUnit &b) {
+		if (a.bytes != b.bytes) {
+			return a.bytes > b.bytes;
+		}
+		if (files[a.orig_file_idx].file.path != files[b.orig_file_idx].file.path) {
+			return files[a.orig_file_idx].file.path < files[b.orig_file_idx].file.path;
+		}
+		return a.rg_start < b.rg_start;
+	});
+	return units;
+}
+
+bool InspectRowGroups(const vector<ScanFile> &files, const vector<idx_t> &candidates,
+                      const std::function<vector<idx_t>(const vector<OpenFileInfo> &)> &count_row_groups,
+                      vector<idx_t> &row_groups) {
+	vector<OpenFileInfo> cut_files;
+	cut_files.reserve(candidates.size());
+	for (const idx_t idx : candidates) {
+		cut_files.push_back(files[idx].file);
+	}
+	const auto counts = count_row_groups(cut_files);
+	D_ASSERT(counts.size() == candidates.size());
+	bool any_splittable = false;
+	for (idx_t i = 0; i < candidates.size(); i++) {
+		const idx_t count = MaxValue<idx_t>(1, counts[i]);
+		row_groups[candidates[i]] = count;
+		if (count > 1) {
+			any_splittable = true;
+		}
+	}
+	return any_splittable;
+}
+
+bool HasSplittableOverflow(const BoundedLoadAssignment &assignment, double capacity) {
+	for (idx_t w = 0; w < assignment.worker_loads.size(); w++) {
+		if (assignment.worker_loads[w] > capacity + LOAD_EPSILON && assignment.worker_unit_counts[w] > 1) {
+			return true;
+		}
+	}
+	return false;
+}
+
+vector<shared_ptr<MultiFileList>>
+SplitScanFilesOrdered(const vector<ScanFile> &files, idx_t worker_count,
+                      const std::function<vector<idx_t>(const vector<OpenFileInfo> &)> &count_row_groups) {
+	// Where each file starts, and where the last one ends
+	vector<double> starts {0};
+	for (const auto &file : files) {
+		starts.push_back(starts.back() + static_cast<double>(MaxValue<uint64_t>(file.size_bytes, 1)));
+	}
+	const double share = starts.back() / static_cast<double>(worker_count);
+	// Whether the end of a share lies in the file, and so far from both ends of the file that a cut there matters
+	const auto needs_cut = [&](idx_t file) {
+		const double tolerance = MAX_UNEVENNESS * share;
+		return std::floor((starts[file] + tolerance) / share) < std::floor((starts[file + 1] - tolerance) / share);
+	};
+	vector<idx_t> cut;
+	vector<OpenFileInfo> cut_files;
+	for (idx_t i = 0; i < files.size(); i++) {
+		if (needs_cut(i)) {
+			cut.push_back(i);
+			cut_files.push_back(files[i].file);
+		}
+	}
+	// A row group, or a file that is not cut
+	vector<idx_t> unit_counts(files.size(), 1);
+	if (!cut.empty()) {
+		const auto row_group_counts = count_row_groups(cut_files);
+		for (idx_t i = 0; i < cut.size(); i++) {
+			unit_counts[cut[i]] = row_group_counts[i];
+		}
+	}
+
+	vector<vector<OpenFileInfo>> parts(worker_count);
+	for (idx_t i = 0; i < files.size(); i++) {
+		const auto unit_count = unit_counts[i];
+		const double unit_bytes =
+		    static_cast<double>(MaxValue<uint64_t>(files[i].size_bytes, 1)) / static_cast<double>(unit_count);
+		// A unit goes to the part that holds its middle.
+		const auto part_of = [&](idx_t unit) {
+			const double middle = starts[i] + (static_cast<double>(unit) + 0.5) * unit_bytes;
+			return MinValue<idx_t>(static_cast<idx_t>(middle / share), worker_count - 1);
+		};
+		for (idx_t begin = 0; begin < unit_count;) {
+			const idx_t part = part_of(begin);
+			idx_t end = begin + 1;
+			while (end < unit_count && part_of(end) == part) {
+				end++;
+			}
+			parts[part].push_back(files[i].file);
+			if (end - begin < unit_count) {
+				parts[part].back().row_groups = RowGroupRange {begin, end};
+			}
+			begin = end;
+		}
+	}
+
+	vector<shared_ptr<MultiFileList>> lists;
+	lists.reserve(worker_count);
+	for (auto &part : parts) {
+		lists.push_back(make_shared_ptr<SimpleMultiFileList>(std::move(part)));
+	}
+	return lists;
+}
+
+vector<shared_ptr<MultiFileList>>
+SplitScanFilesUnordered(const vector<ScanFile> &files, const vector<string> &workers,
+                        const std::function<vector<idx_t>(const vector<OpenFileInfo> &)> &count_row_groups) {
+	const idx_t worker_count = workers.size();
+	vector<double> file_bytes;
+	file_bytes.reserve(files.size());
+	double total_bytes = 0.0;
+	for (const auto &file : files) {
+		const double bytes = static_cast<double>(MaxValue<uint64_t>(file.size_bytes, 1));
+		file_bytes.push_back(bytes);
+		total_bytes += bytes;
+	}
+	const double share = total_bytes / static_cast<double>(worker_count);
+	const double capacity = share * (1.0 + MAX_BOUNDED_LOAD_SKEW);
+	const auto worker_hashes = HashWorkers(workers);
+
+	// Pass 1: whole-file bounded-load Rendezvous assignment (zero file opens in the common case).
+	vector<idx_t> row_groups(files.size(), 1);
+	auto units = BuildScanUnits(files, file_bytes, row_groups, share);
+	auto assignment = AssignBoundedLoad(units, files.size(), workers, worker_hashes, capacity);
+
+	// Pass 2: slice row groups only for files needed to resolve capacity overflow.
+	if (assignment.overflowed) {
+		vector<idx_t> candidates;
+		vector<bool> inspected(files.size(), false);
+		for (idx_t i = 0; i < files.size(); i++) {
+			if (file_bytes[i] > capacity + LOAD_EPSILON || assignment.overflowed_files[i]) {
+				candidates.push_back(i);
+				inspected[i] = true;
+			}
+		}
+		if (InspectRowGroups(files, candidates, count_row_groups, row_groups)) {
+			units = BuildScanUnits(files, file_bytes, row_groups, share);
+			assignment = AssignBoundedLoad(units, files.size(), workers, worker_hashes, capacity);
+		}
+		if (HasSplittableOverflow(assignment, capacity)) {
+			vector<idx_t> more_candidates;
+			for (idx_t i = 0; i < files.size(); i++) {
+				if (!inspected[i] && file_bytes[i] > share * MAX_BOUNDED_LOAD_SKEW) {
+					more_candidates.push_back(i);
+				}
+			}
+			if (!more_candidates.empty() && InspectRowGroups(files, more_candidates, count_row_groups, row_groups)) {
+				units = BuildScanUnits(files, file_bytes, row_groups, share);
+				assignment = AssignBoundedLoad(units, files.size(), workers, worker_hashes, capacity);
+			}
+		}
+	}
+
+	// Post-pass: group by Worker, restore input file order, and coalesce adjacent row-group slices.
+	vector<vector<ScanUnit>> worker_units(worker_count);
+	for (idx_t u = 0; u < units.size(); u++) {
+		worker_units[assignment.unit_worker[u]].push_back(units[u]);
+	}
+
+	vector<shared_ptr<MultiFileList>> lists;
+	lists.reserve(worker_count);
+	for (idx_t w = 0; w < worker_count; w++) {
+		auto &assigned = worker_units[w];
+		std::sort(assigned.begin(), assigned.end(), [](const ScanUnit &a, const ScanUnit &b) {
+			if (a.orig_file_idx != b.orig_file_idx) {
+				return a.orig_file_idx < b.orig_file_idx;
+			}
+			return a.rg_start < b.rg_start;
+		});
+		vector<OpenFileInfo> part;
+		part.reserve(assigned.size());
+		for (idx_t i = 0; i < assigned.size();) {
+			const idx_t file_idx = assigned[i].orig_file_idx;
+			const idx_t start = assigned[i].rg_start;
+			idx_t end = assigned[i].rg_end;
+			i++;
+			if (end > 0) {
+				while (i < assigned.size() && assigned[i].orig_file_idx == file_idx && assigned[i].rg_start == end) {
+					end = assigned[i].rg_end;
+					i++;
+				}
+			}
+			part.push_back(files[file_idx].file);
+			if (end > 0 && !(start == 0 && end == row_groups[file_idx])) {
+				part.back().row_groups = RowGroupRange {start, end};
+			} else {
+				part.back().row_groups.reset();
+			}
+		}
+		lists.push_back(make_shared_ptr<SimpleMultiFileList>(std::move(part)));
+	}
+	return lists;
+}
 
 bool IsLocalPath(const string &path) {
 	return !FileSystem::IsRemoteFile(path) && Path::FromString(path).IsLocal();
@@ -216,75 +553,32 @@ vector<idx_t> CountRowGroups(ClientContext &context, const PhysicalTableScan &sc
 }
 
 vector<shared_ptr<MultiFileList>>
-SplitScanFiles(vector<ScanFile> files, uint32_t worker_count, bool ordered,
+SplitScanFiles(const vector<ScanFile> &files, const vector<string> &workers, bool ordered,
                const std::function<vector<idx_t>(const vector<OpenFileInfo> &)> &count_row_groups) {
-	if (!ordered) {
-		// Neighbors in this list are `worker_count` files apart, and then it is split like any other.
-		vector<ScanFile> in_turns;
-		for (idx_t first = 0; first < worker_count; first++) {
-			for (idx_t i = first; i < files.size(); i += worker_count) {
-				in_turns.push_back(std::move(files[i]));
-			}
+	const idx_t worker_count = workers.size();
+	if (worker_count == 0) {
+		return {};
+	}
+	if (files.empty()) {
+		vector<shared_ptr<MultiFileList>> empty_lists;
+		empty_lists.reserve(worker_count);
+		for (idx_t w = 0; w < worker_count; w++) {
+			empty_lists.push_back(make_shared_ptr<SimpleMultiFileList>(vector<OpenFileInfo> {}));
 		}
-		files = std::move(in_turns);
+		return empty_lists;
 	}
-	// Where each file starts, and where the last one ends
-	vector<double> starts {0};
-	for (const auto &file : files) {
-		starts.push_back(starts.back() + static_cast<double>(file.size_bytes));
-	}
-	const double share = starts.back() / worker_count;
-	// Whether the end of a share lies in the file, and so far from both ends of the file that a cut there matters
-	const auto needs_cut = [&](idx_t file) {
-		const double tolerance = MAX_UNEVENNESS * share;
-		return std::floor((starts[file] + tolerance) / share) < std::floor((starts[file + 1] - tolerance) / share);
-	};
-	vector<idx_t> cut;
-	vector<OpenFileInfo> cut_files;
-	for (idx_t i = 0; i < files.size(); i++) {
-		if (needs_cut(i)) {
-			cut.push_back(i);
-			cut_files.push_back(files[i].file);
+	if (worker_count == 1) {
+		vector<OpenFileInfo> all;
+		all.reserve(files.size());
+		for (const auto &file : files) {
+			all.push_back(file.file);
 		}
+		return {make_shared_ptr<SimpleMultiFileList>(std::move(all))};
 	}
-	// A row group, or a file that is not cut
-	vector<idx_t> unit_counts(files.size(), 1);
-	if (!cut.empty()) {
-		const auto row_group_counts = count_row_groups(cut_files);
-		for (idx_t i = 0; i < cut.size(); i++) {
-			unit_counts[cut[i]] = row_group_counts[i];
-		}
+	if (ordered) {
+		return SplitScanFilesOrdered(files, worker_count, count_row_groups);
 	}
-
-	vector<vector<OpenFileInfo>> parts(worker_count);
-	for (idx_t i = 0; i < files.size(); i++) {
-		const auto unit_count = unit_counts[i];
-		const double unit_bytes = static_cast<double>(files[i].size_bytes) / static_cast<double>(unit_count);
-		// A unit goes to the part that holds its middle.
-		const auto part_of = [&](idx_t unit) {
-			const double middle = starts[i] + (static_cast<double>(unit) + 0.5) * unit_bytes;
-			return MinValue<idx_t>(static_cast<idx_t>(middle / share), worker_count - 1);
-		};
-		for (idx_t begin = 0; begin < unit_count;) {
-			const idx_t part = part_of(begin);
-			idx_t end = begin + 1;
-			while (end < unit_count && part_of(end) == part) {
-				end++;
-			}
-			parts[part].push_back(files[i].file);
-			if (end - begin < unit_count) {
-				parts[part].back().row_groups = RowGroupRange {begin, end};
-			}
-			begin = end;
-		}
-	}
-
-	vector<shared_ptr<MultiFileList>> lists;
-	lists.reserve(worker_count);
-	for (auto &part : parts) {
-		lists.push_back(make_shared_ptr<SimpleMultiFileList>(std::move(part)));
-	}
-	return lists;
+	return SplitScanFilesUnordered(files, workers, count_row_groups);
 }
 
 vector<HivePartitionColumn> FindHivePartitionColumns(ClientContext &context, const PhysicalTableScan &scan,

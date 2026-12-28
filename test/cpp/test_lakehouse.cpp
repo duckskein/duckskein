@@ -4962,13 +4962,15 @@ TEST_CASE("SnapshotScan codec validates default_expression, column_ids, types, n
 			FrozenSnapshotScan frozen;
 			string obstacle;
 			REQUIRE(TryFreezeSnapshotScan(*con.context, scan, frozen, obstacle));
-			auto split = SplitScanFiles(frozen.files, 3, /*ordered=*/true, [&](const vector<OpenFileInfo> &cut) {
-				vector<idx_t> counts;
-				for (const auto &file : cut) {
-					counts.push_back(CountSnapshotFileRowGroups(*con.context, frozen, file));
-				}
-				return counts;
-			});
+			const vector<string> split_workers {"w0", "w1", "w2"};
+			auto split =
+			    SplitScanFiles(frozen.files, split_workers, /*ordered=*/true, [&](const vector<OpenFileInfo> &cut) {
+				    vector<idx_t> counts;
+				    for (const auto &file : cut) {
+					    counts.push_back(CountSnapshotFileRowGroups(*con.context, frozen, file));
+				    }
+				    return counts;
+			    });
 			REQUIRE(split.size() == 3);
 			idx_t total_sliced_deletes = 0;
 			for (idx_t w = 0; w < 3; w++) {
@@ -5043,6 +5045,141 @@ TEST_CASE("SnapshotScan codec validates default_expression, column_ids, types, n
 		Run(con, "SET duckskein_execution = 'on'");
 		REQUIRE(GetText(con, "SELECT count(*) FROM lake_huge_del()") == "55");
 	}
+}
+
+TEST_CASE("Lakehouse snapshot scans work with unordered Rendezvous disjoint row-group slices (DSK-SOURCE-018, "
+          "DSK-SOURCE-019, DSK-SOURCE-006)",
+          "[lakehouse]") {
+	TestCluster cluster(3, 2);
+	TestDirectory dir;
+	auto &con = cluster.Coordinator();
+
+	// 16 row groups (32,768 rows at 2,048 rows/RG) with a distinct positional delete in every row group and a
+	// per-file constant column. Unordered Rendezvous assignment slices this file into non-adjacent ranges per Worker.
+	const auto mrg_pq = dir.Path("lake_16rg_del.parquet");
+	Run(con, "COPY (SELECT range::BIGINT AS id, (range % 13)::INTEGER AS grp FROM range(0, 32768)) TO '" + mrg_pq +
+	             "' (FORMAT parquet, ROW_GROUP_SIZE 2048)");
+	auto spec = make_shared_ptr<LakehouseTableSpec>();
+	spec->files = {OpenFileInfo(mrg_pq)};
+	spec->mapping = MultiFileColumnMappingMode::BY_NAME;
+	spec->schema = {MultiFileColumnDefinition("id", LogicalType::BIGINT),
+	                MultiFileColumnDefinition("grp", LogicalType::INTEGER),
+	                MultiFileColumnDefinition("part_tag", LogicalType::VARCHAR)};
+	spec->constant_columns[0] = {{2, Value("p_alpha")}};
+	for (idx_t rg = 0; rg < 16; rg++) {
+		spec->positional_deletes[0].push_back(rg * 2048 + 7 + rg);
+	}
+	RegisterLakehouseTable(cluster.Instance(0), "lake_16rg_del", spec);
+
+	// End-to-end distributed execution (unordered aggregates, constant-column filters, and ordered TopN).
+	cluster.Compare("SELECT count(*), sum(id), max(part_tag) FROM lake_16rg_del()");
+	cluster.Compare("SELECT grp, count(*), sum(id) FROM lake_16rg_del() GROUP BY grp");
+	cluster.Compare("SELECT count(*), sum(id) FROM lake_16rg_del() WHERE part_tag = 'p_alpha'");
+	cluster.Compare("SELECT count(*), sum(id) FROM lake_16rg_del() WHERE part_tag = 'p_missing'");
+	cluster.Compare("SELECT id, part_tag FROM lake_16rg_del() ORDER BY id LIMIT 25", /*ordered=*/true);
+
+	// Direct verification of disjoint row-group slices on one Worker, per-slice delete filtering, and wire validation.
+	con.context->RunFunctionInTransaction([&]() {
+		Parser parser(*con.context);
+		parser.ParseQuery("SELECT id, part_tag FROM lake_16rg_del()");
+		Planner planner(*con.context);
+		planner.CreatePlan(std::move(parser.statements[0]));
+		auto phys = PhysicalPlanGenerator(*con.context).Plan(std::move(planner.plan));
+		auto &scan = phys->Root().Cast<PhysicalTableScan>();
+		FrozenSnapshotScan frozen;
+		string obstacle;
+		REQUIRE(TryFreezeSnapshotScan(*con.context, scan, frozen, obstacle));
+
+		const vector<string> split_workers {"127.0.0.1:41001", "127.0.0.1:41002", "127.0.0.1:41003"};
+		auto split =
+		    SplitScanFiles(frozen.files, split_workers, /*ordered=*/false, [&](const vector<OpenFileInfo> &cut) {
+			    vector<idx_t> counts;
+			    for (const auto &file : cut) {
+				    counts.push_back(CountSnapshotFileRowGroups(*con.context, frozen, file));
+			    }
+			    return counts;
+		    });
+		REQUIRE(split.size() == 3);
+		bool saw_multi_slice_worker = false;
+		idx_t total_sliced_deletes = 0;
+		for (idx_t w = 0; w < 3; w++) {
+			const auto part_files = split[w]->GetAllFiles();
+			REQUIRE_FALSE(part_files.empty());
+			if (part_files.size() > 1) {
+				saw_multi_slice_worker = true;
+			}
+			scan.function = frozen.function;
+			scan.bind_data = MakeSnapshotBindData(frozen, split[w]);
+			const auto encoded = EncodePlan(*con.context, scan);
+			PhysicalPlan restored(Allocator::Get(*con.context));
+			auto &rscan = DecodePlan(*con.context, encoded, restored).Cast<PhysicalTableScan>();
+			auto &rbd = rscan.bind_data->Cast<MultiFileBindData>();
+			MultiFileGlobalState gstate(*rbd.file_list);
+			gstate.file_list.InitializeScan(gstate.file_list_scan);
+			gstate.column_indexes = rscan.column_ids;
+			gstate.op = &rscan;
+			gstate.global_state = rbd.interface->InitializeGlobalState(*con.context, rbd, gstate);
+			const auto &gcols = rbd.reader_bind.schema.empty() ? rbd.columns : rbd.reader_bind.schema;
+
+			for (idx_t s = 0; s < part_files.size(); s++) {
+				REQUIRE(part_files[s].row_groups.has_value());
+				const auto rg = *part_files[s].row_groups;
+				REQUIRE(rg.start < rg.end);
+				REQUIRE(rg.end < frozen.entries[0].row_group_offsets.size());
+				const idx_t start_row = frozen.entries[0].row_group_offsets[rg.start];
+				const idx_t end_row = frozen.entries[0].row_group_offsets[rg.end];
+				idx_t expected_slice_deletes = 0;
+				for (const auto d : spec->positional_deletes[0]) {
+					if (d >= start_row && d < end_row) {
+						expected_slice_deletes++;
+					}
+				}
+				REQUIRE(expected_slice_deletes == rg.end - rg.start);
+
+				MultiFileReaderData rdata(part_files[s]);
+				rdata.reader =
+				    rbd.multi_file_reader->CreateReader(*con.context, *gstate.global_state, part_files[s], s, rbd);
+				rdata.reader->file_list_idx = s;
+				REQUIRE(rbd.multi_file_reader->InitializeReader(rdata, rbd, gcols, rscan.column_ids, nullptr,
+				                                                *con.context,
+				                                                gstate) == ReaderInitializeType::INITIALIZED);
+				REQUIRE(rdata.reader->deletion_filter != nullptr);
+				SelectionVector sel(STANDARD_VECTOR_SIZE);
+				idx_t slice_deletes = 0;
+				for (idx_t row = 0; row < 32768; row += STANDARD_VECTOR_SIZE) {
+					const idx_t batch = MinValue<idx_t>(STANDARD_VECTOR_SIZE, 32768 - row);
+					const idx_t kept = rdata.reader->deletion_filter->Filter(NumericCast<row_t>(row), batch, sel);
+					slice_deletes += (batch - kept);
+				}
+				REQUIRE(slice_deletes == expected_slice_deletes);
+				total_sliced_deletes += slice_deletes;
+			}
+		}
+		REQUIRE(saw_multi_slice_worker);
+		REQUIRE(total_sliced_deletes == 16);
+
+		// Wire validation must still reject empty, overlapping, or mixed full-file + row-group ranges for a path.
+		const auto expect_wire_throws = [&](const vector<optional<RowGroupRange>> &ranges) {
+			vector<OpenFileInfo> bad_files;
+			for (const auto &r : ranges) {
+				OpenFileInfo fi = frozen.entries[0].file;
+				fi.row_groups = r;
+				bad_files.push_back(std::move(fi));
+			}
+			auto bad_list = make_shared_ptr<SimpleMultiFileList>(std::move(bad_files));
+			scan.function = frozen.function;
+			scan.bind_data = MakeSnapshotBindData(frozen, bad_list);
+			const auto encoded = EncodePlan(*con.context, scan);
+			PhysicalPlan restored(Allocator::Get(*con.context));
+			REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+		};
+		expect_wire_throws({RowGroupRange {2, 2}});
+		expect_wire_throws({optional<RowGroupRange>(), RowGroupRange {0, 2}});
+		expect_wire_throws({RowGroupRange {0, 2}, optional<RowGroupRange>()});
+		expect_wire_throws({RowGroupRange {1, 3}, RowGroupRange {1, 3}});
+		expect_wire_throws({RowGroupRange {0, 3}, RowGroupRange {2, 5}});
+		expect_wire_throws({RowGroupRange {2, 5}, RowGroupRange {0, 3}});
+	});
 }
 
 TEST_CASE("SnapshotScan registers lazily when parquet is loaded after duckskein (DSK-SOURCE-018)", "[lakehouse]") {
@@ -5506,7 +5643,15 @@ TEST_CASE("Remote COPY secret scoping, path traversal containment, and lifecycle
 			REQUIRE(got_ready);
 			stream->WriteFrame(static_cast<uint16_t>(MessageType::RUN_QUERY), nullptr, 0, Link::DEFAULT_TIMEOUT_MS);
 			idx_t rows_bytes = 0;
+			auto next_heartbeat = std::chrono::steady_clock::now() + std::chrono::seconds(1);
 			while (stream->ReadFrame(alloc, frame, Link::DEFAULT_TIMEOUT_MS)) {
+				const auto now = std::chrono::steady_clock::now();
+				if (now >= next_heartbeat) {
+					// Keep the Worker's Link alive like a real Coordinator while 2060 partition files are written.
+					stream->WriteFrame(static_cast<uint16_t>(MessageType::HEARTBEAT), nullptr, 0,
+					                   Link::DEFAULT_TIMEOUT_MS);
+					next_heartbeat = now + std::chrono::seconds(1);
+				}
 				const auto mtype = static_cast<MessageType>(frame.type);
 				if (mtype == MessageType::EXCHANGE_ROWS) {
 					rows_bytes += frame.payload.GetSize();
@@ -6410,7 +6555,15 @@ TEST_CASE("SnapshotScan wire types, column indexes, filters, defaults, paths, an
 			stream->WriteFrame(static_cast<uint16_t>(MessageType::RUN_QUERY), nullptr, 0, Link::DEFAULT_TIMEOUT_MS);
 			bool got_stage0_end = false;
 			idx_t stage1_rows_bytes = 0;
+			auto next_heartbeat = std::chrono::steady_clock::now() + std::chrono::seconds(1);
 			while (stream->ReadFrame(alloc, frame, Link::DEFAULT_TIMEOUT_MS)) {
+				const auto now = std::chrono::steady_clock::now();
+				if (now >= next_heartbeat) {
+					// Keep the Worker's Link alive like a real Coordinator while 2060 partition files are written.
+					stream->WriteFrame(static_cast<uint16_t>(MessageType::HEARTBEAT), nullptr, 0,
+					                   Link::DEFAULT_TIMEOUT_MS);
+					next_heartbeat = now + std::chrono::seconds(1);
+				}
 				const auto mtype = static_cast<MessageType>(frame.type);
 				if (mtype == MessageType::EXCHANGE_END && frame.payload.GetSize() >= sizeof(uint32_t)) {
 					uint32_t ex_id = 0;
@@ -7135,9 +7288,11 @@ TEST_CASE("SnapshotScan column-index schema checks, constant values, default cat
 		Connection worker_con(worker_db);
 		const auto endpoint = GetText(worker_con, "CALL duckskein_start_worker('127.0.0.1:0')");
 
-		// Register a deterministic latch scalar function (plain function pointer so EncodePlan can restore it) on the
-		// worker to signal when Stage 1 finishes reading Stage 0's local BROADCAST consumer (which only closes inside
-		// ExchangeOutput::Finish() AFTER EXCHANGE_END has been enqueued on the Coordinator Link).
+		// Register two deterministic latch scalar functions (plain function pointers so EncodePlan can restore them):
+		//  1. `test_gate_flood_row` lets Stage 0 emit its first small chunk so Stage 1 opens its COPY file and flushes
+		//     FILE_CREATED cleanly, then blocks until the Coordinator stops reading and releases the ~33 MiB flood.
+		//  2. `test_signal_copy_end` signals once Stage 2 finishes reading Stage 1's local BROADCAST consumer (which
+		//     only closes inside ExchangeOutput::Finish() AFTER EXCHANGE_END has been enqueued behind the flood).
 		struct CopyEndLatch {
 			static std::mutex &Lock() {
 				static std::mutex m;
@@ -7146,6 +7301,10 @@ TEST_CASE("SnapshotScan column-index schema checks, constant values, default cat
 			static std::promise<void> *&Target() {
 				static std::promise<void> *p = nullptr;
 				return p;
+			}
+			static std::shared_future<void> *&FloodGate() {
+				static std::shared_future<void> *f = nullptr;
+				return f;
 			}
 			static void Signal(DataChunk &args, ExpressionState &, Vector &result) {
 				{
@@ -7157,32 +7316,73 @@ TEST_CASE("SnapshotScan column-index schema checks, constant values, default cat
 				}
 				result.Reference(args.data[0]);
 			}
+			static void GateFlood(DataChunk &args, ExpressionState &, Vector &result) {
+				const auto count = args.size();
+				if (count == 0) {
+					return;
+				}
+				const auto ids = args.data[0].Values<int64_t>();
+				const bool is_flood = ids[0].GetValue() >= 2048;
+				if (is_flood) {
+					std::shared_future<void> gate;
+					{
+						std::lock_guard<std::mutex> guard(Lock());
+						if (auto *f = FloodGate()) {
+							gate = *f;
+						}
+					}
+					if (gate.valid()) {
+						gate.wait();
+					}
+				}
+				const string prefix(4096, 'x');
+				UnaryExecutor::Execute<int64_t, string_t>(args.data[0], result, count, [&](int64_t id) {
+					return StringVector::AddString(result,
+					                               is_flood ? (prefix + "_" + std::to_string(id)) : string("ok"));
+				});
+			}
 		};
 		std::promise<void> done_promise;
 		auto done_future = done_promise.get_future();
+		std::promise<void> flood_go_promise;
+		auto flood_go_future = flood_go_promise.get_future().share();
 		struct LatchScope {
-			explicit LatchScope(std::promise<void> *p) {
+			LatchScope(std::promise<void> *p, std::promise<void> *flood_p, std::shared_future<void> *f)
+			    : flood_promise(flood_p) {
 				std::lock_guard<std::mutex> guard(CopyEndLatch::Lock());
 				CopyEndLatch::Target() = p;
+				CopyEndLatch::FloodGate() = f;
 			}
 			~LatchScope() {
-				std::lock_guard<std::mutex> guard(CopyEndLatch::Lock());
-				CopyEndLatch::Target() = nullptr;
+				{
+					std::lock_guard<std::mutex> guard(CopyEndLatch::Lock());
+					CopyEndLatch::Target() = nullptr;
+					CopyEndLatch::FloodGate() = nullptr;
+				}
+				try {
+					flood_promise->set_value();
+				} catch (const std::future_error &) {
+				}
 			}
-		} latch_scope(&done_promise);
+			std::promise<void> *flood_promise;
+		} latch_scope(&done_promise, &flood_go_promise, &flood_go_future);
 		{
 			CreateScalarFunctionInfo signal_info(ScalarFunction("test_signal_copy_end", {LogicalType::BIGINT},
 			                                                    LogicalType::BIGINT, CopyEndLatch::Signal));
 			worker_con.context->RegisterFunction(signal_info);
+			CreateScalarFunctionInfo gate_info(ScalarFunction("test_gate_flood_row", {LogicalType::BIGINT},
+			                                                  LogicalType::VARCHAR, CopyEndLatch::GateFlood));
+			worker_con.context->RegisterFunction(gate_info);
 		}
+		Run(worker_con, "SET threads = 1");
 
 		// Saturate the Coordinator TCP link deterministically across both macOS and Linux (where loopback autotunes
 		// up to ~10 MiB):
 		//  1. Connect with a small SO_RCVBUF locked before connect() (disabling Linux receive-buffer autotuning).
-		//  2. Stage 0 broadcasts ~33 MiB of distinct flat strings to {Coordinator(1), Worker(0)}, stalling Link::Write
-		//     and queueing megabytes in Link::outbox before finishing local consumer Worker(0).
-		//  3. Stage 1 aggregates Stage 0 (so COPY only runs after all ~33 MiB are already queued ahead of it in
-		//     Link::outbox), writes a single Parquet file, and enqueues EXCHANGE_END behind the backlog.
+		//  2. Stage 0 emits its first small chunk so Stage 1 opens its single COPY file and flushes FILE_CREATED.
+		//  3. Once the Coordinator reads FILE_CREATED, it stops reading and releases Stage 0's ~33 MiB flood to
+		//     {Coordinator(1), Worker(0)}, stalling Link::Write and queueing megabytes in Link::outbox ahead of
+		//     Stage 1's EXCHANGE_END.
 		//  4. Stage 2 signals done_promise after Stage 1's ExchangeOutput::Finish() closes the local consumer, and the
 		//     Coordinator closes the socket abruptly without sending STOP_QUERY while EXCHANGE_END is still unsent.
 		struct ScopedFd {
@@ -7303,7 +7503,9 @@ TEST_CASE("SnapshotScan column-index schema checks, constant values, default cat
 
 		const auto flood_ids_pq = dir.Path("broken_link_flood_ids.parquet");
 		Run(worker_con,
-		    "COPY (SELECT range::BIGINT AS id FROM range(8192)) TO '" + flood_ids_pq + "' (FORMAT parquet)");
+		    "COPY (SELECT range::BIGINT AS id FROM range(10240)) TO '" + flood_ids_pq + "' (FORMAT parquet)");
+		const auto pad_schema_pq = dir.Path("broken_link_pad_schema.parquet");
+		Run(worker_con, "COPY (SELECT 'a'::VARCHAR AS pad) TO '" + pad_schema_pq + "' (FORMAT parquet)");
 
 		const auto target_broken = dir.Path("broken_link_copy");
 		std::filesystem::create_directories(target_broken);
@@ -7334,9 +7536,9 @@ TEST_CASE("SnapshotScan column-index schema checks, constant values, default cat
 			};
 			{
 				Parser parser(*worker_con.context);
-				// Distinct non-constant strings so Vector::Serialize emits flat ~8.4 MiB chunks (~33.6 MiB total).
-				parser.ParseQuery("SELECT repeat('x', 4096) || '_' || id::VARCHAR AS pad FROM read_parquet('" +
-				                  flood_ids_pq + "')");
+				// First chunk (0..2047) emits tiny rows so Stage 1 opens its COPY file and flushes FILE_CREATED;
+				// remaining 8192 rows emit distinct 4096-byte strings (~33.6 MiB) once the flood gate opens.
+				parser.ParseQuery("SELECT test_gate_flood_row(id) AS pad FROM read_parquet('" + flood_ids_pq + "')");
 				Planner planner(*worker_con.context);
 				planner.CreatePlan(std::move(parser.statements[0]));
 				auto phys = PhysicalPlanGenerator(*worker_con.context).Plan(std::move(planner.plan));
@@ -7350,12 +7552,13 @@ TEST_CASE("SnapshotScan column-index schema checks, constant values, default cat
 			ex0.types = flood_types;
 			{
 				Parser parser(*worker_con.context);
-				parser.ParseQuery("COPY (SELECT count(*)::BIGINT AS id FROM range(1)) TO '" + target_broken +
+				parser.ParseQuery("COPY (SELECT length(pad)::BIGINT AS id FROM read_parquet('" + pad_schema_pq +
+				                  "')) TO '" + target_broken +
 				                  "' (FORMAT parquet, PER_THREAD_OUTPUT, RETURN_STATS, OVERWRITE_OR_IGNORE)");
 				Planner planner(*worker_con.context);
 				planner.CreatePlan(std::move(parser.statements[0]));
 				auto phys = PhysicalPlanGenerator(*worker_con.context).Plan(std::move(planner.plan));
-				replace_single_scan(phys->Root(), CreateExchangeSource(*phys, ex0, 1));
+				replace_single_scan(phys->Root(), CreateExchangeSource(*phys, ex0, 10240));
 				copy_types = phys->Root().types;
 				copy_plan = EncodePlan(*worker_con.context, phys->Root());
 			}
@@ -7411,9 +7614,18 @@ TEST_CASE("SnapshotScan column-index schema checks, constant values, default cat
 				}
 			}
 			client.WriteFrame(MessageType::RUN_QUERY, nullptr, 0);
-			// Do not read any frames from the socket so the tiny SO_RCVBUF fills immediately and Stage 0's ~33 MiB
-			// backlog traps Stage 1's EXCHANGE_END in Link::outbox; wait deterministically until Stage 1's
-			// ExchangeOutput::Finish() has completed and unblocked Stage 2.
+			// Read until Stage 1 flushes FILE_CREATED (creating its single Parquet file), then stop reading and open
+			// the flood gate so Stage 0's ~33 MiB backlog fills the tiny SO_RCVBUF and traps Stage 1's EXCHANGE_END in
+			// Link::outbox until Stage 1's ExchangeOutput::Finish() unblocks Stage 2.
+			bool got_file_created = false;
+			while (!got_file_created) {
+				const auto mtype = client.ReadFrameType();
+				REQUIRE(mtype != MessageType::QUERY_FAILED);
+				if (mtype == MessageType::FILE_CREATED) {
+					got_file_created = true;
+				}
+			}
+			flood_go_promise.set_value();
 			REQUIRE(done_future.wait_for(std::chrono::milliseconds(Link::DEFAULT_TIMEOUT_MS)) ==
 			        std::future_status::ready);
 			done_future.get();
@@ -12002,6 +12214,7 @@ TEST_CASE("DecodePlan validates table filter functions across PhysicalFilter and
 				auto [left, right] = make_two_scans(phys);
 				auto &nlj =
 				    phys->Make<PhysicalNestedLoopJoin>(left->types, JoinType::INNER, 10).Cast<PhysicalNestedLoopJoin>();
+				nlj.track_unknown = false;
 				nlj.children.push_back(*left);
 				nlj.children.push_back(*right);
 				nlj.conditions.emplace_back(make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0),

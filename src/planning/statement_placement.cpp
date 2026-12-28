@@ -178,7 +178,8 @@ public:
 			                   exchange.kind != ExchangeKind::MATERIALIZED && !exchange.consumers.empty() &&
 			                   !has_coordinator(exchange.consumers) && !has_coordinator(exchange.producers);
 		}
-		plan->filters = PlanRuntimeFilters(*plan, fragmenter.StageRoots(), *root);
+		plan->filters = PlanRuntimeFilters(*plan, fragmenter.StageRoots(), *root,
+		                                   placement.settings.runtime_filter_max_wait_ms > 0);
 		fragmenter.KeepChanges();
 		fragmenter.SetPlan(plan);
 		if (placement.only_explain) {

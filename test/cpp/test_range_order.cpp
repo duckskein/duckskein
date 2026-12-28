@@ -303,12 +303,12 @@ TEST_CASE(
 
 		// Prepared EXPLAIN (SQL) skips PlaceStatement so DuckDB renders SQL output instead of a physical plan.
 		auto p_sql = conn.Prepare("EXPLAIN (SQL) SELECT i FROM fact WHERE i >= $1");
-		INFO(p_sql->GetError());
+		INFO((p_sql->HasError() ? p_sql->GetError() : string()));
 		REQUIRE_FALSE(p_sql->HasError());
 		{
 			Run(conn, "SET duckskein_execution = 'off'");
 			auto expected_res = p_sql->Execute(100);
-			INFO(expected_res->GetError());
+			INFO((expected_res->HasError() ? expected_res->GetError() : string()));
 			REQUIRE_FALSE(expected_res->HasError());
 			const auto expected = Rows(*expected_res);
 			REQUIRE(expected.size() == 1);
@@ -316,7 +316,7 @@ TEST_CASE(
 
 			Run(conn, "SET duckskein_execution = 'force'");
 			auto actual_res = p_sql->Execute(100);
-			INFO(actual_res->GetError());
+			INFO((actual_res->HasError() ? actual_res->GetError() : string()));
 			REQUIRE_FALSE(actual_res->HasError());
 			const auto actual = Rows(*actual_res);
 			REQUIRE(actual == expected);
@@ -625,12 +625,12 @@ TEST_CASE(
 
 			auto p_join_sql = conn.Prepare("EXPLAIN (SQL) SELECT sum(x + y + z + w) FROM ja JOIN jd USING (m) "
 			                               "JOIN jb USING (k) JOIN jc USING (k) HAVING sum(x + y + z + w) >= $1");
-			INFO(p_join_sql->GetError());
+			INFO((p_join_sql->HasError() ? p_join_sql->GetError() : string()));
 			REQUIRE_FALSE(p_join_sql->HasError());
 
 			Run(conn, "SET duckskein_execution = 'off'");
 			auto expected_res = p_join_sql->Execute(10);
-			INFO(expected_res->GetError());
+			INFO((expected_res->HasError() ? expected_res->GetError() : string()));
 			REQUIRE_FALSE(expected_res->HasError());
 			const auto expected = Rows(*expected_res);
 			REQUIRE(expected.size() == 1);
@@ -638,7 +638,7 @@ TEST_CASE(
 
 			Run(conn, "SET duckskein_execution = 'force'");
 			auto actual_res = p_join_sql->Execute(10);
-			INFO(actual_res->GetError());
+			INFO((actual_res->HasError() ? actual_res->GetError() : string()));
 			REQUIRE_FALSE(actual_res->HasError());
 			const auto actual = Rows(*actual_res);
 			REQUIRE(actual == expected);
@@ -655,12 +655,12 @@ TEST_CASE(
 		Run(fresh_conn, "COPY (SELECT range AS i FROM range(200)) TO '" + file_path + "'");
 
 		auto p_sql = fresh_conn.Prepare("EXPLAIN (SQL) SELECT i FROM '" + file_path + "' WHERE i >= $1");
-		INFO(p_sql->GetError());
+		INFO((p_sql->HasError() ? p_sql->GetError() : string()));
 		REQUIRE_FALSE(p_sql->HasError());
 
 		Run(fresh_conn, "SET duckskein_execution = 'off'");
 		auto expected_res = p_sql->Execute(100);
-		INFO(expected_res->GetError());
+		INFO((expected_res->HasError() ? expected_res->GetError() : string()));
 		REQUIRE_FALSE(expected_res->HasError());
 		const auto expected = Rows(*expected_res);
 		REQUIRE(expected.size() == 1);
@@ -668,7 +668,7 @@ TEST_CASE(
 
 		Run(fresh_conn, "SET duckskein_execution = 'force'");
 		auto actual_res = p_sql->Execute(100);
-		INFO(actual_res->GetError());
+		INFO((actual_res->HasError() ? actual_res->GetError() : string()));
 		REQUIRE_FALSE(actual_res->HasError());
 		const auto actual = Rows(*actual_res);
 		REQUIRE(actual == expected);
@@ -2309,6 +2309,7 @@ TEST_CASE("Coordinator rejects unexpected or duplicate range and window messages
 		std::mutex mem_handler_lock;
 		std::function<void(TcpStream &, const StartQueryMessage &)> mem_on_run;
 		std::atomic<bool> mem_stop {false};
+		string lower_mem_error;
 
 		auto mem_fut = std::async(std::launch::async, [&]() {
 			vector<unique_ptr<TcpStream>> kept_joins;
@@ -2445,7 +2446,11 @@ TEST_CASE("Coordinator rejects unexpected or duplicate range and window messages
 				}
 				// Lower Coordinator memory_limit below accumulated_bytes (~25 MiB > 16 MiB) and send final frame.
 				Connection lower_conn(mem_cluster.Instance(0));
-				Run(lower_conn, "SET memory_limit = '16MB'");
+				auto lower_res = lower_conn.Query("SET memory_limit = '16MB'");
+				if (lower_res->HasError()) {
+					std::lock_guard<std::mutex> guard(mem_handler_lock);
+					lower_mem_error = lower_res->GetError();
+				}
 				WindowHaloInfoData final_frame;
 				final_frame.row_count = 5500;
 				final_frame.tail_chunks = {row_wide_chunk};
@@ -2462,5 +2467,11 @@ TEST_CASE("Coordinator rejects unexpected or duplicate range and window messages
 			};
 		}
 		REQUIRE_THAT(mem_cluster.FailDistributed(info_sql), Contains("accumulated window halo info exceeds limit"));
+		mem_stop = true;
+		mem_fake_worker.Stop();
+		if (mem_fut.valid()) {
+			mem_fut.get();
+		}
+		REQUIRE(lower_mem_error.empty());
 	}
 }
