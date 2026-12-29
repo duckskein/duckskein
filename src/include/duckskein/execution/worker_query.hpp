@@ -64,7 +64,9 @@ private:
 	void ReportError(const ErrorData &error);
 
 	void RunStage(const StageTask &task);
-	void ExecuteStage(ClientContext &context, const StageTask &task);
+	// Executes a stage and returns true only if it completed without being stopped or having its output cancelled.
+	bool ExecuteStage(ClientContext &context, const StageTask &task);
+	bool IsStopping();
 	// Adds the operators of a stage to an empty plan and returns the last one, once the stage may run.
 	PhysicalOperator &RestorePlan(ClientContext &context, const StageTask &task, PhysicalPlan &plan);
 	// Waits until the query runs, eagerly for any non-late-eligible filters when runtime_filter_max_wait_ms > 0, and

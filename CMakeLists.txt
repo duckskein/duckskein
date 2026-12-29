@@ -24,9 +24,11 @@ endif()
 find_package(OpenSSL REQUIRED)
 
 set(EXTENSION_SOURCES
+    src/cluster/cluster_config.cpp
     src/cluster/cluster_manager.cpp
     src/common/core_build.cpp
     src/common/error.cpp
+    src/common/metrics.cpp
     src/common/settings.cpp
     src/duckskein_extension.cpp
     src/exchange/chunk_codec.cpp

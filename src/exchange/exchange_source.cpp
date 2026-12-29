@@ -9,6 +9,7 @@
 #include "duckdb/main/profiler/profiling_node.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
+#include "duckskein/common/metrics.hpp"
 #include "duckskein/exchange/chunk_codec.hpp"
 #include "duckskein/exchange/exchange.hpp"
 
@@ -18,19 +19,23 @@ namespace duckskein {
 namespace {
 
 struct ExchangeSourceGlobalState : public GlobalTableFunctionState {
-	ExchangeSourceGlobalState(OpenExchange exchange_p, idx_t threads)
-	    : exchange(std::move(exchange_p)),
+	ExchangeSourceGlobalState(ClientContext &context_p, shared_ptr<ExchangeProvider> provider_p,
+	                          OpenExchange exchange_p, idx_t threads)
+	    : context(context_p), provider(std::move(provider_p)), exchange(std::move(exchange_p)),
 	      max_threads(exchange.input ? MinValue(threads, exchange.input->MaxReaders()) : threads) {
 	}
 	~ExchangeSourceGlobalState() override {
 		if (exchange.materialized) {
 			exchange.materialized->Close();
 		}
+		provider->OnExchangeClose(context);
 	}
 	idx_t MaxThreads() const override {
 		return max_threads;
 	}
 
+	ClientContext &context;
+	const shared_ptr<ExchangeProvider> provider;
 	const OpenExchange exchange;
 	const idx_t max_threads;
 };
@@ -66,7 +71,8 @@ unique_ptr<GlobalTableFunctionState> InitExchangeSource(ClientContext &context, 
 	if (!provider) {
 		throw InternalException("an exchange source needs a distributed query");
 	}
-	return make_uniq<ExchangeSourceGlobalState>(provider->Open(context, input.bind_data->Cast<ExchangeSourceData>()),
+	auto opened = provider->Open(context, input.bind_data->Cast<ExchangeSourceData>());
+	return make_uniq<ExchangeSourceGlobalState>(context, std::move(provider), std::move(opened),
 	                                            TaskScheduler::GetScheduler(context).NumberOfThreads());
 }
 
@@ -115,6 +121,7 @@ void ScanExchange(ClientContext &context, TableFunctionInput &data, DataChunk &o
 		                       BufferAllocator::Get(context));
 	}
 	output.Reference(rows.chunk ? *rows.chunk : decoded);
+	MetricsRegistry::Get(*context.db)->AddExchangeRowsReceived(output.size());
 }
 
 OperatorPartitionData GetBatchIndex(ClientContext &, TableFunctionGetPartitionInput &input) {

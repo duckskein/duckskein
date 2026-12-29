@@ -7,6 +7,8 @@
 #include "duckskein/exchange/materialized_exchange.hpp"
 #include "duckskein/network/link.hpp"
 
+#include <functional>
+
 namespace duckdb {
 class DatabaseInstance;
 class FileSystem;
@@ -16,10 +18,12 @@ namespace duckskein {
 // The exchanges of a running query as one of its participants sees them, and its links to the other participants.
 class QueryExchanges {
 public:
+	using close_sender_t = std::function<void(idx_t participant, uint32_t exchange)>;
+
 	// Each consumer of an exchange accepts `credit_bytes` under way, divided among the producers.
 	QueryExchanges(DatabaseInstance &db, idx_t position, idx_t participant_count, const vector<Exchange> &exchanges,
 	               idx_t credit_bytes, string spool_directory, optional_ptr<FileSystem> spool_fs = nullptr,
-	               bool exchange_compression = true);
+	               bool exchange_compression = true, close_sender_t send_close = nullptr);
 
 	QueryExchanges(const QueryExchanges &) = delete;
 	QueryExchanges &operator=(const QueryExchanges &) = delete;
@@ -65,6 +69,7 @@ private:
 	const idx_t position;
 	const string spool_directory;
 	const bool exchange_compression;
+	const close_sender_t send_close;
 	// Of the other participants
 	vector<shared_ptr<Link>> links;
 	// By the ids of the exchanges

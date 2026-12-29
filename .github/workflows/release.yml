@@ -1,0 +1,247 @@
+name: DuckSkein Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional version label for manual release validation builds"
+        required: false
+        default: "v0.0.0-dev"
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  build-binaries:
+    name: Release Binaries (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            runner: ubuntu-24.04
+            os: linux
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+            os: linux
+          - platform: macos-arm64
+            runner: macos-15
+            os: macos
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: true
+
+      - name: Install Linux build dependencies
+        if: matrix.os == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build clang lld libssl-dev pkg-config ccache
+
+      - name: Install macOS build dependencies
+        if: matrix.os == 'macos'
+        run: brew install ninja ccache openssl@3
+
+      - name: Build and verify release Compute Build
+        env:
+          CC: ${{ matrix.os == 'linux' && 'clang' || '' }}
+          CXX: ${{ matrix.os == 'linux' && 'clang++' || '' }}
+          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.os == 'macos' && '15.0' || '' }}
+          EXT_RELEASE_FLAGS: >-
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+            ${{ matrix.os == 'macos' && '-DOPENSSL_USE_STATIC_LIBS=ON -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0' || '' }}
+        run: |
+          make release
+          if [ "${{ matrix.os }}" = "macos" ]; then
+            for bin in build/release/duckdb build/release/extension/duckskein/duckskein.duckdb_extension; do
+              otool -L "$bin"
+              if otool -L "$bin" | grep -E '(/opt/homebrew/|/usr/local/opt/|/opt/local/)'; then
+                echo "ERROR: non-portable dynamic OpenSSL dependency in $bin" >&2
+                exit 1
+              fi
+              minos="$(otool -l "$bin" | awk '/LC_BUILD_VERSION/{f=1} f && /minos/{print $2; exit}')"
+              echo "$bin minos=${minos}"
+              if [ -n "$minos" ] && python3 -c "import sys; a=[int(x) for x in sys.argv[1].split('.')]; b=[int(x) for x in sys.argv[2].split('.')]; n=max(len(a),len(b)); sys.exit(0 if a+[0]*(n-len(a)) > b+[0]*(n-len(b)) else 1)" "$minos" "15.0"; then
+                echo "ERROR: $bin requires macOS ${minos} (> 15.0)" >&2
+                exit 1
+              fi
+            done
+          fi
+          make test
+          make test_artifact
+
+      - name: Package release archive
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          mkdir -p dist/stage
+          cp build/release/duckdb dist/stage/duckdb
+          cp build/release/extension/duckskein/duckskein.duckdb_extension dist/stage/duckskein.duckdb_extension
+          cp packaging/docker/duckskein-worker.sh dist/stage/duckskein-worker.sh
+          chmod 0755 dist/stage/duckdb dist/stage/duckskein-worker.sh
+          tar -czf "dist/duckskein-${RELEASE_TAG}-${PLATFORM}.tar.gz" -C dist/stage .
+
+      - name: Upload binary archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: binaries-${{ matrix.platform }}
+          path: dist/duckskein-*.tar.gz
+
+  build-wheels-linux:
+    name: Compute Build Wheel (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    container:
+      image: quay.io/pypa/manylinux_2_28_${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            runner: ubuntu-24.04
+            arch: x86_64
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+            arch: aarch64
+    steps:
+      - name: Configure git safe directories
+        run: git config --global --add safe.directory '*'
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: true
+
+      - name: Install manylinux wheel build dependencies
+        run: |
+          dnf install -y openssl-devel pkgconf-pkg-config ccache
+
+      - name: Build and repair manylinux Compute Build wheel
+        run: |
+          PYTHON=/opt/python/cp312-cp312/bin/python3
+          "$PYTHON" -m pip install --upgrade pip ninja
+          "$PYTHON" scripts/build_python_wheel.py --python "$PYTHON" --output-dir dist/raw-wheels
+          auditwheel repair --plat "manylinux_2_28_${{ matrix.arch }}" -w dist/wheels dist/raw-wheels/duckdb-*.whl
+          auditwheel show dist/wheels/*.whl
+
+      - name: Test repaired Linux wheel end to end
+        run: |
+          /opt/python/cp312-cp312/bin/python3 -m venv /tmp/duckskein-wheel-test
+          /tmp/duckskein-wheel-test/bin/pip install --upgrade pip pytest pyarrow pandas numpy fsspec
+          /tmp/duckskein-wheel-test/bin/pip install dist/wheels/duckdb-*.whl
+          /tmp/duckskein-wheel-test/bin/pytest -v test/python/
+
+      - name: Upload Linux Python wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.platform }}
+          path: dist/wheels/*.whl
+
+  build-wheels-macos:
+    name: Compute Build Wheel (macos-arm64)
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: true
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install macOS wheel build dependencies
+        run: brew install ninja cmake ccache openssl@3
+
+      - name: Build portable macOS Compute Build wheel
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "15.0"
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 scripts/build_python_wheel.py --deployment-target 15.0 --output-dir dist/wheels
+
+      - name: Test built macOS wheel end to end
+        run: |
+          python3 -m venv /tmp/duckskein-wheel-test
+          /tmp/duckskein-wheel-test/bin/pip install --upgrade pip pytest pyarrow pandas numpy fsspec
+          /tmp/duckskein-wheel-test/bin/pip install dist/wheels/duckdb-*.whl
+          /tmp/duckskein-wheel-test/bin/pytest -v test/python/
+
+      - name: Upload macOS Python wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheel-macos-arm64
+          path: dist/wheels/*.whl
+
+  build-docker:
+    name: Docker Image
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: true
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        if: github.event_name == 'push'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Normalize container image name
+        id: meta
+        run: |
+          echo "repo_lower=$(printf '%s' "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push Worker container image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: packaging/docker/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.event_name == 'push' }}
+          tags: |
+            ghcr.io/${{ steps.meta.outputs.repo_lower }}:${{ github.event_name == 'push' && github.ref_name || 'dev' }}
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-binaries, build-wheels-linux, build-wheels-macos, build-docker]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: sha256sum * > SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-assets/*

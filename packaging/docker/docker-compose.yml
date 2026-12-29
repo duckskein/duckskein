@@ -1,0 +1,69 @@
+# Example 3-node local development DuckSkein cluster.
+#
+# WARNING: This template enables DUCKSKEIN_INSECURE_PLAINTEXT=true for local development on an
+# isolated Docker bridge network. For production deployments, remove DUCKSKEIN_INSECURE_PLAINTEXT,
+# mount cluster CA and node certificates with IP SANs matching each container IP, and set
+# DUCKSKEIN_TLS_CERT_PATH, DUCKSKEIN_TLS_KEY_PATH, and DUCKSKEIN_TLS_CA_PATH.
+
+services:
+  worker1:
+    build:
+      context: ../..
+      dockerfile: packaging/docker/Dockerfile
+    environment:
+      DUCKSKEIN_ENDPOINT: 172.28.0.11:7400
+      DUCKSKEIN_INSECURE_PLAINTEXT: "true"
+      DUCKSKEIN_MAX_CONCURRENT_QUERIES: "16"
+      # Production mTLS settings (replace DUCKSKEIN_INSECURE_PLAINTEXT):
+      # DUCKSKEIN_TLS_CERT_PATH: /etc/duckskein/certs/worker1.pem
+      # DUCKSKEIN_TLS_KEY_PATH: /etc/duckskein/certs/worker1.key
+      # DUCKSKEIN_TLS_CA_PATH: /etc/duckskein/certs/ca.pem
+    volumes:
+      - ./data:/data
+      # - ./certs:/etc/duckskein/certs:ro
+    networks:
+      duckskein_net:
+        ipv4_address: 172.28.0.11
+
+  worker2:
+    build:
+      context: ../..
+      dockerfile: packaging/docker/Dockerfile
+    environment:
+      DUCKSKEIN_ENDPOINT: 172.28.0.12:7400
+      DUCKSKEIN_INSECURE_PLAINTEXT: "true"
+      DUCKSKEIN_MAX_CONCURRENT_QUERIES: "16"
+      # DUCKSKEIN_TLS_CERT_PATH: /etc/duckskein/certs/worker2.pem
+      # DUCKSKEIN_TLS_KEY_PATH: /etc/duckskein/certs/worker2.key
+      # DUCKSKEIN_TLS_CA_PATH: /etc/duckskein/certs/ca.pem
+    volumes:
+      - ./data:/data
+      # - ./certs:/etc/duckskein/certs:ro
+    networks:
+      duckskein_net:
+        ipv4_address: 172.28.0.12
+
+  worker3:
+    build:
+      context: ../..
+      dockerfile: packaging/docker/Dockerfile
+    environment:
+      DUCKSKEIN_ENDPOINT: 172.28.0.13:7400
+      DUCKSKEIN_INSECURE_PLAINTEXT: "true"
+      DUCKSKEIN_MAX_CONCURRENT_QUERIES: "16"
+      # DUCKSKEIN_TLS_CERT_PATH: /etc/duckskein/certs/worker3.pem
+      # DUCKSKEIN_TLS_KEY_PATH: /etc/duckskein/certs/worker3.key
+      # DUCKSKEIN_TLS_CA_PATH: /etc/duckskein/certs/ca.pem
+    volumes:
+      - ./data:/data
+      # - ./certs:/etc/duckskein/certs:ro
+    networks:
+      duckskein_net:
+        ipv4_address: 172.28.0.13
+
+networks:
+  duckskein_net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24

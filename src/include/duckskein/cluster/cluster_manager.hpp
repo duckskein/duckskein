@@ -39,14 +39,32 @@ public:
 
 	// Returns the endpoint.
 	string StartWorker(const string &endpoint);
+	// Starts the Worker using explicit transport settings without reading DBConfig.
+	string StartWorker(const string &endpoint, const TransportSettings &settings);
 	// Lets the running queries continue for `wait_ms`, then ends them. Returns whether there was a Worker.
 	bool StopWorker(ClientContext &context, uint32_t wait_ms);
+	// Snapshot of this process's local Worker endpoint and stopping state.
+	struct LocalWorkerState {
+		string endpoint;
+		bool stopping = false;
+	};
+
+	// Active Worker endpoint of this process, or empty if none is running.
+	string WorkerEndpoint() const;
+	// Atomic snapshot of the local Worker endpoint and whether it is draining or stopping.
+	LocalWorkerState GetLocalWorkerState() const;
+	// Active queries currently running on this process's Worker.
+	idx_t ActiveWorkerQueries() const;
 
 	// The new cluster has the Worker of this process, which is started if there is none.
 	Cluster CreateCluster(const string &name);
 	Cluster DropCluster(const string &name);
 	Cluster AddWorker(const string &name, const string &endpoint);
 	Cluster RemoveWorker(const string &name, const string &endpoint);
+	// Probes all given endpoints in parallel using `settings` without mutating DBConfig or the availability cache.
+	void VerifyWorkers(const vector<string> &endpoints, const TransportSettings &settings) const;
+	// Installs restored clusters atomically; optionally resets cached Worker availability after transport changes.
+	void RestoreClusters(const vector<Cluster> &restored, bool reset_availability_cache = false);
 
 	vector<Cluster> ListClusters() const;
 	// If `name` is empty, returns the only cluster. Fails if there is no such cluster.

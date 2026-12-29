@@ -14,6 +14,8 @@
 namespace duckdb {
 namespace duckskein {
 
+class MetricsRegistry;
+
 // Rows on their way through an exchange, decoded if the producer is in this process.
 struct ExchangeRows {
 	unique_ptr<DataChunk> chunk;
@@ -87,7 +89,7 @@ protected:
 	};
 
 	// A producer may have `window_bytes` under way.
-	ExchangeInput(vector<Producer> producers, idx_t window_bytes);
+	ExchangeInput(vector<Producer> producers, idx_t window_bytes, shared_ptr<MetricsRegistry> metrics = nullptr);
 
 	// Returns the threads that wait for rows of a producer, and forgets that they wait. Must hold the lock.
 	virtual vector<InterruptState> TakeBlockedReaders(idx_t producer) = 0;
@@ -96,8 +98,10 @@ protected:
 	// Drops the rows of all producers from the given one on, and stops these producers.
 	void CloseProducers(idx_t first, std::unique_lock<std::mutex> &guard);
 	void ReturnCredit(idx_t producer, idx_t bytes, std::unique_lock<std::mutex> &guard);
+	void RecordReceived(const ExchangeRows &rows) const;
 
 	const idx_t window_bytes;
+	const shared_ptr<MetricsRegistry> metrics;
 
 	std::mutex lock;
 	vector<ProducerState> producers;
@@ -107,7 +111,8 @@ protected:
 // Gives any rows to any thread as soon as they arrive.
 class UnorderedExchangeInput : public ExchangeInput {
 public:
-	UnorderedExchangeInput(vector<Producer> producers, idx_t window_bytes);
+	UnorderedExchangeInput(vector<Producer> producers, idx_t window_bytes,
+	                       shared_ptr<MetricsRegistry> metrics = nullptr);
 
 	void Push(idx_t producer, ExchangeRows rows) override;
 	ExchangePopResult Pop(ExchangeReader &reader, ExchangeRows &rows, const InterruptState &interrupt_state) override;
@@ -132,7 +137,8 @@ private:
 // from a producer can only go on with a later one.
 class OrderedExchangeInput : public ExchangeInput {
 public:
-	OrderedExchangeInput(vector<Producer> producers, idx_t window_bytes, idx_t threads);
+	OrderedExchangeInput(vector<Producer> producers, idx_t window_bytes, idx_t threads,
+	                     shared_ptr<MetricsRegistry> metrics = nullptr);
 
 	void Push(idx_t producer, ExchangeRows rows) override;
 	ExchangePopResult Pop(ExchangeReader &reader, ExchangeRows &rows, const InterruptState &interrupt_state) override;

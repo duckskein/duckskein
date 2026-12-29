@@ -1,0 +1,16 @@
+# Exclude local build outputs, caches, wheels, and coverage artifacts from Docker build contexts.
+# Keep .git/ intact so CMake computes the exact DuckDB Core GIT_COMMIT_HASH for LocalBuildId().
+build/
+dist/
+.cache/
+testext/
+*.whl
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+*.profraw
+*.profdata
+third_party/duckdb/build/
+third_party/duckdb-python/build/
+third_party/duckdb-python/dist/

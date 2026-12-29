@@ -15,18 +15,25 @@ void MaterializedExchange::WakeReaders(std::unique_lock<std::mutex> &guard) {
 	}
 }
 
-void MaterializedExchange::Publish(unique_ptr<ColumnDataCollection> data) {
+bool MaterializedExchange::Publish(unique_ptr<ColumnDataCollection> data) {
 	std::unique_lock<std::mutex> guard(lock);
-	if (error.HasError() || remaining_readers == 0) {
+	if (error.HasError()) {
+		data.reset();
+		published = true;
+		WakeReaders(guard);
+		return false;
+	}
+	if (remaining_readers == 0) {
 		// No reader will ever observe this collection; drop it immediately.
 		data.reset();
 		published = true;
 		WakeReaders(guard);
-		return;
+		return true;
 	}
 	collection = shared_ptr<ColumnDataCollection>(std::move(data));
 	published = true;
 	WakeReaders(guard);
+	return true;
 }
 
 void MaterializedExchange::Fail(ErrorData error_p) {

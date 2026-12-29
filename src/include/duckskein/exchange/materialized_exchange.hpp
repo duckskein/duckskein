@@ -47,8 +47,9 @@ public:
 	MaterializedExchange(const MaterializedExchange &) = delete;
 	MaterializedExchange &operator=(const MaterializedExchange &) = delete;
 
-	// Publishes the finished collection and wakes all blocked readers. Frees immediately if failed or zero readers.
-	void Publish(unique_ptr<ColumnDataCollection> data);
+	// Publishes the finished collection and wakes all blocked readers. Returns false if the exchange has already
+	// failed; frees the collection immediately when failed or when no readers remain.
+	bool Publish(unique_ptr<ColumnDataCollection> data);
 	// Fails the exchange, drops the stored collection, and wakes all blocked readers.
 	void Fail(ErrorData error_p);
 

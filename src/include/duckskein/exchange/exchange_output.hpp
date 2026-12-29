@@ -14,6 +14,7 @@ namespace duckskein {
 
 class ExchangeInput;
 class Link;
+class MetricsRegistry;
 class SpoolWriter;
 
 // The producer side of an exchange in one participant of a query. The threads of a stage send rows, as long as no
@@ -32,7 +33,7 @@ public:
 	};
 
 	ExchangeOutput(uint32_t exchange, vector<Consumer> consumers, idx_t window_bytes, Allocator &allocator,
-	               bool compress_chunks = true);
+	               bool compress_chunks = true, shared_ptr<MetricsRegistry> metrics = nullptr);
 	~ExchangeOutput();
 
 	idx_t ConsumerCount() const {
@@ -80,7 +81,8 @@ private:
 
 	// Counts the bytes as under way. Returns false if the consumer needs no more rows.
 	bool Reserve(ConsumerState &consumer, idx_t bytes);
-	bool SendMessages(ConsumerState &consumer, const vector<shared_ptr<const MemoryStream>> &messages);
+	// Sends encoded frames until the consumer closes or rejects a frame; returns the exact number of delivered rows.
+	idx_t SendMessages(ConsumerState &consumer, const vector<shared_ptr<const MemoryStream>> &messages);
 	bool PushLocally(ConsumerState &consumer, unique_ptr<DataChunk> chunk);
 	bool HasRoom() const;
 	void WakeProducers(std::unique_lock<std::mutex> &guard);
@@ -89,6 +91,7 @@ private:
 	const idx_t window_bytes;
 	Allocator &allocator;
 	const bool compress_chunks;
+	const shared_ptr<MetricsRegistry> metrics;
 
 	mutable std::mutex lock;
 	vector<ConsumerState> consumers;

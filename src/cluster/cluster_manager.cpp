@@ -2,12 +2,15 @@
 
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/unordered_set.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckskein/common/error.hpp"
 #include "duckskein/network/link.hpp"
 
 #include <algorithm>
-#include <future>
+#include <atomic>
+#include <system_error>
+#include <thread>
 
 namespace duckdb {
 namespace duckskein {
@@ -19,11 +22,12 @@ namespace {
 constexpr std::chrono::seconds AVAILABLE_FOR {2};
 constexpr std::chrono::seconds UNAVAILABLE_FOR {10};
 constexpr uint32_t PROBE_TIMEOUT_MS = 1000;
+constexpr idx_t MAX_PROBE_CONCURRENCY = 16;
 
 WorkerStatus AskWorker(const string &endpoint, const TransportSettings &settings) {
 	WorkerStatus result;
-	result.endpoint = endpoint;
 	try {
+		result.endpoint = endpoint;
 		const auto start = std::chrono::steady_clock::now();
 		const auto stream = TcpStream::Connect(Endpoint::Parse(endpoint), settings, PROBE_TIMEOUT_MS);
 		stream->WriteFrame(static_cast<uint16_t>(MessageType::HELLO), nullptr, 0, PROBE_TIMEOUT_MS);
@@ -47,6 +51,62 @@ WorkerStatus AskWorker(const string &endpoint, const TransportSettings &settings
 	return result;
 }
 
+struct ProbeThreadJoiner {
+	std::atomic<idx_t> &next_idx;
+	idx_t end_idx;
+	vector<std::thread> workers;
+
+	void Join() {
+		for (auto &worker : workers) {
+			if (worker.joinable()) {
+				worker.join();
+			}
+		}
+		workers.clear();
+	}
+
+	~ProbeThreadJoiner() {
+		next_idx.store(end_idx, std::memory_order_relaxed);
+		Join();
+	}
+};
+
+vector<WorkerStatus> ProbeWorkers(const vector<string> &endpoints, const TransportSettings &settings) {
+	vector<WorkerStatus> results(endpoints.size());
+	if (endpoints.empty()) {
+		return results;
+	}
+	const idx_t concurrency = MinValue<idx_t>(endpoints.size(), MAX_PROBE_CONCURRENCY);
+	std::atomic<idx_t> next_idx {0};
+	auto probe_loop = [&]() {
+		while (true) {
+			const idx_t idx = next_idx.fetch_add(1);
+			if (idx >= endpoints.size()) {
+				return;
+			}
+			try {
+				results[idx] = AskWorker(endpoints[idx], settings);
+			} catch (const std::exception &ex) {
+				results[idx].problem = ex.what();
+			}
+		}
+	};
+	// Always join spawned probe threads even if OS thread creation fails partway through.
+	ProbeThreadJoiner joiner {next_idx, endpoints.size(), {}};
+	joiner.workers.reserve(concurrency - 1);
+	for (idx_t i = 1; i < concurrency; i++) {
+		try {
+			joiner.workers.emplace_back(probe_loop);
+		} catch (const std::system_error &) {
+			break;
+		}
+	}
+	probe_loop();
+	// Join explicitly before returning so results cannot be moved before worker threads finish (e.g. without NRVO).
+	joiner.Join();
+	return results;
+}
+
 } // namespace
 
 ClusterManager::ClusterManager(DatabaseInstance &db_p) : db(db_p) {
@@ -57,13 +117,17 @@ shared_ptr<ClusterManager> ClusterManager::Get(DatabaseInstance &db) {
 }
 
 string ClusterManager::StartWorker(const string &text) {
+	return StartWorker(text, TransportSettings::Read(db));
+}
+
+string ClusterManager::StartWorker(const string &text, const TransportSettings &settings) {
 	const auto endpoint = Endpoint::Parse(text);
 	std::lock_guard<std::mutex> guard(lock);
 	if (server) {
 		ThrowDuckSkeinError(DuckSkeinErrorClass::ROLE_ACTIVATION_FAILED, "WORKER_ALREADY_RUNNING",
 		                    "this process already runs a Worker on " + server->BoundEndpoint().ToString());
 	}
-	server = make_shared_ptr<WorkerServer>(db, endpoint);
+	server = make_shared_ptr<WorkerServer>(db, endpoint, settings);
 	const auto bound = server->BoundEndpoint().ToString();
 	replies.erase(bound);
 	return bound;
@@ -87,6 +151,28 @@ bool ClusterManager::StopWorker(ClientContext &context, uint32_t wait_ms) {
 	}
 	replies.erase(endpoint);
 	return true;
+}
+
+string ClusterManager::WorkerEndpoint() const {
+	std::lock_guard<std::mutex> guard(lock);
+	return server ? server->BoundEndpoint().ToString() : string();
+}
+
+ClusterManager::LocalWorkerState ClusterManager::GetLocalWorkerState() const {
+	std::lock_guard<std::mutex> guard(lock);
+	if (!server) {
+		return {};
+	}
+	return {server->BoundEndpoint().ToString(), server->IsStopping()};
+}
+
+idx_t ClusterManager::ActiveWorkerQueries() const {
+	shared_ptr<WorkerServer> active;
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		active = server;
+	}
+	return active ? active->ActiveQueries() : 0;
 }
 
 Cluster &ClusterManager::FindCluster(const string &name) {
@@ -157,6 +243,25 @@ Cluster ClusterManager::RemoveWorker(const string &name, const string &text) {
 	return cluster;
 }
 
+void ClusterManager::VerifyWorkers(const vector<string> &endpoints, const TransportSettings &settings) const {
+	for (const auto &status : ProbeWorkers(endpoints, settings)) {
+		if (!status.problem.empty()) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::WORKER_UNAVAILABLE, "",
+			                    "cannot use the Worker " + status.endpoint + ": " + status.problem);
+		}
+	}
+}
+
+void ClusterManager::RestoreClusters(const vector<Cluster> &restored, bool reset_availability_cache) {
+	std::lock_guard<std::mutex> guard(lock);
+	if (reset_availability_cache) {
+		replies.clear();
+	}
+	for (const auto &cluster : restored) {
+		clusters[cluster.name] = cluster;
+	}
+}
+
 vector<Cluster> ClusterManager::ListClusters() const {
 	std::lock_guard<std::mutex> guard(lock);
 	vector<Cluster> result;
@@ -187,15 +292,7 @@ Cluster ClusterManager::GetCluster(const string &name) const {
 }
 
 vector<WorkerStatus> ClusterManager::AskWorkers(const Cluster &cluster) {
-	const auto settings = TransportSettings::Read(db);
-	vector<std::future<WorkerStatus>> pending;
-	for (const auto &worker : cluster.workers) {
-		pending.push_back(std::async(std::launch::async, AskWorker, worker, settings));
-	}
-	vector<WorkerStatus> result;
-	for (auto &status : pending) {
-		result.push_back(status.get());
-	}
+	auto result = ProbeWorkers(cluster.workers, TransportSettings::Read(db));
 	const auto now = std::chrono::steady_clock::now();
 	std::lock_guard<std::mutex> guard(lock);
 	for (const auto &status : result) {

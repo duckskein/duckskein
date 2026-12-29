@@ -39,6 +39,9 @@ public:
 	static constexpr const char *STATE_KEY = "duckskein_exchange_provider";
 
 	virtual OpenExchange Open(ClientContext &context, const ExchangeSourceData &source) = 0;
+	// Called when an exchange source global state is torn down at pipeline completion or cancellation.
+	virtual void OnExchangeClose(ClientContext &) {
+	}
 	// What EXPLAIN ANALYZE tells about the stages behind an exchange, once its last row has arrived
 	virtual InsertionOrderPreservingMap<string> DescribeStages(uint32_t exchange) {
 		return InsertionOrderPreservingMap<string>();

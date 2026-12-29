@@ -1,6 +1,7 @@
 #include "duckskein/exchange/exchange_input.hpp"
 
 #include "duckdb/storage/storage_info.hpp"
+#include "duckskein/common/metrics.hpp"
 #include "duckskein/exchange/exchange.hpp"
 
 namespace duckdb {
@@ -26,10 +27,16 @@ void WakeReaders(const vector<InterruptState> &readers) {
 // ExchangeInput
 //===--------------------------------------------------------------------===//
 
-ExchangeInput::ExchangeInput(vector<Producer> producers_p, idx_t window_bytes_p)
-    : window_bytes(window_bytes_p), producers(producers_p.size()) {
+ExchangeInput::ExchangeInput(vector<Producer> producers_p, idx_t window_bytes_p, shared_ptr<MetricsRegistry> metrics_p)
+    : window_bytes(window_bytes_p), metrics(std::move(metrics_p)), producers(producers_p.size()) {
 	for (idx_t i = 0; i < producers.size(); i++) {
 		producers[i].producer = std::move(producers_p[i]);
+	}
+}
+
+void ExchangeInput::RecordReceived(const ExchangeRows &rows) const {
+	if (metrics && !rows.chunk) {
+		metrics->AddExchangeBytesReceived(rows.bytes);
 	}
 }
 
@@ -94,8 +101,9 @@ void ExchangeInput::ReturnCredit(idx_t producer, idx_t bytes, std::unique_lock<s
 // UnorderedExchangeInput
 //===--------------------------------------------------------------------===//
 
-UnorderedExchangeInput::UnorderedExchangeInput(vector<Producer> producers_p, idx_t window_bytes)
-    : ExchangeInput(std::move(producers_p), window_bytes), queues(producers.size()) {
+UnorderedExchangeInput::UnorderedExchangeInput(vector<Producer> producers_p, idx_t window_bytes,
+                                               shared_ptr<MetricsRegistry> metrics_p)
+    : ExchangeInput(std::move(producers_p), window_bytes, std::move(metrics_p)), queues(producers.size()) {
 }
 
 idx_t UnorderedExchangeInput::MaxReaders() const {
@@ -107,6 +115,7 @@ void UnorderedExchangeInput::Push(idx_t producer, ExchangeRows rows) {
 	if (producers[producer].finished || error.HasError()) {
 		return;
 	}
+	RecordReceived(rows);
 	queues[producer].push_back(std::move(rows));
 	if (blocked_readers.empty()) {
 		return;
@@ -180,8 +189,9 @@ void UnorderedExchangeInput::Close(ExchangeReader &reader) {
 // OrderedExchangeInput
 //===--------------------------------------------------------------------===//
 
-OrderedExchangeInput::OrderedExchangeInput(vector<Producer> producers_p, idx_t window_bytes, idx_t threads)
-    : ExchangeInput(std::move(producers_p), window_bytes),
+OrderedExchangeInput::OrderedExchangeInput(vector<Producer> producers_p, idx_t window_bytes, idx_t threads,
+                                           shared_ptr<MetricsRegistry> metrics_p)
+    : ExchangeInput(std::move(producers_p), window_bytes, std::move(metrics_p)),
       readers_per_producer(MinValue((threads + producers.size() - 1) / producers.size(), MAX_READERS_PER_PRODUCER)),
       // If DuckDB is short of memory, a sink only takes the rows with the smallest index of all threads. A thread
       // without a batch still counts with its last index. So a producer must be able to begin a new batch for it, even
@@ -205,6 +215,7 @@ void OrderedExchangeInput::Push(idx_t producer, ExchangeRows rows) {
 	if (producers[producer].finished || error.HasError()) {
 		return;
 	}
+	RecordReceived(rows);
 	auto &queue = queues[producer];
 	optional<InterruptState> reader;
 	if (queue.last) {

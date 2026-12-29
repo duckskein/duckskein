@@ -1,8 +1,10 @@
 build/
+dist/
 .cache/
 duckdb_unittest_tempdir/
 testext/
 __pycache__/
+.pytest_cache/
 .DS_Store
 .idea/
 .pi/
