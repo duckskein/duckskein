@@ -815,4 +815,93 @@ TEST_CASE(
 		REQUIRE(est.column_ranges.count(ColumnBinding(get.table_index, ProjectionIndex(2))) == 1);
 		REQUIRE(est.column_ranges.at(ColumnBinding(get.table_index, ProjectionIndex(2))).min_val == Approx(100000.0));
 	}
+
+	SECTION("Temporal equality and full-width integer span overflow match DuckDB Core min/max parity") {
+		const string ts_file = dir.Path("minmax_ts_ms.parquet");
+		Run(con, "COPY (SELECT (TIMESTAMP '2020-01-01 00:00:00' + range * INTERVAL '1 millisecond')::TIMESTAMP_MS "
+		         "             AS ts, "
+		         "             (TIMESTAMP '2020-01-01 00:00:00' + range * INTERVAL '1 second')::TIMESTAMP_S AS ts_s, "
+		         "             (TIMESTAMP '2020-01-01 00:00:00' + range * INTERVAL '1 microsecond') AS ts_us, "
+		         "             (TIMESTAMP '2020-01-01 00:00:00' + range * INTERVAL '1 microsecond')::TIMESTAMP_NS "
+		         "             AS ts_ns, "
+		         "             (TIMESTAMPTZ '2020-01-01 00:00:00+00' + range * INTERVAL '1 millisecond') AS ts_tz, "
+		         "             (TIME '00:00:00' + range * INTERVAL '1 millisecond') AS t_us, "
+		         "             (TIME '00:00:00' + range * INTERVAL '1 millisecond')::TIME_NS AS t_ns "
+		         "      FROM range(10000)) TO '" +
+		             ts_file + "' (FORMAT PARQUET)");
+
+		const auto est_ts_ms = InspectQueryZonemap(con, "SELECT ts FROM read_parquet('" + ts_file +
+		                                                    "') WHERE ts = TIMESTAMP_MS '2020-01-01 00:00:00.042'");
+		REQUIRE(est_ts_ms.used_zonemap);
+		REQUIRE(est_ts_ms.estimated_cardinality == 1);
+		REQUIRE(!est_ts_ms.column_domains.empty());
+		REQUIRE(est_ts_ms.column_domains.begin()->second == 10000);
+
+		const string ts_ms_plan = GetExplainText(con, "SELECT * FROM read_parquet('" + ts_file +
+		                                                  "') WHERE ts = TIMESTAMP_MS '2020-01-01 00:00:00.042'");
+		REQUIRE(StringUtil::Contains(ts_ms_plan, "~1 row"));
+
+		for (const string &pred : vector<string> {"ts_s = TIMESTAMP_S '2020-01-01 00:00:42'",
+		                                          "ts_us = TIMESTAMP '2020-01-01 00:00:00.000042'",
+		                                          "ts_ns = TIMESTAMP_NS '2020-01-01 00:00:00.000042'",
+		                                          "ts_tz = TIMESTAMPTZ '2020-01-01 00:00:00.042+00'",
+		                                          "t_us = TIME '00:00:00.042'", "t_ns = TIME_NS '00:00:00.042'"}) {
+			INFO(pred);
+			const auto est = InspectQueryZonemap(con, "SELECT ts FROM read_parquet('" + ts_file + "') WHERE " + pred);
+			REQUIRE(est.used_zonemap);
+			REQUIRE(est.estimated_cardinality == 1);
+		}
+
+		// Sparse timestamp join retains ~10 rows.
+		const string ts_a = dir.Path("ts_sparse_a.parquet");
+		const string ts_b = dir.Path("ts_sparse_b.parquet");
+		Run(con, "COPY (SELECT TIMESTAMP '2020-01-01 00:00:00' + (range * 1000) * INTERVAL '1 second' AS ts "
+		         "      FROM range(10)) TO '" +
+		             ts_a + "' (FORMAT PARQUET)");
+		Run(con, "COPY (SELECT TIMESTAMP '2020-01-01 00:00:00' + (range * 1000) * INTERVAL '1 second' AS ts "
+		         "      FROM range(10)) TO '" +
+		             ts_b + "' (FORMAT PARQUET)");
+		const string sparse_sql =
+		    "SELECT * FROM read_parquet('" + ts_a + "') a JOIN read_parquet('" + ts_b + "') b USING (ts)";
+		REQUIRE(StringUtil::Contains(GetExplainText(con, sparse_sql), "~10 rows"));
+		cluster.Compare(sparse_sql);
+
+		// Full-range BIGINT, UBIGINT, HUGEINT, and UHUGEINT spans overflow uint64_t(span + 1) or have no 64-bit
+		// discrete domain and must fall back to DEFAULT_FILTER_SELECTIVITY (100 * 0.2 = 20 rows), not 1 row.
+		const string ov_i64 = dir.Path("ov_i64.parquet");
+		const string ov_u64 = dir.Path("ov_u64.parquet");
+		const string ov_i128 = dir.Path("ov_i128.parquet");
+		const string ov_u128 = dir.Path("ov_u128.parquet");
+		Run(con, "COPY (SELECT CASE WHEN range = 0 THEN CAST('-9223372036854775808' AS BIGINT) "
+		         "                  WHEN range = 1 THEN CAST('9223372036854775807' AS BIGINT) "
+		         "                  ELSE range::BIGINT END AS i FROM range(100)) TO '" +
+		             ov_i64 + "' (FORMAT PARQUET)");
+		Run(con, "COPY (SELECT CASE WHEN range = 0 THEN 0::UBIGINT "
+		         "                  WHEN range = 1 THEN CAST('18446744073709551615' AS UBIGINT) "
+		         "                  ELSE range::UBIGINT END AS i FROM range(100)) TO '" +
+		             ov_u64 + "' (FORMAT PARQUET)");
+		Run(con, "COPY (SELECT CASE WHEN range = 0 THEN CAST('-170141183460469231731687303715884105728' AS HUGEINT) "
+		         "                  WHEN range = 1 THEN CAST('170141183460469231731687303715884105727' AS HUGEINT) "
+		         "                  ELSE range::HUGEINT END AS i FROM range(100)) TO '" +
+		             ov_i128 + "' (FORMAT PARQUET)");
+		Run(con, "COPY (SELECT CASE WHEN range = 0 THEN 0::UHUGEINT "
+		         "                  WHEN range = 1 THEN CAST('340282366920938463463374607431768211455' AS UHUGEINT) "
+		         "                  ELSE range::UHUGEINT END AS i FROM range(100)) TO '" +
+		             ov_u128 + "' (FORMAT PARQUET)");
+
+		for (const string &ov_path : vector<string> {ov_i64, ov_u64}) {
+			INFO(ov_path);
+			const auto est = InspectQueryZonemap(con, "SELECT i FROM read_parquet('" + ov_path + "') WHERE i = 42");
+			REQUIRE(est.used_zonemap);
+			REQUIRE(est.column_domains.empty());
+			REQUIRE(est.estimated_cardinality == 20);
+			REQUIRE(StringUtil::Contains(
+			    GetExplainText(con, "SELECT * FROM read_parquet('" + ov_path + "') WHERE i = 42"), "~20 rows"));
+		}
+		for (const string &ov_path : vector<string> {ov_i128, ov_u128}) {
+			INFO(ov_path);
+			REQUIRE(StringUtil::Contains(
+			    GetExplainText(con, "SELECT * FROM read_parquet('" + ov_path + "') WHERE i = 42"), "~20 rows"));
+		}
+	}
 }

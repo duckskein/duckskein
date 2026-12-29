@@ -2,8 +2,6 @@
 
 #include "duckdb/common/multi_file/multi_file_states.hpp"
 #include "duckdb/common/multi_file/table_function_multi_file.hpp"
-#include "duckdb/common/operator/add.hpp"
-#include "duckdb/common/operator/subtract.hpp"
 #include "duckdb/common/types/date.hpp"
 #include "duckdb/common/types/hugeint.hpp"
 #include "duckdb/common/types/time.hpp"
@@ -53,9 +51,15 @@ bool IsDiscreteType(const LogicalType &type) {
 	case LogicalTypeId::USMALLINT:
 	case LogicalTypeId::UINTEGER:
 	case LogicalTypeId::UBIGINT:
-	case LogicalTypeId::HUGEINT:
-	case LogicalTypeId::UHUGEINT:
 	case LogicalTypeId::DATE:
+	case LogicalTypeId::TIME:
+	case LogicalTypeId::TIME_NS:
+	case LogicalTypeId::TIMESTAMP_SEC:
+	case LogicalTypeId::TIMESTAMP_MS:
+	case LogicalTypeId::TIMESTAMP:
+	case LogicalTypeId::TIMESTAMP_NS:
+	case LogicalTypeId::TIMESTAMP_TZ:
+	case LogicalTypeId::TIMESTAMP_TZ_NS:
 		return true;
 	default:
 		return false;
@@ -113,8 +117,10 @@ bool TryValueToDouble(const Value &val, double &out) {
 		out = static_cast<double>(val.GetValueUnsafe<int32_t>());
 		return true;
 	case LogicalTypeId::TIME:
+	case LogicalTypeId::TIME_NS:
 	case LogicalTypeId::TIMESTAMP:
 	case LogicalTypeId::TIMESTAMP_TZ:
+	case LogicalTypeId::TIMESTAMP_TZ_NS:
 	case LogicalTypeId::TIMESTAMP_SEC:
 	case LogicalTypeId::TIMESTAMP_MS:
 	case LogicalTypeId::TIMESTAMP_NS:
@@ -141,26 +147,75 @@ bool TryCastConstantToDouble(const Value &val, const LogicalType &target_type, d
 
 idx_t ComputeMinMaxDomain(const BaseStatistics &stats, idx_t base_cardinality) {
 	if (base_cardinality == 0 || stats.GetStatsType() != StatisticsType::NUMERIC_STATS ||
-	    !NumericStats::HasMinMax(stats)) {
+	    !NumericStats::HasMinMax(stats) || !IsDiscreteType(stats.GetType())) {
 		return 0;
 	}
-	const auto &type = stats.GetType();
-	if (!IsDiscreteType(type)) {
+	const auto min_val = NumericStats::Min(stats);
+	const auto max_val = NumericStats::Max(stats);
+	uint64_t span = 0;
+	const auto physical_type = stats.GetType().InternalType();
+	switch (physical_type) {
+	case PhysicalType::BOOL:
+		span = (min_val.GetValueUnsafe<bool>() == max_val.GetValueUnsafe<bool>()) ? 0 : 1;
+		break;
+	case PhysicalType::INT8:
+	case PhysicalType::INT16:
+	case PhysicalType::INT32:
+	case PhysicalType::INT64: {
+		const auto read_signed = [physical_type](const Value &v) -> int64_t {
+			switch (physical_type) {
+			case PhysicalType::INT8:
+				return v.GetValueUnsafe<int8_t>();
+			case PhysicalType::INT16:
+				return v.GetValueUnsafe<int16_t>();
+			case PhysicalType::INT32:
+				return v.GetValueUnsafe<int32_t>();
+			default:
+				return v.GetValueUnsafe<int64_t>();
+			}
+		};
+		const int64_t lo = read_signed(min_val);
+		const int64_t hi = read_signed(max_val);
+		if (hi < lo) {
+			return 0;
+		}
+		span = static_cast<uint64_t>(hi) - static_cast<uint64_t>(lo);
+		break;
+	}
+	case PhysicalType::UINT8:
+	case PhysicalType::UINT16:
+	case PhysicalType::UINT32:
+	case PhysicalType::UINT64: {
+		const auto read_unsigned = [physical_type](const Value &v) -> uint64_t {
+			switch (physical_type) {
+			case PhysicalType::UINT8:
+				return v.GetValueUnsafe<uint8_t>();
+			case PhysicalType::UINT16:
+				return v.GetValueUnsafe<uint16_t>();
+			case PhysicalType::UINT32:
+				return v.GetValueUnsafe<uint32_t>();
+			default:
+				return v.GetValueUnsafe<uint64_t>();
+			}
+		};
+		const uint64_t lo = read_unsigned(min_val);
+		const uint64_t hi = read_unsigned(max_val);
+		if (hi < lo) {
+			return 0;
+		}
+		span = hi - lo;
+		break;
+	}
+	default:
 		return 0;
 	}
-	double lo = 0.0;
-	double hi = 0.0;
-	if (!TryValueToDouble(NumericStats::Min(stats), lo) || !TryValueToDouble(NumericStats::Max(stats), hi) || hi < lo) {
+	// Match DuckDB Core's GetMinMaxDistinctCount: span + 1 overflowing uint64_t (e.g. INT64_MIN..INT64_MAX or
+	// 0..UINT64_MAX) returns 0 so equality filters fall back to DEFAULT_FILTER_SELECTIVITY.
+	if (span == NumericLimits<uint64_t>::Maximum()) {
 		return 0;
 	}
-	const double span = (hi - lo) + 1.0;
-	if (!std::isfinite(span) || span <= 0.0) {
-		return 0;
-	}
-	if (span >= static_cast<double>(base_cardinality)) {
-		return base_cardinality;
-	}
-	return MaxValue<idx_t>(1, static_cast<idx_t>(std::round(span)));
+	const idx_t capped = MinValue<idx_t>(span + 1, base_cardinality);
+	return capped == NumericLimits<idx_t>::Maximum() ? 0 : capped;
 }
 
 // Fetches column BaseStatistics without opening additional files or reading data pages.
