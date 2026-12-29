@@ -46,6 +46,8 @@ namespace {
 
 constexpr uint64_t DEFAULT_CASES = 2000;
 constexpr idx_t MAX_MEMORY_BYTES = 256ULL * 1024ULL * 1024ULL;
+// Non-null backing byte for zero-length WriteProperty calls (avoids glibc memcpy(dst, nullptr, 0) UB under UBSan).
+constexpr data_t EMPTY_WIRE_BYTES = 0;
 
 uint64_t FromEnvironment(const char *name, uint64_t default_value) {
 	const auto text = std::getenv(name);
@@ -1173,7 +1175,7 @@ TEST_CASE("ChunkCodec rejects invalid boolean, sequence, shredded, and domain ve
 
 	auto write_flat_bool = [&](Serializer &obj, const vector<uint8_t> &bytes, const vector<bool> &valid) {
 		write_validity(obj, valid);
-		obj.WriteProperty(102, "data", bytes.data(), bytes.size());
+		obj.WriteProperty(102, "data", bytes.empty() ? &EMPTY_WIRE_BYTES : bytes.data(), bytes.size());
 	};
 
 	// Flat BOOLEAN with invalid byte on a valid row must be rejected.
@@ -1645,10 +1647,8 @@ TEST_CASE("ChunkCodec rejects invalid boolean, sequence, shredded, and domain ve
 										f.WriteObject(106, "child", [&](Serializer &kc) {
 											kc.WriteProperty(100, "has_validity_mask", false);
 											kc.WriteProperty<optional_idx>(107, "byte_data_length", optional_idx(0));
-											kc.WriteProperty(108, "length_data", static_cast<const_data_ptr_t>(nullptr),
-											                 0);
-											kc.WriteProperty(109, "byte_data", static_cast<const_data_ptr_t>(nullptr),
-											                 0);
+											kc.WriteProperty(108, "length_data", &EMPTY_WIRE_BYTES, 0);
+											kc.WriteProperty(109, "byte_data", &EMPTY_WIRE_BYTES, 0);
 										});
 									} else if (fi == 1) {
 										f.WriteProperty(100, "has_validity_mask", false);
@@ -1664,8 +1664,7 @@ TEST_CASE("ChunkCodec rejects invalid boolean, sequence, shredded, and domain ve
 											cc.WriteList(103, "children", 2, [&](Serializer::List &cl, idx_t) {
 												cl.WriteObject([&](Serializer &cf) {
 													cf.WriteProperty(100, "has_validity_mask", false);
-													cf.WriteProperty(102, "data",
-													                 static_cast<const_data_ptr_t>(nullptr), 0);
+													cf.WriteProperty(102, "data", &EMPTY_WIRE_BYTES, 0);
 												});
 											});
 										});
@@ -1702,7 +1701,7 @@ TEST_CASE("ChunkCodec rejects invalid boolean, sequence, shredded, and domain ve
 										const uint32_t zero = 0;
 										f.WriteProperty(108, "length_data", reinterpret_cast<const_data_ptr_t>(&zero),
 										                sizeof(zero));
-										f.WriteProperty(109, "byte_data", static_cast<const_data_ptr_t>(nullptr), 0);
+										f.WriteProperty(109, "byte_data", &EMPTY_WIRE_BYTES, 0);
 									}
 								});
 							});
@@ -2252,8 +2251,8 @@ TEST_CASE("ChunkCodec rejects invalid boolean, sequence, shredded, and domain ve
 									f.WriteObject(106, "child", [&](Serializer &c) {
 										c.WriteProperty(100, "has_validity_mask", false);
 										c.WriteProperty<optional_idx>(107, "byte_data_length", optional_idx(0));
-										c.WriteProperty(108, "length_data", static_cast<const_data_ptr_t>(nullptr), 0);
-										c.WriteProperty(109, "byte_data", static_cast<const_data_ptr_t>(nullptr), 0);
+										c.WriteProperty(108, "length_data", &EMPTY_WIRE_BYTES, 0);
+										c.WriteProperty(109, "byte_data", &EMPTY_WIRE_BYTES, 0);
 									});
 								} else if (fi == 1) {
 									f.WriteProperty(100, "has_validity_mask", false);
@@ -2355,10 +2354,8 @@ TEST_CASE("ChunkCodec rejects invalid boolean, sequence, shredded, and domain ve
 														c.WriteProperty(100, "has_validity_mask", false);
 														c.WriteProperty<optional_idx>(107, "byte_data_length",
 														                              optional_idx(0));
-														c.WriteProperty(108, "length_data",
-														                static_cast<const_data_ptr_t>(nullptr), 0);
-														c.WriteProperty(109, "byte_data",
-														                static_cast<const_data_ptr_t>(nullptr), 0);
+														c.WriteProperty(108, "length_data", &EMPTY_WIRE_BYTES, 0);
+														c.WriteProperty(109, "byte_data", &EMPTY_WIRE_BYTES, 0);
 													});
 												} else if (ui == 1) {
 													uf.WriteProperty(100, "has_validity_mask", false);
@@ -2630,22 +2627,19 @@ TEST_CASE("ChunkCodec rejects invalid boolean, sequence, shredded, and domain ve
 															c.WriteProperty(100, "has_validity_mask", false);
 															c.WriteProperty<optional_idx>(107, "byte_data_length",
 															                              optional_idx(0));
-															c.WriteProperty(108, "length_data",
-															                static_cast<const_data_ptr_t>(nullptr), 0);
-															c.WriteProperty(109, "byte_data",
-															                static_cast<const_data_ptr_t>(nullptr), 0);
+															c.WriteProperty(108, "length_data", &EMPTY_WIRE_BYTES, 0);
+															c.WriteProperty(109, "byte_data", &EMPTY_WIRE_BYTES, 0);
 														} else if (ui == 1) {
 															c.WriteProperty(100, "has_validity_mask", false);
-															c.WriteList(
-															    103, "children", 2, [&](Serializer::List &cl, idx_t) {
-																    cl.WriteObject([&](Serializer &cf) {
-																	    cf.WriteProperty(100, "has_validity_mask",
-																	                     false);
-																	    cf.WriteProperty(
-																	        102, "data",
-																	        static_cast<const_data_ptr_t>(nullptr), 0);
-																    });
-															    });
+															c.WriteList(103, "children", 2,
+															            [&](Serializer::List &cl, idx_t) {
+																            cl.WriteObject([&](Serializer &cf) {
+																	            cf.WriteProperty(
+																	                100, "has_validity_mask", false);
+																	            cf.WriteProperty(102, "data",
+																	                             &EMPTY_WIRE_BYTES, 0);
+																            });
+															            });
 														} else {
 															c.WriteProperty(90, "vector_type",
 															                VectorType::CONSTANT_VECTOR);
@@ -2680,8 +2674,7 @@ TEST_CASE("ChunkCodec rejects invalid boolean, sequence, shredded, and domain ve
 													uf.WriteProperty(108, "length_data",
 													                 reinterpret_cast<const_data_ptr_t>(&zero),
 													                 sizeof(zero));
-													uf.WriteProperty(109, "byte_data",
-													                 static_cast<const_data_ptr_t>(nullptr), 0);
+													uf.WriteProperty(109, "byte_data", &EMPTY_WIRE_BYTES, 0);
 												}
 											});
 										});
@@ -3172,7 +3165,7 @@ TEST_CASE("ChunkCodec rejects invalid boolean, sequence, shredded, and domain ve
 									const uint32_t zero = 0;
 									c.WriteProperty(108, "length_data", reinterpret_cast<const_data_ptr_t>(&zero),
 									                sizeof(zero));
-									c.WriteProperty(109, "byte_data", static_cast<const_data_ptr_t>(nullptr), 0);
+									c.WriteProperty(109, "byte_data", &EMPTY_WIRE_BYTES, 0);
 								});
 							} else if (fi == 1) {
 								f.WriteProperty(100, "has_validity_mask", false);
@@ -3188,7 +3181,7 @@ TEST_CASE("ChunkCodec rejects invalid boolean, sequence, shredded, and domain ve
 									c.WriteList(103, "children", 2, [&](Serializer::List &cl, idx_t) {
 										cl.WriteObject([&](Serializer &cf) {
 											cf.WriteProperty(100, "has_validity_mask", false);
-											cf.WriteProperty(102, "data", static_cast<const_data_ptr_t>(nullptr), 0);
+											cf.WriteProperty(102, "data", &EMPTY_WIRE_BYTES, 0);
 										});
 									});
 								});
@@ -3223,7 +3216,7 @@ TEST_CASE("ChunkCodec rejects invalid boolean, sequence, shredded, and domain ve
 								const uint32_t zero = 0;
 								f.WriteProperty(108, "length_data", reinterpret_cast<const_data_ptr_t>(&zero),
 								                sizeof(zero));
-								f.WriteProperty(109, "byte_data", static_cast<const_data_ptr_t>(nullptr), 0);
+								f.WriteProperty(109, "byte_data", &EMPTY_WIRE_BYTES, 0);
 							}
 						});
 					});
@@ -3352,8 +3345,8 @@ TEST_CASE("ChunkCodec rejects invalid boolean, sequence, shredded, and domain ve
 								f.WriteObject(106, "child", [&](Serializer &c) {
 									c.WriteProperty(100, "has_validity_mask", false);
 									c.WriteProperty<optional_idx>(107, "byte_data_length", optional_idx(0));
-									c.WriteProperty(108, "length_data", static_cast<const_data_ptr_t>(nullptr), 0);
-									c.WriteProperty(109, "byte_data", static_cast<const_data_ptr_t>(nullptr), 0);
+									c.WriteProperty(108, "length_data", &EMPTY_WIRE_BYTES, 0);
+									c.WriteProperty(109, "byte_data", &EMPTY_WIRE_BYTES, 0);
 								});
 							} else if (fi == 1) {
 								f.WriteProperty(90, "vector_type", VectorType::CONSTANT_VECTOR);
@@ -3370,7 +3363,7 @@ TEST_CASE("ChunkCodec rejects invalid boolean, sequence, shredded, and domain ve
 									c.WriteList(103, "children", 2, [&](Serializer::List &cl, idx_t) {
 										cl.WriteObject([&](Serializer &cf) {
 											cf.WriteProperty(100, "has_validity_mask", false);
-											cf.WriteProperty(102, "data", static_cast<const_data_ptr_t>(nullptr), 0);
+											cf.WriteProperty(102, "data", &EMPTY_WIRE_BYTES, 0);
 										});
 									});
 								});
@@ -3437,7 +3430,7 @@ TEST_CASE("ChunkCodec rejects invalid boolean, sequence, shredded, and domain ve
 									const uint32_t zero = 0;
 									c.WriteProperty(108, "length_data", reinterpret_cast<const_data_ptr_t>(&zero),
 									                sizeof(zero));
-									c.WriteProperty(109, "byte_data", static_cast<const_data_ptr_t>(nullptr), 0);
+									c.WriteProperty(109, "byte_data", &EMPTY_WIRE_BYTES, 0);
 								});
 							} else if (fi == 1 || fi == 2) {
 								f.WriteProperty(100, "has_validity_mask", false);
@@ -3448,15 +3441,15 @@ TEST_CASE("ChunkCodec rejects invalid boolean, sequence, shredded, and domain ve
 									c.WriteList(103, "children", 2, [&](Serializer::List &cl, idx_t) {
 										cl.WriteObject([&](Serializer &cf) {
 											cf.WriteProperty(100, "has_validity_mask", false);
-											cf.WriteProperty(102, "data", static_cast<const_data_ptr_t>(nullptr), 0);
+											cf.WriteProperty(102, "data", &EMPTY_WIRE_BYTES, 0);
 										});
 									});
 								});
 							} else {
 								f.WriteProperty(100, "has_validity_mask", false);
 								f.WriteProperty<optional_idx>(107, "byte_data_length", optional_idx(0));
-								f.WriteProperty(108, "length_data", static_cast<const_data_ptr_t>(nullptr), 0);
-								f.WriteProperty(109, "byte_data", static_cast<const_data_ptr_t>(nullptr), 0);
+								f.WriteProperty(108, "length_data", &EMPTY_WIRE_BYTES, 0);
+								f.WriteProperty(109, "byte_data", &EMPTY_WIRE_BYTES, 0);
 							}
 						});
 					});
@@ -3489,8 +3482,8 @@ TEST_CASE("ChunkCodec rejects invalid boolean, sequence, shredded, and domain ve
 								f.WriteObject(106, "child", [&](Serializer &c) {
 									c.WriteProperty(100, "has_validity_mask", false);
 									c.WriteProperty<optional_idx>(107, "byte_data_length", optional_idx(0));
-									c.WriteProperty(108, "length_data", static_cast<const_data_ptr_t>(nullptr), 0);
-									c.WriteProperty(109, "byte_data", static_cast<const_data_ptr_t>(nullptr), 0);
+									c.WriteProperty(108, "length_data", &EMPTY_WIRE_BYTES, 0);
+									c.WriteProperty(109, "byte_data", &EMPTY_WIRE_BYTES, 0);
 								});
 							} else if (fi == 1) {
 								f.WriteProperty(100, "has_validity_mask", false);
@@ -3506,7 +3499,7 @@ TEST_CASE("ChunkCodec rejects invalid boolean, sequence, shredded, and domain ve
 									c.WriteList(103, "children", 2, [&](Serializer::List &cl, idx_t) {
 										cl.WriteObject([&](Serializer &cf) {
 											cf.WriteProperty(100, "has_validity_mask", false);
-											cf.WriteProperty(102, "data", static_cast<const_data_ptr_t>(nullptr), 0);
+											cf.WriteProperty(102, "data", &EMPTY_WIRE_BYTES, 0);
 										});
 									});
 								});
@@ -3543,7 +3536,7 @@ TEST_CASE("ChunkCodec rejects invalid boolean, sequence, shredded, and domain ve
 								vector<uint32_t> blens(ROWS, 0U);
 								f.WriteProperty(108, "length_data", reinterpret_cast<const_data_ptr_t>(blens.data()),
 								                blens.size() * sizeof(uint32_t));
-								f.WriteProperty(109, "byte_data", static_cast<const_data_ptr_t>(nullptr), 0);
+								f.WriteProperty(109, "byte_data", &EMPTY_WIRE_BYTES, 0);
 							}
 						});
 					});
@@ -4307,7 +4300,7 @@ TEST_CASE("ChunkCodec rejects invalid boolean, sequence, shredded, and domain ve
 								c.WriteList(103, "children", 2, [&](Serializer::List &cl, idx_t) {
 									cl.WriteObject([&](Serializer &cf) {
 										cf.WriteProperty(100, "has_validity_mask", false);
-										cf.WriteProperty(102, "data", static_cast<const_data_ptr_t>(nullptr), 0);
+										cf.WriteProperty(102, "data", &EMPTY_WIRE_BYTES, 0);
 									});
 								});
 							});
@@ -4342,7 +4335,7 @@ TEST_CASE("ChunkCodec rejects invalid boolean, sequence, shredded, and domain ve
 							const uint32_t zero = 0;
 							f.WriteProperty(108, "length_data", reinterpret_cast<const_data_ptr_t>(&zero),
 							                sizeof(zero));
-							f.WriteProperty(109, "byte_data", static_cast<const_data_ptr_t>(nullptr), 0);
+							f.WriteProperty(109, "byte_data", &EMPTY_WIRE_BYTES, 0);
 						}
 					});
 				});
@@ -5356,8 +5349,8 @@ TEST_CASE("ChunkCodec rejects invalid boolean, sequence, shredded, and domain ve
 								f.WriteObject(106, "child", [&](Serializer &c) {
 									c.WriteProperty(100, "has_validity_mask", false);
 									c.WriteProperty<optional_idx>(107, "byte_data_length", optional_idx(0));
-									c.WriteProperty(108, "length_data", static_cast<const_data_ptr_t>(nullptr), 0);
-									c.WriteProperty(109, "byte_data", static_cast<const_data_ptr_t>(nullptr), 0);
+									c.WriteProperty(108, "length_data", &EMPTY_WIRE_BYTES, 0);
+									c.WriteProperty(109, "byte_data", &EMPTY_WIRE_BYTES, 0);
 								});
 							} else if (fi == 1) {
 								f.WriteProperty(100, "has_validity_mask", false);
@@ -5373,7 +5366,7 @@ TEST_CASE("ChunkCodec rejects invalid boolean, sequence, shredded, and domain ve
 									c.WriteList(103, "children", 2, [&](Serializer::List &cl, idx_t) {
 										cl.WriteObject([&](Serializer &cf) {
 											cf.WriteProperty(100, "has_validity_mask", false);
-											cf.WriteProperty(102, "data", static_cast<const_data_ptr_t>(nullptr), 0);
+											cf.WriteProperty(102, "data", &EMPTY_WIRE_BYTES, 0);
 										});
 									});
 								});
@@ -5408,7 +5401,7 @@ TEST_CASE("ChunkCodec rejects invalid boolean, sequence, shredded, and domain ve
 								const uint32_t zero = 0;
 								f.WriteProperty(108, "length_data", reinterpret_cast<const_data_ptr_t>(&zero),
 								                sizeof(zero));
-								f.WriteProperty(109, "byte_data", static_cast<const_data_ptr_t>(nullptr), 0);
+								f.WriteProperty(109, "byte_data", &EMPTY_WIRE_BYTES, 0);
 							}
 						});
 					});

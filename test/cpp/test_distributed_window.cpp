@@ -1153,3 +1153,76 @@ TEST_CASE("WindowPatch and WindowHalo helpers validate specs, handle overflows, 
 		REQUIRE(ExceedsHaloQuota(MAX_HALO_TOTAL_CHUNKS + 1, 1, 0, 0, 100));
 	}
 }
+
+TEST_CASE("Stacked Hive-partitioned windows strip unsupported partition_columns on Workers (DSK-OPT-030)", "[window]") {
+	TestCluster cluster(2, 2);
+	TestDirectory dir;
+	auto &conn = cluster.Coordinator();
+
+	const auto hive_dir = dir.Path("hive_win");
+	// Use 16 balanced Hive partitions so SplitScanFilesByPartition co-locates the scan across 2 Workers without a
+	// REPARTITION exchange (keeping child.inputs empty in PlaceWindow).
+	Run(conn, "COPY ("
+	          "  SELECT r::BIGINT AS id, (r % 16)::BIGINT AS g, ((r * 37) % 19 - 9)::BIGINT AS i "
+	          "  FROM range(0, 1600) t(r)"
+	          ") TO '" +
+	              hive_dir + "' (FORMAT parquet, PARTITION_BY (g))");
+	Run(conn, "CREATE VIEW hive_win AS SELECT id, g, i FROM read_parquet('" + hive_dir +
+	              "/*/*.parquet', hive_types = {'g': 'BIGINT'})");
+
+	// Single partitioned window over a Hive-partitioned scan preserves file partitioning and stays co-located.
+	const string single_sql = "SELECT id, g, count(DISTINCT i) OVER (PARTITION BY g ORDER BY id) AS c1 "
+	                          "FROM hive_win ORDER BY id";
+	const auto single_plan = Rows(*cluster.RunDistributed("EXPLAIN (FORMAT json) " + single_sql))[0];
+	INFO(single_plan);
+	REQUIRE_FALSE(StringUtil::Contains(CoordinatorPlanPrefix(single_plan), "WINDOW"));
+	REQUIRE_FALSE(StringUtil::Contains(single_plan, "\"REPARTITION\""));
+	cluster.Compare(single_sql, /*ordered=*/true);
+
+	// Co-located GROUP BY g followed by WINDOW PARTITION BY g has empty inputs and no file partition_columns.
+	const string grp_win_sql = "SELECT g, grp_sum, sum(grp_sum) OVER (PARTITION BY g) "
+	                           "FROM (SELECT g, sum(i) AS grp_sum FROM hive_win GROUP BY g) ORDER BY g";
+	const auto grp_win_plan = Rows(*cluster.RunDistributed("EXPLAIN (FORMAT json) " + grp_win_sql))[0];
+	INFO(grp_win_plan);
+	REQUIRE_FALSE(StringUtil::Contains(grp_win_plan, "\"REPARTITION\""));
+	cluster.Compare(grp_win_sql, /*ordered=*/true);
+
+	// Independent oracle: evaluate each window in its own single-window subquery joined on unique id, avoiding
+	// DuckDB's stacked Hive-partitioned PhysicalWindow bug.
+	const string oracle_sql = "SELECT w1.id, w1.g, w1.c1, w2.c2, w3.c3 "
+	                          "FROM ("
+	                          "  SELECT id, g, count(DISTINCT i) OVER (PARTITION BY g ORDER BY id) AS c1 FROM hive_win"
+	                          ") w1 "
+	                          "JOIN ("
+	                          "  SELECT id, round(cume_dist() OVER (PARTITION BY g ORDER BY i) * 4) / 4 AS c2 "
+	                          "  FROM hive_win"
+	                          ") w2 USING (id) "
+	                          "JOIN ("
+	                          "  SELECT id, sum(i) OVER (PARTITION BY g ORDER BY id DESC) AS c3 FROM hive_win"
+	                          ") w3 USING (id) "
+	                          "ORDER BY w1.id";
+	Run(conn, "SET duckskein_execution = 'off'");
+	const auto expected = Rows(*Run(conn, oracle_sql));
+	REQUIRE(expected.size() == 1600);
+	const auto expected_summary = Rows(*Run(conn, "SELECT count(*), sum(i) FROM hive_win"));
+	Run(conn, "SET duckskein_execution = 'on'");
+
+	const string stacked_sql = "SELECT id, g, "
+	                           "       count(DISTINCT i) OVER (PARTITION BY g ORDER BY id) AS c1, "
+	                           "       round(cume_dist() OVER (PARTITION BY g ORDER BY i) * 4) / 4 AS c2, "
+	                           "       sum(i) OVER (PARTITION BY g ORDER BY id DESC) AS c3 "
+	                           "FROM hive_win ORDER BY id";
+	const auto stacked_plan = Rows(*cluster.RunDistributed("EXPLAIN (FORMAT json) " + stacked_sql))[0];
+	INFO(stacked_plan);
+	REQUIRE_FALSE(StringUtil::Contains(CoordinatorPlanPrefix(stacked_plan), "WINDOW"));
+	REQUIRE_FALSE(StringUtil::Contains(stacked_plan, "\"REPARTITION\""));
+
+	REQUIRE(Rows(*cluster.RunDistributed(stacked_sql)) == expected);
+
+	Run(conn, "SET preserve_insertion_order = false");
+	Run(conn, "SET debug_force_external = true");
+	REQUIRE(Rows(*cluster.RunDistributed(stacked_sql)) == expected);
+
+	// Workers must remain healthy (not invalidated) for subsequent distributed queries.
+	REQUIRE(Rows(*cluster.RunDistributed("SELECT count(*), sum(i) FROM hive_win")) == expected_summary);
+}

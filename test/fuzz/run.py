@@ -96,6 +96,17 @@ class DataSet:
             if statement.read_back:
                 rows = self.cluster.execute(statement.read_back.replace("{target}", str(target)) + ";", "off", timeout)
         except SqlError as ex:
+            if mode == "off" and "INTERNAL Error:" in str(ex):
+                # Upstream DuckDB internal errors invalidate the Coordinator's DatabaseInstance before DuckSkein runs;
+                # verify Workers are still alive and restart cleanly instead of blaming the cluster.
+                for number, session in enumerate(self.cluster.sessions[1:], start=1):
+                    try:
+                        session.execute("SELECT 1;")
+                    except SqlError as worker_ex:
+                        self.restart()
+                        raise Failure(f"process {number} of the cluster has crashed: {worker_ex}") from None
+                self.restart()
+                return None, str(ex)
             self.check_processes()
             return None, str(ex)
         return rows if statement.ordered else sorted(rows), None
@@ -115,6 +126,8 @@ class DataSet:
         except SessionTimeout:
             self.restart()
             return "too slow"
+        if error and "INTERNAL Error:" in error:
+            return "local internal error: " + error_kind(error)
         try:
             cluster_rows, cluster_error = self.run(statement, "force", CLUSTER_TIMEOUT_S)
         except SessionTimeout:

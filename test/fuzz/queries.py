@@ -198,7 +198,11 @@ class Generator:
         aggregate = self.rng.choice(["min", "max", "avg", "count"])
         condition = Sql(self.number(inner, 0), " = ", self.number(source, 0))
         extra = optional(" AND ", self.number(inner, 0), " <> ", self.number(source, 0))
-        return Sql(f"SELECT {aggregate}(", self.number(inner, 0), ") FROM ", inner.sql, " WHERE ", condition, extra)
+        value = Sql(f"{aggregate}(", self.number(inner, 0), ")")
+        if aggregate == "avg":
+            # Round to quarter-integers so downstream SUM/window sums over LATERAL stay order-independent.
+            value = quarters(value)
+        return Sql("SELECT ", value, " FROM ", inner.sql, " WHERE ", condition, extra)
 
     def expression(self, source, kind=None):
         """Returns the kind of an expression and the expression."""
