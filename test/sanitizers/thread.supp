@@ -3,3 +3,5 @@ race:duckdb::JoinHashTable::ScanStructure::NextInnerJoin
 race:duckdb::JoinHashTable::ScanStructure::NextRightSemiOrAntiJoin
 # DuckDB 2.0.1: every database that opens sets the same global function pointers of the ICU extension again.
 race:duckdb::ICUStrptime::TailPatch
+# DuckDB 2.0.1 (mbedTLS): concurrent AES key setup initializes static lookup tables without synchronization.
+race:mbedtls_aes_setkey_enc

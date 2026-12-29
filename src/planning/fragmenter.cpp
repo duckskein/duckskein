@@ -86,6 +86,16 @@ bool IsPartitionedBy(const Fragment &fragment, const vector<idx_t> &columns) {
 	});
 }
 
+// Whether every pipeline source beneath `root` can supply `partition_info` (e.g. Hive file partition columns).
+bool AllSourcesSupportPartitioning(const PhysicalOperator &root, const OperatorPartitionInfo &partition_info) {
+	for (const auto &source : root.GetSources()) {
+		if (!source.get().SupportsPartitioning(partition_info)) {
+			return false;
+		}
+	}
+	return true;
+}
+
 vector<idx_t> Range(idx_t count) {
 	vector<idx_t> result;
 	for (idx_t i = 0; i < count; i++) {
@@ -2054,7 +2064,10 @@ Fragment Fragmenter::PlaceWindow(PhysicalWindow &op, const vector<idx_t> &prefer
 	}
 	KeepNullKeysTogether(child);
 	Attach(op.children[0], child);
-	if (!child.inputs.empty()) {
+	// Strip inherited file-partition metadata both across exchanges and when DuckDB's window planner attached
+	// partition_columns to a stacked PhysicalWindow whose pipeline source cannot supply them.
+	if (!child.inputs.empty() || (op.partition_info.RequiresPartitionColumns() &&
+	                              !AllSourcesSupportPartitioning(child.root.get(), op.partition_info))) {
 		ForgetFilePartitions(op);
 	}
 	child.root = op;
