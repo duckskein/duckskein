@@ -1346,7 +1346,9 @@ void CoordinatorQuery::ServeWorker(idx_t worker) {
 			const bool non_transport_failure =
 			    failed && !IsDuckSkeinError(failure_error, DuckSkeinErrorClass::WORKER_LOST) &&
 			    !IsDuckSkeinError(failure_error, DuckSkeinErrorClass::WORKER_UNAVAILABLE);
-			mark_unavailable = !stopping && !stopped_workers[worker] && !non_transport_failure;
+			// If a sibling Worker reported WORKER_LOST first and Stop() already set stopping=true, this node's own
+			// connection drop before QUERY_STOPPED / Stop()'s close timeout still confirms the peer Worker is lost.
+			mark_unavailable = (!stopping || failed) && !stopped_workers[worker] && !non_transport_failure;
 		}
 		if (!failed && !stopping) {
 			failed = true;
