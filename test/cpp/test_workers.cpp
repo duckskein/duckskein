@@ -1,6 +1,7 @@
 #include "test_certificates.hpp"
 #include "test_cluster.hpp"
 
+#include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/main/query_result_stream.hpp"
 #include "duckdb/main/valid_checker.hpp"
 #include "duckskein/cluster/cluster_manager.hpp"
@@ -11,8 +12,13 @@
 #include "duckskein/network/tcp_transport.hpp"
 #include "duckskein_extension.hpp"
 
+#include <chrono>
+#include <condition_variable>
 #include <filesystem>
 #include <future>
+#include <mutex>
+#include <thread>
+#include <unordered_set>
 
 using namespace duckdb;
 using namespace duckdb::duckskein;
@@ -47,6 +53,24 @@ public:
 	string ActiveQueries(idx_t worker) {
 		return GetText(cluster.Coordinator(), "SELECT active_queries FROM duckskein_workers() WHERE endpoint = '" +
 		                                          cluster.Endpoint(worker) + "'");
+	}
+	// Polls `condition` until it returns true, yielding between iterations and failing after `limit`.
+	template <class CONDITION>
+	void WaitUntil(CONDITION &&condition, std::chrono::seconds limit = std::chrono::seconds(30)) {
+		const auto deadline = std::chrono::steady_clock::now() + limit;
+		while (!condition()) {
+			if (std::chrono::steady_clock::now() >= deadline) {
+				FAIL("timed out waiting for condition");
+			}
+			std::this_thread::yield();
+		}
+	}
+	// Waits until every reachable Worker reports zero active queries.
+	void WaitForNoActiveQueries() {
+		WaitUntil([&]() {
+			return GetText(cluster.Coordinator(),
+			               "SELECT count(*) FROM duckskein_workers() WHERE active_queries > 0") == "0";
+		});
 	}
 	void CheckCluster() {
 		REQUIRE(Rows(*cluster.RunDistributed("SELECT count(*), sum(i) FROM source")) ==
@@ -178,6 +202,71 @@ string GetError(Connection &connection, const string &sql) {
 	REQUIRE(result->HasError());
 	return result->GetError();
 }
+
+// Signals once every Worker has finished the build side's initial exchange and entered the slow join, guaranteeing
+// all START_QUERY and peer JOIN_QUERY links are established while the probe stage waits on the runtime filter.
+struct BuildRunningLatch {
+	static std::mutex &Lock() {
+		static std::mutex lock;
+		return lock;
+	}
+	static BuildRunningLatch *&Active() {
+		static BuildRunningLatch *active = nullptr;
+		return active;
+	}
+	static void Signal(DataChunk &args, ExpressionState &state, Vector &result) {
+		if (args.size() > 0) {
+			std::lock_guard<std::mutex> guard(Lock());
+			if (auto *latch = Active()) {
+				if (latch->reached.insert(state.GetContext().db.get()).second) {
+					latch->changed.notify_all();
+				}
+			}
+		}
+		UnaryExecutor::Execute<int64_t, bool>(args.data[0], result, args.size(), [](int64_t) { return true; });
+	}
+	static void SignalProbe(DataChunk &args, ExpressionState &, Vector &result) {
+		if (args.size() > 0) {
+			std::lock_guard<std::mutex> guard(Lock());
+			if (auto *latch = Active()) {
+				latch->probe_ran = true;
+			}
+		}
+		UnaryExecutor::Execute<int64_t, bool>(args.data[0], result, args.size(), [](int64_t) { return true; });
+	}
+
+	explicit BuildRunningLatch(idx_t expected_p) : expected(expected_p) {
+		std::lock_guard<std::mutex> guard(Lock());
+		Active() = this;
+	}
+	~BuildRunningLatch() {
+		std::lock_guard<std::mutex> guard(Lock());
+		Active() = nullptr;
+	}
+
+	bool ProbeRan() const {
+		std::lock_guard<std::mutex> guard(Lock());
+		return probe_ran;
+	}
+
+	bool WaitForAll(const BackgroundQuery &query, std::chrono::seconds limit) {
+		const auto deadline = std::chrono::steady_clock::now() + limit;
+		std::unique_lock<std::mutex> guard(Lock());
+		while (reached.size() < expected && query.IsRunning()) {
+			if (std::chrono::steady_clock::now() >= deadline) {
+				return false;
+			}
+			changed.wait_for(guard, std::chrono::milliseconds(10),
+			                 [&]() { return reached.size() >= expected || !query.IsRunning(); });
+		}
+		return reached.size() >= expected && query.IsRunning();
+	}
+
+	const idx_t expected;
+	std::condition_variable changed;
+	std::unordered_set<const DatabaseInstance *> reached;
+	bool probe_ran = false;
+};
 
 } // namespace
 
@@ -317,8 +406,8 @@ TEST_CASE("A Worker finishes its queries before its database closes (DSK-CLUSTER
 	Run(client, "SELECT 1");
 
 	// The thread that served the query closes the database when it ends.
-	while (GetText(coordinator, "SELECT count(*) FROM duckskein_workers() WHERE available") != "2") {
-	}
+	fixture.WaitUntil(
+	    [&]() { return GetText(coordinator, "SELECT count(*) FROM duckskein_workers() WHERE available") == "2"; });
 	REQUIRE(GetText(coordinator, "SELECT problem IS NOT NULL AND build_id IS NULL FROM duckskein_workers() "
 	                             "WHERE NOT available") == "true");
 	fixture.CheckCluster();
@@ -369,7 +458,11 @@ TEST_CASE("A Worker that stops ends its queries (DSK-CLUSTER-005)", "[workers]")
 	SECTION("Without any Worker") {
 		fixture.cluster.Close(2);
 		Run(fixture.cluster.Coordinator(), "CALL duckskein_stop_worker()");
-		Run(fixture.cluster.Coordinator(), "FROM duckskein_workers()");
+		// Worker 2 closes its database once its last connection thread drops its reference.
+		fixture.WaitUntil([&]() {
+			return GetText(fixture.cluster.Coordinator(), "SELECT count(*) FROM duckskein_workers() WHERE available") ==
+			       "0";
+		});
 		REQUIRE_THAT(fixture.cluster.FailDistributed("SELECT sum(i) FROM source"),
 		             Contains("DuckSkein NO_AVAILABLE_WORKERS"));
 		Run(fixture.cluster.Coordinator(), "SET duckskein_execution = 'on'");
@@ -407,8 +500,7 @@ TEST_CASE("A Worker that stops gives its queries time to end (DSK-CLUSTER-005)",
 	    std::async(std::launch::async, [&]() { return stopping.Query("CALL duckskein_stop_worker(60000)"); });
 	const auto problem =
 	    "SELECT problem FROM duckskein_workers() WHERE endpoint = '" + fixture.cluster.Endpoint(1) + "'";
-	while (GetText(observer, problem) != "it is stopping") {
-	}
+	fixture.WaitUntil([&]() { return GetText(observer, problem) == "it is stopping"; });
 	ManualCoordinator late(fixture.cluster.Endpoint(1));
 	late.Send(MessageType::START_QUERY, late.Encode(late.StartMessage({fixture.cluster.Endpoint(1)})));
 	REQUIRE_THAT(late.WaitForError(), Contains("WORKER_UNAVAILABLE") && Contains("it is stopping"));
@@ -651,10 +743,7 @@ TEST_CASE("Queries do not disturb each other (DSK-EXCHANGE-012, DSK-EXCHANGE-013
 			REQUIRE(client.get() == vector<string>(3, "30000 | 74985000"));
 		}
 	}
-	for (idx_t worker = 1; worker < 3; worker++) {
-		while (fixture.ActiveQueries(worker) != "0") {
-		}
-	}
+	fixture.WaitForNoActiveQueries();
 }
 
 TEST_CASE("Queries return all memory (DSK-EXCHANGE-004)", "[workers]") {
@@ -688,14 +777,33 @@ TEST_CASE("Queries return all memory (DSK-EXCHANGE-004)", "[workers]") {
 
 TEST_CASE("A stage that waits for a runtime filter can be stopped (DSK-FILTER-004, DSK-FILTER-011)", "[workers]") {
 	WorkerFixture fixture;
+	BuildRunningLatch latch(3);
+	for (idx_t worker = 0; worker < 3; worker++) {
+		ExtensionLoader loader(*fixture.cluster.Instance(worker).instance, "test_workers");
+		loader.RegisterFunction(ScalarFunction("test_signal_build_running", {LogicalType::BIGINT}, LogicalType::BOOLEAN,
+		                                       BuildRunningLatch::Signal));
+		loader.RegisterFunction(ScalarFunction("test_signal_probe_ran", {LogicalType::BIGINT}, LogicalType::BOOLEAN,
+		                                       BuildRunningLatch::SignalProbe));
+	}
+	auto &observer = fixture.cluster.Coordinator();
 	Connection client(fixture.cluster.Instance(0));
 	Run(client, "SET duckskein_execution = 'force'");
-	// The keys are the result of an aggregation that takes minutes.
-	const string sql = "SELECT count(*) FROM source p JOIN (SELECT i FROM source, unnest(range(100000)) t(u), "
-	                   "unnest(range(1000)) s(v) WHERE i % 10 = 3 GROUP BY i HAVING sum(hash(u, v)) > 0) b USING (i)";
+	// The probe side aggregates in its own stage (which waits for the runtime filter of `b`), while `b` first
+	// repartitions `d` across all Workers before signaling `test_signal_build_running` and entering a slow 3-way join.
+	const string sql =
+	    "SELECT count(*) FROM (SELECT i, count(*) AS c FROM source WHERE test_signal_probe_ran(i) GROUP BY i) p JOIN ("
+	    "SELECT d.i FROM (SELECT i FROM source WHERE i % 10 = 3 GROUP BY i "
+	    "HAVING test_signal_build_running(count(*))) d "
+	    "JOIN source b1 ON (d.i // 10) % 4 = b1.i % 4 "
+	    "JOIN source b2 ON (d.i // 10) % 4 = b2.i % 4 "
+	    "GROUP BY d.i HAVING sum(hash(d.i, b1.i, b2.i)) > 0) b USING (i)";
+	const auto explained = Rows(*Run(client, "EXPLAIN " + sql))[0];
+	REQUIRE_THAT(explained, Contains("test_signal_probe_ran"));
 	BackgroundQuery joined(client, sql);
-	while (joined.IsRunning() && fixture.ActiveQueries(1) != "1") {
-	}
+	REQUIRE(latch.WaitForAll(joined, std::chrono::seconds(30)));
+	REQUIRE(GetText(observer, "SELECT count(*) FROM duckskein_workers() WHERE active_queries = 1") == "3");
+	// Stage 0 must still be blocked in WaitForStart waiting for Runtime Filter 0 and have scanned zero rows.
+	REQUIRE_FALSE(latch.ProbeRan());
 	string expected;
 	SECTION("By the user") {
 		client.Interrupt();
@@ -707,8 +815,7 @@ TEST_CASE("A stage that waits for a runtime filter can be stopped (DSK-FILTER-00
 		expected = "WORKER_LOST";
 	}
 	REQUIRE_THAT(joined.WaitForError(), Contains(expected));
-	while (fixture.ActiveQueries(1) != "0") {
-	}
+	fixture.WaitForNoActiveQueries();
 	fixture.CheckCluster();
 }
 
@@ -948,14 +1055,14 @@ TEST_CASE("A forced stop finishes a draining Worker before returning and rejects
 	BackgroundQuery draining(drainer, "CALL duckskein_stop_worker(60000)");
 	Connection observer(worker_db);
 	// Wait until the Worker enters draining state so duckskein_create_cluster and forced stop race with it.
-	const auto drain_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-	while (!StringUtil::Contains(GetText(fixture.cluster.Coordinator(), "SELECT problem FROM duckskein_workers() "
-	                                                                    "WHERE endpoint = '" +
-	                                                                        endpoint + "'"),
-	                             "stopping")) {
-		REQUIRE(std::chrono::steady_clock::now() < drain_deadline);
-		std::this_thread::yield();
-	}
+	fixture.WaitUntil(
+	    [&]() {
+		    return StringUtil::Contains(
+		        GetText(fixture.cluster.Coordinator(),
+		                "SELECT problem FROM duckskein_workers() WHERE endpoint = '" + endpoint + "'"),
+		        "stopping");
+	    },
+	    std::chrono::seconds(10));
 	REQUIRE_THAT(GetError(observer, "CALL duckskein_create_cluster('while_stopping')"),
 	             Contains("WORKER_UNAVAILABLE") && Contains("stopping"));
 

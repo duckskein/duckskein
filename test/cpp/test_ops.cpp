@@ -1036,7 +1036,8 @@ TEST_CASE("Metrics accurately classify abandoned streams, LIMIT stops, broadcast
 			c.producer = 0;
 			bcast_consumers.push_back(std::move(c));
 		}
-		ExchangeOutput bcast(0, std::move(bcast_consumers), 1024ULL * 1024ULL, Allocator::DefaultAllocator(), metrics);
+		ExchangeOutput bcast(0, std::move(bcast_consumers), 1024ULL * 1024ULL, Allocator::DefaultAllocator(),
+		                     /*compress_chunks=*/true, metrics);
 
 		const auto r0 = ReadMetrics(conn).at("exchange_rows_sent").value;
 		auto c1 = make_chunk();
@@ -1071,7 +1072,8 @@ TEST_CASE("Metrics accurately classify abandoned streams, LIMIT stops, broadcast
 			c.spool = make_uniq<SpoolWriter>(fs, Allocator::DefaultAllocator(), dir.Path("p2p_spool"));
 			p2p_consumers.push_back(std::move(c));
 		}
-		ExchangeOutput p2p(1, std::move(p2p_consumers), 1024ULL * 1024ULL, Allocator::DefaultAllocator(), metrics);
+		ExchangeOutput p2p(1, std::move(p2p_consumers), 1024ULL * 1024ULL, Allocator::DefaultAllocator(),
+		                   /*compress_chunks=*/true, metrics);
 
 		auto c4 = make_chunk();
 		p2p.Send(0, c4);
@@ -4631,7 +4633,8 @@ TEST_CASE("Worker admission pre-checks, streaming write lifecycle, exchange acco
 			closed_link->Close();
 			vector<ExchangeOutput::Consumer> consumers(1);
 			consumers[0].link = closed_link;
-			ExchangeOutput out(0, std::move(consumers), 1024ULL * 1024ULL, Allocator::DefaultAllocator(), metrics);
+			ExchangeOutput out(0, std::move(consumers), 1024ULL * 1024ULL, Allocator::DefaultAllocator(),
+			                   /*compress_chunks=*/true, metrics);
 
 			const auto before = ReadMetrics(conn);
 			auto chunk = make_chunk();
@@ -4652,7 +4655,8 @@ TEST_CASE("Worker admission pre-checks, streaming write lifecycle, exchange acco
 				link->Close();
 				consumers[i].link = std::move(link);
 			}
-			ExchangeOutput out(1, std::move(consumers), 1024ULL * 1024ULL, Allocator::DefaultAllocator(), metrics);
+			ExchangeOutput out(1, std::move(consumers), 1024ULL * 1024ULL, Allocator::DefaultAllocator(),
+			                   /*compress_chunks=*/true, metrics);
 
 			const auto before = ReadMetrics(conn);
 			auto chunk = make_chunk();
@@ -4672,7 +4676,8 @@ TEST_CASE("Worker admission pre-checks, streaming write lifecycle, exchange acco
 			vector<ExchangeOutput::Consumer> consumers(2);
 			consumers[0].spool = make_uniq<SpoolWriter>(fs, Allocator::DefaultAllocator(), dir.Path("mixed_spool"));
 			consumers[1].link = closed_link;
-			ExchangeOutput out(2, std::move(consumers), 1024ULL * 1024ULL, Allocator::DefaultAllocator(), metrics);
+			ExchangeOutput out(2, std::move(consumers), 1024ULL * 1024ULL, Allocator::DefaultAllocator(),
+			                   /*compress_chunks=*/true, metrics);
 
 			const auto before = ReadMetrics(conn);
 			auto chunk = make_chunk();
@@ -4754,7 +4759,8 @@ TEST_CASE("Worker admission pre-checks, streaming write lifecycle, exchange acco
 			CloseOnFirstWriteFS mock_fs;
 			vector<ExchangeOutput::Consumer> consumers(1);
 			consumers[0].spool = make_uniq<SpoolWriter>(mock_fs, Allocator::DefaultAllocator(), "mock://p2p_split");
-			ExchangeOutput out(0, std::move(consumers), 1024ULL * 1024ULL, Allocator::DefaultAllocator(), metrics);
+			ExchangeOutput out(0, std::move(consumers), 1024ULL * 1024ULL, Allocator::DefaultAllocator(),
+			                   /*compress_chunks=*/true, metrics);
 			mock_fs.on_first_write = [&]() {
 				out.CloseConsumer(0);
 			};
@@ -4775,7 +4781,8 @@ TEST_CASE("Worker admission pre-checks, streaming write lifecycle, exchange acco
 			CloseOnFirstWriteFS mock_fs;
 			vector<ExchangeOutput::Consumer> consumers(1);
 			consumers[0].spool = make_uniq<SpoolWriter>(mock_fs, Allocator::DefaultAllocator(), "mock://bcast_split");
-			ExchangeOutput out(1, std::move(consumers), 1024ULL * 1024ULL, Allocator::DefaultAllocator(), metrics);
+			ExchangeOutput out(1, std::move(consumers), 1024ULL * 1024ULL, Allocator::DefaultAllocator(),
+			                   /*compress_chunks=*/true, metrics);
 			mock_fs.on_first_write = [&]() {
 				out.CloseConsumer(0);
 			};
@@ -4805,6 +4812,8 @@ TEST_CASE("Worker admission pre-checks, streaming write lifecycle, exchange acco
 		auto start = RawCoordinator::StartMessage("ordered-credit-stop", {w0_ep});
 		start.position = 0;
 		start.exchange_credit_bytes = 1024ULL * 1024ULL;
+		// Disable adaptive LZ4 so repetitive padding exceeds the 1 MiB credit window deterministically.
+		start.exchange_compression = false;
 		start.session = SessionSemanticsManifest::CaptureFromContext(*worker_conn.context);
 
 		Exchange gather_ex;
@@ -4872,6 +4881,8 @@ TEST_CASE("Worker admission pre-checks, streaming write lifecycle, exchange acco
 		auto start = RawCoordinator::StartMessage("range-credit-stop", {w0_ep});
 		start.position = 0;
 		start.exchange_credit_bytes = 1024ULL * 1024ULL;
+		// Disable adaptive LZ4 so repetitive padding exceeds the 1 MiB credit window deterministically.
+		start.exchange_compression = false;
 		start.session = SessionSemanticsManifest::CaptureFromContext(*worker_conn.context);
 
 		Exchange range_ex;
@@ -4940,6 +4951,8 @@ TEST_CASE("Worker admission pre-checks, streaming write lifecycle, exchange acco
 		auto start = RawCoordinator::StartMessage("materialized-window-patch-stop", {w0_ep});
 		start.position = 0;
 		start.exchange_credit_bytes = 1024ULL * 1024ULL;
+		// Disable adaptive LZ4 so repetitive padding exceeds the 1 MiB credit window deterministically.
+		start.exchange_compression = false;
 		start.session = SessionSemanticsManifest::CaptureFromContext(*worker_conn.context);
 
 		Exchange patch_ex;

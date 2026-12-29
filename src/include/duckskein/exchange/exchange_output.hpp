@@ -33,7 +33,7 @@ public:
 	};
 
 	ExchangeOutput(uint32_t exchange, vector<Consumer> consumers, idx_t window_bytes, Allocator &allocator,
-	               shared_ptr<MetricsRegistry> metrics = nullptr);
+	               bool compress_chunks = true, shared_ptr<MetricsRegistry> metrics = nullptr);
 	~ExchangeOutput();
 
 	idx_t ConsumerCount() const {
@@ -90,6 +90,7 @@ private:
 	const uint32_t exchange;
 	const idx_t window_bytes;
 	Allocator &allocator;
+	const bool compress_chunks;
 	const shared_ptr<MetricsRegistry> metrics;
 
 	mutable std::mutex lock;

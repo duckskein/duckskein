@@ -30,9 +30,11 @@ optional_idx FindPosition(const vector<idx_t> &participants, idx_t participant) 
 
 QueryExchanges::QueryExchanges(DatabaseInstance &db_p, idx_t position_p, idx_t participant_count,
                                const vector<Exchange> &exchanges, idx_t credit_bytes, string spool_directory_p,
-                               optional_ptr<FileSystem> spool_fs_p, close_sender_t send_close_p)
+                               optional_ptr<FileSystem> spool_fs_p, bool exchange_compression_p,
+                               close_sender_t send_close_p)
     : db(db_p), spool_fs(spool_fs_p ? *spool_fs_p : FileSystem::GetFileSystem(db_p)), position(position_p),
-      spool_directory(std::move(spool_directory_p)), send_close(std::move(send_close_p)) {
+      spool_directory(std::move(spool_directory_p)), exchange_compression(exchange_compression_p),
+      send_close(std::move(send_close_p)) {
 	for (idx_t i = 0; i < participant_count; i++) {
 		links.push_back(i == position ? nullptr : make_shared_ptr<Link>(BufferAllocator::Get(db)));
 	}
@@ -172,8 +174,9 @@ void QueryExchanges::CreateOutput(State &state, idx_t window_bytes) {
 		}
 		consumers.push_back(std::move(consumer));
 	}
-	state.output = make_shared_ptr<ExchangeOutput>(exchange.id, std::move(consumers), window_bytes,
-	                                               BufferAllocator::Get(db), MetricsRegistry::Get(db));
+	state.output =
+	    make_shared_ptr<ExchangeOutput>(exchange.id, std::move(consumers), window_bytes, BufferAllocator::Get(db),
+	                                    exchange_compression, MetricsRegistry::Get(db));
 }
 
 bool QueryExchanges::ExchangesRowsWith(idx_t participant) const {

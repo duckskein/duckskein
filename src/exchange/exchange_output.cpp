@@ -12,9 +12,9 @@ namespace duckdb {
 namespace duckskein {
 
 ExchangeOutput::ExchangeOutput(uint32_t exchange_p, vector<Consumer> consumers_p, idx_t window_bytes_p,
-                               Allocator &allocator_p, shared_ptr<MetricsRegistry> metrics_p)
-    : exchange(exchange_p), window_bytes(window_bytes_p), allocator(allocator_p), metrics(std::move(metrics_p)),
-      rows_sent(consumers_p.size()) {
+                               Allocator &allocator_p, bool compress_chunks_p, shared_ptr<MetricsRegistry> metrics_p)
+    : exchange(exchange_p), window_bytes(window_bytes_p), allocator(allocator_p), compress_chunks(compress_chunks_p),
+      metrics(std::move(metrics_p)), rows_sent(consumers_p.size()) {
 	for (auto &target : consumers_p) {
 		ConsumerState state;
 		state.target = std::move(target);
@@ -103,8 +103,7 @@ void ExchangeOutput::Send(idx_t consumer_idx, unique_ptr<DataChunk> &chunk) {
 			delivered_rows = row_count;
 		}
 	} else {
-		delivered_rows =
-		    SendMessages(consumer, ChunkCodec::Encode(exchange, *chunk, consumer.target.spool != nullptr, allocator));
+		delivered_rows = SendMessages(consumer, ChunkCodec::Encode(exchange, *chunk, compress_chunks, allocator));
 		chunk->Reset();
 	}
 	if (delivered_rows > 0) {
@@ -126,8 +125,7 @@ void ExchangeOutput::SendToAll(unique_ptr<DataChunk> &chunk) {
 	const bool any_remote = std::any_of(consumers.begin(), consumers.end(),
 	                                    [](const ConsumerState &consumer) { return !consumer.target.input; });
 	if (any_remote) {
-		const bool to_files = consumers[0].target.spool != nullptr;
-		const auto messages = ChunkCodec::Encode(exchange, *chunk, to_files, allocator);
+		const auto messages = ChunkCodec::Encode(exchange, *chunk, compress_chunks, allocator);
 		for (auto &consumer : consumers) {
 			if (!consumer.target.input) {
 				const auto delivered = SendMessages(consumer, messages);
@@ -166,17 +164,28 @@ void ExchangeOutput::Finish() {
 			return;
 		}
 	}
-	auto end = make_shared_ptr<MemoryStream>();
-	end->Write(exchange);
-	bool delivered = true;
-	vector<pair<shared_ptr<Link>, uint64_t>> sent_seqs;
 	for (auto &consumer : consumers) {
 		auto &target = consumer.target;
 		if (target.input) {
 			target.input->Finish(target.producer);
 		} else if (target.spool) {
 			target.spool->Finish();
-		} else {
+		}
+	}
+	auto end = make_shared_ptr<MemoryStream>();
+	end->Write(exchange);
+	// Send EXCHANGE_END and record remote_end_seqs / finished atomically under lock so a concurrent Cancel() cannot
+	// race after EXCHANGE_END was sent or observe finished == false after EXCHANGE_END reached the peer.
+	// Lock order: ExchangeOutput::lock -> Link::lock (matches HasWrittenEndTo).
+	std::lock_guard<std::mutex> guard(lock);
+	if (cancelled) {
+		return;
+	}
+	bool delivered = true;
+	vector<pair<shared_ptr<Link>, uint64_t>> sent_seqs;
+	for (auto &consumer : consumers) {
+		auto &target = consumer.target;
+		if (!target.input && !target.spool) {
 			const auto seq = target.link->Send(MessageType::EXCHANGE_END, end);
 			if (seq == 0) {
 				delivered = false;
@@ -185,8 +194,7 @@ void ExchangeOutput::Finish() {
 			}
 		}
 	}
-	std::lock_guard<std::mutex> guard(lock);
-	if (delivered && !cancelled) {
+	if (delivered) {
 		remote_end_seqs = std::move(sent_seqs);
 		finished.store(true);
 	}

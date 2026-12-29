@@ -62,32 +62,17 @@ idx_t SumChunkBytes(const vector<string> &chunks) {
 	return total;
 }
 
-vector<unique_ptr<DataChunk>> DecodeHaloChunks(const vector<string> &chunks, const vector<LogicalType> &types,
-                                               Allocator &allocator) {
-	vector<unique_ptr<DataChunk>> out;
-	out.reserve(chunks.size());
-	for (const auto &bytes : chunks) {
-		auto decoded = make_uniq<DataChunk>();
-		ChunkCodec::DecodeRows(const_data_ptr_cast(bytes.data()), bytes.size(), types, *decoded, allocator);
-		if (decoded->size() > 0) {
-			out.push_back(std::move(decoded));
-		}
-	}
-	return out;
-}
-
-void AppendHaloChunks(vector<unique_ptr<DataChunk>> &chunks, const vector<LogicalType> &types, BufferManager &bm,
-                      unique_ptr<ColumnDataCollection> &dest, ColumnDataAppendState &append_state) {
-	if (chunks.empty()) {
+void AppendHaloChunk(DataChunk &chunk, const vector<LogicalType> &types, BufferManager &bm,
+                     unique_ptr<ColumnDataCollection> &dest, ColumnDataAppendState &append_state) {
+	if (chunk.size() == 0) {
 		return;
 	}
 	if (!dest) {
 		dest = make_uniq<ColumnDataCollection>(bm, types);
 		dest->InitializeAppend(append_state);
 	}
-	for (auto &chunk : chunks) {
-		dest->Append(append_state, *chunk);
-	}
+	dest->Append(append_state, chunk);
+	chunk.Destroy();
 }
 
 void SendBatchedHaloDelivery(Link &link, uint32_t stage, vector<string> &leading_chunks,
@@ -1149,7 +1134,10 @@ CoordinatorQuery::CoordinatorQuery(ClientContext &context, shared_ptr<const Dist
     : plan(std::move(plan_p)), query_id(UUID::ToString(UUID::GenerateRandomUUID())),
       settings(TransportSettings::Read(*context.db)), session(SessionSemanticsManifest::CaptureFromContext(context)),
       transaction_start(MetaTransaction::Get(context).start_timestamp),
-      exchange_credit_bytes(GetExchangeCredit(context)), fs(FileSystem::GetFileSystem(*context.db)),
+      exchange_credit_bytes(GetExchangeCredit(context)),
+      exchange_compression(QuerySettings::Read(context).exchange_compression),
+      runtime_filter_max_wait_ms(QuerySettings::Read(context).runtime_filter_max_wait_ms),
+      fs(FileSystem::GetFileSystem(*context.db)),
       spool_directory(CreateSpoolDirectory(context, FileSystem::GetFileSystem(context), *plan, query_id)),
       new_directory(std::move(new_directory_p)),
       serialized_secrets(CollectQuerySecrets(context, settings, *plan, spool_directory)),
@@ -1158,6 +1146,7 @@ CoordinatorQuery::CoordinatorQuery(ClientContext &context, shared_ptr<const Dist
       statistics(plan->stages.size()), filters(plan->filters.size()),
       exchanges(*context.db, plan->Coordinator(), plan->Coordinator() + 1, plan->exchanges, exchange_credit_bytes,
                 spool_directory, spool_session ? optional_ptr<FileSystem>(spool_session->GetFileSystem()) : nullptr,
+                exchange_compression,
                 [this](idx_t worker, uint32_t exchange) { SendExchangeClose(worker, exchange); }) {
 }
 
@@ -1269,6 +1258,8 @@ StartQueryMessage CoordinatorQuery::CreateStartMessage(idx_t worker) const {
 	start.filters = plan->filters;
 	start.new_directory = new_directory;
 	start.serialized_secrets = serialized_secrets;
+	start.runtime_filter_max_wait_ms = runtime_filter_max_wait_ms;
+	start.exchange_compression = exchange_compression;
 	return start;
 }
 
@@ -1444,12 +1435,18 @@ void CoordinatorQuery::HandleMessage(idx_t worker, MessageType type, AllocatedDa
 	case MessageType::WINDOW_SUMMARY:
 		HandleWindowSummary(worker, DecodeMessage<WindowSummaryMessage>(payload, db));
 		break;
-	case MessageType::WINDOW_HALO_INFO:
-		HandleWindowHaloInfo(worker, DecodeMessage<WindowHaloInfoMessage>(payload, db));
+	case MessageType::WINDOW_HALO_INFO: {
+		auto info = DecodeMessage<WindowHaloInfoMessage>(payload, db);
+		payload.Reset();
+		HandleWindowHaloInfo(worker, std::move(info));
 		break;
-	case MessageType::WINDOW_HALO_SLICE:
-		HandleWindowHaloSlice(worker, DecodeMessage<WindowHaloSliceMessage>(payload, db));
+	}
+	case MessageType::WINDOW_HALO_SLICE: {
+		auto slice = DecodeMessage<WindowHaloSliceMessage>(payload, db);
+		payload.Reset();
+		HandleWindowHaloSlice(worker, std::move(slice));
 		break;
+	}
 	default:
 		exchanges.HandleMessage(worker, type, std::move(payload));
 	}
@@ -1633,59 +1630,68 @@ void CoordinatorQuery::HandleWindowHaloInfo(idx_t worker, WindowHaloInfoMessage 
 		state.accumulated_chunks += frame_chunks;
 		state.accumulated_bytes += frame_bytes;
 	}
-	auto decoded_head = DecodeHaloChunks(msg.info.head_chunks, exchange.window_halo.input_types, allocator);
-	auto decoded_tail = DecodeHaloChunks(msg.info.tail_chunks, exchange.window_halo.input_types, allocator);
-	msg.info.head_chunks.clear();
-	msg.info.tail_chunks.clear();
-
 	const idx_t max_head_rows = MaxValue(exchange.window_halo.rows_following, exchange.window_halo.global_first_rows);
 	const idx_t max_tail_rows = MaxValue(exchange.window_halo.rows_preceding, exchange.window_halo.global_last_rows);
 	auto &bm = BufferManager::GetBufferManager(db);
+
+	// Stream decode and append one chunk at a time so BufferAllocator-accounted decoded string buffers are released
+	// immediately instead of keeping all head and tail chunks live across concurrent Worker connections.
+	auto stream_append = [&](vector<string> &raw_chunks, bool is_head) {
+		const idx_t row_limit = is_head ? max_head_rows : max_tail_rows;
+		for (auto &bytes : raw_chunks) {
+			DataChunk decoded;
+			ChunkCodec::DecodeRows(const_data_ptr_cast(bytes.data()), bytes.size(), exchange.window_halo.input_types,
+			                       decoded, allocator);
+			bytes.clear();
+			bytes.shrink_to_fit();
+			std::lock_guard<std::mutex> guard(lock);
+			auto &state = window_halo_states[msg.stage];
+			auto &incoming = state.incoming_infos[producer_idx];
+			auto &dest = is_head ? incoming.head : incoming.tail;
+			auto &append_state = is_head ? incoming.head_append : incoming.tail_append;
+			AppendHaloChunk(decoded, exchange.window_halo.input_types, bm, dest, append_state);
+			if (dest && dest->Count() > row_limit) {
+				ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "MALFORMED_MESSAGE",
+				                    "window halo info row count exceeds specification");
+			}
+		}
+	};
+	stream_append(msg.info.head_chunks, /*is_head=*/true);
+	stream_append(msg.info.tail_chunks, /*is_head=*/false);
 
 	vector<idx_t> ready_row_counts;
 	vector<unique_ptr<ColumnDataCollection>> ready_heads;
 	vector<unique_ptr<ColumnDataCollection>> ready_tails;
 	bool send_deliveries = false;
-	{
+	if (!msg.has_more) {
 		std::lock_guard<std::mutex> guard(lock);
 		auto &state = window_halo_states[msg.stage];
 		auto &incoming = state.incoming_infos[producer_idx];
-		AppendHaloChunks(decoded_head, exchange.window_halo.input_types, bm, incoming.head, incoming.head_append);
-		AppendHaloChunks(decoded_tail, exchange.window_halo.input_types, bm, incoming.tail, incoming.tail_append);
-		if ((incoming.head && incoming.head->Count() > max_head_rows) ||
-		    (incoming.tail && incoming.tail->Count() > max_tail_rows)) {
-			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "MALFORMED_MESSAGE",
-			                    "window halo info row count exceeds specification");
-		}
-		if (!msg.has_more) {
-			// Release ColumnDataAppendState BufferHandles immediately so finished head/tail blocks can spill and are
-			// never kept pinned in window_halo_states after ready_heads/ready_tails are moved out and destroyed.
-			incoming.head_append = ColumnDataAppendState {};
-			incoming.tail_append = ColumnDataAppendState {};
-			incoming.complete = true;
-			incoming.row_count = msg.info.row_count;
-			state.contributors.insert(worker);
-			if (state.contributors.size() == producer_count) {
-				ready_row_counts.resize(producer_count);
-				ready_heads.resize(producer_count);
-				ready_tails.resize(producer_count);
-				for (idx_t p = 0; p < producer_count; p++) {
-					ready_row_counts[p] = state.incoming_infos[p].row_count;
-					ready_heads[p] = std::move(state.incoming_infos[p].head);
-					ready_tails[p] = std::move(state.incoming_infos[p].tail);
-				}
-				send_deliveries = true;
+		// Release ColumnDataAppendState BufferHandles immediately so finished head/tail blocks can spill and are
+		// never kept pinned in window_halo_states after ready_heads/ready_tails are moved out and destroyed.
+		incoming.head_append = ColumnDataAppendState {};
+		incoming.tail_append = ColumnDataAppendState {};
+		incoming.complete = true;
+		incoming.row_count = msg.info.row_count;
+		state.contributors.insert(worker);
+		if (state.contributors.size() == producer_count) {
+			ready_row_counts.resize(producer_count);
+			ready_heads.resize(producer_count);
+			ready_tails.resize(producer_count);
+			for (idx_t p = 0; p < producer_count; p++) {
+				ready_row_counts[p] = state.incoming_infos[p].row_count;
+				ready_heads[p] = std::move(state.incoming_infos[p].head);
+				ready_tails[p] = std::move(state.incoming_infos[p].tail);
 			}
+			send_deliveries = true;
 		}
 	}
-	decoded_head.clear();
-	decoded_tail.clear();
 	if (send_deliveries) {
 		for (idx_t p = 0; p < producer_count; p++) {
 			const auto participant = exchange.producers[p];
 			if (participant != plan->Coordinator()) {
 				auto delivery = ComputeRowHaloDelivery(exchange.window_halo, p, ready_row_counts, ready_heads,
-				                                       ready_tails, allocator);
+				                                       ready_tails, allocator, exchange_compression);
 				SendBatchedHaloDelivery(exchanges.GetLink(participant), msg.stage, delivery.leading_chunks,
 				                        delivery.trailing_chunks, allocator);
 			}

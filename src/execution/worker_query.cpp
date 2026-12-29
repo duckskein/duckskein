@@ -30,6 +30,8 @@
 #include "duckskein/planning/plan_operators.hpp"
 #include "duckskein/planning/scan_files.hpp"
 
+#include <chrono>
+
 namespace duckdb {
 namespace duckskein {
 
@@ -63,33 +65,17 @@ idx_t SumHaloChunkBytes(const vector<string> &chunks) {
 	return total;
 }
 
-vector<unique_ptr<DataChunk>> DecodeHaloChunks(const vector<string> &chunks, const vector<LogicalType> &types,
-                                               Allocator &allocator) {
-	vector<unique_ptr<DataChunk>> out;
-	out.reserve(chunks.size());
-	for (const auto &bytes : chunks) {
-		auto decoded = make_uniq<DataChunk>();
-		ChunkCodec::DecodeRows(const_data_ptr_cast(bytes.data()), bytes.size(), types, *decoded, allocator);
-		if (decoded->size() > 0) {
-			out.push_back(std::move(decoded));
-		}
-	}
-	return out;
-}
-
-void AppendHaloChunks(vector<unique_ptr<DataChunk>> &chunks, const vector<LogicalType> &types,
-                      BufferManager &buffer_manager, unique_ptr<ColumnDataCollection> &out,
-                      ColumnDataAppendState &append_state) {
-	if (chunks.empty()) {
+void AppendHaloChunk(DataChunk &chunk, const vector<LogicalType> &types, BufferManager &buffer_manager,
+                     unique_ptr<ColumnDataCollection> &out, ColumnDataAppendState &append_state) {
+	if (chunk.size() == 0) {
 		return;
 	}
 	if (!out) {
 		out = make_uniq<ColumnDataCollection>(buffer_manager, types);
 		out->InitializeAppend(append_state);
 	}
-	for (auto &chunk : chunks) {
-		out->Append(append_state, *chunk);
-	}
+	out->Append(append_state, chunk);
+	chunk.Destroy();
 }
 
 // Stands for a stage while DuckDB plans a statement. Instead of having a physical plan created, it restores the one
@@ -212,7 +198,8 @@ WorkerQuery::WorkerQuery(DatabaseInstance &db_p, const TransportSettings &settin
       spool_session(MaybeCreateWorkerSpoolSession(db, settings, message)),
       exchanges(db, message.position, message.workers.size() + 1, message.exchanges, message.exchange_credit_bytes,
                 message.spool_directory,
-                spool_session ? optional_ptr<FileSystem>(spool_session->GetFileSystem()) : nullptr) {
+                spool_session ? optional_ptr<FileSystem>(spool_session->GetFileSystem()) : nullptr,
+                message.exchange_compression) {
 }
 
 void WorkerQuery::ServeCoordinator(unique_ptr<TcpStream> connection) {
@@ -235,14 +222,24 @@ void WorkerQuery::ServeCoordinator(unique_ptr<TcpStream> connection) {
 		});
 	} catch (const std::exception &ex) {
 		const ErrorData error(ex);
-		// Without a connection, there is nobody to tell.
+		// Without a connection, there is nobody to tell. If STOP_QUERY already ran, its discard_files decision and
+		// QUERY_STOPPED reply are final, so only flush the already-queued QUERY_STOPPED before returning.
 		if (error.Type() != ExceptionType::CONNECTION) {
-			// The Coordinator would take a Worker that just leaves for lost, and not use it for the next queries.
-			ReportError(error);
-			link.Flush();
-			Stop();
-			link.Send(MessageType::QUERY_STOPPED);
-			link.Flush();
+			if (received_stop_query) {
+				link.Flush();
+			} else {
+				// The Coordinator would take a Worker that just leaves for lost, and not use it for the next queries.
+				ReportError(error);
+				link.Flush();
+				Stop();
+				link.Flush();
+				if (HasIncompleteCopy(link)) {
+					DiscardFiles();
+				}
+				stopped = true;
+				link.Send(MessageType::QUERY_STOPPED);
+				link.Flush();
+			}
 		}
 	}
 	if (!received_stop_query) {
@@ -253,17 +250,10 @@ void WorkerQuery::ServeCoordinator(unique_ptr<TcpStream> connection) {
 	Stop();
 	// If the connection broke without STOP_QUERY, the statement may have succeeded only if every COPY report finished
 	// and its EXCHANGE_END frame was written to the Coordinator link.
-	bool incomplete_copy = false;
-	if (!received_stop_query) {
-		std::lock_guard<std::mutex> guard(lock);
-		incomplete_copy = !copy_reports.empty() && std::any_of(copy_reports.begin(), copy_reports.end(),
-		                                                       [&](const shared_ptr<ExchangeOutput> &report) {
-			                                                       return !report->HasWrittenEndTo(link);
-		                                                       });
-	}
-	if (incomplete_copy) {
+	if (!received_stop_query && HasIncompleteCopy(link)) {
 		DiscardFiles();
 	}
+	stopped = true;
 }
 
 void WorkerQuery::StartThread(std::function<void()> run) {
@@ -286,11 +276,23 @@ void WorkerQuery::HandleCoordinatorMessage(MessageType type, AllocatedData paylo
 		break;
 	case MessageType::RUNTIME_FILTER: {
 		auto received = DecodeMessage<RuntimeFilterMessage>(payload, db);
+		shared_ptr<const JoinKeyFilter> keys = std::move(received.filter);
+		vector<shared_ptr<LateJoinKeyFilter>> to_activate;
 		{
 			std::lock_guard<std::mutex> guard(lock);
-			filters[received.id] = std::move(received.filter);
+			if (!filters.emplace(received.id, keys).second) {
+				break;
+			}
+			const auto late = late_filters.find(received.id);
+			if (late != late_filters.end()) {
+				to_activate = std::move(late->second);
+				late_filters.erase(late);
+			}
 		}
 		changed.notify_all();
+		for (const auto &slot : to_activate) {
+			slot->Activate(keys);
+		}
 		break;
 	}
 	case MessageType::RANGE_SPLITTERS: {
@@ -352,6 +354,7 @@ void WorkerQuery::HandleCoordinatorMessage(MessageType type, AllocatedData paylo
 	}
 	case MessageType::WINDOW_HALO_DATA: {
 		auto received = DecodeMessage<WindowHaloDataMessage>(payload, db);
+		payload.Reset();
 		const auto &exchange = exchanges.Get(received.stage);
 		if (!exchange.window_halo.enabled) {
 			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "UNEXPECTED_MESSAGE",
@@ -381,34 +384,40 @@ void WorkerQuery::HandleCoordinatorMessage(MessageType type, AllocatedData paylo
 			entry.received_bytes += frame_bytes;
 		}
 		auto &allocator = bm.GetBufferAllocator();
-		auto decoded_leading =
-		    DecodeHaloChunks(received.delivery.leading_chunks, exchange.window_halo.input_types, allocator);
-		auto decoded_trailing =
-		    DecodeHaloChunks(received.delivery.trailing_chunks, exchange.window_halo.input_types, allocator);
+		// Stream decode and append one halo chunk at a time so decoded string buffers and raw wire payloads are
+		// released immediately instead of holding all leading and trailing chunks simultaneously under tight memory.
+		auto stream_append = [&](vector<string> &raw_chunks, bool is_leading) {
+			for (auto &bytes : raw_chunks) {
+				DataChunk decoded;
+				ChunkCodec::DecodeRows(const_data_ptr_cast(bytes.data()), bytes.size(),
+				                       exchange.window_halo.input_types, decoded, allocator);
+				bytes.clear();
+				bytes.shrink_to_fit();
+				std::lock_guard<std::mutex> guard(lock);
+				auto &entry = window_halo_data[received.stage];
+				AppendHaloChunk(decoded, exchange.window_halo.input_types, bm,
+				                is_leading ? entry.leading : entry.trailing,
+				                is_leading ? entry.leading_append : entry.trailing_append);
+			}
+		};
+		stream_append(received.delivery.leading_chunks, /*is_leading=*/true);
+		stream_append(received.delivery.trailing_chunks, /*is_leading=*/false);
 		bool notify = false;
-		{
+		if (!received.has_more) {
 			std::lock_guard<std::mutex> guard(lock);
 			auto &entry = window_halo_data[received.stage];
-			// Append decoded chunks directly into persistent collections to avoid per-frame 256 KiB block
-			// amplification.
-			AppendHaloChunks(decoded_leading, exchange.window_halo.input_types, bm, entry.leading,
-			                 entry.leading_append);
-			AppendHaloChunks(decoded_trailing, exchange.window_halo.input_types, bm, entry.trailing,
-			                 entry.trailing_append);
-			if (!received.has_more) {
-				// Release ColumnDataAppendState BufferHandles immediately so BufferManager can spill completed halo
-				// collections before ExecuteStage consumes them.
-				entry.leading_append = ColumnDataAppendState {};
-				entry.trailing_append = ColumnDataAppendState {};
-				if (!entry.leading) {
-					entry.leading = make_uniq<ColumnDataCollection>(bm, exchange.window_halo.input_types);
-				}
-				if (!entry.trailing) {
-					entry.trailing = make_uniq<ColumnDataCollection>(bm, exchange.window_halo.input_types);
-				}
-				entry.complete = true;
-				notify = true;
+			// Release ColumnDataAppendState BufferHandles immediately so BufferManager can spill completed halo
+			// collections before ExecuteStage consumes them.
+			entry.leading_append = ColumnDataAppendState {};
+			entry.trailing_append = ColumnDataAppendState {};
+			if (!entry.leading) {
+				entry.leading = make_uniq<ColumnDataCollection>(bm, exchange.window_halo.input_types);
 			}
+			if (!entry.trailing) {
+				entry.trailing = make_uniq<ColumnDataCollection>(bm, exchange.window_halo.input_types);
+			}
+			entry.complete = true;
+			notify = true;
 		}
 		if (notify) {
 			changed.notify_all();
@@ -422,6 +431,7 @@ void WorkerQuery::HandleCoordinatorMessage(MessageType type, AllocatedData paylo
 		if (stop.discard_files) {
 			DiscardFiles();
 		}
+		stopped = true;
 		exchanges.GetLink(Coordinator()).Send(MessageType::QUERY_STOPPED);
 		break;
 	}
@@ -430,10 +440,15 @@ void WorkerQuery::HandleCoordinatorMessage(MessageType type, AllocatedData paylo
 	}
 }
 
+bool WorkerQuery::IsStopping() const {
+	std::lock_guard<std::mutex> guard(lock);
+	return stopping;
+}
+
 void WorkerQuery::ConnectToWorkers() {
 	// If the statement is cancelled while it starts, STOP_QUERY can come before RUN_QUERY. Nobody would wait for
 	// threads that start after that.
-	if (connected || stopped) {
+	if (connected || IsStopping()) {
 		return;
 	}
 	connected = true;
@@ -481,9 +496,9 @@ void WorkerQuery::ReportError(const ErrorData &error) {
 			return;
 		}
 		failed = true;
+		exchanges.GetLink(Coordinator()).Send(MessageType::QUERY_FAILED, EncodeMessage(QueryFailedMessage {error}));
 	}
 	changed.notify_all();
-	exchanges.GetLink(Coordinator()).Send(MessageType::QUERY_FAILED, EncodeMessage(QueryFailedMessage {error}));
 }
 
 void WorkerQuery::Abort() {
@@ -491,19 +506,22 @@ void WorkerQuery::Abort() {
 }
 
 void WorkerQuery::Stop() {
+	vector<shared_ptr<ClientContext>> to_interrupt;
 	{
 		std::lock_guard<std::mutex> guard(lock);
 		if (stopping) {
 			return;
 		}
 		stopping = true;
-		for (const auto &context : contexts) {
-			context->Interrupt();
-		}
+		to_interrupt = contexts;
 	}
 	changed.notify_all();
-	// wakes the stages that wait for rows or for credit
+	// Fail exchanges before interrupting contexts so unwinding ExchangeSourceLocalState sees the error
+	// and does not emit spurious EXCHANGE_CLOSE frames while stopping.
 	exchanges.Fail(ErrorData(InterruptException()));
+	for (const auto &context : to_interrupt) {
+		context->Interrupt();
+	}
 	for (idx_t worker = 0; worker < Coordinator(); worker++) {
 		if (worker != message.position) {
 			exchanges.GetLink(worker).Close();
@@ -512,12 +530,26 @@ void WorkerQuery::Stop() {
 	for (auto &thread : threads) {
 		thread.join();
 	}
-	std::unique_lock<std::mutex> guard(lock);
-	changed.wait(guard, [this]() { return connected_workers == 0; });
-	window_halo_data.clear();
-	completed_window_halos.clear();
-	contexts.clear();
-	stopped = true;
+	vector<shared_ptr<ClientContext>> old_contexts;
+	{
+		std::unique_lock<std::mutex> guard(lock);
+		changed.wait(guard, [this]() { return connected_workers == 0; });
+		window_halo_data.clear();
+		completed_window_halos.clear();
+		old_contexts = std::move(contexts);
+		contexts.clear();
+	}
+	// Destroy ClientContexts outside WorkerQuery::lock so ~ClientContext() (which locks ClientContext::context_lock)
+	// cannot invert lock order against stage threads calling WaitForStart() under ClientContext::context_lock.
+	old_contexts.clear();
+	to_interrupt.clear();
+}
+
+bool WorkerQuery::HasIncompleteCopy(const Link &link) const {
+	std::lock_guard<std::mutex> guard(lock);
+	return !copy_reports.empty() &&
+	       std::any_of(copy_reports.begin(), copy_reports.end(),
+	                   [&](const shared_ptr<ExchangeOutput> &report) { return !report->HasWrittenEndTo(link); });
 }
 
 void WorkerQuery::DiscardFiles() {
@@ -625,7 +657,8 @@ bool WorkerQuery::ExecuteStage(ClientContext &context, const StageTask &task) {
 			collection = ApplyWindowPatch(*collection, exchange.types, exchange.window_patch, patch,
 			                              BufferManager::GetBufferManager(db));
 		} else if (exchange.window_halo.enabled) {
-			auto info = ExtractWindowHaloInfo(context, *collection, exchange.window_halo, allocator);
+			auto info = ExtractWindowHaloInfo(context, *collection, exchange.window_halo, allocator,
+			                                  message.exchange_compression);
 			// Stream head/tail chunks in <= 16 MiB batches so wide-row halos never exceed the 64 MiB frame cap.
 			{
 				auto head_chunks = std::move(info.head_chunks);
@@ -679,7 +712,8 @@ bool WorkerQuery::ExecuteStage(ClientContext &context, const StageTask &task) {
 					requests = std::move(window_halo_requests.at(task.stage));
 					window_halo_requests.erase(task.stage);
 				}
-				auto slices = ExtractRangeHaloSlices(context, *collection, exchange.window_halo, requests, allocator);
+				auto slices = ExtractRangeHaloSlices(context, *collection, exchange.window_halo, requests, allocator,
+				                                     message.exchange_compression);
 				for (idx_t req_idx = 0; req_idx < requests.size(); req_idx++) {
 					const auto &req = requests[req_idx];
 					auto &chunks = slices[req_idx];
@@ -831,12 +865,17 @@ PhysicalOperator &WorkerQuery::RestorePlan(ClientContext &context, const StageTa
 			copy_reports.push_back(std::move(report));
 		}
 		CopyListener::Attach(context, root->Cast<PhysicalCopyToFile>(), [this](const string &path) {
-			{
-				std::lock_guard<std::mutex> guard(lock);
-				written_files.push_back(path);
+			// Should this process die, the Coordinator deletes the file. Flush the notice to the socket before creating
+			// the file so an abrupt Abort() cannot drop it from outbox, and refuse to create the file if the notice was
+			// not written.
+			auto &coord_link = exchanges.GetLink(Coordinator());
+			const auto seq = coord_link.Send(MessageType::FILE_CREATED, EncodeMessage(FileCreatedMessage {path}));
+			coord_link.Flush();
+			if (!coord_link.HasWritten(seq)) {
+				throw InterruptException();
 			}
-			// Should this process die, the Coordinator deletes the file.
-			exchanges.GetLink(Coordinator()).Send(MessageType::FILE_CREATED, EncodeMessage(FileCreatedMessage {path}));
+			std::lock_guard<std::mutex> guard(lock);
+			written_files.push_back(path);
 		});
 	}
 	WaitForStart(task.stage);
@@ -849,12 +888,38 @@ void WorkerQuery::WaitForStart(uint32_t stage) {
 	if (ready_stages == message.tasks.size()) {
 		exchanges.GetLink(Coordinator()).Send(MessageType::QUERY_READY);
 	}
-	const auto has_arrived = [&](const RuntimeFilter &filter) {
-		return !filter.IsFor(stage) || filters.count(filter.id) > 0;
+	changed.wait(guard, [this]() { return stopping || running; });
+	if (stopping) {
+		throw InterruptException();
+	}
+	const bool has_target = std::any_of(message.filters.begin(), message.filters.end(),
+	                                    [stage](const RuntimeFilter &filter) { return filter.IsFor(stage); });
+	if (!has_target || message.runtime_filter_max_wait_ms == 0) {
+		return;
+	}
+	const auto all_eager_only_arrived = [&]() {
+		return std::all_of(message.filters.begin(), message.filters.end(), [&](const RuntimeFilter &filter) {
+			const bool has_eager_only =
+			    std::any_of(filter.targets.begin(), filter.targets.end(), [stage](const RuntimeFilter::Target &target) {
+				    return target.stage == stage && !target.allow_late;
+			    });
+			return !has_eager_only || filters.count(filter.id) > 0;
+		});
 	};
-	changed.wait(guard, [&]() {
-		return stopping || (running && std::all_of(message.filters.begin(), message.filters.end(), has_arrived));
-	});
+	const auto all_arrived = [&]() {
+		return std::all_of(message.filters.begin(), message.filters.end(), [&](const RuntimeFilter &filter) {
+			return !filter.IsFor(stage) || filters.count(filter.id) > 0;
+		});
+	};
+	const auto deadline =
+	    std::chrono::steady_clock::now() + std::chrono::milliseconds(message.runtime_filter_max_wait_ms);
+	// Eager-only targets (allow_late == false) require cluster-wide agreement: wait unconditionally when
+	// runtime_filter_max_wait_ms > 0 so every Worker, stage, and scan applies them all-on.
+	changed.wait(guard, [&]() { return stopping || all_eager_only_arrived(); });
+	if (stopping) {
+		throw InterruptException();
+	}
+	changed.wait_until(guard, deadline, [&]() { return stopping || all_arrived(); });
 	if (stopping) {
 		throw InterruptException();
 	}
@@ -864,6 +929,22 @@ PhysicalOperator &WorkerQuery::ApplyRuntimeFilters(PhysicalPlan &plan, PhysicalO
 	reference<PhysicalOperator> root = stage_root;
 	vector<reference<PhysicalTableScan>> scans;
 	CollectTableScans(root, scans);
+	const auto get_or_register = [&](uint32_t filter_id, const LogicalType &column_type, bool allow_late,
+	                                 shared_ptr<const JoinKeyFilter> &keys, shared_ptr<LateJoinKeyFilter> &late) {
+		// Enforce cluster-wide all-off for eager-only targets when runtime_filter_max_wait_ms == 0, even if a
+		// RUNTIME_FILTER already arrived on this Worker before ApplyRuntimeFilters runs.
+		if (!allow_late && message.runtime_filter_max_wait_ms == 0) {
+			return;
+		}
+		std::lock_guard<std::mutex> guard(lock);
+		const auto entry = filters.find(filter_id);
+		if (entry != filters.end()) {
+			keys = entry->second;
+		} else if (allow_late) {
+			late = make_shared_ptr<LateJoinKeyFilter>(column_type);
+			late_filters[filter_id].push_back(late);
+		}
+	};
 	for (const auto &filter : message.filters) {
 		if (filter.stage == stage) {
 			JoinKeyTap::Insert(plan, root, filter, [this, id = filter.id, stage](ClientContext &, auto keys) {
@@ -878,21 +959,26 @@ PhysicalOperator &WorkerQuery::ApplyRuntimeFilters(PhysicalPlan &plan, PhysicalO
 				continue;
 			}
 			shared_ptr<const JoinKeyFilter> keys;
-			{
-				std::lock_guard<std::mutex> guard(lock);
-				keys = filters.at(filter.id);
-			}
+			shared_ptr<LateJoinKeyFilter> late;
 			if (!target.scan.IsValid()) {
 				if (target.column >= root.get().types.size()) {
 					throw SerializationException("a runtime filter targets a column that the stage does not have");
 				}
-				root = JoinKeyFilter::PutAbove(keys, plan, root, target.column);
+				get_or_register(filter.id, root.get().types[target.column], target.allow_late, keys, late);
+				if (keys) {
+					root = JoinKeyFilter::PutAbove(keys, plan, root, target.column);
+				} else if (late) {
+					root = JoinKeyFilter::PutLateAbove(late, plan, root, target.column);
+				}
 			} else if (target.scan.GetIndex() < scans.size()) {
 				auto &scan = scans[target.scan.GetIndex()].get();
-				if (target.column >= scan.column_ids.size()) {
-					throw SerializationException("a runtime filter targets a column that the scan does not have");
+				const auto &column_type = JoinKeyFilter::FilterColumnType(scan, target.column);
+				get_or_register(filter.id, column_type, target.allow_late, keys, late);
+				if (keys) {
+					JoinKeyFilter::PushInto(keys, scan, target.column);
+				} else if (late) {
+					JoinKeyFilter::PushLateInto(late, scan, target.column);
 				}
-				JoinKeyFilter::PushInto(keys, scan, target.column);
 			} else {
 				throw SerializationException("a runtime filter is for a scan that the stage does not have");
 			}

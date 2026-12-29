@@ -35,7 +35,7 @@ MAX_ROWS = 40_000
 
 def quarters(number):
     """Rounds a number so that sums of such numbers are exact, and do not depend on the order of the rows."""
-    return Sql("round((", number, ") * 4) / 4")
+    return Sql("(round((", number, ") * 4) / 4 + 0.0)")
 
 
 class Sql:

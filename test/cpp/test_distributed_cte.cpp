@@ -539,3 +539,27 @@ TEST_CASE("MaterializedExchange handles async readers, failures, and immediate r
 		                    Contains("UNEXPECTED_MESSAGE"));
 	}
 }
+
+TEST_CASE("Materialized CTE over UNION ALL does not overflow batch indices (DSK-OPT-028, DSK-EXCHANGE-005)", "[cte]") {
+	TestCluster cluster(3, 2);
+	TestDirectory dir;
+	auto &conn = cluster.Coordinator();
+	for (idx_t file = 0; file < 3; file++) {
+		Run(conn, StringUtil::Format("COPY (SELECT i, 'a' || i AS s FROM range(%d * 200, %d * 200 + 200) r(i)) TO '%s'",
+		                             file, file, dir.Path("a_" + std::to_string(file) + ".parquet")));
+		Run(conn, StringUtil::Format("COPY (SELECT i, 'b' || i AS s FROM range(%d * 200, %d * 200 + 200) r(i)) TO '%s'",
+		                             file, file, dir.Path("b_" + std::to_string(file) + ".parquet")));
+	}
+	Run(conn, "CREATE VIEW a AS FROM '" + dir.Path("a_*.parquet") + "'");
+	Run(conn, "CREATE VIEW b AS FROM '" + dir.Path("b_*.parquet") + "'");
+	Run(conn, "SET preserve_insertion_order = true");
+	Run(conn, "SET duckskein_exchange_credit_bytes = 1048576");
+
+	cluster.Compare("WITH cte AS MATERIALIZED ("
+	                "SELECT 1 AS c0 FROM (SELECT s FROM a UNION ALL SELECT s FROM b) t"
+	                ") SELECT count(*) FROM (FROM a WHERE i < 300) l JOIN cte r ON l.i < r.c0");
+
+	cluster.Compare("WITH cte AS MATERIALIZED ("
+	                "SELECT i FROM a UNION ALL SELECT i FROM b UNION ALL SELECT i + 1000 FROM a"
+	                ") SELECT count(*) FROM cte c1 JOIN cte c2 ON c1.i = c2.i");
+}

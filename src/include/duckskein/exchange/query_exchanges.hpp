@@ -23,12 +23,15 @@ public:
 	// Each consumer of an exchange accepts `credit_bytes` under way, divided among the producers.
 	QueryExchanges(DatabaseInstance &db, idx_t position, idx_t participant_count, const vector<Exchange> &exchanges,
 	               idx_t credit_bytes, string spool_directory, optional_ptr<FileSystem> spool_fs = nullptr,
-	               close_sender_t send_close = nullptr);
+	               bool exchange_compression = true, close_sender_t send_close = nullptr);
 
 	QueryExchanges(const QueryExchanges &) = delete;
 	QueryExchanges &operator=(const QueryExchanges &) = delete;
 
 	Link &GetLink(idx_t participant) {
+		return *links[participant];
+	}
+	const Link &GetLink(idx_t participant) const {
 		return *links[participant];
 	}
 	// Whether rows go directly from one of the two to the other
@@ -65,6 +68,7 @@ private:
 	FileSystem &spool_fs;
 	const idx_t position;
 	const string spool_directory;
+	const bool exchange_compression;
 	const close_sender_t send_close;
 	// Of the other participants
 	vector<shared_ptr<Link>> links;

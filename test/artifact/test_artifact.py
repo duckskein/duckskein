@@ -135,6 +135,9 @@ class EmptyBuildPartition(ArtifactTest):
 
     def test_join_with_one_build_key(self):
         # The key of the probe side is no column, so that there is no runtime filter and all probe rows are sent.
+        # Disable compression so repetitive probe padding is not compressed below the per-producer credit window.
+        self.cluster.coordinator.execute("SET duckskein_exchange_compression = 'none';")
+        self.addCleanup(self.cluster.coordinator.execute, "SET duckskein_exchange_compression = 'auto';")
         sql = f"SELECT count(*), min(pad), max(w) FROM {self.probe} p JOIN {self.build} b ON p.k + 0 = b.k;"
         self.assert_distributed(sql)
         self.assert_same_as_local(sql)
