@@ -70,8 +70,37 @@ set(EXTENSION_SOURCES
 build_static_extension(${TARGET_NAME} ${EXTENSION_SOURCES})
 build_loadable_extension(${TARGET_NAME} " " ${EXTENSION_SOURCES})
 
+if(DUCKDB_MODULE_BASE_DIR AND EXISTS "${DUCKDB_MODULE_BASE_DIR}/third_party/lz4/lz4.cpp")
+    set(DUCKSKEIN_LZ4_DIR "${DUCKDB_MODULE_BASE_DIR}/third_party/lz4")
+elseif(EXISTS "${CMAKE_CURRENT_LIST_DIR}/third_party/duckdb/third_party/lz4/lz4.cpp")
+    set(DUCKSKEIN_LZ4_DIR "${CMAKE_CURRENT_LIST_DIR}/third_party/duckdb/third_party/lz4")
+elseif(EXISTS "${CMAKE_SOURCE_DIR}/third_party/lz4/lz4.cpp")
+    set(DUCKSKEIN_LZ4_DIR "${CMAKE_SOURCE_DIR}/third_party/lz4")
+else()
+    message(FATAL_ERROR "Could not locate DuckDB's bundled third_party/lz4/lz4.cpp")
+endif()
+
+# Compile a private, hidden-visibility copy of DuckDB's bundled LZ4 under namespace duckskein_lz4 so static and
+# loadable builds are self-contained and never depend on or collide with parquet_extension's duckdb_lz4 symbols.
+add_library(duckskein_lz4 OBJECT "${DUCKSKEIN_LZ4_DIR}/lz4.cpp")
+set_target_properties(duckskein_lz4 PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON)
+if(COMMAND disable_target_warnings)
+    disable_target_warnings(duckskein_lz4)
+endif()
+target_include_directories(duckskein_lz4 PRIVATE "${DUCKSKEIN_LZ4_DIR}")
+target_compile_definitions(duckskein_lz4 PRIVATE duckdb_lz4=duckskein_lz4 LZ4LIB_VISIBILITY=)
+
+set_source_files_properties(src/exchange/chunk_codec.cpp PROPERTIES
+    COMPILE_DEFINITIONS "duckdb_lz4=duckskein_lz4;LZ4LIB_VISIBILITY=")
+
 foreach(_target ${EXTENSION_NAME} ${LOADABLE_EXTENSION_NAME})
-    target_include_directories(${_target} PRIVATE ${CMAKE_CURRENT_LIST_DIR}/src/include)
+    target_sources(${_target} PRIVATE $<TARGET_OBJECTS:duckskein_lz4>)
+    target_include_directories(${_target} PRIVATE
+        ${CMAKE_CURRENT_LIST_DIR}/src/include
+        ${DUCKSKEIN_LZ4_DIR})
     # The DuckDB of this build, which computes the id before it adds its extensions
     target_compile_definitions(${_target} PRIVATE DUCKSKEIN_CORE_SOURCE_ID="${GIT_COMMIT_HASH}")
     target_link_libraries(${_target} OpenSSL::SSL OpenSSL::Crypto)

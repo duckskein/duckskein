@@ -31,7 +31,8 @@ public:
 		unique_ptr<SpoolWriter> spool;
 	};
 
-	ExchangeOutput(uint32_t exchange, vector<Consumer> consumers, idx_t window_bytes, Allocator &allocator);
+	ExchangeOutput(uint32_t exchange, vector<Consumer> consumers, idx_t window_bytes, Allocator &allocator,
+	               bool compress_chunks = true);
 	~ExchangeOutput();
 
 	idx_t ConsumerCount() const {
@@ -87,6 +88,7 @@ private:
 	const uint32_t exchange;
 	const idx_t window_bytes;
 	Allocator &allocator;
+	const bool compress_chunks;
 
 	mutable std::mutex lock;
 	vector<ConsumerState> consumers;

@@ -25,6 +25,7 @@
 #include "duckskein/exchange/chunk_codec.hpp"
 #include "duckskein/exchange/exchange.hpp"
 #include "duckskein/exchange/range_partition.hpp"
+#include "duckskein/exchange/row_batch.hpp"
 
 #include <cstring>
 
@@ -419,8 +420,8 @@ string ToBytes(const MemoryStream &stream) {
 	return string(const_char_ptr_cast(stream.GetData()), stream.GetPosition());
 }
 
-void EncodeRowSlice(const ColumnDataCollection &collection, idx_t begin_row, idx_t end_row, Allocator &allocator,
-                    vector<string> &out_chunks) {
+void EncodeRowSlice(const ColumnDataCollection &collection, idx_t begin_row, idx_t end_row, bool compressed,
+                    Allocator &allocator, vector<string> &out_chunks) {
 	if (begin_row >= end_row || begin_row >= collection.Count()) {
 		return;
 	}
@@ -429,8 +430,15 @@ void EncodeRowSlice(const ColumnDataCollection &collection, idx_t begin_row, idx
 	collection.InitializeScan(state);
 	DataChunk scan_chunk;
 	collection.InitializeScanChunk(allocator, scan_chunk);
-	DataChunk slice_chunk;
-	slice_chunk.Initialize(allocator, collection.Types());
+	// Batch wide rows before compression so transient serialization/LZ4 buffers stay bounded under tight memory limits.
+	RowBatch batch(allocator, collection.Types());
+	const auto flush = [&](unique_ptr<DataChunk> &rows) {
+		for (const auto &msg :
+		     ChunkCodec::Encode(/*exchange=*/0, *rows, compressed, allocator, MAX_HALO_CHUNK_SPLIT_BYTES)) {
+			out_chunks.push_back(ToBytes(*msg));
+		}
+		rows->Reset();
+	};
 
 	idx_t cur = begin_row;
 	while (cur < end_row && collection.Seek(cur, state, scan_chunk)) {
@@ -442,14 +450,14 @@ void EncodeRowSlice(const ColumnDataCollection &collection, idx_t begin_row, idx
 		if (take == 0) {
 			break;
 		}
-		slice_chunk.Reset();
-		scan_chunk.Copy(slice_chunk, *FlatVector::IncrementalSelectionVector(), to, from);
-		for (const auto &msg : ChunkCodec::Encode(/*exchange=*/0, slice_chunk, /*compressed=*/true, allocator,
-		                                          MAX_HALO_CHUNK_SPLIT_BYTES)) {
-			out_chunks.push_back(ToBytes(*msg));
+		SelectionVector sel(take);
+		for (idx_t i = 0; i < take; i++) {
+			sel.set_index(i, from + i);
 		}
+		batch.Append(scan_chunk, sel, take, flush);
 		cur += take;
 	}
+	batch.Flush(flush);
 }
 
 // Decodes a list of ChunkCodec-encoded chunks into a ColumnDataCollection.
@@ -1444,7 +1452,7 @@ unique_ptr<Expression> DecodeWindowExpression(ClientContext &context, const stri
 }
 
 WindowHaloInfoData ExtractWindowHaloInfo(ClientContext &context, const ColumnDataCollection &collection,
-                                         const WindowHaloSpec &spec, Allocator &allocator) {
+                                         const WindowHaloSpec &spec, Allocator &allocator, bool compressed) {
 	WindowHaloInfoData info;
 	info.row_count = collection.Count();
 	if (info.row_count == 0) {
@@ -1453,8 +1461,8 @@ WindowHaloInfoData ExtractWindowHaloInfo(ClientContext &context, const ColumnDat
 
 	const idx_t head_count = MinValue(info.row_count, MaxValue(spec.rows_following, spec.global_first_rows));
 	const idx_t tail_count = MinValue(info.row_count, MaxValue(spec.rows_preceding, spec.global_last_rows));
-	EncodeRowSlice(collection, 0, head_count, allocator, info.head_chunks);
-	EncodeRowSlice(collection, info.row_count - tail_count, info.row_count, allocator, info.tail_chunks);
+	EncodeRowSlice(collection, 0, head_count, compressed, allocator, info.head_chunks);
+	EncodeRowSlice(collection, info.row_count - tail_count, info.row_count, compressed, allocator, info.tail_chunks);
 
 	if (spec.has_range_halo) {
 		const OrderModifiers modifiers(spec.range_order_type, spec.range_null_order);
@@ -1511,7 +1519,8 @@ WindowHaloInfoData ExtractWindowHaloInfo(ClientContext &context, const ColumnDat
 
 WindowHaloDelivery ComputeRowHaloDelivery(const WindowHaloSpec &spec, idx_t target, const vector<idx_t> &row_counts,
                                           const vector<unique_ptr<ColumnDataCollection>> &heads,
-                                          const vector<unique_ptr<ColumnDataCollection>> &tails, Allocator &allocator) {
+                                          const vector<unique_ptr<ColumnDataCollection>> &tails, Allocator &allocator,
+                                          bool compressed) {
 	WindowHaloDelivery delivery;
 	const idx_t producer_count = row_counts.size();
 	if (target >= producer_count || row_counts[target] == 0) {
@@ -1532,7 +1541,8 @@ WindowHaloDelivery ComputeRowHaloDelivery(const WindowHaloSpec &spec, idx_t targ
 			remaining -= take;
 		}
 		for (auto it = slices.rbegin(); it != slices.rend(); ++it) {
-			EncodeRowSlice(*tails[it->first], it->second.first, it->second.second, allocator, delivery.leading_chunks);
+			EncodeRowSlice(*tails[it->first], it->second.first, it->second.second, compressed, allocator,
+			               delivery.leading_chunks);
 		}
 	} else if (spec.global_first_rows > 0) {
 		idx_t remaining = spec.global_first_rows;
@@ -1542,7 +1552,7 @@ WindowHaloDelivery ComputeRowHaloDelivery(const WindowHaloSpec &spec, idx_t targ
 				continue;
 			}
 			const idx_t take = MinValue(remaining, avail);
-			EncodeRowSlice(*heads[j], 0, take, allocator, delivery.leading_chunks);
+			EncodeRowSlice(*heads[j], 0, take, compressed, allocator, delivery.leading_chunks);
 			remaining -= take;
 		}
 	}
@@ -1556,7 +1566,7 @@ WindowHaloDelivery ComputeRowHaloDelivery(const WindowHaloSpec &spec, idx_t targ
 				continue;
 			}
 			const idx_t take = MinValue(remaining, avail);
-			EncodeRowSlice(*heads[j], 0, take, allocator, delivery.trailing_chunks);
+			EncodeRowSlice(*heads[j], 0, take, compressed, allocator, delivery.trailing_chunks);
 			remaining -= take;
 		}
 	} else if (spec.global_last_rows > 0) {
@@ -1573,7 +1583,8 @@ WindowHaloDelivery ComputeRowHaloDelivery(const WindowHaloSpec &spec, idx_t targ
 			remaining -= take;
 		}
 		for (auto it = slices.rbegin(); it != slices.rend(); ++it) {
-			EncodeRowSlice(*tails[it->first], it->second.first, it->second.second, allocator, delivery.trailing_chunks);
+			EncodeRowSlice(*tails[it->first], it->second.first, it->second.second, compressed, allocator,
+			               delivery.trailing_chunks);
 		}
 	} else if (spec.global_first_needs_trailing) {
 		// For unbounded NTH_VALUE(x, n), early Workers with fewer than n cumulative rows need the next rows in
@@ -1589,7 +1600,7 @@ WindowHaloDelivery ComputeRowHaloDelivery(const WindowHaloSpec &spec, idx_t targ
 				continue;
 			}
 			const idx_t take = MinValue(remaining, avail);
-			EncodeRowSlice(*heads[j], 0, take, allocator, delivery.trailing_chunks);
+			EncodeRowSlice(*heads[j], 0, take, compressed, allocator, delivery.trailing_chunks);
 			remaining -= take;
 		}
 	}
@@ -1597,7 +1608,7 @@ WindowHaloDelivery ComputeRowHaloDelivery(const WindowHaloSpec &spec, idx_t targ
 }
 
 vector<WindowHaloDelivery> ComputeRowHaloDeliveries(const WindowHaloSpec &spec, const vector<WindowHaloInfoData> &infos,
-                                                    Allocator &allocator) {
+                                                    Allocator &allocator, bool compressed) {
 	const idx_t producer_count = infos.size();
 	vector<idx_t> row_counts(producer_count);
 	vector<unique_ptr<ColumnDataCollection>> heads;
@@ -1611,7 +1622,7 @@ vector<WindowHaloDelivery> ComputeRowHaloDeliveries(const WindowHaloSpec &spec, 
 	}
 	vector<WindowHaloDelivery> deliveries(producer_count);
 	for (idx_t target = 0; target < producer_count; target++) {
-		deliveries[target] = ComputeRowHaloDelivery(spec, target, row_counts, heads, tails, allocator);
+		deliveries[target] = ComputeRowHaloDelivery(spec, target, row_counts, heads, tails, allocator, compressed);
 	}
 	return deliveries;
 }
@@ -1665,8 +1676,8 @@ vector<vector<WindowHaloRangeSliceRequest>> ComputeRangeHaloRequests(const Windo
 
 vector<vector<string>> ExtractRangeHaloSlices(ClientContext &context, const ColumnDataCollection &collection,
                                               const WindowHaloSpec &spec,
-                                              const vector<WindowHaloRangeSliceRequest> &requests,
-                                              Allocator &allocator) {
+                                              const vector<WindowHaloRangeSliceRequest> &requests, Allocator &allocator,
+                                              bool compressed) {
 	vector<vector<string>> results(requests.size());
 	if (requests.empty() || collection.Count() == 0 || !spec.has_range_halo) {
 		return results;
@@ -1718,15 +1729,15 @@ vector<vector<string>> ExtractRangeHaloSlices(ClientContext &context, const Colu
 			}
 			end_row = lo;
 		}
-		EncodeRowSlice(collection, begin_row, end_row, allocator, results[req_idx]);
+		EncodeRowSlice(collection, begin_row, end_row, compressed, allocator, results[req_idx]);
 	}
 	return results;
 }
 
 vector<string> ExtractRangeHaloSlice(ClientContext &context, const ColumnDataCollection &collection,
                                      const WindowHaloSpec &spec, const WindowHaloRangeSliceRequest &request,
-                                     Allocator &allocator) {
-	auto slices = ExtractRangeHaloSlices(context, collection, spec, {request}, allocator);
+                                     Allocator &allocator, bool compressed) {
+	auto slices = ExtractRangeHaloSlices(context, collection, spec, {request}, allocator, compressed);
 	return std::move(slices[0]);
 }
 

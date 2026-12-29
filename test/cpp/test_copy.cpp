@@ -1138,6 +1138,8 @@ TEST_CASE("A Worker flushes FILE_CREATED before creating a COPY file (DSK-WRITE-
 	start.workers = {listener.BoundEndpoint().ToString()};
 	start.session = SessionSemanticsManifest::CaptureFromContext(*worker_con.context);
 	start.exchange_credit_bytes = 64ULL * 1024ULL * 1024ULL;
+	// Disable adaptive LZ4 so Stage 0's repetitive ~33 MiB flood saturates Link::outbox deterministically.
+	start.exchange_compression = false;
 	start.tasks.push_back(StageTask {0, flood_plan});
 	start.tasks.push_back(StageTask {1, copy_plan});
 	start.exchanges.push_back(ex0);
@@ -1451,6 +1453,8 @@ TEST_CASE("A Worker does not create a COPY file when FILE_CREATED is not written
 		start.workers = {listener.BoundEndpoint().ToString()};
 		start.session = SessionSemanticsManifest::CaptureFromContext(*worker_con.context);
 		start.exchange_credit_bytes = 64ULL * 1024ULL * 1024ULL;
+		// Disable adaptive LZ4 so Stage 0's repetitive ~33 MiB flood saturates Link::outbox deterministically.
+		start.exchange_compression = false;
 		start.tasks.push_back(StageTask {0, flood_plan});
 		start.tasks.push_back(StageTask {1, copy_plan});
 		start.exchanges.push_back(ex0);
@@ -1743,6 +1747,8 @@ TEST_CASE("A Worker preserves committed COPY files and cleans up incomplete ones
 		start.workers = {endpoint};
 		start.session = SessionSemanticsManifest::CaptureFromContext(*worker_con.context);
 		start.exchange_credit_bytes = 64ULL * 1024ULL * 1024ULL;
+		// Disable adaptive LZ4 so Stage 1's repetitive ~33 MiB flood saturates Link::outbox deterministically.
+		start.exchange_compression = false;
 		start.new_directory = target_dir;
 		start.tasks.push_back(StageTask {0, copy_plan});
 		start.tasks.push_back(StageTask {1, flood_plan});

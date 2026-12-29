@@ -258,6 +258,7 @@ void StartQueryMessage::Serialize(Serializer &serializer) const {
 	serializer.WriteProperty(111, "new_directory", new_directory);
 	serializer.WritePropertyWithDefault(112, "serialized_secrets", serialized_secrets);
 	serializer.WriteProperty(113, "runtime_filter_max_wait_ms", runtime_filter_max_wait_ms);
+	serializer.WriteProperty(114, "exchange_compression", exchange_compression);
 }
 
 StartQueryMessage StartQueryMessage::Deserialize(Deserializer &deserializer) {
@@ -286,6 +287,7 @@ StartQueryMessage StartQueryMessage::Deserialize(Deserializer &deserializer) {
 	if (result.runtime_filter_max_wait_ms > MAX_RUNTIME_FILTER_MAX_WAIT_MS) {
 		throw SerializationException("runtime filter wait limit is out of range");
 	}
+	deserializer.ReadProperty(114, "exchange_compression", result.exchange_compression);
 	if (result.workers.empty() || result.position >= result.workers.size()) {
 		throw SerializationException("worker position is out of range");
 	}

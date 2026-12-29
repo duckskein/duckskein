@@ -11,8 +11,9 @@ namespace duckdb {
 namespace duckskein {
 
 ExchangeOutput::ExchangeOutput(uint32_t exchange_p, vector<Consumer> consumers_p, idx_t window_bytes_p,
-                               Allocator &allocator_p)
-    : exchange(exchange_p), window_bytes(window_bytes_p), allocator(allocator_p), rows_sent(consumers_p.size()) {
+                               Allocator &allocator_p, bool compress_chunks_p)
+    : exchange(exchange_p), window_bytes(window_bytes_p), allocator(allocator_p), compress_chunks(compress_chunks_p),
+      rows_sent(consumers_p.size()) {
 	for (auto &target : consumers_p) {
 		ConsumerState state;
 		state.target = std::move(target);
@@ -94,7 +95,7 @@ void ExchangeOutput::Send(idx_t consumer_idx, unique_ptr<DataChunk> &chunk) {
 		}
 		return;
 	}
-	if (SendMessages(consumer, ChunkCodec::Encode(exchange, *chunk, consumer.target.spool != nullptr, allocator))) {
+	if (SendMessages(consumer, ChunkCodec::Encode(exchange, *chunk, compress_chunks, allocator))) {
 		rows_sent[consumer_idx] += count;
 	}
 	chunk->Reset();
@@ -110,8 +111,7 @@ void ExchangeOutput::SendToAll(unique_ptr<DataChunk> &chunk) {
 	const bool any_remote = std::any_of(consumers.begin(), consumers.end(),
 	                                    [](const ConsumerState &consumer) { return !consumer.target.input; });
 	if (any_remote) {
-		const bool to_files = consumers[0].target.spool != nullptr;
-		const auto messages = ChunkCodec::Encode(exchange, *chunk, to_files, allocator);
+		const auto messages = ChunkCodec::Encode(exchange, *chunk, compress_chunks, allocator);
 		for (auto &consumer : consumers) {
 			if (!consumer.target.input) {
 				any_accepted |= SendMessages(consumer, messages);

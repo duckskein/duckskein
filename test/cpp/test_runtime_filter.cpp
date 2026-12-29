@@ -400,6 +400,8 @@ StartQueryMessage MakeStageStart(const string &endpoint, Connection &connection,
 	start.session = SessionSemanticsManifest::CaptureFromContext(*connection.context);
 	start.exchange_credit_bytes = credit_bytes;
 	start.runtime_filter_max_wait_ms = max_wait_ms;
+	// Disable adaptive LZ4 so repetitive padding fills the wire credit window deterministically to pause mid-scan.
+	start.exchange_compression = false;
 
 	Exchange exchange;
 	exchange.id = 0;
