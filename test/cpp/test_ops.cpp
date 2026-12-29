@@ -314,12 +314,13 @@ TEST_CASE("duckskein_metrics exposes live counters and gauges (DSK-IFACE-015)", 
 
 	const auto initial = ReadMetrics(coordinator);
 	const vector<string> expected_counters = {
-	    "coordinator_local_fallbacks", "coordinator_queries_cancelled", "coordinator_queries_failed",
-	    "coordinator_queries_started", "coordinator_queries_succeeded", "exchange_bytes_received",
-	    "exchange_bytes_sent",         "exchange_rows_received",        "exchange_rows_sent",
-	    "runtime_filter_bytes_sent",   "runtime_filters_built",         "worker_queries_admitted",
-	    "worker_queries_rejected",     "worker_stages_completed",       "worker_stages_failed",
-	    "worker_stages_started",
+	    "adaptive_agg_bypasses",      "aqe_broadcast_switches",      "aqe_skew_joins",
+	    "aqe_stages_short_circuited", "coordinator_local_fallbacks", "coordinator_queries_cancelled",
+	    "coordinator_queries_failed", "coordinator_queries_started", "coordinator_queries_succeeded",
+	    "dpp_files_pruned",           "exchange_bytes_received",     "exchange_bytes_sent",
+	    "exchange_rows_received",     "exchange_rows_sent",          "runtime_filter_bytes_sent",
+	    "runtime_filters_built",      "worker_queries_admitted",     "worker_queries_rejected",
+	    "worker_stages_completed",    "worker_stages_failed",        "worker_stages_started",
 	};
 	const vector<string> expected_gauges = {
 	    "buffer_memory_limit_bytes",  "buffer_memory_used_bytes", "clusters_configured",
@@ -340,7 +341,8 @@ TEST_CASE("duckskein_metrics exposes live counters and gauges (DSK-IFACE-015)", 
 	// 1. Multi-Worker repartitioned join with runtime filter updates started, succeeded, exchange, runtime filter, and
 	// stage counters.
 	const auto w1_before = ReadMetrics(worker1);
-	const auto join_sql = "SELECT count(*), sum(p.i) FROM fact p JOIN (FROM dim WHERE k + 1 = 4) b USING (i)";
+	const auto join_sql =
+	    "SELECT count(*), sum(p.i) FROM fact p JOIN (FROM dim WHERE md5(k::VARCHAR) = md5('3')) b USING (i)";
 	fixture.cluster.Compare(join_sql);
 	const auto after_join = ReadMetrics(coordinator);
 	const auto w1_after = ReadMetrics(worker1);

@@ -66,6 +66,8 @@ struct Stage {
 	vector<string> plans;
 	// Whether it is inside of a secure view. Then EXPLAIN ANALYZE does not tell how many rows it has sent.
 	bool in_secure_view = false;
+	// True when this stage is the partial-aggregate half of a 2-stage split aggregate feeding a combine stage.
+	bool is_partial_aggregate = false;
 };
 
 // A remote file path or explicit named secret referenced by a distributed stage, used on the Coordinator to select
@@ -74,6 +76,27 @@ struct SecretTarget {
 	string path;
 	// Empty unless OpenFileInfo::extended_info explicitly named a secret.
 	string secret_name;
+};
+
+// Coordinator-side short-circuit rule: when every participant of `trigger_stage` finishes with 0 rows, `target_stage`
+// cannot affect the query result (nor throw or execute volatile side effects) and can be cancelled cleanly.
+struct EmptyShortCircuitRule {
+	uint32_t trigger_stage = 0;
+	uint32_t target_stage = 0;
+};
+
+// Coordinator-side metadata for a paired build/probe adaptive REPARTITION join.
+struct AdaptiveJoinPair {
+	uint32_t pair_id = 0;
+	uint32_t build_stage = 0;
+	uint32_t probe_stage = 0;
+	// True when a runtime filter may delay `probe_stage` until `build_stage` completes: only build-side dynamic
+	// shuffle-to-broadcast is evaluated so build never waits for probe statistics.
+	bool probe_waits_for_build = false;
+	// Static estimates used to verify that runtime build shrinkage makes dynamic broadcast strictly cheaper.
+	double build_estimated_rows = 0.0;
+	double probe_estimated_rows = 0.0;
+	double probe_estimated_bytes = 0.0;
 };
 
 // How a statement runs. The Coordinator runs what is in no stage: the root of the physical plan, which reads the rows
@@ -86,6 +109,8 @@ struct DistributedPlan {
 	vector<Stage> stages;
 	vector<Exchange> exchanges;
 	vector<RuntimeFilter> filters;
+	vector<EmptyShortCircuitRule> short_circuit_rules;
+	vector<AdaptiveJoinPair> adaptive_join_pairs;
 	// Non-empty when the statement is a distributed COPY whose target directory must be prepared before Workers start.
 	string copy_directory;
 	CopyOverwriteMode copy_overwrite_mode = CopyOverwriteMode::COPY_ERROR_ON_CONFLICT;

@@ -21,6 +21,7 @@
 #include "duckdb/storage/buffer_manager.hpp"
 #include "duckdb/storage/statistics/base_statistics.hpp"
 #include "duckskein/common/error.hpp"
+#include "duckskein/exchange/exchange.hpp"
 #include "duckskein/planning/plan_operators.hpp"
 
 #include <bitset>
@@ -279,7 +280,7 @@ void JoinKeyFilter::Shrink(idx_t contributors) {
 }
 
 void JoinKeyFilter::Merge(const JoinKeyFilter &other) {
-	if (other.key_type != key_type) {
+	if (!other.key_type.EqualsIncludingCollation(key_type)) {
 		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "RUNTIME_FILTER_MISMATCH",
 		                    "Workers have built different runtime filters for the same join");
 	}
@@ -319,6 +320,50 @@ idx_t JoinKeyFilter::Select(const Vector &keys, Vector &hashes, idx_t count, Sel
 		selected += (word & bits) == bits;
 	}
 	return selected;
+}
+
+namespace {
+
+// Types whose SQL sort order or equality semantics differ from raw Value::operator< / raw UTF-8 byte hashing.
+bool UsesNonBinaryOrderOrHash(const LogicalType &type) {
+	if (type.id() == LogicalTypeId::TIME_TZ || type.id() == LogicalTypeId::BIT) {
+		return true;
+	}
+	if (type.id() == LogicalTypeId::VARCHAR) {
+		const auto collation = StringUtil::Lower(StringType::GetCollation(type));
+		return !collation.empty() && collation != "binary" && collation != "c" && collation != "posix";
+	}
+	return false;
+}
+
+} // namespace
+
+bool JoinKeyFilter::MayMatchValue(const Value &val) const {
+	if (val.IsNull() || IsEmpty()) {
+		return false;
+	}
+	if (UsesNonBinaryOrderOrHash(key_type)) {
+		return true;
+	}
+	Value key;
+	if (val.type().EqualsIncludingCollation(key_type)) {
+		key = val;
+	} else if (IsNarrowerInteger(val.type(), key_type)) {
+		key = val.DefaultCastAs(key_type);
+	} else {
+		// Conservative fallback when partition value type cannot be compared directly.
+		return true;
+	}
+	if (key < min || key > max) {
+		return false;
+	}
+	if (!HasBloomFilter()) {
+		return true;
+	}
+	Vector key_vec(key, count_t(1));
+	Vector hashes(LogicalType::HASH);
+	SelectionVector sel(1);
+	return Select(key_vec, hashes, 1, sel) == 1;
 }
 
 vector<unique_ptr<Expression>> JoinKeyFilter::CreateConditions(const shared_ptr<const JoinKeyFilter> &filter,
@@ -476,13 +521,41 @@ void JoinKeyFilter::Serialize(Serializer &serializer) const {
 }
 
 unique_ptr<JoinKeyFilter> JoinKeyFilter::Deserialize(Deserializer &deserializer) {
+	// Runtime filter keys and bounds are strictly scalar non-INTERVAL values; disallow nested types up front so
+	// Core Value::Deserialize / LogicalType::Deserialize cannot construct malformed UNION/VARIANT payloads.
+	struct ScopedPolicyReset {
+		Deserializer &deserializer;
+		~ScopedPolicyReset() {
+			deserializer.SetPolicy(DeserializationPolicy());
+		}
+	};
+	DeserializationPolicy scalar_policy;
+	scalar_policy.Disallow(LogicalTypeId::LIST);
+	scalar_policy.Disallow(LogicalTypeId::STRUCT);
+	scalar_policy.Disallow(LogicalTypeId::TUPLE);
+	scalar_policy.Disallow(LogicalTypeId::MAP);
+	scalar_policy.Disallow(LogicalTypeId::ARRAY);
+	scalar_policy.Disallow(LogicalTypeId::UNION);
+	scalar_policy.Disallow(LogicalTypeId::VARIANT);
+	scalar_policy.Disallow(LogicalTypeId::INTERVAL);
+	deserializer.SetPolicy(scalar_policy);
+	ScopedPolicyReset policy_reset {deserializer};
+
 	auto key_type = deserializer.ReadProperty<LogicalType>(100, "key_type");
+	ValidateWireType(key_type);
+	if (key_type.IsNested() || key_type.id() == LogicalTypeId::INTERVAL) {
+		throw SerializationException("malformed runtime filter");
+	}
 	auto min = deserializer.ReadProperty<Value>(101, "min");
 	auto max = deserializer.ReadProperty<Value>(102, "max");
 	const auto word_count = deserializer.ReadProperty<idx_t>(103, "word_count");
 	const bool valid_size =
 	    word_count == 0 || (word_count >= MIN_WORDS && word_count <= MAX_WORDS && IsPowerOfTwo(word_count));
-	if (!valid_size || min.type() != key_type || max.type() != key_type || min.IsNull() != max.IsNull()) {
+	if (!valid_size || !min.type().EqualsIncludingCollation(key_type) ||
+	    !max.type().EqualsIncludingCollation(key_type) || min.IsNull() != max.IsNull()) {
+		throw SerializationException("malformed runtime filter");
+	}
+	if (!min.IsNull() && !UsesNonBinaryOrderOrHash(key_type) && min > max) {
 		throw SerializationException("malformed runtime filter");
 	}
 	auto &allocator = BufferAllocator::Get(deserializer.Get<DatabaseInstance &>());

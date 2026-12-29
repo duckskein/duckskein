@@ -80,11 +80,6 @@ bool IsNarrowerInteger(const LogicalType &from, const LogicalType &to);
 double EstimateValueBytes(const LogicalType &type);
 double EstimateBytes(const PhysicalOperator &op);
 
-// What it costs to bring the rows of a join together. Both the search for the join order and the Fragmenter decide by
-// these costs. The unit is the time that a Worker needs for its share of joining one row.
-double CostOfMoving(double bytes);
-// Every Worker gets all rows, and has to build a hash table of all of them instead of its share.
-double CostOfCopying(double rows, double bytes, idx_t worker_count);
 // Above this size, every Worker gets its share of both sides of a join instead of a copy of one side. Without equal
 // keys, there are no shares: then the copies still are better than a join of all rows by the Coordinator alone.
 double MaxBroadcastBytes(ClientContext &context);

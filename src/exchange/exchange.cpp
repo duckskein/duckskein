@@ -2,6 +2,7 @@
 
 #include "duckdb/common/serializer/deserializer.hpp"
 #include "duckdb/common/serializer/serializer.hpp"
+#include "duckdb/common/unordered_set.hpp"
 #include "duckdb/parallel/pipeline.hpp"
 
 namespace duckdb {
@@ -186,6 +187,10 @@ void Exchange::Serialize(Serializer &serializer) const {
 	serializer.WriteProperty(112, "reader_counts", reader_counts);
 	serializer.WriteObject(113, "window_patch", [&](Serializer &object) { window_patch.Serialize(object); });
 	serializer.WriteObject(114, "window_halo", [&](Serializer &object) { window_halo.Serialize(object); });
+	serializer.WritePropertyWithDefault(115, "replicated", replicated, false);
+	serializer.WritePropertyWithDefault(116, "adaptive_partial_agg", adaptive_partial_agg, false);
+	serializer.WritePropertyWithDefault<uint8_t>(117, "adaptive_role", static_cast<uint8_t>(adaptive_role), 0);
+	serializer.WritePropertyWithDefault<uint32_t>(118, "adaptive_pair_id", adaptive_pair_id, 0);
 }
 
 Exchange Exchange::Deserialize(Deserializer &deserializer) {
@@ -202,6 +207,19 @@ Exchange Exchange::Deserialize(Deserializer &deserializer) {
 	deserializer.ReadProperty(105, "types", result.types);
 	deserializer.ReadProperty(106, "producers", result.producers);
 	deserializer.ReadProperty(107, "consumers", result.consumers);
+	const auto has_duplicates = [](const vector<idx_t> &participants) {
+		unordered_set<idx_t> seen;
+		seen.reserve(participants.size());
+		for (const auto p : participants) {
+			if (!seen.insert(p).second) {
+				return true;
+			}
+		}
+		return false;
+	};
+	if (has_duplicates(result.producers) || has_duplicates(result.consumers)) {
+		throw SerializationException("exchange participant list contains duplicate entries");
+	}
 	const auto null_keys = deserializer.ReadProperty<uint8_t>(108, "null_keys");
 	if (null_keys > static_cast<uint8_t>(NullKeys::NOWHERE)) {
 		throw SerializationException("unknown place for rows with NULL as a key");
@@ -215,15 +233,41 @@ Exchange Exchange::Deserialize(Deserializer &deserializer) {
 	                        [&](Deserializer &object) { result.window_patch = WindowPatchSpec::Deserialize(object); });
 	deserializer.ReadObject(114, "window_halo",
 	                        [&](Deserializer &object) { result.window_halo = WindowHaloSpec::Deserialize(object); });
+	deserializer.ReadPropertyWithExplicitDefault(115, "replicated", result.replicated, false);
+	deserializer.ReadPropertyWithExplicitDefault(116, "adaptive_partial_agg", result.adaptive_partial_agg, false);
+	const auto adaptive_role_raw = deserializer.ReadPropertyWithExplicitDefault<uint8_t>(117, "adaptive_role", 0);
+	if (adaptive_role_raw > static_cast<uint8_t>(AdaptiveRole::PROBE)) {
+		throw SerializationException("unknown adaptive exchange role");
+	}
+	result.adaptive_role = static_cast<AdaptiveRole>(adaptive_role_raw);
+	deserializer.ReadPropertyWithExplicitDefault<uint32_t>(118, "adaptive_pair_id", result.adaptive_pair_id, 0);
 	if (!result.hash_columns.empty() && result.kind != ExchangeKind::REPARTITION) {
 		throw SerializationException("hash columns require a REPARTITION exchange");
+	}
+	if (result.replicated && result.kind != ExchangeKind::MATERIALIZED) {
+		throw SerializationException("replicated requires a MATERIALIZED exchange");
+	}
+	if (result.adaptive_partial_agg && (result.kind != ExchangeKind::REPARTITION || result.ordered ||
+	                                    result.hash_columns.empty() || result.adaptive_role != AdaptiveRole::NONE)) {
+		throw SerializationException(
+		    "adaptive partial aggregate requires an unordered keyed non-adaptive REPARTITION exchange");
+	}
+	if (result.adaptive_role == AdaptiveRole::NONE && result.adaptive_pair_id != 0) {
+		throw SerializationException("adaptive pair id requires a non-NONE adaptive exchange role");
+	}
+	if (result.adaptive_role != AdaptiveRole::NONE &&
+	    (result.kind != ExchangeKind::REPARTITION || result.ordered || result.spooled || result.hash_columns.empty() ||
+	     result.producers.size() < 2 || result.producers != result.consumers)) {
+		throw SerializationException(
+		    "adaptive join routing requires a multi-worker symmetric unspooled keyed REPARTITION exchange");
 	}
 	ValidateWireTypes(result.types);
 	if (result.window_patch.enabled && result.window_halo.enabled) {
 		throw SerializationException("an exchange cannot enable both window patch and window halo");
 	}
-	if ((result.window_patch.enabled || result.window_halo.enabled) && result.kind != ExchangeKind::MATERIALIZED) {
-		throw SerializationException("window patch or halo requires a MATERIALIZED exchange");
+	if ((result.window_patch.enabled || result.window_halo.enabled) &&
+	    (result.kind != ExchangeKind::MATERIALIZED || result.replicated)) {
+		throw SerializationException("window patch or halo requires a local MATERIALIZED exchange");
 	}
 	result.window_patch.Validate(result.types);
 	result.window_halo.Validate(result.types);

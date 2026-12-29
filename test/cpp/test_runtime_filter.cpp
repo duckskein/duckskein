@@ -221,8 +221,8 @@ TEST_CASE("A scan sends the rows that match the build side of a join (DSK-FILTER
           "[runtime_filter]") {
 	LargeTables tables;
 	auto &coordinator = tables.Cluster().Coordinator();
-	// DuckDB expects 20 % of the rows for a condition like this one, but there are 100, and 30 of them match.
-	const string filtered = "(FROM build WHERE v + 1 = 4)";
+	// DuckDB expects 20 % of the rows for an opaque predicate like this one, but there are 100, and 30 of them match.
+	const string filtered = "(FROM build WHERE md5(v::VARCHAR) = md5('3'))";
 
 	SECTION("For keys of all kinds") {
 		const string key = GENERATE("p.k = b.k", "p.small_k = b.k", "p.k = b.small_k", "p.s = b.s", "p.d = b.d",
@@ -246,8 +246,8 @@ TEST_CASE("A scan sends the rows that match the build side of a join (DSK-FILTER
 		                       "JOIN " + filtered + " b USING (k)", 30);
 	}
 	SECTION("If the scan cannot filter by the key") {
-		tables.RequireFiltered("(SELECT k * 2 AS k, v FROM probe)", "JOIN (FROM build WHERE v + 1 = 5) b USING (k)",
-		                       60);
+		tables.RequireFiltered("(SELECT k * 2 AS k, v FROM probe)",
+		                       "JOIN (FROM build WHERE md5(v::VARCHAR) = md5('4')) b USING (k)", 60);
 		tables.RequireFiltered("(SELECT k, max(v) AS v FROM probe GROUP BY k)", "JOIN " + filtered + " b ON p.v = b.k",
 		                       300, /*stage=*/1);
 		Run(coordinator, "COPY probe TO '" + tables.Directory().Path("probe.csv") + "'");
@@ -255,12 +255,14 @@ TEST_CASE("A scan sends the rows that match the build side of a join (DSK-FILTER
 		                       30);
 	}
 	SECTION("If the build side is empty") {
-		tables.RequireFiltered("probe", "JOIN (FROM build WHERE v + 1 = 0) b USING (k)", 0);
-		tables.RequireFiltered("(SELECT k * 2 AS k, v FROM probe)", "JOIN (FROM build WHERE v + 1 = 0) b USING (k)", 0);
+		tables.RequireFiltered("probe", "JOIN (FROM build WHERE md5(v::VARCHAR) = 'none') b USING (k)", 0);
+		tables.RequireFiltered("(SELECT k * 2 AS k, v FROM probe)",
+		                       "JOIN (FROM build WHERE md5(v::VARCHAR) = 'none') b USING (k)", 0);
 	}
 	SECTION("If the keys do not fit into the type of the column") {
-		tables.RequireFiltered("probe",
-		                       "JOIN (SELECT k + 5000000000 AS k FROM build WHERE v + 1 = 4) b ON small_k = b.k", 0);
+		tables.RequireFiltered(
+		    "probe", "JOIN (SELECT k + 5000000000 AS k FROM build WHERE md5(v::VARCHAR) = md5('3')) b ON small_k = b.k",
+		    0);
 		tables.RequireFiltered("probe", "JOIN (SELECT k * 1000000 AS k FROM build WHERE v < 200) b ON small_k = b.k",
 		                       1);
 	}
@@ -392,8 +394,9 @@ string PlanQuery(Connection &connection, const string &sql) {
 
 StartQueryMessage MakeStageStart(const string &endpoint, Connection &connection, const string &plan_bytes,
                                  vector<LogicalType> types, uint32_t max_wait_ms, idx_t credit_bytes = 1ULL << 20) {
+	static std::atomic<uint64_t> next_query_id {0};
 	StartQueryMessage start;
-	start.query_id = "rf-protocol-test";
+	start.query_id = "rf-protocol-test-" + to_string(++next_query_id);
 	start.build_id = LocalBuildId();
 	start.position = 0;
 	start.workers = {endpoint};
@@ -2771,8 +2774,8 @@ TEST_CASE("End-to-end cluster aggregate, perfect hash, and window probes with sp
 		        ") a JOIN " + build_subquery + " b USING (k) WHERE sqrt(a.s) > 0",
 		};
 	};
-	const string dist_build = "(SELECT k FROM build WHERE v + 1 = 4)";
-	const string dist_build_2x = "(SELECT k * 2 AS k FROM build WHERE v + 1 = 4)";
+	const string dist_build = "(SELECT k FROM build WHERE md5(v::VARCHAR) = md5('3'))";
+	const string dist_build_2x = "(SELECT k * 2 AS k FROM build WHERE md5(v::VARCHAR) = md5('3'))";
 	const auto dist_multi_queries = make_probe_queries("probe", dist_build, dist_build_2x);
 	const auto local_multi_queries = make_probe_queries("probe", "local_build", "local_build_2x");
 	const auto dist_single_queries = make_probe_queries("single_probe", dist_build, dist_build_2x);
@@ -2859,8 +2862,8 @@ TEST_CASE("End-to-end cluster aggregate, perfect hash, and window probes with sp
 			REQUIRE(StringUtil::Contains(GetPlan(*Run(con, "EXPLAIN ANALYZE " + dist_multi_queries[3])),
 			                             "Runtime Filter 0"));
 			REQUIRE(StringUtil::Contains(
-			    GetPlan(*Run(con, "EXPLAIN ANALYZE SELECT p.k FROM probe p JOIN (SELECT k FROM build WHERE v + 1 = 4) "
-			                      "b USING (k)")),
+			    GetPlan(*Run(con, "EXPLAIN ANALYZE SELECT p.k FROM probe p JOIN (SELECT k FROM build WHERE "
+			                      "md5(v::VARCHAR) = md5('3')) b USING (k)")),
 			    "Runtime Filter 0"));
 		}
 	}

@@ -4,7 +4,9 @@
 #include "duckdb/common/reference_map.hpp"
 #include "duckdb/common/table_index.hpp"
 #include "duckdb/common/unordered_map.hpp"
+#include "duckskein/planning/cost_model.hpp"
 #include "duckskein/planning/distributed_plan.hpp"
+#include "duckskein/planning/physical_dp.hpp"
 #include "duckskein/planning/plan_changes.hpp"
 #include "duckskein/planning/plan_operators.hpp"
 #include "duckskein/planning/scan_files.hpp"
@@ -115,7 +117,8 @@ private:
 	Fragment PlaceJoin(PhysicalOperator &op, bool order_matters, const vector<idx_t> &preferred);
 	Fragment PlaceUnion(PhysicalOperator &op, bool order_matters, const vector<idx_t> &preferred);
 	Fragment PlaceAggregate(PhysicalOperator &op, const vector<idx_t> &preferred);
-	Fragment PlaceAggregate(PhysicalOperator &op, Fragment child, const vector<idx_t> &preferred_groups);
+	Fragment PlaceAggregate(PhysicalOperator &op, Fragment child, const vector<idx_t> &preferred_groups,
+	                        const vector<idx_t> &preferred_out);
 	Fragment PlaceLimitedDistinct(PhysicalLimitedDistinct &op);
 	Fragment PlaceOrder(PhysicalOrder &op);
 	Fragment PlaceTopN(PhysicalTopN &op);
@@ -146,8 +149,9 @@ private:
 
 	// Moves the rows of the sides of a join, as few as possible, so that the Workers can join their shares of them.
 	// Returns false if one participant has to run the join.
-	bool CollocateJoinSides(const PhysicalOperator &join, Fragment &left, Fragment &right, bool preserve_left,
-	                        bool preserve_right, const vector<idx_t> &preferred);
+	bool CollocateJoinSides(const PhysicalOperator &join, Fragment &left, Fragment &right,
+	                        const PhysicalOperator *orig_left_op, const PhysicalOperator *orig_right_op,
+	                        bool preserve_left, bool preserve_right, const vector<idx_t> &preferred);
 	// Infers a strict subset of `candidate_cols` that `op` naturally produces (e.g. narrower child join or CTE).
 	vector<idx_t> InferNarrowKeys(const PhysicalOperator &op, const vector<idx_t> &candidate_cols) const;
 
@@ -174,6 +178,8 @@ private:
 	uint32_t CutMaterializedStage(const Fragment &fragment, bool ordered, bool fixed_order,
 	                              const vector<LogicalType> *override_types = nullptr,
 	                              WindowPatchSpec window_patch = {}, WindowHaloSpec window_halo = {});
+	// Cuts a replicated MATERIALIZED stage that broadcasts once and materializes locally on every consumer Worker.
+	uint32_t CutReplicatedMaterializedStage(const Fragment &fragment, bool ordered, bool fixed_order);
 	// Creates a fresh ExchangeSource reading a MATERIALIZED exchange.
 	Fragment CreateMaterializedSource(uint32_t exchange_id, Distribution distribution, vector<idx_t> hash_columns,
 	                                  bool fixed_order, idx_t estimated_rows);
@@ -203,7 +209,8 @@ private:
 	PhysicalPlan &physical_plan;
 	DistributedPlan &plan;
 	const idx_t worker_count;
-	const double max_broadcast_bytes;
+	const DistributedCostModel cost_model;
+	PhysicalDPPlan dp_plan;
 	PlanChanges changes;
 	string refusal;
 	// The root operators of the stages, and all exchange sources that read each stage's exchange
@@ -211,6 +218,9 @@ private:
 	vector<vector<reference<PhysicalTableScan>>> sources;
 	// Scoped map of active Worker-materialized CTEs while placing PhysicalCTE::children[1].
 	unordered_map<TableIndex, MaterializedCTEInfo> materialized_ctes;
+	// Shared replicated MATERIALIZED exchanges keyed by structural EncodePlan fingerprint for repeated small
+	// broadcasts.
+	unordered_map<string, uint32_t> shared_broadcasts;
 	// The files that each Worker scans; one list if they all scan the same.
 	reference_map_t<const PhysicalOperator, vector<shared_ptr<MultiFileList>>> scan_files;
 	// Custom lakehouse scans frozen into stateless Parquet snapshots on the Coordinator.

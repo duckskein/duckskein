@@ -44,6 +44,7 @@ set(EXTENSION_SOURCES
     src/exchange/range_partition.cpp
     src/exchange/row_batch.cpp
     src/exchange/spool.cpp
+    src/execution/adaptive_partial_aggregate.cpp
     src/execution/coordinator_query.cpp
     src/execution/coordinator_stage.cpp
     src/execution/distributed_copy.cpp
@@ -58,16 +59,20 @@ set(EXTENSION_SOURCES
     src/network/endpoint.cpp
     src/network/link.cpp
     src/network/tcp_transport.cpp
+    src/planning/aqe_planner.cpp
+    src/planning/cost_model.cpp
     src/planning/distributed_plan.cpp
     src/planning/fragmenter.cpp
     src/planning/join_order.cpp
+    src/planning/physical_dp.cpp
     src/planning/plan_operators.cpp
     src/planning/runtime_filter_planner.cpp
     src/planning/scan_files.cpp
     src/planning/snapshot_scan.cpp
     src/planning/statement_placement.cpp
     src/planning/two_stage_aggregate.cpp
-    src/planning/window_placement.cpp)
+    src/planning/window_placement.cpp
+    src/planning/zonemap_stats.cpp)
 
 build_static_extension(${TARGET_NAME} ${EXTENSION_SOURCES})
 build_loadable_extension(${TARGET_NAME} " " ${EXTENSION_SOURCES})

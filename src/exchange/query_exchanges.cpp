@@ -1,6 +1,7 @@
 #include "duckskein/exchange/query_exchanges.hpp"
 
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/unordered_set.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
 #include "duckskein/common/error.hpp"
@@ -46,7 +47,18 @@ QueryExchanges::QueryExchanges(DatabaseInstance &db_p, idx_t position_p, idx_t p
 		const auto is_participant = [&](idx_t participant) {
 			return participant < participant_count;
 		};
+		const auto has_duplicates = [](const vector<idx_t> &participants) {
+			unordered_set<idx_t> seen;
+			seen.reserve(participants.size());
+			for (const auto p : participants) {
+				if (!seen.insert(p).second) {
+					return true;
+				}
+			}
+			return false;
+		};
 		if (exchange.id != i || exchange.producers.empty() || exchange.consumers.empty() ||
+		    has_duplicates(exchange.producers) || has_duplicates(exchange.consumers) ||
 		    !std::all_of(exchange.producers.begin(), exchange.producers.end(), is_participant) ||
 		    !std::all_of(exchange.consumers.begin(), exchange.consumers.end(), is_participant)) {
 			ThrowUnexpectedMessage("the description of an exchange is not valid");
@@ -67,28 +79,67 @@ QueryExchanges::QueryExchanges(DatabaseInstance &db_p, idx_t position_p, idx_t p
 				ThrowUnexpectedMessage("the description of a RANGE exchange is not valid");
 			}
 		}
+		if (exchange.replicated && exchange.kind != ExchangeKind::MATERIALIZED) {
+			ThrowUnexpectedMessage("replicated requires a MATERIALIZED exchange");
+		}
+		if (exchange.adaptive_partial_agg &&
+		    (exchange.kind != ExchangeKind::REPARTITION || exchange.ordered || exchange.hash_columns.empty() ||
+		     exchange.adaptive_role != AdaptiveRole::NONE)) {
+			ThrowUnexpectedMessage(
+			    "adaptive partial aggregate requires an unordered keyed non-adaptive REPARTITION exchange");
+		}
+		if (exchange.adaptive_role == AdaptiveRole::NONE && exchange.adaptive_pair_id != 0) {
+			ThrowUnexpectedMessage("adaptive pair id requires a non-NONE adaptive exchange role");
+		}
+		if (exchange.adaptive_role != AdaptiveRole::NONE &&
+		    (exchange.kind != ExchangeKind::REPARTITION || exchange.ordered || exchange.spooled ||
+		     exchange.hash_columns.empty() || exchange.producers.size() < 2 ||
+		     exchange.producers != exchange.consumers)) {
+			ThrowUnexpectedMessage(
+			    "adaptive join routing requires a multi-worker symmetric unspooled keyed REPARTITION exchange");
+		}
 		if (exchange.kind != ExchangeKind::MATERIALIZED &&
 		    (exchange.window_patch.enabled || exchange.window_halo.enabled)) {
 			ThrowUnexpectedMessage("window patch or halo requires a MATERIALIZED exchange");
 		}
 		if (exchange.kind == ExchangeKind::MATERIALIZED) {
-			if (exchange.spooled || exchange.reader_counts.size() != exchange.consumers.size() ||
-			    (exchange.window_patch.enabled && exchange.window_halo.enabled) ||
-			    std::any_of(exchange.consumers.begin(), exchange.consumers.end(),
-			                [&](idx_t consumer) { return !FindPosition(exchange.producers, consumer).IsValid(); })) {
+			if (exchange.reader_counts.size() != exchange.consumers.size() ||
+			    (exchange.window_patch.enabled && exchange.window_halo.enabled)) {
 				ThrowUnexpectedMessage("the description of a MATERIALIZED exchange is not valid");
 			}
-			try {
-				exchange.window_patch.Validate(exchange.types);
-				exchange.window_halo.Validate(exchange.types);
-			} catch (const std::exception &ex) {
-				ThrowUnexpectedMessage(ErrorData(ex).RawMessage());
+			if (!exchange.replicated) {
+				if (exchange.spooled ||
+				    std::any_of(exchange.consumers.begin(), exchange.consumers.end(), [&](idx_t consumer) {
+					    return !FindPosition(exchange.producers, consumer).IsValid();
+				    })) {
+					ThrowUnexpectedMessage("the description of a MATERIALIZED exchange is not valid");
+				}
+				try {
+					exchange.window_patch.Validate(exchange.types);
+					exchange.window_halo.Validate(exchange.types);
+				} catch (const std::exception &ex) {
+					ThrowUnexpectedMessage(ErrorData(ex).RawMessage());
+				}
+				if (FindPosition(exchange.producers, position).IsValid()) {
+					const auto consumer_pos = FindPosition(exchange.consumers, position);
+					const idx_t expected_readers =
+					    consumer_pos.IsValid() ? exchange.reader_counts[consumer_pos.GetIndex()] : 0;
+					state.materialized = make_shared_ptr<MaterializedExchange>(expected_readers);
+				}
+				continue;
+			}
+			if (exchange.window_patch.enabled || exchange.window_halo.enabled) {
+				ThrowUnexpectedMessage("replicated MATERIALIZED exchange cannot use window patch or halo");
+			}
+			const auto window_bytes = MaxValue(credit_bytes / exchange.producers.size(), MIN_WINDOW_BYTES);
+			const auto consumer_pos = FindPosition(exchange.consumers, position);
+			if (consumer_pos.IsValid()) {
+				state.materialized =
+				    make_shared_ptr<MaterializedExchange>(exchange.reader_counts[consumer_pos.GetIndex()]);
+				CreateInput(state, window_bytes);
 			}
 			if (FindPosition(exchange.producers, position).IsValid()) {
-				const auto consumer_pos = FindPosition(exchange.consumers, position);
-				const idx_t expected_readers =
-				    consumer_pos.IsValid() ? exchange.reader_counts[consumer_pos.GetIndex()] : 0;
-				state.materialized = make_shared_ptr<MaterializedExchange>(expected_readers);
+				CreateOutput(state, window_bytes);
 			}
 			continue;
 		}
@@ -182,7 +233,7 @@ void QueryExchanges::CreateOutput(State &state, idx_t window_bytes) {
 bool QueryExchanges::ExchangesRowsWith(idx_t participant) const {
 	return std::any_of(states.begin(), states.end(), [&](const State &state) {
 		const auto &exchange = state.exchange;
-		if (exchange.spooled || exchange.kind == ExchangeKind::MATERIALIZED) {
+		if (exchange.spooled || (exchange.kind == ExchangeKind::MATERIALIZED && !exchange.replicated)) {
 			return false;
 		}
 		const auto sends = [&](idx_t producer, idx_t consumer) {
@@ -230,6 +281,26 @@ OpenExchange QueryExchanges::OpenInput(uint32_t exchange_id) const {
 	return result;
 }
 
+OpenExchange QueryExchanges::OpenReplicatedSource(uint32_t exchange_id) const {
+	const auto &state = GetState(exchange_id);
+	const auto consumer = FindPosition(state.exchange.consumers, position);
+	if (state.exchange.kind != ExchangeKind::MATERIALIZED || !state.exchange.replicated || !consumer.IsValid()) {
+		ThrowUnexpectedMessage(
+		    StringUtil::Format("exchange %u is not a replicated materialized consumer", exchange_id));
+	}
+	OpenExchange result;
+	result.input = state.input;
+	if (state.exchange.spooled) {
+		vector<string> files;
+		for (idx_t producer = 0; producer < state.exchange.producers.size(); producer++) {
+			files.push_back(Spool::FilePath(spool_fs, spool_directory, exchange_id, producer, consumer.GetIndex()));
+		}
+		result.spool =
+		    make_uniq<SpoolInput>(spool_fs, BufferAllocator::Get(db), std::move(files), MetricsRegistry::Get(db));
+	}
+	return result;
+}
+
 const shared_ptr<ExchangeOutput> &QueryExchanges::GetOutput(uint32_t exchange) const {
 	const auto &state = GetState(exchange);
 	if (!state.output) {
@@ -249,7 +320,7 @@ const shared_ptr<MaterializedExchange> &QueryExchanges::GetMaterialized(uint32_t
 void QueryExchanges::HandleMessage(idx_t sender, MessageType type, AllocatedData payload) {
 	const auto id = ChunkCodec::DecodeExchange(payload.get(), payload.GetSize());
 	const auto &state = GetState(id);
-	if (state.exchange.kind == ExchangeKind::MATERIALIZED) {
+	if (state.exchange.kind == ExchangeKind::MATERIALIZED && !state.exchange.replicated) {
 		ThrowUnexpectedMessage(StringUtil::Format("materialized exchange %u does not accept link messages", id));
 	}
 	if (state.exchange.spooled) {

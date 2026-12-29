@@ -159,10 +159,11 @@ void ExchangeOutput::SendToAll(unique_ptr<DataChunk> &chunk) {
 void ExchangeOutput::Finish() {
 	{
 		std::lock_guard<std::mutex> guard(lock);
-		if (cancelled) {
-			// Rows are missing, which the consumers must not take for the end.
+		if (cancelled || finish_started) {
+			// Rows are missing, or Finish() already ran for this output.
 			return;
 		}
+		finish_started = true;
 	}
 	for (auto &consumer : consumers) {
 		auto &target = consumer.target;
@@ -245,6 +246,17 @@ void ExchangeOutput::Cancel() {
 		consumer.closed = true;
 	}
 	WakeProducers(guard);
+}
+
+void ExchangeOutput::WakeBlockedProducers() {
+	vector<InterruptState> waiting;
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		waiting.swap(blocked_producers);
+	}
+	for (auto &producer : waiting) {
+		producer.Callback();
+	}
 }
 
 } // namespace duckskein

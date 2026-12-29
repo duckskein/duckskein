@@ -197,8 +197,30 @@ idx_t GetExchangeCredit(ClientContext &context) {
 	                BufferManager::GetBufferManager(context).GetMaxMemory() / PART_OF_MEMORY);
 }
 
+idx_t SaturatingAdd(idx_t a, idx_t b, bool *overflowed = nullptr) {
+	if (b > std::numeric_limits<idx_t>::max() - a) {
+		if (overflowed) {
+			*overflowed = true;
+		}
+		return std::numeric_limits<idx_t>::max();
+	}
+	return a + b;
+}
+
+// Overflow-free check for `count * 100 >= total * percent` when `0 < percent <= 100`.
+bool MeetsPercentThreshold(idx_t count, idx_t total, idx_t percent) {
+	const idx_t q = total / 100;
+	const idx_t r = total % 100;
+	const idx_t required = q * percent + (r * percent + 99) / 100;
+	return count >= required;
+}
+
 idx_t Sum(const vector<idx_t> &rows) {
-	return std::accumulate(rows.begin(), rows.end(), idx_t(0));
+	idx_t total = 0;
+	for (const auto count : rows) {
+		total = SaturatingAdd(total, count);
+	}
+	return total;
 }
 
 // Lists the files that a COPY with OVERWRITE replaces.
@@ -1137,13 +1159,16 @@ CoordinatorQuery::CoordinatorQuery(ClientContext &context, shared_ptr<const Dist
       exchange_credit_bytes(GetExchangeCredit(context)),
       exchange_compression(QuerySettings::Read(context).exchange_compression),
       runtime_filter_max_wait_ms(QuerySettings::Read(context).runtime_filter_max_wait_ms),
+      cost_model(DistributedCostModel::FromContext(context, plan->workers.size())),
       fs(FileSystem::GetFileSystem(*context.db)),
       spool_directory(CreateSpoolDirectory(context, FileSystem::GetFileSystem(context), *plan, query_id)),
       new_directory(std::move(new_directory_p)),
       serialized_secrets(CollectQuerySecrets(context, settings, *plan, spool_directory)),
       spool_session(MaybeCreateSpoolSession(*context.db, settings, spool_directory, serialized_secrets)),
-      running_queries(RunningQueries::Get(*context.db)), db(*context.db), stopped_workers(plan->workers.size(), true),
+      running_queries(RunningQueries::Get(*context.db)), db(*context.db),
+      ready_worker_flags(plan->workers.size(), false), stopped_workers(plan->workers.size(), true),
       statistics(plan->stages.size()), filters(plan->filters.size()),
+      adaptive_pair_states(plan->adaptive_join_pairs.size()),
       exchanges(*context.db, plan->Coordinator(), plan->Coordinator() + 1, plan->exchanges, exchange_credit_bytes,
                 spool_directory, spool_session ? optional_ptr<FileSystem>(spool_session->GetFileSystem()) : nullptr,
                 exchange_compression,
@@ -1380,6 +1405,11 @@ void CoordinatorQuery::HandleMessage(idx_t worker, MessageType type, AllocatedDa
 			if (failed || stopping) {
 				break;
 			}
+			if (worker >= ready_worker_flags.size() || ready_worker_flags[worker]) {
+				ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "UNEXPECTED_MESSAGE",
+				                    "duplicate QUERY_READY from Worker");
+			}
+			ready_worker_flags[worker] = true;
 			ready_workers++;
 			if (ready_workers == plan->workers.size()) {
 				for (idx_t i = 0; i < plan->workers.size(); i++) {
@@ -1414,7 +1444,7 @@ void CoordinatorQuery::HandleMessage(idx_t worker, MessageType type, AllocatedDa
 		AddFilterKeys(worker, DecodeMessage<RuntimeFilterMessage>(payload, db));
 		break;
 	case MessageType::STAGE_FINISHED:
-		AddStatistics(DecodeMessage<StageFinishedMessage>(payload));
+		AddStatistics(worker, DecodeMessage<StageFinishedMessage>(payload));
 		break;
 	case MessageType::QUERY_FAILED:
 		worker_error = DecodeMessage<QueryFailedMessage>(payload).error;
@@ -1447,6 +1477,12 @@ void CoordinatorQuery::HandleMessage(idx_t worker, MessageType type, AllocatedDa
 		HandleWindowHaloSlice(worker, std::move(slice));
 		break;
 	}
+	case MessageType::ADAPTIVE_BUILD_STATS:
+		HandleAdaptiveBuildStats(worker, DecodeMessage<AdaptiveBuildStatsMessage>(payload));
+		break;
+	case MessageType::ADAPTIVE_PROBE_STATS:
+		HandleAdaptiveProbeStats(worker, DecodeMessage<AdaptiveProbeStatsMessage>(payload));
+		break;
 	default:
 		exchanges.HandleMessage(worker, type, std::move(payload));
 	}
@@ -1806,26 +1842,234 @@ void CoordinatorQuery::FinishStage(uint32_t stage) {
 	}
 	auto &output = *exchanges.GetOutput(stage);
 	output.Finish();
-	AddStatistics({stage, output.RowsSent(), output.BytesSent()});
+	AddStatistics(plan->Coordinator(), {stage, output.RowsSent(), output.BytesSent()});
 }
 
-void CoordinatorQuery::AddStatistics(const StageFinishedMessage &finished) {
-	std::lock_guard<std::mutex> guard(lock);
-	auto &stage = statistics.at(finished.stage);
-	stage.finished_participants++;
-	stage.rows.resize(MaxValue(stage.rows.size(), finished.rows.size()));
-	for (idx_t consumer = 0; consumer < finished.rows.size(); consumer++) {
-		stage.rows[consumer] += finished.rows[consumer];
+void CoordinatorQuery::MaybeDecideAdaptivePairLocked(uint32_t pair_id,
+                                                     vector<pair<vector<idx_t>, AdaptiveRouteMessage>> &to_send) {
+	constexpr idx_t AQE_BROADCAST_MAX_ROWS = 16384;
+	constexpr idx_t AQE_BROADCAST_MAX_BYTES = 2ULL * 1024ULL * 1024ULL;
+	constexpr idx_t AQE_SKEW_MIN_ROWS = 4096;
+	constexpr idx_t AQE_SKEW_THRESHOLD_PERCENT = 15;
+	constexpr idx_t AQE_MAX_HOT_HASHES = 8;
+
+	const auto &join_pair = plan->adaptive_join_pairs[pair_id];
+	auto &state = adaptive_pair_states[pair_id];
+	if (state.decided) {
+		return;
 	}
-	stage.most_rows_sent = MaxValue(stage.most_rows_sent, Sum(finished.rows));
-	stage.bytes += finished.bytes;
-	changed.notify_all();
+	const auto &build_ex = plan->exchanges[join_pair.build_stage];
+	const auto &probe_ex = plan->exchanges[join_pair.probe_stage];
+	const bool build_done = state.build_contributors.size() == build_ex.producers.size();
+	const bool probe_done = state.probe_contributors.size() == probe_ex.producers.size();
+	if (!build_done) {
+		return;
+	}
+
+	const auto max_bcast_bytes =
+	    MinValue<idx_t>(AQE_BROADCAST_MAX_BYTES, static_cast<idx_t>(MaxValue(0.0, cost_model.MaxBroadcastBytes())));
+	const double build_rows = static_cast<double>(state.total_build_rows);
+	const double build_bytes = static_cast<double>(state.total_build_bytes);
+	const double probe_rows = MaxValue(join_pair.probe_estimated_rows, static_cast<double>(state.total_probe_sampled));
+	const double probe_bytes = MaxValue(join_pair.probe_estimated_bytes, probe_rows * 16.0);
+
+	// 1. Dynamic Shuffle->Broadcast: switch immediately when build fits in budget AND either build is empty or actual
+	// runtime build shrank significantly below static estimate so broadcast strictly beats double repartition.
+	const bool build_shrank =
+	    state.total_build_rows == 0 ||
+	    (build_rows * 2.0 < join_pair.build_estimated_rows &&
+	     cost_model.WorkerBroadcastCost(build_rows, build_bytes) <
+	         cost_model.RepartitionCost(build_rows, build_bytes) + cost_model.RepartitionCost(probe_rows, probe_bytes));
+	if (!state.any_build_overflow && state.total_build_rows <= AQE_BROADCAST_MAX_ROWS &&
+	    state.total_build_bytes <= max_bcast_bytes && build_shrank) {
+		state.decided = true;
+		state.merged_probe_hashes.clear();
+		to_send.push_back({build_ex.producers, AdaptiveRouteMessage {pair_id, AdaptiveRouteMode::BROADCAST_ALL, {}}});
+		MetricsRegistry::Get(db)->RecordAqeBroadcastSwitch();
+		return;
+	}
+
+	// 2. When a runtime filter may delay probe until build completes, never wait for probe stats.
+	if (join_pair.probe_waits_for_build) {
+		state.decided = true;
+		state.merged_probe_hashes.clear();
+		to_send.push_back({build_ex.producers, AdaptiveRouteMessage {pair_id, AdaptiveRouteMode::NORMAL, {}}});
+		return;
+	}
+
+	// 3. Large build: wait for probe heavy-hitter sketch to check for Hybrid Skew Join.
+	if (!probe_done) {
+		return;
+	}
+	state.decided = true;
+	vector<pair<idx_t, uint64_t>> candidates;
+	if (state.total_probe_sampled >= AQE_SKEW_MIN_ROWS) {
+		for (const auto &entry : state.merged_probe_hashes) {
+			if (MeetsPercentThreshold(entry.second, state.total_probe_sampled, AQE_SKEW_THRESHOLD_PERCENT)) {
+				candidates.emplace_back(entry.second, entry.first);
+			}
+		}
+	}
+	state.merged_probe_hashes.clear();
+	if (!candidates.empty()) {
+		std::sort(candidates.begin(), candidates.end(),
+		          [](const pair<idx_t, uint64_t> &a, const pair<idx_t, uint64_t> &b) {
+			          if (a.first != b.first) {
+				          return a.first > b.first;
+			          }
+			          return a.second < b.second;
+		          });
+		vector<uint64_t> hot_hashes;
+		const idx_t count = MinValue<idx_t>(candidates.size(), AQE_MAX_HOT_HASHES);
+		hot_hashes.reserve(count);
+		for (idx_t i = 0; i < count; i++) {
+			hot_hashes.push_back(candidates[i].second);
+		}
+		to_send.push_back({build_ex.producers,
+		                   AdaptiveRouteMessage {pair_id, AdaptiveRouteMode::HYBRID_SKEW, std::move(hot_hashes)}});
+		MetricsRegistry::Get(db)->RecordAqeSkewJoin();
+		return;
+	}
+	to_send.push_back({build_ex.producers, AdaptiveRouteMessage {pair_id, AdaptiveRouteMode::NORMAL, {}}});
+}
+
+void CoordinatorQuery::HandleAdaptiveBuildStats(idx_t worker, const AdaptiveBuildStatsMessage &stats) {
+	if (stats.pair_id >= plan->adaptive_join_pairs.size()) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "UNEXPECTED_MESSAGE",
+		                    "adaptive build stats refer to an unknown join pair");
+	}
+	const auto &join_pair = plan->adaptive_join_pairs[stats.pair_id];
+	const auto &build_ex = plan->exchanges[join_pair.build_stage];
+	if (std::find(build_ex.producers.begin(), build_ex.producers.end(), worker) == build_ex.producers.end()) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "UNEXPECTED_MESSAGE",
+		                    "unexpected adaptive build stats from participant");
+	}
+	vector<pair<vector<idx_t>, AdaptiveRouteMessage>> to_send;
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		if (failed || stopping) {
+			return;
+		}
+		auto &state = adaptive_pair_states[stats.pair_id];
+		if (!state.build_contributors.insert(worker).second) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "UNEXPECTED_MESSAGE",
+			                    "duplicate adaptive build stats from participant");
+		}
+		bool added_overflow = false;
+		state.total_build_rows = SaturatingAdd(state.total_build_rows, stats.rows, &added_overflow);
+		state.total_build_bytes = SaturatingAdd(state.total_build_bytes, stats.bytes, &added_overflow);
+		state.any_build_overflow |= stats.overflowed || added_overflow;
+		MaybeDecideAdaptivePairLocked(stats.pair_id, to_send);
+	}
+	for (const auto &entry : to_send) {
+		SendToWorkers(entry.first, MessageType::ADAPTIVE_ROUTE, EncodeMessage(entry.second));
+	}
+}
+
+void CoordinatorQuery::HandleAdaptiveProbeStats(idx_t worker, AdaptiveProbeStatsMessage stats) {
+	if (stats.pair_id >= plan->adaptive_join_pairs.size()) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "UNEXPECTED_MESSAGE",
+		                    "adaptive probe stats refer to an unknown join pair");
+	}
+	const auto &join_pair = plan->adaptive_join_pairs[stats.pair_id];
+	const auto &probe_ex = plan->exchanges[join_pair.probe_stage];
+	if (std::find(probe_ex.producers.begin(), probe_ex.producers.end(), worker) == probe_ex.producers.end()) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "UNEXPECTED_MESSAGE",
+		                    "unexpected adaptive probe stats from participant");
+	}
+	vector<pair<vector<idx_t>, AdaptiveRouteMessage>> to_send;
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		if (failed || stopping) {
+			return;
+		}
+		auto &state = adaptive_pair_states[stats.pair_id];
+		if (!state.probe_contributors.insert(worker).second) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "UNEXPECTED_MESSAGE",
+			                    "duplicate adaptive probe stats from participant");
+		}
+		if (!state.decided) {
+			state.total_probe_sampled = SaturatingAdd(state.total_probe_sampled, stats.sampled_rows);
+			for (const auto &hc : stats.top_hashes) {
+				auto &slot = state.merged_probe_hashes[hc.hash];
+				slot = SaturatingAdd(slot, hc.count);
+			}
+			MaybeDecideAdaptivePairLocked(stats.pair_id, to_send);
+		}
+	}
+	for (const auto &entry : to_send) {
+		SendToWorkers(entry.first, MessageType::ADAPTIVE_ROUTE, EncodeMessage(entry.second));
+	}
+}
+
+void CoordinatorQuery::AddStatistics(idx_t participant, const StageFinishedMessage &finished) {
+	if (finished.stage >= plan->stages.size()) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "UNEXPECTED_MESSAGE",
+		                    "STAGE_FINISHED refers to an unknown stage");
+	}
+	const auto &participants = plan->stages[finished.stage].participants;
+	if (std::find(participants.begin(), participants.end(), participant) == participants.end()) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "UNEXPECTED_MESSAGE",
+		                    "unexpected STAGE_FINISHED from non-participant");
+	}
 	const auto &exchange = plan->exchanges[finished.stage];
-	if (exchange.spooled && HasFinished(finished.stage)) {
-		// All files are complete now.
-		auto end = make_shared_ptr<MemoryStream>();
-		end->Write(finished.stage);
-		SendToWorkers(exchange.consumers, MessageType::EXCHANGE_END, std::move(end));
+	const idx_t max_rows_entries = MaxValue<idx_t>(1, exchange.consumers.size());
+	if (finished.rows.size() > max_rows_entries) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "MALFORMED_MESSAGE",
+		                    "STAGE_FINISHED row count list exceeds consumer count");
+	}
+	vector<uint32_t> stages_to_cancel;
+	vector<pair<vector<idx_t>, AdaptiveRouteMessage>> adaptive_fallbacks;
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		auto &stage = statistics[finished.stage];
+		if (!stage.finished_senders.insert(participant).second) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "UNEXPECTED_MESSAGE",
+			                    "duplicate STAGE_FINISHED from participant");
+		}
+		stage.finished_participants++;
+		stage.rows.resize(MaxValue(stage.rows.size(), finished.rows.size()));
+		for (idx_t consumer = 0; consumer < finished.rows.size(); consumer++) {
+			stage.rows[consumer] = SaturatingAdd(stage.rows[consumer], finished.rows[consumer]);
+		}
+		stage.most_rows_sent = MaxValue(stage.most_rows_sent, Sum(finished.rows));
+		stage.bytes = SaturatingAdd(stage.bytes, finished.bytes);
+		changed.notify_all();
+		if (HasFinished(finished.stage)) {
+			if (exchange.spooled) {
+				// All files are complete now.
+				auto end = make_shared_ptr<MemoryStream>();
+				end->Write(finished.stage);
+				SendToWorkers(exchange.consumers, MessageType::EXCHANGE_END, std::move(end));
+			}
+			if (!failed && !stopping && Sum(stage.rows) == 0) {
+				for (const auto &rule : plan->short_circuit_rules) {
+					if (rule.trigger_stage == finished.stage && !HasFinished(rule.target_stage) &&
+					    cancelled_stages.insert(rule.target_stage).second) {
+						stages_to_cancel.push_back(rule.target_stage);
+						// Release any undecided adaptive pair involving the cancelled target stage so neither peer
+						// ever waits on stats from a cancelled stage.
+						const auto &target_ex = plan->exchanges[rule.target_stage];
+						if (target_ex.adaptive_role != AdaptiveRole::NONE &&
+						    target_ex.adaptive_pair_id < adaptive_pair_states.size() &&
+						    !adaptive_pair_states[target_ex.adaptive_pair_id].decided) {
+							adaptive_pair_states[target_ex.adaptive_pair_id].decided = true;
+							adaptive_fallbacks.push_back(
+							    {target_ex.producers,
+							     AdaptiveRouteMessage {target_ex.adaptive_pair_id, AdaptiveRouteMode::NORMAL, {}}});
+						}
+					}
+				}
+			}
+		}
+	}
+	for (const auto &fb : adaptive_fallbacks) {
+		SendToWorkers(fb.first, MessageType::ADAPTIVE_ROUTE, EncodeMessage(fb.second));
+	}
+	for (const auto target_stage : stages_to_cancel) {
+		SendToWorkers(plan->stages[target_stage].participants, MessageType::CANCEL_STAGE,
+		              EncodeMessage(CancelStageMessage {target_stage}));
+		MetricsRegistry::Get(db)->RecordAqeStageShortCircuited();
 	}
 }
 
@@ -1866,7 +2110,20 @@ void CoordinatorQuery::SendExchangeCloseLocked(idx_t worker, uint32_t exchange) 
 }
 
 void CoordinatorQuery::AddFilterKeys(idx_t participant, RuntimeFilterMessage contribution) {
-	const auto &filter = plan->filters.at(contribution.id);
+	if (contribution.id >= plan->filters.size()) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "UNEXPECTED_MESSAGE",
+		                    "runtime filter refers to an unknown filter id");
+	}
+	const auto &filter = plan->filters[contribution.id];
+	const bool valid_contributor =
+	    filter.stage.IsValid() ? std::find(plan->stages[filter.stage.GetIndex()].participants.begin(),
+	                                       plan->stages[filter.stage.GetIndex()].participants.end(),
+	                                       participant) != plan->stages[filter.stage.GetIndex()].participants.end()
+	                           : participant == plan->Coordinator();
+	if (!valid_contributor) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "UNEXPECTED_MESSAGE",
+		                    "unexpected runtime filter contribution from non-contributor");
+	}
 	auto &state = filters[contribution.id];
 	idx_t merged = 1;
 	std::unique_lock<std::mutex> guard(lock);

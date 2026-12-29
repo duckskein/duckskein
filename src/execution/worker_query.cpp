@@ -1,6 +1,8 @@
 #include "duckskein/execution/worker_query.hpp"
 
+#include "duckdb/common/hive_partitioning.hpp"
 #include "duckdb/common/multi_file/multi_file_function.hpp"
+#include "duckdb/common/multi_file/multi_file_reader.hpp"
 #include "duckdb/common/path.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
 #include "duckdb/execution/operator/helper/physical_result_collector.hpp"
@@ -24,6 +26,7 @@
 #include "duckskein/exchange/join_key_tap.hpp"
 #include "duckskein/exchange/range_partition.hpp"
 #include "duckskein/exchange/row_batch.hpp"
+#include "duckskein/execution/adaptive_partial_aggregate.hpp"
 #include "duckskein/execution/distributed_copy.hpp"
 #include "duckskein/execution/window_exchange.hpp"
 #include "duckskein/execution/worker_connection.hpp"
@@ -161,7 +164,13 @@ void SendInOrder(ClientContext &context, unique_ptr<QueryResult> result, const v
 	auto signal = make_shared_ptr<InterruptDoneSignalState>();
 	const auto send = [&](unique_ptr<DataChunk> &rows) {
 		while (!output.CanSend(InterruptState(signal))) {
+			if (context.IsInterrupted()) {
+				throw InterruptException();
+			}
 			signal->Await();
+		}
+		if (context.IsInterrupted()) {
+			throw InterruptException();
 		}
 		output.SendToAll(rows);
 	};
@@ -208,6 +217,13 @@ void WorkerQuery::ServeCoordinator(unique_ptr<TcpStream> connection) {
 	}
 	for (const auto &task : message.tasks) {
 		StartThread([this, &task]() { RunStage(task); });
+	}
+	for (const auto &exchange : message.exchanges) {
+		if (exchange.kind == ExchangeKind::MATERIALIZED && exchange.replicated &&
+		    std::find(exchange.consumers.begin(), exchange.consumers.end(), message.position) !=
+		        exchange.consumers.end()) {
+			StartThread([this, id = exchange.id]() { DrainReplicatedMaterialized(id); });
+		}
 	}
 	auto &link = exchanges.GetLink(Coordinator());
 	try {
@@ -424,6 +440,61 @@ void WorkerQuery::HandleCoordinatorMessage(MessageType type, AllocatedData paylo
 		}
 		break;
 	}
+	case MessageType::CANCEL_STAGE: {
+		const auto cancel = DecodeMessage<CancelStageMessage>(payload);
+		const auto &exchange = exchanges.Get(cancel.stage);
+		const bool assigned_task = std::any_of(message.tasks.begin(), message.tasks.end(),
+		                                       [&](const StageTask &task) { return task.stage == cancel.stage; });
+		if (!assigned_task || (exchange.kind == ExchangeKind::MATERIALIZED && !exchange.replicated)) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "UNEXPECTED_MESSAGE",
+			                    "unexpected CANCEL_STAGE for non-cancellable or unassigned stage");
+		}
+		shared_ptr<ClientContext> ctx_to_interrupt;
+		shared_ptr<AdaptiveRouteGate> gate_to_cancel;
+		{
+			std::lock_guard<std::mutex> guard(lock);
+			cancelled_stages.insert(cancel.stage);
+			const auto ctx_it = stage_contexts.find(cancel.stage);
+			if (ctx_it != stage_contexts.end()) {
+				ctx_to_interrupt = ctx_it->second;
+			}
+			if (exchange.adaptive_role != AdaptiveRole::NONE) {
+				const auto gate_it = adaptive_gates.find(exchange.adaptive_pair_id);
+				if (gate_it != adaptive_gates.end()) {
+					gate_to_cancel = gate_it->second;
+				}
+			}
+		}
+		changed.notify_all();
+		if (ctx_to_interrupt) {
+			ctx_to_interrupt->Interrupt();
+		}
+		if (gate_to_cancel) {
+			gate_to_cancel->Cancel();
+		}
+		if (exchange.kind != ExchangeKind::MATERIALIZED || exchange.replicated) {
+			exchanges.GetOutput(cancel.stage)->WakeBlockedProducers();
+		}
+		break;
+	}
+	case MessageType::ADAPTIVE_ROUTE: {
+		auto route = DecodeMessage<AdaptiveRouteMessage>(payload);
+		const bool valid_pair =
+		    std::any_of(message.exchanges.begin(), message.exchanges.end(), [&](const Exchange &ex) {
+			    return ex.adaptive_role != AdaptiveRole::NONE && ex.adaptive_pair_id == route.pair_id &&
+			           std::find(ex.producers.begin(), ex.producers.end(), message.position) != ex.producers.end();
+		    });
+		if (!valid_pair) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "UNEXPECTED_MESSAGE",
+			                    "unexpected ADAPTIVE_ROUTE for unknown or unowned join pair");
+		}
+		const auto gate = GetOrCreateAdaptiveGate(route.pair_id);
+		if (!gate->SetDecision(route.mode, std::move(route.hot_hashes))) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "UNEXPECTED_MESSAGE",
+			                    "duplicate ADAPTIVE_ROUTE for join pair");
+		}
+		break;
+	}
 	case MessageType::STOP_QUERY: {
 		const auto stop = DecodeMessage<StopQueryMessage>(payload);
 		received_stop_query = true;
@@ -443,6 +514,23 @@ void WorkerQuery::HandleCoordinatorMessage(MessageType type, AllocatedData paylo
 bool WorkerQuery::IsStopping() const {
 	std::lock_guard<std::mutex> guard(lock);
 	return stopping;
+}
+
+bool WorkerQuery::IsStageCancelled(uint32_t stage) const {
+	std::lock_guard<std::mutex> guard(lock);
+	return cancelled_stages.count(stage) > 0;
+}
+
+shared_ptr<AdaptiveRouteGate> WorkerQuery::GetOrCreateAdaptiveGate(uint32_t pair_id) {
+	std::lock_guard<std::mutex> guard(lock);
+	auto &slot = adaptive_gates[pair_id];
+	if (!slot) {
+		slot = make_shared_ptr<AdaptiveRouteGate>();
+		if (stopping) {
+			slot->Cancel();
+		}
+	}
+	return slot;
 }
 
 void WorkerQuery::ConnectToWorkers() {
@@ -507,6 +595,7 @@ void WorkerQuery::Abort() {
 
 void WorkerQuery::Stop() {
 	vector<shared_ptr<ClientContext>> to_interrupt;
+	vector<shared_ptr<AdaptiveRouteGate>> gates_to_cancel;
 	{
 		std::lock_guard<std::mutex> guard(lock);
 		if (stopping) {
@@ -514,8 +603,14 @@ void WorkerQuery::Stop() {
 		}
 		stopping = true;
 		to_interrupt = contexts;
+		for (const auto &entry : adaptive_gates) {
+			gates_to_cancel.push_back(entry.second);
+		}
 	}
 	changed.notify_all();
+	for (const auto &gate : gates_to_cancel) {
+		gate->Cancel();
+	}
 	// Fail exchanges before interrupting contexts so unwinding ExchangeSourceLocalState sees the error
 	// and does not emit spurious EXCHANGE_CLOSE frames while stopping.
 	exchanges.Fail(ErrorData(InterruptException()));
@@ -536,6 +631,8 @@ void WorkerQuery::Stop() {
 		changed.wait(guard, [this]() { return connected_workers == 0; });
 		window_halo_data.clear();
 		completed_window_halos.clear();
+		adaptive_gates.clear();
+		stage_contexts.clear();
 		old_contexts = std::move(contexts);
 		contexts.clear();
 	}
@@ -575,6 +672,84 @@ void WorkerQuery::DiscardFiles() {
 	DeleteCopiedFiles(FileSystem::GetFileSystem(db), files, message.new_directory);
 }
 
+void WorkerQuery::DrainReplicatedMaterialized(uint32_t exchange_id) {
+	shared_ptr<MaterializedExchange> materialized;
+	try {
+		materialized = exchanges.GetMaterialized(exchange_id);
+		{
+			std::unique_lock<std::mutex> guard(lock);
+			changed.wait(guard, [this]() { return stopping || running; });
+			if (stopping) {
+				return;
+			}
+		}
+		const auto &exchange = exchanges.Get(exchange_id);
+		auto source = exchanges.OpenReplicatedSource(exchange_id);
+		auto &bm = BufferManager::GetBufferManager(db);
+		auto &allocator = BufferAllocator::Get(db);
+		const auto metrics = MetricsRegistry::Get(db);
+		auto collection = make_uniq<ColumnDataCollection>(bm, exchange.types);
+		ColumnDataAppendState append_state;
+		collection->InitializeAppend(append_state);
+
+		ExchangeReader reader;
+		struct ReaderGuard {
+			shared_ptr<ExchangeInput> input;
+			ExchangeReader &reader;
+			~ReaderGuard() {
+				if (input) {
+					input->Close(reader);
+				}
+			}
+		} reader_guard {source.input, reader};
+
+		auto signal = make_shared_ptr<InterruptDoneSignalState>();
+		DataChunk decoded;
+		while (!IsStopping()) {
+			ExchangeRows rows;
+			const auto pop = source.input->Pop(reader, rows, InterruptState(signal));
+			if (pop == ExchangePopResult::BLOCKED) {
+				signal->Await();
+				continue;
+			}
+			if (pop == ExchangePopResult::FINISHED) {
+				if (source.spool) {
+					SpoolInput::Position spool_pos;
+					while (!IsStopping() && source.spool->Read(spool_pos, exchange.types, decoded)) {
+						if (decoded.size() > 0) {
+							collection->Append(append_state, decoded);
+							metrics->AddExchangeRowsReceived(decoded.size());
+						}
+					}
+				}
+				break;
+			}
+			if (rows.chunk) {
+				if (rows.chunk->size() > 0) {
+					collection->Append(append_state, *rows.chunk);
+					metrics->AddExchangeRowsReceived(rows.chunk->size());
+				}
+			} else {
+				ChunkCodec::DecodeRows(rows.message.get(), rows.message.GetSize(), exchange.types, decoded, allocator);
+				if (decoded.size() > 0) {
+					collection->Append(append_state, decoded);
+					metrics->AddExchangeRowsReceived(decoded.size());
+				}
+			}
+		}
+		append_state = ColumnDataAppendState {};
+		if (!IsStopping()) {
+			materialized->Publish(std::move(collection));
+		}
+	} catch (const std::exception &ex) {
+		const ErrorData error(ex);
+		if (materialized) {
+			materialized->Fail(error);
+		}
+		ReportError(error);
+	}
+}
+
 void WorkerQuery::RunStage(const StageTask &task) {
 	const auto metrics = MetricsRegistry::Get(db);
 	bool stage_started = false;
@@ -588,6 +763,7 @@ void WorkerQuery::RunStage(const StageTask &task) {
 				return;
 			}
 			contexts.push_back(connection->context);
+			stage_contexts[task.stage] = connection->context;
 		}
 		stage_started = true;
 		metrics->RecordWorkerStageStarted();
@@ -596,6 +772,31 @@ void WorkerQuery::RunStage(const StageTask &task) {
 		}
 	} catch (const std::exception &ex) {
 		const ErrorData error(ex);
+		if (error.Type() == ExceptionType::INTERRUPT && IsStageCancelled(task.stage) && !IsStopping()) {
+			// Empty-build short-circuit cancelled this stage cleanly: close its ExchangeOutput if not already finished
+			// so downstream joins receive EXCHANGE_END, and report STAGE_FINISHED so EXPLAIN ANALYZE does not stall.
+			try {
+				const auto &exchange = exchanges.Get(task.stage);
+				if (exchange.kind != ExchangeKind::MATERIALIZED || exchange.replicated) {
+					const auto &output = exchanges.GetOutput(task.stage);
+					if (!output->HasFinished()) {
+						output->Finish();
+					}
+					exchanges.GetLink(Coordinator())
+					    .Send(MessageType::STAGE_FINISHED, EncodeMessage(StageFinishedMessage {
+					                                           task.stage, output->RowsSent(), output->BytesSent()}));
+				}
+				if (stage_started) {
+					metrics->RecordWorkerStageCompleted();
+				}
+			} catch (const std::exception &cleanup_ex) {
+				if (stage_started) {
+					metrics->RecordWorkerStageFailed();
+				}
+				ReportError(ErrorData(cleanup_ex));
+			}
+			return;
+		}
 		bool expected_stop = false;
 		{
 			std::lock_guard<std::mutex> guard(lock);
@@ -608,11 +809,6 @@ void WorkerQuery::RunStage(const StageTask &task) {
 		}
 		ReportError(error);
 	}
-}
-
-bool WorkerQuery::IsStopping() {
-	std::lock_guard<std::mutex> guard(lock);
-	return stopping;
 }
 
 bool WorkerQuery::ExecuteStage(ClientContext &context, const StageTask &task) {
@@ -632,7 +828,7 @@ bool WorkerQuery::ExecuteStage(ClientContext &context, const StageTask &task) {
 	statement->query = StringUtil::Format("stage %u of query %s", task.stage, message.query_id);
 
 	auto &allocator = BufferAllocator::Get(db);
-	if (exchange.kind == ExchangeKind::MATERIALIZED) {
+	if (exchange.kind == ExchangeKind::MATERIALIZED && !exchange.replicated) {
 		const auto &materialized = exchanges.GetMaterialized(task.stage);
 		const bool keep_order = exchange.ordered || exchange.window_patch.enabled || exchange.window_halo.enabled;
 		Settings::Set<PreserveInsertionOrderSetting>(context, SetScope::SESSION, Value::BOOLEAN(keep_order));
@@ -786,8 +982,11 @@ bool WorkerQuery::ExecuteStage(ClientContext &context, const StageTask &task) {
 		vector<string> splitters;
 		{
 			std::unique_lock<std::mutex> guard(lock);
-			changed.wait(guard, [&]() { return stopping || failed || range_splitters.count(task.stage) > 0; });
-			if (stopping || failed) {
+			changed.wait(guard, [&]() {
+				return stopping || failed || cancelled_stages.count(task.stage) > 0 ||
+				       range_splitters.count(task.stage) > 0;
+			});
+			if (stopping || failed || cancelled_stages.count(task.stage) > 0) {
 				throw InterruptException();
 			}
 			splitters = std::move(range_splitters.at(task.stage));
@@ -804,8 +1003,27 @@ bool WorkerQuery::ExecuteStage(ClientContext &context, const StageTask &task) {
 		ThrowIfFailed(*result);
 		SendInOrder(context, std::move(result), exchange.types, *output);
 	} else {
+		AdaptiveSinkConfig adaptive_cfg;
+		if (exchange.adaptive_role != AdaptiveRole::NONE) {
+			const auto self_it = std::find(exchange.consumers.begin(), exchange.consumers.end(), message.position);
+			if (self_it != exchange.consumers.end()) {
+				adaptive_cfg.role = exchange.adaptive_role;
+				adaptive_cfg.pair_id = exchange.adaptive_pair_id;
+				adaptive_cfg.self_consumer = NumericCast<idx_t>(self_it - exchange.consumers.begin());
+				adaptive_cfg.buffer_budget_bytes =
+				    MinValue<idx_t>(AdaptiveSinkConfig::DEFAULT_BUFFER_BUDGET_BYTES,
+				                    MaxValue<idx_t>(64ULL * 1024ULL, message.exchange_credit_bytes));
+				adaptive_cfg.route = GetOrCreateAdaptiveGate(exchange.adaptive_pair_id);
+				adaptive_cfg.send_build_stats = [this](const AdaptiveBuildStatsMessage &msg) {
+					exchanges.GetLink(Coordinator()).Send(MessageType::ADAPTIVE_BUILD_STATS, EncodeMessage(msg));
+				};
+				adaptive_cfg.send_probe_stats = [this](const AdaptiveProbeStatsMessage &msg) {
+					exchanges.GetLink(Coordinator()).Send(MessageType::ADAPTIVE_PROBE_STATS, EncodeMessage(msg));
+				};
+			}
+		}
 		ClientConfig::GetConfig(context).get_result_collector = [&](ClientContext &, PreparedStatementData &prepared) {
-			return unique_ptr<PhysicalOperator>(make_uniq<ExchangeSink>(prepared, exchange, output));
+			return unique_ptr<PhysicalOperator>(make_uniq<ExchangeSink>(prepared, exchange, output, adaptive_cfg));
 		};
 		ThrowIfFailed(*context.RunInternalStatement(std::move(statement), QueryParameters()));
 	}
@@ -879,7 +1097,11 @@ PhysicalOperator &WorkerQuery::RestorePlan(ClientContext &context, const StageTa
 		});
 	}
 	WaitForStart(task.stage);
-	return ApplyRuntimeFilters(plan, *root, task.stage);
+	auto &filtered = ApplyRuntimeFilters(context, plan, *root, task.stage);
+	if (exchange.adaptive_partial_agg && AdaptivePartialAggregate::CanWrap(filtered)) {
+		return plan.Make<AdaptivePartialAggregate>(context, filtered.Cast<PhysicalHashAggregate>());
+	}
+	return filtered;
 }
 
 void WorkerQuery::WaitForStart(uint32_t stage) {
@@ -888,8 +1110,8 @@ void WorkerQuery::WaitForStart(uint32_t stage) {
 	if (ready_stages == message.tasks.size()) {
 		exchanges.GetLink(Coordinator()).Send(MessageType::QUERY_READY);
 	}
-	changed.wait(guard, [this]() { return stopping || running; });
-	if (stopping) {
+	changed.wait(guard, [this, stage]() { return stopping || running || cancelled_stages.count(stage) > 0; });
+	if (stopping || cancelled_stages.count(stage) > 0) {
 		throw InterruptException();
 	}
 	const bool has_target = std::any_of(message.filters.begin(), message.filters.end(),
@@ -915,17 +1137,19 @@ void WorkerQuery::WaitForStart(uint32_t stage) {
 	    std::chrono::steady_clock::now() + std::chrono::milliseconds(message.runtime_filter_max_wait_ms);
 	// Eager-only targets (allow_late == false) require cluster-wide agreement: wait unconditionally when
 	// runtime_filter_max_wait_ms > 0 so every Worker, stage, and scan applies them all-on.
-	changed.wait(guard, [&]() { return stopping || all_eager_only_arrived(); });
-	if (stopping) {
+	changed.wait(guard, [&]() { return stopping || cancelled_stages.count(stage) > 0 || all_eager_only_arrived(); });
+	if (stopping || cancelled_stages.count(stage) > 0) {
 		throw InterruptException();
 	}
-	changed.wait_until(guard, deadline, [&]() { return stopping || all_arrived(); });
-	if (stopping) {
+	changed.wait_until(guard, deadline,
+	                   [&]() { return stopping || cancelled_stages.count(stage) > 0 || all_arrived(); });
+	if (stopping || cancelled_stages.count(stage) > 0) {
 		throw InterruptException();
 	}
 }
 
-PhysicalOperator &WorkerQuery::ApplyRuntimeFilters(PhysicalPlan &plan, PhysicalOperator &stage_root, uint32_t stage) {
+PhysicalOperator &WorkerQuery::ApplyRuntimeFilters(ClientContext &context, PhysicalPlan &plan,
+                                                   PhysicalOperator &stage_root, uint32_t stage) {
 	reference<PhysicalOperator> root = stage_root;
 	vector<reference<PhysicalTableScan>> scans;
 	CollectTableScans(root, scans);
@@ -975,7 +1199,66 @@ PhysicalOperator &WorkerQuery::ApplyRuntimeFilters(PhysicalPlan &plan, PhysicalO
 				const auto &column_type = JoinKeyFilter::FilterColumnType(scan, target.column);
 				get_or_register(filter.id, column_type, target.allow_late, keys, late);
 				if (keys) {
+					// Validate key compatibility and push the filter first so malformed filters never mutate file_list
+					// or pollute dpp_files_pruned before throwing RUNTIME_FILTER_MISMATCH.
 					JoinKeyFilter::PushInto(keys, scan, target.column);
+					// Dynamic Partition Pruning (DPP): prune scan files before opening any Parquet footers when the
+					// eager runtime filter is empty or filters a Hive partition column.
+					if (auto *mf = dynamic_cast<MultiFileBindData *>(scan.bind_data.get()); mf && mf->file_list) {
+						const auto all_files = mf->file_list->GetAllFiles();
+						if (!all_files.empty()) {
+							if (keys->IsEmpty()) {
+								mf->file_list = make_shared_ptr<SimpleMultiFileList>(vector<OpenFileInfo> {});
+								MultiFileReader::PruneReaders(*mf, *mf->file_list);
+								MetricsRegistry::Get(db)->AddDppFilesPruned(all_files.size());
+							} else {
+								const auto &col_index = scan.column_ids[target.column];
+								const column_t base_col = col_index.GetPrimaryIndex();
+								const auto &hive = mf->reader_bind.hive_partitioning_indexes;
+								const auto hp =
+								    std::find_if(hive.begin(), hive.end(), [base_col](const HivePartitioningIndex &e) {
+									    return e.index == base_col;
+								    });
+								if (hp != hive.end()) {
+									vector<OpenFileInfo> kept;
+									kept.reserve(all_files.size());
+									for (idx_t file_idx = 0; file_idx < all_files.size(); file_idx++) {
+										auto file = all_files[file_idx];
+										if (!file.file_index.IsValid()) {
+											file.file_index = file_idx;
+										}
+										const auto parsed = HivePartitioning::Parse(file.path);
+										const auto it = parsed.find(hp->value);
+										if (it == parsed.end()) {
+											kept.push_back(std::move(file));
+											continue;
+										}
+										Value val;
+										try {
+											val =
+											    mf->file_options.GetHivePartitionValue(it->second, hp->value, context);
+										} catch (const std::exception &ex) {
+											if (ErrorData(ex).Type() == ExceptionType::INTERRUPT) {
+												throw;
+											}
+											// Defer uncastable partition paths to scan time so LIMIT parity holds.
+											kept.push_back(std::move(file));
+											continue;
+										}
+										if (keys->MayMatchValue(val)) {
+											kept.push_back(std::move(file));
+										}
+									}
+									if (kept.size() < all_files.size()) {
+										const idx_t pruned = all_files.size() - kept.size();
+										mf->file_list = make_shared_ptr<SimpleMultiFileList>(std::move(kept));
+										MultiFileReader::PruneReaders(*mf, *mf->file_list);
+										MetricsRegistry::Get(db)->AddDppFilesPruned(pruned);
+									}
+								}
+							}
+						}
+					}
 				} else if (late) {
 					JoinKeyFilter::PushLateInto(late, scan, target.column);
 				}

@@ -49,6 +49,9 @@ enum class NullKeys : uint8_t {
 	NOWHERE = 2
 };
 
+// Role of a REPARTITION exchange in a stage-boundary adaptive join pair (dynamic shuffle-to-broadcast / skew join).
+enum class AdaptiveRole : uint8_t { NONE = 0, BUILD = 1, PROBE = 2 };
+
 // How rows go from one set of the participants of a query to another. The participants are numbered: first the Workers,
 // then the Coordinator.
 struct Exchange {
@@ -68,6 +71,15 @@ struct Exchange {
 	bool fixed_order = false;
 	// Goes through files on shared storage.
 	bool spooled = false;
+	// For MATERIALIZED: broadcasts producers' rows once so every consumer Worker materializes a full replicated copy
+	// locally for zero-network multi-consumer reads.
+	bool replicated = false;
+	// For REPARTITION over a 2-stage partial grouped aggregate: adaptively bypass the local hash table when distinct
+	// group cardinality stays high.
+	bool adaptive_partial_agg = false;
+	// For REPARTITION pairs feeding a replicable hash join: coordinate dynamic broadcast switch or hybrid skew routing.
+	AdaptiveRole adaptive_role = AdaptiveRole::NONE;
+	uint32_t adaptive_pair_id = 0;
 	// For MATERIALIZED: number of independent local ExchangeSource readers expected per consumer (parallel to
 	// consumers).
 	vector<idx_t> reader_counts;

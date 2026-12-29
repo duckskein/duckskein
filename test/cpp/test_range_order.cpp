@@ -966,7 +966,7 @@ TEST_CASE("Non-source joins, partitioned aggregates, and Class A windows preserv
 		    "FROM (SELECT i, ts FROM fact WHERE i % 100 = 0) f "
 		    "CROSS JOIN (SELECT id, (id % 10)::VARCHAR AS c1, ((id + 1) % 10)::VARCHAR AS c2, "
 		    "((id + 2) % 10)::VARCHAR AS c3, ((id + 3) % 10)::VARCHAR AS c4, ((id + 4) % 10)::VARCHAR AS c5 "
-		    "FROM dim WHERE id < 20 AND id % 5 = 0 ORDER BY id) d) UNION ALL "
+		    "FROM dim WHERE id < 500 AND (id % 1000000) < 20 AND id % 5 = 0 ORDER BY id) d) UNION ALL "
 		    "(SELECT i, ts FROM fact ORDER BY ts DESC, i DESC LIMIT 600)";
 		verify_union_order(left_broadcast_sql, 120, "CROSS_PRODUCT", /*preserve_setting=*/false);
 		{
