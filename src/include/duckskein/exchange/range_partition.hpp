@@ -7,6 +7,8 @@
 #include "duckdb/common/vector.hpp"
 #include "duckdb/function/create_sort_key.hpp"
 
+#include <functional>
+
 namespace duckdb {
 class Deserializer;
 class Serializer;
@@ -52,7 +54,7 @@ idx_t SelectRangeConsumer(string_t key, const vector<string> &splitters, idx_t c
 // Routes all rows of `collection` through `output` according to `splitters`, honoring credit control and cancellation.
 void RouteRangeCollection(const ColumnDataCollection &collection, const vector<RangeOrderKey> &keys,
                           const vector<string> &splitters, bool preserve_peers, ExchangeOutput &output,
-                          Allocator &allocator);
+                          Allocator &allocator, const std::function<bool()> &is_cancelled = {});
 
 } // namespace duckskein
 } // namespace duckdb

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "duckdb/common/types.hpp"
+#include "duckdb/common/types/value.hpp"
 #include "duckdb/common/vector.hpp"
 #include "duckskein/exchange/range_partition.hpp"
 #include "duckskein/execution/window_exchange.hpp"
@@ -37,6 +38,27 @@ constexpr idx_t MAX_WIRE_VARIANT_DEPTH = 256;
 // bounded.
 void ValidateWireType(const LogicalType &type, idx_t depth = 0);
 void ValidateWireTypes(const vector<LogicalType> &types);
+// Validates a decoded VARIANT Value's internal keys/children/values/data tables, offsets, and cycle/depth bounds.
+void ValidateWireVariantValue(const Value &value);
+
+// Stream-bounded LogicalType deserializer matching LogicalType::Deserialize wire-for-wire while rejecting legacy
+// modifiers/extension_info, checking ENUM values_count against remaining bytes, and validating DECIMAL width/scale.
+struct CheckedWireType {
+	LogicalType type;
+
+	static CheckedWireType Deserialize(Deserializer &deserializer);
+};
+
+// Strictly scalar wire Value deserializer that validates tag 100 via CheckedWireType and blocks duplicate type tags
+// before delegating scalar payload decoding to Value::Deserialize.
+struct CheckedWireScalarValue {
+	Value value;
+
+	static CheckedWireScalarValue Deserialize(Deserializer &deserializer);
+};
+
+vector<LogicalType> ReadCheckedWireTypes(Deserializer &deserializer, uint16_t field_id, const char *name);
+vector<Value> ReadCheckedWireScalarValues(Deserializer &deserializer, uint16_t field_id, const char *name);
 
 // Where a REPARTITION sends the rows that have NULL as a key. If all went to the consumer that their hash selects, it
 // could have most of the work.

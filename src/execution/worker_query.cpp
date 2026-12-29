@@ -209,6 +209,12 @@ WorkerQuery::WorkerQuery(DatabaseInstance &db_p, const TransportSettings &settin
                 message.spool_directory,
                 spool_session ? optional_ptr<FileSystem>(spool_session->GetFileSystem()) : nullptr,
                 message.exchange_compression) {
+	for (const auto &filter : message.filters) {
+		if (std::any_of(message.tasks.begin(), message.tasks.end(),
+		                [&](const StageTask &task) { return filter.IsFor(task.stage); })) {
+			expected_filter_ids.insert(filter.id);
+		}
+	}
 }
 
 void WorkerQuery::ServeCoordinator(unique_ptr<TcpStream> connection) {
@@ -292,6 +298,10 @@ void WorkerQuery::HandleCoordinatorMessage(MessageType type, AllocatedData paylo
 		break;
 	case MessageType::RUNTIME_FILTER: {
 		auto received = DecodeMessage<RuntimeFilterMessage>(payload, db);
+		if (expected_filter_ids.count(received.id) == 0) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "UNEXPECTED_MESSAGE",
+			                    "unexpected runtime filter id");
+		}
 		shared_ptr<const JoinKeyFilter> keys = std::move(received.filter);
 		vector<shared_ptr<LateJoinKeyFilter>> to_activate;
 		{
@@ -992,7 +1002,8 @@ bool WorkerQuery::ExecuteStage(ClientContext &context, const StageTask &task) {
 			splitters = std::move(range_splitters.at(task.stage));
 			range_splitters.erase(task.stage);
 		}
-		RouteRangeCollection(*collection, exchange.range_keys, splitters, exchange.preserve_peers, *output, allocator);
+		RouteRangeCollection(*collection, exchange.range_keys, splitters, exchange.preserve_peers, *output, allocator,
+		                     [&context]() { return context.IsInterrupted(); });
 		collection.reset();
 	} else if (exchange.ordered) {
 		if (exchange.fixed_order) {

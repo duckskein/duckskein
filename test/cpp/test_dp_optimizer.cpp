@@ -317,3 +317,31 @@ TEST_CASE("Replicated MATERIALIZED CTE handles Coordinator-only and single-Worke
 	                          "       (SELECT count(*) FROM rf2 f JOIN agg ON f.k = agg.k) AS c2";
 	cluster.Compare(single_cte);
 }
+
+TEST_CASE("MATERIALIZED CTE preserves insertion order for inner LIMIT consumers beneath unordered outer operators "
+          "(DSK-OPT-028)",
+          "[dp_optimizer]") {
+	TestTables tables;
+	auto &cluster = tables.Cluster();
+	tables.Create("ord_src", 12000, "i::BIGINT AS a, (i % 17)::BIGINT AS k");
+	tables.Create("ord_probe", 12000, "(i % 17)::BIGINT AS k, i::BIGINT AS v");
+
+	// Outer SUM is unordered, yet one consumer of the MATERIALIZED CTE applies LIMIT 5, which depends on the
+	// CTE's insertion order. Fragmenter must preserve order and never hash-repartition the CTE body.
+	const string sql_sum = "WITH c AS MATERIALIZED (SELECT a, k FROM ord_src) "
+	                       "SELECT sum(x) FROM ("
+	                       "  (SELECT a AS x FROM c LIMIT 5) "
+	                       "  UNION ALL "
+	                       "  SELECT sum(ord_probe.v) AS x FROM c JOIN ord_probe ON c.k = ord_probe.k"
+	                       ") u";
+	cluster.Compare(sql_sum);
+
+	// Outer ORDER BY is also unordered with respect to its input, yet the inner LIMIT 5 on `c` must keep exact rows.
+	const string sql_order = "WITH c AS MATERIALIZED (SELECT a, k FROM ord_src) "
+	                         "SELECT x FROM ("
+	                         "  (SELECT a AS x FROM c LIMIT 5) "
+	                         "  UNION ALL "
+	                         "  SELECT count(*) AS x FROM c JOIN ord_probe ON c.k = ord_probe.k"
+	                         ") u ORDER BY x";
+	cluster.Compare(sql_order, /*ordered=*/true);
+}

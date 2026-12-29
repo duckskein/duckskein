@@ -1,4 +1,5 @@
 #include "duckskein/execution/window_exchange.hpp"
+#include "duckskein/exchange/exchange.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/operator/add.hpp"
@@ -776,7 +777,8 @@ WindowPatchSpec WindowPatchSpec::Deserialize(Deserializer &deserializer) {
 	if (!result.enabled) {
 		return result;
 	}
-	deserializer.ReadProperty(101, "stage_types", result.stage_types);
+	result.stage_types = ReadCheckedWireTypes(deserializer, 101, "stage_types");
+	ValidateWireTypes(result.stage_types);
 	deserializer.ReadProperty(102, "input_column_count", result.input_column_count);
 	deserializer.ReadProperty(103, "ops", result.ops);
 	if (result.ops.size() > MAX_PATCH_OPS) {
@@ -795,7 +797,7 @@ WindowSummaryData WindowSummaryData::Deserialize(Deserializer &deserializer) {
 	WindowSummaryData result;
 	deserializer.ReadProperty(100, "row_count", result.row_count);
 	deserializer.ReadProperty(101, "distinct_groups", result.distinct_groups);
-	deserializer.ReadProperty(102, "agg_totals", result.agg_totals);
+	result.agg_totals = ReadCheckedWireScalarValues(deserializer, 102, "agg_totals");
 	if (result.agg_totals.size() > MAX_PATCH_OPS * 2) {
 		throw SerializationException("too many window summary aggregate totals");
 	}
@@ -872,7 +874,7 @@ WindowPatchData WindowPatchData::Deserialize(Deserializer &deserializer) {
 	deserializer.ReadProperty(100, "total_rows", result.total_rows);
 	deserializer.ReadProperty(101, "prefix_rows", result.prefix_rows);
 	deserializer.ReadProperty(102, "prefix_groups", result.prefix_groups);
-	deserializer.ReadProperty(103, "prefix_agg_values", result.prefix_agg_values);
+	result.prefix_agg_values = ReadCheckedWireScalarValues(deserializer, 103, "prefix_agg_values");
 	if (result.prefix_agg_values.size() > MAX_PATCH_OPS * 2) {
 		throw SerializationException("too many window patch aggregate values");
 	}
@@ -1294,7 +1296,8 @@ WindowHaloSpec WindowHaloSpec::Deserialize(Deserializer &deserializer) {
 	if (!result.enabled) {
 		return result;
 	}
-	deserializer.ReadProperty(101, "input_types", result.input_types);
+	result.input_types = ReadCheckedWireTypes(deserializer, 101, "input_types");
+	ValidateWireTypes(result.input_types);
 	deserializer.ReadProperty(102, "rows_preceding", result.rows_preceding);
 	deserializer.ReadProperty(103, "rows_following", result.rows_following);
 	deserializer.ReadProperty(104, "global_first_rows", result.global_first_rows);

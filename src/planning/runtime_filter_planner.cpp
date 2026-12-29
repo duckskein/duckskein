@@ -101,7 +101,8 @@ optional_idx GetFilterColumn(const PhysicalTableScan &scan, idx_t column) {
 
 bool CanBeKey(const LogicalType &type, const string &default_collation) {
 	if (type.IsNested() || type.id() == LogicalTypeId::INTERVAL || type.id() == LogicalTypeId::TIME_TZ ||
-	    type.id() == LogicalTypeId::BIT) {
+	    type.id() == LogicalTypeId::BIT || type.id() == LogicalTypeId::ENUM || type.id() == LogicalTypeId::TYPE ||
+	    type.id() == LogicalTypeId::SQLNULL) {
 		return false;
 	}
 	if (type.id() == LogicalTypeId::VARCHAR) {

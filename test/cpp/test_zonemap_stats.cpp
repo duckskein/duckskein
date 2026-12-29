@@ -774,4 +774,45 @@ TEST_CASE(
 		                       dir.Path("uf_fact_*.parquet") + "') f JOIN cal_cte d ON f.d_sk = d.d_sk GROUP BY d.dow";
 		cluster.Compare(sql_cte);
 	}
+
+	SECTION("EstimateParquetZonemapScan keys non-empty projection_ids by column_ids index without double-indexing") {
+		const string proj_file = dir.Path("proj_ids.parquet");
+		Run(con, "COPY (SELECT 1::INTEGER AS a, 5::INTEGER AS b, (100000 + i)::INTEGER AS c FROM range(20000) t(i)) "
+		         "TO '" +
+		             proj_file + "' (FORMAT PARQUET)");
+
+		con.BeginTransaction();
+		auto logical = con.ExtractPlan("SELECT a, b, c FROM read_parquet('" + proj_file + "') WHERE a > 0");
+		LogicalOperator *cur = logical.get();
+		while (cur && cur->type != LogicalOperatorType::LOGICAL_GET) {
+			cur = cur->children.empty() ? nullptr : cur->children[0].get();
+		}
+		REQUIRE(cur != nullptr);
+		auto &get = cur->Cast<LogicalGet>();
+		// Simulate RemoveUnusedColumns pruning filter-only column `a` (column_ids[0]): projection_ids = [1(b), 2(c)].
+		REQUIRE(get.GetColumnIds().size() == 3);
+		get.projection_ids = {ProjectionIndex(1), ProjectionIndex(2)};
+
+		// Per DuckDB Core LogicalGet::GetColumnBindings(), column `b` has binding (table_index, 1) and `c` has
+		// (table_index, 2).
+		auto pred_b = BoundComparisonExpression::Create(
+		    ExpressionType::COMPARE_EQUAL,
+		    make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER,
+		                                        ColumnBinding(get.table_index, ProjectionIndex(1))),
+		    make_uniq<BoundConstantExpression>(Value::INTEGER(5)));
+		vector<const Expression *> extra {pred_b.get()};
+		const auto est = EstimateParquetZonemapScan(*con.context, get, extra);
+		con.Commit();
+
+		// Must evaluate `b = 5` against `b`'s zonemap [5, 5] (retaining all 20,000 rows), NOT `c`'s [100000, 119999]
+		// (0).
+		REQUIRE(est.used_zonemap);
+		REQUIRE(est.estimated_cardinality == 20000);
+		// Domains and ranges must be keyed by ColumnBinding(table_index, ProjectionIndex(col_pos)) -> 1 and 2 (not 0).
+		REQUIRE(est.column_domains.count(ColumnBinding(get.table_index, ProjectionIndex(0))) == 0);
+		REQUIRE(est.column_domains.count(ColumnBinding(get.table_index, ProjectionIndex(1))) == 1);
+		REQUIRE(est.column_domains.count(ColumnBinding(get.table_index, ProjectionIndex(2))) == 1);
+		REQUIRE(est.column_ranges.count(ColumnBinding(get.table_index, ProjectionIndex(2))) == 1);
+		REQUIRE(est.column_ranges.at(ColumnBinding(get.table_index, ProjectionIndex(2))).min_val == Approx(100000.0));
+	}
 }

@@ -413,6 +413,14 @@ void CheckEmptyJoinRules(const PhysicalOperator &op, const DistributedPlan &plan
 		if (rf_producer_stages.count(target) > 0) {
 			return;
 		}
+		// Never cancel a stage that reads (directly or transitively) from a CoordinatorStage: CoordinatorStageSink
+		// blocks the Coordinator's main pipeline via RecursiveDependencyMode::FORCE until every consumer drains or
+		// closes it, and a Worker stage cancelled in WaitForStart() never opens its ExchangeSourceLocalState.
+		for (uint32_t u = 0; u < plan.stages.size(); u++) {
+			if (reaches[target][u] && plan.IsRunByCoordinator(u)) {
+				return;
+			}
+		}
 		// Stages must be DAG-independent.
 		if (reaches[trigger][target] || reaches[target][trigger]) {
 			return;
@@ -430,53 +438,16 @@ void CheckEmptyJoinRules(const PhysicalOperator &op, const DistributedPlan &plan
 
 	if ((op.type == PhysicalOperatorType::HASH_JOIN || op.type == PhysicalOperatorType::NESTED_LOOP_JOIN ||
 	     op.type == PhysicalOperatorType::PIECEWISE_MERGE_JOIN || op.type == PhysicalOperatorType::IE_JOIN ||
-	     op.type == PhysicalOperatorType::BLOCKWISE_NL_JOIN || op.type == PhysicalOperatorType::CROSS_PRODUCT) &&
-	    op.children.size() == 2) {
+	     op.type == PhysicalOperatorType::BLOCKWISE_NL_JOIN) &&
+	    op.children.size() == 2 && static_cast<const PhysicalJoin &>(op).EmptyResultIfRHSIsEmpty()) {
 		const auto left_ex = DirectExchangeInput(op.children[0].get());
 		const auto right_ex = DirectExchangeInput(op.children[1].get());
 		if (left_ex.IsValid() && right_ex.IsValid()) {
 			const auto left_id = NumericCast<uint32_t>(left_ex.GetIndex());
 			const auto right_id = NumericCast<uint32_t>(right_ex.GetIndex());
-			const auto join_type = op.type == PhysicalOperatorType::CROSS_PRODUCT
-			                           ? JoinType::INNER
-			                           : static_cast<const PhysicalJoin &>(op).join_type;
-			// Single-node DuckDB evaluates build-side (`cond.GetRHS()`) expressions during Sink() even when the probe
-			// side is empty; never short-circuit `right_id` if the join's own RHS key expressions can throw.
-			bool join_rhs_can_throw = false;
-			if (op.type == PhysicalOperatorType::HASH_JOIN || op.type == PhysicalOperatorType::NESTED_LOOP_JOIN ||
-			    op.type == PhysicalOperatorType::PIECEWISE_MERGE_JOIN || op.type == PhysicalOperatorType::IE_JOIN) {
-				const auto &cmp_join = static_cast<const PhysicalComparisonJoin &>(op);
-				for (const auto &cond : cmp_join.conditions) {
-					if (cond.IsComparison() && ExpressionCanThrow(cond.GetRHS())) {
-						join_rhs_can_throw = true;
-						break;
-					}
-				}
-			}
-			switch (join_type) {
-			case JoinType::INNER:
-			case JoinType::SEMI:
-			case JoinType::RIGHT_SEMI:
-				try_add_rule(right_id, left_id);
-				if (!join_rhs_can_throw) {
-					try_add_rule(left_id, right_id);
-				}
-				break;
-			case JoinType::LEFT:
-			case JoinType::ANTI:
-			case JoinType::MARK:
-			case JoinType::SINGLE:
-				if (!join_rhs_can_throw) {
-					try_add_rule(left_id, right_id);
-				}
-				break;
-			case JoinType::RIGHT:
-			case JoinType::RIGHT_ANTI:
-				try_add_rule(right_id, left_id);
-				break;
-			default:
-				break;
-			}
+			// Match single-node DuckDB's SinkFinalizeType::NO_OUTPUT_POSSIBLE: only the probe side (LHS) may be
+			// short-circuited when the build side (RHS) finishes empty; RHS (and CROSS_PRODUCT) are always evaluated.
+			try_add_rule(right_id, left_id);
 		}
 	}
 	for (const auto &child : op.children) {

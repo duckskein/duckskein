@@ -53,12 +53,19 @@ void BuildSortKeys(const DataChunk &chunk, const vector<RangeOrderKey> &keys, co
 	CreateSortKeyHelpers::CreateSortKey(key_chunk, modifiers, sort_keys);
 }
 
-void WaitForCredit(ExchangeOutput &output, shared_ptr<InterruptDoneSignalState> &signal) {
+void WaitForCredit(ExchangeOutput &output, shared_ptr<InterruptDoneSignalState> &signal,
+                   const std::function<bool()> &is_cancelled) {
 	while (!output.CanSend(InterruptState(signal))) {
+		if (is_cancelled && is_cancelled()) {
+			throw InterruptException();
+		}
 		signal->Await();
 		if (output.IsClosed()) {
 			return;
 		}
+	}
+	if (is_cancelled && is_cancelled()) {
+		throw InterruptException();
 	}
 }
 
@@ -341,7 +348,7 @@ idx_t SelectRangeConsumer(string_t key, const vector<string> &splitters, idx_t c
 
 void RouteRangeCollection(const ColumnDataCollection &collection, const vector<RangeOrderKey> &keys,
                           const vector<string> &splitters, bool preserve_peers, ExchangeOutput &output,
-                          Allocator &allocator) {
+                          Allocator &allocator, const std::function<bool()> &is_cancelled) {
 	const idx_t consumer_count = output.ConsumerCount();
 	if (collection.Count() == 0 || consumer_count == 0) {
 		output.Finish();
@@ -361,7 +368,7 @@ void RouteRangeCollection(const ColumnDataCollection &collection, const vector<R
 
 	auto signal = make_shared_ptr<InterruptDoneSignalState>();
 	const auto send_batch = [&](idx_t consumer, unique_ptr<DataChunk> &batch) {
-		WaitForCredit(output, signal);
+		WaitForCredit(output, signal, is_cancelled);
 		if (output.IsClosed()) {
 			// RowBatch::Append requires send() to empty or take `batch`; leaving it full would loop with step = 0.
 			batch.reset();
@@ -381,6 +388,9 @@ void RouteRangeCollection(const ColumnDataCollection &collection, const vector<R
 	idx_t tie_breaker = 0;
 
 	while (!output.IsClosed() && collection.Scan(scan_state, scan_chunk)) {
+		if (is_cancelled && is_cancelled()) {
+			throw InterruptException();
+		}
 		if (scan_chunk.size() == 0) {
 			continue;
 		}
@@ -406,6 +416,9 @@ void RouteRangeCollection(const ColumnDataCollection &collection, const vector<R
 	}
 	if (!output.IsClosed()) {
 		for (idx_t c = 0; c < consumer_count; c++) {
+			if (is_cancelled && is_cancelled()) {
+				throw InterruptException();
+			}
 			if (output.IsClosed()) {
 				break;
 			}

@@ -385,7 +385,7 @@ OperatorResultType AdaptivePartialAggregate::Execute(ExecutionContext &context, 
 	auto &bm = BufferManager::GetBufferManager(context.client);
 	const idx_t max_mem = bm.GetMaxMemory();
 	const idx_t max_ht_bytes = MinValue<idx_t>(MAX_LOCAL_HT_BYTES, MaxValue<idx_t>(MIN_LOCAL_HT_BYTES, max_mem / 32));
-	const bool over_budget = state.ht->GetSizeInBytes() >= max_ht_bytes || bm.GetUsedMemory() * 4 >= max_mem * 3;
+	const bool over_budget = state.ht->GetSizeInBytes() >= max_ht_bytes || bm.GetUsedMemory() >= max_mem - max_mem / 4;
 	if (over_budget) {
 		if (state.ht->Count() * 100 > state.input_rows * MAX_DISTINCT_PERCENT) {
 			MetricsRegistry::Get(*context.client.db)->RecordAdaptiveAggBypass();

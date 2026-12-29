@@ -164,7 +164,7 @@ SET GLOBAL duckskein_max_concurrent_queries = 0;
 query I
 SELECT count(*) FROM duckskein_metrics();
 ----
-21
+26
 
 # without a cluster
 

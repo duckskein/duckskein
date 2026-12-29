@@ -373,7 +373,9 @@ void DeleteOrphanedCopyFiles(FileSystem &fs, const string &copy_directory, const
 	}
 	std::set<string> files;
 	for (const auto &path : reported_files) {
-		if (IsPathWithinDirectory(path, copy_directory)) {
+		if (IsPathWithinDirectory(path, copy_directory) &&
+		    (file_tag.empty() ||
+		     StringUtil::Contains(StringUtil::GetFileName(SplitUriPathAndQuery(path).first), file_tag))) {
 			files.insert(path);
 		}
 	}
@@ -1454,8 +1456,30 @@ void CoordinatorQuery::HandleMessage(idx_t worker, MessageType type, AllocatedDa
 		SetStopped(worker);
 		break;
 	case MessageType::FILE_CREATED: {
+		if (plan->copy_directory.empty()) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "UNEXPECTED_MESSAGE",
+			                    "unexpected FILE_CREATED for non-COPY query");
+		}
 		auto created = DecodeMessage<FileCreatedMessage>(payload);
+		constexpr idx_t MAX_CREATED_FILES = 65536;
+		constexpr idx_t MAX_CREATED_PATH_BYTES = 4096;
+		if (created.path.size() > MAX_CREATED_PATH_BYTES) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "MALFORMED_MESSAGE",
+			                    "reported COPY file path exceeds limit");
+		}
+		if (!IsPathWithinDirectory(created.path, plan->copy_directory)) {
+			break;
+		}
+		if (!plan->copy_file_tag.empty() &&
+		    !StringUtil::Contains(StringUtil::GetFileName(SplitUriPathAndQuery(created.path).first),
+		                          plan->copy_file_tag)) {
+			break;
+		}
 		std::lock_guard<std::mutex> guard(lock);
+		if (created_files.size() >= MAX_CREATED_FILES) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "UNEXPECTED_MESSAGE",
+			                    "too many FILE_CREATED messages");
+		}
 		created_files.push_back(std::move(created.path));
 		break;
 	}

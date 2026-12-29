@@ -370,34 +370,14 @@ StartQueryMessage StartQueryMessage::Deserialize(Deserializer &deserializer) {
 	deserializer.ReadProperty(101, "query_id", result.query_id);
 	deserializer.ReadProperty(102, "position", result.position);
 	deserializer.ReadProperty(103, "workers", result.workers);
-	{
-		// Session settings are strictly scalar values; disallow all nested types before Core Value::Deserialize runs.
-		struct ScopedPolicyReset {
-			Deserializer &deserializer;
-			~ScopedPolicyReset() {
-				deserializer.SetPolicy(DeserializationPolicy());
-			}
-		};
-		DeserializationPolicy settings_policy;
-		settings_policy.Disallow(LogicalTypeId::LIST);
-		settings_policy.Disallow(LogicalTypeId::STRUCT);
-		settings_policy.Disallow(LogicalTypeId::TUPLE);
-		settings_policy.Disallow(LogicalTypeId::MAP);
-		settings_policy.Disallow(LogicalTypeId::ARRAY);
-		settings_policy.Disallow(LogicalTypeId::UNION);
-		settings_policy.Disallow(LogicalTypeId::VARIANT);
-		deserializer.SetPolicy(settings_policy);
-		ScopedPolicyReset policy_reset {deserializer};
-		deserializer.ReadList(104, "settings", [&](Deserializer::List &list, idx_t) {
-			list.ReadObject([&](Deserializer &object) {
-				SessionSemanticsEntry entry;
-				object.ReadProperty(100, "name", entry.name);
-				object.ReadProperty(101, "value", entry.value);
-				ValidateWireType(entry.value.type());
-				result.session.entries.push_back(std::move(entry));
-			});
+	deserializer.ReadList(104, "settings", [&](Deserializer::List &list, idx_t) {
+		list.ReadObject([&](Deserializer &object) {
+			SessionSemanticsEntry entry;
+			object.ReadProperty(100, "name", entry.name);
+			entry.value = object.ReadProperty<CheckedWireScalarValue>(101, "value").value;
+			result.session.entries.push_back(std::move(entry));
 		});
-	}
+	});
 	result.transaction_start = timestamp_t(deserializer.ReadProperty<int64_t>(105, "transaction_start"));
 	deserializer.ReadProperty(106, "exchange_credit_bytes", result.exchange_credit_bytes);
 	deserializer.ReadProperty(107, "spool_directory", result.spool_directory);

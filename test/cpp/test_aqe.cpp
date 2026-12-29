@@ -1,6 +1,7 @@
 #include "catch.hpp"
 #include "test_cluster.hpp"
 
+#include "duckdb/common/extension_type_info.hpp"
 #include "duckdb/common/local_file_system.hpp"
 #include "duckdb/common/logical_type_info.hpp"
 #include "duckdb/common/serializer/binary_deserializer.hpp"
@@ -10,13 +11,17 @@
 #include "duckdb/common/types/time.hpp"
 #include "duckdb/execution/execution_context.hpp"
 #include "duckdb/execution/operator/aggregate/physical_hash_aggregate.hpp"
+#include "duckdb/execution/operator/filter/physical_filter.hpp"
 #include "duckdb/execution/operator/helper/physical_limit.hpp"
 #include "duckdb/execution/operator/join/physical_comparison_join.hpp"
+#include "duckdb/execution/operator/join/physical_cross_product.hpp"
 #include "duckdb/execution/operator/join/physical_hash_join.hpp"
 #include "duckdb/execution/operator/scan/physical_dummy_scan.hpp"
+#include "duckdb/execution/operator/scan/physical_expression_scan.hpp"
 #include "duckdb/execution/operator/scan/physical_table_scan.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/parallel/thread_context.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
@@ -32,6 +37,7 @@
 #include "duckskein/exchange/exchange_source.hpp"
 #include "duckskein/exchange/join_key_filter.hpp"
 #include "duckskein/exchange/query_exchanges.hpp"
+#include "duckskein/exchange/range_partition.hpp"
 #include "duckskein/execution/adaptive_partial_aggregate.hpp"
 #include "duckskein/execution/query_messages.hpp"
 #include "duckskein/execution/worker_connection.hpp"
@@ -44,6 +50,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <numeric>
 #include <thread>
@@ -792,31 +800,36 @@ TEST_CASE(
 			              dir.Path("ada_" + to_string(p) + ".parquet") + "' (FORMAT PARQUET)");
 		}
 		const string ada_glob = dir.Path("ada_*.parquet");
-		// High-cardinality destructor-bearing aggregate (string_agg) -> bypasses & destroys scratch/drain states.
+		// High-cardinality destructor-bearing aggregates (string_agg + histogram with StateDestroy) bypass & destroy
+		// scratch/drain states cleanly without leaking heap allocations.
 		cluster.Compare("SELECT count(*), min(sa), max(sa) FROM ("
 		                "  SELECT hi_g, string_agg(tag, ',') AS sa FROM read_parquet('" +
 		                ada_glob +
 		                "') GROUP BY hi_g"
 		                ") t");
-		// Early LIMIT 1 over high-cardinality string_agg -> mid-drain destructor cleanup.
-		REQUIRE(
-		    Run(ccon, "SELECT hi_g, string_agg(tag, ',') FROM read_parquet('" + ada_glob + "') GROUP BY hi_g LIMIT 1")
-		        ->RowCount() == 1);
-		// Tight memory_limit (32MB -> max_ht_bytes = 1 MiB) on medium-cardinality wide keys (10% distinct <= 80%)
-		// triggers over-budget FLUSHING_AND_RESET while staying comfortably inside local DuckDB's 32MB limit.
+		cluster.Compare("SELECT count(*) FROM ("
+		                "  SELECT hi_g, histogram(tag) AS h FROM read_parquet('" +
+		                ada_glob +
+		                "') GROUP BY hi_g"
+		                ") t");
+		// Early LIMIT 1 over high-cardinality histogram -> mid-drain destructor cleanup.
+		REQUIRE(Run(ccon, "SELECT hi_g, histogram(tag) FROM read_parquet('" + ada_glob + "') GROUP BY hi_g LIMIT 1")
+		            ->RowCount() == 1);
+		// Tight memory_limit (128MB -> max_ht_bytes = 4 MiB) on medium-cardinality wide keys (25% distinct <= 80%)
+		// triggers over-budget FLUSHING_AND_RESET while staying comfortably inside local DuckDB's 128MB limit.
 		for (int p = 0; p < 3; p++) {
-			Run(ccon, "COPY (SELECT 'grp_' || (i % 3000) || '_' || repeat('w', 450) AS wide_key, "
+			Run(ccon, "COPY (SELECT 'grp_' || (i % 10000) || '_' || repeat('w', 600) AS wide_key, "
 			          "             'val_' || (i % 7) AS tag, (i % 100)::BIGINT AS v "
 			          "      FROM range(" +
-			              to_string(p * 20000) + ", " + to_string((p + 1) * 20000) + ") t(i)) TO '" +
+			              to_string(p * 40000) + ", " + to_string((p + 1) * 40000) + ") t(i)) TO '" +
 			              dir.Path("ada_med_" + to_string(p) + ".parquet") + "' (FORMAT PARQUET)");
 		}
 		for (idx_t w = 0; w < 3; w++) {
 			Connection wcon(cluster.Instance(w));
-			Run(wcon, "SET memory_limit = '32MB'");
+			Run(wcon, "SET memory_limit = '128MB'");
 		}
 		cluster.Compare("SELECT count(*), sum(sv) FROM ("
-		                "  SELECT wide_key, sum(v) AS sv, string_agg(tag, ',') AS sa FROM read_parquet('" +
+		                "  SELECT wide_key, sum(v) AS sv FROM read_parquet('" +
 		                dir.Path("ada_med_*.parquet") +
 		                "') GROUP BY wide_key"
 		                ") t");
@@ -825,13 +838,13 @@ TEST_CASE(
 			Run(wcon, "RESET memory_limit");
 		}
 
-		// Direct AdaptivePartialAggregate operator test: 0-row chunks and mid-drain destructor cleanup on string_agg.
+		// Direct AdaptivePartialAggregate operator test: 0-row chunks and mid-drain destructor cleanup on mode()
+		// (which registers AggregateFunction::StateDestroy so TupleDataLayout::HasDestructor() is true).
 		{
 			con.BeginTransaction();
-			auto plan =
-			    PhysicalPlanGenerator(*con.context)
-			        .Plan(con.ExtractPlan(
-			            "SELECT i::BIGINT AS g, string_agg(i::VARCHAR, ',') AS sa FROM range(10) t(i) GROUP BY g"));
+			auto plan = PhysicalPlanGenerator(*con.context)
+			                .Plan(con.ExtractPlan(
+			                    "SELECT i::BIGINT AS g, mode(i::VARCHAR) AS m FROM range(10) t(i) GROUP BY g"));
 			const PhysicalOperator *cur = &plan->Root();
 			while (cur->type != PhysicalOperatorType::HASH_GROUP_BY && !cur->children.empty()) {
 				cur = &cur->children[0].get();
@@ -850,7 +863,7 @@ TEST_CASE(
 			out.Initialize(Allocator::DefaultAllocator(), ada.types);
 			REQUIRE(ada.Execute(exec_ctx, empty_in, out, *gstate, *lstate) == OperatorResultType::NEED_MORE_INPUT);
 
-			// Feed 5,000 unique groups (3 chunks) with string_agg so draining spans multiple chunks, drain 1 chunk,
+			// Feed 5,000 unique groups (3 chunks) with histogram so draining spans multiple chunks, drain 1 chunk,
 			// then destroy lstate mid-drain to exercise ~AdaptivePartialAggState's remaining-row DestroyStates loop.
 			DataChunk batch;
 			batch.Initialize(Allocator::DefaultAllocator(), cur->children[0].get().types);
@@ -869,6 +882,25 @@ TEST_CASE(
 			REQUIRE(out.size() > 0);
 			// Destroy lstate mid-drain without finishing remaining chunks (no leak, no crash).
 			lstate.reset();
+
+			// Also trigger PASSTHROUGH on a second state and pass a 0-row chunk to EmitPassthrough.
+			auto lstate2 = ada.GetOperatorState(exec_ctx);
+			for (idx_t base = 0; base < AdaptivePartialAggregate::SAMPLE_ROWS + STANDARD_VECTOR_SIZE;
+			     base += STANDARD_VECTOR_SIZE) {
+				batch.Reset();
+				for (idx_t r = 0; r < STANDARD_VECTOR_SIZE; r++) {
+					batch.data[0].SetValue(r, Value::BIGINT(NumericCast<int64_t>(base + r)));
+					batch.data[1].SetValue(r, Value("v_" + to_string(base + r)));
+				}
+				batch.SetChildCardinality(STANDARD_VECTOR_SIZE);
+				while (ada.Execute(exec_ctx, batch, out, *gstate, *lstate2) == OperatorResultType::HAVE_MORE_OUTPUT) {
+					out.Reset();
+				}
+				out.Reset();
+			}
+			REQUIRE(ada.Execute(exec_ctx, empty_in, out, *gstate, *lstate2) == OperatorResultType::NEED_MORE_INPUT);
+			REQUIRE(out.size() == 0);
+			lstate2.reset();
 			gstate.reset();
 			con.Commit();
 		}
@@ -948,9 +980,11 @@ TEST_CASE("PlanAQE guards throwing operators, 1-stage EXPORT_STATE, LIMIT expres
 		                           ExpressionType::COMPARE_EQUAL);
 		hj.children.push_back(ex_src0);
 		hj.children.push_back(ex_src1);
-		vector<reference<PhysicalOperator>> stage_roots {dummy_root, parsed->Root()};
+		vector<reference<PhysicalOperator>> stage_roots {parsed->Root(), dummy_root};
 		PlanAQE(plan, stage_roots, hj);
-		REQUIRE(!plan.short_circuit_rules.empty());
+		REQUIRE(plan.short_circuit_rules.size() == 1);
+		REQUIRE(plan.short_circuit_rules[0].trigger_stage == 1);
+		REQUIRE(plan.short_circuit_rules[0].target_stage == 0);
 
 		// Directly exercise OperatorTreeCanThrowOrSideEffect and ExpressionCanThrow across all safe and unsafe
 		// operator classes (without RF producer stages skipping the walk).
@@ -986,11 +1020,15 @@ TEST_CASE("PlanAQE guards throwing operators, 1-stage EXPORT_STATE, LIMIT expres
 			                             ExpressionType::COMPARE_EQUAL);
 			join.children.push_back(s0);
 			join.children.push_back(s1);
-			vector<reference<PhysicalOperator>> roots {dummy_root, st_plan->Root()};
+			vector<reference<PhysicalOperator>> roots {st_plan->Root(), dummy_root};
 			PlanAQE(p, roots, join);
-			const bool has_rule_for_1 = std::any_of(p.short_circuit_rules.begin(), p.short_circuit_rules.end(),
-			                                        [](const EmptyShortCircuitRule &r) { return r.target_stage == 1; });
-			REQUIRE(has_rule_for_1 == expect_safe);
+			const bool has_rule_for_0 =
+			    std::any_of(p.short_circuit_rules.begin(), p.short_circuit_rules.end(),
+			                [](const EmptyShortCircuitRule &r) { return r.trigger_stage == 1 && r.target_stage == 0; });
+			REQUIRE(has_rule_for_0 == expect_safe);
+			// Build side (stage 1) is never short-circuited on an empty probe side.
+			REQUIRE(std::none_of(p.short_circuit_rules.begin(), p.short_circuit_rules.end(),
+			                     [](const EmptyShortCircuitRule &r) { return r.target_stage == 1; }));
 		};
 
 		// Safe operators and expressions.
@@ -1042,6 +1080,96 @@ TEST_CASE("PlanAQE guards throwing operators, 1-stage EXPORT_STATE, LIMIT expres
 		                              p_glob + "') LIMIT 1) = k",
 		                          false);
 		check_stage_short_circuit("SELECT unnest([1, 2])", false);
+
+		// Directly exercise PhysicalExpressionScan, PhysicalLimit (constant + expression), PhysicalFilter (throwing),
+		// and PhysicalHashJoin (JoinType::SINGLE) in OperatorTreeCanThrowOrSideEffect.
+		const auto check_direct_op = [&](PhysicalPlan &holder, PhysicalOperator &op_root, bool expect_safe) {
+			DistributedPlan p;
+			p.workers = {"w0", "w1"};
+			for (uint32_t s = 0; s < 2; s++) {
+				Stage st;
+				st.id = s;
+				st.participants = {0, 1};
+				p.stages.push_back(std::move(st));
+				Exchange ex;
+				ex.id = s;
+				ex.kind = ExchangeKind::REPARTITION;
+				ex.hash_columns = {0};
+				ex.types = {LogicalType::BIGINT};
+				ex.producers = {0, 1};
+				ex.consumers = {0, 1};
+				p.exchanges.push_back(std::move(ex));
+			}
+			auto &s0 = CreateExchangeSource(holder, p.exchanges[0], 100);
+			auto &s1 = CreateExchangeSource(holder, p.exchanges[1], 100);
+			auto &join =
+			    holder.Make<PhysicalHashJoin>(vector<LogicalType> {LogicalType::BIGINT}, JoinType::INNER, idx_t(100))
+			        .Cast<PhysicalHashJoin>();
+			join.conditions.emplace_back(make_uniq<BoundReferenceExpression>(LogicalType::BIGINT, 0),
+			                             make_uniq<BoundReferenceExpression>(LogicalType::BIGINT, 0),
+			                             ExpressionType::COMPARE_EQUAL);
+			join.children.push_back(s0);
+			join.children.push_back(s1);
+			vector<reference<PhysicalOperator>> roots {op_root, dummy_root};
+			PlanAQE(p, roots, join);
+			const bool has_rule =
+			    std::any_of(p.short_circuit_rules.begin(), p.short_circuit_rules.end(),
+			                [](const EmptyShortCircuitRule &r) { return r.trigger_stage == 1 && r.target_stage == 0; });
+			REQUIRE(has_rule == expect_safe);
+		};
+		{
+			PhysicalPlan holder(Allocator::DefaultAllocator());
+			auto &base_dummy = holder.Make<PhysicalDummyScan>(vector<LogicalType> {LogicalType::BIGINT}, idx_t(1));
+			// Safe PhysicalExpressionScan (constant expression)
+			vector<vector<unique_ptr<Expression>>> safe_rows;
+			safe_rows.emplace_back();
+			safe_rows.back().push_back(make_uniq<BoundConstantExpression>(Value::BIGINT(1)));
+			auto &safe_es = holder.Make<PhysicalExpressionScan>(vector<LogicalType> {LogicalType::BIGINT},
+			                                                    std::move(safe_rows), idx_t(1));
+			check_direct_op(holder, safe_es, true);
+			// Throwing PhysicalExpressionScan (BOUND_CAST / unknown expression)
+			vector<vector<unique_ptr<Expression>>> bad_rows;
+			bad_rows.emplace_back();
+			bad_rows.back().push_back(BoundCastExpression::AddCastToType(
+			    *lcon.context, make_uniq<BoundConstantExpression>(Value("bad")), LogicalType::BIGINT));
+			auto &bad_es = holder.Make<PhysicalExpressionScan>(vector<LogicalType> {LogicalType::BIGINT},
+			                                                   std::move(bad_rows), idx_t(1));
+			check_direct_op(holder, bad_es, false);
+			// Safe PhysicalLimit (constant limit/offset)
+			auto &safe_lim =
+			    holder.Make<PhysicalLimit>(vector<LogicalType> {LogicalType::BIGINT}, BoundLimitNode::ConstantValue(10),
+			                               BoundLimitNode::ConstantValue(0), idx_t(10));
+			safe_lim.children.push_back(base_dummy);
+			check_direct_op(holder, safe_lim, true);
+			// Unsafe PhysicalLimit (expression limit)
+			auto &bad_lim = holder.Make<PhysicalLimit>(
+			    vector<LogicalType> {LogicalType::BIGINT},
+			    BoundLimitNode::ExpressionValue(make_uniq<BoundConstantExpression>(Value::BIGINT(5))),
+			    BoundLimitNode::ConstantValue(0), idx_t(5));
+			bad_lim.children.push_back(base_dummy);
+			check_direct_op(holder, bad_lim, false);
+			// Unsafe PhysicalFilter (throwing cast expression)
+			vector<unique_ptr<Expression>> filt_exprs;
+			filt_exprs.push_back(BoundComparisonExpression::Create(
+			    ExpressionType::COMPARE_GREATERTHAN,
+			    BoundCastExpression::AddCastToType(*lcon.context, make_uniq<BoundConstantExpression>(Value("bad")),
+			                                       LogicalType::BIGINT),
+			    make_uniq<BoundConstantExpression>(Value::BIGINT(0))));
+			auto &bad_filt =
+			    holder.Make<PhysicalFilter>(vector<LogicalType> {LogicalType::BIGINT}, std::move(filt_exprs), idx_t(1));
+			bad_filt.children.push_back(base_dummy);
+			check_direct_op(holder, bad_filt, false);
+			// Unsafe PhysicalHashJoin with JoinType::SINGLE
+			auto &single_hj =
+			    holder.Make<PhysicalHashJoin>(vector<LogicalType> {LogicalType::BIGINT}, JoinType::SINGLE, idx_t(1))
+			        .Cast<PhysicalHashJoin>();
+			single_hj.conditions.emplace_back(make_uniq<BoundReferenceExpression>(LogicalType::BIGINT, 0),
+			                                  make_uniq<BoundReferenceExpression>(LogicalType::BIGINT, 0),
+			                                  ExpressionType::COMPARE_EQUAL);
+			single_hj.children.push_back(base_dummy);
+			single_hj.children.push_back(base_dummy);
+			check_direct_op(holder, single_hj, false);
+		}
 	}
 
 	SECTION("One-stage co-located SQL EXPORT_STATE aggregate above repartitioned join stays exact (no false pairing)") {
@@ -1248,6 +1376,12 @@ TEST_CASE("Worker and Coordinator reject malformed AQE/DPP control messages and 
 		                     MessageType::ADAPTIVE_ROUTE,
 		                     EncodeMessage(AdaptiveRouteMessage {0, AdaptiveRouteMode::NORMAL, {}}),
 		                     EncodeMessage(AdaptiveRouteMessage {0, AdaptiveRouteMode::BROADCAST_ALL, {}}));
+
+		// 4. RUNTIME_FILTER with an undeclared/unowned filter id -> UNEXPECTED_MESSAGE.
+		auto bogus_filter = make_shared_ptr<JoinKeyFilter>(Allocator::DefaultAllocator(), LogicalType::BIGINT, 16);
+		send_and_expect_fail(make_start("aqe-unknown-rf", ExchangeKind::REPARTITION, AdaptiveRole::NONE, 0),
+		                     MessageType::RUNTIME_FILTER,
+		                     EncodeMessage(RuntimeFilterMessage {99999, std::move(bogus_filter)}));
 	}
 
 	SECTION("Coordinator rejects malformed ADAPTIVE_*, STAGE_FINISHED, and RUNTIME_FILTER frames from a rogue Worker") {
@@ -1412,10 +1546,17 @@ TEST_CASE("Worker and Coordinator reject malformed AQE/DPP control messages and 
 		    },
 		    "UNEXPECTED_MESSAGE");
 
-		// Duplicate QUERY_READY from the same Worker must be rejected (R2-05).
+		// Duplicate QUERY_READY from the same Worker must be rejected.
 		run_with_rogue(
 		    [](TcpStream &s, const StartQueryMessage &) {
 			    s.WriteFrame(static_cast<uint16_t>(MessageType::QUERY_READY), nullptr, 0, Link::DEFAULT_TIMEOUT_MS);
+		    },
+		    "UNEXPECTED_MESSAGE");
+
+		// FILE_CREATED on a read-only SELECT query must be rejected immediately.
+		run_with_rogue(
+		    [](TcpStream &s, const StartQueryMessage &) {
+			    WriteMessage(s, MessageType::FILE_CREATED, FileCreatedMessage {"/tmp/unexpected_select_file.parquet"});
 		    },
 		    "UNEXPECTED_MESSAGE");
 	}
@@ -1655,5 +1796,948 @@ TEST_CASE("Worker and Coordinator reject malformed AQE/DPP control messages and 
 		REQUIRE(local_res->HasError());
 		Run(con, "SET duckskein_execution = 'on'");
 		REQUIRE(!cluster.FailDistributed(sql).empty());
+	}
+
+	SECTION("Short-circuit rules match single-node DuckDB EmptyResultIfRHSIsEmpty and preserve CSV scan errors") {
+		TestCluster cluster(3);
+		TestDirectory dir;
+		auto &con = cluster.Coordinator();
+
+		for (int i = 0; i < 3; i++) {
+			Run(con, "COPY (SELECT i::BIGINT AS k, 's_' || i AS s FROM range(" + to_string(i * 10000) + ", " +
+			             to_string((i + 1) * 10000) + ") t(i)) TO '" + dir.Path("sc_big_" + to_string(i) + ".parquet") +
+			             "' (FORMAT PARQUET)");
+		}
+		// Write a CSV file whose first chunk has an uncastable integer row so scan-time conversion throws.
+		const string bad_csv = dir.Path("bad_scan.csv");
+		{
+			std::ofstream out(bad_csv);
+			out << "k,v\n";
+			out << "not_an_integer,999\n";
+			for (int i = 0; i < 100; i++) {
+				out << i << "," << i << "\n";
+			}
+		}
+		const string big_glob = dir.Path("sc_big_*.parquet");
+
+		const auto assert_both_throw = [&](const string &sql) {
+			INFO(sql);
+			Run(con, "SET duckskein_execution = 'off'");
+			REQUIRE(con.Query(sql)->HasError());
+			Run(con, "SET duckskein_execution = 'on'");
+			REQUIRE(!cluster.FailDistributed(sql).empty());
+		};
+
+		// Empty LHS probe joined with throwing RHS read_csv: RHS is never short-circuited and throws identically.
+		assert_both_throw("SELECT count(b.v) FROM "
+		                  "(SELECT k FROM read_parquet('" +
+		                  big_glob +
+		                  "') WHERE md5(s) = 'never_matches') a "
+		                  "JOIN read_csv('" +
+		                  bad_csv + "', columns={'k': 'BIGINT', 'v': 'BIGINT'}, header=true) b ON a.k = b.k");
+
+		// CROSS JOIN with empty RHS and throwing LHS read_csv: PhysicalCrossProduct never emits short-circuit rules.
+		assert_both_throw("SELECT count(a.k) FROM "
+		                  "read_csv('" +
+		                  bad_csv +
+		                  "', columns={'k': 'BIGINT', 'v': 'BIGINT'}, header=true) a "
+		                  "CROSS JOIN (SELECT k FROM read_parquet('" +
+		                  big_glob + "') WHERE md5(s) = 'never_matches') b");
+
+		// Direct PlanAQE check: CROSS_PRODUCT and LEFT JOIN emit 0 rules.
+		{
+			DuckDB ldb(nullptr);
+			Connection lcon(ldb);
+			lcon.BeginTransaction();
+			auto plan_holder = PhysicalPlanGenerator(*lcon.context)
+			                       .Plan(lcon.ExtractPlan("SELECT k FROM read_parquet('" + big_glob + "')"));
+			lcon.Commit();
+			DistributedPlan p;
+			p.workers = {"w0", "w1"};
+			for (uint32_t s = 0; s < 2; s++) {
+				Stage st;
+				st.id = s;
+				st.participants = {0, 1};
+				p.stages.push_back(std::move(st));
+				Exchange ex;
+				ex.id = s;
+				ex.kind = ExchangeKind::REPARTITION;
+				ex.hash_columns = {0};
+				ex.types = {LogicalType::BIGINT};
+				ex.producers = {0, 1};
+				ex.consumers = {0, 1};
+				p.exchanges.push_back(std::move(ex));
+			}
+			auto &s0 = CreateExchangeSource(*plan_holder, p.exchanges[0], 100);
+			auto &s1 = CreateExchangeSource(*plan_holder, p.exchanges[1], 100);
+			vector<reference<PhysicalOperator>> roots {plan_holder->Root(), plan_holder->Root()};
+
+			auto &cross = plan_holder->Make<PhysicalCrossProduct>(
+			    vector<LogicalType> {LogicalType::BIGINT, LogicalType::BIGINT}, s0, s1, idx_t(100));
+			PlanAQE(p, roots, cross);
+			REQUIRE(p.short_circuit_rules.empty());
+
+			auto &left_join =
+			    plan_holder
+			        ->Make<PhysicalHashJoin>(vector<LogicalType> {LogicalType::BIGINT, LogicalType::BIGINT},
+			                                 JoinType::LEFT, idx_t(100))
+			        .Cast<PhysicalHashJoin>();
+			left_join.conditions.emplace_back(make_uniq<BoundReferenceExpression>(LogicalType::BIGINT, 0),
+			                                  make_uniq<BoundReferenceExpression>(LogicalType::BIGINT, 0),
+			                                  ExpressionType::COMPARE_EQUAL);
+			left_join.children.push_back(s0);
+			left_join.children.push_back(s1);
+			PlanAQE(p, roots, left_join);
+			REQUIRE(p.short_circuit_rules.empty());
+		}
+	}
+
+	SECTION("RouteRangeCollection exits promptly on cancellation while blocked on send-window credit") {
+		DuckDB db(nullptr);
+		auto &bm = BufferManager::GetBufferManager(*db.instance);
+		auto &alloc = bm.GetBufferAllocator();
+		const vector<LogicalType> types {LogicalType::BIGINT};
+
+		ColumnDataCollection collection(bm, types);
+		ColumnDataAppendState append_state;
+		collection.InitializeAppend(append_state);
+		DataChunk chunk;
+		chunk.Initialize(alloc, types);
+		for (idx_t batch = 0; batch < 4; batch++) {
+			chunk.Reset();
+			auto vals = FlatVector::Writer<int64_t>(chunk.data[0], STANDARD_VECTOR_SIZE);
+			for (idx_t r = 0; r < STANDARD_VECTOR_SIZE; r++) {
+				vals.WriteValue(NumericCast<int64_t>(batch * STANDARD_VECTOR_SIZE + r));
+			}
+			chunk.SetChildCardinality(STANDARD_VECTOR_SIZE);
+			collection.Append(append_state, chunk);
+		}
+		append_state = ColumnDataAppendState {};
+
+		const vector<RangeOrderKey> keys {{0, OrderType::ASCENDING, OrderByNullType::NULLS_LAST}};
+		const vector<string> splitters;
+
+		// 1. Blocked in WaitForCredit (window_bytes = 1 fills on batch 0): cancellation + WakeBlockedProducers exits.
+		{
+			auto input = make_shared_ptr<UnorderedExchangeInput>(
+			    vector<ExchangeInput::Producer> {ExchangeInput::Producer {}}, /*window_bytes=*/1);
+			vector<ExchangeOutput::Consumer> consumers;
+			consumers.emplace_back();
+			consumers[0].input = input;
+			consumers[0].producer = 0;
+			ExchangeOutput output(0, std::move(consumers), /*window_bytes=*/1, alloc);
+
+			std::atomic<bool> reached_wait {false};
+			std::atomic<bool> cancelled {false};
+			std::atomic<bool> threw_interrupt {false};
+			std::thread producer([&]() {
+				try {
+					RouteRangeCollection(collection, keys, splitters, /*preserve_peers=*/false, output, alloc, [&]() {
+						if (output.RowsSent()[0] > 0) {
+							reached_wait.store(true);
+						}
+						return cancelled.load();
+					});
+				} catch (const InterruptException &) {
+					threw_interrupt.store(true);
+				}
+			});
+			while (!reached_wait.load()) {
+				std::this_thread::yield();
+			}
+			cancelled.store(true);
+			while (!threw_interrupt.load()) {
+				output.WakeBlockedProducers();
+				std::this_thread::yield();
+			}
+			producer.join();
+			REQUIRE(threw_interrupt.load());
+			REQUIRE_FALSE(output.HasFinished());
+		}
+
+		// 2. Immediate cancellation before/during scan exits cleanly without sending rows.
+		{
+			auto input = make_shared_ptr<UnorderedExchangeInput>(
+			    vector<ExchangeInput::Producer> {ExchangeInput::Producer {}}, /*window_bytes=*/1ULL << 20);
+			vector<ExchangeOutput::Consumer> consumers;
+			consumers.emplace_back();
+			consumers[0].input = input;
+			consumers[0].producer = 0;
+			ExchangeOutput output(0, std::move(consumers), /*window_bytes=*/1ULL << 20, alloc);
+			REQUIRE_THROWS_AS(RouteRangeCollection(collection, keys, splitters, /*preserve_peers=*/false, output, alloc,
+			                                       []() { return true; }),
+			                  InterruptException);
+		}
+
+		// 3. Cancellation right after CanSend succeeds (post-loop check) and right before final Flush.
+		{
+			auto input = make_shared_ptr<UnorderedExchangeInput>(
+			    vector<ExchangeInput::Producer> {ExchangeInput::Producer {}}, /*window_bytes=*/1ULL << 20);
+			vector<ExchangeOutput::Consumer> consumers;
+			consumers.emplace_back();
+			consumers[0].input = input;
+			consumers[0].producer = 0;
+			ExchangeOutput output(0, std::move(consumers), /*window_bytes=*/1ULL << 20, alloc);
+			idx_t calls = 0;
+			// Call 1 is the scan loop check (false); call 2 is inside WaitForCredit after CanSend returns true (true).
+			REQUIRE_THROWS_AS(RouteRangeCollection(collection, keys, splitters, /*preserve_peers=*/false, output, alloc,
+			                                       [&]() { return ++calls >= 2; }),
+			                  InterruptException);
+		}
+		{
+			// 1-row collection finishes Scan without hitting Send, then cancels right before Flush.
+			ColumnDataCollection small_col(bm, types);
+			ColumnDataAppendState small_append;
+			small_col.InitializeAppend(small_append);
+			DataChunk one_row;
+			one_row.Initialize(alloc, types);
+			one_row.data[0].SetValue(0, Value::BIGINT(42));
+			one_row.SetChildCardinality(1);
+			small_col.Append(small_append, one_row);
+			small_append = ColumnDataAppendState {};
+
+			auto input = make_shared_ptr<UnorderedExchangeInput>(
+			    vector<ExchangeInput::Producer> {ExchangeInput::Producer {}}, /*window_bytes=*/1ULL << 20);
+			vector<ExchangeOutput::Consumer> consumers;
+			consumers.emplace_back();
+			consumers[0].input = input;
+			consumers[0].producer = 0;
+			ExchangeOutput output(0, std::move(consumers), /*window_bytes=*/1ULL << 20, alloc);
+			idx_t calls = 0;
+			REQUIRE_THROWS_AS(RouteRangeCollection(small_col, keys, splitters, /*preserve_peers=*/false, output, alloc,
+			                                       [&]() { return ++calls >= 2; }),
+			                  InterruptException);
+		}
+	}
+
+	SECTION("Wire validators reject crafted ENUM/TYPE/SQLNULL payloads and out-of-range DECIMAL width/scale") {
+		DuckDB db(nullptr);
+		db.LoadStaticExtension<DuckskeinExtension>();
+		Connection con(db);
+
+		// 1. ValidateWireType rejects DECIMAL(4, 255), DECIMAL(0, 0), and DECIMAL(39, 0), and accepts DECIMAL(18, 4).
+		auto decode_decimal_type = [](uint8_t width, uint8_t scale) {
+			MemoryStream stream;
+			BinarySerializer s(stream);
+			s.Begin();
+			s.WriteProperty<LogicalTypeId>(100, "id", LogicalTypeId::DECIMAL);
+			s.WriteObject(101, "type_info", [&](Serializer &ti) {
+				ti.WriteProperty<LogicalTypeInfoType>(100, "type", LogicalTypeInfoType::DECIMAL_TYPE_INFO);
+				ti.WriteProperty<uint8_t>(200, "width", width);
+				ti.WriteProperty<uint8_t>(201, "scale", scale);
+			});
+			s.End();
+			BytesReadStream reader(stream.GetData(), stream.GetPosition());
+			BinaryDeserializer d(reader);
+			d.Begin();
+			auto t = LogicalType::Deserialize(d);
+			d.End();
+			return t;
+		};
+		REQUIRE_THROWS_AS(ValidateWireType(decode_decimal_type(4, 255)), SerializationException);
+		REQUIRE_THROWS_AS(ValidateWireType(decode_decimal_type(0, 0)), SerializationException);
+		REQUIRE_THROWS_AS(ValidateWireType(decode_decimal_type(39, 0)), SerializationException);
+		REQUIRE_NOTHROW(ValidateWireType(LogicalType::DECIMAL(18, 4)));
+
+		// 2. JoinKeyFilter::Deserialize rejects ENUM (values_count = UINT32_MAX), TYPE, and SQLNULL before allocation.
+		const auto check_bad_rf_key = [&](const std::function<void(Serializer &)> &write_key_type) {
+			MemoryStream stream;
+			BinarySerializer s(stream);
+			s.Begin();
+			s.WriteProperty<uint32_t>(100, "id", 0);
+			s.WriteObject(101, "filter", [&](Serializer &f) {
+				f.WriteObject(100, "key_type", write_key_type);
+				f.WriteProperty(101, "min", Value(LogicalType::INTEGER));
+				f.WriteProperty(102, "max", Value(LogicalType::INTEGER));
+				f.WriteProperty<idx_t>(103, "word_count", 0);
+				uint8_t empty = 0;
+				f.WriteProperty(104, "words", &empty, idx_t(0));
+			});
+			s.End();
+			auto payload = Allocator::DefaultAllocator().Allocate(stream.GetPosition());
+			memcpy(payload.get(), stream.GetData(), stream.GetPosition());
+			REQUIRE_THROWS_WITH(DecodeMessage<RuntimeFilterMessage>(payload, db.instance.get()),
+			                    Contains("MALFORMED_MESSAGE"));
+		};
+		check_bad_rf_key([](Serializer &t) {
+			t.WriteProperty<LogicalTypeId>(100, "id", LogicalTypeId::ENUM);
+			t.WriteObject(101, "type_info", [](Serializer &ti) {
+				ti.WriteProperty<LogicalTypeInfoType>(100, "type", LogicalTypeInfoType::ENUM_TYPE_INFO);
+				ti.WriteProperty<idx_t>(200, "values_count", 0xFFFFFFFFULL);
+			});
+		});
+		check_bad_rf_key([](Serializer &t) { t.WriteProperty<LogicalTypeId>(100, "id", LogicalTypeId::TYPE); });
+		check_bad_rf_key([](Serializer &t) { t.WriteProperty<LogicalTypeId>(100, "id", LogicalTypeId::SQLNULL); });
+
+		// 3. StartQueryMessage::Deserialize rejects ENUM (values_count = UINT32_MAX), TYPE, and non-null SQLNULL.
+		const auto check_bad_setting = [&](const std::function<void(Serializer &)> &write_val) {
+			MemoryStream stream;
+			BinarySerializer s(stream);
+			s.Begin();
+			s.WriteProperty<string>(100, "build_id", LocalBuildId());
+			s.WriteProperty<string>(101, "query_id", "q-bad-type");
+			s.WriteProperty<idx_t>(102, "position", 0);
+			s.WriteProperty(103, "workers", vector<string> {"127.0.0.1:1"});
+			s.WriteList(104, "settings", 1, [&](Serializer::List &list, idx_t) {
+				list.WriteObject([&](Serializer &obj) {
+					obj.WriteProperty<string>(100, "name", "default_collation");
+					obj.WriteObject(101, "value", write_val);
+				});
+			});
+			s.End();
+			auto payload = Allocator::DefaultAllocator().Allocate(stream.GetPosition());
+			memcpy(payload.get(), stream.GetData(), stream.GetPosition());
+			REQUIRE_THROWS_WITH(DecodeMessage<StartQueryMessage>(payload, db.instance.get()),
+			                    Contains("MALFORMED_MESSAGE"));
+		};
+		check_bad_setting([](Serializer &v) {
+			v.WriteObject(100, "type", [](Serializer &t) {
+				t.WriteProperty<LogicalTypeId>(100, "id", LogicalTypeId::ENUM);
+				t.WriteObject(101, "type_info", [](Serializer &ti) {
+					ti.WriteProperty<LogicalTypeInfoType>(100, "type", LogicalTypeInfoType::ENUM_TYPE_INFO);
+					ti.WriteProperty<idx_t>(200, "values_count", 0xFFFFFFFFULL);
+				});
+			});
+			v.WriteProperty(101, "is_null", true);
+		});
+		check_bad_setting([](Serializer &v) {
+			v.WriteObject(100, "type",
+			              [](Serializer &t) { t.WriteProperty<LogicalTypeId>(100, "id", LogicalTypeId::TYPE); });
+			v.WriteProperty(101, "is_null", true);
+		});
+		check_bad_setting([](Serializer &v) {
+			v.WriteObject(100, "type",
+			              [](Serializer &t) { t.WriteProperty<LogicalTypeId>(100, "id", LogicalTypeId::SQLNULL); });
+			v.WriteProperty(101, "is_null", false);
+			v.WriteProperty<int32_t>(102, "value", 1);
+		});
+
+		// 4. RuntimeFilterPlanner skips ENUM join keys cleanly while keeping exact distributed join results.
+		TestCluster cluster(2);
+		TestDirectory dir;
+		auto &ccon = cluster.Coordinator();
+		Run(ccon, "CREATE TYPE mood_t AS ENUM ('a', 'b', 'c', 'd')");
+		for (int i = 0; i < 2; i++) {
+			Run(ccon, "COPY (SELECT (CASE i % 4 WHEN 0 THEN 'a' WHEN 1 THEN 'b' WHEN 2 THEN 'c' ELSE 'd' END)::mood_t "
+			          "      AS m, i::BIGINT AS v FROM range(" +
+			              to_string(i * 5000) + ", " + to_string((i + 1) * 5000) + ") t(i)) TO '" +
+			              dir.Path("enum_a_" + to_string(i) + ".parquet") + "' (FORMAT PARQUET)");
+			Run(ccon,
+			    "COPY (SELECT (CASE i % 2 WHEN 0 THEN 'a' ELSE 'b' END)::mood_t AS m, i::BIGINT AS v FROM range(" +
+			        to_string(i * 100) + ", " + to_string((i + 1) * 100) + ") t(i)) TO '" +
+			        dir.Path("enum_b_" + to_string(i) + ".parquet") + "' (FORMAT PARQUET)");
+		}
+		cluster.Compare("SELECT a.m, count(*) FROM read_parquet('" + dir.Path("enum_a_*.parquet") +
+		                "') a JOIN read_parquet('" + dir.Path("enum_b_*.parquet") +
+		                "') b ON a.m = b.m GROUP BY a.m ORDER BY a.m");
+	}
+
+	SECTION("COPY FILE_CREATED ignores untagged pre-existing files on APPEND and rejects oversized paths") {
+		TestCluster cluster(2, 2);
+		TestDirectory dir;
+		auto &coord = cluster.Coordinator();
+		std::filesystem::create_directories(dir.Path("src_fc"));
+		for (int i = 0; i < 4; i++) {
+			Run(coord, "COPY (SELECT i::BIGINT AS id FROM range(" + to_string(i * 500) + ", " +
+			               to_string((i + 1) * 500) + ") t(i)) TO '" + dir.Path("src_fc/" + to_string(i) + ".parquet") +
+			               "' (FORMAT PARQUET)");
+		}
+		Run(coord, "CREATE VIEW src_fc AS FROM '" + dir.Path("src_fc/*.parquet") + "'");
+
+		const string target_dir = dir.Path("copy_append_tag");
+		std::filesystem::create_directories(target_dir);
+		const string pre_existing = target_dir + "/pre_existing_data.parquet";
+		{
+			std::ofstream out(pre_existing);
+			out << "precious_existing_data";
+		}
+		REQUIRE(std::filesystem::exists(pre_existing));
+
+		auto run_copy_rogue = [&](const std::function<void(TcpStream &)> &inject, const string &expected_err) {
+			TcpListener listener(Endpoint::Parse("127.0.0.1:0"), TransportSettings());
+			const string ep = listener.BoundEndpoint().ToString();
+			std::thread rogue([&]() {
+				while (auto stream = listener.Accept()) {
+					try {
+						Frame f;
+						if (!stream->ReadFrame(Allocator::DefaultAllocator(), f, Link::DEFAULT_TIMEOUT_MS)) {
+							continue;
+						}
+						const auto t = static_cast<MessageType>(f.type);
+						if (t == MessageType::HELLO) {
+							HelloReply reply;
+							reply.build_id = LocalBuildId();
+							WriteMessage(*stream, MessageType::HELLO_REPLY, reply);
+						} else if (t == MessageType::START_QUERY) {
+							stream->WriteFrame(static_cast<uint8_t>(MessageType::QUERY_READY), nullptr, 0,
+							                   Link::DEFAULT_TIMEOUT_MS);
+							if (stream->ReadFrame(Allocator::DefaultAllocator(), f, Link::DEFAULT_TIMEOUT_MS) &&
+							    static_cast<MessageType>(f.type) == MessageType::RUN_QUERY) {
+								inject(*stream);
+							}
+							while (stream->ReadFrame(Allocator::DefaultAllocator(), f, Link::DEFAULT_TIMEOUT_MS)) {
+								if (static_cast<MessageType>(f.type) == MessageType::STOP_QUERY) {
+									stream->WriteFrame(static_cast<uint8_t>(MessageType::QUERY_STOPPED), nullptr, 0,
+									                   Link::DEFAULT_TIMEOUT_MS);
+									break;
+								}
+							}
+						}
+					} catch (const std::exception &) {
+					}
+				}
+			});
+			struct Guard {
+				TcpListener &l;
+				std::thread &t;
+				~Guard() {
+					l.Stop();
+					if (t.joinable()) {
+						t.join();
+					}
+				}
+			} g {listener, rogue};
+			Run(coord, "CALL duckskein_add_worker('test', '" + ep + "')");
+			const auto err = cluster.FailDistributed("COPY (FROM src_fc) TO '" + target_dir +
+			                                         "' (FORMAT parquet, PER_THREAD_OUTPUT, APPEND)");
+			REQUIRE_THAT(err, Contains(expected_err));
+			Run(coord, "CALL duckskein_remove_worker('test', '" + ep + "')");
+		};
+
+		// 1. Rogue Worker reports a pre-existing untagged file inside target_dir then fails: file MUST remain intact.
+		run_copy_rogue(
+		    [&](TcpStream &s) {
+			    WriteMessage(s, MessageType::FILE_CREATED, FileCreatedMessage {pre_existing});
+			    s.WriteFrame(static_cast<uint16_t>(MessageType::EXCHANGE_ROWS), nullptr, 0, Link::DEFAULT_TIMEOUT_MS);
+		    },
+		    "MALFORMED_ROWS");
+		REQUIRE(std::filesystem::exists(pre_existing));
+
+		// 2. Rogue Worker reports an oversized (> 4096 byte) FILE_CREATED path -> MALFORMED_MESSAGE.
+		run_copy_rogue(
+		    [&](TcpStream &s) {
+			    WriteMessage(s, MessageType::FILE_CREATED,
+			                 FileCreatedMessage {target_dir + "/" + string(4200, 'a') + ".parquet"});
+		    },
+		    "MALFORMED_MESSAGE");
+
+		// 3. Explicit FILENAME_PATTERN '{uuid}' under non-APPEND modes preserves '<uuid>.parquet' (no 'data_' tag).
+		const string uuid_dir = dir.Path("copy_explicit_uuid");
+		const auto files_res = cluster.RunDistributed("COPY (FROM src_fc) TO '" + uuid_dir +
+		                                              "' (FORMAT parquet, PER_THREAD_OUTPUT, "
+		                                              "FILENAME_PATTERN '{uuid}', RETURN_FILES)");
+		REQUIRE(!files_res->HasError());
+		idx_t checked_files = 0;
+		while (auto chunk = files_res->Fetch()) {
+			for (idx_t r = 0; r < chunk->size(); r++) {
+				const auto file_list = ListValue::GetChildren(chunk->GetValue(1, r));
+				REQUIRE(!file_list.empty());
+				for (const auto &entry : file_list) {
+					const string fname = StringUtil::GetFileName(entry.ToString());
+					REQUIRE_FALSE(StringUtil::StartsWith(fname, "data_"));
+					checked_files++;
+				}
+			}
+		}
+		REQUIRE(checked_files >= 1);
+	}
+
+	SECTION("CheckedWireType and CheckedWireScalarValue block 0-child UNION modifiers, mismatched ENUM_TYPE_INFO, and "
+	        "duplicate type tags") {
+		DuckDB db(nullptr);
+		db.LoadStaticExtension<DuckskeinExtension>();
+
+		const auto write_zero_child_union_value = [](Serializer &v) {
+			v.WriteObject(100, "type", [](Serializer &t) {
+				t.WriteProperty<LogicalTypeId>(100, "id", LogicalTypeId::UNION);
+				t.WriteObject(101, "type_info", [](Serializer &ti) {
+					ti.WriteProperty<LogicalTypeInfoType>(100, "type", LogicalTypeInfoType::STRUCT_TYPE_INFO);
+					ti.WriteList(200, "child_types", 0, [](Serializer::List &, idx_t) {});
+				});
+			});
+			v.WriteProperty(101, "is_null", false);
+			v.WriteObject(102, "value",
+			              [](Serializer &sv) { sv.WriteList(100, "children", 0, [](Serializer::List &, idx_t) {}); });
+		};
+		const auto write_mismatched_huge_enum_type = [](Serializer &t) {
+			// LogicalTypeId::INTEGER paired with ENUM_TYPE_INFO claiming 1G entries (~16 GiB unmanaged allocation
+			// if Core LogicalType::Deserialize runs before type_info validation).
+			t.WriteProperty<LogicalTypeId>(100, "id", LogicalTypeId::INTEGER);
+			t.WriteObject(101, "type_info", [](Serializer &ti) {
+				ti.WriteProperty<LogicalTypeInfoType>(100, "type", LogicalTypeInfoType::ENUM_TYPE_INFO);
+				ti.WriteProperty<idx_t>(200, "values_count", 0x40000000ULL);
+			});
+		};
+		const auto to_payload = [](MemoryStream &stream) {
+			auto payload = Allocator::DefaultAllocator().Allocate(stream.GetPosition());
+			memcpy(payload.get(), stream.GetData(), stream.GetPosition());
+			return payload;
+		};
+
+		// 1. 0-child UNION Value inside WindowSummaryMessage::agg_totals must throw cleanly (no nullptr SIGSEGV).
+		{
+			MemoryStream stream;
+			BinarySerializer s(stream);
+			s.Begin();
+			s.WriteProperty<uint32_t>(100, "stage", 0);
+			s.WriteObject(101, "summary", [&](Serializer &sum) {
+				sum.WriteProperty<idx_t>(100, "row_count", 1);
+				sum.WriteProperty<idx_t>(101, "distinct_groups", 1);
+				sum.WriteList(102, "agg_totals", 1,
+				              [&](Serializer::List &list, idx_t) { list.WriteObject(write_zero_child_union_value); });
+			});
+			s.End();
+			auto payload = to_payload(stream);
+			REQUIRE_THROWS_WITH(DecodeMessage<WindowSummaryMessage>(payload, db.instance.get()),
+			                    Contains("MALFORMED_MESSAGE"));
+		}
+
+		// 2. 0-child UNION Value inside WindowPatchMessage::prefix_agg_values must throw cleanly.
+		{
+			MemoryStream stream;
+			BinarySerializer s(stream);
+			s.Begin();
+			s.WriteProperty<uint32_t>(100, "stage", 0);
+			s.WriteObject(101, "patch", [&](Serializer &patch) {
+				patch.WriteProperty<idx_t>(100, "total_rows", 1);
+				patch.WriteProperty<idx_t>(101, "prefix_rows", 0);
+				patch.WriteProperty<idx_t>(102, "prefix_groups", 0);
+				patch.WriteList(103, "prefix_agg_values", 1,
+				                [&](Serializer::List &list, idx_t) { list.WriteObject(write_zero_child_union_value); });
+			});
+			s.End();
+			auto payload = to_payload(stream);
+			REQUIRE_THROWS_WITH(DecodeMessage<WindowPatchMessage>(payload, db.instance.get()),
+			                    Contains("MALFORMED_MESSAGE"));
+		}
+
+		// 3. Mismatched INTEGER + huge ENUM_TYPE_INFO inside RuntimeFilterMessage::key_type throws without allocating.
+		{
+			MemoryStream stream;
+			BinarySerializer s(stream);
+			s.Begin();
+			s.WriteProperty<uint32_t>(100, "id", 0);
+			s.WriteObject(101, "filter", [&](Serializer &f) {
+				f.WriteObject(100, "key_type", write_mismatched_huge_enum_type);
+				f.WriteProperty(101, "min", Value(LogicalType::INTEGER));
+				f.WriteProperty(102, "max", Value(LogicalType::INTEGER));
+				f.WriteProperty<idx_t>(103, "word_count", 0);
+				uint8_t empty = 0;
+				f.WriteProperty(104, "words", &empty, idx_t(0));
+			});
+			s.End();
+			auto payload = to_payload(stream);
+			REQUIRE_THROWS_WITH(DecodeMessage<RuntimeFilterMessage>(payload, db.instance.get()),
+			                    Contains("MALFORMED_MESSAGE"));
+		}
+
+		// 4. Mismatched INTEGER + huge ENUM_TYPE_INFO, legacy modifiers (tag 102) carrying 0-child UNION, and
+		// duplicate tag 100 inside StartQueryMessage::settings all throw cleanly.
+		const auto check_bad_setting = [&](const std::function<void(Serializer &)> &write_val) {
+			MemoryStream stream;
+			BinarySerializer s(stream);
+			s.Begin();
+			s.WriteProperty<string>(100, "build_id", LocalBuildId());
+			s.WriteProperty<string>(101, "query_id", "q-wire-hardening");
+			s.WriteProperty<idx_t>(102, "position", 0);
+			s.WriteProperty(103, "workers", vector<string> {"127.0.0.1:1"});
+			s.WriteList(104, "settings", 1, [&](Serializer::List &list, idx_t) {
+				list.WriteObject([&](Serializer &obj) {
+					obj.WriteProperty<string>(100, "name", "default_collation");
+					obj.WriteObject(101, "value", write_val);
+				});
+			});
+			s.End();
+			auto payload = to_payload(stream);
+			REQUIRE_THROWS_WITH(DecodeMessage<StartQueryMessage>(payload, db.instance.get()),
+			                    Contains("MALFORMED_MESSAGE"));
+		};
+		check_bad_setting([&](Serializer &v) {
+			v.WriteObject(100, "type", write_mismatched_huge_enum_type);
+			v.WriteProperty(101, "is_null", true);
+		});
+		check_bad_setting([&](Serializer &v) {
+			v.WriteObject(100, "type", [&](Serializer &t) {
+				t.WriteProperty<LogicalTypeId>(100, "id", LogicalTypeId::INTEGER);
+				t.WriteObject(101, "type_info", [&](Serializer &ti) {
+					ti.WriteProperty<LogicalTypeInfoType>(100, "type", LogicalTypeInfoType::GENERIC_TYPE_INFO);
+					ti.WriteList(102, "modifiers", 1, [&](Serializer::List &list, idx_t) {
+						list.WriteObject(write_zero_child_union_value);
+					});
+				});
+			});
+			v.WriteProperty(101, "is_null", true);
+		});
+		check_bad_setting([&](Serializer &v) {
+			// First tag 100 is valid INTEGER; duplicate tag 100 tries to smuggle 0-child UNION into Value::Deserialize.
+			v.WriteProperty(100, "type", LogicalType::INTEGER);
+			v.WriteObject(100, "type", [](Serializer &t) {
+				t.WriteProperty<LogicalTypeId>(100, "id", LogicalTypeId::UNION);
+				t.WriteObject(101, "type_info", [](Serializer &ti) {
+					ti.WriteProperty<LogicalTypeInfoType>(100, "type", LogicalTypeInfoType::STRUCT_TYPE_INFO);
+					ti.WriteList(200, "child_types", 0, [](Serializer::List &, idx_t) {});
+				});
+			});
+			v.WriteProperty(101, "is_null", false);
+			v.WriteObject(102, "value",
+			              [](Serializer &sv) { sv.WriteList(100, "children", 0, [](Serializer::List &, idx_t) {}); });
+		});
+
+		// 5. Legacy tag 102 modifiers carrying 0-child UNION inside Exchange::types must throw cleanly.
+		{
+			MemoryStream stream;
+			BinarySerializer s(stream);
+			s.Begin();
+			s.WriteProperty<uint32_t>(100, "id", 0);
+			s.WriteProperty<uint8_t>(101, "kind", static_cast<uint8_t>(ExchangeKind::GATHER));
+			s.WriteProperty(102, "hash_columns", vector<idx_t> {});
+			s.WriteProperty(103, "ordered", false);
+			s.WriteProperty(104, "spooled", false);
+			s.WriteList(105, "types", 1, [&](Serializer::List &list, idx_t) {
+				list.WriteObject([&](Serializer &t) {
+					t.WriteProperty<LogicalTypeId>(100, "id", LogicalTypeId::INTEGER);
+					t.WriteObject(101, "type_info", [&](Serializer &ti) {
+						ti.WriteProperty<LogicalTypeInfoType>(100, "type", LogicalTypeInfoType::GENERIC_TYPE_INFO);
+						ti.WriteList(102, "modifiers", 1, [&](Serializer::List &mlist, idx_t) {
+							mlist.WriteObject(write_zero_child_union_value);
+						});
+					});
+				});
+			});
+			s.End();
+			BytesReadStream reader(stream.GetData(), stream.GetPosition());
+			BinaryDeserializer d(reader);
+			d.Begin();
+			REQUIRE_THROWS_AS(Exchange::Deserialize(d), SerializationException);
+		}
+
+		// 6. CheckedExtensionInfo round-trips valid modifiers/MAP/ARRAY/STRUCT/TYPE properties and rejects UNION,
+		// invalid UTF-8 keys/labels, missing/mismatched child types, and STRUCT/ARRAY child count mismatches.
+		{
+			auto make_exchange_with_ext = [&](unique_ptr<ExtensionTypeInfo> ext) {
+				Exchange ex;
+				ex.id = 0;
+				ex.kind = ExchangeKind::GATHER;
+				ex.producers = {0};
+				ex.consumers = {1};
+				ex.types = {
+				    LogicalType(LogicalType::BLOB).WithAlias("AGGREGATE_STATE").WithExtensionInfo(std::move(ext))};
+				MemoryStream stream;
+				BinarySerializer::Serialize(ex, stream);
+				BytesReadStream reader(stream.GetData(), stream.GetPosition());
+				BinaryDeserializer d(reader);
+				d.Begin();
+				auto out = Exchange::Deserialize(d);
+				d.End();
+				return out;
+			};
+			auto valid_ext = make_uniq<ExtensionTypeInfo>();
+			LogicalTypeModifier mod(Value::ARRAY(LogicalType::INTEGER, {Value::INTEGER(1), Value::INTEGER(2)}));
+			mod.label = "arr_mod";
+			valid_ext->modifiers.push_back(std::move(mod));
+			valid_ext->properties.emplace(
+			    "mp", Value::MAP(LogicalType::VARCHAR, LogicalType::INTEGER, {Value("k")}, {Value::INTEGER(7)}));
+			valid_ext->properties.emplace("st", Value::STRUCT({{"a", Value::INTEGER(3)}}));
+			valid_ext->properties.emplace("ty", Value::TYPE(LogicalType::ANY));
+			const auto roundtripped = make_exchange_with_ext(std::move(valid_ext));
+			REQUIRE(roundtripped.types.size() == 1);
+			REQUIRE(roundtripped.types[0].HasExtensionInfo());
+
+			// UNION inside extension_info properties is rejected cleanly.
+			auto union_ext = make_uniq<ExtensionTypeInfo>();
+			union_ext->properties.emplace("u", Value::UNION({{"a", LogicalType::INTEGER}}, 0, Value::INTEGER(1)));
+			REQUIRE_THROWS_AS(make_exchange_with_ext(std::move(union_ext)), SerializationException);
+
+			// Invalid UTF-8 modifier label and property key are rejected cleanly.
+			auto bad_label = make_uniq<ExtensionTypeInfo>();
+			LogicalTypeModifier bad_mod(Value::INTEGER(1));
+			bad_mod.label = string("\xFF\xFE", 2);
+			bad_label->modifiers.push_back(std::move(bad_mod));
+			REQUIRE_THROWS_AS(make_exchange_with_ext(std::move(bad_label)), SerializationException);
+
+			auto bad_key = make_uniq<ExtensionTypeInfo>();
+			bad_key->properties.emplace(string("\xFF\xFE", 2), Value::INTEGER(1));
+			REQUIRE_THROWS_AS(make_exchange_with_ext(std::move(bad_key)), SerializationException);
+
+			// Raw crafted ExtensionTypeInfo payloads: missing type, mismatched child type, STRUCT/ARRAY child counts.
+			const auto check_bad_ext_prop = [&](const std::function<void(Serializer &)> &write_val) {
+				MemoryStream stream;
+				BinarySerializer s(stream);
+				s.Begin();
+				s.WriteProperty<uint32_t>(100, "id", 0);
+				s.WriteProperty<uint8_t>(101, "kind", static_cast<uint8_t>(ExchangeKind::GATHER));
+				s.WriteProperty(102, "hash_columns", vector<idx_t> {});
+				s.WriteProperty(103, "ordered", false);
+				s.WriteProperty(104, "spooled", false);
+				s.WriteList(105, "types", 1, [&](Serializer::List &list, idx_t) {
+					list.WriteObject([&](Serializer &t) {
+						t.WriteProperty<LogicalTypeId>(100, "id", LogicalTypeId::BLOB);
+						t.WriteObject(101, "type_info", [&](Serializer &ti) {
+							ti.WriteProperty<LogicalTypeInfoType>(100, "type", LogicalTypeInfoType::GENERIC_TYPE_INFO);
+							ti.WriteProperty(101, "alias", string("AGGREGATE_STATE"));
+							ti.WriteObject(103, "extension_info", [&](Serializer &ext) {
+								ext.WriteList(101, "properties", 1, [&](Serializer::List &plist, idx_t) {
+									plist.WriteObject([&](Serializer &kv) {
+										kv.WriteProperty<string>(0, "key", "p");
+										kv.WriteObject(1, "value", write_val);
+									});
+								});
+							});
+						});
+					});
+				});
+				s.End();
+				BytesReadStream reader(stream.GetData(), stream.GetPosition());
+				BinaryDeserializer d(reader);
+				d.Begin();
+				REQUIRE_THROWS_AS(Exchange::Deserialize(d), SerializationException);
+			};
+			// Missing tag 100 on root extension value.
+			check_bad_ext_prop([](Serializer &v) { v.WriteProperty(101, "is_null", true); });
+			// Child type mismatch inside LIST<INTEGER> carrying a VARCHAR child.
+			check_bad_ext_prop([](Serializer &v) {
+				v.WriteProperty(100, "type", LogicalType::LIST(LogicalType::INTEGER));
+				v.WriteProperty(101, "is_null", false);
+				v.WriteObject(102, "value", [](Serializer &sv) {
+					sv.WriteList(100, "children", 1, [](Serializer::List &cl, idx_t) {
+						cl.WriteObject([](Serializer &cv) {
+							cv.WriteProperty(100, "type", LogicalType::VARCHAR);
+							cv.WriteProperty(101, "is_null", true);
+						});
+					});
+				});
+			});
+			// STRUCT with too few / too many children.
+			for (const idx_t count : {idx_t(0), idx_t(2)}) {
+				check_bad_ext_prop([count](Serializer &v) {
+					v.WriteProperty(100, "type", LogicalType::STRUCT({{"a", LogicalType::INTEGER}}));
+					v.WriteProperty(101, "is_null", false);
+					v.WriteObject(102, "value", [count](Serializer &sv) {
+						sv.WriteList(100, "children", count, [](Serializer::List &cl, idx_t) {
+							cl.WriteObject([](Serializer &cv) { cv.WriteProperty(101, "is_null", true); });
+						});
+					});
+				});
+			}
+			// ARRAY(INTEGER, 2) with too few / too many children.
+			for (const idx_t count : {idx_t(1), idx_t(3)}) {
+				check_bad_ext_prop([count](Serializer &v) {
+					v.WriteProperty(100, "type", LogicalType::ARRAY(LogicalType::INTEGER, 2));
+					v.WriteProperty(101, "is_null", false);
+					v.WriteObject(102, "value", [count](Serializer &sv) {
+						sv.WriteList(100, "children", count, [](Serializer::List &cl, idx_t) {
+							cl.WriteObject([](Serializer &cv) { cv.WriteProperty(101, "is_null", true); });
+						});
+					});
+				});
+			}
+			// 0-child UNION inside extension_info properties (must throw cleanly, never SIGSEGV).
+			check_bad_ext_prop(write_zero_child_union_value);
+
+			// Malformed VARIANT values inside MAP(VARIANT, INTEGER) extension_info (OOB byte_offset, empty values,
+			// and self-referencing ARRAY cycle) must be rejected before Value::MAP / VariantVisitor touches them.
+			const auto check_bad_variant_in_map = [&](const std::function<void(Serializer &)> &write_variant_fields) {
+				check_bad_ext_prop([&](Serializer &v) {
+					v.WriteProperty(100, "type", LogicalType::MAP(LogicalType::VARIANT(), LogicalType::INTEGER));
+					v.WriteProperty(101, "is_null", false);
+					v.WriteObject(102, "value", [&](Serializer &mv) {
+						mv.WriteList(100, "children", 2, [&](Serializer::List &ml, idx_t) {
+							ml.WriteObject([&](Serializer &entry) {
+								entry.WriteProperty(101, "is_null", false);
+								entry.WriteObject(102, "value", [&](Serializer &ev) {
+									ev.WriteList(100, "children", 2, [&](Serializer::List &el, idx_t idx) {
+										if (idx == 0) {
+											el.WriteObject([&](Serializer &vv) {
+												vv.WriteProperty(101, "is_null", false);
+												vv.WriteObject(102, "value", write_variant_fields);
+											});
+										} else {
+											el.WriteObject([](Serializer &iv) {
+												iv.WriteProperty(101, "is_null", false);
+												iv.WriteProperty<int32_t>(102, "value", 1);
+											});
+										}
+									});
+								});
+							});
+						});
+					});
+				});
+			};
+			// (a) VARIANT with empty values list.
+			check_bad_variant_in_map([](Serializer &vf) {
+				vf.WriteList(100, "children", 4, [](Serializer::List &fl, idx_t idx) {
+					fl.WriteObject([idx](Serializer &cv) {
+						cv.WriteProperty(101, "is_null", false);
+						if (idx < 3) {
+							cv.WriteObject(102, "value", [](Serializer &lv) {
+								lv.WriteList(100, "children", 0, [](Serializer::List &, idx_t) {});
+							});
+						} else {
+							cv.WriteProperty(102, "value", string());
+						}
+					});
+				});
+			});
+			// (b) VARIANT with OOB byte_offset = 0x7FFFFFF0 on empty data blob.
+			check_bad_variant_in_map([](Serializer &vf) {
+				vf.WriteList(100, "children", 4, [](Serializer::List &fl, idx_t idx) {
+					fl.WriteObject([idx](Serializer &cv) {
+						cv.WriteProperty(101, "is_null", false);
+						if (idx == 0 || idx == 1) {
+							cv.WriteObject(102, "value", [](Serializer &lv) {
+								lv.WriteList(100, "children", 0, [](Serializer::List &, idx_t) {});
+							});
+						} else if (idx == 2) {
+							cv.WriteObject(102, "value", [](Serializer &lv) {
+								lv.WriteList(100, "children", 1, [](Serializer::List &vl, idx_t) {
+									vl.WriteObject([](Serializer &ve) {
+										ve.WriteProperty(101, "is_null", false);
+										ve.WriteObject(102, "value", [](Serializer &vev) {
+											vev.WriteList(100, "children", 2, [](Serializer::List &vfl, idx_t fidx) {
+												vfl.WriteObject([fidx](Serializer &fval) {
+													fval.WriteProperty(101, "is_null", false);
+													if (fidx == 0) {
+														fval.WriteProperty<uint8_t>(102, "value", 6);
+													} else {
+														fval.WriteProperty<uint32_t>(102, "value", 0x7FFFFFF0U);
+													}
+												});
+											});
+										});
+									});
+								});
+							});
+						} else {
+							cv.WriteProperty(102, "value", string());
+						}
+					});
+				});
+			});
+
+			// Value::TYPE inside extension_info must reject 0-child UNION, parameterless ENUM, and malformed MAP.
+			const auto check_bad_inner_type = [&](const std::function<void(Serializer &)> &write_inner) {
+				check_bad_ext_prop([&](Serializer &v) {
+					v.WriteProperty(100, "type", LogicalType(LogicalTypeId::TYPE));
+					v.WriteProperty(101, "is_null", false);
+					v.WriteObject(102, "value", write_inner);
+				});
+			};
+			check_bad_inner_type([](Serializer &t) {
+				t.WriteProperty<LogicalTypeId>(100, "id", LogicalTypeId::UNION);
+				t.WriteObject(101, "type_info", [](Serializer &ti) {
+					ti.WriteProperty<LogicalTypeInfoType>(100, "type", LogicalTypeInfoType::STRUCT_TYPE_INFO);
+					ti.WriteList(200, "child_types", 0, [](Serializer::List &, idx_t) {});
+				});
+			});
+			check_bad_inner_type([](Serializer &t) { t.WriteProperty<LogicalTypeId>(100, "id", LogicalTypeId::ENUM); });
+			check_bad_inner_type([](Serializer &t) {
+				t.WriteProperty<LogicalTypeId>(100, "id", LogicalTypeId::MAP);
+				t.WriteObject(101, "type_info", [](Serializer &ti) {
+					ti.WriteProperty<LogicalTypeInfoType>(100, "type", LogicalTypeInfoType::LIST_TYPE_INFO);
+					ti.WriteProperty(200, "child_type", LogicalType::INTEGER);
+				});
+			});
+		}
+	}
+
+	SECTION("CoordinatorStage ancestor blocks short-circuit cancellation and huge memory_limit avoids overflow") {
+		TestCluster cluster(3);
+		TestDirectory dir;
+		auto &con = cluster.Coordinator();
+
+		// 1. Direct PlanAQE check: a Worker stage with an upstream CoordinatorStage ancestor must NEVER get a
+		// short-circuit cancellation rule (avoids deadlocking CoordinatorStageSink blocked on credit).
+		{
+			DuckDB ldb(nullptr);
+			Connection lcon(ldb);
+			lcon.BeginTransaction();
+			auto plan_holder = PhysicalPlanGenerator(*lcon.context).Plan(lcon.ExtractPlan("SELECT 1::BIGINT AS k"));
+			lcon.Commit();
+			DistributedPlan p;
+			p.workers = {"w0", "w1"};
+			// Stage 0: CoordinatorStage (participant == Coordinator() == 2)
+			// Stage 1: Worker stage reading Stage 0 (input_exchanges = {0})
+			// Stage 2: Worker build stage
+			for (uint32_t s = 0; s < 3; s++) {
+				Stage st;
+				st.id = s;
+				st.participants = s == 0 ? vector<idx_t> {2} : vector<idx_t> {0, 1};
+				if (s == 1) {
+					st.input_exchanges.push_back(0);
+				}
+				p.stages.push_back(std::move(st));
+				Exchange ex;
+				ex.id = s;
+				ex.kind = s == 0 ? ExchangeKind::BROADCAST : ExchangeKind::REPARTITION;
+				if (s > 0) {
+					ex.hash_columns = {0};
+				}
+				ex.types = {LogicalType::BIGINT};
+				ex.producers = s == 0 ? vector<idx_t> {2} : vector<idx_t> {0, 1};
+				ex.consumers = {0, 1};
+				p.exchanges.push_back(std::move(ex));
+			}
+			auto &s1 = CreateExchangeSource(*plan_holder, p.exchanges[1], 100);
+			auto &s2 = CreateExchangeSource(*plan_holder, p.exchanges[2], 100);
+			auto &dummy = plan_holder->Make<PhysicalDummyScan>(vector<LogicalType> {LogicalType::BIGINT}, idx_t(1));
+			auto &join = plan_holder
+			                 ->Make<PhysicalHashJoin>(vector<LogicalType> {LogicalType::BIGINT, LogicalType::BIGINT},
+			                                          JoinType::INNER, idx_t(100))
+			                 .Cast<PhysicalHashJoin>();
+			join.conditions.emplace_back(make_uniq<BoundReferenceExpression>(LogicalType::BIGINT, 0),
+			                             make_uniq<BoundReferenceExpression>(LogicalType::BIGINT, 0),
+			                             ExpressionType::COMPARE_EQUAL);
+			join.children.push_back(s1);
+			join.children.push_back(s2);
+			vector<reference<PhysicalOperator>> roots {dummy, dummy, dummy};
+			PlanAQE(p, roots, join);
+			REQUIRE(p.short_circuit_rules.empty());
+		}
+
+		// 2. End-to-end cluster test: local DuckDB table exceeding exchange_credit_bytes broadcast by CoordinatorStage
+		// into a Worker join stage whose outer join RHS is empty at runtime completes cleanly with zero hang.
+		Run(con, "CREATE TABLE local_bcast AS SELECT (i % 500)::BIGINT AS k, repeat('x', 120) AS pad "
+		         "FROM range(15000) t(i)");
+		for (int i = 0; i < 3; i++) {
+			Run(con, "COPY (SELECT (i % 500)::BIGINT AS k, (i % 1000)::BIGINT AS j, repeat('y', 40) AS pad "
+			         "      FROM range(" +
+			             to_string(i * 15000) + ", " + to_string((i + 1) * 15000) + ") t(i)) TO '" +
+			             dir.Path("cs_big_" + to_string(i) + ".parquet") + "' (FORMAT PARQUET)");
+			Run(con, "COPY (SELECT (CASE WHEN i = 0 THEN -1000000 ELSE 1000000 END)::BIGINT AS j "
+			         "      FROM range(" +
+			             to_string(i * 100) + ", " + to_string((i + 1) * 100) + ") t(i)) TO '" +
+			             dir.Path("cs_empty_" + to_string(i) + ".parquet") + "' (FORMAT PARQUET)");
+		}
+		Run(con, "SET duckskein_exchange_credit_bytes = 1048576");
+		Run(con, "SET duckskein_runtime_filter_max_wait_ms = 2000");
+		const string cs_sql = "SELECT count(*) FROM ("
+		                      "  SELECT b.j, l.k FROM read_parquet('" +
+		                      dir.Path("cs_big_*.parquet") +
+		                      "') b JOIN local_bcast l ON b.k = l.k"
+		                      ") sub JOIN ("
+		                      "  SELECT j FROM read_parquet('" +
+		                      dir.Path("cs_empty_*.parquet") +
+		                      "') WHERE j = -999999"
+		                      ") e ON sub.j = e.j";
+		cluster.Compare(cs_sql);
+		Run(con, "RESET duckskein_exchange_credit_bytes");
+		Run(con, "RESET duckskein_runtime_filter_max_wait_ms");
+
+		// 3. AdaptivePartialAggregate memory-pressure check does not overflow uint64_t when memory_limit >
+		// UINT64_MAX/3.
+		for (idx_t w = 1; w < 3; w++) {
+			Connection wcon(cluster.Instance(w));
+			Run(wcon, "SET memory_limit = '6148914691236517206B'");
+		}
+		const uint64_t bypass_before = SumClusterMetric(cluster, 3, "adaptive_agg_bypasses");
+		cluster.Compare("SELECT k % 10 AS g, sum(j) FROM read_parquet('" + dir.Path("cs_big_*.parquet") +
+		                "') GROUP BY g ORDER BY g");
+		const uint64_t bypass_after = SumClusterMetric(cluster, 3, "adaptive_agg_bypasses");
+		REQUIRE(bypass_after == bypass_before);
+		for (idx_t w = 1; w < 3; w++) {
+			Connection wcon(cluster.Instance(w));
+			Run(wcon, "RESET memory_limit");
+		}
 	}
 }

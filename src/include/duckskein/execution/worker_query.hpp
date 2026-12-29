@@ -85,6 +85,8 @@ private:
 	// Declared before `exchanges` so the authenticated spool FileSystem outlives all SpoolWriters/SpoolInputs.
 	unique_ptr<QuerySecretSession> spool_session;
 	QueryExchanges exchanges;
+	// Runtime filter IDs targeting at least one stage assigned to this Worker (immutable after construction).
+	unordered_set<uint32_t> expected_filter_ids;
 
 	mutable std::mutex lock;
 	std::condition_variable changed;

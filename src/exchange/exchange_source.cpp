@@ -174,7 +174,7 @@ unique_ptr<FunctionData> DeserializeExchangeSource(Deserializer &deserializer, B
 	auto source = make_uniq<ExchangeSourceData>();
 	deserializer.ReadProperty(100, "exchange", source->exchange);
 	deserializer.ReadProperty(101, "ordered", source->ordered);
-	deserializer.ReadProperty(102, "types", source->types);
+	source->types = ReadCheckedWireTypes(deserializer, 102, "types");
 	ValidateWireTypes(source->types);
 	deserializer.ReadPropertyWithDefault(103, "fixed_order", source->fixed_order);
 	uint8_t raw_kind = static_cast<uint8_t>(ExchangeKind::GATHER);

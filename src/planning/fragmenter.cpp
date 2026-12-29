@@ -862,7 +862,7 @@ Fragment Fragmenter::PlaceCTE(PhysicalCTE &op, bool order_matters, const vector<
 		return PlaceOnOne(op, {std::move(body), std::move(consumer)}, order_matters);
 	}
 	const bool cte_order_needed =
-	    body.fixed_order || (op.preserve_order && order_matters && (!cte_dec || cte_dec->consumers_need_order));
+	    body.fixed_order || (op.preserve_order && (cte_dec ? cte_dec->consumers_need_order : order_matters));
 	const bool ordered = body.fixed_order || (cte_order_needed && ShouldPreserveOrder(body));
 	uint32_t exchange_id = 0;
 	Distribution cte_dist = body.distribution;
@@ -2280,7 +2280,12 @@ Fragment Fragmenter::PlaceCopy(PhysicalCopyToFile &copy) {
 		changes.Set(copy.file_path, local_fs.MakePathAbsolute(copy.file_path, ClientData::Get(context).file_opener));
 	}
 	string file_tag;
-	if (!copy.filename_pattern.HasUUID()) {
+	// Tag both non-UUID patterns and DuckDB's default APPEND pattern ("{uuid}" with no literal prefix/suffix) so
+	// failure cleanup can identify files created by this query without trusting arbitrary FILE_CREATED paths.
+	const bool is_default_append_pattern =
+	    copy.overwrite_mode == CopyOverwriteMode::COPY_APPEND && copy.filename_pattern.HasUUID() &&
+	    copy.filename_pattern.SerializeSegments().empty() && copy.filename_pattern.SerializeBase().empty();
+	if (!copy.filename_pattern.HasUUID() || is_default_append_pattern) {
 		file_tag = UUID::ToString(UUID::GenerateRandomUUID());
 		FilenamePattern unique_names;
 		unique_names.SetFilenamePattern("data_" + file_tag + "_{uuid}");

@@ -407,153 +407,6 @@ idx_t SaturatingMul(idx_t a, idx_t b) {
 	return a > NumericLimits<idx_t>::Maximum() / b ? NumericLimits<idx_t>::Maximum() : a * b;
 }
 
-// Rejects legacy deleted type modifiers (field 102) and extension_info (field 103) so untrusted wire LogicalTypes
-// cannot smuggle arbitrary Value or LogicalType payloads past CheckedWireType.
-struct RejectWireModifiers {
-	static RejectWireModifiers Deserialize(Deserializer &) {
-		throw SerializationException("unsupported legacy type modifiers in wire type");
-	}
-};
-
-struct RejectExtensionInfo {
-	static unique_ptr<RejectExtensionInfo> Deserialize(Deserializer &) {
-		throw SerializationException("unsupported extension type info in wire type");
-	}
-};
-
-struct CheckedTypeInfo;
-
-// Stream-bounded LogicalType deserializer matching LogicalType::Deserialize wire-for-wire while checking ENUM
-// values_count against remaining stream bytes and validating UTF-8 before allocating the ENUM string vector.
-struct CheckedWireType {
-	LogicalType type;
-
-	static CheckedWireType Deserialize(Deserializer &deserializer);
-};
-
-struct CheckedTypeInfo {
-	unique_ptr<LogicalTypeInfo> info;
-
-	explicit CheckedTypeInfo(unique_ptr<LogicalTypeInfo> info_p) : info(std::move(info_p)) {
-	}
-
-	static unique_ptr<CheckedTypeInfo> Deserialize(Deserializer &deserializer) {
-		const auto info_type = deserializer.ReadProperty<LogicalTypeInfoType>(100, "type");
-		auto alias = deserializer.ReadPropertyWithDefault<string>(101, "alias");
-		if (!Value::StringIsValid(alias)) {
-			throw SerializationException("wire type alias is not valid UTF-8");
-		}
-		deserializer.ReadDeletedProperty<RejectWireModifiers>(102, "modifiers");
-		(void)deserializer.ReadPropertyWithDefault<unique_ptr<RejectExtensionInfo>>(103, "extension_info");
-		unique_ptr<LogicalTypeInfo> result;
-		switch (info_type) {
-		case LogicalTypeInfoType::INVALID_TYPE_INFO:
-			return nullptr;
-		case LogicalTypeInfoType::GENERIC_TYPE_INFO:
-			result = make_uniq<LogicalTypeInfo>(info_type);
-			break;
-		case LogicalTypeInfoType::DECIMAL_TYPE_INFO:
-			result = DecimalTypeInfo::Deserialize(deserializer);
-			break;
-		case LogicalTypeInfoType::STRING_TYPE_INFO:
-			result = StringTypeInfo::Deserialize(deserializer);
-			if (!Value::StringIsValid(result->Cast<StringTypeInfo>().collation)) {
-				throw SerializationException("wire type collation is not valid UTF-8");
-			}
-			break;
-		case LogicalTypeInfoType::GEO_TYPE_INFO:
-			result = GeoTypeInfo::Deserialize(deserializer);
-			if (!Value::StringIsValid(result->Cast<GeoTypeInfo>().crs.GetDefinition())) {
-				throw SerializationException("wire type CRS definition is not valid UTF-8");
-			}
-			break;
-		case LogicalTypeInfoType::LIST_TYPE_INFO: {
-			auto child = deserializer.ReadProperty<CheckedWireType>(200, "child_type");
-			result = make_uniq<ListTypeInfo>(std::move(child.type));
-			break;
-		}
-		case LogicalTypeInfoType::ARRAY_TYPE_INFO: {
-			auto child = deserializer.ReadProperty<CheckedWireType>(200, "child_type");
-			const auto size = deserializer.ReadPropertyWithDefault<uint32_t>(201, "size");
-			result = make_uniq<ArrayTypeInfo>(std::move(child.type), size);
-			break;
-		}
-		case LogicalTypeInfoType::STRUCT_TYPE_INFO: {
-			auto raw_children = deserializer.ReadPropertyWithDefault<vector<std::pair<Identifier, CheckedWireType>>>(
-			    200, "child_types");
-			child_list_t<LogicalType> children;
-			children.reserve(raw_children.size());
-			for (auto &entry : raw_children) {
-				if (!Value::StringIsValid(entry.first.GetIdentifierName())) {
-					throw SerializationException("wire STRUCT field name is not valid UTF-8");
-				}
-				children.emplace_back(std::move(entry.first), std::move(entry.second.type));
-			}
-			result = make_uniq<StructTypeInfo>(std::move(children));
-			break;
-		}
-		case LogicalTypeInfoType::ENUM_TYPE_INFO: {
-			const auto values_count = deserializer.ReadProperty<idx_t>(200, "values_count");
-			if (values_count > NumericLimits<uint32_t>::Maximum()) {
-				throw SerializationException("ENUM size exceeds maximum supported size");
-			}
-			// Each serialized enum string occupies at least 1 byte (varint length) in the binary stream.
-			deserializer.CheckRemainingBytes(values_count);
-			Vector values(LogicalType::VARCHAR, values_count);
-			auto *entries = FlatVector::GetDataMutable<string_t>(values);
-			idx_t read_count = 0;
-			deserializer.ReadList(201, "values", [&](Deserializer::List &list, idx_t i) {
-				if (i >= values_count) {
-					throw SerializationException("ENUM value count exceeds declared size");
-				}
-				auto str = list.ReadElement<string>();
-				if (!Value::StringIsValid(str)) {
-					throw SerializationException("ENUM value is not valid UTF-8");
-				}
-				entries[i] = StringVector::AddString(values, str);
-				read_count++;
-			});
-			if (read_count != values_count) {
-				throw SerializationException("ENUM value count mismatch");
-			}
-			result = EnumTypeInfo::CreateTypeInfo(values, values_count);
-			break;
-		}
-		default:
-			throw SerializationException("unsupported type info in wire type");
-		}
-		result->alias = std::move(alias);
-		return make_uniq<CheckedTypeInfo>(std::move(result));
-	}
-};
-
-CheckedWireType CheckedWireType::Deserialize(Deserializer &deserializer) {
-	auto id = deserializer.ReadProperty<LogicalTypeId>(100, "id");
-	deserializer.CheckAllowed(id);
-	auto wrapped = deserializer.ReadPropertyWithDefault<unique_ptr<CheckedTypeInfo>>(101, "type_info");
-	auto type_info = wrapped ? std::move(wrapped->info) : nullptr;
-	if (id == LogicalTypeId::STRUCT && type_info && type_info->type == LogicalTypeInfoType::STRUCT_TYPE_INFO &&
-	    StructType::AllUnnamed(type_info->Cast<StructTypeInfo>().child_types)) {
-		id = LogicalTypeId::TUPLE;
-	}
-	const auto info_type = type_info ? type_info->type : LogicalTypeInfoType::INVALID_TYPE_INFO;
-	if (info_type == LogicalTypeInfoType::DECIMAL_TYPE_INFO) {
-		const auto &decimal_info = type_info->Cast<DecimalTypeInfo>();
-		if (!Decimal::IsValidWidthScale(decimal_info.width, decimal_info.scale)) {
-			throw SerializationException("invalid DECIMAL width or scale in wire type");
-		}
-	}
-	LogicalType result(id, std::move(type_info));
-	if (info_type != LogicalTypeInfoType::INVALID_TYPE_INFO && info_type != LogicalTypeInfoType::GENERIC_TYPE_INFO &&
-	    !result.HasParameters()) {
-		throw SerializationException("type info does not match logical type in wire type");
-	}
-	if (Geometry::IsSpatialGeometryType(result)) {
-		return {LogicalType::GEOMETRY()};
-	}
-	return {std::move(result)};
-}
-
 // Wire-size-scaled validation budget that prevents quadratic/cubic CPU amplification on overlapping list entries
 // or repeated VARIANT blob slices and bounds implicit flattening allocations during DICTIONARY_VECTOR Slice().
 struct DecodeValidationBudget {
@@ -2306,6 +2159,16 @@ void ChunkCodec::DecodeRows(const_data_ptr_t message, idx_t size, const vector<L
 	if (stream.Remaining() != 0) {
 		ThrowMalformed("unexpected bytes after the rows");
 	}
+}
+
+void ValidateWireVariantValue(const Value &value) {
+	if (value.IsNull()) {
+		return;
+	}
+	Vector variant_vec(value, count_t(1));
+	DecodeValidationBudget budget(DecodeValidationBudget::MIN_STEPS);
+	ValidateVariantStruct(variant_vec, /*count=*/1, /*is_shredded_unshredded=*/false, budget,
+	                      Allocator::DefaultAllocator());
 }
 
 } // namespace duckskein

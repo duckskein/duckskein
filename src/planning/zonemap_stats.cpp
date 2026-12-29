@@ -842,7 +842,7 @@ ZonemapEstimate EstimateParquetZonemapScan(ClientContext &context, const Logical
 			if (dense_per_file && sampled_file_count > 1) {
 				const double scaled = static_cast<double>(domain) * static_cast<double>(sampled_file_count);
 				domain = scaled >= static_cast<double>(base_card) ? base_card : static_cast<idx_t>(scaled);
-				result.column_domains.emplace(ColumnBinding(get.table_index, ProjectionIndex(i)), domain);
+				result.column_domains.emplace(ColumnBinding(get.table_index, ProjectionIndex(col_pos)), domain);
 				continue;
 			}
 			// A single-file sample whose span already covers >= 50% of the entire table (e.g. round-robin sharded
@@ -853,7 +853,7 @@ ZonemapEstimate EstimateParquetZonemapScan(ClientContext &context, const Logical
 				continue;
 			}
 		}
-		const ColumnBinding binding(get.table_index, ProjectionIndex(i));
+		const ColumnBinding binding(get.table_index, ProjectionIndex(col_pos));
 		result.column_domains.emplace(binding, domain);
 		double lo = 0.0;
 		double hi = 0.0;
@@ -910,10 +910,8 @@ ZonemapEstimate EstimateParquetZonemapScan(ClientContext &context, const Logical
 				unattributed_selectivities.push_back(DEFAULT_FILTER_SELECTIVITY);
 				continue;
 			}
-			const idx_t bind_idx = binding.column_index;
-			const idx_t col_pos = proj_ids.empty()
-			                          ? bind_idx
-			                          : (bind_idx < proj_ids.size() ? proj_ids[bind_idx] : DConstants::INVALID_INDEX);
+			// LogicalGet::GetColumnBindings emits ProjectionIndex values that already index into get.column_ids.
+			const idx_t col_pos = binding.column_index;
 			if (col_pos >= column_ids.size()) {
 				unattributed_selectivities.push_back(DEFAULT_FILTER_SELECTIVITY);
 				continue;

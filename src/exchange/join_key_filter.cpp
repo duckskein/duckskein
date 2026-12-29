@@ -521,33 +521,16 @@ void JoinKeyFilter::Serialize(Serializer &serializer) const {
 }
 
 unique_ptr<JoinKeyFilter> JoinKeyFilter::Deserialize(Deserializer &deserializer) {
-	// Runtime filter keys and bounds are strictly scalar non-INTERVAL values; disallow nested types up front so
-	// Core Value::Deserialize / LogicalType::Deserialize cannot construct malformed UNION/VARIANT payloads.
-	struct ScopedPolicyReset {
-		Deserializer &deserializer;
-		~ScopedPolicyReset() {
-			deserializer.SetPolicy(DeserializationPolicy());
-		}
-	};
-	DeserializationPolicy scalar_policy;
-	scalar_policy.Disallow(LogicalTypeId::LIST);
-	scalar_policy.Disallow(LogicalTypeId::STRUCT);
-	scalar_policy.Disallow(LogicalTypeId::TUPLE);
-	scalar_policy.Disallow(LogicalTypeId::MAP);
-	scalar_policy.Disallow(LogicalTypeId::ARRAY);
-	scalar_policy.Disallow(LogicalTypeId::UNION);
-	scalar_policy.Disallow(LogicalTypeId::VARIANT);
-	scalar_policy.Disallow(LogicalTypeId::INTERVAL);
-	deserializer.SetPolicy(scalar_policy);
-	ScopedPolicyReset policy_reset {deserializer};
-
-	auto key_type = deserializer.ReadProperty<LogicalType>(100, "key_type");
+	// Runtime filter keys and bounds are strictly scalar non-INTERVAL/ENUM/TYPE/SQLNULL values parsed through
+	// CheckedWireType / CheckedWireScalarValue so malformed type_info or nested Values cannot crash or OOM.
+	auto key_type = deserializer.ReadProperty<CheckedWireType>(100, "key_type").type;
 	ValidateWireType(key_type);
-	if (key_type.IsNested() || key_type.id() == LogicalTypeId::INTERVAL) {
+	if (key_type.IsNested() || key_type.id() == LogicalTypeId::INTERVAL || key_type.id() == LogicalTypeId::ENUM ||
+	    key_type.id() == LogicalTypeId::TYPE || key_type.id() == LogicalTypeId::SQLNULL) {
 		throw SerializationException("malformed runtime filter");
 	}
-	auto min = deserializer.ReadProperty<Value>(101, "min");
-	auto max = deserializer.ReadProperty<Value>(102, "max");
+	auto min = deserializer.ReadProperty<CheckedWireScalarValue>(101, "min").value;
+	auto max = deserializer.ReadProperty<CheckedWireScalarValue>(102, "max").value;
 	const auto word_count = deserializer.ReadProperty<idx_t>(103, "word_count");
 	const bool valid_size =
 	    word_count == 0 || (word_count >= MIN_WORDS && word_count <= MAX_WORDS && IsPowerOfTwo(word_count));
