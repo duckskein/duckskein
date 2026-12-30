@@ -17,12 +17,14 @@
 #include "duckdb/execution/operator/join/physical_hash_join.hpp"
 #include "duckdb/execution/operator/order/physical_order.hpp"
 #include "duckdb/execution/operator/order/physical_top_n.hpp"
+#include "duckdb/execution/operator/persistent/physical_copy_to_file.hpp"
 #include "duckdb/execution/operator/projection/physical_projection.hpp"
 #include "duckdb/execution/operator/projection/physical_unnest.hpp"
 #include "duckdb/execution/operator/scan/physical_column_data_scan.hpp"
 #include "duckdb/execution/operator/scan/physical_expression_scan.hpp"
 #include "duckdb/execution/operator/scan/physical_table_scan.hpp"
 #include "duckdb/execution/physical_plan_codec.hpp"
+#include "duckdb/function/cast/bound_cast_data.hpp"
 #include "duckdb/function/function_serialization.hpp"
 #include "duckdb/function/lambda_functions.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
@@ -34,7 +36,10 @@
 #include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
+#include "duckdb/storage/statistics/base_statistics.hpp"
 #include "duckskein/exchange/exchange_source.hpp"
+
+#include <typeinfo>
 
 namespace duckdb {
 namespace duckskein {
@@ -141,6 +146,11 @@ bool AnyExpressionOf(const PhysicalOperator &op, const ExpressionPredicate &matc
 		return AnyOf(op.Cast<PhysicalWindow>().select_list, matches);
 	case PhysicalOperatorType::STREAMING_WINDOW:
 		return AnyOf(op.Cast<PhysicalStreamingWindow>().select_list, matches);
+	case PhysicalOperatorType::COPY_TO_FILE: {
+		const auto &copy = op.Cast<PhysicalCopyToFile>();
+		return (copy.partition_path_expression && matches(*copy.partition_path_expression)) ||
+		       AnyOf(copy.order_columns, matches);
+	}
 	default:
 		return false;
 	}
@@ -191,6 +201,143 @@ string FindLocalState(const Expression &expression) {
 	return result;
 }
 
+bool BoundCastInfoMatches(const BoundCastInfo &orig_cast, const BoundCastInfo &rest_cast) {
+	if (orig_cast.HasInitLocalState() != rest_cast.HasInitLocalState() ||
+	    orig_cast.GetStability() != rest_cast.GetStability()) {
+		return false;
+	}
+	const auto orig_data = orig_cast.GetCastData();
+	const auto rest_data = rest_cast.GetCastData();
+	if ((orig_data != nullptr) != (rest_data != nullptr)) {
+		return false;
+	}
+	if (!orig_cast.Equals(rest_cast) && !(orig_cast.IsNopCast() && rest_cast.IsNopCast())) {
+		return false;
+	}
+	if (!orig_data) {
+		return true;
+	}
+	const auto &orig_ref = *orig_data;
+	const auto &rest_ref = *rest_data;
+	if (typeid(orig_ref) != typeid(rest_ref)) {
+		return false;
+	}
+	if (const auto *orig_list = dynamic_cast<const ListBoundCastData *>(orig_data.get())) {
+		return BoundCastInfoMatches(orig_list->child_cast_info, rest_data->Cast<ListBoundCastData>().child_cast_info);
+	}
+	if (const auto *orig_arr = dynamic_cast<const ArrayBoundCastData *>(orig_data.get())) {
+		return BoundCastInfoMatches(orig_arr->child_cast_info, rest_data->Cast<ArrayBoundCastData>().child_cast_info);
+	}
+	if (const auto *orig_struct = dynamic_cast<const StructBoundCastData *>(orig_data.get())) {
+		const auto &rest_struct = rest_data->Cast<StructBoundCastData>();
+		if (orig_struct->target != rest_struct.target || orig_struct->source_indexes != rest_struct.source_indexes ||
+		    orig_struct->target_indexes != rest_struct.target_indexes ||
+		    orig_struct->target_null_indexes != rest_struct.target_null_indexes ||
+		    orig_struct->child_cast_info.size() != rest_struct.child_cast_info.size()) {
+			return false;
+		}
+		for (idx_t i = 0; i < orig_struct->child_cast_info.size(); i++) {
+			if (!BoundCastInfoMatches(orig_struct->child_cast_info[i], rest_struct.child_cast_info[i])) {
+				return false;
+			}
+		}
+		return true;
+	}
+	if (const auto *orig_map = dynamic_cast<const MapBoundCastData *>(orig_data.get())) {
+		const auto &rest_map = rest_data->Cast<MapBoundCastData>();
+		return BoundCastInfoMatches(orig_map->key_cast, rest_map.key_cast) &&
+		       BoundCastInfoMatches(orig_map->value_cast, rest_map.value_cast);
+	}
+	if (const auto *orig_s2m = dynamic_cast<const StructToMapBoundCastData *>(orig_data.get())) {
+		const auto &rest_s2m = rest_data->Cast<StructToMapBoundCastData>();
+		if (!BoundCastInfoMatches(orig_s2m->key_cast, rest_s2m.key_cast) ||
+		    orig_s2m->value_casts.size() != rest_s2m.value_casts.size()) {
+			return false;
+		}
+		for (idx_t i = 0; i < orig_s2m->value_casts.size(); i++) {
+			if (!BoundCastInfoMatches(orig_s2m->value_casts[i], rest_s2m.value_casts[i])) {
+				return false;
+			}
+		}
+		return true;
+	}
+	return true;
+}
+
+// Verifies that a deserialized BoundCastExpression preserves the original BoundCastInfo (catching custom
+// unregistered cast callbacks—including nested container child casts—such as Iceberg's floating sort/partition casts
+// and TIMESTAMP_NS floor casts, which CastFunctionSerialize drops and rebinds to default SQL casts on Workers).
+bool BoundCastRestoresEquivalently(ClientContext &context, const BoundFunctionExpression &orig_fn,
+                                   const BoundFunctionExpression &rest_fn) {
+	if (!BoundCastExpression::HasValidBindData(orig_fn) || !BoundCastExpression::HasValidBindData(rest_fn)) {
+		return false;
+	}
+	const auto &orig_cast = BoundCastExpression::GetBoundCast(orig_fn);
+	const auto &rest_cast = BoundCastExpression::GetBoundCast(rest_fn);
+	if (BoundCastInfoMatches(orig_cast, rest_cast)) {
+		return true;
+	}
+	// Built-in integral casts may be narrowed in-place by StatisticsPropagator to UncheckedNumericCast while
+	// retaining PropagateNumericCastStatistics; re-apply statistics propagation on the restored cast to compare.
+	if (!orig_cast.GetCastData() && !rest_cast.GetCastData() && orig_cast.HasStatisticsCallback() &&
+	    rest_cast.HasStatisticsCallback()) {
+		const auto src = BoundCastExpression::SourceType(orig_fn);
+		const auto dst = BoundCastExpression::TargetType(orig_fn);
+		if (src.IsIntegral() && dst.IsIntegral() && src.id() != LogicalTypeId::BOOLEAN &&
+		    dst.id() != LogicalTypeId::BOOLEAN) {
+			auto narrowed = rest_cast.Copy();
+			narrowed.PropagateStatistics(src, dst, BaseStatistics::FromConstant(Value::Numeric(src, 0)), &context);
+			return BoundCastInfoMatches(orig_cast, narrowed);
+		}
+	}
+	return false;
+}
+
+bool HasRestoredCastMismatch(ClientContext &context, const Expression &orig, const Expression &restored) {
+	if (orig.GetExpressionClass() != restored.GetExpressionClass()) {
+		return true;
+	}
+	if (BoundCastExpression::IsCast(orig)) {
+		if (!BoundCastExpression::IsCast(restored) ||
+		    !BoundCastRestoresEquivalently(context, orig.Cast<BoundFunctionExpression>(),
+		                                   restored.Cast<BoundFunctionExpression>())) {
+			return true;
+		}
+	}
+	if (orig.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		const auto &orig_fn = orig.Cast<BoundFunctionExpression>();
+		const auto &rest_fn = restored.Cast<BoundFunctionExpression>();
+		if (orig_fn.Function().HasBindLambdaCallback()) {
+			if ((orig_fn.BindInfo() != nullptr) != (rest_fn.BindInfo() != nullptr)) {
+				return true;
+			}
+			if (orig_fn.BindInfo()) {
+				const auto orig_body = orig_fn.BindInfo()->Cast<LambdaFunctionData>().GetLambdaExpression();
+				const auto rest_body = rest_fn.BindInfo()->Cast<LambdaFunctionData>().GetLambdaExpression();
+				if ((orig_body != nullptr) != (rest_body != nullptr)) {
+					return true;
+				}
+				if (orig_body && HasRestoredCastMismatch(context, *orig_body, *rest_body)) {
+					return true;
+				}
+			}
+		}
+	}
+	vector<const Expression *> orig_children;
+	vector<const Expression *> rest_children;
+	ExpressionIterator::EnumerateChildren(orig, [&](const Expression &child) { orig_children.push_back(&child); });
+	ExpressionIterator::EnumerateChildren(restored, [&](const Expression &child) { rest_children.push_back(&child); });
+	if (orig_children.size() != rest_children.size()) {
+		return true;
+	}
+	for (idx_t i = 0; i < orig_children.size(); i++) {
+		if (HasRestoredCastMismatch(context, *orig_children[i], *rest_children[i])) {
+			return true;
+		}
+	}
+	return false;
+}
+
 // Returns why a Worker cannot evaluate an expression, or an empty string if it can.
 string FindWorkerObstacle(ClientContext &context, const Expression &expression) {
 	// The operator around the expression nests, too, but only a few levels.
@@ -203,6 +350,7 @@ string FindWorkerObstacle(ClientContext &context, const Expression &expression) 
 	SerializationOptions options;
 	options.storage_compatibility = StorageCompatibility::Latest();
 	MemoryStream stream;
+	unique_ptr<Expression> restored;
 	try {
 		StrictFunctionSerialization encoded_functions;
 		BinarySerializer serializer(stream, options);
@@ -221,7 +369,7 @@ string FindWorkerObstacle(ClientContext &context, const Expression &expression) 
 		deserializer.Set<bound_parameter_map_t &>(parameters);
 		deserializer.GetSerializationData().SetCustom(restored_functions);
 		deserializer.Begin();
-		Expression::Deserialize(deserializer);
+		restored = Expression::Deserialize(deserializer);
 		deserializer.End();
 	} catch (const std::exception &ex) {
 		const ErrorData error(ex);
@@ -234,6 +382,9 @@ string FindWorkerObstacle(ClientContext &context, const Expression &expression) 
 		default:
 			throw;
 		}
+	}
+	if (!restored || HasRestoredCastMismatch(context, expression, *restored)) {
+		return "a cast uses a custom function that Workers cannot restore";
 	}
 	return string();
 }

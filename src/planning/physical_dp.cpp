@@ -1,7 +1,9 @@
 #include "duckskein/planning/physical_dp.hpp"
 
+#include "duckdb/common/file_system.hpp"
 #include "duckdb/common/multi_file/multi_file_states.hpp"
 #include "duckdb/common/multi_file/table_function_multi_file.hpp"
+#include "duckdb/common/path.hpp"
 #include "duckdb/common/unordered_set.hpp"
 #include "duckdb/execution/operator/aggregate/physical_hash_aggregate.hpp"
 #include "duckdb/execution/operator/aggregate/physical_partitioned_aggregate.hpp"
@@ -10,6 +12,7 @@
 #include "duckdb/execution/operator/aggregate/physical_window.hpp"
 #include "duckdb/execution/operator/join/physical_comparison_join.hpp"
 #include "duckdb/execution/operator/join/physical_hash_join.hpp"
+#include "duckdb/execution/operator/persistent/physical_copy_to_file.hpp"
 #include "duckdb/execution/operator/projection/physical_projection.hpp"
 #include "duckdb/execution/operator/scan/physical_column_data_scan.hpp"
 #include "duckdb/execution/operator/scan/physical_table_scan.hpp"
@@ -17,6 +20,7 @@
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression/bound_window_expression.hpp"
 #include "duckskein/exchange/exchange_source.hpp"
+#include "duckskein/execution/distributed_copy.hpp"
 #include "duckskein/planning/distributed_plan.hpp"
 #include "duckskein/planning/plan_operators.hpp"
 #include "duckskein/planning/two_stage_aggregate.hpp"
@@ -277,6 +281,26 @@ struct DPCandidate {
 	OperatorDPDecision decision;
 };
 
+bool SubtreeReadsLocalFiles(const PhysicalOperator &root) {
+	if (root.type == PhysicalOperatorType::TABLE_SCAN) {
+		const auto &scan = root.Cast<PhysicalTableScan>();
+		const auto *mf = dynamic_cast<const MultiFileBindData *>(scan.bind_data.get());
+		if (mf && mf->file_list) {
+			for (const auto &file : mf->file_list->GetAllFiles()) {
+				if (!FileSystem::IsRemoteFile(file.path) && Path::FromString(file.path).IsLocal()) {
+					return true;
+				}
+			}
+		}
+	}
+	for (const auto &child : root.children) {
+		if (SubtreeReadsLocalFiles(child.get())) {
+			return true;
+		}
+	}
+	return false;
+}
+
 // Read-only analyzer state.
 class PhysicalDPAnalyzer {
 public:
@@ -285,6 +309,7 @@ public:
 	}
 
 	PhysicalDPPlan Run(PhysicalOperator &root) {
+		reads_local_files = SubtreeReadsLocalFiles(root);
 		// Pass 1: Top-down demand analysis + global CTE optimization (handles arbitrarily nested CTEs in O(N)).
 		CollectDemands(root, /*preferred=*/ {}, /*as_broadcast_side=*/false, /*in_secure_view=*/false,
 		               /*order_matters=*/true);
@@ -688,6 +713,22 @@ private:
 			               NeedsOrderedInput(op, 0, order_matters));
 			CollectDemands(op.children[1].get(), right_pref, likely_bcast_right, child_secure,
 			               NeedsOrderedInput(op, 1, order_matters));
+			return;
+		}
+		case PhysicalOperatorType::COPY_TO_FILE: {
+			if (op.children.empty()) {
+				return;
+			}
+			const auto &copy = op.Cast<PhysicalCopyToFile>();
+			vector<idx_t> child_pref;
+			if (IsSharedCopyTarget(copy) && CanDistributeCopy(context, copy)) {
+				child_pref = GetCopyPartitionAlignmentColumns(copy, op.children[0].get());
+				if (!child_pref.empty()) {
+					AddInterestingKeyset(op.children[0].get(), child_pref);
+				}
+			}
+			CollectDemands(op.children[0].get(), child_pref, /*as_broadcast_side=*/false, child_secure,
+			               NeedsOrderedInput(op, 0, order_matters));
 			return;
 		}
 		default:
@@ -1277,6 +1318,38 @@ private:
 			}
 			break;
 		}
+		case PhysicalOperatorType::COPY_TO_FILE: {
+			if (op.children.empty()) {
+				AddParetoCandidate(candidates,
+				                   {DistributionProperty {PhysicalDistKind::SINGLE_COORD, {}}, 0.0, {}, {}});
+				break;
+			}
+			const auto &copy = op.Cast<PhysicalCopyToFile>();
+			const auto &child_cands = BuildDP(op.children[0].get());
+			const double child_rows = static_cast<double>(op.children[0].get().estimated_cardinality);
+			const double child_bytes = EstimateBytes(op.children[0].get());
+			const bool can_split = IsSharedCopyTarget(copy) && CanDistributeCopy(context, copy);
+			const auto align_cols =
+			    can_split ? GetCopyPartitionAlignmentColumns(copy, op.children[0].get()) : vector<idx_t>();
+			const bool repartitions_by_path_expr =
+			    can_split && copy.partition_output && copy.partition_path_expression != nullptr;
+			for (idx_t i = 0; i < child_cands.size(); i++) {
+				const auto &child = child_cands[i];
+				double extra_cost = 0.0;
+				if (!can_split || !child.prop.IsPartitioned()) {
+					extra_cost = child.prop.IsPartitioned() ? cost_model.GatherCost(child_rows, child_bytes) : 0.0;
+				} else if (repartitions_by_path_expr ||
+				           (!align_cols.empty() && !child.prop.SatisfiesSubset(align_cols))) {
+					extra_cost = cost_model.RepartitionCost(child_rows, child_bytes);
+				}
+				DPCandidate cand;
+				cand.prop = {PhysicalDistKind::SINGLE_COORD, {}};
+				cand.cost = child.cost + extra_cost;
+				cand.child_indices = {i};
+				AddParetoCandidate(candidates, std::move(cand));
+			}
+			break;
+		}
 		default: {
 			// Generic operator: pick cheapest child candidate for each child.
 			double total = 0.0;
@@ -1350,8 +1423,18 @@ private:
 		ExtractRecursive(root, best_idx);
 	}
 
+	bool IsSharedCopyTarget(const PhysicalCopyToFile &copy) const {
+		if (IsDeferredCopy(copy)) {
+			return true;
+		}
+		const bool is_remote_target =
+		    FileSystem::IsRemoteFile(copy.file_path) || !Path::FromString(copy.file_path).IsLocal();
+		return is_remote_target || reads_local_files;
+	}
+
 	ClientContext &context;
 	const DistributedCostModel &cost_model;
+	bool reads_local_files = false;
 	PhysicalDPPlan result;
 	unordered_map<TableIndex, CTEDemandSummary> cte_demands;
 	unordered_map<TableIndex, DistributionProperty> active_cte_props;

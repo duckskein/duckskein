@@ -2,6 +2,7 @@
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/common/local_file_system.hpp"
+#include "duckdb/common/multi_file/multi_file_states.hpp"
 #include "duckdb/common/path.hpp"
 #include "duckdb/common/types/uuid.hpp"
 #include "duckdb/execution/execution_context.hpp"
@@ -13,6 +14,7 @@
 #include "duckdb/execution/operator/order/physical_top_n.hpp"
 #include "duckdb/execution/operator/persistent/physical_copy_to_file.hpp"
 #include "duckdb/execution/operator/scan/physical_column_data_scan.hpp"
+#include "duckdb/execution/operator/scan/physical_table_scan.hpp"
 #include "duckdb/execution/operator/set/physical_cte.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/main/buffered_data/buffered_data.hpp"
@@ -37,6 +39,8 @@
 #include "duckskein/execution/coordinator_stage.hpp"
 #include "duckskein/execution/distributed_copy.hpp"
 #include "duckskein/execution/worker_connection.hpp"
+#include "duckskein/planning/plan_changes.hpp"
+#include "duckskein/planning/plan_operators.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -392,6 +396,288 @@ void DeleteOrphanedCopyFiles(FileSystem &fs, const string &copy_directory, const
 		}
 	}
 	DeleteCopiedFiles(fs, vector<string>(files.begin(), files.end()), new_directory);
+}
+
+bool MatchesCopyTarget(const string &path, const string &directory, const string &file_tag) {
+	if (!IsPathWithinDirectory(path, directory)) {
+		return false;
+	}
+	return file_tag.empty() ||
+	       StringUtil::Contains(StringUtil::GetFileName(SplitUriPathAndQuery(path).first), file_tag);
+}
+
+bool IsFilesystemRoot(const string &dir) {
+	return dir.empty() || dir == "/" ||
+	       (dir.size() >= 2 && dir.size() <= 3 && StringUtil::CharacterIsAlpha(dir[0]) && dir[1] == ':' &&
+	        (dir.size() == 2 || dir[2] == '/' || dir[2] == '\\'));
+}
+
+string TrimTrailingSeparators(string dir) {
+	while (dir.size() > 1 && (dir.back() == '/' || dir.back() == '\\') &&
+	       !(dir.size() == 3 && StringUtil::CharacterIsAlpha(dir[0]) && dir[1] == ':')) {
+		dir.pop_back();
+	}
+	return dir;
+}
+
+bool IsEmptyLocalDirectory(FileSystem &fs, const string &dir) {
+	if (!fs.DirectoryExists(dir)) {
+		return false;
+	}
+	bool empty = true;
+	fs.ListFiles(dir, [&](const string &, bool) { empty = false; });
+	return empty;
+}
+
+void RemoveEmptyAncestors(FileSystem &fs, const string &start_dir, const string &root_dir) {
+	if (start_dir.empty() || root_dir.empty()) {
+		return;
+	}
+	const auto normalized_root = TrimTrailingSeparators(root_dir);
+	auto dir = TrimTrailingSeparators(start_dir);
+	while (!dir.empty() && !IsFilesystemRoot(dir)) {
+		const bool at_root = dir == normalized_root;
+		if (!at_root && !IsPathWithinDirectory(dir, normalized_root)) {
+			break;
+		}
+		try {
+			fs.RemoveDirectoryExtended(dir, {RemoveDirectoryMode::SINGLE});
+		} catch (const std::exception &) {
+			break;
+		}
+		if (at_root) {
+			break;
+		}
+		auto parent = TrimTrailingSeparators(StringUtil::GetFilePath(dir));
+		if (parent == dir) {
+			break;
+		}
+		dir = std::move(parent);
+	}
+}
+
+struct DeferredProbeSkipOpen {};
+
+// Materializes any deferred COPY stages (e.g. CTAS writers that create the catalog table and populate target location,
+// field-ID bind data, and per-table secrets inside GetGlobalSinkState) into a fresh immutable DistributedPlan before
+// secret collection and START_QUERY dispatch.
+shared_ptr<const DistributedPlan> MaterializeDeferredCopies(ClientContext &context,
+                                                            const shared_ptr<const DistributedPlan> &plan) {
+	auto materialized = make_shared_ptr<DistributedPlan>(*plan);
+	LocalFileSystem local_fs;
+	auto &fs = FileSystem::GetFileSystem(context);
+	vector<string> created_empty_local_dirs;
+
+	try {
+		for (const auto &deferred : plan->deferred_copies) {
+			auto &orig_copy = deferred->source_copy.get();
+			const auto planned_overwrite = orig_copy.overwrite_mode;
+			string planned_local_dir;
+			if (!orig_copy.file_path.empty() && !IsRemotePath(orig_copy.file_path)) {
+				planned_local_dir =
+				    local_fs.MakePathAbsolute(orig_copy.file_path, ClientData::Get(context).file_opener);
+			}
+			const bool existed_before_probe = !planned_local_dir.empty() && fs.DirectoryExists(planned_local_dir);
+			{
+				// Guard the materialization probe so PhysicalCopyToFile::GetGlobalSinkState can never eagerly open an
+				// unfinalized file (even when write_empty_file == true on rotating copies) or delete pre-existing files
+				// under COPY_OVERWRITE before BeginCopyLocked snapshots replaced_files. Masking COPY_OVERWRITE to
+				// COPY_APPEND (rather than COPY_OVERWRITE_OR_IGNORE) lets the destructor distinguish an untouched mask
+				// from an explicit COPY_OVERWRITE_OR_IGNORE set by EnsureTableCreated/ApplyCopyOptions.
+				struct ScopedProbeGuard {
+					static unique_ptr<GlobalFunctionData> SkipOpen(ClientContext &, FunctionData &, const string &) {
+						throw DeferredProbeSkipOpen();
+					}
+					PhysicalCopyToFile &copy;
+					copy_to_initialize_global_t saved_init;
+					CopyOverwriteMode saved_overwrite;
+					bool masked_overwrite = false;
+					explicit ScopedProbeGuard(PhysicalCopyToFile &copy_p)
+					    : copy(copy_p), saved_init(copy_p.function.copy_to_initialize_global),
+					      saved_overwrite(copy_p.overwrite_mode) {
+						copy.function.copy_to_initialize_global = SkipOpen;
+						if (copy.overwrite_mode == CopyOverwriteMode::COPY_OVERWRITE) {
+							copy.overwrite_mode = CopyOverwriteMode::COPY_APPEND;
+							masked_overwrite = true;
+						}
+					}
+					~ScopedProbeGuard() {
+						if (copy.function.copy_to_initialize_global == SkipOpen) {
+							copy.function.copy_to_initialize_global = saved_init;
+						}
+						if (masked_overwrite && copy.overwrite_mode == CopyOverwriteMode::COPY_APPEND) {
+							copy.overwrite_mode = saved_overwrite;
+						}
+					}
+				};
+				ScopedProbeGuard probe_guard(orig_copy);
+				try {
+					auto sink_state = orig_copy.GetGlobalSinkState(context);
+					sink_state.reset();
+				} catch (const DeferredProbeSkipOpen &) {
+				}
+			}
+
+			string materialized_local_dir;
+			bool materialized_empty_dir = false;
+			if (!orig_copy.file_path.empty() && !IsRemotePath(orig_copy.file_path)) {
+				materialized_local_dir =
+				    local_fs.MakePathAbsolute(orig_copy.file_path, ClientData::Get(context).file_opener);
+				// Only claim directory-removal ownership when DuckSkein proved non-existence of this exact path prior
+				// to GetGlobalSinkState (matching CopyOutputLifecycle::PRESERVE).
+				if (!planned_local_dir.empty() && planned_local_dir == materialized_local_dir &&
+				    !existed_before_probe && IsEmptyLocalDirectory(fs, materialized_local_dir)) {
+					materialized_empty_dir = true;
+					created_empty_local_dirs.push_back(materialized_local_dir);
+				}
+			}
+
+			if (orig_copy.file_path.empty() || !orig_copy.bind_data) {
+				ThrowDuckSkeinError(DuckSkeinErrorClass::UNSUPPORTED_STATEMENT, "DEFERRED_COPY_UNSPLITTABLE",
+				                    "deferred COPY did not materialize a target directory and bind data");
+			}
+			if (planned_overwrite != CopyOverwriteMode::COPY_OVERWRITE &&
+			    orig_copy.overwrite_mode == CopyOverwriteMode::COPY_OVERWRITE) {
+				ThrowDuckSkeinError(DuckSkeinErrorClass::UNSUPPORTED_STATEMENT, "DEFERRED_COPY_UNSPLITTABLE",
+				                    "deferred COPY cannot switch to COPY_OVERWRITE during materialization");
+			}
+			if (!IsSupportedCopyOperator(orig_copy)) {
+				ThrowDuckSkeinError(DuckSkeinErrorClass::UNSUPPORTED_STATEMENT, "DEFERRED_COPY_UNSPLITTABLE",
+				                    "deferred COPY materialized an unsupported copy operator configuration");
+			}
+			if (orig_copy.return_type != deferred->planned_return_type) {
+				ThrowDuckSkeinError(DuckSkeinErrorClass::UNSUPPORTED_STATEMENT, "DEFERRED_COPY_UNSPLITTABLE",
+				                    "deferred COPY return type changed after table creation");
+			}
+			const bool is_remote_target = IsRemotePath(orig_copy.file_path);
+			if (!is_remote_target && !deferred->reads_local_files) {
+				ThrowDuckSkeinError(DuckSkeinErrorClass::UNSUPPORTED_STATEMENT, "DEFERRED_COPY_UNSPLITTABLE",
+				                    "deferred COPY target '" + orig_copy.file_path +
+				                        "' is a local directory while the query reads no local files");
+			}
+			if (!CanSplitCopy(orig_copy)) {
+				ThrowDuckSkeinError(DuckSkeinErrorClass::UNSUPPORTED_STATEMENT, "DEFERRED_COPY_UNSPLITTABLE",
+				                    "deferred COPY materialized options that cannot be split across Workers");
+			}
+			const auto expr_obstacle = FindExpressionObstacle(context, orig_copy);
+			if (!expr_obstacle.empty()) {
+				ThrowDuckSkeinError(DuckSkeinErrorClass::UNSUPPORTED_STATEMENT, "DEFERRED_COPY_UNSPLITTABLE",
+				                    "deferred COPY materialized an expression that Workers cannot evaluate: " +
+				                        expr_obstacle);
+			}
+			if (orig_copy.partition_path_expression && orig_copy.partition_path_expression->IsVolatile()) {
+				ThrowDuckSkeinError(DuckSkeinErrorClass::UNSUPPORTED_STATEMENT, "DEFERRED_COPY_UNSPLITTABLE",
+				                    "deferred COPY materialized a volatile partition_path_expression");
+			}
+			if (!Expression::Equals(orig_copy.partition_path_expression, deferred->planned_partition_path_expression)) {
+				ThrowDuckSkeinError(DuckSkeinErrorClass::UNSUPPORTED_STATEMENT, "DEFERRED_COPY_UNSPLITTABLE",
+				                    "deferred COPY partition_path_expression changed after table creation");
+			}
+			if (deferred->stage_id >= materialized->stages.size() ||
+			    deferred->stage_id >= materialized->exchanges.size() ||
+			    deferred->copy_index >= materialized->copy_targets.size()) {
+				ThrowDuckSkeinError(DuckSkeinErrorClass::UNSUPPORTED_STATEMENT, "DEFERRED_COPY_UNSPLITTABLE",
+				                    "deferred COPY stage metadata is out of range");
+			}
+			if (orig_copy.types != materialized->exchanges[deferred->stage_id].types) {
+				ThrowDuckSkeinError(DuckSkeinErrorClass::UNSUPPORTED_STATEMENT, "DEFERRED_COPY_UNSPLITTABLE",
+				                    "deferred COPY return schema changed after table creation");
+			}
+			const idx_t child_col_count = deferred->child_root.get().types.size();
+			if (orig_copy.expected_types != deferred->child_root.get().types ||
+			    orig_copy.names.size() != orig_copy.expected_types.size()) {
+				ThrowDuckSkeinError(DuckSkeinErrorClass::UNSUPPORTED_STATEMENT, "DEFERRED_COPY_UNSPLITTABLE",
+				                    "deferred COPY input schema changed after table creation");
+			}
+			if (CopyFunctionReturnsColumnTypes(orig_copy.return_type) &&
+			    orig_copy.query_names.size() != orig_copy.query_types.size()) {
+				ThrowDuckSkeinError(DuckSkeinErrorClass::UNSUPPORTED_STATEMENT, "DEFERRED_COPY_UNSPLITTABLE",
+				                    "deferred COPY materialized mismatched query column names and types");
+			}
+			if (orig_copy.partition_output) {
+				for (const auto col : orig_copy.partition_columns) {
+					if (col >= child_col_count) {
+						ThrowDuckSkeinError(DuckSkeinErrorClass::UNSUPPORTED_STATEMENT, "DEFERRED_COPY_UNSPLITTABLE",
+						                    "deferred COPY partition column index exceeds child schema");
+					}
+				}
+			}
+			if ((!orig_copy.order_columns.empty() || orig_copy.partition_path_expression) &&
+			    (!deferred->planned_partition_output || !orig_copy.partition_output ||
+			     orig_copy.partition_columns != deferred->planned_partition_columns)) {
+				ThrowDuckSkeinError(DuckSkeinErrorClass::UNSUPPORTED_STATEMENT, "DEFERRED_COPY_UNSPLITTABLE",
+				                    "deferred COPY requires partition alignment matching the planned partition spec");
+			}
+
+			const string resolved_path = is_remote_target ? orig_copy.file_path : materialized_local_dir;
+			const string file_tag = UUID::ToString(UUID::GenerateRandomUUID());
+			auto tagged_pattern = TagCopyFilenamePattern(orig_copy.filename_pattern, file_tag);
+
+			const bool returns_file_stats =
+			    GetCopyFunctionBaseReturnType(orig_copy.return_type) == CopyFunctionReturnType::WRITTEN_FILE_STATISTICS;
+			materialized->copy_targets[deferred->copy_index] = {
+			    resolved_path,           orig_copy.overwrite_mode, file_tag, returns_file_stats,
+			    /*create_parents=*/true, materialized_empty_dir};
+			if (is_remote_target) {
+				materialized->secret_targets.push_back({resolved_path, string()});
+				const auto dir_probe = DirectorySecretProbeUri(resolved_path);
+				if (dir_probe != resolved_path) {
+					materialized->secret_targets.push_back({dir_probe, string()});
+				}
+			}
+
+			PhysicalPlan temp_plan(Allocator::Get(context));
+			auto &plain = MakePlainCopyToFile(temp_plan, orig_copy, deferred->child_root.get());
+			plain.file_path = resolved_path;
+			plain.filename_pattern = std::move(tagged_pattern);
+			plain.overwrite_mode = CopyOverwriteMode::COPY_OVERWRITE_OR_IGNORE;
+
+			struct ScopedBindDataBorrow {
+				unique_ptr<FunctionData> &from;
+				unique_ptr<FunctionData> &to;
+				ScopedBindDataBorrow(unique_ptr<FunctionData> &from_p, unique_ptr<FunctionData> &to_p)
+				    : from(from_p), to(to_p) {
+					to = std::move(from);
+				}
+				~ScopedBindDataBorrow() {
+					from = std::move(to);
+				}
+			};
+			ScopedBindDataBorrow borrow(orig_copy.bind_data, plain.bind_data);
+
+			auto &stage = materialized->stages[deferred->stage_id];
+			stage.plans.clear();
+			stage.plans.reserve(stage.participants.size());
+			for (const auto participant : stage.participants) {
+				PlanChanges files_of_participant;
+				for (const auto &binding : deferred->scan_bindings) {
+					const auto &part_list = binding.lists[binding.lists.size() == 1 ? 0 : participant];
+					if (binding.frozen) {
+						files_of_participant.Set(binding.scan.get().function, binding.frozen->function);
+						files_of_participant.Set(binding.scan.get().bind_data,
+						                         MakeSnapshotBindData(*binding.frozen, part_list));
+						continue;
+					}
+					auto &data = binding.scan.get().bind_data->Cast<MultiFileBindData>();
+					files_of_participant.Set(data.file_list, part_list);
+					files_of_participant.Set(data.initial_reader, shared_ptr<BaseFileReader>());
+					files_of_participant.Set(data.union_readers, vector<shared_ptr<BaseUnionData>>());
+				}
+				stage.plans.push_back(EncodePlan(context, plain));
+			}
+		}
+	} catch (...) {
+		for (auto it = created_empty_local_dirs.rbegin(); it != created_empty_local_dirs.rend(); ++it) {
+			try {
+				fs.RemoveDirectoryExtended(*it, {RemoveDirectoryMode::SINGLE});
+			} catch (const std::exception &) {
+			}
+		}
+		throw;
+	}
+
+	materialized->deferred_copies.clear();
+	return materialized;
 }
 
 void RecordQueryOutcome(MetricsRegistry &metrics, bool cancelled, optional_ptr<ErrorData> error) {
@@ -1234,8 +1520,9 @@ CoordinatorQuery::~CoordinatorQuery() {
 	Stop();
 	if (discard_files) {
 		// Workers have deleted their files, except for those that are lost. Clean up any partial files reported by
-		// Workers or matching each COPY's unique tag.
-		for (const auto &copy : discard_copies) {
+		// Workers or matching each COPY's unique tag in reverse (LIFO) order so nested targets clean up before parents.
+		for (auto it = discard_copies.rbegin(); it != discard_copies.rend(); ++it) {
+			const auto &copy = *it;
 			try {
 				if (IsRemotePath(copy.directory) && !serialized_secrets.empty()) {
 					QuerySecretSession secret_session(db, settings, serialized_secrets);
@@ -1458,7 +1745,7 @@ void CoordinatorQuery::HandleMessage(idx_t worker, MessageType type, AllocatedDa
 		SetStopped(worker);
 		break;
 	case MessageType::FILE_CREATED: {
-		if (plan->copy_directory.empty()) {
+		if (plan->copy_targets.empty()) {
 			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "UNEXPECTED_MESSAGE",
 			                    "unexpected FILE_CREATED for non-COPY query");
 		}
@@ -1469,12 +1756,11 @@ void CoordinatorQuery::HandleMessage(idx_t worker, MessageType type, AllocatedDa
 			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "MALFORMED_MESSAGE",
 			                    "reported COPY file path exceeds limit");
 		}
-		if (!IsPathWithinDirectory(created.path, plan->copy_directory)) {
-			break;
-		}
-		if (!plan->copy_file_tag.empty() &&
-		    !StringUtil::Contains(StringUtil::GetFileName(SplitUriPathAndQuery(created.path).first),
-		                          plan->copy_file_tag)) {
+		const bool matches_target =
+		    std::any_of(plan->copy_targets.begin(), plan->copy_targets.end(), [&](const CopyTarget &target) {
+			    return MatchesCopyTarget(created.path, target.directory, target.file_tag);
+		    });
+		if (!matches_target) {
 			break;
 		}
 		std::lock_guard<std::mutex> guard(lock);
@@ -2244,20 +2530,88 @@ shared_ptr<CoordinatorState> CoordinatorState::Get(ClientContext &context) {
 	return context.registered_state->GetOrCreate<CoordinatorState>(STATE_KEY);
 }
 
+shared_ptr<const DistributedPlan>
+CoordinatorState::EnsureMaterializedPlan(ClientContext &context, const shared_ptr<const DistributedPlan> &plan,
+                                         std::unique_lock<std::mutex> &guard) {
+	if (plan->deferred_copies.empty()) {
+		return plan;
+	}
+	// Single-flight materialization without holding `lock` across orig_copy.GetGlobalSinkState(context), preventing
+	// lock inversion/re-entrancy and ensuring concurrent PipelineInitializeTasks never invoke CreateTable twice.
+	state_changed.wait(guard, [this]() { return !materializing; });
+	if (active_plan_key == plan) {
+		if (materialization_error.HasError()) {
+			materialization_error.Throw();
+		}
+		if (materialized_plan) {
+			return materialized_plan;
+		}
+	}
+	materialized_plan.reset();
+	materialization_error = ErrorData();
+	materializing = true;
+	guard.unlock();
+	shared_ptr<const DistributedPlan> materialized;
+	ErrorData error;
+	try {
+		materialized = MaterializeDeferredCopies(context, plan);
+	} catch (const std::exception &ex) {
+		error = ErrorData(ex);
+	} catch (...) {
+		error = ErrorData(ExceptionType::INTERNAL, "unknown error while materializing deferred COPY");
+	}
+	guard.lock();
+	materializing = false;
+	active_plan_key = plan;
+	if (error.HasError()) {
+		materialized_plan.reset();
+		materialization_error = error;
+		state_changed.notify_all();
+		materialization_error.Throw();
+	}
+	materialization_error = ErrorData();
+	materialized_plan = materialized;
+	state_changed.notify_all();
+	return materialized;
+}
+
 shared_ptr<CoordinatorQuery> CoordinatorState::GetQuery(ClientContext &context,
                                                         const shared_ptr<const DistributedPlan> &plan) {
-	std::lock_guard<std::mutex> guard(lock);
+	std::unique_lock<std::mutex> guard(lock);
 	if (!query) {
-		string copy_new_dir;
-		if (!plan->copy_directory.empty()) {
-			const auto copy_id = BeginCopyLocked(context, plan->copy_directory, plan->copy_overwrite_mode,
-			                                     plan->copy_file_tag, plan->copy_transactional, /*pre_prepare=*/true);
-			copy_new_dir = active_copies[copy_id].new_directory;
+		if (query_start_error_plan == plan && query_start_error.HasError()) {
+			query_start_error.Throw();
 		}
-		// If it cannot start, its end stops the Workers that it has reached.
-		const auto started = make_shared_ptr<CoordinatorQuery>(context, plan, std::move(copy_new_dir));
-		started->Start(context);
-		query = started;
+		const auto effective_plan = EnsureMaterializedPlan(context, plan, guard);
+		if (query) {
+			return query;
+		}
+		if (query_start_error_plan == plan && query_start_error.HasError()) {
+			query_start_error.Throw();
+		}
+		try {
+			string copy_new_dir;
+			for (idx_t idx = 0; idx < effective_plan->copy_targets.size(); idx++) {
+				const auto &target = effective_plan->copy_targets[idx];
+				if (target.directory.empty()) {
+					continue;
+				}
+				const auto copy_id = BeginCopyLocked(context, target.directory, target.overwrite_mode, target.file_tag,
+				                                     target.transactional, /*pre_prepare=*/true, target.create_parents,
+				                                     idx, target.materialized_empty_directory);
+				if (effective_plan->copy_targets.size() == 1) {
+					copy_new_dir = active_copies[copy_id].new_directory;
+				}
+			}
+			// If it cannot start, its end stops the Workers that it has reached.
+			const auto started = make_shared_ptr<CoordinatorQuery>(context, effective_plan, std::move(copy_new_dir));
+			started->Start(context);
+			query = started;
+		} catch (const std::exception &ex) {
+			query_start_error_plan = plan;
+			query_start_error = ErrorData(ex);
+			throw;
+		}
 	}
 	return query;
 }
@@ -2360,7 +2714,12 @@ InsertionOrderPreservingMap<string> CoordinatorState::DescribeStages(uint32_t ex
 
 idx_t CoordinatorState::BeginCopyLocked(ClientContext &context, const string &directory,
                                         CopyOverwriteMode overwrite_mode, string file_tag, bool transactional,
-                                        bool pre_prepare) {
+                                        bool pre_prepare, bool create_parents, optional_idx copy_index,
+                                        bool materialized_empty_directory) {
+	if (directory.empty()) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "INVALID_COPY_DIRECTORY",
+		                    "COPY target directory cannot be empty");
+	}
 	auto resolved_directory = directory;
 	if (!IsRemotePath(resolved_directory)) {
 		LocalFileSystem local_fs;
@@ -2368,7 +2727,10 @@ idx_t CoordinatorState::BeginCopyLocked(ClientContext &context, const string &di
 	}
 	for (idx_t i = 0; i < active_copies.size(); i++) {
 		auto &existing = active_copies[i];
-		if (existing.directory_path != resolved_directory || existing.file_tag != file_tag) {
+		const bool matches = (copy_index.IsValid() && existing.copy_index.IsValid())
+		                         ? (existing.copy_index == copy_index)
+		                         : (existing.directory_path == resolved_directory && existing.file_tag == file_tag);
+		if (!matches) {
 			continue;
 		}
 		if (pre_prepare) {
@@ -2383,6 +2745,7 @@ idx_t CoordinatorState::BeginCopyLocked(ClientContext &context, const string &di
 	PendingCopy pending;
 	pending.directory_path = resolved_directory;
 	pending.file_tag = std::move(file_tag);
+	pending.copy_index = copy_index;
 	pending.transactional = transactional;
 	pending.pre_prepared = pre_prepare;
 	pending.settings = TransportSettings::Read(*context.db);
@@ -2396,22 +2759,47 @@ idx_t CoordinatorState::BeginCopyLocked(ClientContext &context, const string &di
 		pending.serialized_secrets = CollectQuerySecrets(context, pending.settings, target_plan, string());
 	}
 	const bool existed_before = fs.DirectoryExists(resolved_directory);
+	const bool owns_materialized_dir = existed_before && materialized_empty_directory &&
+	                                   !IsRemotePath(resolved_directory) &&
+	                                   IsEmptyLocalDirectory(fs, resolved_directory);
 	if (overwrite_mode == CopyOverwriteMode::COPY_OVERWRITE && existed_before) {
 		// The names that Workers give to files are new, so the old files can stay until the new ones are complete.
 		// Concurrent OVERWRITE statements targeting the same directory are not serialized.
 		pending.replaced_files = ListAllFiles(fs, resolved_directory);
 		overwrite_mode = CopyOverwriteMode::COPY_APPEND;
 	}
-	pending.created_directory = !existed_before;
-	if (!existed_before && !IsRemotePath(resolved_directory)) {
-		pending.new_directory = resolved_directory;
-		while (pending.new_directory.size() > 1 &&
-		       (pending.new_directory.back() == '/' || pending.new_directory.back() == '\\')) {
-			pending.new_directory.pop_back();
+	pending.created_directory = !existed_before || owns_materialized_dir;
+	string created_parent_dir;
+	if ((!existed_before || owns_materialized_dir) && !IsRemotePath(resolved_directory)) {
+		pending.new_directory = TrimTrailingSeparators(resolved_directory);
+		if (!existed_before && create_parents) {
+			const auto parent = TrimTrailingSeparators(StringUtil::GetFilePath(pending.new_directory));
+			if (!parent.empty() && parent != pending.new_directory && !IsFilesystemRoot(parent) &&
+			    !fs.DirectoryExists(parent)) {
+				auto highest_new = parent;
+				for (auto cursor = TrimTrailingSeparators(StringUtil::GetFilePath(highest_new));
+				     !cursor.empty() && cursor != highest_new && !IsFilesystemRoot(cursor) &&
+				     !fs.DirectoryExists(cursor);
+				     cursor = TrimTrailingSeparators(StringUtil::GetFilePath(highest_new))) {
+					highest_new = std::move(cursor);
+				}
+				created_parent_dir = parent;
+				pending.created_root_directory = std::move(highest_new);
+			}
 		}
 	}
 	pending.directory = make_uniq<CopyOutputLifecycle>(context);
-	PhysicalCopyToFile::PrepareOutputDirectory(context, resolved_directory, overwrite_mode, *pending.directory);
+	try {
+		if (!created_parent_dir.empty()) {
+			fs.CreateDirectoriesRecursive(created_parent_dir);
+		}
+		PhysicalCopyToFile::PrepareOutputDirectory(context, resolved_directory, overwrite_mode, *pending.directory);
+	} catch (...) {
+		if (!created_parent_dir.empty()) {
+			RemoveEmptyAncestors(fs, created_parent_dir, pending.created_root_directory);
+		}
+		throw;
+	}
 	const idx_t copy_id = active_copies.size();
 	active_copies.push_back(std::move(pending));
 	return copy_id;
@@ -2422,6 +2810,46 @@ idx_t CoordinatorState::BeginCopy(ClientContext &context, const string &director
 	std::lock_guard<std::mutex> guard(lock);
 	return BeginCopyLocked(context, directory, overwrite_mode, std::move(file_tag), transactional,
 	                       /*pre_prepare=*/false);
+}
+
+idx_t CoordinatorState::BeginCopyForPlan(ClientContext &context, const shared_ptr<const DistributedPlan> &plan,
+                                         idx_t copy_index) {
+	std::unique_lock<std::mutex> guard(lock);
+	const auto effective_plan = EnsureMaterializedPlan(context, plan, guard);
+	if (query_start_error_plan == plan && query_start_error.HasError()) {
+		query_start_error.Throw();
+	}
+	if (copy_index >= effective_plan->copy_targets.size()) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "INVALID_COPY_INDEX",
+		                    "distributed COPY index is out of range");
+	}
+	const auto &target = effective_plan->copy_targets[copy_index];
+	try {
+		return BeginCopyLocked(context, target.directory, target.overwrite_mode, target.file_tag, target.transactional,
+		                       /*pre_prepare=*/false, target.create_parents, copy_index,
+		                       target.materialized_empty_directory);
+	} catch (const std::exception &ex) {
+		query_start_error_plan = plan;
+		query_start_error = ErrorData(ex);
+		throw;
+	}
+}
+
+void CoordinatorState::ValidateCopyFiles(idx_t copy_id, const vector<string> &written_files) {
+	constexpr idx_t MAX_REPORTED_PATH_BYTES = 4096;
+	std::lock_guard<std::mutex> guard(lock);
+	if (copy_id >= active_copies.size()) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "MALFORMED_MESSAGE",
+		                    "worker reported files for an unknown COPY target");
+	}
+	const auto &copy = active_copies[copy_id];
+	for (const auto &path : written_files) {
+		if (path.size() > MAX_REPORTED_PATH_BYTES || !MatchesCopyTarget(path, copy.directory_path, copy.file_tag)) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "MALFORMED_MESSAGE",
+			                    "worker reported COPY output '" + path +
+			                        "' outside target directory or missing query tag");
+		}
+	}
 }
 
 void CoordinatorState::MarkCopyProduced(idx_t copy_id, vector<string> written_files) {
@@ -2468,14 +2896,18 @@ void CoordinatorState::CommitPending(ClientContext &context, PendingCopy &pendin
 void CoordinatorState::DiscardPending(ClientContext &context, PendingCopy &pending) {
 	const bool remote_dir = IsRemotePath(pending.directory_path);
 	try {
-		RunWithRemoteSecrets(context, pending.settings, pending.serialized_secrets, pending.directory_path,
-		                     [&](FileSystem &fs) {
-			                     DeleteOrphanedCopyFiles(fs, pending.directory_path, pending.file_tag,
-			                                             pending.new_directory, pending.created_files);
-			                     if (pending.created_directory) {
-				                     RemoveEmptyDirectoriesBottomUp(fs, pending.directory_path, pending.created_files);
-			                     }
-		                     });
+		RunWithRemoteSecrets(
+		    context, pending.settings, pending.serialized_secrets, pending.directory_path, [&](FileSystem &fs) {
+			    DeleteOrphanedCopyFiles(fs, pending.directory_path, pending.file_tag, pending.new_directory,
+			                            pending.created_files);
+			    if (pending.created_directory) {
+				    RemoveEmptyDirectoriesBottomUp(fs, pending.directory_path, pending.created_files);
+			    }
+			    if (!remote_dir && !pending.created_root_directory.empty()) {
+				    RemoveEmptyAncestors(fs, StringUtil::GetFilePath(TrimTrailingSeparators(pending.directory_path)),
+				                         pending.created_root_directory);
+			    }
+		    });
 	} catch (const std::exception &) {
 	}
 	if (remote_dir && pending.directory) {
@@ -2557,6 +2989,11 @@ void CoordinatorState::StatementEnd(ClientContext &context, optional_ptr<ErrorDa
 		std::lock_guard<std::mutex> guard(lock);
 		ended = std::move(query);
 		query = nullptr;
+		active_plan_key.reset();
+		materialized_plan.reset();
+		materialization_error = ErrorData();
+		query_start_error_plan.reset();
+		query_start_error = ErrorData();
 		copies = std::move(active_copies);
 		active_copies.clear();
 		ended_buffer = std::move(result_buffer);
@@ -2584,10 +3021,14 @@ void CoordinatorState::StatementEnd(ClientContext &context, optional_ptr<ErrorDa
 	if (!copies.empty()) {
 		vector<string> worker_files;
 		vector<string> query_secrets;
+		const bool discard_all =
+		    discard || std::all_of(copies.begin(), copies.end(), [](const PendingCopy &c) { return !c.produced; });
 		if (ended) {
 			query_secrets = ended->SerializedSecrets();
-			for (const auto &copy : copies) {
-				if (discard || !copy.produced) {
+			if (discard_all) {
+				// Only ask Workers to sweep all their written files when every target in this query is being discarded;
+				// on partial discard, the Coordinator removes only the unproduced target(s) below.
+				for (const auto &copy : copies) {
 					ended->DiscardFiles(copy.directory_path, copy.file_tag, copy.new_directory);
 				}
 			}
@@ -2596,21 +3037,48 @@ void CoordinatorState::StatementEnd(ClientContext &context, optional_ptr<ErrorDa
 			ended->Stop();
 			worker_files = ended->CreatedFiles();
 		}
+		// Assign each Worker-reported path to the single most-specific matching copy target (preferring tagged matches
+		// and longest directory prefix) so nested target directories never cross-contaminate created_files.
+		for (const auto &path : worker_files) {
+			optional_idx best_idx;
+			bool best_tagged = false;
+			idx_t best_dir_len = 0;
+			for (idx_t i = 0; i < copies.size(); i++) {
+				const auto &copy = copies[i];
+				if (!MatchesCopyTarget(path, copy.directory_path, copy.file_tag)) {
+					continue;
+				}
+				const bool tagged = !copy.file_tag.empty();
+				const idx_t dir_len =
+				    TrimTrailingSeparators(Path::FromString(SplitUriPathAndQuery(copy.directory_path).first).ToString())
+				        .size();
+				if (!best_idx.IsValid() || (tagged && !best_tagged) ||
+				    (tagged == best_tagged && dir_len > best_dir_len)) {
+					best_idx = i;
+					best_tagged = tagged;
+					best_dir_len = dir_len;
+				}
+			}
+			if (best_idx.IsValid()) {
+				copies[best_idx.GetIndex()].created_files.push_back(path);
+			}
+		}
+		vector<PendingCopy> copies_to_discard;
 		for (auto &copy : copies) {
 			if (copy.serialized_secrets.empty() && !query_secrets.empty()) {
 				copy.serialized_secrets = query_secrets;
 			}
-			for (const auto &path : worker_files) {
-				if (IsPathWithinDirectory(path, copy.directory_path)) {
-					copy.created_files.push_back(path);
-				}
-			}
 			if (discard || !copy.produced) {
-				DiscardPending(context, copy);
+				copies_to_discard.push_back(std::move(copy));
 				continue;
 			}
 			pending_commits.push_back(std::move(copy));
 			has_pending_copy = true;
+		}
+		// Discard in reverse (LIFO) order so later targets remove subdirectories inside an ancestor created by an
+		// earlier target before the earlier target removes that ancestor.
+		for (auto it = copies_to_discard.rbegin(); it != copies_to_discard.rend(); ++it) {
+			DiscardPending(context, *it);
 		}
 	}
 	if (ended) {

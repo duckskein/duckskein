@@ -4420,10 +4420,7 @@ TEST_CASE("Distributed lakehouse COPY integrates with BeginCopyLocked and traili
 		auto plan = make_shared_ptr<DistributedPlan>();
 		plan->cluster_name = "test";
 		plan->workers = {cluster.Endpoint(1), cluster.Endpoint(2)};
-		plan->copy_directory = target;
-		plan->copy_overwrite_mode = CopyOverwriteMode::COPY_OVERWRITE;
-		plan->copy_file_tag = "pretag";
-		plan->copy_transactional = false;
+		plan->copy_targets.push_back({target, CopyOverwriteMode::COPY_OVERWRITE, "pretag", false, false});
 
 		struct PrePrepareInfo : public TableFunctionInfo {
 			shared_ptr<DistributedPlan> plan;

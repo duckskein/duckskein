@@ -17,6 +17,21 @@ class Serializer;
 
 namespace duckskein {
 
+struct DeferredCopyPlan;
+
+// A distributed COPY output target prepared on the Coordinator before Workers start and committed/discarded
+// atomically with the enclosing statement or transaction.
+struct CopyTarget {
+	string directory;
+	CopyOverwriteMode overwrite_mode = CopyOverwriteMode::COPY_ERROR_ON_CONFLICT;
+	string file_tag;
+	bool transactional = false;
+	// True for lakehouse writer subclasses that expect missing local parent directories to be created recursively.
+	bool create_parents = false;
+	// True when deferred materialization pre-created an empty local directory before BeginCopyLocked ran.
+	bool materialized_empty_directory = false;
+};
+
 // Lets stages drop rows that match nothing on the build side of a hash join in a later stage, or on the Coordinator.
 struct RuntimeFilter {
 	// Where rows are dropped
@@ -111,12 +126,16 @@ struct DistributedPlan {
 	vector<RuntimeFilter> filters;
 	vector<EmptyShortCircuitRule> short_circuit_rules;
 	vector<AdaptiveJoinPair> adaptive_join_pairs;
-	// Non-empty when the statement is a distributed COPY whose target directory must be prepared before Workers start.
-	string copy_directory;
-	CopyOverwriteMode copy_overwrite_mode = CopyOverwriteMode::COPY_ERROR_ON_CONFLICT;
-	string copy_file_tag;
-	bool copy_transactional = false;
+	// Distributed COPY targets prepared before Workers start and tracked for FILE_CREATED validation and cleanup.
+	vector<CopyTarget> copy_targets;
+	// Coordinator-only deferred COPY stages (e.g., CTAS writers that create the table and resolve output paths and
+	// per-table credentials inside GetGlobalSinkState at execution start). Never serialized over the wire.
+	vector<shared_ptr<DeferredCopyPlan>> deferred_copies;
 	vector<SecretTarget> secret_targets;
+
+	bool HasCopy() const {
+		return !copy_targets.empty() || !deferred_copies.empty();
+	}
 
 	idx_t Coordinator() const {
 		return workers.size();

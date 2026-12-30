@@ -29,6 +29,8 @@ struct BoundLimitNode;
 
 namespace duckskein {
 
+class DistributedCopy;
+
 enum class Distribution : uint8_t {
 	// One participant has all rows.
 	SINGLE,
@@ -216,6 +218,7 @@ private:
 	// The root operators of the stages, and all exchange sources that read each stage's exchange
 	vector<reference<PhysicalOperator>> stage_roots;
 	vector<vector<reference<PhysicalTableScan>>> sources;
+	vector<reference<DistributedCopy>> distributed_copies;
 	// Scoped map of active Worker-materialized CTEs while placing PhysicalCTE::children[1].
 	unordered_map<TableIndex, MaterializedCTEInfo> materialized_ctes;
 	// Shared replicated MATERIALIZED exchanges keyed by structural EncodePlan fingerprint for repeated small

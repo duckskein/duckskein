@@ -196,7 +196,7 @@ public:
 			fragmenter.ShowStages();
 			return *root;
 		}
-		CoordinatorState::Get(context)->InstallResultCollector(context, !plan->copy_directory.empty());
+		CoordinatorState::Get(context)->InstallResultCollector(context, plan->HasCopy());
 		CollectFilterKeys(planner.PlanRef(), *root, fragmenter.StageRoots(), plan);
 		return fragmenter.AddCoordinatorStages(*root, plan);
 	}

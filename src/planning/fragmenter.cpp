@@ -27,8 +27,11 @@
 #include "duckdb/execution/operator/scan/physical_table_scan.hpp"
 #include "duckdb/execution/operator/set/physical_cte.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
+#include "duckdb/function/function_binder.hpp"
 #include "duckdb/main/client_data.hpp"
 #include "duckdb/main/settings.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression/bound_window_expression.hpp"
@@ -602,6 +605,9 @@ void Fragmenter::SetPlan(const shared_ptr<const DistributedPlan> &shared_plan) {
 				TryGetExchangeSource(source)->plan = shared_plan;
 			}
 		}
+	}
+	for (auto &copy : distributed_copies) {
+		copy.get().SetPlan(shared_plan);
 	}
 }
 
@@ -2265,49 +2271,229 @@ Fragment Fragmenter::PlaceStreamingWindow(PhysicalStreamingWindow &op) {
 	return PlaceOnOne(op, {child}, true);
 }
 
+// Canonicalizes a remapped PARTITION_PATH expression identically to PartitionFileRequestBuilder::BuildDirectory
+// (collapsing empty and "." segments so equivalent paths like "a//b", "a/./b", and "a/b/" hash to the same Worker
+// and preserve single-node ClaimDirectory collision detection).
+unique_ptr<Expression> NormalizePartitionPathHashExpr(ClientContext &context, unique_ptr<Expression> path_expr,
+                                                      bool is_remote_target) {
+	if (!path_expr) {
+		return nullptr;
+	}
+	if (path_expr->GetReturnType().id() != LogicalTypeId::VARCHAR) {
+		path_expr = BoundCastExpression::AddCastToType(context, std::move(path_expr), LogicalType::VARCHAR);
+	}
+	FunctionBinder binder(context);
+	ErrorData err;
+#ifdef _WIN32
+	if (!is_remote_target) {
+		vector<unique_ptr<Expression>> rep_args;
+		rep_args.push_back(std::move(path_expr));
+		rep_args.push_back(make_uniq<BoundConstantExpression>(Value("\\")));
+		rep_args.push_back(make_uniq<BoundConstantExpression>(Value("/")));
+		path_expr = binder.BindScalarFunction(DEFAULT_SCHEMA, "replace", std::move(rep_args), err);
+		if (!path_expr || err.HasError()) {
+			return nullptr;
+		}
+	}
+#else
+	(void)is_remote_target;
+#endif
+	vector<unique_ptr<Expression>> concat_args;
+	concat_args.push_back(make_uniq<BoundConstantExpression>(Value("/")));
+	concat_args.push_back(std::move(path_expr));
+	concat_args.push_back(make_uniq<BoundConstantExpression>(Value("/")));
+	auto wrapped = binder.BindScalarFunction(DEFAULT_SCHEMA, "concat", std::move(concat_args), err);
+	if (!wrapped || err.HasError()) {
+		return nullptr;
+	}
+	vector<unique_ptr<Expression>> regex_args;
+	regex_args.push_back(std::move(wrapped));
+	regex_args.push_back(make_uniq<BoundConstantExpression>(Value("/(?:\\./|/)+")));
+	regex_args.push_back(make_uniq<BoundConstantExpression>(Value("/")));
+	regex_args.push_back(make_uniq<BoundConstantExpression>(Value("g")));
+	auto normalized = binder.BindScalarFunction(DEFAULT_SCHEMA, "regexp_replace", std::move(regex_args), err);
+	if (!normalized || err.HasError()) {
+		return nullptr;
+	}
+	return normalized;
+}
+
 Fragment Fragmenter::PlaceCopy(PhysicalCopyToFile &copy) {
-	auto child = PlaceChild(copy, 0, false);
+	const bool can_distribute = CanDistributeCopy(context, copy);
+	vector<idx_t> child_preferred;
+	if (can_distribute && !copy.children.empty()) {
+		child_preferred = GetCopyPartitionAlignmentColumns(copy, copy.children[0].get());
+	}
+	auto child = PlaceChild(copy, 0, false, child_preferred);
+	const bool is_subclass = typeid(copy) != typeid(PhysicalCopyToFile);
+	const bool is_deferred = IsDeferredCopy(copy);
 	const bool is_remote_target =
-	    FileSystem::IsRemoteFile(copy.file_path) || !Path::FromString(copy.file_path).IsLocal();
+	    !is_deferred && (FileSystem::IsRemoteFile(copy.file_path) || !Path::FromString(copy.file_path).IsLocal());
 	// Local files that the statement reads are on storage that all Workers share. Then the directory may be too.
-	const bool is_shared = is_remote_target || reads_local_files;
-	if (child.distribution != Distribution::PARTITIONED || !is_shared || !CanSplitCopy(copy)) {
+	const bool is_shared = is_deferred || is_remote_target || reads_local_files;
+	if (child.distribution != Distribution::PARTITIONED || !is_shared || !can_distribute) {
 		return PlaceOnOne(copy, {child}, false);
 	}
-	Attach(copy.children[0], child);
-	LocalFileSystem local_fs;
-	if (!is_remote_target) {
-		changes.Set(copy.file_path, local_fs.MakePathAbsolute(copy.file_path, ClientData::Get(context).file_opener));
+
+	// Align partitioned writes so each output partition lands on a single Worker (eliminating W*P small-file
+	// fragmentation and enabling exact per-partition sorting). When PARTITION_PATH is set, hash on the remapped path
+	// expression so distinct partitions mapping to the same directory land on the same Worker and preserve
+	// PartitionWriteManager::ClaimDirectory collision checks.
+	bool partition_aligned = false;
+	if (copy.partition_output && copy.partition_path_expression) {
+		auto remapped_path = RemapPartitionPathExpression(copy, child.root.get());
+		auto normalized_path = NormalizePartitionPathHashExpr(context, std::move(remapped_path), is_remote_target);
+		if (!normalized_path) {
+			return PlaceOnOne(copy, {child}, false);
+		}
+		vector<unique_ptr<Expression>> keys;
+		keys.push_back(MakeHashKey(*normalized_path));
+		child = Repartition(child, keys, NullKeys::TOGETHER);
+		partition_aligned = true;
+	} else {
+		const auto align_cols = GetCopyPartitionAlignmentColumns(copy, child.root.get());
+		if (!align_cols.empty()) {
+			if (IsPartitionedBy(child, align_cols) || TryCommitDeferredSubset(child, align_cols, align_cols)) {
+				KeepNullKeysTogether(child);
+			} else {
+				child = Repartition(child, align_cols, NullKeys::TOGETHER);
+			}
+			partition_aligned = true;
+		}
 	}
-	string file_tag;
-	// Tag both non-UUID patterns and DuckDB's default APPEND pattern ("{uuid}" with no literal prefix/suffix) so
-	// failure cleanup can identify files created by this query without trusting arbitrary FILE_CREATED paths.
+
+	const bool returns_file_stats =
+	    GetCopyFunctionBaseReturnType(copy.return_type) == CopyFunctionReturnType::WRITTEN_FILE_STATISTICS;
+
+	if (is_deferred) {
+		auto &shell_copy = MakePlainCopyToFile(physical_plan, copy, child.root.get());
+		vector<reference<PhysicalTableScan>> scans;
+		CollectTableScans(child.root.get(), scans);
+		vector<DeferredCopyScanBinding> scan_bindings;
+		for (auto &scan : scans) {
+			const auto entry = scan_files.find(scan.get());
+			if (entry == scan_files.end()) {
+				continue;
+			}
+			const auto &lists = entry->second;
+			if (lists.size() == 1) {
+				for (const auto &file : lists[0]->GetAllFiles()) {
+					RecordSecretTarget(file);
+				}
+			} else {
+				for (idx_t worker = 0; worker < worker_count; worker++) {
+					for (const auto &file : lists[worker]->GetAllFiles()) {
+						RecordSecretTarget(file);
+					}
+				}
+			}
+			const auto frozen = frozen_scans.find(scan.get());
+			scan_bindings.push_back(
+			    {scan, lists, frozen != frozen_scans.end() ? make_uniq<FrozenSnapshotScan>(frozen->second) : nullptr});
+		}
+
+		Stage stage;
+		stage.id = NumericCast<uint32_t>(plan.stages.size());
+		stage.participants = Range(worker_count);
+		stage.input_exchanges = RegisterInputExchanges(child.inputs, stage.participants);
+
+		Exchange exchange;
+		exchange.id = stage.id;
+		exchange.kind = ExchangeKind::GATHER;
+		exchange.producers = stage.participants;
+		exchange.types = copy.types;
+
+		auto &source = CreateExchangeSource(physical_plan, exchange, copy.estimated_cardinality);
+		plan.stages.push_back(std::move(stage));
+		plan.exchanges.push_back(std::move(exchange));
+		stage_roots.push_back(shell_copy);
+		sources.push_back({source});
+
+		const idx_t copy_index = plan.copy_targets.size();
+		plan.copy_targets.push_back({string(), copy.overwrite_mode, string(), returns_file_stats,
+		                             /*create_parents=*/true, /*materialized_empty_directory=*/false});
+		plan.deferred_copies.push_back(make_shared_ptr<DeferredCopyPlan>(
+		    stage.id, copy_index, copy, child.root.get(), partition_aligned ? copy.partition_columns : vector<idx_t>(),
+		    partition_aligned && copy.partition_output, copy.return_type,
+		    copy.partition_path_expression ? copy.partition_path_expression->Copy() : nullptr, reads_local_files,
+		    std::move(scan_bindings)));
+
+		auto &result =
+		    physical_plan.Make<DistributedCopy>(copy, string(), copy_index, /*deferred=*/true).Cast<DistributedCopy>();
+		distributed_copies.push_back(result);
+		result.children.push_back(source);
+		Fragment rest(result);
+		rest.inputs = {stage.id};
+		rest.coordinator_only = "only the Coordinator can finish a COPY";
+		return rest;
+	}
+
+	LocalFileSystem local_fs;
+	const string resolved_path = is_remote_target
+	                                 ? copy.file_path
+	                                 : local_fs.MakePathAbsolute(copy.file_path, ClientData::Get(context).file_opener);
+	// Tag non-UUID patterns, DuckDB's default APPEND pattern ("{uuid}" with no literal prefix/suffix), and every
+	// lakehouse/stats/subclass write (which shares a table data/ directory with committed historical snapshots) so
+	// failure cleanup never trusts untagged FILE_CREATED paths or touches pre-existing table files.
 	const bool is_default_append_pattern =
 	    copy.overwrite_mode == CopyOverwriteMode::COPY_APPEND && copy.filename_pattern.HasUUID() &&
 	    copy.filename_pattern.SerializeSegments().empty() && copy.filename_pattern.SerializeBase().empty();
-	if (!copy.filename_pattern.HasUUID() || is_default_append_pattern) {
+	string file_tag;
+	auto tagged_pattern = copy.filename_pattern;
+	if (!copy.filename_pattern.HasUUID() || is_default_append_pattern || returns_file_stats || is_subclass) {
 		file_tag = UUID::ToString(UUID::GenerateRandomUUID());
-		FilenamePattern unique_names;
-		unique_names.SetFilenamePattern("data_" + file_tag + "_{uuid}");
-		changes.Set(copy.filename_pattern, std::move(unique_names));
+		tagged_pattern = TagCopyFilenamePattern(copy.filename_pattern, file_tag);
 	}
-	const bool returns_file_stats =
-	    GetCopyFunctionBaseReturnType(copy.return_type) == CopyFunctionReturnType::WRITTEN_FILE_STATISTICS;
-	plan.copy_directory = copy.file_path;
-	plan.copy_overwrite_mode = copy.overwrite_mode;
-	plan.copy_file_tag = file_tag;
-	plan.copy_transactional = returns_file_stats;
-	auto &result = physical_plan.Make<DistributedCopy>(copy, std::move(file_tag));
-	// The Coordinator has checked the directory, and other Workers may already have written to it.
-	changes.Set(copy.overwrite_mode, CopyOverwriteMode::COPY_OVERWRITE_OR_IGNORE);
-	if (!returns_file_stats) {
-		changes.Set(copy.return_type, CopyFunctionReturnType::CHANGED_ROWS_AND_FILE_LIST);
-		// one report from each Worker
-		changes.Set(copy.types, DistributedCopy::ReportTypes());
-		changes.Set(copy.estimated_cardinality, worker_count);
+
+	const idx_t copy_index = plan.copy_targets.size();
+	plan.copy_targets.push_back({resolved_path, copy.overwrite_mode, file_tag, returns_file_stats,
+	                             /*create_parents=*/is_subclass, /*materialized_empty_directory=*/false});
+
+	auto &result =
+	    physical_plan.Make<DistributedCopy>(copy, file_tag, copy_index, /*deferred=*/false).Cast<DistributedCopy>();
+	distributed_copies.push_back(result);
+
+	Fragment reports(result);
+	if (is_subclass) {
+		// Mirror lakehouse subclasses into a plain PhysicalCopyToFile so Core's exact-type codec serializes it cleanly
+		// while leaving the original subclass instance untouched.
+		D_ASSERT(returns_file_stats);
+		auto &plain = MakePlainCopyToFile(physical_plan, copy, child.root.get());
+		plain.file_path = resolved_path;
+		plain.filename_pattern = std::move(tagged_pattern);
+		plain.overwrite_mode = CopyOverwriteMode::COPY_OVERWRITE_OR_IGNORE;
+		// Borrow bind_data strictly during CutStage/EncodePlans and restore unconditionally on exit.
+		struct ScopedBindDataBorrow {
+			unique_ptr<FunctionData> &from;
+			unique_ptr<FunctionData> &to;
+			ScopedBindDataBorrow(unique_ptr<FunctionData> &from_p, unique_ptr<FunctionData> &to_p)
+			    : from(from_p), to(to_p) {
+				to = std::move(from);
+			}
+			~ScopedBindDataBorrow() {
+				from = std::move(to);
+			}
+		};
+		ScopedBindDataBorrow borrow(copy.bind_data, plain.bind_data);
+		child.root = plain;
+		reports = CutStage(child, ExchangeKind::GATHER);
+	} else {
+		Attach(copy.children[0], child);
+		if (!is_remote_target) {
+			changes.Set(copy.file_path, resolved_path);
+		}
+		changes.Set(copy.filename_pattern, std::move(tagged_pattern));
+		// The Coordinator has checked the directory, and other Workers may already have written to it.
+		changes.Set(copy.overwrite_mode, CopyOverwriteMode::COPY_OVERWRITE_OR_IGNORE);
+		if (!returns_file_stats) {
+			changes.Set(copy.return_type, CopyFunctionReturnType::CHANGED_ROWS_AND_FILE_LIST);
+			// one report from each Worker
+			changes.Set(copy.types, DistributedCopy::ReportTypes());
+			changes.Set(copy.estimated_cardinality, worker_count);
+		}
+		child.root = copy;
+		reports = CutStage(child, ExchangeKind::GATHER);
 	}
-	child.root = copy;
-	const auto reports = CutStage(child, ExchangeKind::GATHER);
 	result.children.push_back(reports.root);
 	Fragment rest(result);
 	rest.inputs = reports.inputs;

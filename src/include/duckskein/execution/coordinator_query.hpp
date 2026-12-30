@@ -278,6 +278,11 @@ public:
 	// succeeds; any failure deletes them while leaving pre-existing files intact.
 	idx_t BeginCopy(ClientContext &context, const string &directory, CopyOverwriteMode overwrite_mode, string file_tag,
 	                bool transactional = false);
+	// Materializes any deferred COPY targets on `plan` (if not already done for this statement) and prepares or claims
+	// the directory for `copy_index`, returning an opaque handle for MarkCopyProduced.
+	idx_t BeginCopyForPlan(ClientContext &context, const shared_ptr<const DistributedPlan> &plan, idx_t copy_index);
+	// Validates that every Worker-reported COPY output path belongs to `copy_id`'s target directory and query tag.
+	void ValidateCopyFiles(idx_t copy_id, const vector<string> &written_files);
 	// Records that all Workers finished writing and reported their output files for `copy_id`; actual commit is
 	// deferred until the statement and enclosing commit succeed.
 	void MarkCopyProduced(idx_t copy_id, vector<string> written_files);
@@ -295,7 +300,10 @@ private:
 		string directory_path;
 		// Normalized local path if this statement created the directory; empty if it existed or is remote.
 		string new_directory;
+		// Highest newly created local ancestor when `create_parents` created missing parent directories.
+		string created_root_directory;
 		string file_tag;
+		optional_idx copy_index;
 		vector<string> replaced_files;
 		vector<string> created_files;
 		TransportSettings settings;
@@ -307,8 +315,12 @@ private:
 		bool pre_prepared = false;
 	};
 
+	shared_ptr<const DistributedPlan> EnsureMaterializedPlan(ClientContext &context,
+	                                                         const shared_ptr<const DistributedPlan> &plan,
+	                                                         std::unique_lock<std::mutex> &guard);
 	idx_t BeginCopyLocked(ClientContext &context, const string &directory, CopyOverwriteMode overwrite_mode,
-	                      string file_tag, bool transactional, bool pre_prepare);
+	                      string file_tag, bool transactional, bool pre_prepare, bool create_parents = false,
+	                      optional_idx copy_index = optional_idx(), bool materialized_empty_directory = false);
 	void RestoreResultCollector(ClientContext &context);
 	void BeginTrackedStatement(bool writes);
 	void CommitPending(ClientContext &context, PendingCopy &pending);
@@ -318,7 +330,14 @@ private:
 	void DiscardCurrentQueryPending(ClientContext &context);
 
 	std::mutex lock;
+	std::condition_variable state_changed;
 	shared_ptr<CoordinatorQuery> query;
+	shared_ptr<const DistributedPlan> active_plan_key;
+	shared_ptr<const DistributedPlan> materialized_plan;
+	bool materializing = false;
+	ErrorData materialization_error;
+	shared_ptr<const DistributedPlan> query_start_error_plan;
+	ErrorData query_start_error;
 	weak_ptr<BufferedData> result_buffer;
 	weak_ptr<const CompletionCheck> completion_check;
 	bool result_collector_installed = false;
