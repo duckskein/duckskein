@@ -1330,6 +1330,7 @@ void CoordinatorQuery::ServeWorker(idx_t worker) {
 	};
 	ErrorData error;
 	ErrorData worker_error;
+	ErrorData retry_lost_error;
 	unique_ptr<TcpStream> reusable;
 	bool allow_pool = true;
 	for (idx_t attempt = 0; attempt < 2; attempt++) {
@@ -1367,8 +1368,14 @@ void CoordinatorQuery::ServeWorker(idx_t worker) {
 		if (attempt == 0 && reused && !received_any && error.HasError() && !worker_error.HasError() &&
 		    IsDuckSkeinError(error, DuckSkeinErrorClass::WORKER_LOST) && !is_stopping_or_failed() &&
 		    exchanges.GetLink(worker).ResetIfUnused() && !is_stopping_or_failed()) {
+			retry_lost_error = error;
 			allow_pool = false;
 			continue;
+		}
+		// If the fresh retry fails with WORKER_UNAVAILABLE (e.g. Connection refused because the Worker crashed
+		// mid-prepare after accepting START_QUERY on the reused socket), keep attempt 0's WORKER_LOST diagnostic.
+		if (retry_lost_error.HasError() && IsDuckSkeinError(error, DuckSkeinErrorClass::WORKER_UNAVAILABLE)) {
+			error = retry_lost_error;
 		}
 		break;
 	}

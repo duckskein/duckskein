@@ -854,3 +854,231 @@ TEST_CASE("Idle pooled connections and heartbeats never pin DatabaseInstance ali
 	REQUIRE(weak_coord.expired());
 	REQUIRE(weak_worker.expired());
 }
+
+TEST_CASE("Worker crash mid-prepare on reused socket or before JOIN_QUERY reports WORKER_LOST (DSK-FAIL-008)",
+          "[cluster][pool]") {
+	TestDirectory dir;
+	TestCluster cluster(2);
+	auto &coord = cluster.Coordinator();
+	for (idx_t i = 0; i < 4; i++) {
+		Run(coord, StringUtil::Format("COPY (SELECT range AS id, range %% 10 AS k FROM range(%llu, %llu)) TO '%s'",
+		                              i * 200, (i + 1) * 200, dir.Path(StringUtil::Format("w_%llu.parquet", i))));
+	}
+	const string files = "'" + dir.Path("w_*.parquet") + "'";
+
+	SECTION("Worker dying after accepting START_QUERY on reused pooled socket reports WORKER_LOST") {
+		auto listener = make_uniq<TcpListener>(Endpoint::Parse("127.0.0.1:0"), TransportSettings());
+		const string ep = listener->BoundEndpoint().ToString();
+		std::mutex listener_lock;
+		std::thread dying([&]() {
+			unique_ptr<TcpStream> stream;
+			{
+				// Hold a raw pointer only while blocking in Accept(); Stop() wakes Accept() before destruction.
+				stream = listener->Accept();
+			}
+			if (!stream) {
+				return;
+			}
+			Frame f;
+			// 1. Reply to duckskein_add_worker's HELLO and keep the socket open so the Coordinator pools it.
+			if (!stream->ReadFrame(Allocator::DefaultAllocator(), f, Link::DEFAULT_TIMEOUT_MS) ||
+			    static_cast<MessageType>(f.type) != MessageType::HELLO) {
+				return;
+			}
+			HelloReply reply;
+			reply.build_id = LocalBuildId();
+			const auto encoded = EncodeMessage(reply);
+			stream->WriteFrame(static_cast<uint16_t>(MessageType::HELLO_REPLY), encoded->GetData(),
+			                   encoded->GetPosition(), Link::DEFAULT_TIMEOUT_MS);
+			// 2. Accept START_QUERY on the reused socket, then close both the listening socket and stream before
+			// QUERY_READY (simulating SIGKILL mid-prepare so attempt 1's fresh dial gets ECONNREFUSED).
+			if (!stream->ReadFrame(Allocator::DefaultAllocator(), f, Link::DEFAULT_TIMEOUT_MS) ||
+			    static_cast<MessageType>(f.type) != MessageType::START_QUERY) {
+				return;
+			}
+			{
+				std::lock_guard<std::mutex> guard(listener_lock);
+				listener.reset();
+			}
+			stream.reset();
+		});
+		struct JoinGuard {
+			std::mutex &mu;
+			unique_ptr<TcpListener> &l;
+			std::thread &t;
+			~JoinGuard() {
+				{
+					std::lock_guard<std::mutex> guard(mu);
+					if (l) {
+						l->Stop();
+					}
+				}
+				if (t.joinable()) {
+					t.join();
+				}
+			}
+		} guard {listener_lock, listener, dying};
+
+		Run(coord, "CALL duckskein_add_worker('test', '" + ep + "')");
+		const auto err = cluster.FailDistributed("SELECT k, count(*) FROM " + files + " GROUP BY k");
+		REQUIRE_THAT(err, Catch::Matchers::Contains("WORKER_LOST"));
+		REQUIRE_THAT(err, Catch::Matchers::Contains(ep));
+		REQUIRE_FALSE(StringUtil::Contains(err, "WORKER_UNAVAILABLE"));
+		REQUIRE(GetText(coord, "SELECT available FROM duckskein_workers('test') WHERE endpoint = '" + ep + "'") ==
+		        "false");
+	}
+
+	SECTION("Peer refusing JOIN_QUERY after RUN_QUERY reports WORKER_LOST without blacklisting healthy peer") {
+		// Ensure the mock endpoint sorts after at least one real Worker so a real Worker initiates JOIN_QUERY to it.
+		const string min_worker = std::min(cluster.Endpoint(0), cluster.Endpoint(1));
+		unique_ptr<TcpListener> listener;
+		vector<unique_ptr<TcpListener>> held;
+		for (idx_t attempt = 0; attempt < 64; attempt++) {
+			auto candidate = make_uniq<TcpListener>(Endpoint::Parse("127.0.0.1:0"), TransportSettings());
+			if (candidate->BoundEndpoint().ToString() > min_worker) {
+				listener = std::move(candidate);
+				break;
+			}
+			held.push_back(std::move(candidate));
+		}
+		held.clear();
+		REQUIRE(listener != nullptr);
+		const string ep = listener->BoundEndpoint().ToString();
+		std::mutex listener_lock;
+		std::thread peer_die_before_join([&]() {
+			auto stream = listener->Accept();
+			if (!stream) {
+				return;
+			}
+			Frame f;
+			while (stream->ReadFrame(Allocator::DefaultAllocator(), f, Link::DEFAULT_TIMEOUT_MS)) {
+				const auto t = static_cast<MessageType>(f.type);
+				if (t == MessageType::HELLO) {
+					HelloReply reply;
+					reply.build_id = LocalBuildId();
+					const auto encoded = EncodeMessage(reply);
+					stream->WriteFrame(static_cast<uint16_t>(MessageType::HELLO_REPLY), encoded->GetData(),
+					                   encoded->GetPosition(), Link::DEFAULT_TIMEOUT_MS);
+				} else if (t == MessageType::START_QUERY) {
+					// Destroy the listening socket so JOIN_QUERY gets immediate ECONNREFUSED, then send QUERY_READY so
+					// the Coordinator issues RUN_QUERY while keeping the Coordinator link alive until STOP_QUERY.
+					{
+						std::lock_guard<std::mutex> guard(listener_lock);
+						listener.reset();
+					}
+					stream->WriteFrame(static_cast<uint16_t>(MessageType::QUERY_READY), nullptr, 0,
+					                   Link::DEFAULT_TIMEOUT_MS);
+				} else if (t == MessageType::STOP_QUERY) {
+					stream->WriteFrame(static_cast<uint16_t>(MessageType::QUERY_STOPPED), nullptr, 0,
+					                   Link::DEFAULT_TIMEOUT_MS);
+					return;
+				}
+			}
+		});
+		struct JoinGuard {
+			std::mutex &mu;
+			unique_ptr<TcpListener> &l;
+			std::thread &t;
+			~JoinGuard() {
+				{
+					std::lock_guard<std::mutex> guard(mu);
+					if (l) {
+						l->Stop();
+					}
+				}
+				if (t.joinable()) {
+					t.join();
+				}
+			}
+		} guard {listener_lock, listener, peer_die_before_join};
+
+		Run(coord, "CALL duckskein_add_worker('test', '" + ep + "')");
+		const auto err = cluster.FailDistributed("SELECT k, count(*) FROM " + files + " GROUP BY k");
+		REQUIRE_THAT(err, Catch::Matchers::Contains("WORKER_LOST"));
+		REQUIRE_THAT(err, Catch::Matchers::Contains(ep));
+		REQUIRE_FALSE(StringUtil::Contains(err, "WORKER_UNAVAILABLE"));
+		// Healthy peer Workers (positions 0 and 1) must remain available!
+		REQUIRE(GetText(coord, "SELECT count(*) FROM duckskein_workers('test') WHERE available AND endpoint <> '" + ep +
+		                           "'") == "2");
+	}
+
+	SECTION("Peer dying mid-JOIN_QUERY on reused pooled socket preserves WORKER_LOST on retry failure") {
+		auto listener = make_uniq<TcpListener>(Endpoint::Parse("127.0.0.1:0"), TransportSettings());
+		const string ep = listener->BoundEndpoint().ToString();
+		std::mutex listener_lock;
+		std::promise<void> prewarm_accepted;
+		std::thread peer_die_reused([&]() {
+			// 1st connection: duckskein_add_worker HELLO (older in MRU pool -> taken by Worker 0 for JOIN_QUERY).
+			auto peer_stream = listener->Accept();
+			if (!peer_stream) {
+				return;
+			}
+			Frame f;
+			if (!peer_stream->ReadFrame(Allocator::DefaultAllocator(), f, Link::DEFAULT_TIMEOUT_MS) ||
+			    static_cast<MessageType>(f.type) != MessageType::HELLO) {
+				return;
+			}
+			HelloReply reply;
+			reply.build_id = LocalBuildId();
+			const auto encoded = EncodeMessage(reply);
+			peer_stream->WriteFrame(static_cast<uint16_t>(MessageType::HELLO_REPLY), encoded->GetData(),
+			                        encoded->GetPosition(), Link::DEFAULT_TIMEOUT_MS);
+
+			// 2nd connection: pre-warmed MRU socket -> taken by Coordinator for START_QUERY.
+			auto coord_stream = listener->Accept();
+			prewarm_accepted.set_value();
+			if (!coord_stream) {
+				return;
+			}
+			while (coord_stream->ReadFrame(Allocator::DefaultAllocator(), f, Link::DEFAULT_TIMEOUT_MS)) {
+				const auto t = static_cast<MessageType>(f.type);
+				if (t == MessageType::START_QUERY) {
+					coord_stream->WriteFrame(static_cast<uint16_t>(MessageType::QUERY_READY), nullptr, 0,
+					                         Link::DEFAULT_TIMEOUT_MS);
+					// Wait for JOIN_QUERY on the reused peer socket, then destroy listener and drop peer_stream so
+					// Worker 0's attempt 0 gets WORKER_LOST and attempt 1 gets ECONNREFUSED.
+					Frame jf;
+					if (peer_stream->ReadFrame(Allocator::DefaultAllocator(), jf, Link::DEFAULT_TIMEOUT_MS) &&
+					    static_cast<MessageType>(jf.type) == MessageType::JOIN_QUERY) {
+						{
+							std::lock_guard<std::mutex> guard(listener_lock);
+							listener.reset();
+						}
+						peer_stream.reset();
+					}
+				} else if (t == MessageType::STOP_QUERY) {
+					coord_stream->WriteFrame(static_cast<uint16_t>(MessageType::QUERY_STOPPED), nullptr, 0,
+					                         Link::DEFAULT_TIMEOUT_MS);
+					return;
+				}
+			}
+		});
+		struct JoinGuard {
+			std::mutex &mu;
+			unique_ptr<TcpListener> &l;
+			std::thread &t;
+			~JoinGuard() {
+				{
+					std::lock_guard<std::mutex> guard(mu);
+					if (l) {
+						l->Stop();
+					}
+				}
+				if (t.joinable()) {
+					t.join();
+				}
+			}
+		} guard {listener_lock, listener, peer_die_reused};
+
+		Run(coord, "CALL duckskein_add_worker('test', '" + ep + "')");
+		// Pre-warm an MRU socket (taken by Coordinator) so Worker 0 takes the older HELLO socket for JOIN_QUERY.
+		auto prewarm = TcpStream::Connect(Endpoint::Parse(ep), TransportSettings());
+		prewarm_accepted.get_future().wait();
+		ConnectionPool::Get(*cluster.Instance(0).instance)->Release(ep, TransportSettings(), std::move(prewarm));
+
+		const auto err = cluster.FailDistributed("SELECT k, count(*) FROM " + files + " GROUP BY k");
+		REQUIRE_THAT(err, Catch::Matchers::Contains("WORKER_LOST"));
+		REQUIRE_THAT(err, Catch::Matchers::Contains(ep));
+		REQUIRE_FALSE(StringUtil::Contains(err, "WORKER_UNAVAILABLE"));
+	}
+}

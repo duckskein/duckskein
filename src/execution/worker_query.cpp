@@ -579,6 +579,7 @@ void WorkerQuery::ConnectToWorkers() {
 			shared_ptr<ConnectionPool> pool;
 			shared_ptr<MetricsRegistry> metrics;
 			shared_ptr<const MemoryStream> join_msg;
+			ErrorData retry_lost_error;
 			bool allow_pool = true;
 			for (idx_t attempt = 0; attempt < 2; attempt++) {
 				bool reused = false;
@@ -622,10 +623,22 @@ void WorkerQuery::ConnectToWorkers() {
 				if (attempt == 0 && reused && !received_any && error.HasError() &&
 				    IsDuckSkeinError(error, DuckSkeinErrorClass::WORKER_LOST) && !IsStopping() &&
 				    exchanges.GetLink(worker).ResetIfUnused() && !IsStopping()) {
+					retry_lost_error = error;
 					allow_pool = false;
 					continue;
 				}
 				if (error.HasError()) {
+					if (retry_lost_error.HasError() &&
+					    IsDuckSkeinError(error, DuckSkeinErrorClass::WORKER_UNAVAILABLE)) {
+						error = retry_lost_error;
+					} else if (IsDuckSkeinError(error, DuckSkeinErrorClass::WORKER_UNAVAILABLE)) {
+						// ConnectToWorkers runs strictly after RUN_QUERY (every peer already admitted START_QUERY and
+						// replied QUERY_READY), so a peer refusing JOIN_QUERY died mid-query: report WORKER_LOST so
+						// the Coordinator neither misclassifies the loss nor blacklists this healthy reporting Worker.
+						error = MakeDuckSkeinError(DuckSkeinErrorClass::WORKER_LOST, "",
+						                           "the connection to " + message.workers[worker] +
+						                               " failed while joining the query");
+					}
 					const bool query_stopping = IsStopping();
 					ReportError(error);
 					if (!query_stopping && pool) {
