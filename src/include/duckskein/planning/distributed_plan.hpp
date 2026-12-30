@@ -126,6 +126,8 @@ struct DistributedPlan {
 	vector<RuntimeFilter> filters;
 	vector<EmptyShortCircuitRule> short_circuit_rules;
 	vector<AdaptiveJoinPair> adaptive_join_pairs;
+	// Non-empty when at least one exchange is spooled; snapshotted at plan time to avoid TOCTOU setting races.
+	string spool_uri;
 	// Distributed COPY targets prepared before Workers start and tracked for FILE_CREATED validation and cleanup.
 	vector<CopyTarget> copy_targets;
 	// Coordinator-only deferred COPY stages (e.g., CTAS writers that create the table and resolve output paths and

@@ -87,6 +87,7 @@ TEST_CASE("Distributed materialized CTEs stay on Workers (DSK-OPT-028, DSK-EXCHA
 
 	SECTION("With spooled exchanges") {
 		const auto spool = fixture.directory.Path("spool");
+		Run(connection, "SET duckskein_exchange_mode = 'object_store'");
 		Run(connection, "SET duckskein_exchange_spool_uri = '" + spool + "'");
 		fixture.CompareAll({
 		    self_join,

@@ -262,6 +262,7 @@ class RelativePaths(unittest.TestCase):
         self.assertEqual(self.cluster.execute(sql, "on"), self.cluster.execute(sql, "off"))
 
     def test_relative_spool_uri_uses_coordinator_cwd(self):
+        self.cluster.coordinator.execute("SET duckskein_exchange_mode = 'object_store';")
         self.cluster.coordinator.execute("SET duckskein_exchange_spool_uri = 'rel_spool';")
         try:
             sql = "SELECT k % 17 AS g, sum(k) FROM 'rel/*.parquet' GROUP BY g ORDER BY g;"
@@ -270,6 +271,7 @@ class RelativePaths(unittest.TestCase):
             self.assertFalse((self.dirs["worker"] / "rel_spool").exists())
         finally:
             self.cluster.coordinator.execute("RESET duckskein_exchange_spool_uri;")
+            self.cluster.coordinator.execute("RESET duckskein_exchange_mode;")
 
 
 if __name__ == "__main__":

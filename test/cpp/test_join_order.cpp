@@ -30,6 +30,7 @@ TEST_CASE("Joins of several relations give the results of a local run (DSK-OPT-0
 	SECTION("rows go through the network") {
 	}
 	SECTION("rows go through files") {
+		Run(connection, "SET duckskein_exchange_mode = 'object_store'");
 		Run(connection, "SET duckskein_exchange_spool_uri = '" + fixture.directory.Path("spool") + "'");
 	}
 	SECTION("little credit") {

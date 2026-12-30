@@ -138,6 +138,9 @@ InsertionOrderPreservingMap<string> DescribeExchangeSource(TableFunctionToString
 	if (source.plan && !source.plan->IsRunByCoordinator(source.exchange)) {
 		result["Workers"] = to_string(source.plan->exchanges[source.exchange].producers.size());
 	}
+	if (source.spooled) {
+		result["Transport"] = "spooled";
+	}
 	return result;
 }
 

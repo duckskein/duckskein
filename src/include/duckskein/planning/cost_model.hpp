@@ -14,7 +14,7 @@ struct DistributedCostConfig {
 	double max_broadcast_bytes = 256.0 * 1024.0 * 1024.0;
 	// Adaptive LZ4 compression enabled (matches duckskein_exchange_compression = 'auto').
 	bool compression_enabled = true;
-	// True when exchanges spool through shared storage (duckskein_exchange_spool_uri is set).
+	// True when the active exchange mode and cluster size favor shared-storage spooling.
 	bool spooled = false;
 };
 
@@ -29,6 +29,9 @@ public:
 	static constexpr double SPOOL_NET_MULTIPLIER = 1.6;
 	static constexpr double LOCAL_MEM_COST_PER_BYTE = 0.01;
 	static constexpr double STAGE_STARTUP_COST = 64.0;
+	// Thresholds for duckskein_exchange_mode = 'auto' when duckskein_exchange_spool_uri is set.
+	static constexpr idx_t AUTO_SPOOL_MIN_BYTES = 64ULL << 20;
+	static constexpr idx_t AUTO_SPOOL_MIN_FANOUT = 64;
 
 	static DistributedCostModel FromContext(ClientContext &context, idx_t worker_count);
 

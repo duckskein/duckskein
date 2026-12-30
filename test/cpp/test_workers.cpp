@@ -750,6 +750,7 @@ TEST_CASE("Queries return all memory (DSK-EXCHANGE-004)", "[workers]") {
 	WorkerFixture fixture;
 	const string spool = GENERATE("", "spool");
 	if (!spool.empty()) {
+		Run(fixture.cluster.Coordinator(), "SET duckskein_exchange_mode = 'object_store'");
 		Run(fixture.cluster.Coordinator(),
 		    "SET duckskein_exchange_spool_uri = '" + fixture.directory.Path(spool) + "'");
 	}

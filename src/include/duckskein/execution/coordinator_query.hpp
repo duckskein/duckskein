@@ -224,6 +224,8 @@ private:
 	// Whether nothing has to be awaited from the Worker any more: it has stopped the query, or is gone, or has never
 	// been asked
 	vector<bool> stopped_workers;
+	// Whether the Worker's receiver thread has finished RunWorkerLink (including clean SESSION_END teardown).
+	vector<bool> link_exited;
 	vector<StageStatistics> statistics;
 	vector<FilterState> filters;
 	unordered_map<uint32_t, RangeState> range_states;

@@ -39,7 +39,7 @@ FAILED = "FAILED"
 # Every data set uses some of these.
 SETTINGS = (
     "duckskein_exchange_credit_bytes = 1048576",
-    "duckskein_exchange_spool_uri = '{directory}/spool'",
+    "duckskein_exchange_mode = 'object_store'; SET duckskein_exchange_spool_uri = '{directory}/spool'",
     "preserve_insertion_order = false",
     "default_null_order = 'nulls_first'",
     "default_order = 'desc'",

@@ -130,18 +130,3 @@ Test quality rules:
 5. **No test weakening**: never relax assertions, shrink test inputs, or skip failing tests without documented root-cause justification in the commit message.
 6. **sqllogictest hygiene**: do not add `PRAGMA enable_verification` to new `.test` files; use `.test_slow` for slow tests.
 7. **DSK traceability**: reference the relevant `DSK-<FAMILY>-<nnn>` test IDs from Design Doc 15 in test descriptions and PR bodies.
-
-## 6. Project-Local Git & GitHub Isolation
-
-This repository uses an isolated GitHub identity (`https://github.com/yuanyuanli615-ctrl`) stored strictly inside `.git/` — **never modify global `~/.gitconfig`, `~/.ssh/`, or `~/.config/gh/`**:
-
-- Local git identity: `user.name = yuanyuanli615-ctrl`, `user.email = yuanyuanli615-ctrl@users.noreply.github.com`
-- Local SSH key & host verification: `.git/ssh/id_ed25519` and `.git/ssh/known_hosts` wired via local `core.sshCommand` (`-F /dev/null -o IdentitiesOnly=yes`)
-- Local `gh` CLI config directory: always export `GH_CONFIG_DIR="$(git rev-parse --git-common-dir)/gh"` before invoking `gh` (works both in the main checkout and in scratch worktrees).
-
-## 7. Git & PR Conventions
-
-- **Commit messages**: English only, imperative subject line (<= 72 chars), concise body explaining problem/goal, root cause/design, and tests (including `DSK-*` IDs). Never push, amend published commits, or use `git add -A` indiscriminately.
-- **PR title**: `<type>(<scope>): <effect>` (e.g., `feat(core-seam): add a native physical plan codec`, `fix(codec): encode JoinFilterPushdownFilter scan cardinality`).
-- **PR body**: concise user/architectural effects, design/root-cause approach, `DSK-*` test IDs satisfied, design-doc sections updated (if any), and benchmark numbers for performance-sensitive changes. Leave out ephemeral commit hashes or raw file counts.
-- **Pre-merge review**: Run `/skill:review-pr --level=3` before approving any PR (and `/skill:fix-pr` for iterative test-first development).

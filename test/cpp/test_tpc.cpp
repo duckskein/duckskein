@@ -75,6 +75,7 @@ TEST_CASE("Distributed TPC-H gives the results of a local run (DSK-DIFF-004)", "
 		}
 	}
 	SECTION("rows go through files") {
+		Run(cluster.Coordinator(), "SET duckskein_exchange_mode = 'object_store'");
 		Run(cluster.Coordinator(), "SET duckskein_exchange_spool_uri = '" + directory.Path("spool") + "'");
 	}
 	SECTION("little credit") {
@@ -91,6 +92,7 @@ TEST_CASE("Distributed TPC-DS gives the results of a local run (DSK-DIFF-004)", 
 	CompareQueries(cluster, "SELECT query_nr, query FROM tpcds_queries() ORDER BY query_nr", /*ordered=*/true);
 
 	// Some queries with many stages, unions, grouping sets and windows
+	Run(cluster.Coordinator(), "SET duckskein_exchange_mode = 'object_store'");
 	Run(cluster.Coordinator(), "SET duckskein_exchange_spool_uri = '" + directory.Path("spool") + "'");
 	CompareQueries(cluster,
 	               "SELECT query_nr, query FROM tpcds_queries() "

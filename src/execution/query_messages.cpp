@@ -33,11 +33,13 @@ string LocalBuildId() {
 
 void StopQueryMessage::Serialize(Serializer &serializer) const {
 	serializer.WriteProperty(100, "discard_files", discard_files);
+	serializer.WriteProperty(101, "end_session", end_session);
 }
 
 StopQueryMessage StopQueryMessage::Deserialize(Deserializer &deserializer) {
 	StopQueryMessage result;
 	deserializer.ReadProperty(100, "discard_files", result.discard_files);
+	deserializer.ReadPropertyWithDefault(101, "end_session", result.end_session);
 	return result;
 }
 

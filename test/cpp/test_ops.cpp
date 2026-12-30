@@ -314,13 +314,33 @@ TEST_CASE("duckskein_metrics exposes live counters and gauges (DSK-IFACE-015)", 
 
 	const auto initial = ReadMetrics(coordinator);
 	const vector<string> expected_counters = {
-	    "adaptive_agg_bypasses",      "aqe_broadcast_switches",      "aqe_skew_joins",
-	    "aqe_stages_short_circuited", "coordinator_local_fallbacks", "coordinator_queries_cancelled",
-	    "coordinator_queries_failed", "coordinator_queries_started", "coordinator_queries_succeeded",
-	    "dpp_files_pruned",           "exchange_bytes_received",     "exchange_bytes_sent",
-	    "exchange_rows_received",     "exchange_rows_sent",          "runtime_filter_bytes_sent",
-	    "runtime_filters_built",      "worker_queries_admitted",     "worker_queries_rejected",
-	    "worker_stages_completed",    "worker_stages_failed",        "worker_stages_started",
+	    "adaptive_agg_bypasses",
+	    "aqe_broadcast_switches",
+	    "aqe_skew_joins",
+	    "aqe_stages_short_circuited",
+	    "coordinator_local_fallback_no_workers",
+	    "coordinator_local_fallback_single_worker",
+	    "coordinator_local_fallback_unsupported",
+	    "coordinator_local_fallbacks",
+	    "coordinator_queries_cancelled",
+	    "coordinator_queries_failed",
+	    "coordinator_queries_started",
+	    "coordinator_queries_succeeded",
+	    "dpp_files_pruned",
+	    "exchange_auto_spooled",
+	    "exchange_bytes_received",
+	    "exchange_bytes_sent",
+	    "exchange_rows_received",
+	    "exchange_rows_sent",
+	    "runtime_filter_bytes_sent",
+	    "runtime_filters_built",
+	    "transport_connections_opened",
+	    "transport_connections_reused",
+	    "worker_queries_admitted",
+	    "worker_queries_rejected",
+	    "worker_stages_completed",
+	    "worker_stages_failed",
+	    "worker_stages_started",
 	};
 	const vector<string> expected_gauges = {
 	    "buffer_memory_limit_bytes",  "buffer_memory_used_bytes", "clusters_configured",
@@ -364,11 +384,13 @@ TEST_CASE("duckskein_metrics exposes live counters and gauges (DSK-IFACE-015)", 
 	REQUIRE(w1_after.at("worker_queries_active").value == 0);
 
 	// 2. Spooled exchange also tracks exchange rows and bytes sent/received.
+	Run(coordinator, "SET duckskein_exchange_mode = 'object_store'");
 	Run(coordinator, "SET duckskein_exchange_spool_uri = '" + fixture.directory.Path("spool") + "'");
 	const auto before_spool = ReadMetrics(coordinator);
 	const auto w1_before_spool = ReadMetrics(worker1);
 	fixture.cluster.Compare("SELECT k, count(*) FROM fact GROUP BY k");
 	Run(coordinator, "RESET duckskein_exchange_spool_uri");
+	Run(coordinator, "RESET duckskein_exchange_mode");
 	const auto after_spool = ReadMetrics(coordinator);
 	const auto w1_after_spool = ReadMetrics(worker1);
 	REQUIRE(after_spool.at("exchange_rows_received").value > before_spool.at("exchange_rows_received").value);
@@ -4223,6 +4245,7 @@ TEST_CASE("Worker admission pre-checks, streaming write lifecycle, exchange acco
 		auto &coord = fixture.cluster.Coordinator();
 		Run(coord, "CREATE SECRET s3_spool (TYPE s3, SCOPE 's3://remote-spool/', KEY_ID 'k1', SECRET 's1')");
 		Run(coord, "SET duckskein_execution = 'force'");
+		Run(coord, "SET duckskein_exchange_mode = 'object_store'");
 		Run(coord, "SET duckskein_exchange_spool_uri = 's3://remote-spool/run'");
 		// Warm up availability cache so Worker 1 is selected for the upcoming distributed query.
 		REQUIRE(GetText(coord, "SELECT count(*) FROM fact") == "30000");
