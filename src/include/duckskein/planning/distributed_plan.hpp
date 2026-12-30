@@ -111,6 +111,8 @@ struct DistributedPlan {
 	vector<RuntimeFilter> filters;
 	vector<EmptyShortCircuitRule> short_circuit_rules;
 	vector<AdaptiveJoinPair> adaptive_join_pairs;
+	// Non-empty when at least one exchange is spooled; snapshotted at plan time to avoid TOCTOU setting races.
+	string spool_uri;
 	// Non-empty when the statement is a distributed COPY whose target directory must be prepared before Workers start.
 	string copy_directory;
 	CopyOverwriteMode copy_overwrite_mode = CopyOverwriteMode::COPY_ERROR_ON_CONFLICT;

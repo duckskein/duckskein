@@ -56,6 +56,7 @@ set(EXTENSION_SOURCES
     src/execution/worker_query.cpp
     src/execution/worker_server.cpp
     src/interface/sql_functions.cpp
+    src/network/connection_pool.cpp
     src/network/endpoint.cpp
     src/network/link.cpp
     src/network/tcp_transport.cpp

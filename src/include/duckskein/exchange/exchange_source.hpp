@@ -19,6 +19,8 @@ struct ExchangeSourceData : public TableFunctionData {
 	ExchangeKind kind = ExchangeKind::GATHER;
 	bool ordered = false;
 	bool fixed_order = false;
+	// True when this exchange spools via shared storage; used for EXPLAIN display.
+	bool spooled = false;
 	vector<LogicalType> types;
 	// The query that produces the rows. Only set in the part of a plan that the Coordinator runs.
 	shared_ptr<const DistributedPlan> plan;

@@ -239,6 +239,7 @@ TEST_CASE(
 		REQUIRE(CountOccurrences(plan, "Kind: MATERIALIZED") >= 1);
 	}
 	SECTION("spooled shared storage") {
+		Run(conn, "SET duckskein_exchange_mode = 'object_store'");
 		Run(conn, "SET duckskein_exchange_spool_uri = '" + tables.Directory().Path("spool_rep_cte") + "'");
 		cluster.Compare(query);
 	}

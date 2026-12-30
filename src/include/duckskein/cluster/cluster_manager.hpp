@@ -5,11 +5,17 @@
 #include "duckdb/storage/object_cache.hpp"
 #include "duckskein/execution/worker_server.hpp"
 
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <mutex>
+#include <thread>
 
 namespace duckdb {
 namespace duckskein {
+
+class ConnectionPool;
+class MetricsRegistry;
 
 struct Cluster {
 	string name;
@@ -34,6 +40,7 @@ public:
 	static constexpr const char *DEFAULT_ENDPOINT = "127.0.0.1:7400";
 
 	explicit ClusterManager(DatabaseInstance &db);
+	~ClusterManager() override;
 
 	static shared_ptr<ClusterManager> Get(DatabaseInstance &db);
 
@@ -76,6 +83,12 @@ public:
 	vector<string> FindAvailableWorkers(const Cluster &cluster);
 	// Marks a Worker unavailable right away when a query loses contact with it, avoiding stale cached availability.
 	void MarkUnavailable(const string &endpoint);
+	// Adjusts the background heartbeat interval and wakes the heartbeat thread (useful for tests).
+	void SetHeartbeatInterval(std::chrono::milliseconds interval);
+	// Number of completed background heartbeat cycles.
+	idx_t HeartbeatTicks() const;
+	// Blocks until at least `target_ticks` background heartbeat cycles have completed or `timeout` elapses.
+	bool WaitForHeartbeatTick(idx_t target_ticks, std::chrono::milliseconds timeout);
 
 	static string ObjectType() {
 		return "duckskein_cluster_manager";
@@ -92,9 +105,14 @@ private:
 	struct Reply {
 		bool available = false;
 		std::chrono::steady_clock::time_point time;
+		uint64_t seq = 0;
 	};
 
 	Cluster &FindCluster(const string &name);
+	// Starts the background heartbeat thread lazily once clusters exist. Caller must NOT hold `lock`.
+	void EnsureHeartbeatStarted();
+	void StopHeartbeat();
+	void HeartbeatLoop();
 
 	DatabaseInstance &db;
 
@@ -103,6 +121,23 @@ private:
 	case_insensitive_tree_t<Cluster> clusters;
 	// By endpoint
 	unordered_map<string, Reply> replies;
+	// Monotonic counter incremented on every write to `replies` so stale in-flight probes cannot clobber fresher
+	// updates even within the same monotonic clock tick.
+	uint64_t reply_seq = 0;
+	// Incremented on explicit availability resets (RestoreClusters, StartWorker, StopWorker) so stale in-flight
+	// probes cannot re-insert outdated results.
+	uint64_t replies_epoch = 0;
+
+	// Background heartbeat state: pool and metrics are cached on a foreground thread before spawning so
+	// HeartbeatLoop never touches db.GetObjectCache() during DatabaseInstance teardown.
+	shared_ptr<ConnectionPool> heartbeat_pool;
+	shared_ptr<MetricsRegistry> heartbeat_metrics;
+	std::condition_variable heartbeat_cv;
+	std::chrono::milliseconds heartbeat_interval {std::chrono::seconds(2)};
+	idx_t heartbeat_ticks = 0;
+	bool heartbeat_stopping = false;
+	std::atomic<bool> heartbeat_stop_flag {false};
+	std::thread heartbeat_thread;
 };
 
 } // namespace duckskein

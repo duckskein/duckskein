@@ -39,8 +39,23 @@ public:
 	void AddDppFilesPruned(uint64_t files) {
 		dpp_files_pruned.fetch_add(files, std::memory_order_relaxed);
 	}
-	void RecordCoordinatorLocalFallback() {
-		coordinator_local_fallbacks.fetch_add(1, std::memory_order_relaxed);
+	void RecordCoordinatorLocalFallbackNoWorkers() {
+		coordinator_local_fallback_no_workers.fetch_add(1, std::memory_order_relaxed);
+	}
+	void RecordCoordinatorLocalFallbackSingleWorker() {
+		coordinator_local_fallback_single_worker.fetch_add(1, std::memory_order_relaxed);
+	}
+	void RecordCoordinatorLocalFallbackUnsupported() {
+		coordinator_local_fallback_unsupported.fetch_add(1, std::memory_order_relaxed);
+	}
+	void RecordExchangeAutoSpooled() {
+		exchange_auto_spooled.fetch_add(1, std::memory_order_relaxed);
+	}
+	void RecordTransportConnectionOpened() {
+		transport_connections_opened.fetch_add(1, std::memory_order_relaxed);
+	}
+	void RecordTransportConnectionReused() {
+		transport_connections_reused.fetch_add(1, std::memory_order_relaxed);
 	}
 	void RecordCoordinatorQueryStarted() {
 		coordinator_queries_started.fetch_add(1, std::memory_order_relaxed);
@@ -107,18 +122,23 @@ private:
 	std::atomic<uint64_t> aqe_broadcast_switches {0};
 	std::atomic<uint64_t> aqe_skew_joins {0};
 	std::atomic<uint64_t> aqe_stages_short_circuited {0};
-	std::atomic<uint64_t> coordinator_local_fallbacks {0};
+	std::atomic<uint64_t> coordinator_local_fallback_no_workers {0};
+	std::atomic<uint64_t> coordinator_local_fallback_single_worker {0};
+	std::atomic<uint64_t> coordinator_local_fallback_unsupported {0};
 	std::atomic<uint64_t> coordinator_queries_cancelled {0};
 	std::atomic<uint64_t> coordinator_queries_failed {0};
 	std::atomic<uint64_t> coordinator_queries_started {0};
 	std::atomic<uint64_t> coordinator_queries_succeeded {0};
 	std::atomic<uint64_t> dpp_files_pruned {0};
+	std::atomic<uint64_t> exchange_auto_spooled {0};
 	std::atomic<uint64_t> exchange_bytes_received {0};
 	std::atomic<uint64_t> exchange_bytes_sent {0};
 	std::atomic<uint64_t> exchange_rows_received {0};
 	std::atomic<uint64_t> exchange_rows_sent {0};
 	std::atomic<uint64_t> runtime_filter_bytes_sent {0};
 	std::atomic<uint64_t> runtime_filters_built {0};
+	std::atomic<uint64_t> transport_connections_opened {0};
+	std::atomic<uint64_t> transport_connections_reused {0};
 	std::atomic<uint64_t> worker_queries_admitted {0};
 	std::atomic<uint64_t> worker_queries_rejected {0};
 	std::atomic<uint64_t> worker_stages_completed {0};

@@ -1577,17 +1577,20 @@ TEST_CASE("Distributed queries with exchange compression match local and cut TCP
 
 	for (const string &mode : {"auto", "none"}) {
 		Run(coord, "SET duckskein_exchange_compression = '" + mode + "'");
+		Run(coord, "RESET duckskein_exchange_mode");
 		Run(coord, "RESET duckskein_exchange_spool_uri");
 		for (const auto &sql : queries) {
 			INFO("mode=" << mode << " tcp sql=" << sql);
 			cluster.Compare(sql);
 		}
+		Run(coord, "SET duckskein_exchange_mode = 'object_store'");
 		Run(coord, "SET duckskein_exchange_spool_uri = '" + dir.Path("spool_" + mode) + "'");
 		for (const auto &sql : queries) {
 			INFO("mode=" << mode << " spool sql=" << sql);
 			cluster.Compare(sql);
 		}
 	}
+	Run(coord, "RESET duckskein_exchange_mode");
 	Run(coord, "RESET duckskein_exchange_spool_uri");
 
 	// Parse total bytes sent across stages from EXPLAIN ANALYZE and assert >= 3x reduction with 'auto' vs 'none'.

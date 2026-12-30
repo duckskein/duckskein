@@ -726,6 +726,7 @@ TEST_CASE("Workers write the rows of any query (DSK-WRITE-009, DSK-WRITE-016)", 
 	CopyFixture fixture;
 	auto &connection = fixture.cluster.Coordinator();
 	if (GENERATE(false, true)) {
+		Run(connection, "SET duckskein_exchange_mode = 'object_store'");
 		Run(connection, "SET duckskein_exchange_spool_uri = '" + fixture.directory.Path("spool") + "'");
 	}
 	const string query =
@@ -1836,6 +1837,8 @@ TEST_CASE("A Worker preserves committed COPY files and cleans up incomplete ones
 			}
 			if (mtype == MessageType::QUERY_STOPPED) {
 				stopped_count++;
+			} else if (mtype == MessageType::SESSION_END && stopped_count > 0) {
+				continue;
 			} else if (mtype == MessageType::QUERY_FAILED) {
 				failed_count++;
 			} else {

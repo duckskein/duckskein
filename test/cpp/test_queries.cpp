@@ -278,6 +278,7 @@ TEST_CASE("Workers join files with the tables of the Coordinator (DSK-OPT-025)",
 	    /*ordered=*/true);
 
 	SECTION("With spooled exchanges") {
+		Run(connection, "SET duckskein_exchange_mode = 'object_store'");
 		Run(connection, "SET duckskein_exchange_spool_uri = '" + fixture.directory.Path("spool") + "'");
 		fixture.CompareAll(queries);
 		// Several threads of a Worker read a file, and their LIMIT needs to know the order of its rows.
@@ -1077,6 +1078,7 @@ TEST_CASE("The files of an exchange are gone when the query ends (DSK-EXCHANGE-0
 	QueryFixture fixture;
 	auto &connection = fixture.cluster.Coordinator();
 	const auto spool = fixture.directory.Path("spool");
+	Run(connection, "SET duckskein_exchange_mode = 'object_store'");
 	Run(connection, "SET duckskein_exchange_spool_uri = '" + spool + "'");
 	const string query = "SELECT f.i, max(g.i) FROM fact f JOIN fact g ON f.s = g.s GROUP BY f.i";
 	SECTION("after its last row") {
@@ -1106,8 +1108,10 @@ TEST_CASE("A query fails if it cannot write the files of an exchange (DSK-EXCHAN
 	QueryFixture fixture;
 	auto &connection = fixture.cluster.Coordinator();
 	const string query = "SELECT s, sum(i) FROM fact GROUP BY s";
+	Run(connection, "SET duckskein_exchange_mode = 'object_store'");
 	Run(connection, "SET duckskein_exchange_spool_uri = '" + fixture.directory.Path("dim_0.parquet") + "'");
 	REQUIRE_THAT(fixture.cluster.FailDistributed(query), Contains("dim_0.parquet"));
+	Run(connection, "RESET duckskein_exchange_mode");
 	Run(connection, "SET duckskein_exchange_spool_uri = ''");
 	fixture.CompareAll({query});
 }

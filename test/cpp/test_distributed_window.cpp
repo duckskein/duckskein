@@ -80,6 +80,7 @@ TEST_CASE("Distributed Class A whole-table aggregate windows (DSK-OPT-030)", "[w
 		fixture.cluster.Compare("SELECT i, sum(i) OVER (), ntile(4) OVER () FROM fact", /*ordered=*/true);
 		// Also verify ordered scalar BROADCAST works with spooled exchanges.
 		const auto spool = fixture.directory.Path("class_a_spool");
+		Run(connection, "SET duckskein_exchange_mode = 'object_store'");
 		Run(connection, "SET duckskein_exchange_spool_uri = '" + spool + "'");
 		fixture.cluster.Compare(lim_sql, /*ordered=*/true);
 		REQUIRE(std::filesystem::is_empty(spool));
@@ -304,6 +305,7 @@ TEST_CASE("Distributed Class B unpartitioned prefix, ranking, and running-aggreg
 
 	SECTION("With spooled exchanges") {
 		const auto spool = fixture.directory.Path("spool");
+		Run(connection, "SET duckskein_exchange_mode = 'object_store'");
 		Run(connection, "SET duckskein_exchange_spool_uri = '" + spool + "'");
 		fixture.CompareAll({
 		    "SELECT i, row_number() OVER (ORDER BY a, i), dense_rank() OVER (ORDER BY a, i), "
@@ -542,6 +544,7 @@ TEST_CASE("Distributed Class C sliding and neighbor unpartitioned windows (DSK-O
 
 	SECTION("With spooled exchanges") {
 		const auto spool = fixture.directory.Path("spool");
+		Run(connection, "SET duckskein_exchange_mode = 'object_store'");
 		Run(connection, "SET duckskein_exchange_spool_uri = '" + spool + "'");
 		fixture.CompareAll({lag_lead, range_win});
 		REQUIRE(std::filesystem::is_empty(spool));

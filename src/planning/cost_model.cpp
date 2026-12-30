@@ -23,7 +23,9 @@ DistributedCostModel DistributedCostModel::FromContext(ClientContext &context, i
 	cfg.worker_count = worker_count;
 	cfg.max_broadcast_bytes = duckskein::MaxBroadcastBytes(context);
 	cfg.compression_enabled = settings.exchange_compression;
-	cfg.spooled = !settings.exchange_spool_uri.empty();
+	cfg.spooled = (settings.exchange_mode == ExchangeMode::OBJECT_STORE) ||
+	              (settings.exchange_mode == ExchangeMode::AUTO && !settings.exchange_spool_uri.empty() &&
+	               (worker_count >= AUTO_SPOOL_MIN_FANOUT || worker_count * worker_count >= AUTO_SPOOL_MIN_FANOUT));
 	return DistributedCostModel(cfg);
 }
 

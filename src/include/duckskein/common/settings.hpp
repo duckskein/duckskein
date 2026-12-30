@@ -22,6 +22,16 @@ enum class ExecutionMode : uint8_t {
 	FORCE = 2
 };
 
+enum class ExchangeMode : uint8_t {
+	// Always stream rows directly between Workers over TCP/mTLS.
+	DIRECT = 0,
+	// Always exchange Worker-to-Worker rows via files under duckskein_exchange_spool_uri.
+	OBJECT_STORE = 1,
+	// Stream directly for small/low-fanout exchanges; spool large or high-fanout exchanges when
+	// duckskein_exchange_spool_uri is configured.
+	AUTO = 2
+};
+
 // The settings of a session.
 struct QuerySettings {
 	ExecutionMode execution = ExecutionMode::ON;
@@ -29,7 +39,9 @@ struct QuerySettings {
 	string cluster;
 	// How many bytes of an exchange may be on their way to a consumer
 	idx_t exchange_credit_bytes = 0;
-	// A directory on storage that all nodes share. If it is set, Workers exchange rows through files there.
+	// Transport policy for Worker-to-Worker exchanges.
+	ExchangeMode exchange_mode = ExchangeMode::AUTO;
+	// A directory on storage that all nodes share. Used when exchange_mode selects object-store spooling.
 	string exchange_spool_uri;
 	// Whether rows exchanged between nodes use vector-encoding-preserving adaptive LZ4 compression.
 	bool exchange_compression = true;

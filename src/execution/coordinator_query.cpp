@@ -37,6 +37,7 @@
 #include "duckskein/execution/coordinator_stage.hpp"
 #include "duckskein/execution/distributed_copy.hpp"
 #include "duckskein/execution/worker_connection.hpp"
+#include "duckskein/network/connection_pool.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -180,7 +181,11 @@ string CreateSpoolDirectory(ClientContext &context, FileSystem &fs, const Distri
 	if (!spooled) {
 		return string();
 	}
-	auto uri = QuerySettings::Read(context).exchange_spool_uri;
+	auto uri = plan.spool_uri;
+	if (uri.empty()) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "MISSING_SPOOL_URI",
+		                    "spooled exchanges require duckskein_exchange_spool_uri to be set");
+	}
 	if (!FileSystem::IsRemoteFile(uri) && Path::FromString(uri).IsLocal()) {
 		LocalFileSystem local_fs;
 		uri = local_fs.MakePathAbsolute(uri, ClientData::Get(context).file_opener);
@@ -1169,7 +1174,7 @@ CoordinatorQuery::CoordinatorQuery(ClientContext &context, shared_ptr<const Dist
       spool_session(MaybeCreateSpoolSession(*context.db, settings, spool_directory, serialized_secrets)),
       running_queries(RunningQueries::Get(*context.db)), db(*context.db),
       ready_worker_flags(plan->workers.size(), false), stopped_workers(plan->workers.size(), true),
-      statistics(plan->stages.size()), filters(plan->filters.size()),
+      link_exited(plan->workers.size(), true), statistics(plan->stages.size()), filters(plan->filters.size()),
       adaptive_pair_states(plan->adaptive_join_pairs.size()),
       exchanges(*context.db, plan->Coordinator(), plan->Coordinator() + 1, plan->exchanges, exchange_credit_bytes,
                 spool_directory, spool_session ? optional_ptr<FileSystem>(spool_session->GetFileSystem()) : nullptr,
@@ -1186,6 +1191,7 @@ void CoordinatorQuery::Start(ClientContext &context) {
 		for (idx_t worker = 0; worker < plan->workers.size(); worker++) {
 			threads.emplace_back([this, worker]() { ServeWorker(worker); });
 			stopped_workers[worker] = false;
+			link_exited[worker] = false;
 		}
 	} catch (const std::exception &ex) {
 		ErrorData error(ex);
@@ -1211,12 +1217,14 @@ void CoordinatorQuery::Stop() {
 		pending_closes.clear();
 		StopQueryMessage stop;
 		stop.discard_files = discard_files;
+		stop.end_session = !failed && !discard_files;
 		const auto message = EncodeMessage(stop);
 		for (idx_t worker = 0; worker < plan->workers.size(); worker++) {
 			exchanges.GetLink(worker).Send(MessageType::STOP_QUERY, message);
 		}
 		changed.wait_for(guard, std::chrono::milliseconds(STOP_TIMEOUT_MS), [this]() {
-			return std::find(stopped_workers.begin(), stopped_workers.end(), false) == stopped_workers.end();
+			const auto &done = (failed || discard_files) ? stopped_workers : link_exited;
+			return std::find(done.begin(), done.end(), false) == done.end();
 		});
 		// Whoever has not replied by now is busy, not lost.
 		std::fill(stopped_workers.begin(), stopped_workers.end(), true);
@@ -1313,52 +1321,102 @@ void CoordinatorQuery::RecordEnd(bool interrupted, optional_ptr<ErrorData> error
 
 void CoordinatorQuery::ServeWorker(idx_t worker) {
 	const auto &endpoint = plan->workers[worker];
+	shared_ptr<ConnectionPool> pool;
+	shared_ptr<MetricsRegistry> metrics;
+	shared_ptr<const MemoryStream> start_message;
+	const auto is_stopping_or_failed = [&]() {
+		std::lock_guard<std::mutex> guard(lock);
+		return stopping || failed;
+	};
 	ErrorData error;
 	ErrorData worker_error;
-	try {
-		auto connection =
-		    ConnectToWorker(endpoint, settings, MessageType::START_QUERY, *EncodeMessage(CreateStartMessage(worker)));
-		error = RunWorkerLink(exchanges.GetLink(worker), std::move(connection), endpoint,
-		                      [&](MessageType type, AllocatedData payload) {
-			                      try {
-				                      HandleMessage(worker, type, std::move(payload), worker_error);
-			                      } catch (const std::exception &ex) {
-				                      // The Worker still has to stop, and to report the files that it has written.
-				                      Fail(ErrorData(ex));
-			                      }
-		                      });
-	} catch (const std::exception &ex) {
-		error = ErrorData(ex);
+	ErrorData retry_lost_error;
+	unique_ptr<TcpStream> reusable;
+	bool allow_pool = true;
+	for (idx_t attempt = 0; attempt < 2; attempt++) {
+		bool reused = false;
+		bool received_any = false;
+		reusable.reset();
+		error = ErrorData();
+		worker_error = ErrorData();
+		try {
+			if (!pool) {
+				pool = ConnectionPool::Get(db);
+				metrics = MetricsRegistry::Get(db);
+				start_message = EncodeMessage(CreateStartMessage(worker));
+			}
+			auto connection = ConnectToWorker(endpoint, settings, MessageType::START_QUERY, *start_message,
+			                                  allow_pool ? pool.get() : nullptr, metrics.get(), &reused);
+			error = RunWorkerLink(
+			    exchanges.GetLink(worker), std::move(connection), endpoint,
+			    [&](MessageType type, AllocatedData payload) {
+				    received_any = true;
+				    try {
+					    HandleMessage(worker, type, std::move(payload), worker_error);
+				    } catch (const std::exception &ex) {
+					    // The Worker still has to stop, and to report the files that it has written.
+					    Fail(ErrorData(ex));
+				    }
+			    },
+			    &reusable);
+		} catch (const std::exception &ex) {
+			error = ErrorData(ex);
+		}
+		// A reused keep-alive socket can succeed on local WriteFrame(START_QUERY) into the kernel buffer even if the
+		// Worker just closed the idle connection; retry once on a fresh dial if nothing was received and nothing was
+		// enqueued on the Link yet.
+		if (attempt == 0 && reused && !received_any && error.HasError() && !worker_error.HasError() &&
+		    IsDuckSkeinError(error, DuckSkeinErrorClass::WORKER_LOST) && !is_stopping_or_failed() &&
+		    exchanges.GetLink(worker).ResetIfUnused() && !is_stopping_or_failed()) {
+			retry_lost_error = error;
+			allow_pool = false;
+			continue;
+		}
+		// If the fresh retry fails with WORKER_UNAVAILABLE (e.g. Connection refused because the Worker crashed
+		// mid-prepare after accepting START_QUERY on the reused socket), keep attempt 0's WORKER_LOST diagnostic.
+		if (retry_lost_error.HasError() && IsDuckSkeinError(error, DuckSkeinErrorClass::WORKER_UNAVAILABLE)) {
+			error = retry_lost_error;
+		}
+		break;
 	}
 	// Decide reachability atomically with recording the first failure so genuine Worker losses still mark the Worker
 	// unavailable if Fail() triggers immediate teardown, while teardown-induced resets (stopping == true) or sibling
 	// non-transport failures (e.g. RESOURCE_EXHAUSTED) never blacklist a healthy Worker.
 	bool mark_unavailable = false;
 	bool first_failure = false;
+	bool release_to_pool = false;
 	vector<InterruptState> waiters;
 	{
 		std::lock_guard<std::mutex> guard(lock);
-		if (worker_error.HasError()) {
-			mark_unavailable = IsDuckSkeinError(worker_error, DuckSkeinErrorClass::WORKER_UNAVAILABLE);
-		} else if (IsDuckSkeinError(error, DuckSkeinErrorClass::WORKER_UNAVAILABLE)) {
-			mark_unavailable = !stopped_workers[worker];
-		} else if (IsDuckSkeinError(error, DuckSkeinErrorClass::WORKER_LOST)) {
-			const bool non_transport_failure =
-			    failed && !IsDuckSkeinError(failure_error, DuckSkeinErrorClass::WORKER_LOST) &&
-			    !IsDuckSkeinError(failure_error, DuckSkeinErrorClass::WORKER_UNAVAILABLE);
-			// If a sibling Worker reported WORKER_LOST first and Stop() already set stopping=true, this node's own
-			// connection drop before QUERY_STOPPED / Stop()'s close timeout still confirms the peer Worker is lost.
-			mark_unavailable = (!stopping || failed) && !stopped_workers[worker] && !non_transport_failure;
-		}
-		if (!failed && !stopping) {
-			failed = true;
-			failure_error = error;
-			first_failure = true;
-			waiters.swap(ready_waiters);
-			pending_filters.clear();
-			pending_closes.clear();
+		if (!error.HasError() && reusable) {
+			release_to_pool = stopping && !failed && !discard_files && !worker_error.HasError();
+		} else {
+			if (worker_error.HasError()) {
+				mark_unavailable = IsDuckSkeinError(worker_error, DuckSkeinErrorClass::WORKER_UNAVAILABLE);
+			} else if (IsDuckSkeinError(error, DuckSkeinErrorClass::WORKER_UNAVAILABLE)) {
+				mark_unavailable = !stopped_workers[worker];
+			} else if (IsDuckSkeinError(error, DuckSkeinErrorClass::WORKER_LOST)) {
+				const bool non_transport_failure =
+				    failed && !IsDuckSkeinError(failure_error, DuckSkeinErrorClass::WORKER_LOST) &&
+				    !IsDuckSkeinError(failure_error, DuckSkeinErrorClass::WORKER_UNAVAILABLE);
+				// If a sibling Worker reported WORKER_LOST first and Stop() already set stopping=true, this node's own
+				// connection drop before QUERY_STOPPED / Stop()'s close timeout still confirms the peer Worker is lost.
+				mark_unavailable = (!stopping || failed) && !stopped_workers[worker] && !non_transport_failure;
+			}
+			if (!failed && !stopping) {
+				failed = true;
+				failure_error = error;
+				first_failure = true;
+				waiters.swap(ready_waiters);
+				pending_filters.clear();
+				pending_closes.clear();
+			}
 		}
 		stopped_workers[worker] = true;
+		link_exited[worker] = true;
+	}
+	if (release_to_pool && reusable && pool) {
+		pool->Release(endpoint, settings, std::move(reusable));
 	}
 	if (first_failure) {
 		exchanges.Fail(error);
@@ -1366,6 +1424,9 @@ void CoordinatorQuery::ServeWorker(idx_t worker) {
 	}
 	if (mark_unavailable) {
 		// Only this node's own connection counts. That another Worker has lost this one says nothing about either.
+		if (pool) {
+			pool->Invalidate(endpoint);
+		}
 		ClusterManager::Get(db)->MarkUnavailable(endpoint);
 	}
 	changed.notify_all();
@@ -1454,9 +1515,22 @@ void CoordinatorQuery::HandleMessage(idx_t worker, MessageType type, AllocatedDa
 		worker_error = DecodeMessage<QueryFailedMessage>(payload).error;
 		Fail(worker_error);
 		break;
-	case MessageType::QUERY_STOPPED:
+	case MessageType::QUERY_STOPPED: {
 		SetStopped(worker);
+		bool clean_end = false;
+		{
+			std::lock_guard<std::mutex> guard(lock);
+			clean_end = stopping && !failed && !discard_files && !worker_error.HasError();
+		}
+		if (clean_end) {
+			exchanges.GetLink(worker).EndSession();
+		} else {
+			// Ensure neither side stalls waiting for the other when the Worker refused keep-alive due to a concurrent
+			// error; stopped_workers[worker] is already true so closing will not blacklist the Worker.
+			exchanges.GetLink(worker).Close();
+		}
 		break;
+	}
 	case MessageType::FILE_CREATED: {
 		if (plan->copy_directory.empty()) {
 			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "UNEXPECTED_MESSAGE",

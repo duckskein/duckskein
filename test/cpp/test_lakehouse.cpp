@@ -2418,6 +2418,7 @@ TEST_CASE("Remote OVERWRITE commit, remote ROLLBACK cleanup, and remote spool au
 	}
 
 	SECTION("Remote spooled exchange authenticates with forwarded transaction secrets") {
+		Run(coord, "SET duckskein_exchange_mode = 'object_store'");
 		Run(coord, "SET duckskein_exchange_spool_uri = '" + prefix + "spool'");
 		cluster.Compare("SELECT id % 7 AS g, count(*), sum(v) FROM remote_probe() GROUP BY g ORDER BY g",
 		                /*ordered=*/true);

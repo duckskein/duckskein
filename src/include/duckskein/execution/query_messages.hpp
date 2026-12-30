@@ -106,6 +106,8 @@ struct QueryFailedMessage {
 struct StopQueryMessage {
 	// Whether to delete the files that a COPY has written, because the statement has failed
 	bool discard_files = false;
+	// Whether both sides may complete a clean two-way SESSION_END to return TCP/mTLS streams to keep-alive pooling.
+	bool end_session = false;
 
 	void Serialize(Serializer &serializer) const;
 	static StopQueryMessage Deserialize(Deserializer &deserializer);

@@ -12,7 +12,7 @@
 
 - 🦆 **Still DuckDB.** One physical plan is built on the Coordinator and restored directly on Workers — no SQL rewriting.
 - 🪶 **No extra service.** Any DuckDB process (CLI, C/C++, or Python) can coordinate queries, run as a Worker, or both.
-- 🌊 **Compressed streaming exchange.** Native `DataChunk`s stream directly between Workers with vector-encoding-preserving adaptive LZ4 compression, memory-bounded credit flow control, and optional shared-storage spooling.
+- 🌊 **Compressed streaming exchange.** Native `DataChunk`s stream directly over pooled persistent connections with vector-encoding-preserving adaptive LZ4 compression, memory-bounded credit flow control, and adaptive shared-storage spooling.
 - 🎯 **Less to read.** Join build-side runtime filters prune scans across stages, and Parquet-backed lakehouse snapshots (DuckLake, Iceberg, Delta) run statelessly on Workers.
 - 🔒 **Production ready.** Mutual TLS between nodes, admission control, live SQL metrics, cluster persistence, Docker Compose, and a self-contained Python wheel.
 
@@ -123,14 +123,16 @@ SELECT * FROM duckskein_metrics();
 | `duckskein_clusters()`, `duckskein_workers([name])` | List clusters, or probe Worker availability, `build_id`, `round_trip_ms`, and `active_queries` |
 | `duckskein_save_cluster(path)`, `duckskein_load_cluster(path[, verify_workers])` | Persist and reload cluster definitions as JSON |
 | `duckskein_queries()`, `duckskein_cancel_query(query_id)` | Inspect and cancel running distributed queries |
-| `duckskein_metrics()` | Return live query, admission, and exchange counters and gauges |
+| `duckskein_metrics()` | Return live query, admission, transport, and exchange counters and gauges |
+| `duckskein_last_placement()` | Show how DuckSkein placed the most recent statement (`distributed` or `local`, reason, stages, and exchanges) |
 
 | Setting | Scope | Default | Meaning |
 | --- | --- | --- | --- |
 | `duckskein_execution` | Session | `on` | `on`: distribute whenever Workers can help. `off`: run locally. `force`: fail if a query reading files or tables cannot be distributed |
 | `duckskein_cluster` | Session | | Default cluster name when multiple clusters exist |
 | `duckskein_exchange_credit_bytes` | Session | `64 MiB` | Maximum in-flight bytes per exchange toward one consumer (`1 MiB` to `1 GiB`) |
-| `duckskein_exchange_spool_uri` | Session | | Shared-storage directory for file-spooled exchange instead of direct streaming |
+| `duckskein_exchange_mode` | Session | `auto` | Worker-to-Worker exchange transport: `direct` (TCP streaming), `object_store` (always spool via `duckskein_exchange_spool_uri`), or `auto` (stream directly and auto-spool large or high-fanout shuffles when a spool URI is set) |
+| `duckskein_exchange_spool_uri` | Session | | Shared-storage directory for file-spooled exchanges |
 | `duckskein_exchange_compression` | Session | `auto` | Wire compression for exchanged chunks: `auto` (adaptive LZ4) or `none` |
 | `duckskein_runtime_filter_max_wait_ms` | Session | `1000` | Maximum milliseconds a stage waits for runtime filters before scanning (`0` skips eager waits; max `3600000`) |
 | `duckskein_tls_cert_path`, `duckskein_tls_key_path`, `duckskein_tls_ca_path` | Global | | Mutual TLS certificate, private key, and CA bundle in PEM format |

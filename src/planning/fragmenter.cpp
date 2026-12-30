@@ -756,6 +756,9 @@ PhysicalOperator &Fragmenter::AddCoordinatorStages(PhysicalOperator &root,
 
 void Fragmenter::ShowStages() {
 	for (idx_t stage = 0; stage < sources.size(); stage++) {
+		for (auto &source : sources[stage]) {
+			TryGetExchangeSource(source)->spooled = plan.exchanges[stage].spooled;
+		}
 		if (!sources[stage].empty()) {
 			sources[stage][0].get().children.push_back(stage_roots[stage]);
 		}
