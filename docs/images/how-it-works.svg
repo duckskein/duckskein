@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 420" role="img" aria-labelledby="title desc" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 436" role="img" aria-labelledby="title desc" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
   <title id="title">How DuckSkein runs a query</title>
-  <desc id="desc">1: your process plans the query once. 2: it cuts the plan into stages and sends them to the Workers. 3: each Worker reads a part of the files. 4: the Workers exchange rows. 5: the last rows return to your process.</desc>
+  <desc id="desc">1: your process plans the query once. 2: it cuts the physical plan into stages and ships them to the Workers. 3: each Worker reads its assigned files or row groups from Parquet, CSV, or lakehouse tables, pruned by join runtime filters. 4: Workers stream LZ4-compressed native chunks directly between stages. 5: final rows return to your process.</desc>
   <defs>
     <linearGradient id="sky" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0" stop-color="#164058"/>
@@ -24,51 +24,67 @@
     <marker id="tip" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
       <path d="M0,0L10,5L0,10Z" fill="#5FDCCB"/>
     </marker>
+    <marker id="tip-gold" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
+      <path d="M0,0L10,5L0,10Z" fill="#FFC933"/>
+    </marker>
   </defs>
-  <rect width="1120" height="420" rx="28" fill="url(#sky)"/>
+  <rect width="1120" height="436" rx="28" fill="url(#sky)"/>
 
   <!-- your process: plan and cut -->
-  <rect x="36" y="40" width="264" height="232" rx="16" fill="#1B4A62" fill-opacity=".55" stroke="#3E7089"/>
-  <use href="#duck" transform="translate(76 84) rotate(-8) scale(0.32)"/>
-  <text x="118" y="78" font-size="20" fill="#FFFFFF" font-weight="600" text-anchor="start">Your process</text>
-  <text x="118" y="99" font-size="14" fill="#B9D3DD" font-weight="400" text-anchor="start">the Coordinator</text>
-  <circle cx="66" cy="152" r="14" fill="#FFC933"/><text x="66" y="157.5" font-size="16" fill="#0B1F2E" font-weight="700" text-anchor="middle">1</text>
-  <text x="92" y="149" font-size="16" fill="#FFFFFF" font-weight="400" text-anchor="start">DuckDB plans the</text>
-  <text x="92" y="169" font-size="16" fill="#FFFFFF" font-weight="400" text-anchor="start">query once</text>
-  <circle cx="66" cy="219" r="14" fill="#FFC933"/><text x="66" y="224.5" font-size="16" fill="#0B1F2E" font-weight="700" text-anchor="middle">2</text>
-  <text x="92" y="216" font-size="16" fill="#FFFFFF" font-weight="400" text-anchor="start">DuckSkein cuts the</text>
-  <text x="92" y="236" font-size="16" fill="#FFFFFF" font-weight="400" text-anchor="start">plan into stages</text>
+  <rect x="34" y="40" width="268" height="236" rx="16" fill="#1B4A62" fill-opacity=".55" stroke="#3E7089"/>
+  <use href="#duck" transform="translate(74 84) rotate(-8) scale(0.32)"/>
+  <text x="116" y="78" font-size="20" fill="#FFFFFF" font-weight="600" text-anchor="start">Your process</text>
+  <text x="116" y="99" font-size="14" fill="#B9D3DD" font-weight="400" text-anchor="start">the Coordinator</text>
+  <circle cx="64" cy="154" r="14" fill="#FFC933"/><text x="64" y="159.5" font-size="16" fill="#0B1F2E" font-weight="700" text-anchor="middle">1</text>
+  <text x="90" y="150" font-size="16" fill="#FFFFFF" font-weight="400" text-anchor="start">DuckDB plans the</text>
+  <text x="90" y="170" font-size="16" fill="#FFFFFF" font-weight="400" text-anchor="start">query once</text>
+  <circle cx="64" cy="222" r="14" fill="#FFC933"/><text x="64" y="227.5" font-size="16" fill="#0B1F2E" font-weight="700" text-anchor="middle">2</text>
+  <text x="90" y="218" font-size="16" fill="#FFFFFF" font-weight="400" text-anchor="start">DuckSkein cuts the</text>
+  <text x="90" y="238" font-size="16" fill="#FFFFFF" font-weight="400" text-anchor="start">plan into stages</text>
 
   <!-- the Workers -->
-  <rect x="388" y="24" width="508" height="164" rx="24" fill="none" stroke="#5B8CA3" stroke-width="1.5" stroke-dasharray="6 6"/>
-  <rect x="404" y="40" width="176" height="132" rx="16" fill="#1B4A62" fill-opacity=".55" stroke="#3E7089"/>
-  <use href="#duck" transform="translate(488 98) rotate(-8) scale(0.5)"/>
-  <text x="492" y="152" font-size="18" fill="#FFFFFF" font-weight="600" text-anchor="middle">Worker 1</text>
-  <rect x="704" y="40" width="176" height="132" rx="16" fill="#1B4A62" fill-opacity=".55" stroke="#3E7089"/>
-  <use href="#duck" transform="translate(788 98) rotate(-8) scale(0.5)"/>
-  <text x="792" y="152" font-size="18" fill="#FFFFFF" font-weight="600" text-anchor="middle">Worker 2</text>
+  <rect x="386" y="24" width="514" height="176" rx="24" fill="none" stroke="#5B8CA3" stroke-width="1.5" stroke-dasharray="6 6"/>
+  <rect x="400" y="42" width="158" height="136" rx="16" fill="#1B4A62" fill-opacity=".55" stroke="#3E7089"/>
+  <use href="#duck" transform="translate(475 100) rotate(-8) scale(0.5)"/>
+  <text x="479" y="156" font-size="18" fill="#FFFFFF" font-weight="600" text-anchor="middle">Worker 1</text>
+  <rect x="728" y="42" width="158" height="136" rx="16" fill="#1B4A62" fill-opacity=".55" stroke="#3E7089"/>
+  <use href="#duck" transform="translate(803 100) rotate(-8) scale(0.5)"/>
+  <text x="807" y="156" font-size="18" fill="#FFFFFF" font-weight="600" text-anchor="middle">Worker 2</text>
 
-  <!-- the files -->
-  <rect x="404" y="318" width="476" height="66" rx="16" fill="#1B4A62" fill-opacity=".55" stroke="#3E7089"/>
-  <text x="642" y="346" font-size="18" fill="#FFFFFF" font-weight="600" text-anchor="middle">Parquet and CSV files</text>
-  <text x="642" y="368" font-size="14" fill="#B9D3DD" font-weight="400" text-anchor="middle">on storage that all nodes can read</text>
+  <!-- storage & lakehouse tables -->
+  <rect x="400" y="324" width="486" height="74" rx="16" fill="#1B4A62" fill-opacity=".55" stroke="#3E7089"/>
+  <text x="643" y="354" font-size="18" fill="#FFFFFF" font-weight="600" text-anchor="middle">Parquet, CSV &amp; lakehouse tables</text>
+  <text x="643" y="378" font-size="14" fill="#B9D3DD" font-weight="400" text-anchor="middle">DuckLake, Iceberg, Delta, or shared object/file storage</text>
 
   <!-- the result -->
-  <rect x="964" y="40" width="120" height="132" rx="16" fill="#1B4A62" fill-opacity=".55" stroke="#3E7089"/>
-  <text x="1024" y="102" font-size="20" fill="#FFFFFF" font-weight="600" text-anchor="middle">Result</text>
-  <text x="1024" y="124" font-size="14" fill="#B9D3DD" font-weight="400" text-anchor="middle">in your process</text>
+  <rect x="966" y="42" width="120" height="136" rx="16" fill="#1B4A62" fill-opacity=".55" stroke="#3E7089"/>
+  <text x="1026" y="104" font-size="20" fill="#FFFFFF" font-weight="600" text-anchor="middle">Result</text>
+  <text x="1026" y="126" font-size="14" fill="#B9D3DD" font-weight="400" text-anchor="middle">in your process</text>
 
+  <!-- data & stage arrows -->
   <g fill="none" stroke="#5FDCCB" stroke-width="3.5" stroke-linecap="round">
-    <path d="M304,106H380" marker-end="url(#tip)"/>
-    <path d="M492,314V196" marker-end="url(#tip)"/>
-    <path d="M792,314V196" marker-end="url(#tip)"/>
-    <path d="M590,106H694" marker-end="url(#tip)" marker-start="url(#tip)"/>
-    <path d="M900,106H956" marker-end="url(#tip)"/>
+    <path d="M306,110H378" marker-end="url(#tip)"/>
+    <path d="M479,320V206" marker-end="url(#tip)"/>
+    <path d="M807,320V206" marker-end="url(#tip)"/>
+    <path d="M568,96H718" marker-end="url(#tip)" marker-start="url(#tip)"/>
+    <path d="M904,110H958" marker-end="url(#tip)"/>
   </g>
-  <text x="341" y="92" font-size="15" fill="#B9D3DD" font-weight="400" text-anchor="middle">stages</text>
-  <text x="642" y="92" font-size="15" fill="#B9D3DD" font-weight="400" text-anchor="middle">rows</text>
-  <circle cx="642" cy="134" r="14" fill="#FFC933"/><text x="642" y="139.5" font-size="16" fill="#0B1F2E" font-weight="700" text-anchor="middle">4</text>
-  <circle cx="642" cy="246" r="14" fill="#FFC933"/><text x="642" y="251.5" font-size="16" fill="#0B1F2E" font-weight="700" text-anchor="middle">3</text>
-  <text x="642" y="282" font-size="15" fill="#B9D3DD" font-weight="400" text-anchor="middle">each Worker reads its part</text>
-  <circle cx="930" cy="134" r="14" fill="#FFC933"/><text x="930" y="139.5" font-size="16" fill="#0B1F2E" font-weight="700" text-anchor="middle">5</text>
+
+  <!-- runtime filter pushdown arrow -->
+  <g fill="none" stroke="#FFC933" stroke-width="2.5" stroke-dasharray="5 5" stroke-linecap="round">
+    <path d="M568,156H718" marker-end="url(#tip-gold)" marker-start="url(#tip-gold)"/>
+  </g>
+
+  <!-- labels & step badges -->
+  <text x="342" y="96" font-size="15" fill="#B9D3DD" font-weight="400" text-anchor="middle">stages</text>
+
+  <text x="643" y="76" font-size="13.5" fill="#B9D3DD" font-weight="500" text-anchor="middle">LZ4 streaming rows</text>
+  <circle cx="643" cy="126" r="14" fill="#FFC933"/><text x="643" y="131.5" font-size="16" fill="#0B1F2E" font-weight="700" text-anchor="middle">4</text>
+  <text x="643" y="182" font-size="13" fill="#FFE08A" font-weight="500" text-anchor="middle">runtime filters</text>
+
+  <circle cx="643" cy="248" r="14" fill="#FFC933"/><text x="643" y="253.5" font-size="16" fill="#0B1F2E" font-weight="700" text-anchor="middle">3</text>
+  <text x="643" y="280" font-size="15" fill="#B9D3DD" font-weight="400" text-anchor="middle">each Worker reads its assigned</text>
+  <text x="643" y="300" font-size="15" fill="#B9D3DD" font-weight="400" text-anchor="middle">files or row groups</text>
+
+  <circle cx="933" cy="142" r="14" fill="#FFC933"/><text x="933" y="147.5" font-size="16" fill="#0B1F2E" font-weight="700" text-anchor="middle">5</text>
 </svg>

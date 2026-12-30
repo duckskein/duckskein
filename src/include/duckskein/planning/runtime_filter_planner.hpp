@@ -19,7 +19,8 @@ namespace duckskein {
 // The Coordinator takes no part in filters: it neither collects keys nor filters its own scans.
 vector<RuntimeFilter> PlanRuntimeFilters(const DistributedPlan &plan,
                                          const vector<reference<PhysicalOperator>> &stage_roots,
-                                         PhysicalOperator &coordinator_root, bool allow_eager_only = true);
+                                         PhysicalOperator &coordinator_root, bool allow_eager_only = true,
+                                         const string &default_collation = "");
 
 } // namespace duckskein
 } // namespace duckdb

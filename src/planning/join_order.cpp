@@ -8,6 +8,7 @@
 #include "duckdb/planner/logical_operator_visitor.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_cteref.hpp"
+#include "duckdb/planner/operator/logical_filter.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_join.hpp"
 #include "duckdb/planner/operator/logical_materialized_cte.hpp"
@@ -16,9 +17,11 @@
 #include "duckskein/planning/plan_operators.hpp"
 #include "duckskein/planning/scan_files.hpp"
 #include "duckskein/planning/two_stage_aggregate.hpp"
+#include "duckskein/planning/zonemap_stats.hpp"
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 
 namespace duckdb {
 namespace duckskein {
@@ -44,6 +47,10 @@ struct StatementInfo {
 	column_binding_map_t<Column> columns;
 	// Tables, and everything made of rows that only the Coordinator can read.
 	unordered_set<TableIndex> on_coordinator;
+	// Tables / subtrees with selective predicates (used for runtime-filter selectivity credit in join order search).
+	unordered_set<TableIndex> filtered_tables;
+	// Parquet file-footer zonemap cardinality and domain estimates keyed by base LogicalGet TableIndex.
+	unordered_map<TableIndex, ZonemapEstimate> zonemap_estimates;
 	// Balanced Hive partition key sets available at zero extra cost for each single-table scan or passthrough view.
 	unordered_map<TableIndex, vector<vector<ColumnBinding>>> partition_keys;
 	// For single-output-side SEMI/ANTI joins, each kept table index paired with the dropped side's table indices.
@@ -133,10 +140,10 @@ JoinType GetJoinType(const DPJoinNode &node) {
 class ClusterPlanEnumerator : public PlanEnumerator {
 public:
 	ClusterPlanEnumerator(QueryGraphManager &query_graph_manager, CostModel &cost_model,
-	                      const QueryGraphEdges &query_graph, const StatementInfo &statement_p, idx_t worker_count_p,
-	                      double max_broadcast_bytes_p)
+	                      const QueryGraphEdges &query_graph, const StatementInfo &statement_p,
+	                      const DistributedCostModel &dist_cost_model_p)
 	    : PlanEnumerator(query_graph_manager, cost_model, query_graph), statement(statement_p),
-	      worker_count(worker_count_p), max_broadcast_bytes(max_broadcast_bytes_p) {
+	      dist_cost(dist_cost_model_p) {
 		CollectColumns();
 		for (const auto &equality_class : query_graph_manager.GetPredicateModel().GetEqualityClasses()) {
 			const auto bit = NextKeyBit();
@@ -148,18 +155,177 @@ public:
 	}
 
 	void InitLeafPlans() override {
-		PlanEnumerator::InitLeafPlans();
+		auto relation_stats = query_graph_manager.relation_manager.GetRelationStats();
+		unordered_map<idx_t, idx_t> relation_table_counts;
+		for (const auto &entry : query_graph_manager.relation_manager.relation_mapping) {
+			relation_table_counts[entry.second.index]++;
+		}
+		// Enrich single-table file scan relations with Parquet footer zonemap estimates BEFORE initializing
+		// CardinalityEstimator so join-order DP and join cardinality estimates use exact filtered row counts.
+		unordered_set<idx_t> zonemap_filtered_relations;
+		column_binding_set_t upgraded_min_max_cols;
+		column_binding_map_t<idx_t> normalized_domains;
+		column_binding_map_t<ZonemapRange> normalized_ranges;
+		for (const auto &entry : query_graph_manager.relation_manager.relation_mapping) {
+			if (relation_table_counts[entry.second.index] != 1) {
+				continue;
+			}
+			const auto z_it = statement.zonemap_estimates.find(entry.first);
+			if (z_it == statement.zonemap_estimates.end()) {
+				continue;
+			}
+			const auto &zest = z_it->second;
+			if (!zest.used_zonemap && zest.column_domains.empty()) {
+				continue;
+			}
+			auto &rstats = relation_stats[entry.second.index];
+			if (zest.used_zonemap) {
+				zonemap_filtered_relations.insert(entry.second.index);
+				rstats.cardinality = zest.estimated_cardinality;
+				rstats.row_retention = zest.row_retention;
+			}
+			for (auto &col : rstats.columns) {
+				ColumnBinding normalized;
+				const bool has_norm = TryNormalize(col.binding, normalized);
+				const auto dom_it = zest.column_domains.find(col.binding);
+				if (dom_it != zest.column_domains.end() && has_norm) {
+					normalized_domains.emplace(normalized, dom_it->second);
+				}
+				const auto rng_it = zest.column_ranges.find(col.binding);
+				if (rng_it != zest.column_ranges.end() && has_norm) {
+					normalized_ranges.emplace(normalized, rng_it->second);
+				}
+				// Upgrade low-cardinality foreign keys (strictly < 50% of table rows and >= 64 distinct values so
+				// sampled PKs stay exact and small modulo partition buckets do not distort correlated composite joins)
+				// as well as any column on a zonemap-filtered scan.
+				const bool upgrade_fk_domain =
+				    dom_it != zest.column_domains.end() &&
+				    col.total_domain.source == DistinctCountSource::CARDINALITY &&
+				    (zest.used_zonemap || (dom_it->second >= 64 && dom_it->second * 2 < zest.base_cardinality));
+				if (upgrade_fk_domain) {
+					col.total_domain = DistinctCount(dom_it->second, DistinctCountSource::MIN_MAX);
+					if (has_norm) {
+						upgraded_min_max_cols.insert(normalized);
+					}
+				}
+				if (zest.used_zonemap) {
+					col.current_domain = RelationStatisticsHelper::EstimateCurrentDomain(
+					    col.total_domain, zest.base_cardinality, zest.estimated_cardinality);
+					const auto bound = col.semi_anti_join_domain_evidence.GetFilterDomainBound();
+					if (bound.IsValid()) {
+						col.current_domain =
+						    DistinctCount(MinValue(col.current_domain.distinct_count, bound.GetIndex()),
+						                  DistinctCountSource::CARDINALITY);
+					}
+				}
+			}
+			rstats.CapCurrentDomainsToCardinality();
+		}
+
+		// Whenever an equality class has at least one MIN_MAX member (from DuckDB Core's scan statistics or from our
+		// zonemap/FK upgrades), DuckDB's SelectTotalDomain prefers MIN_MAX over CARDINALITY. Upgrade every other
+		// Parquet member of that equality class using its actual file-footer MIN_MAX domain (never a raw table
+		// CARDINALITY) so SelectTotalDomain sees MAX(all real domains) instead of dividing by a narrower FK domain.
+		// When at least one member is zonemap-filtered, also tighten superset domains to the active range overlap
+		// bounded below by each relation's own cardinality.
+		for (const auto &eq_class : query_graph_manager.GetPredicateModel().GetEqualityClasses()) {
+			bool has_filtered_member = false;
+			bool has_min_max_member = false;
+			for (const auto &col_norm : eq_class.columns) {
+				const idx_t rel_idx = col_norm.table_index.index;
+				if (zonemap_filtered_relations.count(rel_idx) > 0) {
+					has_filtered_member = true;
+				}
+				if (upgraded_min_max_cols.count(col_norm) > 0) {
+					has_min_max_member = true;
+				}
+				if (rel_idx >= relation_stats.size()) {
+					continue;
+				}
+				for (const auto &col : relation_stats[rel_idx].columns) {
+					ColumnBinding normalized;
+					if (TryNormalize(col.binding, normalized) && normalized == col_norm &&
+					    col.total_domain.source == DistinctCountSource::MIN_MAX) {
+						has_min_max_member = true;
+					}
+				}
+			}
+			if (!has_filtered_member && !has_min_max_member) {
+				continue;
+			}
+			idx_t overlap_domain = 0;
+			if (has_filtered_member) {
+				double inter_lo = -NumericLimits<double>::Maximum();
+				double inter_hi = NumericLimits<double>::Maximum();
+				double min_span = NumericLimits<double>::Maximum();
+				idx_t range_count = 0;
+				bool any_sampled_range = false;
+				for (const auto &col : eq_class.columns) {
+					const auto rng_it = normalized_ranges.find(col);
+					if (rng_it == normalized_ranges.end()) {
+						continue;
+					}
+					inter_lo = MaxValue(inter_lo, rng_it->second.min_val);
+					inter_hi = MinValue(inter_hi, rng_it->second.max_val);
+					min_span = MinValue(min_span, (rng_it->second.max_val - rng_it->second.min_val) + 1.0);
+					any_sampled_range |= rng_it->second.sampled;
+					range_count++;
+				}
+				if (range_count >= 2 && (inter_lo <= inter_hi || !any_sampled_range)) {
+					const double span = inter_lo <= inter_hi ? (inter_hi - inter_lo) + 1.0 : min_span;
+					if (std::isfinite(span) && span >= 1.0 && span < 18446744073709551616.0) {
+						overlap_domain = MaxValue<idx_t>(1, static_cast<idx_t>(std::round(span)));
+					}
+				}
+			}
+			for (const auto &col_norm : eq_class.columns) {
+				const idx_t rel_idx = col_norm.table_index.index;
+				if (rel_idx >= relation_stats.size()) {
+					continue;
+				}
+				auto &rstats = relation_stats[rel_idx];
+				const auto dom_it = normalized_domains.find(col_norm);
+				for (auto &col : rstats.columns) {
+					ColumnBinding normalized;
+					if (!TryNormalize(col.binding, normalized) || normalized != col_norm) {
+						continue;
+					}
+					if (dom_it != normalized_domains.end() &&
+					    col.total_domain.source == DistinctCountSource::CARDINALITY) {
+						col.total_domain = DistinctCount(dom_it->second, DistinctCountSource::MIN_MAX);
+					}
+					if (overlap_domain > 0) {
+						const idx_t tightened = MaxValue(overlap_domain, rstats.cardinality);
+						if (col.total_domain.distinct_count > tightened) {
+							col.total_domain = DistinctCount(tightened, DistinctCountSource::MIN_MAX);
+						}
+					}
+					if (col.current_domain.distinct_count > col.total_domain.distinct_count) {
+						col.current_domain = DistinctCount(col.total_domain.distinct_count, col.current_domain.source);
+					}
+				}
+			}
+		}
+
+		auto &estimator = cost_model.GetCardinalityEstimator();
+		estimator.Initialize(relation_stats, query_graph_manager.GetJoinOperators());
+		for (idx_t i = 0; i < relation_stats.size(); i++) {
+			auto &relation_set = query_graph_manager.set_manager.GetJoinRelation(RelationIndex(i));
+			auto join_node = make_uniq<DPJoinNode>(relation_set);
+			join_node->cost = 0;
+			join_node->cardinality = estimator.EstimateCardinality(relation_set);
+			plans[relation_set] = std::move(join_node);
+		}
 		for (const auto &plan : plans) {
 			auto &result = results[plan.first];
 			result.row_bytes = GetRowBytes(plan.first);
 			result.candidates.emplace_back();
 			result.candidates[0].node = make_uniq<DPJoinNode>(*plan.second);
 		}
-		unordered_map<idx_t, idx_t> relation_table_counts;
 		for (const auto &entry : query_graph_manager.relation_manager.relation_mapping) {
-			relation_table_counts[entry.second.index]++;
-		}
-		for (const auto &entry : query_graph_manager.relation_manager.relation_mapping) {
+			if (statement.filtered_tables.count(entry.first)) {
+				filtered_relations.insert(entry.second.index);
+			}
 			auto &relation = query_graph_manager.set_manager.GetJoinRelation(entry.second);
 			auto &result = results.at(relation);
 			if (statement.on_coordinator.count(entry.first)) {
@@ -236,8 +402,9 @@ public:
 				    !candidate.placement.on_coordinator && candidate.placement.hash_keys != 0 &&
 				    (candidate.placement.hash_keys & root_required_keys) == candidate.placement.hash_keys;
 				if (!satisfied) {
+					const double all_rows = candidate.node->cardinality.GetDouble();
 					cost += root_full_repartition
-					            ? CostOfMoving(candidate.node->cardinality.GetDouble() * all_result.row_bytes) +
+					            ? dist_cost.RepartitionCost(all_rows, all_rows * all_result.row_bytes) +
 					                  TWO_STAGE_AGGREGATE_TIE_BREAKER
 					            : TWO_STAGE_AGGREGATE_TIE_BREAKER;
 				}
@@ -286,7 +453,7 @@ protected:
 		};
 
 		// Coordinator placement depends only on whether each side is already on the Coordinator.
-		const auto alone = static_cast<double>(worker_count);
+		const auto alone = static_cast<double>(dist_cost.WorkerCount());
 		for (const auto left_input : {best_left.worker, best_left.coordinator}) {
 			if (!left_input) {
 				continue;
@@ -295,9 +462,10 @@ protected:
 				if (!right_input) {
 					continue;
 				}
-				const double gathered_bytes = (left_input->placement.on_coordinator ? 0 : left_bytes) +
-				                              (right_input->placement.on_coordinator ? 0 : right_bytes);
-				add(*left_input, *right_input, alone * (join_cost + CostOfMoving(gathered_bytes)), Placement {true, 0});
+				const double gather_cost =
+				    (left_input->placement.on_coordinator ? 0.0 : dist_cost.GatherCost(left_rows, left_bytes)) +
+				    (right_input->placement.on_coordinator ? 0.0 : dist_cost.GatherCost(right_rows, right_bytes));
+				add(*left_input, *right_input, alone * join_cost + gather_cost, Placement {true, 0});
 			}
 		}
 
@@ -308,11 +476,12 @@ protected:
 					continue;
 				}
 				const bool right_on_coord = right_input->placement.on_coordinator;
-				if (keys.found && !right_on_coord && right_bytes > max_broadcast_bytes) {
+				if (keys.found && !right_on_coord && !dist_cost.CanBroadcastBytes(right_bytes)) {
 					continue;
 				}
-				const double bytes = right_on_coord ? alone * right_bytes : right_bytes;
-				const double copy_cost = join_cost + CostOfCopying(right_rows, bytes, worker_count);
+				const double bcast_cost = right_on_coord ? dist_cost.CoordinatorBroadcastCost(right_rows, right_bytes)
+				                                         : dist_cost.WorkerBroadcastCost(right_rows, right_bytes);
+				const double copy_cost = join_cost + bcast_cost;
 				for (const auto &left_input : left_result.candidates) {
 					if (!left_input.placement.on_coordinator) {
 						add(left_input, *right_input, copy_cost, left_input.placement);
@@ -326,11 +495,12 @@ protected:
 					continue;
 				}
 				const bool left_on_coord = left_input->placement.on_coordinator;
-				if (keys.found && !left_on_coord && left_bytes > max_broadcast_bytes) {
+				if (keys.found && !left_on_coord && !dist_cost.CanBroadcastBytes(left_bytes)) {
 					continue;
 				}
-				const double bytes = left_on_coord ? alone * left_bytes : left_bytes;
-				const double copy_cost = join_cost + CostOfCopying(left_rows, bytes, worker_count);
+				const double bcast_cost = left_on_coord ? dist_cost.CoordinatorBroadcastCost(left_rows, left_bytes)
+				                                        : dist_cost.WorkerBroadcastCost(left_rows, left_bytes);
+				const double copy_cost = join_cost + bcast_cost;
 				for (const auto &right_input : right_result.candidates) {
 					if (!right_input.placement.on_coordinator) {
 						add(*left_input, right_input, copy_cost, right_input.placement);
@@ -341,9 +511,32 @@ protected:
 
 		// Hash-partitioned options require both sides on Workers and at least one equality join key.
 		if (keys.found && best_left.worker && best_right.worker) {
+			// Credit distributed runtime filter pruning on the probe side before its network shuffle.
+			double rf_left_factor = 1.0;
+			double rf_right_factor = 1.0;
+			const double out_rows = node->cardinality.GetDouble();
+			if (type == JoinType::INNER) {
+				if (right_rows <= left_rows) {
+					rf_left_factor = dist_cost.RuntimeFilterFactor(right_rows, left_rows, out_rows, IsFiltered(right));
+				} else {
+					rf_right_factor = dist_cost.RuntimeFilterFactor(left_rows, right_rows, out_rows, IsFiltered(left));
+				}
+			} else if (type == JoinType::SEMI) {
+				if (right_rows <= left_rows) {
+					rf_left_factor = dist_cost.RuntimeFilterFactor(right_rows, left_rows, out_rows, IsFiltered(right));
+				} else {
+					// Physical planning flips SEMI(small_left, large_right) to RIGHT_SEMI(large_right, small_left).
+					rf_right_factor = dist_cost.RuntimeFilterFactor(left_rows, right_rows, out_rows, IsFiltered(left));
+				}
+			}
+			const double repart_left =
+			    dist_cost.RepartitionCost(left_rows * rf_left_factor, left_bytes * rf_left_factor);
+			const double repart_right =
+			    dist_cost.RepartitionCost(right_rows * rf_right_factor, right_bytes * rf_right_factor);
+
 			// Repartitioning both sides is independent of input hash keys, so only the cheapest Worker pair can win.
 			const auto all_left = keys.All(JoinSide::LEFT);
-			const double move_both_cost = join_cost + CostOfMoving(left_bytes + right_bytes);
+			const double move_both_cost = join_cost + repart_left + repart_right;
 			add(*best_left.worker, *best_right.worker, move_both_cost, Placement {false, all_left});
 			if (keys.bits.size() > 1 && all_left != 0) {
 				std::array<KeySet, MAX_INTERESTING_KEYSETS> emitted;
@@ -363,7 +556,7 @@ protected:
 				}
 			}
 			// Keep a pre-partitioned right side (repartition left, or zero-shuffle if left already matches).
-			const double move_left_cost = join_cost + CostOfMoving(left_bytes);
+			const double move_left_cost = join_cost + repart_left;
 			for (const auto &right_input : right_result.candidates) {
 				if (right_input.placement.on_coordinator) {
 					continue;
@@ -385,7 +578,7 @@ protected:
 				}
 			}
 			// Keep a pre-partitioned left side and repartition the cheapest right Worker input.
-			const double move_right_cost = join_cost + CostOfMoving(right_bytes);
+			const double move_right_cost = join_cost + repart_right;
 			for (const auto &left_input : left_result.candidates) {
 				if (!left_input.placement.on_coordinator &&
 				    keys.GetPartner(JoinSide::LEFT, left_input.placement.hash_keys)) {
@@ -644,6 +837,18 @@ private:
 		}
 	}
 
+	bool IsFiltered(const JoinRelationSet &set) const {
+		if (set.count > 1) {
+			return true;
+		}
+		for (idx_t i = 0; i < set.count; i++) {
+			if (filtered_relations.count(set.relations[i].index)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
 	struct Column {
 		reference<JoinRelationSet> relation;
 		double bytes;
@@ -659,8 +864,8 @@ private:
 	static constexpr idx_t MAX_INTERESTING_KEYSETS = 64;
 
 	const StatementInfo &statement;
-	const idx_t worker_count;
-	const double max_broadcast_bytes;
+	const DistributedCostModel dist_cost;
+	unordered_set<idx_t> filtered_relations;
 	vector<Column> columns;
 	column_binding_map_t<KeySet> key_bits;
 	KeySet next_key_bit = 1;
@@ -673,21 +878,21 @@ private:
 
 class ClusterJoinOrderSearch : public JoinOrderSearch {
 public:
-	ClusterJoinOrderSearch(ClientContext &context_p, const LogicalOperator &plan, idx_t worker_count_p,
-	                       double max_broadcast_bytes_p)
-	    : context(context_p), worker_count(worker_count_p), max_broadcast_bytes(max_broadcast_bytes_p) {
+	ClusterJoinOrderSearch(ClientContext &context_p, const LogicalOperator &plan,
+	                       const DistributedCostModel &dist_cost_p)
+	    : context(context_p), dist_cost(dist_cost_p) {
 		ReadStatement(plan);
 	}
 
 	unique_ptr<PlanEnumerator> CreateEnumerator(QueryGraphManager &query_graph_manager, CostModel &cost_model,
 	                                            const QueryGraphEdges &query_graph) override {
-		return make_uniq<ClusterPlanEnumerator>(query_graph_manager, cost_model, query_graph, statement, worker_count,
-		                                        max_broadcast_bytes);
+		return make_uniq<ClusterPlanEnumerator>(query_graph_manager, cost_model, query_graph, statement, dist_cost);
 	}
 
 private:
 	struct SubtreeInfo {
 		bool on_coordinator = false;
+		bool is_filtered = false;
 		vector<vector<ColumnBinding>> partition_keys;
 		vector<TableIndex> tables;
 		// Table indices that RelationManager registers when this subtree acts as a join relation.
@@ -783,6 +988,7 @@ private:
 			for (const auto &child : op.children) {
 				child_infos.push_back(ReadStatement(*child));
 				info.on_coordinator |= child_infos.back().on_coordinator;
+				info.is_filtered |= child_infos.back().is_filtered;
 				info.tables.insert(info.tables.end(), child_infos.back().tables.begin(),
 				                   child_infos.back().tables.end());
 			}
@@ -792,21 +998,48 @@ private:
 				}
 			};
 			switch (op.type) {
-			case LogicalOperatorType::LOGICAL_GET:
+			case LogicalOperatorType::LOGICAL_GET: {
+				const auto &get = op.Cast<LogicalGet>();
+				info.is_filtered = get.table_filters.HasFilters();
 				info.on_coordinator = !ReadsFiles(op);
 				if (!info.on_coordinator) {
-					const auto &get = op.Cast<LogicalGet>();
 					EstimateRowsByFileSize(context, get);
+					auto zest = EstimateParquetZonemapScan(context, get);
+					if (zest.used_zonemap || !zest.column_domains.empty()) {
+						statement.zonemap_estimates[get.table_index] = std::move(zest);
+					}
 					info.partition_keys =
-					    FindBalancedLogicalPartitions(context, get, NumericCast<uint32_t>(worker_count));
+					    FindBalancedLogicalPartitions(context, get, NumericCast<uint32_t>(dist_cost.WorkerCount()));
 					if (!info.partition_keys.empty()) {
 						statement.partition_keys.emplace(get.table_index, info.partition_keys);
 					}
 					info.tables.push_back(get.table_index);
 				}
-				info.output_tables.insert(op.Cast<LogicalGet>().table_index);
+				info.output_tables.insert(get.table_index);
 				break;
+			}
 			case LogicalOperatorType::LOGICAL_FILTER:
+				info.is_filtered = true;
+				if (!child_infos.empty()) {
+					if (op.children.size() == 1 && op.children[0]->type == LogicalOperatorType::LOGICAL_GET &&
+					    ReadsFiles(*op.children[0])) {
+						const auto &get = op.children[0]->Cast<LogicalGet>();
+						const auto &filter = op.Cast<LogicalFilter>();
+						vector<const Expression *> extra;
+						extra.reserve(filter.expressions.size());
+						for (const auto &expr : filter.expressions) {
+							extra.push_back(expr.get());
+						}
+						auto zest = EstimateParquetZonemapScan(context, get, extra);
+						if (zest.used_zonemap || !zest.column_domains.empty()) {
+							statement.zonemap_estimates[get.table_index] = std::move(zest);
+						}
+					}
+					info.partition_keys = std::move(child_infos[0].partition_keys);
+					info.output_tables = std::move(child_infos[0].output_tables);
+					info.direct_tables = std::move(child_infos[0].direct_tables);
+				}
+				break;
 			case LogicalOperatorType::LOGICAL_SECURE_VIEW:
 				if (!child_infos.empty()) {
 					info.partition_keys = std::move(child_infos[0].partition_keys);
@@ -974,6 +1207,14 @@ private:
 				statement.on_coordinator.insert(index);
 			}
 		}
+		if (info.is_filtered) {
+			for (const auto &index : op.GetTableIndex()) {
+				statement.filtered_tables.insert(index);
+			}
+			for (const auto &index : info.output_tables) {
+				statement.filtered_tables.insert(index);
+			}
+		}
 		LogicalOperatorVisitor::EnumerateExpressions(op, [&](const unique_ptr<Expression> *expression) {
 			ExpressionIterator::VisitExpression<BoundColumnRefExpression>(
 			    **expression, [&](const BoundColumnRefExpression &column) {
@@ -987,8 +1228,7 @@ private:
 	}
 
 	ClientContext &context;
-	const idx_t worker_count;
-	const double max_broadcast_bytes;
+	const DistributedCostModel dist_cost;
 	StatementInfo statement;
 	unordered_map<TableIndex, bool> cte_on_coordinator;
 };
@@ -996,8 +1236,8 @@ private:
 } // namespace
 
 unique_ptr<JoinOrderSearch> MakeJoinOrderSearch(ClientContext &context, const LogicalOperator &statement,
-                                                idx_t worker_count, double max_broadcast_bytes) {
-	return make_uniq<ClusterJoinOrderSearch>(context, statement, worker_count, max_broadcast_bytes);
+                                                const DistributedCostModel &cost_model) {
+	return make_uniq<ClusterJoinOrderSearch>(context, statement, cost_model);
 }
 
 } // namespace duckskein

@@ -189,6 +189,55 @@ struct WindowHaloDataMessage {
 	static WindowHaloDataMessage Deserialize(Deserializer &deserializer);
 };
 
+// Cancels a single Worker stage whose output is guaranteed redundant (e.g. sibling join side finished with 0 rows).
+struct CancelStageMessage {
+	uint32_t stage = 0;
+
+	void Serialize(Serializer &serializer) const;
+	static CancelStageMessage Deserialize(Deserializer &deserializer);
+};
+
+// Build-side runtime size report from one Worker for an adaptive REPARTITION join pair.
+struct AdaptiveBuildStatsMessage {
+	uint32_t pair_id = 0;
+	idx_t rows = 0;
+	idx_t bytes = 0;
+	bool overflowed = false;
+
+	void Serialize(Serializer &serializer) const;
+	static AdaptiveBuildStatsMessage Deserialize(Deserializer &deserializer);
+};
+
+struct AdaptiveHashCount {
+	uint64_t hash = 0;
+	idx_t count = 0;
+
+	void Serialize(Serializer &serializer) const;
+	static AdaptiveHashCount Deserialize(Deserializer &deserializer);
+};
+
+// Probe-side heavy-hitter hash sketch report from one Worker for an adaptive REPARTITION join pair.
+struct AdaptiveProbeStatsMessage {
+	uint32_t pair_id = 0;
+	idx_t sampled_rows = 0;
+	vector<AdaptiveHashCount> top_hashes;
+
+	void Serialize(Serializer &serializer) const;
+	static AdaptiveProbeStatsMessage Deserialize(Deserializer &deserializer);
+};
+
+enum class AdaptiveRouteMode : uint8_t { NORMAL = 0, BROADCAST_ALL = 1, HYBRID_SKEW = 2 };
+
+// Coordinator decision sent to both build and probe Workers of an adaptive join pair.
+struct AdaptiveRouteMessage {
+	uint32_t pair_id = 0;
+	AdaptiveRouteMode mode = AdaptiveRouteMode::NORMAL;
+	vector<uint64_t> hot_hashes;
+
+	void Serialize(Serializer &serializer) const;
+	static AdaptiveRouteMessage Deserialize(Deserializer &deserializer);
+};
+
 [[noreturn]] void ThrowMalformedMessage(const std::exception &error);
 
 // Collects and serializes matching cloud storage secrets for `plan` and `spool_directory`. Returns empty unless TLS is

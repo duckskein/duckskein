@@ -1,17 +1,63 @@
 #pragma once
 
+#include "duckdb/common/unordered_set.hpp"
 #include "duckdb/execution/operator/helper/physical_result_collector.hpp"
-#include "duckskein/exchange/exchange_output.hpp"
+#include "duckdb/parallel/interrupt.hpp"
 #include "duckskein/exchange/exchange.hpp"
+#include "duckskein/exchange/exchange_output.hpp"
+#include "duckskein/execution/query_messages.hpp"
+
+#include <functional>
+#include <mutex>
 
 namespace duckdb {
 namespace duckskein {
+
+// Non-blocking coordination gate shared between WorkerQuery (network receiver) and ExchangeSink (executor threads)
+// for a single adaptive REPARTITION exchange. Never blocks DuckDB executor threads: callers receive BLOCKED and are
+// woken via InterruptState::Callback when ADAPTIVE_ROUTE arrives or the stage/query stops.
+class AdaptiveRouteGate {
+public:
+	// Sets the Coordinator route decision. Returns false if a decision was already recorded (duplicate message);
+	// returns true if recorded or if the gate was already cancelled during teardown.
+	bool SetDecision(AdaptiveRouteMode mode, vector<uint64_t> hot_hashes);
+	void Cancel();
+	bool TryGetDecision(AdaptiveRouteMode &mode_out, const InterruptState &interrupt_state, bool &cancelled_out);
+	// Safe to call without locking once TryGetDecision() returned true and !cancelled_out.
+	bool IsHotHash(uint64_t hash) const {
+		return hot_hashes.count(hash) > 0;
+	}
+
+private:
+	std::mutex lock;
+	bool decided = false;
+	bool cancelled = false;
+	AdaptiveRouteMode mode = AdaptiveRouteMode::NORMAL;
+	unordered_set<uint64_t> hot_hashes;
+	vector<InterruptState> waiters;
+};
+
+// Optional stage-boundary adaptive routing configuration attached to a REPARTITION ExchangeSink.
+struct AdaptiveSinkConfig {
+	static constexpr idx_t DEFAULT_BUFFER_BUDGET_BYTES = 2ULL * 1024ULL * 1024ULL;
+	static constexpr idx_t DEFAULT_PROBE_SAMPLE_ROWS = 32768;
+
+	AdaptiveRole role = AdaptiveRole::NONE;
+	uint32_t pair_id = 0;
+	idx_t self_consumer = 0;
+	idx_t buffer_budget_bytes = DEFAULT_BUFFER_BUDGET_BYTES;
+	idx_t probe_sample_rows = DEFAULT_PROBE_SAMPLE_ROWS;
+	shared_ptr<AdaptiveRouteGate> route;
+	std::function<void(const AdaptiveBuildStatsMessage &)> send_build_stats;
+	std::function<void(const AdaptiveProbeStatsMessage &)> send_probe_stats;
+};
 
 // Stands at the end of a stage, where DuckDB would collect the result, and sends the rows through an exchange. All
 // threads of the stage send at once, so the order of the rows is lost.
 class ExchangeSink : public PhysicalResultCollector {
 public:
-	ExchangeSink(PreparedStatementData &statement, const Exchange &exchange, shared_ptr<ExchangeOutput> output);
+	ExchangeSink(PreparedStatementData &statement, const Exchange &exchange, shared_ptr<ExchangeOutput> output,
+	             AdaptiveSinkConfig adaptive = {});
 
 	string GetName() const override {
 		return "DUCKSKEIN_EXCHANGE_SINK";
@@ -35,6 +81,9 @@ public:
 
 private:
 	void Send(idx_t destination, unique_ptr<DataChunk> &rows) const;
+	void SendBroadcast(unique_ptr<DataChunk> &rows) const;
+	void ComputeHashesAndNulls(DataChunk &chunk, LocalSinkState &local_state) const;
+	void RouteChunk(DataChunk &chunk, LocalSinkState &local_state, AdaptiveRouteMode mode) const;
 
 	const ExchangeKind kind;
 	const vector<idx_t> hash_columns;
@@ -42,6 +91,7 @@ private:
 	// Of the hash columns, those with integers that are hashed as BIGINT, so that keys of different types meet
 	vector<bool> widened;
 	const shared_ptr<ExchangeOutput> output;
+	const AdaptiveSinkConfig adaptive;
 };
 
 } // namespace duckskein

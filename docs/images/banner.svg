@@ -10,10 +10,15 @@
       <stop offset=".45" stop-color="#FFC933"/>
       <stop offset="1" stop-color="#F6A313"/>
     </linearGradient>
-    <linearGradient id="thread" gradientUnits="userSpaceOnUse" x1="20" y1="320" x2="290" y2="150">
-      <stop offset=".22" stop-color="#46D6C2" stop-opacity="0"/>
-      <stop offset=".65" stop-color="#46D6C2" stop-opacity=".85"/>
-      <stop offset="1" stop-color="#7FF0DF"/>
+    <linearGradient id="thread-upper" gradientUnits="userSpaceOnUse" x1="36" y1="184" x2="300" y2="108">
+      <stop offset="0" stop-color="#46D6C2" stop-opacity="0"/>
+      <stop offset=".45" stop-color="#46D6C2" stop-opacity=".75"/>
+      <stop offset="1" stop-color="#89F4E4" stop-opacity=".95"/>
+    </linearGradient>
+    <linearGradient id="thread-lower" gradientUnits="userSpaceOnUse" x1="172" y1="322" x2="338" y2="146">
+      <stop offset="0" stop-color="#46D6C2" stop-opacity="0"/>
+      <stop offset=".48" stop-color="#46D6C2" stop-opacity=".75"/>
+      <stop offset="1" stop-color="#89F4E4" stop-opacity=".95"/>
     </linearGradient>
     <g id="duck">
       <path fill="#FF6B35" d="M66,-34C73,-31 81,-27.5 90,-27C94.5,-26.5 95,-21.5 91,-19.5C82,-16 73,-16.5 64,-18Z"/>
@@ -27,9 +32,11 @@
     </g>
   </defs>
   <rect width="1120" height="340" rx="28" fill="url(#sky)"/>
-  <g fill="none" stroke="url(#thread)" stroke-width="6" stroke-linecap="round">
-    <path d="M14,262C80,236 160,206 262,138"/>
-    <path d="M120,334C190,300 262,250 296,150"/>
+  <g fill="none" stroke-linecap="round">
+    <path d="M34,186C106,158 192,130 296,104" stroke="url(#thread-upper)" stroke-width="5.5"/>
+    <path d="M52,220C124,192 202,164 290,126" stroke="url(#thread-upper)" stroke-width="2.6" stroke-opacity=".5"/>
+    <path d="M174,324C236,282 288,222 324,136" stroke="url(#thread-lower)" stroke-width="5.5"/>
+    <path d="M210,326C266,284 308,228 332,144" stroke="url(#thread-lower)" stroke-width="2.6" stroke-opacity=".5"/>
   </g>
   <use href="#duck" transform="translate(316 122) rotate(-14) scale(1.14)"/>
   <use href="#duck" transform="translate(122 190) rotate(-14) scale(0.7)"/>

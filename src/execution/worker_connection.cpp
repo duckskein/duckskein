@@ -1,5 +1,6 @@
 #include "duckskein/execution/worker_connection.hpp"
 
+#include "duckdb/common/string_util.hpp"
 #include "duckskein/common/error.hpp"
 
 namespace duckdb {
@@ -28,6 +29,12 @@ ErrorData RunWorkerLink(Link &link, unique_ptr<TcpStream> connection, const stri
 			return error;
 		}
 		reason = error.RawMessage();
+		// Accepted peer connections record the remote ephemeral socket port in TcpStream; include the peer Worker's
+		// advertised endpoint so WORKER_LOST diagnostics identify the lost Worker regardless of which node noticed
+		// first.
+		if (!StringUtil::Contains(reason, worker)) {
+			reason = "the connection to " + worker + " failed (" + reason + ")";
+		}
 	}
 	return MakeDuckSkeinError(DuckSkeinErrorClass::WORKER_LOST, "", reason);
 }

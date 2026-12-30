@@ -56,6 +56,9 @@ public:
 	void CloseConsumer(idx_t consumer);
 	// Lets all threads that wait for a consumer continue, and drops what they send.
 	void Cancel();
+	// Wakes producers blocked on send-window credit without cancelling Finish() so CANCEL_STAGE can interrupt
+	// ordered SendInOrder loops and still emit EXCHANGE_END cleanly.
+	void WakeBlockedProducers();
 
 	// The number of rows for each consumer. If all consumers get the same rows, they only count for the first one.
 	vector<idx_t> RowsSent() const {
@@ -98,6 +101,7 @@ private:
 	vector<InterruptState> blocked_producers;
 	vector<pair<shared_ptr<Link>, uint64_t>> remote_end_seqs;
 	bool cancelled = false;
+	bool finish_started = false;
 
 	vector<std::atomic<idx_t>> rows_sent;
 	std::atomic<idx_t> bytes_sent {0};

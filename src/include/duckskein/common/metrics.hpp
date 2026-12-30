@@ -24,6 +24,21 @@ class MetricsRegistry : public ObjectCacheEntry {
 public:
 	static shared_ptr<MetricsRegistry> Get(DatabaseInstance &db);
 
+	void RecordAdaptiveAggBypass() {
+		adaptive_agg_bypasses.fetch_add(1, std::memory_order_relaxed);
+	}
+	void RecordAqeBroadcastSwitch() {
+		aqe_broadcast_switches.fetch_add(1, std::memory_order_relaxed);
+	}
+	void RecordAqeSkewJoin() {
+		aqe_skew_joins.fetch_add(1, std::memory_order_relaxed);
+	}
+	void RecordAqeStageShortCircuited() {
+		aqe_stages_short_circuited.fetch_add(1, std::memory_order_relaxed);
+	}
+	void AddDppFilesPruned(uint64_t files) {
+		dpp_files_pruned.fetch_add(files, std::memory_order_relaxed);
+	}
 	void RecordCoordinatorLocalFallback() {
 		coordinator_local_fallbacks.fetch_add(1, std::memory_order_relaxed);
 	}
@@ -88,11 +103,16 @@ public:
 	}
 
 private:
+	std::atomic<uint64_t> adaptive_agg_bypasses {0};
+	std::atomic<uint64_t> aqe_broadcast_switches {0};
+	std::atomic<uint64_t> aqe_skew_joins {0};
+	std::atomic<uint64_t> aqe_stages_short_circuited {0};
 	std::atomic<uint64_t> coordinator_local_fallbacks {0};
 	std::atomic<uint64_t> coordinator_queries_cancelled {0};
 	std::atomic<uint64_t> coordinator_queries_failed {0};
 	std::atomic<uint64_t> coordinator_queries_started {0};
 	std::atomic<uint64_t> coordinator_queries_succeeded {0};
+	std::atomic<uint64_t> dpp_files_pruned {0};
 	std::atomic<uint64_t> exchange_bytes_received {0};
 	std::atomic<uint64_t> exchange_bytes_sent {0};
 	std::atomic<uint64_t> exchange_rows_received {0};

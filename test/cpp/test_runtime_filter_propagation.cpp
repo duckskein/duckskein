@@ -17,6 +17,7 @@
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression/bound_window_expression.hpp"
 #include "duckskein/exchange/exchange_source.hpp"
+#include "duckskein/exchange/join_key_tap.hpp"
 #include "duckskein/planning/runtime_filter_planner.hpp"
 
 #include <algorithm>
@@ -1026,7 +1027,7 @@ TEST_CASE("PlanRuntimeFilters unit tests cover direct operator and DAG edge case
 		    {JoinType::SEMI, 0, true, true},    {JoinType::RIGHT_SEMI, 0, true, true},
 		    {JoinType::LEFT, 0, true, false},   {JoinType::RIGHT, 1, false, true},
 		    {JoinType::ANTI, 0, true, false},   {JoinType::RIGHT_ANTI, 0, false, true},
-		    {JoinType::MARK, 0, true, false},   {JoinType::SINGLE, 0, true, false},
+		    {JoinType::MARK, 0, true, false},   {JoinType::SINGLE, 0, false, false},
 		    {JoinType::OUTER, 0, false, false},
 		};
 		for (const auto &tc : cases) {
@@ -1139,5 +1140,74 @@ TEST_CASE("PlanRuntimeFilters unit tests cover direct operator and DAG edge case
 			REQUIRE(filters[0].IsFor(0) == (out_col == 0));
 			REQUIRE(filters[0].IsFor(1) == (out_col == 1));
 		}
+	}
+
+	SECTION("SINGLE join blocks all runtime filter pushdown and non-binary default_collation rejects VARCHAR keys") {
+		// OPT-R2-05: PlanRuntimeFilters with non-binary default_collation must emit 0 filters for plain VARCHAR keys,
+		// and JoinKeyTap::GetGlobalOperatorState must throw SerializationException under default_collation = 'nocase'.
+		{
+			PhysicalPlan pplan(Allocator::DefaultAllocator());
+			DistributedPlan dplan;
+			dplan.workers = {"w0", "w1", "w2"};
+			vector<reference<PhysicalOperator>> stage_roots;
+			auto &s0_root = pplan.Make<PhysicalEmptyResult>(vector<LogicalType> {LogicalType::VARCHAR}, idx_t(30000));
+			auto &s0_src = AddStage(pplan, dplan, stage_roots, s0_root);
+			auto &build = pplan.Make<PhysicalEmptyResult>(vector<LogicalType> {LogicalType::VARCHAR}, idx_t(10));
+			auto &join = MakeHashJoin(pplan, context, s0_src, build, JoinType::INNER, 0, 0);
+
+			REQUIRE(PlanRuntimeFilters(dplan, stage_roots, join, true, "").size() == 1);
+			REQUIRE(PlanRuntimeFilters(dplan, stage_roots, join, true, "binary").size() == 1);
+			REQUIRE(PlanRuntimeFilters(dplan, stage_roots, join, true, "nocase").empty());
+
+			// Defense-in-depth in JoinKeyTap::CreateMinMax: collated default_collation must throw cleanly, never OOB.
+			Run(conn, "SET default_collation = 'nocase'");
+			auto &tap = pplan.Make<JoinKeyTap>(build, make_uniq<BoundReferenceExpression>(LogicalType::VARCHAR, 0),
+			                                   idx_t(10), [](ClientContext &, shared_ptr<JoinKeyFilter>) {});
+			conn.BeginTransaction();
+			REQUIRE_THROWS_AS(tap.GetGlobalOperatorState(*conn.context), SerializationException);
+			conn.Commit();
+			Run(conn, "SET default_collation = ''");
+		}
+
+		// OPT-R2-04 & OPT-R2-05 end-to-end cluster verification.
+		TestCluster cluster(3);
+		TestDirectory dir;
+		auto &ccon = cluster.Coordinator();
+		for (int i = 0; i < 3; i++) {
+			Run(ccon, "COPY (SELECT i::BIGINT AS id, 'k_' || i AS k FROM range(" + to_string(i * 4000) + ", " +
+			              to_string((i + 1) * 4000) + ") t(i)) TO '" + dir.Path("rf_a_" + to_string(i) + ".parquet") +
+			              "' (FORMAT PARQUET)");
+		}
+		Run(ccon, "COPY (SELECT 1::BIGINT AS k, 10::BIGINT AS v UNION ALL "
+		          "      SELECT 9999::BIGINT AS k, 1::BIGINT AS v UNION ALL "
+		          "      SELECT 9999::BIGINT AS k, 2::BIGINT AS v) TO '" +
+		              dir.Path("rf_b_0.parquet") + "' (FORMAT PARQUET)");
+		Run(ccon, "COPY (SELECT 1::BIGINT AS k UNION ALL SELECT 10000::BIGINT AS k) TO '" + dir.Path("rf_c_0.parquet") +
+		              "' (FORMAT PARQUET)");
+		Run(ccon, "COPY (SELECT i::BIGINT AS id, 'K_' || i AS k FROM range(20) t(i)) TO '" +
+		              dir.Path("rf_str_b_0.parquet") + "' (FORMAT PARQUET)");
+
+		// OPT-R2-04: Computed key GROUP BY id + 1 below SINGLE join must throw identically to single-node DuckDB.
+		const string sql_single = "SELECT t.k, t.sub, c.k FROM ("
+		                          "  SELECT a.k, (SELECT b.v FROM read_parquet('" +
+		                          dir.Path("rf_b_*.parquet") +
+		                          "') b WHERE b.k = a.k) AS sub "
+		                          "  FROM (SELECT id + 1 AS k FROM read_parquet('" +
+		                          dir.Path("rf_a_*.parquet") +
+		                          "') GROUP BY id + 1) a"
+		                          ") t JOIN read_parquet('" +
+		                          dir.Path("rf_c_*.parquet") + "') c ON t.k = c.k";
+		Run(ccon, "SET duckskein_execution = 'off'");
+		REQUIRE(ccon.Query(sql_single)->HasError());
+		Run(ccon, "SET duckskein_execution = 'on'");
+		REQUIRE_THAT(cluster.FailDistributed(sql_single), Contains("More than one row"));
+
+		// OPT-R2-05: Non-binary default_collation = 'nocase' VARCHAR join matches local DuckDB without crashing.
+		Run(ccon, "SET default_collation = 'nocase'");
+		const string sql_nocase = "SELECT count(*) FROM read_parquet('" + dir.Path("rf_a_*.parquet") +
+		                          "') a JOIN read_parquet('" + dir.Path("rf_str_b_*.parquet") +
+		                          "') b ON a.k = b.k WHERE b.id < 10";
+		cluster.Compare(sql_nocase);
+		Run(ccon, "SET default_collation = ''");
 	}
 }

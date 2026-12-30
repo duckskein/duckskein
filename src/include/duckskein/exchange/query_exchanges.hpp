@@ -39,6 +39,8 @@ public:
 
 	const Exchange &Get(uint32_t exchange) const;
 	OpenExchange OpenInput(uint32_t exchange) const;
+	// Opens the incoming network/spool stream that populates a replicated MATERIALIZED exchange on a consumer Worker.
+	OpenExchange OpenReplicatedSource(uint32_t exchange) const;
 	const shared_ptr<ExchangeOutput> &GetOutput(uint32_t exchange) const;
 	const shared_ptr<MaterializedExchange> &GetMaterialized(uint32_t exchange) const;
 

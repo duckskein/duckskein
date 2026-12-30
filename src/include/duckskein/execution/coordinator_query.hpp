@@ -10,6 +10,7 @@
 #include "duckskein/execution/query_messages.hpp"
 #include "duckskein/execution/running_queries.hpp"
 #include "duckskein/execution/window_exchange.hpp"
+#include "duckskein/planning/cost_model.hpp"
 
 #include <condition_variable>
 #include <functional>
@@ -89,6 +90,7 @@ private:
 
 	// What the participants of a stage have reported about it
 	struct StageStatistics {
+		unordered_set<idx_t> finished_senders;
 		idx_t finished_participants = 0;
 		// Of the participant that has sent the most
 		idx_t most_rows_sent = 0;
@@ -104,7 +106,10 @@ private:
 	void HandleWindowSummary(idx_t worker, WindowSummaryMessage summary);
 	void HandleWindowHaloInfo(idx_t worker, WindowHaloInfoMessage info);
 	void HandleWindowHaloSlice(idx_t worker, WindowHaloSliceMessage slice);
-	void AddStatistics(const StageFinishedMessage &finished);
+	void HandleAdaptiveBuildStats(idx_t worker, const AdaptiveBuildStatsMessage &stats);
+	void HandleAdaptiveProbeStats(idx_t worker, AdaptiveProbeStatsMessage stats);
+	void MaybeDecideAdaptivePairLocked(uint32_t pair_id, vector<pair<vector<idx_t>, AdaptiveRouteMessage>> &to_send);
+	void AddStatistics(idx_t participant, const StageFinishedMessage &finished);
 	bool HasFinished(uint32_t stage) const;
 	idx_t SendToWorkers(const vector<idx_t> &participants, MessageType type,
 	                    const shared_ptr<const MemoryStream> &payload = nullptr);
@@ -120,6 +125,7 @@ private:
 	const idx_t exchange_credit_bytes;
 	const bool exchange_compression;
 	const uint32_t runtime_filter_max_wait_ms;
+	const DistributedCostModel cost_model;
 	FileSystem &fs;
 	// Empty if no exchange goes through files
 	const string spool_directory;
@@ -187,6 +193,17 @@ private:
 		idx_t accumulated_bytes = 0;
 	};
 
+	struct AdaptivePairState {
+		unordered_set<idx_t> build_contributors;
+		idx_t total_build_rows = 0;
+		idx_t total_build_bytes = 0;
+		bool any_build_overflow = false;
+		unordered_set<idx_t> probe_contributors;
+		idx_t total_probe_sampled = 0;
+		unordered_map<uint64_t, idx_t> merged_probe_hashes;
+		bool decided = false;
+	};
+
 	struct PendingFilter {
 		vector<idx_t> receivers;
 		shared_ptr<const MemoryStream> message;
@@ -200,6 +217,7 @@ private:
 	std::mutex lock;
 	std::condition_variable changed;
 	idx_t ready_workers = 0;
+	vector<bool> ready_worker_flags;
 	vector<InterruptState> ready_waiters;
 	vector<PendingFilter> pending_filters;
 	vector<PendingClose> pending_closes;
@@ -211,6 +229,8 @@ private:
 	unordered_map<uint32_t, RangeState> range_states;
 	unordered_map<uint32_t, WindowPatchState> window_patch_states;
 	unordered_map<uint32_t, WindowHaloState> window_halo_states;
+	vector<AdaptivePairState> adaptive_pair_states;
+	unordered_set<uint32_t> cancelled_stages;
 	bool started = false;
 	bool outcome_recorded = false;
 	bool pipelines_completed = false;

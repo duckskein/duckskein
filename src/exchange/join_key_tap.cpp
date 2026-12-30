@@ -22,8 +22,13 @@ vector<unique_ptr<Expression>> CreateMinMax(ClientContext &context, const Logica
 	for (const auto &name : {MinFun::Name, MaxFun::Name}) {
 		vector<unique_ptr<Expression>> children;
 		children.push_back(make_uniq<BoundReferenceExpression>(type, 0ULL));
-		result.push_back(FunctionBinder(context).BindAggregateFunction(
-		    GetBuiltinAggregateFunction(context, name, {type}), std::move(children)));
+		auto bound = FunctionBinder(context).BindAggregateFunction(GetBuiltinAggregateFunction(context, name, {type}),
+		                                                           std::move(children));
+		// Collated VARCHAR min/max rewrites to 2-argument arg_min/arg_max, which would read past the 1-column chunk.
+		if (bound->GetChildren().size() != 1) {
+			throw SerializationException("runtime filter key type requires single-argument min/max");
+		}
+		result.push_back(std::move(bound));
 	}
 	return result;
 }

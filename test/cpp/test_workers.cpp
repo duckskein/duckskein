@@ -1032,7 +1032,8 @@ TEST_CASE("Only the Worker that is lost is left out of the next queries (DSK-CLU
 		Run(coordinator, "COPY (SELECT 1) TO '" + outside_file + "'");
 		Run(coordinator, "CALL duckskein_add_worker('test', '" + sender.Endpoint() + "')");
 		REQUIRE_THAT(fixture.cluster.FailDistributed("COPY (FROM source) TO '" + target_dir +
-		                                             "' (FORMAT parquet, PER_THREAD_OUTPUT, APPEND)"),
+		                                             "' (FORMAT parquet, PER_THREAD_OUTPUT, APPEND, "
+		                                             "FILENAME_PATTERN 'copied_{uuid}')"),
 		             Contains("MALFORMED_ROWS"));
 		// The Coordinator still hears of the files of the statement inside the target directory and deletes them,
 		// while refusing to delete paths outside the COPY target directory.

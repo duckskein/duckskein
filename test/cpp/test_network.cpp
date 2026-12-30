@@ -569,6 +569,7 @@ TEST_CASE("A Worker is lost however its connection breaks (DSK-FAIL-007, DSK-FAI
 		    .Message();
 	};
 	string expected = "DuckSkein WORKER_LOST: ";
+	bool expect_peer_name = true;
 	SECTION("closed between two messages") {
 		worker.Finish();
 		expected += "the Worker the peer has closed the connection";
@@ -576,24 +577,39 @@ TEST_CASE("A Worker is lost however its connection breaks (DSK-FAIL-007, DSK-FAI
 	SECTION("closed within a message") {
 		worker.Send("DKSK");
 		worker.Finish();
-		expected += "the connection to";
+		expected += "the connection to the peer failed";
 	}
 	SECTION("silent") {
-		expected += "the connection to";
+		expected += "the connection to the peer failed";
 	}
 	SECTION("damaged") {
 		worker.Send(string(100, 'x'));
-		expected += "the connection to";
+		expected += "the connection to the peer failed";
+	}
+	SECTION("dialed endpoint already present is not duplicated") {
+		auto dialed = TcpStream::Connect(listener.BoundEndpoint(), TransportSettings(), TIMEOUT_MS);
+		Link dialed_link(Allocator::DefaultAllocator(), /*timeout_ms=*/200);
+		const string ep = listener.BoundEndpoint().ToString();
+		const auto dialed_error =
+		    RunWorkerLink(dialed_link, std::move(dialed), ep, [](MessageType, AllocatedData) {}).Message();
+		REQUIRE(StringUtil::Contains(dialed_error, "DuckSkein WORKER_LOST: the connection to " + ep + " failed:"));
+		REQUIRE(!StringUtil::Contains(dialed_error, "failed (the connection to"));
+		worker.Finish();
+		expected += "the Worker the peer has closed the connection";
 	}
 	SECTION("an error of this process is reported as it is") {
 		auto client = TcpStream::Connect(listener.BoundEndpoint(), TransportSettings(), TIMEOUT_MS);
 		listener.Accept();
 		SendText(*client, 1, "x");
 		expected = "IO Error: handler";
+		expect_peer_name = false;
 	}
 	const auto error = run();
 	INFO(error);
 	REQUIRE(StringUtil::Contains(error, expected));
+	if (expect_peer_name) {
+		REQUIRE(StringUtil::Contains(error, "the peer"));
+	}
 }
 
 TEST_CASE("A listener goes on after there was no file descriptor for a connection", "[network]") {

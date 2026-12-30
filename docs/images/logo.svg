@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-labelledby="title">
-  <title id="title">DuckSkein: three ducks in flight, joined by threads</title>
+  <title id="title">DuckSkein: three ducks in flight, joined by slipstream threads</title>
   <defs>
     <linearGradient id="sky" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0" stop-color="#164058"/>
@@ -10,10 +10,15 @@
       <stop offset=".45" stop-color="#FFC933"/>
       <stop offset="1" stop-color="#F6A313"/>
     </linearGradient>
-    <linearGradient id="thread" gradientUnits="userSpaceOnUse" x1="0" y1="250" x2="150" y2="110">
-      <stop offset=".22" stop-color="#46D6C2" stop-opacity="0"/>
-      <stop offset=".65" stop-color="#46D6C2" stop-opacity=".85"/>
-      <stop offset="1" stop-color="#7FF0DF"/>
+    <linearGradient id="thread-upper" gradientUnits="userSpaceOnUse" x1="12" y1="142" x2="150" y2="86">
+      <stop offset="0" stop-color="#46D6C2" stop-opacity="0"/>
+      <stop offset=".45" stop-color="#46D6C2" stop-opacity=".75"/>
+      <stop offset="1" stop-color="#89F4E4" stop-opacity=".95"/>
+    </linearGradient>
+    <linearGradient id="thread-lower" gradientUnits="userSpaceOnUse" x1="86" y1="244" x2="178" y2="112">
+      <stop offset="0" stop-color="#46D6C2" stop-opacity="0"/>
+      <stop offset=".48" stop-color="#46D6C2" stop-opacity=".75"/>
+      <stop offset="1" stop-color="#89F4E4" stop-opacity=".95"/>
     </linearGradient>
     <g id="duck">
       <path fill="#FF6B35" d="M66,-34C73,-31 81,-27.5 90,-27C94.5,-26.5 95,-21.5 91,-19.5C82,-16 73,-16.5 64,-18Z"/>
@@ -27,9 +32,11 @@
     </g>
   </defs>
   <rect width="256" height="256" rx="58" fill="url(#sky)"/>
-  <g fill="none" stroke="url(#thread)" stroke-width="5" stroke-linecap="round">
-    <path d="M4,196C40,178 78,156 130,108"/>
-    <path d="M78,250C112,222 140,186 150,116"/>
+  <g fill="none" stroke-linecap="round">
+    <path d="M10,148C50,126 94,104 146,84" stroke="url(#thread-upper)" stroke-width="4.5"/>
+    <path d="M22,172C62,150 100,128 144,100" stroke="url(#thread-upper)" stroke-width="2.2" stroke-opacity=".5"/>
+    <path d="M90,248C128,214 156,170 170,108" stroke="url(#thread-lower)" stroke-width="4.5"/>
+    <path d="M112,248C144,214 166,172 174,114" stroke="url(#thread-lower)" stroke-width="2.2" stroke-opacity=".5"/>
   </g>
   <use href="#duck" transform="translate(160 96) rotate(-14) scale(0.84)"/>
   <use href="#duck" transform="translate(57 150) rotate(-14) scale(0.5)"/>

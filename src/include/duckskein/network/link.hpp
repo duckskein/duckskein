@@ -52,7 +52,13 @@ enum class MessageType : uint16_t {
 	WINDOW_HALO_INFO = 38,
 	WINDOW_HALO_REQUEST = 39,
 	WINDOW_HALO_SLICE = 40,
-	WINDOW_HALO_DATA = 41
+	WINDOW_HALO_DATA = 41,
+
+	// Stage-boundary adaptive query execution (Coordinator <-> Worker).
+	CANCEL_STAGE = 42,
+	ADAPTIVE_BUILD_STATS = 43,
+	ADAPTIVE_PROBE_STATS = 44,
+	ADAPTIVE_ROUTE = 45
 };
 
 // A connection between two participants of a query. It carries everything that they tell each other, in both

@@ -34,6 +34,7 @@
 #include "duckdb/planner/expression/bound_window_expression.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
 #include "duckskein/exchange/exchange_source.hpp"
+#include "duckskein/execution/adaptive_partial_aggregate.hpp"
 #include "duckskein/execution/coordinator_stage.hpp"
 #include "duckskein/execution/distributed_copy.hpp"
 #include "duckskein/planning/scan_files.hpp"
@@ -553,10 +554,11 @@ public:
 
 Fragmenter::Fragmenter(ClientContext &context_p, PhysicalPlan &physical_plan_p, DistributedPlan &plan_p)
     : context(context_p), physical_plan(physical_plan_p), plan(plan_p), worker_count(plan.workers.size()),
-      max_broadcast_bytes(MaxBroadcastBytes(context_p)) {
+      cost_model(DistributedCostModel::FromContext(context_p, plan.workers.size())) {
 }
 
 PhysicalOperator &Fragmenter::Cut(PhysicalOperator &root) {
+	dp_plan = PhysicalDPPlanner::Analyze(context, root, cost_model);
 	auto rest = Place(root, /*order_matters=*/true);
 	Gather(rest, /*ordered=*/true);
 	if (plan.stages.empty()) {
@@ -846,22 +848,50 @@ Fragment Fragmenter::PlaceChild(PhysicalOperator &op, idx_t child, bool order_ma
 }
 
 Fragment Fragmenter::PlaceCTE(PhysicalCTE &op, bool order_matters, const vector<idx_t> &preferred) {
-	auto body = PlaceChild(op, 0, order_matters);
+	const auto *cte_dec = dp_plan.FindCTEDecision(op);
+	const vector<idx_t> body_pref = cte_dec ? cte_dec->target_hash_columns : vector<idx_t>();
+	auto body = PlaceChild(op, 0, order_matters, body_pref);
+	const bool wants_replicated =
+	    cte_dec && cte_dec->replicate && worker_count > 1 && cost_model.CanBroadcastBytes(EstimateBytes(body.root));
 	const bool can_materialize = !op.cte_body_has_side_effects && !op.cte_scans.empty() &&
-	                             body.coordinator_only.empty() && body.distribution != Distribution::SINGLE &&
-	                             !HasUnvisitedCTEScan(op.children[1].get(), op.table_index);
+	                             body.coordinator_only.empty() &&
+	                             !HasUnvisitedCTEScan(op.children[1].get(), op.table_index) &&
+	                             (body.distribution != Distribution::SINGLE || wants_replicated);
 	if (!can_materialize) {
-		auto consumer = PlaceChild(op, 1, order_matters);
+		auto consumer = PlaceChild(op, 1, order_matters, preferred);
 		return PlaceOnOne(op, {std::move(body), std::move(consumer)}, order_matters);
 	}
-	const bool ordered = body.fixed_order || (op.preserve_order && ShouldPreserveOrder(body));
-	const uint32_t exchange_id = CutMaterializedStage(body, ordered, body.fixed_order);
+	const bool cte_order_needed =
+	    body.fixed_order || (op.preserve_order && (cte_dec ? cte_dec->consumers_need_order : order_matters));
+	const bool ordered = body.fixed_order || (cte_order_needed && ShouldPreserveOrder(body));
+	uint32_t exchange_id = 0;
+	Distribution cte_dist = body.distribution;
+	vector<idx_t> cte_hash = body.hash_columns;
+	bool cte_fixed_order = body.fixed_order;
+	if (wants_replicated && body.distribution != Distribution::REPLICATED) {
+		exchange_id = CutReplicatedMaterializedStage(body, ordered, body.fixed_order);
+		cte_dist = Distribution::REPLICATED;
+		cte_hash.clear();
+		cte_fixed_order = ordered && body.fixed_order;
+	} else {
+		if (cte_dec && cte_dec->enforce_repartition && !cte_dec->target_hash_columns.empty() &&
+		    body.distribution == Distribution::PARTITIONED && !ordered &&
+		    !IsPartitionedBy(body, cte_dec->target_hash_columns)) {
+			if (!TryCommitDeferredSubset(body, cte_dec->target_hash_columns, cte_dec->target_hash_columns)) {
+				body = Repartition(body, cte_dec->target_hash_columns, NullKeys::TOGETHER);
+			}
+		}
+		exchange_id = CutMaterializedStage(body, ordered, body.fixed_order);
+		cte_dist = body.distribution;
+		cte_hash = body.hash_columns;
+		cte_fixed_order = body.fixed_order;
+	}
 
 	// Register in a scoped map so nested CTEs and exception unwinding both keep the map consistent.
 	const auto prev = materialized_ctes.find(op.table_index);
 	const bool had_prev = prev != materialized_ctes.end();
 	const MaterializedCTEInfo prev_info = had_prev ? prev->second : MaterializedCTEInfo {};
-	materialized_ctes[op.table_index] = {exchange_id, body.distribution, body.hash_columns, body.fixed_order};
+	materialized_ctes[op.table_index] = {exchange_id, cte_dist, std::move(cte_hash), cte_fixed_order};
 	struct ScopeGuard {
 		unordered_map<TableIndex, MaterializedCTEInfo> &map;
 		TableIndex key;
@@ -1120,13 +1150,18 @@ Fragment Fragmenter::PlaceRowWise(PhysicalOperator &op, bool order_matters, cons
 }
 
 Fragment Fragmenter::PlaceJoin(PhysicalOperator &op, bool order_matters, const vector<idx_t> &preferred) {
+	const auto *dp_decision = dp_plan.FindOpDecision(op);
+	const auto &effective_preferred =
+	    !preferred.empty() ? preferred : (dp_decision ? dp_decision->preferred_hash_columns : preferred);
+	const PhysicalOperator *orig_left_op = &op.children[0].get();
+	const PhysicalOperator *orig_right_op = &op.children[1].get();
 	vector<idx_t> left_pref;
 	vector<idx_t> right_pref;
 	const auto join_keys = GetJoinKeys(op);
 	bool aligned_join_prefs = false;
 	if (op.type == PhysicalOperatorType::HASH_JOIN) {
 		const auto &hash_join = op.Cast<PhysicalHashJoin>();
-		const auto chosen = ChooseJoinKeyIndices(op, join_keys, preferred);
+		const auto chosen = ChooseJoinKeyIndices(op, join_keys, effective_preferred);
 		if (!chosen.empty()) {
 			left_pref.reserve(chosen.size());
 			right_pref.reserve(chosen.size());
@@ -1142,17 +1177,21 @@ Fragment Fragmenter::PlaceJoin(PhysicalOperator &op, bool order_matters, const v
 			const double right_bytes = EstimateBytes(op.children[1].get());
 			const auto left_rows = static_cast<double>(op.children[0].get().estimated_cardinality);
 			const auto right_rows = static_cast<double>(op.children[1].get().estimated_cardinality);
-			if (!preferred.empty() && CanReplicate(type, JoinSide::RIGHT) && right_bytes <= max_broadcast_bytes &&
-			    CostOfCopying(right_rows, right_bytes, worker_count) < CostOfMoving(left_bytes)) {
-				left_pref = MapPreferredToJoinSide(hash_join, JoinSide::LEFT, preferred);
+			if (!effective_preferred.empty() && CanReplicate(type, JoinSide::RIGHT) &&
+			    cost_model.CanBroadcastBytes(right_bytes) &&
+			    cost_model.WorkerBroadcastCost(right_rows, right_bytes) <
+			        cost_model.RepartitionCost(left_rows, left_bytes)) {
+				left_pref = MapPreferredToJoinSide(hash_join, JoinSide::LEFT, effective_preferred);
 			}
 			const bool left_forwarded = !left_pref.empty();
 			if (!left_forwarded) {
 				left_pref = join_keys.left;
 			}
-			if (!preferred.empty() && CanReplicate(type, JoinSide::LEFT) && left_bytes <= max_broadcast_bytes &&
-			    CostOfCopying(left_rows, left_bytes, worker_count) < CostOfMoving(right_bytes)) {
-				right_pref = MapPreferredToJoinSide(hash_join, JoinSide::RIGHT, preferred);
+			if (!effective_preferred.empty() && CanReplicate(type, JoinSide::LEFT) &&
+			    cost_model.CanBroadcastBytes(left_bytes) &&
+			    cost_model.WorkerBroadcastCost(left_rows, left_bytes) <
+			        cost_model.RepartitionCost(right_rows, right_bytes)) {
+				right_pref = MapPreferredToJoinSide(hash_join, JoinSide::RIGHT, effective_preferred);
 			}
 			const bool right_forwarded = !right_pref.empty();
 			if (!right_forwarded) {
@@ -1240,7 +1279,8 @@ Fragment Fragmenter::PlaceJoin(PhysicalOperator &op, bool order_matters, const v
 		right = PlaceChild(op, 1, order_matters, right_pref);
 	}
 	if (!FindWorkerObstacle(context, op).empty() || !left.coordinator_only.empty() ||
-	    !CollocateJoinSides(op, left, right, preserve_left, preserve_right, preferred)) {
+	    !CollocateJoinSides(op, left, right, orig_left_op, orig_right_op, preserve_left, preserve_right,
+	                        effective_preferred)) {
 		return PlaceOnOne(op, {left, right}, order_matters);
 	}
 	Attach(op.children[0], left);
@@ -1463,8 +1503,9 @@ vector<idx_t> Fragmenter::InferNarrowKeys(const PhysicalOperator &op, const vect
 	}
 }
 
-bool Fragmenter::CollocateJoinSides(const PhysicalOperator &join, Fragment &left, Fragment &right, bool preserve_left,
-                                    bool preserve_right, const vector<idx_t> &preferred) {
+bool Fragmenter::CollocateJoinSides(const PhysicalOperator &join, Fragment &left, Fragment &right,
+                                    const PhysicalOperator *orig_left_op, const PhysicalOperator *orig_right_op,
+                                    bool preserve_left, bool preserve_right, const vector<idx_t> &preferred) {
 	if (left.distribution != Distribution::PARTITIONED && right.distribution != Distribution::PARTITIONED) {
 		return left.distribution == Distribution::REPLICATED && right.distribution == Distribution::REPLICATED &&
 		       !IsVolatile(join);
@@ -1476,9 +1517,34 @@ bool Fragmenter::CollocateJoinSides(const PhysicalOperator &join, Fragment &left
 		// fewer keys than a local run.
 		return false;
 	}
+	const double left_rows = static_cast<double>(left.root.get().estimated_cardinality);
+	const double right_rows = static_cast<double>(right.root.get().estimated_cardinality);
 	const double left_bytes = EstimateBytes(left.root);
 	const double right_bytes = EstimateBytes(right.root);
-	const auto cut_broadcast = [&](const Fragment &side, bool preserve_side_order) {
+	const auto is_shared_broadcast_hit = [&](const Fragment &side, const PhysicalOperator *orig_op,
+	                                         bool preserve_side_order) {
+		if (preserve_side_order || !orig_op || !side.inputs.empty() || !side.coordinator_only.empty() ||
+		    worker_count <= 1) {
+			return false;
+		}
+		const auto *shared_key = dp_plan.FindSharedBroadcastKey(*orig_op);
+		return shared_key && shared_broadcasts.count(*shared_key) > 0;
+	};
+	const auto cut_broadcast = [&](const Fragment &side, const PhysicalOperator *orig_op, bool preserve_side_order) {
+		if (!preserve_side_order && orig_op && side.inputs.empty() && side.coordinator_only.empty() &&
+		    worker_count > 1) {
+			if (const auto *shared_key = dp_plan.FindSharedBroadcastKey(*orig_op)) {
+				const auto it = shared_broadcasts.find(*shared_key);
+				if (it != shared_broadcasts.end()) {
+					return CreateMaterializedSource(it->second, Distribution::REPLICATED, {}, /*fixed_order=*/false,
+					                                side.root.get().estimated_cardinality);
+				}
+				const uint32_t id = CutReplicatedMaterializedStage(side, /*ordered=*/false, /*fixed_order=*/false);
+				shared_broadcasts.emplace(*shared_key, id);
+				return CreateMaterializedSource(id, Distribution::REPLICATED, {}, /*fixed_order=*/false,
+				                                side.root.get().estimated_cardinality);
+			}
+		}
 		Exchange exchange;
 		exchange.kind = ExchangeKind::BROADCAST;
 		if (!join.IsSource() && preserve_side_order) {
@@ -1492,33 +1558,43 @@ bool Fragmenter::CollocateJoinSides(const PhysicalOperator &join, Fragment &left
 	if (!right.coordinator_only.empty()) {
 		// Otherwise, the Coordinator gets the rows of the left side and joins them itself. It cannot send a left side,
 		// which the Workers would read only while somebody takes their rows. See CoordinatorStage.
+		const double coord_bcast = cost_model.CoordinatorBroadcastCost(right_rows, right_bytes);
+		const double coord_gather =
+		    cost_model.GatherCost(left_rows, left_bytes) +
+		    static_cast<double>(worker_count - 1) * static_cast<double>(join.estimated_cardinality);
 		if (left.distribution != Distribution::PARTITIONED || !CanReplicate(type, JoinSide::RIGHT) ||
-		    right_bytes * static_cast<double>(worker_count) >= left_bytes) {
+		    coord_bcast >= coord_gather) {
 			return false;
 		}
-		right = cut_broadcast(right, preserve_right);
+		right = cut_broadcast(right, orig_right_op, preserve_right);
 		return true;
 	}
 	const auto keys = GetJoinKeys(join);
 	const bool has_keys = keys.Exist();
-	const auto cost_of_copying = [&](const Fragment &copied, JoinSide side, double bytes, const Fragment &other) {
+	const auto cost_of_copying = [&](const Fragment &copied, const PhysicalOperator *orig_op, JoinSide side,
+	                                 bool preserve_side_order, double rows, double bytes, const Fragment &other) {
 		if (other.distribution != Distribution::PARTITIONED || !CanReplicate(type, side)) {
 			return IMPOSSIBLE;
 		}
-		if (copied.distribution == Distribution::REPLICATED) {
+		if (copied.distribution == Distribution::REPLICATED ||
+		    is_shared_broadcast_hit(copied, orig_op, preserve_side_order)) {
 			return 0.0;
 		}
-		if (has_keys && bytes > max_broadcast_bytes) {
+		if (has_keys && !cost_model.CanBroadcastBytes(bytes)) {
 			return IMPOSSIBLE;
 		}
-		const auto rows = static_cast<double>(copied.root.get().estimated_cardinality);
-		return CostOfCopying(rows, bytes, worker_count);
+		return cost_model.WorkerBroadcastCost(rows, bytes);
 	};
 	// An AsOf join finds the best match of a row on the left, so it needs all candidates in one place.
-	const double copy_left = is_asof ? IMPOSSIBLE : cost_of_copying(left, JoinSide::LEFT, left_bytes, right);
-	const double copy_right = cost_of_copying(right, JoinSide::RIGHT, right_bytes, left);
+	const double copy_left =
+	    is_asof ? IMPOSSIBLE
+	            : cost_of_copying(left, orig_left_op, JoinSide::LEFT, preserve_left, left_rows, left_bytes, right);
+	const double copy_right =
+	    cost_of_copying(right, orig_right_op, JoinSide::RIGHT, preserve_right, right_rows, right_bytes, left);
 
-	const double move_both = has_keys ? CostOfMoving(left_bytes + right_bytes) : IMPOSSIBLE;
+	const double move_both = has_keys ? cost_model.RepartitionCost(left_rows, left_bytes) +
+	                                        cost_model.RepartitionCost(right_rows, right_bytes)
+	                                  : IMPOSSIBLE;
 	// A side that is partitioned by some of the keys can stay where it is.
 	const auto left_partner = MapColumns(right.hash_columns, keys.right, keys.left);
 	const auto right_partner = MapColumns(left.hash_columns, keys.left, keys.right);
@@ -1599,16 +1675,19 @@ bool Fragmenter::CollocateJoinSides(const PhysicalOperator &join, Fragment &left
 	const double colocate_both = can_colocate_both ? 0.0 : IMPOSSIBLE;
 	double move_left = IMPOSSIBLE;
 	if (!left_partner.empty()) {
-		move_left = (left.hash_columns == left_partner || left_matches_right_deferred) ? 0.0 : CostOfMoving(left_bytes);
+		move_left = (left.hash_columns == left_partner || left_matches_right_deferred)
+		                ? 0.0
+		                : cost_model.RepartitionCost(left_rows, left_bytes);
 	} else if (!one_right_left_cols.empty()) {
-		move_left = CostOfMoving(left_bytes);
+		move_left = cost_model.RepartitionCost(left_rows, left_bytes);
 	}
 	double move_right = IMPOSSIBLE;
 	if (!right_partner.empty()) {
-		move_right =
-		    (right.hash_columns == right_partner || right_matches_left_deferred) ? 0.0 : CostOfMoving(right_bytes);
+		move_right = (right.hash_columns == right_partner || right_matches_left_deferred)
+		                 ? 0.0
+		                 : cost_model.RepartitionCost(right_rows, right_bytes);
 	} else if (!one_left_right_cols.empty()) {
-		move_right = CostOfMoving(right_bytes);
+		move_right = cost_model.RepartitionCost(right_rows, right_bytes);
 	}
 
 	const auto null_matches_for = [&](const vector<idx_t> &indices) {
@@ -1661,11 +1740,11 @@ bool Fragmenter::CollocateJoinSides(const PhysicalOperator &join, Fragment &left
 	};
 	if (best == copy_right) {
 		if (right.distribution != Distribution::REPLICATED) {
-			right = cut_broadcast(right, preserve_right);
+			right = cut_broadcast(right, orig_right_op, preserve_right);
 		}
 	} else if (best == copy_left) {
 		if (left.distribution != Distribution::REPLICATED) {
-			left = cut_broadcast(left, preserve_left);
+			left = cut_broadcast(left, orig_left_op, preserve_left);
 		}
 	} else if (best == colocate_both) {
 		CommitDeferred(left, both_left_plan);
@@ -1736,6 +1815,24 @@ Fragment Fragmenter::PlaceUnion(PhysicalOperator &op, bool order_matters, const 
 		return PlaceOnOne(op, std::move(children), order_matters);
 	}
 	if (partitioned) {
+		const auto *dp_decision = dp_plan.FindOpDecision(op);
+		const bool dp_forced_union = dp_decision && !dp_decision->union_target_hash.empty();
+		vector<idx_t> target_hash = dp_forced_union ? dp_decision->union_target_hash : vector<idx_t>();
+		if (target_hash.empty() && !preferred.empty()) {
+			for (const auto &child : children) {
+				if (child.distribution == Distribution::PARTITIONED && !child.hash_columns.empty() &&
+				    std::all_of(child.hash_columns.begin(), child.hash_columns.end(), [&](idx_t col) {
+					    return std::find(preferred.begin(), preferred.end(), col) != preferred.end();
+				    })) {
+					target_hash = child.hash_columns;
+					break;
+				}
+			}
+		}
+		if (!target_hash.empty() &&
+		    !std::all_of(target_hash.begin(), target_hash.end(), [&](idx_t col) { return col < op.types.size(); })) {
+			target_hash.clear();
+		}
 		for (idx_t i = 0; i < children.size(); i++) {
 			auto &child = children[i];
 			// One Worker has the rows, or adds them. The others can do their part of the work on them.
@@ -1745,7 +1842,10 @@ Fragment Fragmenter::PlaceUnion(PhysicalOperator &op, bool order_matters, const 
 			const bool reads_from_coordinator =
 			    i > 0 && std::any_of(child.inputs.begin(), child.inputs.end(),
 			                         [&](uint32_t input) { return plan.IsRunByCoordinator(input); });
-			if (spread || reads_from_coordinator) {
+			if (!target_hash.empty() && child.hash_columns != target_hash &&
+			    (spread || reads_from_coordinator || dp_forced_union)) {
+				child = Repartition(child, target_hash, NullKeys::TOGETHER);
+			} else if (spread || reads_from_coordinator) {
 				child = Repartition(child, vector<idx_t>());
 			}
 		}
@@ -1785,6 +1885,9 @@ Fragment Fragmenter::PlaceUnion(PhysicalOperator &op, bool order_matters, const 
 }
 
 Fragment Fragmenter::PlaceAggregate(PhysicalOperator &op, const vector<idx_t> &preferred) {
+	const auto *dp_decision = dp_plan.FindOpDecision(op);
+	const auto &effective_preferred =
+	    !preferred.empty() ? preferred : (dp_decision ? dp_decision->preferred_hash_columns : preferred);
 	vector<idx_t> child_preferred;
 	if (op.type == PhysicalOperatorType::PARTITIONED_AGGREGATE) {
 		child_preferred = GetColumns(op.Cast<PhysicalPartitionedAggregate>().groups);
@@ -1795,9 +1898,9 @@ Fragment Fragmenter::PlaceAggregate(PhysicalOperator &op, const vector<idx_t> &p
 		}
 	}
 	const auto &child_types = op.children[0].get().types;
-	if (!child_preferred.empty() && !preferred.empty()) {
+	if (!child_preferred.empty() && !effective_preferred.empty()) {
 		vector<idx_t> narrowed;
-		for (const auto out_col : preferred) {
+		for (const auto out_col : effective_preferred) {
 			if (out_col < child_preferred.size()) {
 				const idx_t col = child_preferred[out_col];
 				if (std::find(narrowed.begin(), narrowed.end(), col) == narrowed.end()) {
@@ -1829,11 +1932,11 @@ Fragment Fragmenter::PlaceAggregate(PhysicalOperator &op, const vector<idx_t> &p
 	const bool reads_scan_directly = child.distribution == Distribution::SINGLE && child.inputs.empty();
 	if (op.type == PhysicalOperatorType::PARTITIONED_AGGREGATE && !reads_scan_directly) {
 		auto result = PlaceAggregate(MakeHashAggregate(op.Cast<PhysicalPartitionedAggregate>()), std::move(child),
-		                             child_preferred);
+		                             child_preferred, effective_preferred);
 		result.preserves_insertion_order = true;
 		return result;
 	}
-	return PlaceAggregate(op, std::move(child), child_preferred);
+	return PlaceAggregate(op, std::move(child), child_preferred, effective_preferred);
 }
 
 PhysicalOperator &Fragmenter::MakeHashAggregate(const PhysicalPartitionedAggregate &op) {
@@ -1845,11 +1948,25 @@ PhysicalOperator &Fragmenter::MakeHashAggregate(const PhysicalPartitionedAggrega
 	return result;
 }
 
-Fragment Fragmenter::PlaceAggregate(PhysicalOperator &op, Fragment child, const vector<idx_t> &preferred_groups) {
-	if (child.distribution != Distribution::PARTITIONED || !FindWorkerObstacle(context, op).empty()) {
+Fragment Fragmenter::PlaceAggregate(PhysicalOperator &op, Fragment child, const vector<idx_t> &preferred_groups,
+                                    const vector<idx_t> &preferred_out) {
+	if (!FindWorkerObstacle(context, op).empty()) {
 		return PlaceOnOne(op, {child}, false);
 	}
 	const auto aggregation = DescribeAggregation(op);
+	// Pure DISTINCT / GROUP BY deduplication (no aggregate functions) over a REPLICATED input is deterministic and
+	// keeps REPLICATED on every Worker with zero exchange (e.g., IN (SELECT k FROM replicated_cte)).
+	if (child.distribution == Distribution::REPLICATED && aggregation.aggregates.empty() && !IsVolatile(op)) {
+		Attach(op.children[0], child);
+		child.root = op;
+		child.hash_columns.clear();
+		child.fixed_order = false;
+		child.preserves_insertion_order = false;
+		return child;
+	}
+	if (child.distribution != Distribution::PARTITIONED) {
+		return PlaceOnOne(op, {child}, false);
+	}
 	const auto group_columns = aggregation.grouping_sets.empty() ? GetColumns(aggregation.groups) : vector<idx_t>();
 	const auto groups = Range(aggregation.groups.size());
 	const auto make_aggregate = [&](const vector<LogicalType> &types, vector<unique_ptr<Expression>> aggregates,
@@ -1884,7 +2001,53 @@ Fragment Fragmenter::PlaceAggregate(PhysicalOperator &op, Fragment child, const 
 		child.root =
 		    make_aggregate(split.types, std::move(split.export_states), CopyAll(aggregation.groups), false, child);
 		child.hash_columns.clear();
-		auto states = group_columns.empty() ? CutStage(child, ExchangeKind::GATHER) : Repartition(child, groups);
+		vector<idx_t> repart_groups;
+		if (aggregation.grouping_sets.empty()) {
+			repart_groups = groups;
+		} else if (!aggregation.groups.empty()) {
+			// When every grouping set shares a non-empty key intersection (e.g. GROUP BY k, ROLLUP(a, b)), partial
+			// states can repartition in parallel on that common intersection instead of gathering to one Worker.
+			for (const auto idx : aggregation.grouping_sets[0]) {
+				const idx_t col = idx;
+				if (col >= aggregation.groups.size()) {
+					continue;
+				}
+				const bool in_all = std::all_of(aggregation.grouping_sets.begin() + 1, aggregation.grouping_sets.end(),
+				                                [&](const GroupingSet &gs) { return gs.count(idx) > 0; });
+				if (in_all) {
+					repart_groups.push_back(col);
+				}
+			}
+			if (AreAllBoolean(split.types, repart_groups)) {
+				repart_groups.clear();
+			}
+		}
+		if (!repart_groups.empty() && !preferred_out.empty()) {
+			vector<idx_t> narrowed;
+			for (const auto out_col : preferred_out) {
+				if (std::find(repart_groups.begin(), repart_groups.end(), out_col) != repart_groups.end() &&
+				    std::find(narrowed.begin(), narrowed.end(), out_col) == narrowed.end()) {
+					narrowed.push_back(out_col);
+				}
+			}
+			if (!narrowed.empty() && !AreAllBoolean(split.types, narrowed)) {
+				repart_groups = std::move(narrowed);
+			}
+		}
+		auto states = repart_groups.empty() ? CutStage(child, ExchangeKind::GATHER) : Repartition(child, repart_groups);
+		if (!states.inputs.empty()) {
+			plan.stages[states.inputs.back()].is_partial_aggregate = true;
+		}
+		// Enable streaming adaptive partial aggregation on single-grouping-set 2-stage grouped aggregates only when
+		// estimated input rows exceed one sampling window per Worker so small aggregates keep native cross-task merge.
+		const idx_t input_est = op.children[0].get().estimated_cardinality;
+		if (!repart_groups.empty() && aggregation.grouping_sets.empty() && !aggregation.groups.empty() &&
+		    !states.inputs.empty() && input_est >= AdaptivePartialAggregate::SAMPLE_ROWS * plan.workers.size()) {
+			auto &partial_ex = plan.exchanges[states.inputs.back()];
+			if (partial_ex.kind == ExchangeKind::REPARTITION && !partial_ex.ordered) {
+				partial_ex.adaptive_partial_agg = true;
+			}
+		}
 		for (idx_t i = 0; i < aggregation.grouping_functions.size(); i++) {
 			split.results.push_back(make_uniq<BoundReferenceExpression>(LogicalType::BIGINT, split.types.size()));
 			split.types.push_back(LogicalType::BIGINT);
@@ -1901,7 +2064,21 @@ Fragment Fragmenter::PlaceAggregate(PhysicalOperator &op, Fragment child, const 
 		return PlaceOnOne(op, {child}, false);
 	}
 	if (partitioned_groups.empty()) {
-		child = Repartition(child, group_columns);
+		vector<idx_t> target_cols = group_columns;
+		if (!preferred_out.empty()) {
+			vector<idx_t> narrow_in;
+			for (const auto out_col : preferred_out) {
+				if (out_col < group_columns.size() &&
+				    std::find(narrow_in.begin(), narrow_in.end(), group_columns[out_col]) == narrow_in.end()) {
+					narrow_in.push_back(group_columns[out_col]);
+				}
+			}
+			if (!narrow_in.empty() && !AreAllBoolean(child.root.get().types, narrow_in)) {
+				target_cols = std::move(narrow_in);
+			}
+		}
+		child = Repartition(child, std::move(target_cols));
+		partitioned_groups = MapColumns(child.hash_columns, group_columns, groups);
 	}
 	KeepNullKeysTogether(child);
 	Attach(op.children[0], child);
@@ -2103,7 +2280,12 @@ Fragment Fragmenter::PlaceCopy(PhysicalCopyToFile &copy) {
 		changes.Set(copy.file_path, local_fs.MakePathAbsolute(copy.file_path, ClientData::Get(context).file_opener));
 	}
 	string file_tag;
-	if (!copy.filename_pattern.HasUUID()) {
+	// Tag both non-UUID patterns and DuckDB's default APPEND pattern ("{uuid}" with no literal prefix/suffix) so
+	// failure cleanup can identify files created by this query without trusting arbitrary FILE_CREATED paths.
+	const bool is_default_append_pattern =
+	    copy.overwrite_mode == CopyOverwriteMode::COPY_APPEND && copy.filename_pattern.HasUUID() &&
+	    copy.filename_pattern.SerializeSegments().empty() && copy.filename_pattern.SerializeBase().empty();
+	if (!copy.filename_pattern.HasUUID() || is_default_append_pattern) {
 		file_tag = UUID::ToString(UUID::GenerateRandomUUID());
 		FilenamePattern unique_names;
 		unique_names.SetFilenamePattern("data_" + file_tag + "_{uuid}");
@@ -2303,6 +2485,38 @@ uint32_t Fragmenter::CutMaterializedStage(const Fragment &fragment, bool ordered
 	exchange.window_patch = std::move(window_patch);
 	exchange.window_halo = std::move(window_halo);
 	exchange.types = override_types ? *override_types : root.types;
+	exchange.producers = stage.participants;
+
+	plan.stages.push_back(std::move(stage));
+	plan.exchanges.push_back(std::move(exchange));
+	stage_roots.push_back(root);
+	sources.emplace_back();
+	return stage.id;
+}
+
+uint32_t Fragmenter::CutReplicatedMaterializedStage(const Fragment &fragment, bool ordered, bool fixed_order) {
+	auto &root = fragment.root.get();
+	Stage stage;
+	stage.id = NumericCast<uint32_t>(plan.stages.size());
+	if (!fragment.coordinator_only.empty()) {
+		stage.participants = {plan.Coordinator()};
+	} else if (fragment.distribution == Distribution::PARTITIONED) {
+		stage.participants = Range(worker_count);
+	} else {
+		stage.participants = {stage.id % worker_count};
+	}
+	stage.input_exchanges = RegisterInputExchanges(fragment.inputs, stage.participants);
+	if (fragment.coordinator_only.empty()) {
+		stage.plans = EncodePlans(root, stage.participants);
+	}
+
+	Exchange exchange;
+	exchange.id = stage.id;
+	exchange.kind = ExchangeKind::MATERIALIZED;
+	exchange.replicated = true;
+	exchange.ordered = ordered;
+	exchange.fixed_order = fixed_order;
+	exchange.types = root.types;
 	exchange.producers = stage.participants;
 
 	plan.stages.push_back(std::move(stage));

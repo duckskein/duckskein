@@ -177,9 +177,20 @@ TEST_CASE("Multi-key join feeding GROUP BY and WINDOW eliminates extra shuffle (
 		REQUIRE(reparts == 2);
 	}
 
-	SECTION("Standalone multi-key join keeps all join keys when no downstream subset benefits") {
-		// Materialized CTE body is placed without a downstream hint, so it must keep (k1, k2):
-		// GROUP BY (k1, k2) needs 0 extra shuffle (2 total), while GROUP BY k1 needs 1 extra shuffle (3 total).
+	SECTION("Standalone multi-key join keeps all join keys while materialized CTE propagates downstream narrowing") {
+		// Without any downstream consumer needing a subset, a standalone multi-key join keeps both (k1, k2): even when
+		// k1 is constant across all rows, hashing on (k1, k2) spreads rows evenly across all 3 Workers.
+		fixture.Create("skew_a", 6000, "0::BIGINT AS k1, i % 100 AS k2, i AS x");
+		fixture.Create("skew_b", 6000, "0::BIGINT AS k1, i % 100 AS k2, i * 2 AS y");
+		const string standalone = "SELECT count(*), sum(skew_a.x + skew_b.y) FROM skew_a JOIN skew_b ON skew_a.k1 = "
+		                          "skew_b.k1 AND skew_a.k2 = skew_b.k2";
+		cluster.Compare(standalone);
+		const auto analyzed = GetText(cluster.Coordinator(), "EXPLAIN ANALYZE " + standalone);
+		INFO(analyzed);
+		REQUIRE(analyzed.find("6000 to one") == string::npos);
+
+		// Global CTE demand propagation passes GROUP BY k1 down into the materialized CTE body, eliminating the extra
+		// shuffle for both full_group and narrow_group (2 repartitions each).
 		const string full_group = "WITH j AS MATERIALIZED (SELECT a.k1, a.k2, a.x + b.y AS v FROM a "
 		                          "JOIN b ON a.k1 = b.k1 AND a.k2 = b.k2) "
 		                          "SELECT k1, k2, list(v ORDER BY v) FROM j GROUP BY k1, k2";
@@ -189,7 +200,7 @@ TEST_CASE("Multi-key join feeding GROUP BY and WINDOW eliminates extra shuffle (
 		cluster.Compare(full_group);
 		cluster.Compare(narrow_group);
 		REQUIRE(CountRepartitions(cluster, full_group) == 2);
-		REQUIRE(CountRepartitions(cluster, narrow_group) == 3);
+		REQUIRE(CountRepartitions(cluster, narrow_group) == 2);
 	}
 }
 

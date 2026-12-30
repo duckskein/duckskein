@@ -21,10 +21,13 @@
 #include "duckskein/common/settings.hpp"
 #include "duckskein/exchange/join_key_tap.hpp"
 #include "duckskein/execution/coordinator_query.hpp"
+#include "duckskein/planning/aqe_planner.hpp"
+#include "duckskein/planning/cost_model.hpp"
 #include "duckskein/planning/fragmenter.hpp"
 #include "duckskein/planning/join_order.hpp"
 #include "duckskein/planning/plan_operators.hpp"
 #include "duckskein/planning/runtime_filter_planner.hpp"
+#include "duckskein/planning/zonemap_stats.hpp"
 
 namespace duckdb {
 namespace duckskein {
@@ -179,11 +182,14 @@ public:
 		};
 		for (auto &exchange : plan->exchanges) {
 			exchange.spooled = !placement.settings.exchange_spool_uri.empty() &&
-			                   exchange.kind != ExchangeKind::MATERIALIZED && !exchange.consumers.empty() &&
-			                   !has_coordinator(exchange.consumers) && !has_coordinator(exchange.producers);
+			                   (exchange.kind != ExchangeKind::MATERIALIZED || exchange.replicated) &&
+			                   !exchange.consumers.empty() && !has_coordinator(exchange.consumers) &&
+			                   !has_coordinator(exchange.producers);
 		}
-		plan->filters = PlanRuntimeFilters(*plan, fragmenter.StageRoots(), *root,
-		                                   placement.settings.runtime_filter_max_wait_ms > 0);
+		plan->filters =
+		    PlanRuntimeFilters(*plan, fragmenter.StageRoots(), *root, placement.settings.runtime_filter_max_wait_ms > 0,
+		                       Settings::Get<DefaultCollationSetting>(context));
+		PlanAQE(*plan, fragmenter.StageRoots(), *root);
 		fragmenter.KeepChanges();
 		fragmenter.SetPlan(plan);
 		if (placement.only_explain) {
@@ -283,7 +289,8 @@ unique_ptr<JoinOrderSearch> SearchJoinOrder(OptimizerExtensionInput &input, cons
 	    placement.workers.size() < 2) {
 		return nullptr;
 	}
-	return MakeJoinOrderSearch(input.context, plan, placement.workers.size(), MaxBroadcastBytes(input.context));
+	return MakeJoinOrderSearch(input.context, plan,
+	                           DistributedCostModel::FromContext(input.context, placement.workers.size()));
 }
 
 void PlaceStatement(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
@@ -327,6 +334,7 @@ void PlaceStatement(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> 
 	// collector misses FIXED_ORDER and BatchIndex support on the underlying ExchangeSource (scrambling rows when
 	// preserve_insertion_order = false).
 	auto inner = std::move(cursor.get());
+	RefineLogicalPlanCardinalities(context, *inner);
 	statement.get() = make_uniq<LogicalDistributedStatement>(std::move(inner), std::move(placement));
 }
 

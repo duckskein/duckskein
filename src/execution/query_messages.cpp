@@ -8,6 +8,7 @@
 #include "duckdb/common/path.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/decimal.hpp"
+#include "duckdb/common/unordered_set.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/secret/default_secrets.hpp"
@@ -207,6 +208,108 @@ WindowHaloDataMessage WindowHaloDataMessage::Deserialize(Deserializer &deseriali
 	return result;
 }
 
+void CancelStageMessage::Serialize(Serializer &serializer) const {
+	serializer.WriteProperty(100, "stage", stage);
+}
+
+CancelStageMessage CancelStageMessage::Deserialize(Deserializer &deserializer) {
+	CancelStageMessage result;
+	deserializer.ReadProperty(100, "stage", result.stage);
+	return result;
+}
+
+void AdaptiveBuildStatsMessage::Serialize(Serializer &serializer) const {
+	serializer.WriteProperty(100, "pair_id", pair_id);
+	serializer.WriteProperty(101, "rows", rows);
+	serializer.WriteProperty(102, "bytes", bytes);
+	serializer.WriteProperty(103, "overflowed", overflowed);
+}
+
+AdaptiveBuildStatsMessage AdaptiveBuildStatsMessage::Deserialize(Deserializer &deserializer) {
+	AdaptiveBuildStatsMessage result;
+	deserializer.ReadProperty(100, "pair_id", result.pair_id);
+	deserializer.ReadProperty(101, "rows", result.rows);
+	deserializer.ReadProperty(102, "bytes", result.bytes);
+	deserializer.ReadProperty(103, "overflowed", result.overflowed);
+	return result;
+}
+
+void AdaptiveHashCount::Serialize(Serializer &serializer) const {
+	serializer.WriteProperty(100, "hash", hash);
+	serializer.WriteProperty(101, "count", count);
+}
+
+AdaptiveHashCount AdaptiveHashCount::Deserialize(Deserializer &deserializer) {
+	AdaptiveHashCount result;
+	deserializer.ReadProperty(100, "hash", result.hash);
+	deserializer.ReadProperty(101, "count", result.count);
+	return result;
+}
+
+void AdaptiveProbeStatsMessage::Serialize(Serializer &serializer) const {
+	serializer.WriteProperty(100, "pair_id", pair_id);
+	serializer.WriteProperty(101, "sampled_rows", sampled_rows);
+	serializer.WriteProperty(102, "top_hashes", top_hashes);
+}
+
+AdaptiveProbeStatsMessage AdaptiveProbeStatsMessage::Deserialize(Deserializer &deserializer) {
+	constexpr idx_t MAX_ADAPTIVE_HASHES = 64;
+	AdaptiveProbeStatsMessage result;
+	deserializer.ReadProperty(100, "pair_id", result.pair_id);
+	deserializer.ReadProperty(101, "sampled_rows", result.sampled_rows);
+	deserializer.ReadProperty(102, "top_hashes", result.top_hashes);
+	if (result.top_hashes.size() > MAX_ADAPTIVE_HASHES) {
+		throw SerializationException("too many adaptive probe heavy-hitter hashes");
+	}
+	if (result.sampled_rows == 0 && !result.top_hashes.empty()) {
+		throw SerializationException("adaptive probe stats row count and heavy-hitter list are inconsistent");
+	}
+	unordered_set<uint64_t> seen;
+	idx_t count_sum = 0;
+	for (const auto &hc : result.top_hashes) {
+		if (hc.count == 0 || hc.count > result.sampled_rows || !seen.insert(hc.hash).second ||
+		    hc.count > result.sampled_rows - count_sum) {
+			throw SerializationException("malformed adaptive probe heavy-hitter counts");
+		}
+		count_sum += hc.count;
+	}
+	return result;
+}
+
+void AdaptiveRouteMessage::Serialize(Serializer &serializer) const {
+	serializer.WriteProperty(100, "pair_id", pair_id);
+	serializer.WriteProperty<uint8_t>(101, "mode", static_cast<uint8_t>(mode));
+	serializer.WriteProperty(102, "hot_hashes", hot_hashes);
+}
+
+AdaptiveRouteMessage AdaptiveRouteMessage::Deserialize(Deserializer &deserializer) {
+	constexpr idx_t MAX_ADAPTIVE_HASHES = 64;
+	AdaptiveRouteMessage result;
+	deserializer.ReadProperty(100, "pair_id", result.pair_id);
+	const auto raw_mode = deserializer.ReadProperty<uint8_t>(101, "mode");
+	if (raw_mode > static_cast<uint8_t>(AdaptiveRouteMode::HYBRID_SKEW)) {
+		throw SerializationException("unknown adaptive route mode");
+	}
+	result.mode = static_cast<AdaptiveRouteMode>(raw_mode);
+	deserializer.ReadProperty(102, "hot_hashes", result.hot_hashes);
+	if (result.hot_hashes.size() > MAX_ADAPTIVE_HASHES) {
+		throw SerializationException("too many adaptive hot hashes");
+	}
+	if (result.mode != AdaptiveRouteMode::HYBRID_SKEW && !result.hot_hashes.empty()) {
+		throw SerializationException("hot hashes are only valid for HYBRID_SKEW adaptive routing");
+	}
+	if (result.mode == AdaptiveRouteMode::HYBRID_SKEW && result.hot_hashes.empty()) {
+		throw SerializationException("HYBRID_SKEW adaptive routing requires at least one hot hash");
+	}
+	unordered_set<uint64_t> seen;
+	for (const auto h : result.hot_hashes) {
+		if (!seen.insert(h).second) {
+			throw SerializationException("duplicate hot hash in adaptive route message");
+		}
+	}
+	return result;
+}
+
 void ThrowMalformedMessage(const std::exception &error) {
 	ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "MALFORMED_MESSAGE", ErrorData(error).RawMessage());
 }
@@ -271,7 +374,7 @@ StartQueryMessage StartQueryMessage::Deserialize(Deserializer &deserializer) {
 		list.ReadObject([&](Deserializer &object) {
 			SessionSemanticsEntry entry;
 			object.ReadProperty(100, "name", entry.name);
-			object.ReadProperty(101, "value", entry.value);
+			entry.value = object.ReadProperty<CheckedWireScalarValue>(101, "value").value;
 			result.session.entries.push_back(std::move(entry));
 		});
 	});
@@ -291,9 +394,17 @@ StartQueryMessage StartQueryMessage::Deserialize(Deserializer &deserializer) {
 	if (result.workers.empty() || result.position >= result.workers.size()) {
 		throw SerializationException("worker position is out of range");
 	}
+	unordered_set<uint32_t> seen_stages;
 	for (const auto &task : result.tasks) {
 		if (task.stage >= result.exchanges.size()) {
 			throw SerializationException("stage task refers to an unknown exchange");
+		}
+		if (!seen_stages.insert(task.stage).second) {
+			throw SerializationException("duplicate stage task");
+		}
+		const auto &producers = result.exchanges[task.stage].producers;
+		if (std::find(producers.begin(), producers.end(), result.position) == producers.end()) {
+			throw SerializationException("stage task worker is not a producer of its exchange");
 		}
 	}
 	for (const auto &filter : result.filters) {

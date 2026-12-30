@@ -53,6 +53,9 @@ public:
 	string Describe() const;
 	// Selects the keys that may be in the filter, which must have a Bloom filter. The answer for NULL means nothing.
 	idx_t Select(const Vector &keys, Vector &hashes, idx_t count, SelectionVector &result) const;
+	// Returns false if `val` is provably absent from this filter's [min, max] bounds or Bloom filter (used for
+	// dynamic partition pruning of Hive-partitioned files). Returns true conservatively on incompatible types.
+	bool MayMatchValue(const Value &val) const;
 
 	// Returns the type of `filter_column` in `scan.column_ids`, or throws SerializationException if not filterable.
 	static const LogicalType &FilterColumnType(const PhysicalTableScan &scan, idx_t filter_column);

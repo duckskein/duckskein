@@ -17,6 +17,7 @@ class PhysicalPlan;
 
 namespace duckskein {
 
+class AdaptiveRouteGate;
 struct TransportSettings;
 
 // The part of a distributed query that this Worker runs.
@@ -56,6 +57,8 @@ private:
 	void StartThread(std::function<void()> run);
 	void HandleCoordinatorMessage(MessageType type, AllocatedData payload);
 	bool IsStopping() const;
+	bool IsStageCancelled(uint32_t stage) const;
+	shared_ptr<AdaptiveRouteGate> GetOrCreateAdaptiveGate(uint32_t pair_id);
 	void ConnectToWorkers();
 	void Stop();
 	bool HasIncompleteCopy(const Link &link) const;
@@ -64,16 +67,17 @@ private:
 	void ReportError(const ErrorData &error);
 
 	void RunStage(const StageTask &task);
+	void DrainReplicatedMaterialized(uint32_t exchange_id);
 	// Executes a stage and returns true only if it completed without being stopped or having its output cancelled.
 	bool ExecuteStage(ClientContext &context, const StageTask &task);
-	bool IsStopping();
 	// Adds the operators of a stage to an empty plan and returns the last one, once the stage may run.
 	PhysicalOperator &RestorePlan(ClientContext &context, const StageTask &task, PhysicalPlan &plan);
 	// Waits until the query runs, eagerly for any non-late-eligible filters when runtime_filter_max_wait_ms > 0, and
 	// up to runtime_filter_max_wait_ms for remaining late-eligible runtime filters.
 	void WaitForStart(uint32_t stage);
 	// Returns the last operator, which can be a new one.
-	PhysicalOperator &ApplyRuntimeFilters(PhysicalPlan &plan, PhysicalOperator &stage_root, uint32_t stage);
+	PhysicalOperator &ApplyRuntimeFilters(ClientContext &context, PhysicalPlan &plan, PhysicalOperator &stage_root,
+	                                      uint32_t stage);
 
 	DatabaseInstance &db;
 	const TransportSettings &settings;
@@ -81,6 +85,8 @@ private:
 	// Declared before `exchanges` so the authenticated spool FileSystem outlives all SpoolWriters/SpoolInputs.
 	unique_ptr<QuerySecretSession> spool_session;
 	QueryExchanges exchanges;
+	// Runtime filter IDs targeting at least one stage assigned to this Worker (immutable after construction).
+	unordered_set<uint32_t> expected_filter_ids;
 
 	mutable std::mutex lock;
 	std::condition_variable changed;
@@ -103,6 +109,9 @@ private:
 	unordered_map<uint32_t, vector<WindowHaloRangeSliceRequest>> window_halo_requests;
 	unordered_map<uint32_t, IncomingWindowHalo> window_halo_data;
 	unordered_set<uint32_t> completed_window_halos;
+	unordered_set<uint32_t> cancelled_stages;
+	unordered_map<uint32_t, shared_ptr<AdaptiveRouteGate>> adaptive_gates;
+	unordered_map<uint32_t, shared_ptr<ClientContext>> stage_contexts;
 	vector<shared_ptr<ClientContext>> contexts;
 	// What a COPY has written, and where each COPY stage reports that
 	vector<string> written_files;

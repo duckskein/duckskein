@@ -631,16 +631,6 @@ double EstimateValueBytes(const LogicalType &type) {
 	return static_cast<double>(TypeIsConstantSize(physical_type) ? GetTypeIdSize(physical_type) : VARIABLE_SIZE_BYTES);
 }
 
-double CostOfMoving(double bytes) {
-	constexpr double ROWS_PER_BYTE = 0.1;
-	return bytes * ROWS_PER_BYTE;
-}
-
-double CostOfCopying(double rows, double bytes, idx_t worker_count) {
-	const auto copies = static_cast<double>(worker_count);
-	return (copies - 1) * rows + copies * CostOfMoving(bytes);
-}
-
 double MaxBroadcastBytes(ClientContext &context) {
 	constexpr double HARD_LIMIT_BYTES = 256.0 * 1024.0 * 1024.0;
 	constexpr double MEMORY_FRACTION = 8.0;

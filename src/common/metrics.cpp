@@ -18,6 +18,10 @@ vector<MetricEntry> MetricsRegistry::Snapshot(DatabaseInstance &db) const {
 	const auto running = RunningQueries::Get(db);
 	// Kept in strict alphabetical order by metric name.
 	return {
+	    {"adaptive_agg_bypasses", "counter", adaptive_agg_bypasses.load(std::memory_order_relaxed)},
+	    {"aqe_broadcast_switches", "counter", aqe_broadcast_switches.load(std::memory_order_relaxed)},
+	    {"aqe_skew_joins", "counter", aqe_skew_joins.load(std::memory_order_relaxed)},
+	    {"aqe_stages_short_circuited", "counter", aqe_stages_short_circuited.load(std::memory_order_relaxed)},
 	    {"buffer_memory_limit_bytes", "gauge", buffer_manager.GetMaxMemory()},
 	    {"buffer_memory_used_bytes", "gauge", buffer_manager.GetUsedMemory()},
 	    {"clusters_configured", "gauge", clusters->ListClusters().size()},
@@ -27,6 +31,7 @@ vector<MetricEntry> MetricsRegistry::Snapshot(DatabaseInstance &db) const {
 	    {"coordinator_queries_failed", "counter", coordinator_queries_failed.load(std::memory_order_relaxed)},
 	    {"coordinator_queries_started", "counter", coordinator_queries_started.load(std::memory_order_relaxed)},
 	    {"coordinator_queries_succeeded", "counter", coordinator_queries_succeeded.load(std::memory_order_relaxed)},
+	    {"dpp_files_pruned", "counter", dpp_files_pruned.load(std::memory_order_relaxed)},
 	    {"exchange_bytes_received", "counter", exchange_bytes_received.load(std::memory_order_relaxed)},
 	    {"exchange_bytes_sent", "counter", exchange_bytes_sent.load(std::memory_order_relaxed)},
 	    {"exchange_rows_received", "counter", exchange_rows_received.load(std::memory_order_relaxed)},

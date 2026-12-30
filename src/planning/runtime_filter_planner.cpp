@@ -99,15 +99,30 @@ optional_idx GetFilterColumn(const PhysicalTableScan &scan, idx_t column) {
 	return position;
 }
 
-bool CanBeKey(const LogicalType &type) {
-	return !type.IsNested() && type.id() != LogicalTypeId::INTERVAL;
+bool CanBeKey(const LogicalType &type, const string &default_collation) {
+	if (type.IsNested() || type.id() == LogicalTypeId::INTERVAL || type.id() == LogicalTypeId::TIME_TZ ||
+	    type.id() == LogicalTypeId::BIT || type.id() == LogicalTypeId::ENUM || type.id() == LogicalTypeId::TYPE ||
+	    type.id() == LogicalTypeId::SQLNULL) {
+		return false;
+	}
+	if (type.id() == LogicalTypeId::VARCHAR) {
+		auto collation = StringUtil::Lower(StringType::GetCollation(type));
+		if (collation.empty()) {
+			collation = StringUtil::Lower(default_collation);
+		}
+		if (!collation.empty() && collation != "binary" && collation != "c" && collation != "posix") {
+			return false;
+		}
+	}
+	return true;
 }
 
 class RuntimeFilterPlanner {
 public:
 	RuntimeFilterPlanner(const DistributedPlan &plan_p, const vector<reference<PhysicalOperator>> &stage_roots_p,
-	                     bool allow_eager_only_p)
-	    : plan(plan_p), stage_roots(stage_roots_p), allow_eager_only(allow_eager_only_p) {
+	                     bool allow_eager_only_p, string default_collation_p)
+	    : plan(plan_p), stage_roots(stage_roots_p), allow_eager_only(allow_eager_only_p),
+	      default_collation(std::move(default_collation_p)) {
 	}
 
 	// Plans the filters of the joins in a stage, or in the part of the plan that is no stage.
@@ -125,7 +140,7 @@ public:
 			for (idx_t condition_idx = 0; condition_idx < join.conditions.size(); condition_idx++) {
 				const auto &condition = join.conditions[condition_idx];
 				if (condition.GetComparisonType() != ExpressionType::COMPARE_EQUAL ||
-				    !CanBeKey(condition.GetRHS().GetReturnType())) {
+				    !CanBeKey(condition.GetRHS().GetReturnType(), default_collation)) {
 					continue;
 				}
 				const auto probe_key = GetSourceColumn(condition.GetLHS());
@@ -215,7 +230,10 @@ private:
 			const auto &join = op.Cast<PhysicalHashJoin>();
 			const auto source = GetJoinColumn(join, column);
 			const auto other_side = source.side == JoinSide::LEFT ? JoinSide::RIGHT : JoinSide::LEFT;
-			if (!source.column.IsValid() || !CanReplicate(join.join_type, other_side)) {
+			// Never push runtime filters below a SINGLE join: dropping a probe row before NextSingleJoin would suppress
+			// "More than one row returned by a subquery used as an expression".
+			if (!source.column.IsValid() || join.join_type == JoinType::SINGLE ||
+			    !CanReplicate(join.join_type, other_side)) {
 				return false;
 			}
 			// Filtering a hash join's build side (children[1]) can empty it and skip the probe pipeline (children[0])
@@ -438,6 +456,7 @@ private:
 	const DistributedPlan &plan;
 	const vector<reference<PhysicalOperator>> &stage_roots;
 	const bool allow_eager_only = true;
+	const string default_collation;
 	mutable unordered_map<uint32_t, bool> stage_volatile;
 	bool build_is_filtered = false;
 };
@@ -446,8 +465,9 @@ private:
 
 vector<RuntimeFilter> PlanRuntimeFilters(const DistributedPlan &plan,
                                          const vector<reference<PhysicalOperator>> &stage_roots,
-                                         PhysicalOperator &coordinator_root, bool allow_eager_only) {
-	RuntimeFilterPlanner planner(plan, stage_roots, allow_eager_only);
+                                         PhysicalOperator &coordinator_root, bool allow_eager_only,
+                                         const string &default_collation) {
+	RuntimeFilterPlanner planner(plan, stage_roots, allow_eager_only, default_collation);
 	// Every join comes before those on its build side. It may filter their rows.
 	planner.PlanFiltersOf(optional_idx(), coordinator_root);
 	for (idx_t stage = stage_roots.size(); stage > 0; stage--) {
