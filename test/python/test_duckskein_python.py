@@ -164,11 +164,14 @@ def test_builtin_duckskein_surface() -> None:
         ]
         assert settings == [
             "duckskein_cluster",
+            "duckskein_exchange_compression",
             "duckskein_exchange_credit_bytes",
+            "duckskein_exchange_mode",
             "duckskein_exchange_spool_uri",
             "duckskein_execution",
             "duckskein_insecure_plaintext",
             "duckskein_max_concurrent_queries",
+            "duckskein_runtime_filter_max_wait_ms",
             "duckskein_tls_ca_path",
             "duckskein_tls_cert_path",
             "duckskein_tls_key_path",
@@ -187,6 +190,7 @@ def test_builtin_duckskein_surface() -> None:
             "duckskein_create_cluster",
             "duckskein_drop_cluster",
             "duckskein_exchange",
+            "duckskein_last_placement",
             "duckskein_load_cluster",
             "duckskein_metrics",
             "duckskein_queries",
@@ -198,7 +202,7 @@ def test_builtin_duckskein_surface() -> None:
             "duckskein_workers",
         ]
         metrics = read_metrics(con)
-        assert len(metrics) == 21
+        assert len(metrics) == 32
         assert metrics["clusters_configured"] == ("gauge", 0)
         assert metrics["buffer_memory_limit_bytes"][1] > 0
     finally:

@@ -30,6 +30,7 @@
 #include "duckskein/execution/distributed_copy.hpp"
 #include "duckskein/execution/window_exchange.hpp"
 #include "duckskein/execution/worker_connection.hpp"
+#include "duckskein/network/connection_pool.hpp"
 #include "duckskein/planning/plan_operators.hpp"
 #include "duckskein/planning/scan_files.hpp"
 
@@ -217,7 +218,7 @@ WorkerQuery::WorkerQuery(DatabaseInstance &db_p, const TransportSettings &settin
 	}
 }
 
-void WorkerQuery::ServeCoordinator(unique_ptr<TcpStream> connection) {
+unique_ptr<TcpStream> WorkerQuery::ServeCoordinator(unique_ptr<TcpStream> connection) {
 	if (message.tasks.empty()) {
 		exchanges.GetLink(Coordinator()).Send(MessageType::QUERY_READY);
 	}
@@ -232,17 +233,22 @@ void WorkerQuery::ServeCoordinator(unique_ptr<TcpStream> connection) {
 		}
 	}
 	auto &link = exchanges.GetLink(Coordinator());
+	unique_ptr<TcpStream> reusable;
 	try {
-		link.Run(std::move(connection), [this](MessageType type, AllocatedData payload) {
-			try {
-				HandleCoordinatorMessage(type, std::move(payload));
-			} catch (const std::exception &ex) {
-				// Stays until the Coordinator stops the query. Otherwise the other Workers would report that they have
-				// lost this one, maybe before its error arrives.
-				ReportError(ErrorData(ex));
-			}
-		});
+		link.Run(
+		    std::move(connection),
+		    [this](MessageType type, AllocatedData payload) {
+			    try {
+				    HandleCoordinatorMessage(type, std::move(payload));
+			    } catch (const std::exception &ex) {
+				    // Stays until the Coordinator stops the query. Otherwise the other Workers would report that they
+				    // have lost this one, maybe before its error arrives.
+				    ReportError(ErrorData(ex));
+			    }
+		    },
+		    &reusable);
 	} catch (const std::exception &ex) {
+		reusable.reset();
 		const ErrorData error(ex);
 		// Without a connection, there is nobody to tell. If STOP_QUERY already ran, its discard_files decision and
 		// QUERY_STOPPED reply are final, so only flush the already-queued QUERY_STOPPED before returning.
@@ -265,6 +271,7 @@ void WorkerQuery::ServeCoordinator(unique_ptr<TcpStream> connection) {
 		}
 	}
 	if (!received_stop_query) {
+		reusable.reset();
 		// Close the Coordinator link and wait for any in-flight write to settle before Stop(), so racing
 		// ExchangeOutput::Finish() calls cannot enqueue EXCHANGE_END onto a dead link and written_seq is final.
 		link.CloseAndWait();
@@ -276,6 +283,7 @@ void WorkerQuery::ServeCoordinator(unique_ptr<TcpStream> connection) {
 		DiscardFiles();
 	}
 	stopped = true;
+	return reusable;
 }
 
 void WorkerQuery::StartThread(std::function<void()> run) {
@@ -287,6 +295,9 @@ void WorkerQuery::StartThread(std::function<void()> run) {
 }
 
 void WorkerQuery::HandleCoordinatorMessage(MessageType type, AllocatedData payload) {
+	if (received_stop_query) {
+		return;
+	}
 	switch (type) {
 	case MessageType::RUN_QUERY:
 		ConnectToWorkers();
@@ -508,12 +519,21 @@ void WorkerQuery::HandleCoordinatorMessage(MessageType type, AllocatedData paylo
 	case MessageType::STOP_QUERY: {
 		const auto stop = DecodeMessage<StopQueryMessage>(payload);
 		received_stop_query = true;
-		Stop();
+		Stop(/*allow_peer_end_session=*/stop.end_session && !stop.discard_files);
 		if (stop.discard_files) {
 			DiscardFiles();
 		}
 		stopped = true;
-		exchanges.GetLink(Coordinator()).Send(MessageType::QUERY_STOPPED);
+		auto &coord_link = exchanges.GetLink(Coordinator());
+		coord_link.Send(MessageType::QUERY_STOPPED);
+		bool clean = false;
+		{
+			std::lock_guard<std::mutex> guard(lock);
+			clean = !failed;
+		}
+		if (clean && !stop.discard_files && stop.end_session) {
+			coord_link.EndSession();
+		}
 		break;
 	}
 	default:
@@ -556,45 +576,114 @@ void WorkerQuery::ConnectToWorkers() {
 			continue;
 		}
 		StartThread([this, worker]() {
-			try {
-				const JoinQueryMessage join {message.query_id, message.position};
-				ServeWorker(worker, ConnectToWorker(message.workers[worker], settings, MessageType::JOIN_QUERY,
-				                                    *EncodeMessage(join)));
-			} catch (const std::exception &ex) {
-				ReportError(ErrorData(ex));
+			shared_ptr<ConnectionPool> pool;
+			shared_ptr<MetricsRegistry> metrics;
+			shared_ptr<const MemoryStream> join_msg;
+			bool allow_pool = true;
+			for (idx_t attempt = 0; attempt < 2; attempt++) {
+				bool reused = false;
+				bool received_any = false;
+				unique_ptr<TcpStream> reusable;
+				ErrorData error;
+				{
+					std::lock_guard<std::mutex> guard(lock);
+					if (stopping || (attempt == 0 && !joined_workers.insert(worker).second)) {
+						return;
+					}
+					connected_workers++;
+				}
+				try {
+					if (!pool) {
+						pool = ConnectionPool::Get(db);
+						metrics = MetricsRegistry::Get(db);
+						join_msg = EncodeMessage(JoinQueryMessage {message.query_id, message.position});
+					}
+					auto connection =
+					    ConnectToWorker(message.workers[worker], settings, MessageType::JOIN_QUERY, *join_msg,
+					                    allow_pool ? pool.get() : nullptr, metrics.get(), &reused);
+					constexpr uint32_t PEER_END_GRACE_MS = 1000;
+					error = RunWorkerLink(
+					    exchanges.GetLink(worker), std::move(connection), message.workers[worker],
+					    [&](MessageType type, AllocatedData payload) {
+						    received_any = true;
+						    exchanges.HandleMessage(worker, type, std::move(payload));
+					    },
+					    &reusable, PEER_END_GRACE_MS);
+				} catch (const std::exception &ex) {
+					error = ErrorData(ex);
+				}
+				{
+					std::lock_guard<std::mutex> guard(lock);
+					connected_workers--;
+				}
+				changed.notify_all();
+				// If a reused keep-alive socket hit a peer idle-close race before any frame arrived and no outgoing
+				// messages were enqueued on the link yet, retry once on a fresh TCP/mTLS connection.
+				if (attempt == 0 && reused && !received_any && error.HasError() &&
+				    IsDuckSkeinError(error, DuckSkeinErrorClass::WORKER_LOST) && !IsStopping() &&
+				    exchanges.GetLink(worker).ResetIfUnused() && !IsStopping()) {
+					allow_pool = false;
+					continue;
+				}
+				if (error.HasError()) {
+					const bool query_stopping = IsStopping();
+					ReportError(error);
+					if (!query_stopping && pool) {
+						pool->Invalidate(message.workers[worker]);
+					}
+				} else if (reusable && pool) {
+					pool->Release(message.workers[worker], settings, std::move(reusable));
+				}
+				return;
 			}
 		});
 	}
 }
 
-void WorkerQuery::ServeWorker(idx_t worker, unique_ptr<TcpStream> connection) {
+unique_ptr<TcpStream> WorkerQuery::ServeWorker(idx_t worker, unique_ptr<TcpStream> connection) {
 	{
 		std::lock_guard<std::mutex> guard(lock);
 		if (stopping || worker >= Coordinator() || worker == message.position ||
 		    !joined_workers.insert(worker).second) {
-			return;
+			return nullptr;
 		}
 		connected_workers++;
 	}
-	ReportError(RunWorkerLink(
+	// Always decrement `connected_workers` and wake Stop(), even if ReportError() throws under memory pressure.
+	struct ConnectedWorkerGuard {
+		WorkerQuery &query;
+		~ConnectedWorkerGuard() {
+			{
+				std::lock_guard<std::mutex> guard(query.lock);
+				query.connected_workers--;
+			}
+			query.changed.notify_all();
+		}
+	} connected_guard {*this};
+	constexpr uint32_t PEER_END_GRACE_MS = 1000;
+	unique_ptr<TcpStream> reusable;
+	const auto error = RunWorkerLink(
 	    exchanges.GetLink(worker), std::move(connection), message.workers[worker],
-	    [&](MessageType type, AllocatedData payload) { exchanges.HandleMessage(worker, type, std::move(payload)); }));
-	{
-		std::lock_guard<std::mutex> guard(lock);
-		connected_workers--;
+	    [&](MessageType type, AllocatedData payload) { exchanges.HandleMessage(worker, type, std::move(payload)); },
+	    &reusable, PEER_END_GRACE_MS);
+	if (error.HasError()) {
+		ReportError(error);
 	}
-	changed.notify_all();
+	return reusable;
 }
 
 void WorkerQuery::ReportError(const ErrorData &error) {
+	// Encode and enqueue QUERY_FAILED before setting `failed = true` so an allocation failure cannot leave `failed`
+	// true without notifying the Coordinator (which would stall keep-alive teardown).
+	const auto encoded = EncodeMessage(QueryFailedMessage {error});
 	{
 		std::lock_guard<std::mutex> guard(lock);
 		// The other errors are consequences of the first one, or of the end of the query.
 		if (failed || stopping) {
 			return;
 		}
+		exchanges.GetLink(Coordinator()).Send(MessageType::QUERY_FAILED, encoded);
 		failed = true;
-		exchanges.GetLink(Coordinator()).Send(MessageType::QUERY_FAILED, EncodeMessage(QueryFailedMessage {error}));
 	}
 	changed.notify_all();
 }
@@ -603,7 +692,7 @@ void WorkerQuery::Abort() {
 	exchanges.GetLink(Coordinator()).Close();
 }
 
-void WorkerQuery::Stop() {
+void WorkerQuery::Stop(bool allow_peer_end_session) {
 	vector<shared_ptr<ClientContext>> to_interrupt;
 	vector<shared_ptr<AdaptiveRouteGate>> gates_to_cancel;
 	{
@@ -626,6 +715,22 @@ void WorkerQuery::Stop() {
 	exchanges.Fail(ErrorData(InterruptException()));
 	for (const auto &context : to_interrupt) {
 		context->Interrupt();
+	}
+	bool clean_peer_end = false;
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		clean_peer_end = allow_peer_end_session && !failed && received_stop_query;
+	}
+	if (clean_peer_end) {
+		constexpr uint32_t PEER_SESSION_END_TIMEOUT_MS = 200;
+		for (idx_t worker = 0; worker < Coordinator(); worker++) {
+			if (worker != message.position) {
+				exchanges.GetLink(worker).EndSession();
+			}
+		}
+		std::unique_lock<std::mutex> guard(lock);
+		changed.wait_for(guard, std::chrono::milliseconds(PEER_SESSION_END_TIMEOUT_MS),
+		                 [this]() { return connected_workers == 0; });
 	}
 	for (idx_t worker = 0; worker < Coordinator(); worker++) {
 		if (worker != message.position) {

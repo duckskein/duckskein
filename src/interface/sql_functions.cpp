@@ -8,6 +8,7 @@
 #include "duckskein/common/error.hpp"
 #include "duckskein/common/metrics.hpp"
 #include "duckskein/execution/running_queries.hpp"
+#include "duckskein/planning/statement_placement.hpp"
 
 namespace duckdb {
 namespace duckskein {
@@ -127,6 +128,17 @@ row_list_t ListMetrics(ClientContext &context, const vector<Value> &) {
 	return result;
 }
 
+row_list_t GetLastPlacement(ClientContext &context, const vector<Value> &) {
+	PlacementRecord record;
+	if (!TryGetLastPlacement(context, record)) {
+		return {};
+	}
+	return {{Value(record.execution_mode), record.reason.empty() ? Value(LogicalType::VARCHAR) : Value(record.reason),
+	         record.cluster_name.empty() ? Value(LogicalType::VARCHAR) : Value(record.cluster_name),
+	         Value::UBIGINT(record.workers_used), Value::UBIGINT(record.stages),
+	         Value::UBIGINT(record.direct_exchanges), Value::UBIGINT(record.spooled_exchanges)}};
+}
+
 } // namespace
 
 void RegisterSqlFunctions(ExtensionLoader &loader) {
@@ -216,6 +228,13 @@ void RegisterSqlFunctions(ExtensionLoader &loader) {
 	loader.RegisterFunction(CreateFunction("duckskein_metrics", {"metric_name", "metric_type", "value"},
 	                                       {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::UBIGINT},
 	                                       ListMetrics));
+
+	loader.RegisterFunction(CreateFunction(
+	    "duckskein_last_placement",
+	    {"execution_mode", "reason", "cluster_name", "workers_used", "stages", "direct_exchanges", "spooled_exchanges"},
+	    {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::UBIGINT, LogicalType::UBIGINT,
+	     LogicalType::UBIGINT, LogicalType::UBIGINT},
+	    GetLastPlacement));
 
 	auto save_cluster = CreateFunction("duckskein_save_cluster", {"path", "clusters_saved"},
 	                                   {LogicalType::VARCHAR, LogicalType::UBIGINT},

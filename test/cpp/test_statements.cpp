@@ -271,6 +271,7 @@ TEST_CASE("Relative exchange spool URIs resolve against the Coordinator working 
 	const auto previous = std::filesystem::current_path();
 	std::filesystem::current_path(directory.Path(""));
 	try {
+		Run(coordinator, "SET duckskein_exchange_mode = 'object_store'");
 		Run(coordinator, "SET duckskein_exchange_spool_uri = 'rel_spool'");
 		cluster.Compare("SELECT g, sum(i) FROM '" + directory.Path("*.parquet") + "' GROUP BY g");
 		REQUIRE(std::filesystem::exists(directory.Path("rel_spool")));

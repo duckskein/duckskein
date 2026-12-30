@@ -142,6 +142,7 @@ TEST_CASE("Distributed global ORDER BY uses RANGE exchange and preserves order (
 
 	SECTION("With spooled exchanges") {
 		const auto spool = fixture.directory.Path("spool");
+		Run(connection, "SET duckskein_exchange_mode = 'object_store'");
 		Run(connection, "SET duckskein_exchange_spool_uri = '" + spool + "'");
 		Run(connection, "SET preserve_insertion_order = false");
 		fixture.CompareAll({basic_order, "SELECT i, a, b FROM fact ORDER BY a * 7 + b DESC, i ASC",

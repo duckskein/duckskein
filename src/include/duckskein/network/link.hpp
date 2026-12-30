@@ -58,7 +58,10 @@ enum class MessageType : uint16_t {
 	CANCEL_STAGE = 42,
 	ADAPTIVE_BUILD_STATS = 43,
 	ADAPTIVE_PROBE_STATS = 44,
-	ADAPTIVE_ROUTE = 45
+	ADAPTIVE_ROUTE = 45,
+
+	// Clean end-of-session sentinel allowing both sides to return an established TCP/mTLS stream to keep-alive pooling.
+	SESSION_END = 46
 };
 
 // A connection between two participants of a query. It carries everything that they tell each other, in both
@@ -81,11 +84,17 @@ public:
 	// Enqueues a message for delivery. Returns a monotonic sequence number (> 0), or 0 if the link is already closed.
 	uint64_t Send(MessageType type, shared_ptr<const MemoryStream> payload = nullptr);
 
-	// Uses the connection until one side closes the link, and passes every received message to `handler`. Throws if
-	// the connection breaks, or what the handler throws. That does not close the link, so that the peer does not take
-	// an error of this side for a lost connection before the error has been reported. Only a link without a thread that
-	// writes is closed at once.
-	void Run(unique_ptr<TcpStream> connection, const handler_t &handler);
+	// Uses the connection until one side closes the link or both sides cleanly exchange SESSION_END, passing every
+	// received message to `handler`. When `reusable_out` is non-null and both sides cleanly finish via SESSION_END
+	// without error, moves the intact stream into `*reusable_out` instead of closing it.
+	void Run(unique_ptr<TcpStream> connection, const handler_t &handler, unique_ptr<TcpStream> *reusable_out = nullptr,
+	         uint32_t peer_end_grace_ms = 0);
+
+	// Enqueues SESSION_END once and rejects further Send() calls so the writer exits cleanly without closing `stream`.
+	void EndSession();
+	// Resets a failed Link for a single retry if and only if no application messages were ever enqueued (next_seq == 0)
+	// and EndSession() was not called. Joins any writer thread and returns true on reset.
+	bool ResetIfUnused();
 
 	// Waits until all queued messages are written or the link is closed, and any in-flight write has finished.
 	// Must not be called before Run().
@@ -110,6 +119,7 @@ private:
 	};
 
 	void Write();
+	void CloseInternal();
 
 	Allocator &allocator;
 	const uint32_t timeout_ms;
@@ -122,6 +132,11 @@ private:
 	bool writing = false;
 	unique_ptr<TcpStream> stream;
 	bool closed = false;
+	bool externally_closed = false;
+	bool stop_writer = false;
+	bool dropped_send = false;
+	bool session_ending = false;
+	bool session_end_written = false;
 	std::exception_ptr write_error;
 	std::thread writer;
 };

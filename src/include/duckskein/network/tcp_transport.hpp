@@ -46,6 +46,14 @@ public:
 	// Any thread may close the connection. Threads that read or write return at once.
 	void Close();
 
+	// Non-blocking liveness check for an idle pooled stream: true only if neither closed nor errored and no unexpected
+	// bytes are pending on the socket or TLS buffer.
+	bool IsIdleHealthy() const;
+
+	// Blocks until bytes/EOF/error arrive on the socket (or buffered TLS data is pending), Close() is called, or
+	// `timeout_ms` elapses. Returns true when the stream is ready to read, false on timeout or local close.
+	bool WaitReadable(uint32_t timeout_ms) const;
+
 private:
 	const unique_ptr<Impl> impl;
 };

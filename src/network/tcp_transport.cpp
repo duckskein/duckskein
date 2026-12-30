@@ -191,6 +191,13 @@ SslContext CreateSslContext(const TransportSettings &settings, bool is_server) {
 	}
 	SSL_CTX_set_mode(context.get(), SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
 	SSL_CTX_set_verify(context.get(), SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, nullptr);
+#ifdef TLS1_3_VERSION
+	if (is_server) {
+		// Connections are reused via ConnectionPool rather than TLS session resumption; suppress post-handshake
+		// NewSessionTicket records so idle TLS 1.3 sockets stay silent for non-blocking liveness checks.
+		SSL_CTX_set_num_tickets(context.get(), 0);
+	}
+#endif
 	return context;
 }
 
@@ -311,6 +318,9 @@ struct TcpStream::Impl {
 			               [&](short events) { Wait(events, timeout_ms); });
 		}
 		while (true) {
+			if (closed.load(std::memory_order_acquire)) {
+				return 0;
+			}
 			const auto count = ::recv(socket.fd, target, limit, 0);
 			if (count >= 0) {
 				return UnsafeNumericCast<idx_t>(count);
@@ -372,8 +382,8 @@ struct TcpStream::Impl {
 	// Empty without TLS. OpenSSL does not support reading and writing at the same time.
 	SslConnection ssl;
 	std::mutex ssl_lock;
-	// Whether this side has closed the TLS connection
-	bool closed = false;
+	// Whether this side has closed the stream (checked lock-free by IsIdleHealthy()).
+	std::atomic<bool> closed {false};
 };
 
 TcpStream::TcpStream(unique_ptr<Impl> impl_p) : impl(std::move(impl_p)) {
@@ -477,13 +487,79 @@ void TcpStream::Close() {
 	if (impl->ssl) {
 		// tells the peer that nothing is missing
 		std::lock_guard<std::mutex> guard(impl->ssl_lock);
-		if (!impl->closed && SSL_is_init_finished(impl->ssl.get())) {
+		if (!impl->closed.load(std::memory_order_relaxed) && SSL_is_init_finished(impl->ssl.get())) {
 			SSL_shutdown(impl->ssl.get());
 		}
-		impl->closed = true;
+		impl->closed.store(true, std::memory_order_release);
+	} else {
+		impl->closed.store(true, std::memory_order_release);
 	}
 	// This wakes the other threads. The descriptor stays reserved until none of them can use it any more.
 	::shutdown(impl->socket.fd, SHUT_RDWR);
+}
+
+bool TcpStream::IsIdleHealthy() const {
+	if (impl->closed.load(std::memory_order_acquire)) {
+		return false;
+	}
+	if (impl->ssl) {
+		std::lock_guard<std::mutex> guard(impl->ssl_lock);
+		if (impl->closed.load(std::memory_order_relaxed) || SSL_has_pending(impl->ssl.get()) != 0) {
+			return false;
+		}
+	}
+	pollfd entry {impl->socket.fd, POLLIN | POLLERR | POLLHUP, 0};
+	int ready;
+	do {
+		ready = ::poll(&entry, 1, 0);
+	} while (ready < 0 && errno == EINTR);
+	return ready == 0;
+}
+
+bool TcpStream::WaitReadable(uint32_t timeout_ms) const {
+	if (impl->closed.load(std::memory_order_acquire)) {
+		return false;
+	}
+	if (impl->ssl) {
+		std::lock_guard<std::mutex> guard(impl->ssl_lock);
+		if (impl->closed.load(std::memory_order_relaxed)) {
+			return false;
+		}
+		if (SSL_has_pending(impl->ssl.get()) != 0) {
+			return true;
+		}
+	}
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+	bool polled_once = false;
+	while (true) {
+		if (impl->closed.load(std::memory_order_acquire)) {
+			return false;
+		}
+		const auto now = std::chrono::steady_clock::now();
+		int wait_ms = 0;
+		if (now >= deadline) {
+			if (polled_once) {
+				return false;
+			}
+		} else {
+			const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+			wait_ms =
+			    static_cast<int>(MinValue<int64_t>(MaxValue<int64_t>(remaining, 1), NumericLimits<int>::Maximum()));
+		}
+		pollfd entry {impl->socket.fd, POLLIN | POLLERR | POLLHUP, 0};
+		const int ready = ::poll(&entry, 1, wait_ms);
+		if (ready < 0) {
+			if (errno == EINTR) {
+				continue;
+			}
+			return false;
+		}
+		polled_once = true;
+		if (ready == 0) {
+			continue;
+		}
+		return !impl->closed.load(std::memory_order_acquire);
+	}
 }
 
 //===--------------------------------------------------------------------===//

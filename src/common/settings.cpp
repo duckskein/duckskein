@@ -44,6 +44,30 @@ void CheckExchangeCredit(ClientContext &, SetScope, Value &value) {
 	}
 }
 
+ExchangeMode ParseExchangeMode(const string &text) {
+	const auto mode = StringUtil::Lower(text);
+	if (mode == "direct") {
+		return ExchangeMode::DIRECT;
+	}
+	if (mode == "object_store") {
+		return ExchangeMode::OBJECT_STORE;
+	}
+	if (mode == "auto") {
+		return ExchangeMode::AUTO;
+	}
+	ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "INVALID_SETTING_VALUE",
+	                    "duckskein_exchange_mode must be 'direct', 'object_store' or 'auto', not '" + text + "'");
+}
+
+void CheckExchangeMode(ClientContext &, SetScope, Value &value) {
+	if (value.IsNull()) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "INVALID_SETTING_VALUE",
+		                    "duckskein_exchange_mode must be 'direct', 'object_store' or 'auto', not NULL");
+	}
+	value = Value(StringUtil::Lower(value.ToString()));
+	ParseExchangeMode(value.ToString());
+}
+
 bool ParseExchangeCompression(const string &text) {
 	const auto mode = StringUtil::Lower(text);
 	if (mode == "auto") {
@@ -98,6 +122,9 @@ QuerySettings QuerySettings::Read(const ClientContext &context) {
 	ReadSetting(context, "duckskein_cluster", result.cluster);
 	result.exchange_credit_bytes = DEFAULT_EXCHANGE_CREDIT_BYTES;
 	ReadSetting(context, "duckskein_exchange_credit_bytes", result.exchange_credit_bytes);
+	string exchange_mode = "auto";
+	ReadSetting(context, "duckskein_exchange_mode", exchange_mode);
+	result.exchange_mode = ParseExchangeMode(exchange_mode);
 	ReadSetting(context, "duckskein_exchange_spool_uri", result.exchange_spool_uri);
 	string compression = "auto";
 	ReadSetting(context, "duckskein_exchange_compression", compression);
@@ -137,8 +164,12 @@ void RegisterSettings(DBConfig &config) {
 	config.AddExtensionOption("duckskein_exchange_credit_bytes",
 	                          "How many bytes of an exchange may be on their way to one node", LogicalType::UBIGINT,
 	                          Value::UBIGINT(DEFAULT_EXCHANGE_CREDIT_BYTES), CheckExchangeCredit, SetScope::SESSION);
+	config.AddExtensionOption(
+	    "duckskein_exchange_mode",
+	    "Transport for Worker-to-Worker exchanges: 'direct', 'object_store', or 'auto' (adaptive hybrid)",
+	    LogicalType::VARCHAR, Value("auto"), CheckExchangeMode, SetScope::SESSION);
 	config.AddExtensionOption("duckskein_exchange_spool_uri",
-	                          "A directory on shared storage. If it is set, Workers exchange rows through files there",
+	                          "A directory on shared storage used for spooled Worker-to-Worker exchanges",
 	                          LogicalType::VARCHAR, Value(""), nullptr, SetScope::SESSION);
 	config.AddExtensionOption("duckskein_exchange_compression",
 	                          "Compression for rows exchanged between nodes: 'auto' (adaptive LZ4) or 'none'",

@@ -13,6 +13,7 @@ SELECT name, value FROM duckdb_settings() WHERE name LIKE 'duckskein_%' ORDER BY
 duckskein_cluster	(empty)
 duckskein_exchange_compression	auto
 duckskein_exchange_credit_bytes	67108864
+duckskein_exchange_mode	auto
 duckskein_exchange_spool_uri	(empty)
 duckskein_execution	on
 duckskein_insecure_plaintext	false
@@ -31,6 +32,7 @@ duckskein_clusters
 duckskein_create_cluster
 duckskein_drop_cluster
 duckskein_exchange
+duckskein_last_placement
 duckskein_load_cluster
 duckskein_metrics
 duckskein_queries
@@ -141,6 +143,40 @@ SELECT current_setting('duckskein_exchange_compression');
 auto
 
 statement error
+SET duckskein_exchange_mode = 'hybrid';
+----
+duckskein_exchange_mode must be 'direct', 'object_store' or 'auto'
+
+statement error
+SET duckskein_exchange_mode = NULL;
+----
+duckskein_exchange_mode must be 'direct', 'object_store' or 'auto'
+
+statement ok
+SET duckskein_exchange_mode = 'DIRECT';
+
+query I
+SELECT current_setting('duckskein_exchange_mode');
+----
+direct
+
+statement ok
+SET duckskein_exchange_mode = 'OBJECT_STORE';
+
+query I
+SELECT current_setting('duckskein_exchange_mode');
+----
+object_store
+
+statement ok
+RESET duckskein_exchange_mode;
+
+query I
+SELECT current_setting('duckskein_exchange_mode');
+----
+auto
+
+statement error
 SET SESSION duckskein_insecure_plaintext = true;
 ----
 <REGEX>:.*cannot be set locally.*|.*global.*
@@ -164,7 +200,11 @@ SET GLOBAL duckskein_max_concurrent_queries = 0;
 query I
 SELECT count(*) FROM duckskein_metrics();
 ----
-26
+32
+
+query IIIIIII
+SELECT * FROM duckskein_last_placement();
+----
 
 # without a cluster
 
@@ -175,6 +215,11 @@ query I
 SELECT sum(i) FROM '{TEST_DIR}/interface.parquet';
 ----
 49995000
+
+query IIIIIII
+SELECT * FROM duckskein_last_placement();
+----
+local	there is no cluster	NULL	0	0	0	0
 
 statement ok
 SET duckskein_execution = 'force';
@@ -256,6 +301,11 @@ SELECT sum(i) FROM '{TEST_DIR}/interface.parquet';
 ----
 49995000
 
+query IIIIIII
+SELECT * FROM duckskein_last_placement();
+----
+distributed	NULL	prod	1	1	1	0
+
 query II
 EXPLAIN SELECT sum(i) FROM '{TEST_DIR}/interface.parquet';
 ----
@@ -273,9 +323,24 @@ statement ok
 SET duckskein_execution = 'on';
 
 query I
+SELECT sum(i) FROM '{TEST_DIR}/interface.parquet';
+----
+49995000
+
+query IIIIIII
+SELECT * FROM duckskein_last_placement();
+----
+local	no part of it would run on several Workers	prod	0	0	0	0
+
+query I
 SELECT sum(i) FROM stored;
 ----
 3
+
+query IIIIIII
+SELECT * FROM duckskein_last_placement();
+----
+local	the statement reads no files	NULL	0	0	0	0
 
 query I
 SELECT count(*) FROM duckskein_queries();

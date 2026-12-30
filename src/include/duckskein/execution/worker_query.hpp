@@ -33,10 +33,11 @@ public:
 		return message.query_id;
 	}
 
-	// Runs the query. Returns when no thread works on it any more.
-	void ServeCoordinator(unique_ptr<TcpStream> connection);
-	// Exchanges rows with another Worker until the end of the query.
-	void ServeWorker(idx_t worker, unique_ptr<TcpStream> connection);
+	// Runs the query. Returns an intact keep-alive stream if both sides cleanly finished via SESSION_END, or nullptr.
+	unique_ptr<TcpStream> ServeCoordinator(unique_ptr<TcpStream> connection);
+	// Exchanges rows with another Worker until the end of the query. Returns an intact keep-alive stream for accepted
+	// peer connections when both sides finish cleanly via SESSION_END, or nullptr.
+	unique_ptr<TcpStream> ServeWorker(idx_t worker, unique_ptr<TcpStream> connection);
 	// Ends the query as if the Coordinator were gone.
 	void Abort();
 	// Whether the query has ended, although its Coordinator is still connected.
@@ -60,7 +61,7 @@ private:
 	bool IsStageCancelled(uint32_t stage) const;
 	shared_ptr<AdaptiveRouteGate> GetOrCreateAdaptiveGate(uint32_t pair_id);
 	void ConnectToWorkers();
-	void Stop();
+	void Stop(bool allow_peer_end_session = false);
 	bool HasIncompleteCopy(const Link &link) const;
 	// Deletes what a COPY has written. Its threads must have stopped.
 	void DiscardFiles();

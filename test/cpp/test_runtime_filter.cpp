@@ -273,6 +273,7 @@ TEST_CASE("A scan sends the rows that match the build side of a join (DSK-FILTER
 		tables.RequireFiltered("probe", "RIGHT JOIN local USING (k)", 30);
 	}
 	SECTION("If the exchanges go through files") {
+		Run(coordinator, "SET duckskein_exchange_mode = 'object_store'");
 		Run(coordinator, "SET duckskein_exchange_spool_uri = '" + tables.Directory().Path("spool") + "'");
 		tables.RequireFiltered("probe", "JOIN (SELECT k FROM build GROUP BY k HAVING sum(v) = 3) b USING (k)", 30,
 		                       /*stage=*/1);
@@ -731,6 +732,7 @@ TEST_CASE("End-to-end joins with duckskein_runtime_filter_max_wait_ms = 0 match 
 		tables.Cluster().Compare("SELECT count(*), sum(p.v) FROM (SELECT k, sum(v) AS v FROM probe GROUP BY k) p "
 		                         "JOIN local_keys USING (k)");
 		tables.Cluster().Compare("SELECT count(*), sum(p.v) FROM probe p RIGHT JOIN local_keys USING (k)");
+		Run(coordinator, "SET duckskein_exchange_mode = 'object_store'");
 		Run(coordinator, "SET duckskein_exchange_spool_uri = '" + tables.Directory().Path("spool_late") + "'");
 		tables.Cluster().Compare("SELECT count(*), sum(p.v) FROM probe p "
 		                         "JOIN (SELECT k FROM build GROUP BY k HAVING sum(v) = 3) b USING (k)");
