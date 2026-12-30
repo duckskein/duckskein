@@ -320,7 +320,7 @@ public:
 	                      shared_ptr<MockIcebergCatalogState> catalog_p, bool is_ctas_p)
 	    : PhysicalCopyToFile(physical_plan, std::move(types_p), std::move(function_p), std::move(bind_data_p),
 	                         estimated_cardinality_p),
-	      catalog(std::move(catalog_p)), is_ctas(is_ctas_p) {
+	      catalog(std::move(catalog_p)), is_ctas(is_ctas_p), mutable_self(*this) {
 	}
 
 	string GetName() const override {
@@ -358,7 +358,7 @@ private:
 		if (catalog->fail_create_table) {
 			throw CatalogException("simulated Iceberg CTAS: table already exists");
 		}
-		auto &self = const_cast<MockIcebergCopyToFile &>(*this);
+		auto &self = mutable_self.get();
 		if (!catalog->secret_scope.empty()) {
 			auto &sm = SecretManager::Get(context);
 			auto secret = make_uniq<KeyValueSecret>(vector<string> {catalog->secret_scope}, "s3", "config",
@@ -453,6 +453,7 @@ private:
 
 	shared_ptr<MockIcebergCatalogState> catalog;
 	bool is_ctas = false;
+	reference<MockIcebergCopyToFile> mutable_self;
 	mutable std::mutex create_lock;
 	mutable string created_table_name;
 };
