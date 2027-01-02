@@ -206,6 +206,7 @@ struct LakehouseTableSpec {
 	shared_ptr<std::atomic<idx_t>> partition_stats_calls;
 	// Optional post-CreateReader hook to attach metadata onto file_reader->file after binding.
 	std::function<void(OpenFileInfo &, idx_t)> post_create_file_mutator;
+	bool disable_reader_copy = false;
 };
 
 class LakehouseDeleteFilter : public DeleteFilter {
@@ -620,6 +621,9 @@ public:
 	}
 
 	unique_ptr<MultiFileReader> Copy() const override {
+		if (spec->disable_reader_copy) {
+			return nullptr;
+		}
 		return make_uniq<LakehouseMultiFileReader>(spec);
 	}
 
@@ -14133,5 +14137,193 @@ TEST_CASE("DecodePlan validates canonical virtual columns, unfiltered scans, joi
 				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(*con.context, scan), SerializationException);
 			}
 		});
+	}
+}
+
+TEST_CASE("A3: PhysicalDP recognizes custom lakehouse MultiFileReader scans as Worker-partitioned "
+          "(DSK-OPT-026, DSK-SOURCE-018)",
+          "[lakehouse][dp_optimizer]") {
+	TestCluster cluster(3);
+	TestDirectory dir;
+	auto &con = cluster.Coordinator();
+
+	vector<OpenFileInfo> files_a;
+	vector<OpenFileInfo> files_b;
+	for (int p = 0; p < 4; p++) {
+		const string pa = dir.Path("dp_lake_a_" + to_string(p) + ".parquet");
+		const string pb = dir.Path("dp_lake_b_" + to_string(p) + ".parquet");
+		Run(con, "COPY (SELECT (i % 400)::BIGINT AS k, i::BIGINT AS v FROM range(" + to_string(p * 1500) + ", " +
+		             to_string((p + 1) * 1500) + ") t(i)) TO '" + pa + "' (FORMAT PARQUET)");
+		Run(con, "COPY (SELECT (i % 400)::BIGINT AS k, (i * 2)::BIGINT AS w FROM range(" + to_string(p * 1500) + ", " +
+		             to_string((p + 1) * 1500) + ") t(i)) TO '" + pb + "' (FORMAT PARQUET)");
+		files_a.emplace_back(pa);
+		files_b.emplace_back(pb);
+	}
+	const string ps = dir.Path("dp_lake_small.parquet");
+	Run(con,
+	    "COPY (SELECT i::BIGINT AS k, (i % 10)::BIGINT AS tag FROM range(200) t(i)) TO '" + ps + "' (FORMAT PARQUET)");
+
+	auto make_spec = [](vector<OpenFileInfo> files, const string &val_name) {
+		auto spec = make_shared_ptr<LakehouseTableSpec>();
+		spec->files = std::move(files);
+		spec->mapping = MultiFileColumnMappingMode::BY_NAME;
+		spec->schema = {
+		    MultiFileColumnDefinition("k", LogicalType::BIGINT),
+		    MultiFileColumnDefinition(val_name, LogicalType::BIGINT),
+		};
+		return spec;
+	};
+	RegisterLakehouseTable(cluster.Instance(0), "dp_lake_a", make_spec(files_a, "v"));
+	RegisterLakehouseTable(cluster.Instance(0), "dp_lake_b", make_spec(files_b, "w"));
+	RegisterLakehouseTable(cluster.Instance(0), "dp_lake_small", make_spec({OpenFileInfo(ps)}, "tag"));
+
+	// Multi-way CTE self-join on custom lakehouse scan must keep CTE materialized on Workers with DP hash alignment.
+	const string cte_sql = "WITH c AS MATERIALIZED (SELECT k, sum(v) AS sv FROM dp_lake_a() GROUP BY k) "
+	                       "SELECT count(*), sum(c1.sv + c2.sv) FROM c c1 JOIN c c2 ON c1.k = c2.k";
+	cluster.Compare(cte_sql);
+	const string cte_plan = GetPlan(*Run(con, "EXPLAIN " + cte_sql));
+	INFO(cte_plan);
+	REQUIRE(StringUtil::Contains(cte_plan, "Kind: MATERIALIZED"));
+	REQUIRE(StringUtil::Contains(cte_plan, "Kind: REPARTITION"));
+
+	// Window + join on custom lakehouse tables executes distributed on Workers and matches local oracle.
+	const string join_sql = "SELECT count(*), sum(a.v + b.w + s.tag) "
+	                        "FROM dp_lake_a() a "
+	                        "JOIN dp_lake_b() b ON a.k = b.k "
+	                        "JOIN dp_lake_small() s ON a.k = s.k";
+	cluster.Compare(join_sql);
+	const string join_plan = GetPlan(*Run(con, "EXPLAIN " + join_sql));
+	INFO(join_plan);
+	REQUIRE(StringUtil::Contains(join_plan, "Exchange:"));
+
+	// Repeated small custom lakehouse scan across UNION branches triggers shared broadcast / Worker execution cleanly.
+	const string shared_sql = "SELECT sum(x) FROM ("
+	                          "  SELECT a.v + s.tag AS x FROM dp_lake_a() a JOIN dp_lake_small() s ON a.k = s.k "
+	                          "  UNION ALL "
+	                          "  SELECT b.w + s.tag AS x FROM dp_lake_b() b JOIN dp_lake_small() s ON b.k = s.k"
+	                          ") u";
+	cluster.Compare(shared_sql);
+}
+
+TEST_CASE("M5-A10: Failed TryFreezeSnapshotScan leaves MultiFileBindData unmutated for Coordinator fallback "
+          "(DSK-SOURCE-018, DSK-SOURCE-019)",
+          "[lakehouse]") {
+	TestCluster cluster(3);
+	TestDirectory dir;
+	auto &con = cluster.Coordinator();
+
+	const string f0 = dir.Path("m5a10_0.parquet");
+	const string f1 = dir.Path("m5a10_1.parquet");
+	Run(con, "COPY (SELECT i::BIGINT AS id, i * 10 AS v FROM range(50) t(i)) TO '" + f0 + "' (FORMAT PARQUET)");
+	Run(con, "COPY (SELECT (i + 50)::BIGINT AS id, (i + 50) * 10 AS v FROM range(50) t(i)) TO '" + f1 +
+	             "' (FORMAT PARQUET)");
+
+	auto fail_now = make_shared_ptr<std::atomic<bool>>(false);
+	auto make_fail_spec = [&](bool throw_on_second_file) {
+		auto spec = make_shared_ptr<LakehouseTableSpec>();
+		spec->files = {OpenFileInfo(f0), OpenFileInfo(f1)};
+		spec->mapping = MultiFileColumnMappingMode::BY_NAME;
+		spec->schema = {
+		    MultiFileColumnDefinition("id", LogicalType::BIGINT),
+		    MultiFileColumnDefinition("v", LogicalType::BIGINT),
+		};
+		if (throw_on_second_file) {
+			spec->enrich_file = [fail_now](const OpenFileInfo &file, idx_t file_idx) -> OpenFileInfo {
+				if (file_idx == 1 && fail_now->load()) {
+					throw IOException("simulated transient CreateReader failure on file 1");
+				}
+				return file;
+			};
+		} else {
+			// Valid locally in DuckDB, rejected by TryFreezeSnapshotScan after reading file 0 (custom mapping expr).
+			spec->populate_union_readers = true;
+			spec->custom_mapping_expr = true;
+		}
+		return spec;
+	};
+
+	auto plan_scan = [&](const string &table_name, unique_ptr<PhysicalPlan> &out_plan) -> PhysicalTableScan & {
+		auto &ctx = *con.context;
+		Parser parser(ctx);
+		parser.ParseQuery("SELECT id, v FROM " + table_name + "()");
+		Planner planner(ctx);
+		planner.CreatePlan(std::move(parser.statements[0]));
+		Optimizer optimizer(*planner.binder, ctx);
+		auto logical = optimizer.Optimize(std::move(planner.plan));
+		PhysicalPlanGenerator gen(ctx);
+		out_plan = gen.Plan(std::move(logical));
+		PhysicalTableScan *found = nullptr;
+		std::function<void(PhysicalOperator &)> walk = [&](PhysicalOperator &op) {
+			if (op.type == PhysicalOperatorType::TABLE_SCAN) {
+				found = &op.Cast<PhysicalTableScan>();
+				return;
+			}
+			for (auto &ch : op.children) {
+				walk(ch.get());
+			}
+		};
+		walk(out_plan->Root());
+		REQUIRE(found != nullptr);
+		return *found;
+	};
+
+	SECTION("Non-throwing freeze rejection preserves MultiFileBindData state and local fallback succeeds") {
+		RegisterLakehouseTable(cluster.Instance(0), "lake_fail_clean", make_fail_spec(/*throw_on_second_file=*/false));
+		Run(con, "SET duckskein_execution = 'off'");
+		con.BeginTransaction();
+		unique_ptr<PhysicalPlan> phys;
+		auto &scan = plan_scan("lake_fail_clean", phys);
+		const auto &mbd = scan.bind_data->Cast<MultiFileBindData>();
+		const auto *orig_initial_reader = mbd.initial_reader.get();
+		const auto *orig_file_list = mbd.file_list.get();
+		const idx_t orig_union_readers = mbd.union_readers.size();
+
+		FrozenSnapshotScan frozen;
+		string obstacle;
+		REQUIRE_FALSE(TryFreezeSnapshotScan(*con.context, scan, frozen, obstacle));
+		REQUIRE(!obstacle.empty());
+		// Original MultiFileBindData must be completely untouched.
+		REQUIRE(mbd.initial_reader.get() == orig_initial_reader);
+		REQUIRE(mbd.file_list.get() == orig_file_list);
+		REQUIRE(mbd.union_readers.size() == orig_union_readers);
+		con.Rollback();
+
+		// End-to-end query in duckskein_execution = 'on' falls back cleanly to Coordinator local execution!
+		Run(con, "SET duckskein_execution = 'on'");
+		const auto res_on = Run(con, "SELECT count(*), sum(id), sum(v) FROM lake_fail_clean()");
+		Run(con, "SET duckskein_execution = 'off'");
+		const auto res_off = Run(con, "SELECT count(*), sum(id), sum(v) FROM lake_fail_clean()");
+		Run(con, "SET duckskein_execution = 'on'");
+		REQUIRE(res_on->ToString() == res_off->ToString());
+		REQUIRE(StringUtil::Contains(res_on->ToString(), "100"));
+	}
+
+	SECTION("Exception mid-freeze restores borrowed multi_file_reader via RAII guard") {
+		fail_now->store(false);
+		auto spec = make_fail_spec(/*throw_on_second_file=*/true);
+		spec->disable_reader_copy = true;
+		RegisterLakehouseTable(cluster.Instance(0), "lake_fail_throw", std::move(spec));
+		Run(con, "SET duckskein_execution = 'off'");
+		con.BeginTransaction();
+		unique_ptr<PhysicalPlan> phys;
+		auto &scan = plan_scan("lake_fail_throw", phys);
+		const auto &mbd = scan.bind_data->Cast<MultiFileBindData>();
+		const auto *orig_reader = mbd.multi_file_reader.get();
+		const auto *orig_initial_reader = mbd.initial_reader.get();
+		const auto *orig_file_list = mbd.file_list.get();
+		const idx_t orig_union_readers = mbd.union_readers.size();
+
+		fail_now->store(true);
+		FrozenSnapshotScan frozen;
+		string obstacle;
+		REQUIRE_THROWS_AS(TryFreezeSnapshotScan(*con.context, scan, frozen, obstacle), IOException);
+		fail_now->store(false);
+		// RAII guard restored borrowed multi_file_reader and left original bind_data unmutated across throw.
+		REQUIRE(mbd.multi_file_reader.get() == orig_reader);
+		REQUIRE(mbd.initial_reader.get() == orig_initial_reader);
+		REQUIRE(mbd.file_list.get() == orig_file_list);
+		REQUIRE(mbd.union_readers.size() == orig_union_readers);
+		con.Rollback();
+		Run(con, "SET duckskein_execution = 'on'");
 	}
 }

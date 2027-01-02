@@ -7,6 +7,7 @@
 #include "duckdb/common/unordered_map.hpp"
 #include "duckdb/common/vector.hpp"
 #include "duckskein/planning/cost_model.hpp"
+#include "duckskein/planning/zonemap_stats.hpp"
 
 namespace duckdb {
 class ClientContext;
@@ -71,9 +72,6 @@ struct OperatorDPDecision {
 	vector<idx_t> preferred_hash_columns;
 	// For UNION: common hash partitioning to align all branches on (empty if unpartitioned).
 	vector<idx_t> union_target_hash;
-	// For HASH_JOIN: explicit side to prefer broadcasting when the DP cost model selects broadcast over repartition,
-	// or empty if no forced override.
-	optional_idx prefer_broadcast_child;
 };
 
 // Output of PhysicalDPPlanner::Analyze(), consumed read-only by Fragmenter during stage materialization.
@@ -83,10 +81,16 @@ struct PhysicalDPPlan {
 	// Deterministic structural signatures for small broadcast-eligible scan subtrees occurring >= 2 times.
 	unordered_map<const PhysicalOperator *, string> shared_broadcast_keys;
 	unordered_map<string, idx_t> shared_broadcast_counts;
+	// Bottom-up Parquet-aware per-column byte widths and verified low-cardinality flags per original physical op.
+	unordered_map<const PhysicalOperator *, vector<double>> op_column_bytes;
+	unordered_map<const PhysicalOperator *, vector<bool>> op_low_card_cols;
 
 	const CTEDecision *FindCTEDecision(const PhysicalOperator &op) const;
 	const OperatorDPDecision *FindOpDecision(const PhysicalOperator &op) const;
 	const string *FindSharedBroadcastKey(const PhysicalOperator &op) const;
+	double EstimateRowBytes(const PhysicalOperator &op) const;
+	double EstimateOpBytes(const PhysicalOperator &op) const;
+	bool AreAllLowCardinality(const PhysicalOperator &op, const vector<idx_t> &cols) const;
 };
 
 // Read-only property-driven multi-candidate DP physical optimizer. Runs over DuckDB's physical plan before Fragmenter
@@ -95,7 +99,7 @@ struct PhysicalDPPlan {
 class PhysicalDPPlanner {
 public:
 	static PhysicalDPPlan Analyze(ClientContext &context, PhysicalOperator &root,
-	                              const DistributedCostModel &cost_model);
+	                              const DistributedCostModel &cost_model, ParquetWidthCache *width_cache = nullptr);
 };
 
 } // namespace duckskein

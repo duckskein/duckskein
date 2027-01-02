@@ -1,6 +1,12 @@
 #include "catch.hpp"
 #include "test_cluster.hpp"
 
+#include "duckdb/common/multi_file/multi_file_data.hpp"
+#include "duckdb/common/multi_file/multi_file_function.hpp"
+#include "duckdb/common/multi_file/multi_file_list.hpp"
+#include "duckdb/common/open_file_info.hpp"
+#include "duckdb/execution/operator/scan/physical_table_scan.hpp"
+#include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/planner/expression/bound_between_expression.hpp"
@@ -8,9 +14,14 @@
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
+#include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/operator/logical_filter.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/planner.hpp"
+#include "duckskein/planning/cost_model.hpp"
+#include "duckskein/planning/join_order.hpp"
+#include "duckskein/planning/physical_dp.hpp"
 #include "duckskein/planning/zonemap_stats.hpp"
 
 using namespace duckdb;
@@ -33,6 +44,7 @@ ZonemapEstimate InspectQueryZonemap(Connection &con, const string &sql,
 	auto plan = optimizer.Optimize(std::move(planner.plan));
 
 	ZonemapEstimate found;
+	ParquetWidthCache width_cache;
 	std::function<void(const LogicalOperator &)> walk = [&](const LogicalOperator &op) {
 		if (found.base_cardinality > 0) {
 			return;
@@ -44,11 +56,11 @@ ZonemapEstimate InspectQueryZonemap(Connection &con, const string &sql,
 			for (const auto &e : filter.expressions) {
 				extra.push_back(e.get());
 			}
-			found = EstimateParquetZonemapScan(ctx, op.children[0]->Cast<LogicalGet>(), extra);
+			found = EstimateParquetZonemapScan(ctx, op.children[0]->Cast<LogicalGet>(), extra, 4, &width_cache);
 			return;
 		}
 		if (op.type == LogicalOperatorType::LOGICAL_GET) {
-			found = EstimateParquetZonemapScan(ctx, op.Cast<LogicalGet>());
+			found = EstimateParquetZonemapScan(ctx, op.Cast<LogicalGet>(), {}, 4, &width_cache);
 			return;
 		}
 		for (const auto &child : op.children) {
@@ -264,22 +276,23 @@ TEST_CASE("Parquet zonemap estimator covers ranges, BETWEEN, IN, OR, NULLs, and 
 		REQUIRE(est_dec_eq.estimated_cardinality <= 20000);
 	}
 
-	SECTION("Multi-file sampled zonemaps enforce non-zero safety floor and union_by_name merges files") {
+	SECTION("Multi-file zonemaps merge small file sets exactly and detect shifting ranges on larger file sets") {
 		const string f1 = dir.Path("part_1.parquet");
 		const string f2 = dir.Path("part_2.parquet");
 		Run(con, "COPY (SELECT i AS k, i % 100 AS v FROM range(0, 5000) t(i)) TO '" + f1 + "' (FORMAT PARQUET)");
 		Run(con, "COPY (SELECT i AS k, i % 100 AS v FROM range(5000, 10000) t(i)) TO '" + f2 + "' (FORMAT PARQUET)");
 		const string glob = dir.Path("part_*.parquet");
 
-		// File 0 only has k in [0, 4999], but k = 7500 lives in file 1 -> sampled floor must NOT claim 0 rows!
-		const auto est_sampled = InspectQueryZonemap(con, "SELECT k FROM read_parquet('" + glob + "') WHERE k = 7500");
-		REQUIRE(est_sampled.used_zonemap);
-		REQUIRE(est_sampled.estimated_cardinality >= 1);
-		// Range-partitioned PK (5,000 rows/file x 2 files) scales domain to 10,000 and avoids pinning a single-file
-		// range.
-		REQUIRE(est_sampled.column_ranges.empty());
-		REQUIRE(!est_sampled.column_domains.empty());
-		REQUIRE(est_sampled.column_domains.begin()->second == 10000);
+		// Both files (<= 5) are inspected and merged into exact full-table bounds [0, 9999] (not file-0 only).
+		const auto est_two = InspectQueryZonemap(con, "SELECT k FROM read_parquet('" + glob + "') WHERE k = 7500");
+		REQUIRE(est_two.used_zonemap);
+		REQUIRE(est_two.estimated_cardinality == 1);
+		REQUIRE(!est_two.column_ranges.empty());
+		REQUIRE(!est_two.column_ranges.begin()->second.sampled);
+		REQUIRE(est_two.column_ranges.begin()->second.min_val == 0.0);
+		REQUIRE(est_two.column_ranges.begin()->second.max_val == 9999.0);
+		REQUIRE(!est_two.column_domains.empty());
+		REQUIRE(est_two.column_domains.begin()->second == 10000);
 
 		// union_by_name=true merges stats from all files -> exact combined range [0, 9999] and exact domains!
 		const auto est_union =
@@ -564,18 +577,26 @@ TEST_CASE("Parquet zonemap estimator covers ranges, BETWEEN, IN, OR, NULLs, and 
 		REQUIRE(est_df_all_null_sampled.estimated_cardinality >= 1);
 	}
 
-	SECTION("Multi-file range-partitioned monthly files do not export file-0 partial range, and union_by_name handles "
-	        "missing/mismatched columns") {
-		for (int m = 0; m < 4; m++) {
-			Run(con, "COPY (SELECT (" + to_string(m * 30) +
-			             " + (i % 30))::INTEGER AS d_sk, i AS id "
+	SECTION("Multi-file range-partitioned monthly files detect shifting ranges on >5 files, merge exact <=5 files, "
+	        "and union_by_name handles missing/mismatched columns") {
+		for (int m = 0; m < 8; m++) {
+			Run(con, "COPY (SELECT (" + to_string(m * 30) + " + (i % 30))::INTEGER AS d_sk, (" + to_string(m * 5000) +
+			             " + i)::INTEGER AS id "
 			             "      FROM range(5000) t(i)) TO '" +
 			             dir.Path("month_" + to_string(m) + ".parquet") + "' (FORMAT PARQUET)");
 		}
-		// File 0 only has 30 days (< 64 threshold); must not export file-0 range [0, 29] as global table bounds.
-		const auto est_monthly =
-		    InspectQueryZonemap(con, "SELECT d_sk FROM read_parquet('" + dir.Path("month_*.parquet") + "')");
+		// 8 range-partitioned monthly files (> 5 local sample cap): sampled footers are disjoint -> ranges_shifting
+		// disables partial column_ranges export and range pruning (avoiding 0.001 collapse on recent months).
+		const auto est_monthly = InspectQueryZonemap(con, "SELECT d_sk FROM read_parquet('" +
+		                                                      dir.Path("month_*.parquet") + "') WHERE d_sk >= 210");
 		REQUIRE(est_monthly.column_ranges.empty());
+		REQUIRE(!est_monthly.used_zonemap);
+		// Dense-per-file PK `id` across 8 files still scales domain to 40,000 while keeping column_ranges empty.
+		const auto est_pk =
+		    InspectQueryZonemap(con, "SELECT id FROM read_parquet('" + dir.Path("month_*.parquet") + "')");
+		REQUIRE(est_pk.column_ranges.empty());
+		REQUIRE(!est_pk.column_domains.empty());
+		REQUIRE(est_pk.column_domains.begin()->second == 40000);
 
 		// union_by_name across 3 files where one file omits column `opt_col` and one has different type for `mix_col`.
 		Run(con, "COPY (SELECT i::INTEGER AS k, (i % 50)::INTEGER AS opt_col, i::INTEGER AS mix_col "
@@ -903,5 +924,544 @@ TEST_CASE(
 			REQUIRE(StringUtil::Contains(
 			    GetExplainText(con, "SELECT * FROM read_parquet('" + ov_path + "') WHERE i = 42"), "~20 rows"));
 		}
+	}
+}
+
+TEST_CASE("Zonemap multi-file sampling, temporal sentinels, unified filters, upward refinement, and Parquet column "
+          "widths (DSK-OPT-004)",
+          "[zonemap_stats]") {
+	TestDirectory dir;
+	DuckDB db(nullptr);
+	Connection con(db);
+
+	SECTION("A2: Time-ordered multi-file Parquet disables file-0 range pruning while uniform shards retain accuracy") {
+		// 8 time-ordered files: file p holds year (2018 + p), disjoint string prefix, and disjoint id range.
+		for (int p = 0; p < 8; p++) {
+			Run(con, "COPY ("
+			         "SELECT (" +
+			             to_string(p * 10000) +
+			             " + i)::BIGINT AS id, "
+			             "       (DATE '" +
+			             to_string(2018 + p) +
+			             "-01-01' + INTERVAL (i % 360) DAY) AS d_date, "
+			             "       'yr_' || " +
+			             to_string(2018 + p) +
+			             " || '_' || lpad((i % 20)::VARCHAR, 2, '0') AS cat "
+			             "FROM range(10000) t(i)"
+			             ") TO '" +
+			             dir.Path("ordered_" + to_string(p) + ".parquet") + "' (FORMAT PARQUET)");
+		}
+		const string ordered_glob = dir.Path("ordered_*.parquet");
+
+		// Predicate targeting file 7 (year 2025) must NOT extrapolate file 0's [2018-01-01..2018-12-26] range into
+		// a catastrophic 0.001 empty-range collapse (80 rows out of 80,000)!
+		const auto est_range = InspectQueryZonemap(con, "SELECT id FROM read_parquet('" + ordered_glob +
+		                                                    "') WHERE d_date >= '2025-01-01'");
+		REQUIRE(est_range.base_cardinality == 80000);
+		REQUIRE(est_range.estimated_cardinality >= 8000);
+		REQUIRE(est_range.column_ranges.empty());
+
+		const auto est_eq =
+		    InspectQueryZonemap(con, "SELECT id FROM read_parquet('" + ordered_glob + "') WHERE d_date = '2025-06-15'");
+		REQUIRE(est_eq.base_cardinality == 80000);
+		REQUIRE(est_eq.estimated_cardinality >= 8000);
+
+		const auto est_str =
+		    InspectQueryZonemap(con, "SELECT id FROM read_parquet('" + ordered_glob + "') WHERE cat = 'yr_2025_05'");
+		REQUIRE(est_str.base_cardinality == 80000);
+		REQUIRE(est_str.estimated_cardinality >= 8000);
+
+		// Uniformly sharded 8-file dataset (TPC-DS/H layout) keeps full zonemap interpolation accuracy.
+		for (int p = 0; p < 8; p++) {
+			Run(con, "COPY ("
+			         "SELECT (i * 8 + " +
+			             to_string(p) +
+			             ")::BIGINT AS id, "
+			             "       (DATE '2018-01-01' + INTERVAL (i % 2920) DAY) AS d_date "
+			             "FROM range(10000) t(i)"
+			             ") TO '" +
+			             dir.Path("uniform_" + to_string(p) + ".parquet") + "' (FORMAT PARQUET)");
+		}
+		const string uniform_glob = dir.Path("uniform_*.parquet");
+		const auto est_uni = InspectQueryZonemap(con, "SELECT id FROM read_parquet('" + uniform_glob +
+		                                                  "') WHERE d_date >= '2025-01-01'");
+		REQUIRE(est_uni.used_zonemap);
+		REQUIRE(est_uni.base_cardinality == 80000);
+		REQUIRE(est_uni.estimated_cardinality >= 5000);
+		REQUIRE(est_uni.estimated_cardinality <= 16000);
+		REQUIRE(!est_uni.column_ranges.empty());
+
+		// Leading 0-row file is skipped cleanly when sampling multi-file Parquet datasets (both exact <= 5 files and
+		// subsampled > 5 files).
+		Run(con,
+		    "COPY (SELECT 1::BIGINT AS id WHERE false) TO '" + dir.Path("lead_exact_0.parquet") + "' (FORMAT PARQUET)");
+		for (int p = 1; p <= 4; p++) {
+			Run(con, "COPY (SELECT (i % 100)::BIGINT AS id FROM range(1000) t(i)) TO '" +
+			             dir.Path("lead_exact_" + to_string(p) + ".parquet") + "' (FORMAT PARQUET)");
+		}
+		const auto est_lead_exact = InspectQueryZonemap(con, "SELECT id FROM read_parquet('" +
+		                                                         dir.Path("lead_exact_*.parquet") + "') WHERE id < 50");
+		REQUIRE(est_lead_exact.used_zonemap);
+		REQUIRE(est_lead_exact.base_cardinality == 4000);
+		REQUIRE(est_lead_exact.estimated_cardinality >= 1500);
+		REQUIRE(est_lead_exact.estimated_cardinality <= 2500);
+
+		Run(con,
+		    "COPY (SELECT 1::BIGINT AS id WHERE false) TO '" + dir.Path("lead_sub_0.parquet") + "' (FORMAT PARQUET)");
+		for (int p = 1; p <= 6; p++) {
+			Run(con, "COPY (SELECT (i % 100)::BIGINT AS id FROM range(1000) t(i)) TO '" +
+			             dir.Path("lead_sub_" + to_string(p) + ".parquet") + "' (FORMAT PARQUET)");
+		}
+		const auto est_lead_sub = InspectQueryZonemap(con, "SELECT id FROM read_parquet('" +
+		                                                       dir.Path("lead_sub_*.parquet") + "') WHERE id < 50");
+		REQUIRE(est_lead_sub.used_zonemap);
+		REQUIRE(est_lead_sub.base_cardinality >= 4500);
+		REQUIRE(est_lead_sub.base_cardinality <= 6500);
+
+		// File counts > 500 use exact GetTotalFileCount() instead of silently capping at 500.
+		const string many_dir = dir.Path("many_505");
+		Run(con, "COPY (SELECT i::BIGINT AS id, (i % 505)::INTEGER AS p FROM range(5050) t(i)) TO '" + many_dir +
+		             "' (FORMAT PARQUET, PARTITION_BY (p))");
+		const auto est_many =
+		    InspectQueryZonemap(con, "SELECT id FROM read_parquet('" + many_dir + "/*/*.parquet') WHERE id >= 0");
+		REQUIRE(est_many.base_cardinality == 5050);
+	}
+
+	SECTION("A4: Non-finite DATE and TIMESTAMP sentinels (SCD Type-2) fall back safely without underestimating") {
+		const string scd_file = dir.Path("scd2.parquet");
+		Run(con, "COPY ("
+		         "SELECT i::BIGINT AS id, "
+		         "       CASE WHEN i % 4 = 0 THEN DATE 'infinity' "
+		         "            WHEN i % 100 = 1 THEN DATE '-infinity' "
+		         "            ELSE DATE '2020-01-01' + INTERVAL (i % 1500) DAY END AS valid_to, "
+		         "       CASE WHEN i % 4 = 0 THEN TIMESTAMP 'infinity' "
+		         "            WHEN i % 100 = 1 THEN TIMESTAMP '-infinity' "
+		         "            ELSE TIMESTAMP '2020-01-01 00:00:00' + INTERVAL (i % 1500) DAY END AS ts_to "
+		         "FROM range(20000) t(i)"
+		         ") TO '" +
+		             scd_file + "' (FORMAT PARQUET)");
+
+		const auto est_date = InspectQueryZonemap(con, "SELECT valid_to FROM read_parquet('" + scd_file +
+		                                                   "') WHERE valid_to > DATE '2025-01-01'");
+		REQUIRE(est_date.base_cardinality == 20000);
+		// Must fall back to default selectivity (20% = 4,000), NEVER collapse to 1 row from INT32_MAX span.
+		REQUIRE(est_date.estimated_cardinality >= 3000);
+		REQUIRE(est_date.column_ranges.empty());
+		REQUIRE(est_date.column_domains.empty());
+
+		const auto est_ts = InspectQueryZonemap(con, "SELECT ts_to FROM read_parquet('" + scd_file +
+		                                                 "') WHERE ts_to > TIMESTAMP '2025-01-01 00:00:00'");
+		REQUIRE(est_ts.base_cardinality == 20000);
+		REQUIRE(est_ts.estimated_cardinality >= 3000);
+		REQUIRE(est_ts.column_ranges.empty());
+		REQUIRE(est_ts.column_domains.empty());
+
+		// Also verify TIMESTAMPTZ non-finite sentinels fall back safely.
+		const string scd_tz = dir.Path("scd2_tz.parquet");
+		Run(con, "COPY (SELECT CASE WHEN i % 4 = 0 THEN TIMESTAMPTZ 'infinity' "
+		         "                  ELSE TIMESTAMPTZ '2020-01-01 00:00:00+00' + INTERVAL (i % 500) DAY END AS tz_to "
+		         "      FROM range(2000) t(i)) TO '" +
+		             scd_tz + "' (FORMAT PARQUET)");
+		const auto est_tz = InspectQueryZonemap(con, "SELECT tz_to FROM read_parquet('" + scd_tz +
+		                                                 "') WHERE tz_to > TIMESTAMPTZ '2025-01-01 00:00:00+00'");
+		REQUIRE(est_tz.base_cardinality == 2000);
+		REQUIRE(est_tz.estimated_cardinality >= 300);
+		REQUIRE(est_tz.column_ranges.empty());
+	}
+
+	SECTION("A7: Unified TableFilter + LogicalFilter intervals and multi-column TableFilters") {
+		const string f = dir.Path("split_filter.parquet");
+		Run(con, "COPY (SELECT i::BIGINT AS sk, 1901 + (i % 200)::INTEGER AS d_year, "
+		         "             1 + ((i // 200) % 12)::INTEGER AS d_moy FROM range(40000) t(i)) TO '" +
+		             f + "' (FORMAT PARQUET)");
+
+		auto find_col_pos = [](const LogicalGet &get, const string &name) {
+			const auto &cids = get.GetColumnIds();
+			for (idx_t i = 0; i < cids.size(); i++) {
+				if (!cids[i].IsVirtualColumn() && get.names[cids[i].GetPrimaryIndex()] == name) {
+					return ProjectionIndex(i);
+				}
+			}
+			REQUIRE(false);
+			return ProjectionIndex(0);
+		};
+
+		// TableFilter `d_year >= 2050` combined with extra LogicalFilter `d_year <= 2000` forms an empty interval.
+		const auto est_contra = InspectWithExtraExpr(
+		    con, "SELECT sk, d_year FROM read_parquet('" + f + "') WHERE d_year >= 2050", [&](const LogicalGet &get) {
+			    vector<unique_ptr<Expression>> extra;
+			    extra.push_back(BoundComparisonExpression::Create(
+			        ExpressionType::COMPARE_LESSTHANOREQUALTO,
+			        make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER,
+			                                            ColumnBinding(get.table_index, find_col_pos(get, "d_year"))),
+			        make_uniq<BoundConstantExpression>(Value::INTEGER(2000))));
+			    return extra;
+		    });
+		REQUIRE(est_contra.used_zonemap);
+		REQUIRE(est_contra.estimated_cardinality == 0);
+
+		// TableFilter `d_year >= 1951` combined with extra LogicalFilter `d_year <= 2000` yields ~25% span (10,000).
+		const auto est_narrow = InspectWithExtraExpr(
+		    con, "SELECT sk, d_year FROM read_parquet('" + f + "') WHERE d_year >= 1951", [&](const LogicalGet &get) {
+			    vector<unique_ptr<Expression>> extra;
+			    extra.push_back(BoundComparisonExpression::Create(
+			        ExpressionType::COMPARE_LESSTHANOREQUALTO,
+			        make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER,
+			                                            ColumnBinding(get.table_index, find_col_pos(get, "d_year"))),
+			        make_uniq<BoundConstantExpression>(Value::INTEGER(2000))));
+			    return extra;
+		    });
+		REQUIRE(est_narrow.used_zonemap);
+		REQUIRE(est_narrow.estimated_cardinality >= 8000);
+		REQUIRE(est_narrow.estimated_cardinality <= 12000);
+
+		// Multi-column TableFilter pushed onto LogicalGet::table_filters combines with single-column zonemap filter.
+		Run(con, "SET disabled_optimizers = 'statistics_propagation'");
+		con.BeginTransaction();
+		auto &ctx = *con.context;
+		Parser parser(ctx);
+		parser.ParseQuery("SELECT sk, d_year, d_moy FROM read_parquet('" + f + "') WHERE d_year >= 1951");
+		Planner planner(ctx);
+		planner.CreatePlan(std::move(parser.statements[0]));
+		Optimizer optimizer(*planner.binder, ctx);
+		auto plan = optimizer.Optimize(std::move(planner.plan));
+		LogicalGet *get_ptr = nullptr;
+		std::function<void(LogicalOperator &)> find_get = [&](LogicalOperator &op) {
+			if (op.type == LogicalOperatorType::LOGICAL_GET) {
+				get_ptr = &op.Cast<LogicalGet>();
+				return;
+			}
+			for (auto &ch : op.children) {
+				find_get(*ch);
+			}
+		};
+		find_get(*plan);
+		REQUIRE(get_ptr != nullptr);
+		const auto est_single = EstimateParquetZonemapScan(ctx, *get_ptr);
+		auto mc_expr = BoundComparisonExpression::Create(ExpressionType::COMPARE_GREATERTHAN,
+		                                                 make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 0),
+		                                                 make_uniq<BoundReferenceExpression>(LogicalType::INTEGER, 1));
+		get_ptr->table_filters.PushMultiColumnFilter(make_uniq<ExpressionFilter>(
+		    std::move(mc_expr), vector<ProjectionIndex> {ProjectionIndex(1), ProjectionIndex(2)}));
+		const auto est_mc = EstimateParquetZonemapScan(ctx, *get_ptr);
+		con.Rollback();
+		Run(con, "RESET disabled_optimizers");
+		REQUIRE(est_single.used_zonemap);
+		REQUIRE(est_single.estimated_cardinality >= 28000);
+		REQUIRE(est_mc.used_zonemap);
+		// Combining 0.2 multi-column selectivity with ~0.75 range selectivity shrinks estimate from ~30,000 to ~7,000.
+		REQUIRE(est_mc.estimated_cardinality <= 10000);
+
+		// Multi-column string equality predicates combine via exponential backoff instead of flat single 0.2.
+		const string str_f = dir.Path("multi_str.parquet");
+		Run(con, "COPY (SELECT i::BIGINT AS id, CASE WHEN i % 2 = 0 THEN 'F' ELSE 'M' END AS g, "
+		         "             'm_' || (i % 5) AS m, 'e_' || (i % 7) AS e FROM range(20000) t(i)) TO '" +
+		             str_f + "' (FORMAT PARQUET)");
+		const auto est_str3 = InspectQueryZonemap(con, "SELECT id FROM read_parquet('" + str_f +
+		                                                   "') WHERE g = 'M' AND m = 'm_1' AND e = 'e_2'");
+		REQUIRE(est_str3.base_cardinality == 20000);
+		// 20,000 * (0.2 * 0.2^0.5 * 0.2^0.25) ~= 1,196 (strictly tighter than DuckDB's single-predicate 4,000).
+		REQUIRE(est_str3.estimated_cardinality >= 900);
+		REQUIRE(est_str3.estimated_cardinality <= 1600);
+	}
+
+	SECTION("A8: RefineLogicalPlanCardinalities propagates upward and downward updates through Projection/OrderBy") {
+		const string f = dir.Path("refine_up.parquet");
+		Run(con, "COPY (SELECT i::BIGINT AS sk, 1901 + (i % 200)::INTEGER AS d_year FROM range(50000) t(i)) TO '" + f +
+		             "' (FORMAT PARQUET)");
+
+		auto run_refine = [&](const string &where_clause) {
+			// Keep predicate in LogicalFilter so DuckDB applies its 20% default selectivity before zonemap refinement.
+			Run(con, "SET disabled_optimizers = 'statistics_propagation,filter_pushdown'");
+			con.BeginTransaction();
+			auto &ctx = *con.context;
+			Parser parser(ctx);
+			parser.ParseQuery("SELECT sk, d_year + 1 AS y1 FROM read_parquet('" + f + "') WHERE " + where_clause +
+			                  " ORDER BY sk");
+			Planner planner(ctx);
+			planner.CreatePlan(std::move(parser.statements[0]));
+			Optimizer optimizer(*planner.binder, ctx);
+			auto plan = optimizer.Optimize(std::move(planner.plan));
+			plan->EstimateCardinality(ctx);
+			const idx_t before_root = plan->estimated_cardinality;
+			RefineLogicalPlanCardinalities(ctx, *plan);
+			const idx_t after_root = plan->estimated_cardinality;
+			idx_t after_proj = 0;
+			std::function<void(const LogicalOperator &)> find_proj = [&](const LogicalOperator &op) {
+				if (op.type == LogicalOperatorType::LOGICAL_PROJECTION && after_proj == 0) {
+					after_proj = op.estimated_cardinality;
+				}
+				for (const auto &ch : op.children) {
+					find_proj(*ch);
+				}
+			};
+			find_proj(*plan);
+			con.Rollback();
+			Run(con, "RESET disabled_optimizers");
+			return std::tuple<idx_t, idx_t, idx_t> {before_root, after_root, after_proj};
+		};
+
+		// Non-selective range filter (`d_year >= 1901`): DuckDB's 20% heuristic starts at 10,000; zonemap refines
+		// UPWARD to 50,000 across LOGICAL_FILTER -> LOGICAL_PROJECTION -> LOGICAL_ORDER_BY.
+		const auto [up_before, up_root, up_proj] = run_refine("d_year >= 1901");
+		REQUIRE(up_before <= 15000);
+		REQUIRE(up_root >= 45000);
+		REQUIRE(up_proj >= 45000);
+
+		// Highly selective equality (`d_year = 2000`): zonemap refines DOWNWARD to ~250 across the entire chain.
+		const auto [dn_before, dn_root, dn_proj] = run_refine("d_year = 2000");
+		REQUIRE(dn_before >= 5000);
+		REQUIRE(dn_root <= 500);
+		REQUIRE(dn_proj <= 500);
+	}
+
+	SECTION("General-OLAP: Parquet footer width estimation measures wide VARCHAR/BLOB/LIST and low-NDV columns") {
+		const string wide_file = dir.Path("wide_types.parquet");
+		Run(con, "COPY ("
+		         "SELECT i::BIGINT AS id, "
+		         "       (i % 2)::INTEGER AS tenant_id, "
+		         "       'ab' AS short_s, "
+		         "       repeat('x', 8000) || lpad(i::VARCHAR, 6, '0') AS wide_s, "
+		         "       (repeat('b', 4000) || lpad(i::VARCHAR, 6, '0'))::BLOB AS wide_b, "
+		         "       list_transform(range(512), lambda x: (x + i)::FLOAT) AS emb "
+		         "FROM range(200) t(i)"
+		         ") TO '" +
+		             wide_file + "' (FORMAT PARQUET)");
+
+		const auto est = InspectQueryZonemap(
+		    con, "SELECT id, tenant_id, short_s, wide_s, wide_b, emb FROM read_parquet('" + wide_file + "')");
+		REQUIRE(est.base_cardinality == 200);
+		REQUIRE(est.column_widths.size() >= 4);
+		// Find measured widths by projection index (2=short_s, 3=wide_s, 4=wide_b, 5=emb).
+		double short_w = 0.0;
+		double wide_s_w = 0.0;
+		double wide_b_w = 0.0;
+		double emb_w = 0.0;
+		for (const auto &kv : est.column_widths) {
+			const auto idx = kv.first.column_index.GetIndex();
+			if (idx == 2) {
+				short_w = kv.second;
+			} else if (idx == 3) {
+				wide_s_w = kv.second;
+			} else if (idx == 4) {
+				wide_b_w = kv.second;
+			} else if (idx == 5) {
+				emb_w = kv.second;
+			}
+		}
+		REQUIRE(short_w >= 32.0);
+		REQUIRE(short_w <= 64.0);
+		REQUIRE(wide_s_w >= 7000.0);
+		REQUIRE(wide_b_w >= 3500.0);
+		REQUIRE(emb_w >= 1800.0);
+
+		// Verify low-cardinality detection flags tenant_id (domain=2) but NOT id (domain=200).
+		bool tenant_low = false;
+		bool id_low = false;
+		for (const auto &binding : est.low_cardinality_columns) {
+			if (binding.column_index.GetIndex() == 1) {
+				tenant_low = true;
+			}
+			if (binding.column_index.GetIndex() == 0) {
+				id_low = true;
+			}
+		}
+		REQUIRE(tenant_low);
+		REQUIRE_FALSE(id_low);
+	}
+
+	SECTION("Multi-column-only TableFilters trigger backoff cardinality reduction and join-order registration") {
+		const string mc_file = dir.Path("mc_only.parquet");
+		Run(con, "COPY (SELECT (i::DOUBLE) AS a, ((i % 100)::DOUBLE) AS b, "
+		         "             ((i % 50)::DOUBLE) AS c, ((i % 75)::DOUBLE) AS d "
+		         "      FROM range(10000) t(i)) TO '" +
+		             mc_file + "' (FORMAT PARQUET)");
+
+		Run(con, "SET disabled_optimizers = 'statistics_propagation'");
+		con.BeginTransaction();
+		auto &ctx = *con.context;
+		Parser parser(ctx);
+		parser.ParseQuery("SELECT a, b, c, d FROM read_parquet('" + mc_file + "')");
+		Planner planner(ctx);
+		planner.CreatePlan(std::move(parser.statements[0]));
+		Optimizer optimizer(*planner.binder, ctx);
+		auto plan = optimizer.Optimize(std::move(planner.plan));
+
+		LogicalGet *found_get = nullptr;
+		std::function<void(LogicalOperator &)> find_get = [&](LogicalOperator &op) {
+			if (!found_get && op.type == LogicalOperatorType::LOGICAL_GET) {
+				found_get = &op.Cast<LogicalGet>();
+				return;
+			}
+			for (auto &ch : op.children) {
+				find_get(*ch);
+			}
+		};
+		find_get(*plan);
+		REQUIRE(found_get != nullptr);
+		REQUIRE(!found_get->table_filters.HasFilters());
+		REQUIRE(!found_get->table_filters.HasMultiColumnFilters());
+
+		// Push two multi-column filters (`a > b` and `c < d`) with ZERO single-column filters.
+		auto cmp1 = BoundComparisonExpression::Create(ExpressionType::COMPARE_GREATERTHAN,
+		                                              make_uniq<BoundReferenceExpression>(LogicalType::DOUBLE, 0),
+		                                              make_uniq<BoundReferenceExpression>(LogicalType::DOUBLE, 1));
+		auto cmp2 = BoundComparisonExpression::Create(ExpressionType::COMPARE_LESSTHAN,
+		                                              make_uniq<BoundReferenceExpression>(LogicalType::DOUBLE, 0),
+		                                              make_uniq<BoundReferenceExpression>(LogicalType::DOUBLE, 1));
+		found_get->table_filters.PushMultiColumnFilter(make_uniq<ExpressionFilter>(
+		    std::move(cmp1), vector<ProjectionIndex> {ProjectionIndex(0), ProjectionIndex(1)}));
+		found_get->table_filters.PushMultiColumnFilter(make_uniq<ExpressionFilter>(
+		    std::move(cmp2), vector<ProjectionIndex> {ProjectionIndex(2), ProjectionIndex(3)}));
+		REQUIRE(!found_get->table_filters.HasFilters());
+		REQUIRE(found_get->table_filters.HasMultiColumnFilters());
+
+		ParquetWidthCache width_cache;
+		const auto est = EstimateParquetZonemapScan(ctx, *found_get, {}, 4, &width_cache);
+		REQUIRE(!est.used_zonemap);
+		REQUIRE(est.base_cardinality == 10000);
+		REQUIRE(est.column_domains.empty());
+		REQUIRE(est.column_widths.empty());
+		REQUIRE(est.low_cardinality_columns.empty());
+		// Exponential backoff of two 0.2 predicates: 10000 * 0.2 * sqrt(0.2) ~= 894.
+		REQUIRE(est.estimated_cardinality >= 850);
+		REQUIRE(est.estimated_cardinality <= 950);
+
+		// MakeJoinOrderSearch must also inspect multi-column-only scans cleanly without dropping the backoff estimate.
+		auto search = MakeJoinOrderSearch(ctx, *plan, DistributedCostModel::FromContext(ctx, 4));
+		REQUIRE(search != nullptr);
+
+		con.Rollback();
+		Run(con, "RESET disabled_optimizers");
+	}
+
+	SECTION("Leading 0-row Parquet file in >5-file table preserves PK domain scaling when base_card > 0") {
+		// 8-file shifting table: file 0 has 0 rows, files 1..7 have 1,000 dense PK rows each.
+		Run(con, "COPY (SELECT 0::INTEGER AS id WHERE 1 = 0) TO '" + dir.Path("lead0_shift_0.parquet") +
+		             "' (FORMAT PARQUET)");
+		Run(con, "COPY (SELECT 0::INTEGER AS id WHERE 1 = 0) TO '" + dir.Path("lead0_unif_0.parquet") +
+		             "' (FORMAT PARQUET)");
+		for (int m = 1; m < 8; m++) {
+			Run(con, "COPY (SELECT (" + to_string(m * 1000) + " + i)::INTEGER AS id FROM range(1000) t(i)) TO '" +
+			             dir.Path("lead0_shift_" + to_string(m) + ".parquet") + "' (FORMAT PARQUET)");
+			Run(con, "COPY (SELECT i::INTEGER AS id FROM range(1000) t(i)) TO '" +
+			             dir.Path("lead0_unif_" + to_string(m) + ".parquet") + "' (FORMAT PARQUET)");
+		}
+
+		const auto inspect_with_positive_base = [&](const string &glob) {
+			Run(con, "SET disabled_optimizers = 'statistics_propagation'");
+			con.BeginTransaction();
+			auto &ctx = *con.context;
+			Parser parser(ctx);
+			parser.ParseQuery("SELECT id FROM read_parquet('" + glob + "')");
+			Planner planner(ctx);
+			planner.CreatePlan(std::move(parser.statements[0]));
+			Optimizer optimizer(*planner.binder, ctx);
+			auto plan = optimizer.Optimize(std::move(planner.plan));
+
+			LogicalGet *found_get = nullptr;
+			std::function<void(LogicalOperator &)> find_get = [&](LogicalOperator &op) {
+				if (!found_get && op.type == LogicalOperatorType::LOGICAL_GET) {
+					found_get = &op.Cast<LogicalGet>();
+					return;
+				}
+				for (auto &ch : op.children) {
+					find_get(*ch);
+				}
+			};
+			find_get(*plan);
+			REQUIRE(found_get != nullptr);
+			// Simulate a scan whose cardinality callback returns base_card > 0 (skipping EstimateFallbackCardinality)
+			// while file 0 (`initial_reader`) has 0 rows so `sampler.FirstFileRows()` stays 0.
+			found_get->function.cardinality = [](ClientContext &, const FunctionData *) {
+				return make_uniq<NodeStatistics>(7000);
+			};
+			auto est = EstimateParquetZonemapScan(ctx, *found_get);
+			con.Rollback();
+			Run(con, "RESET disabled_optimizers");
+			return est;
+		};
+
+		const auto est_shift = inspect_with_positive_base(dir.Path("lead0_shift_*.parquet"));
+		REQUIRE(est_shift.base_cardinality == 7000);
+		REQUIRE(est_shift.column_ranges.empty());
+		REQUIRE(!est_shift.column_domains.empty());
+		REQUIRE(est_shift.column_domains.begin()->second == 7000);
+
+		const auto est_unif = inspect_with_positive_base(dir.Path("lead0_unif_*.parquet"));
+		REQUIRE(est_unif.base_cardinality == 7000);
+		REQUIRE(!est_unif.column_domains.empty());
+		REQUIRE(est_unif.column_domains.begin()->second == 7000);
+	}
+
+	SECTION("GetParquetFileColumnWidths skips 0-row/encrypted leading files and shares cache between logical and "
+	        "physical planning") {
+		const string f0_empty = dir.Path("wprobe_0.parquet");
+		const string f1_wide = dir.Path("wprobe_1.parquet");
+		Run(con,
+		    "COPY (SELECT 0::BIGINT AS k, ''::VARCHAR AS payload WHERE 1 = 0) TO '" + f0_empty + "' (FORMAT PARQUET)");
+		Run(con, "COPY (SELECT i::BIGINT AS k, repeat('p', 6000) || lpad(i::VARCHAR, 6, '0') AS payload "
+		         "      FROM range(200) t(i)) TO '" +
+		             f1_wide + "' (FORMAT PARQUET)");
+
+		// 1. Probing with initial_reader cleared exercises TryReadParquetFileWidths returning false on 0-row file 0
+		// and falling through to file 1, plus per-file extended_info encryption_key skip.
+		Run(con, "SET disabled_optimizers = 'statistics_propagation'");
+		con.BeginTransaction();
+		auto &ctx = *con.context;
+		Parser parser(ctx);
+		parser.ParseQuery("SELECT k, payload FROM read_parquet('" + dir.Path("wprobe_*.parquet") + "')");
+		Planner planner(ctx);
+		planner.CreatePlan(std::move(parser.statements[0]));
+		Optimizer optimizer(*planner.binder, ctx);
+		auto plan = optimizer.Optimize(std::move(planner.plan));
+
+		LogicalGet *found_get = nullptr;
+		std::function<void(LogicalOperator &)> find_get = [&](LogicalOperator &op) {
+			if (!found_get && op.type == LogicalOperatorType::LOGICAL_GET) {
+				found_get = &op.Cast<LogicalGet>();
+				return;
+			}
+			for (auto &ch : op.children) {
+				find_get(*ch);
+			}
+		};
+		find_get(*plan);
+		REQUIRE(found_get != nullptr);
+		auto &mf = found_get->bind_data->Cast<MultiFileBindData>();
+		// Clear initial_reader so file 0 is actually probed via parquet_metadata (total_rows == 0 -> skip to file 1).
+		mf.initial_reader.reset();
+		auto shared_cache = make_shared_ptr<ParquetWidthCache>();
+		const auto est = EstimateParquetZonemapScan(ctx, *found_get, {}, 4, shared_cache.get());
+		REQUIRE(!est.column_widths.empty());
+		REQUIRE(est.column_widths.begin()->second >= 5500.0);
+		REQUIRE(shared_cache->count(f0_empty) == 1);
+		REQUIRE(shared_cache->count(f1_wide) == 1);
+
+		// Verify PhysicalDPPlanner::Analyze reuses the shared cache without re-fetching footers: overwrite the cached
+		// width with a sentinel value and confirm PhysicalDPPlan::EstimateRowBytes returns the sentinel!
+		(*shared_cache)[f0_empty]["payload"] = 12345.0;
+		PhysicalPlanGenerator phys_gen(ctx);
+		auto phys_plan = phys_gen.Plan(std::move(plan));
+		const auto dp = PhysicalDPPlanner::Analyze(ctx, phys_plan->Root(), DistributedCostModel::FromContext(ctx, 4),
+		                                           shared_cache.get());
+		REQUIRE(dp.EstimateRowBytes(phys_plan->Root()) == Approx(8.0 + 12345.0));
+
+		// Also verify per-file encryption_key in extended_info is skipped cleanly.
+		OpenFileInfo enc_file(f1_wide);
+		enc_file.extended_info = make_shared_ptr<ExtendedOpenFileInfo>();
+		enc_file.extended_info->options["encryption_key"] = Value("secret");
+		mf.file_list = make_shared_ptr<SimpleMultiFileList>(vector<OpenFileInfo> {enc_file});
+		ParquetWidthCache enc_cache;
+		const auto est_enc = InspectPhysicalScanColumnMetadata(
+		    ctx,
+		    phys_plan->Root().children.empty() ? phys_plan->Root().Cast<PhysicalTableScan>()
+		                                       : phys_plan->Root().children[0].get().Cast<PhysicalTableScan>(),
+		    4, enc_cache);
+		REQUIRE(est_enc.column_bytes.size() == 2);
+		REQUIRE(est_enc.column_bytes[1] == Approx(32.0));
+
+		con.Rollback();
+		Run(con, "RESET disabled_optimizers");
 	}
 }

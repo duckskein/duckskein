@@ -25,15 +25,6 @@ namespace {
 
 constexpr idx_t MAX_CLASS_C_HALO_ROWS = 100000;
 
-vector<unique_ptr<Expression>> CopyExpressions(const vector<unique_ptr<Expression>> &expressions) {
-	vector<unique_ptr<Expression>> result;
-	result.reserve(expressions.size());
-	for (const auto &expr : expressions) {
-		result.push_back(expr->Copy());
-	}
-	return result;
-}
-
 vector<BoundOrderByNode> CopyOrders(const vector<BoundOrderByNode> &orders) {
 	vector<BoundOrderByNode> result;
 	result.reserve(orders.size());

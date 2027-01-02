@@ -15,12 +15,19 @@ class Expression;
 class LogicalOperator;
 class PhysicalHashJoin;
 class PhysicalOperator;
+class PhysicalProjection;
 class PhysicalTableScan;
 class Serializer;
 
 namespace duckskein {
 
 // What cutting a plan into stages needs to know about the operators of DuckDB.
+
+// Every Worker reads a single small file itself, which is cheaper than an exchange.
+constexpr idx_t MAX_REPLICATED_SCAN_ROWS = 1000;
+
+// Minimum distinct key domain required before narrowing composite hash keys onto a subset (avoids severe skew).
+idx_t LowCardinalityKeyThreshold(idx_t worker_count);
 
 // The table scans and the hash joins of a plan in depth-first order. Runtime filters refer to them by their numbers in
 // this order.
@@ -84,6 +91,9 @@ double EstimateBytes(const PhysicalOperator &op);
 // keys, there are no shares: then the copies still are better than a join of all rows by the Coordinator alone.
 double MaxBroadcastBytes(ClientContext &context);
 
+// Cumulative broadcast memory cap across all joins and replicated CTEs in a single statement.
+double MaxQueryBroadcastBytes(ClientContext &context);
+
 enum class JoinSide : uint8_t { LEFT, RIGHT };
 
 // Whether a join gives each row of its result once if every participant has all rows of `side`, and the rows of the
@@ -99,6 +109,23 @@ struct JoinColumn {
 	optional_idx column;
 };
 JoinColumn GetJoinColumn(const PhysicalHashJoin &join, idx_t output_column);
+
+// Shared operator/column-mapping helpers used by PhysicalDPAnalyzer and Fragmenter.
+bool ContainsColumn(const vector<idx_t> &columns, idx_t column);
+bool IsColumnSubset(const vector<idx_t> &subset, const vector<idx_t> &superset);
+bool AreAllBoolean(const vector<LogicalType> &types, const vector<idx_t> &columns);
+vector<idx_t> GetBoundRefColumns(const vector<unique_ptr<Expression>> &expressions);
+vector<idx_t> MapColumns(const vector<idx_t> &columns, const vector<idx_t> &from, const vector<idx_t> &to);
+vector<unique_ptr<Expression>> CopyExpressions(const vector<unique_ptr<Expression>> &expressions);
+idx_t EstimateRowsBeforeFilters(ClientContext &context, const PhysicalTableScan &scan);
+JoinType GetPhysicalJoinType(const PhysicalOperator &op);
+vector<idx_t> MapPreferredToJoinSide(const PhysicalHashJoin &join, JoinSide side, const vector<idx_t> &preferred);
+vector<idx_t> GetJoinedHashColumns(const PhysicalOperator &op, JoinSide side, const vector<idx_t> &columns);
+vector<idx_t> MapProjectionPreferred(const PhysicalProjection &proj, const vector<idx_t> &preferred);
+vector<idx_t> MapProjectionHashForward(const PhysicalProjection &proj, const vector<idx_t> &child_hash);
+// Whether `scan` uses a custom MultiFileReader subclass (e.g. Iceberg / Delta / custom lakehouse table) whose bind
+// data is not directly serializable and must be frozen into a snapshot scan for Worker execution.
+bool IsCustomMultiFileScan(const PhysicalTableScan &scan);
 
 } // namespace duckskein
 } // namespace duckdb

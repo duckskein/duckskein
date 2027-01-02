@@ -399,8 +399,17 @@ void CountExchangeReferences(const PhysicalOperator &op, vector<idx_t> &ref_coun
 
 void CheckEmptyJoinRules(const PhysicalOperator &op, const DistributedPlan &plan,
                          const vector<reference<PhysicalOperator>> &stage_roots, const vector<idx_t> &ref_counts,
+                         const vector<vector<uint32_t>> &consumers, const vector<bool> &read_by_coord_root,
                          const vector<vector<bool>> &reaches, const unordered_set<uint32_t> &rf_producer_stages,
                          vector<int8_t> &unsafe_memo, vector<EmptyShortCircuitRule> &rules) {
+	const auto push_unique_rule = [&](uint32_t trigger, uint32_t target) {
+		for (const auto &existing : rules) {
+			if (existing.trigger_stage == trigger && existing.target_stage == target) {
+				return;
+			}
+		}
+		rules.push_back({trigger, target});
+	};
 	const auto try_add_rule = [&](uint32_t trigger, uint32_t target) {
 		if (trigger == target || trigger >= plan.stages.size() || target >= plan.stages.size()) {
 			return;
@@ -409,15 +418,14 @@ void CheckEmptyJoinRules(const PhysicalOperator &op, const DistributedPlan &plan
 		    ref_counts[target] != 1) {
 			return;
 		}
-		// Never cancel a stage that produces a runtime filter (could stall another stage waiting on that filter).
-		if (rf_producer_stages.count(target) > 0) {
-			return;
-		}
-		// Never cancel a stage that reads (directly or transitively) from a CoordinatorStage: CoordinatorStageSink
-		// blocks the Coordinator's main pipeline via RecursiveDependencyMode::FORCE until every consumer drains or
-		// closes it, and a Worker stage cancelled in WaitForStart() never opens its ExchangeSourceLocalState.
+		// Never cancel a stage or any transitive ancestor that produces a runtime filter (could stall another stage
+		// waiting on that filter), or that reads from a CoordinatorStage (CoordinatorStageSink blocks the
+		// Coordinator's main pipeline until every consumer opens and drains/closes it).
 		for (uint32_t u = 0; u < plan.stages.size(); u++) {
-			if (reaches[target][u] && plan.IsRunByCoordinator(u)) {
+			if (!reaches[target][u]) {
+				continue;
+			}
+			if (rf_producer_stages.count(u) > 0 || plan.IsRunByCoordinator(u)) {
 				return;
 			}
 		}
@@ -428,12 +436,32 @@ void CheckEmptyJoinRules(const PhysicalOperator &op, const DistributedPlan &plan
 		if (StageCanThrowOrSideEffect(target, stage_roots, unsafe_memo)) {
 			return;
 		}
-		for (const auto &existing : rules) {
-			if (existing.trigger_stage == trigger && existing.target_stage == target) {
-				return;
+		// Compute the exclusive safe ancestor closure of `target` in reverse topological order so transitive upstream
+		// stages feeding only the cancelled subtree are also cancelled instead of stalling on credit or EXPLAIN
+		// ANALYZE.
+		unordered_set<uint32_t> cancelled;
+		cancelled.insert(target);
+		vector<uint32_t> to_cancel = {target};
+		for (idx_t idx = target; idx > 0; idx--) {
+			const auto u = NumericCast<uint32_t>(idx - 1);
+			if (!reaches[target][u] || plan.IsRunByCoordinator(u) ||
+			    plan.exchanges[u].kind == ExchangeKind::MATERIALIZED || read_by_coord_root[u] ||
+			    rf_producer_stages.count(u) > 0 || reaches[trigger][u] || reaches[u][trigger]) {
+				continue;
+			}
+			if (consumers[u].empty()) {
+				continue;
+			}
+			const bool exclusive_to_cancelled = std::all_of(consumers[u].begin(), consumers[u].end(),
+			                                                [&](uint32_t c) { return cancelled.count(c) > 0; });
+			if (exclusive_to_cancelled) {
+				cancelled.insert(u);
+				to_cancel.push_back(u);
 			}
 		}
-		rules.push_back({trigger, target});
+		for (const auto stage_id : to_cancel) {
+			push_unique_rule(trigger, stage_id);
+		}
 	};
 
 	if ((op.type == PhysicalOperatorType::HASH_JOIN || op.type == PhysicalOperatorType::NESTED_LOOP_JOIN ||
@@ -451,8 +479,8 @@ void CheckEmptyJoinRules(const PhysicalOperator &op, const DistributedPlan &plan
 		}
 	}
 	for (const auto &child : op.children) {
-		CheckEmptyJoinRules(child.get(), plan, stage_roots, ref_counts, reaches, rf_producer_stages, unsafe_memo,
-		                    rules);
+		CheckEmptyJoinRules(child.get(), plan, stage_roots, ref_counts, consumers, read_by_coord_root, reaches,
+		                    rf_producer_stages, unsafe_memo, rules);
 	}
 }
 
@@ -502,10 +530,22 @@ void PlanAQE(DistributedPlan &plan, const vector<reference<PhysicalOperator>> &s
 	}
 
 	vector<idx_t> ref_counts(stage_count, 0);
+	vector<vector<uint32_t>> consumers(stage_count);
 	for (idx_t s = 0; s < stage_count; s++) {
 		CountExchangeReferences(stage_roots[s].get(), ref_counts);
+		for (const auto input : plan.stages[s].input_exchanges) {
+			if (input < stage_count) {
+				consumers[input].push_back(NumericCast<uint32_t>(s));
+			}
+		}
 	}
-	CountExchangeReferences(coordinator_root, ref_counts);
+	vector<idx_t> coord_root_refs(stage_count, 0);
+	CountExchangeReferences(coordinator_root, coord_root_refs);
+	vector<bool> read_by_coord_root(stage_count, false);
+	for (idx_t s = 0; s < stage_count; s++) {
+		ref_counts[s] += coord_root_refs[s];
+		read_by_coord_root[s] = coord_root_refs[s] > 0;
+	}
 
 	const auto reaches = ComputeStageReachability(plan);
 
@@ -519,11 +559,11 @@ void PlanAQE(DistributedPlan &plan, const vector<reference<PhysicalOperator>> &s
 	// 1. Plan Empty-Build Short-Circuit rules across all Worker stages and the Coordinator root.
 	vector<int8_t> unsafe_memo(stage_count, -1);
 	for (idx_t s = 0; s < stage_count; s++) {
-		CheckEmptyJoinRules(stage_roots[s].get(), plan, stage_roots, ref_counts, reaches, rf_producer_stages,
-		                    unsafe_memo, plan.short_circuit_rules);
+		CheckEmptyJoinRules(stage_roots[s].get(), plan, stage_roots, ref_counts, consumers, read_by_coord_root, reaches,
+		                    rf_producer_stages, unsafe_memo, plan.short_circuit_rules);
 	}
-	CheckEmptyJoinRules(coordinator_root, plan, stage_roots, ref_counts, reaches, rf_producer_stages, unsafe_memo,
-	                    plan.short_circuit_rules);
+	CheckEmptyJoinRules(coordinator_root, plan, stage_roots, ref_counts, consumers, read_by_coord_root, reaches,
+	                    rf_producer_stages, unsafe_memo, plan.short_circuit_rules);
 
 	// 2. Plan Adaptive REPARTITION join pairs (Dynamic Shuffle->Broadcast + Hybrid Skew Join).
 	if (plan.workers.size() < 2) {
