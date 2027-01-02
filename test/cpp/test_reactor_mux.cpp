@@ -5739,19 +5739,15 @@ TEST_CASE("OrderedExchangeSink, StageWakeHandle, OrderedExchangeInput, and Worke
 							StopQueryMessage stop;
 							stop.end_session = (mode == 3);
 							WriteMessage(*cli, MessageType::STOP_QUERY, stop, 1);
-							if (mode == 4) {
-								peer_done_p.set_value();
-								peer_guard.signaled = true;
-							}
 							do {
 								REQUIRE(cli->ReadFrame(Allocator::DefaultAllocator(), f, 5000));
 							} while (f.type == static_cast<uint16_t>(MessageType::HEARTBEAT));
 							REQUIRE(f.type == static_cast<uint16_t>(MessageType::QUERY_STOPPED));
 							if (mode == 3) {
 								cli->WriteFrame(static_cast<uint16_t>(MessageType::SESSION_END), nullptr, 0, 5000, 1);
-								peer_done_p.set_value();
-								peer_guard.signaled = true;
 							}
+							peer_done_p.set_value();
+							peer_guard.signaled = true;
 						}
 						cli->Close();
 						REQUIRE(ff.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
