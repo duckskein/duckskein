@@ -1,11 +1,15 @@
 #include "duckskein/exchange/exchange_sink.hpp"
 
+#include "duckdb/common/map.hpp"
+#include "duckdb/common/set.hpp"
 #include "duckdb/common/types/column/column_data_collection.hpp"
 #include "duckdb/common/unordered_map.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
 #include "duckdb/common/vector_operations/vector_operations.hpp"
+#include "duckdb/execution/executor.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/prepared_statement_data.hpp"
+#include "duckdb/parallel/event.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
 #include "duckskein/exchange/row_batch.hpp"
 #include "duckskein/planning/plan_operators.hpp"
@@ -74,6 +78,85 @@ bool AdaptiveRouteGate::TryGetDecision(AdaptiveRouteMode &mode_out, const Interr
 namespace {
 
 constexpr idx_t SPACE_SAVING_K = 32;
+constexpr idx_t ORDERED_MAX_BUFFER_BYTES = 32ULL * 1024ULL * 1024ULL;
+constexpr idx_t ORDERED_MIN_BUFFER_BYTES = 1ULL * 1024ULL * 1024ULL;
+
+// Inserted after the root PipelineFinishEvent so FinalizeFinish() runs strictly AFTER PipelineCompleteEvent has
+// incremented Executor::completed_pipelines, guaranteeing zero-race completion notification to StageRunner.
+class StageCompletionEvent : public Event {
+public:
+	StageCompletionEvent(Executor &executor_p, InterruptState on_done_p)
+	    : Event(executor_p), on_done(std::move(on_done_p)) {
+	}
+
+	void Schedule() override {
+	}
+	void FinalizeFinish() override {
+		if (on_done.CanCallback()) {
+			on_done.Callback();
+		}
+	}
+
+private:
+	InterruptState on_done;
+};
+
+} // namespace
+
+void StageWakeHandle::Attach(ClientContext &context, GlobalSinkState &state) {
+	if (!on_done.CanCallback()) {
+		return;
+	}
+	std::lock_guard<std::mutex> hguard(lock);
+	if (detached) {
+		return;
+	}
+	gstate = &state;
+	// ResetSink() holds sink->lock around GetGlobalSinkState() and Pipeline::PreventSinkBlocking() holds sink->lock
+	// before calling gstate.UnblockTasks(). Checking IsInterrupted()/HasError() here closes the window where an
+	// upstream pipeline failed before sink->sink_state was published.
+	if (context.IsInterrupted() || Executor::Get(context).HasError()) {
+		on_done.Callback();
+		return;
+	}
+	annotated_lock_guard<annotated_mutex> sguard(state.lock);
+	state.BlockTask(on_done);
+}
+
+void StageWakeHandle::Detach() {
+	std::lock_guard<std::mutex> hguard(lock);
+	gstate = nullptr;
+	detached = true;
+}
+
+void StageWakeHandle::Rearm(ClientContext &context) {
+	if (!on_done.CanCallback()) {
+		return;
+	}
+	std::lock_guard<std::mutex> hguard(lock);
+	if (detached || !gstate) {
+		return;
+	}
+	if (context.IsInterrupted() || Executor::Get(context).HasError()) {
+		on_done.Callback();
+		return;
+	}
+	// If Pipeline::PreventSinkBlocking() fired early (e.g. LIMIT or empty hash join probe), re-enable blocking and
+	// re-register `on_done` so any subsequent pipeline exception still wakes StageRunner.
+	annotated_lock_guard<annotated_mutex> sguard(gstate->lock);
+	gstate->ResetBlocking();
+	gstate->BlockTask(on_done);
+}
+
+namespace {
+
+void ScheduleStageCompletionCallback(Event &event, ClientContext &context,
+                                     const shared_ptr<StageWakeHandle> &wake_handle) {
+	if (!wake_handle || !wake_handle->CallbackState().CanCallback()) {
+		return;
+	}
+	event.InsertEvent(make_shared_ptr<StageCompletionEvent>(Executor::Get(context), wake_handle->CallbackState()));
+}
 
 class ExchangeSinkLocalState : public LocalSinkState {
 public:
@@ -109,7 +192,17 @@ public:
 
 class ExchangeSinkGlobalState : public GlobalSinkState {
 public:
-	std::mutex lock;
+	explicit ExchangeSinkGlobalState(shared_ptr<StageWakeHandle> wake_handle_p)
+	    : wake_handle(std::move(wake_handle_p)) {
+	}
+	~ExchangeSinkGlobalState() override {
+		if (wake_handle) {
+			wake_handle->Detach();
+		}
+	}
+
+	shared_ptr<StageWakeHandle> wake_handle;
+	std::mutex state_lock;
 	std::atomic<bool> streaming_ready {false};
 	std::atomic<AdaptiveRouteMode> decided_mode {AdaptiveRouteMode::NORMAL};
 
@@ -166,22 +259,203 @@ vector<AdaptiveHashCount> ExtractTopHashes(const unordered_map<uint64_t, idx_t> 
 	return out;
 }
 
+//===--------------------------------------------------------------------===//
+// OrderedExchangeSink states
+//===--------------------------------------------------------------------===//
+
+struct OrderedBatch {
+	deque<unique_ptr<DataChunk>> chunks;
+	idx_t bytes = 0;
+};
+
+class OrderedExchangeSinkLocalState : public LocalSinkState {
+public:
+	OrderedExchangeSinkLocalState(ClientContext &context, const vector<LogicalType> &types)
+	    : batch(BufferAllocator::Get(context), types) {
+	}
+
+	RowBatch batch;
+	idx_t current_batch = 0;
+	bool has_batch = false;
+	bool chunk_appended = false;
+	bool next_batch_flushed = false;
+};
+
+class OrderedExchangeSinkGlobalState : public GlobalSinkState {
+public:
+	OrderedExchangeSinkGlobalState(idx_t max_buffered_bytes_p, shared_ptr<StageWakeHandle> wake_handle_p)
+	    : wake_handle(std::move(wake_handle_p)), max_buffered_bytes(max_buffered_bytes_p) {
+	}
+	~OrderedExchangeSinkGlobalState() override {
+		if (wake_handle) {
+			wake_handle->Detach();
+		}
+	}
+
+	shared_ptr<StageWakeHandle> wake_handle;
+	const idx_t max_buffered_bytes;
+	std::mutex state_lock;
+	idx_t min_batch = 0;
+	// Batches whose producer has finished NextBatch()/Combine(), allowing `min_batch` to advance immediately even when
+	// PipelineExecutor calls NextBatch() before Pipeline::UpdateBatchIndex().
+	set<idx_t> completed_batches;
+	map<idx_t, OrderedBatch> out_of_order;
+	idx_t buffered_bytes = 0;
+	deque<unique_ptr<DataChunk>> ready_to_send;
+	// Serializes ExchangeOutput::SendToAll() so chunks from `ready_to_send` never overtake each other on the wire.
+	bool sending = false;
+	// Threads waiting while another thread holds `sending` or while higher-batch buffer exceeds `max_buffered_bytes`.
+	vector<InterruptState> send_waiters;
+	map<idx_t, vector<InterruptState>> blocked_higher;
+};
+
+void WakeAll(vector<InterruptState> &waiters) {
+	for (auto &w : waiters) {
+		w.Callback();
+	}
+}
+
+void ClearAndWakeOnClosed(OrderedExchangeSinkGlobalState &gstate) {
+	vector<InterruptState> to_wake;
+	{
+		std::lock_guard<std::mutex> guard(gstate.state_lock);
+		gstate.ready_to_send.clear();
+		gstate.out_of_order.clear();
+		gstate.completed_batches.clear();
+		gstate.buffered_bytes = 0;
+		to_wake.swap(gstate.send_waiters);
+		for (auto &kv : gstate.blocked_higher) {
+			for (auto &w : kv.second) {
+				to_wake.push_back(std::move(w));
+			}
+		}
+		gstate.blocked_higher.clear();
+	}
+	WakeAll(to_wake);
+}
+
+void AdvanceMinBatchLocked(OrderedExchangeSinkGlobalState &gstate, idx_t new_min_batch,
+                           vector<InterruptState> &to_wake) {
+	const idx_t prev_min = gstate.min_batch;
+	if (new_min_batch > gstate.min_batch) {
+		gstate.min_batch = new_min_batch;
+	}
+	while (!gstate.completed_batches.empty() && *gstate.completed_batches.begin() < gstate.min_batch) {
+		gstate.completed_batches.erase(gstate.completed_batches.begin());
+	}
+	while (gstate.completed_batches.erase(gstate.min_batch) > 0) {
+		gstate.min_batch++;
+	}
+	if (gstate.min_batch <= prev_min) {
+		return;
+	}
+	for (auto it = gstate.out_of_order.begin(); it != gstate.out_of_order.end() && it->first <= gstate.min_batch;) {
+		for (auto &chunk : it->second.chunks) {
+			gstate.ready_to_send.push_back(std::move(chunk));
+		}
+		gstate.buffered_bytes -= MinValue(gstate.buffered_bytes, it->second.bytes);
+		it = gstate.out_of_order.erase(it);
+	}
+	// Wake any higher-batch sink whose batch is now <= min_batch, or all blocked higher batches if budget has room.
+	for (auto it = gstate.blocked_higher.begin(); it != gstate.blocked_higher.end();) {
+		if (it->first <= gstate.min_batch || gstate.buffered_bytes < gstate.max_buffered_bytes) {
+			for (auto &w : it->second) {
+				to_wake.push_back(std::move(w));
+			}
+			it = gstate.blocked_higher.erase(it);
+		} else {
+			++it;
+		}
+	}
+}
+
+// Drains `ready_to_send` in strict FIFO order to `output`. Returns true if blocked waiting for credit or another
+// concurrent sender, false once `ready_to_send` is empty (or `output->IsClosed()`).
+bool DrainReadyToSend(OrderedExchangeSinkGlobalState &gstate, ExchangeOutput &output,
+                      const InterruptState &interrupt_state) {
+	while (true) {
+		if (output.IsClosed()) {
+			ClearAndWakeOnClosed(gstate);
+			return false;
+		}
+		unique_ptr<DataChunk> next_chunk;
+		{
+			std::lock_guard<std::mutex> guard(gstate.state_lock);
+			if (gstate.ready_to_send.empty()) {
+				return false;
+			}
+			if (gstate.sending) {
+				gstate.send_waiters.push_back(interrupt_state);
+				return true;
+			}
+			// Check credit BEFORE popping so a blocked chunk stays at the head of `ready_to_send`.
+			if (!output.CanSend(interrupt_state)) {
+				return true;
+			}
+			next_chunk = std::move(gstate.ready_to_send.front());
+			gstate.ready_to_send.pop_front();
+			gstate.sending = true;
+		}
+		struct SendReleaseGuard {
+			OrderedExchangeSinkGlobalState &gstate;
+			~SendReleaseGuard() {
+				vector<InterruptState> to_wake;
+				{
+					std::lock_guard<std::mutex> guard(gstate.state_lock);
+					gstate.sending = false;
+					to_wake.swap(gstate.send_waiters);
+				}
+				WakeAll(to_wake);
+			}
+		} send_guard {gstate};
+		output.SendToAll(next_chunk);
+	}
+}
+
+//===--------------------------------------------------------------------===//
+// StageCollectSink global state
+//===--------------------------------------------------------------------===//
+
+class StageCollectGlobalState : public GlobalSinkState {
+public:
+	StageCollectGlobalState(unique_ptr<GlobalSinkState> inner_p, shared_ptr<StageWakeHandle> wake_handle_p)
+	    : wake_handle(std::move(wake_handle_p)), inner(std::move(inner_p)) {
+	}
+	~StageCollectGlobalState() override {
+		if (wake_handle) {
+			wake_handle->Detach();
+		}
+	}
+
+	shared_ptr<StageWakeHandle> wake_handle;
+	unique_ptr<GlobalSinkState> inner;
+};
+
 } // namespace
 
+//===--------------------------------------------------------------------===//
+// ExchangeSink
+//===--------------------------------------------------------------------===//
+
 ExchangeSink::ExchangeSink(PreparedStatementData &statement, const Exchange &exchange,
-                           shared_ptr<ExchangeOutput> output_p, AdaptiveSinkConfig adaptive_p)
-    : PhysicalResultCollector(*statement.physical_plan, statement), kind(exchange.kind),
+                           shared_ptr<ExchangeOutput> output_p, AdaptiveSinkConfig adaptive_p,
+                           shared_ptr<StageWakeHandle> wake_handle_p, std::function<void()> on_stage_finished_p)
+    : PhysicalResultSink(*statement.physical_plan, statement, ResultOrdering::UNORDERED), kind(exchange.kind),
       hash_columns(exchange.hash_columns), null_keys(exchange.null_keys), output(std::move(output_p)),
-      adaptive(std::move(adaptive_p)) {
+      adaptive(std::move(adaptive_p)), wake_handle(std::move(wake_handle_p)),
+      on_stage_finished(std::move(on_stage_finished_p)) {
 	for (const auto column : hash_columns) {
 		widened.push_back(NeedsWidenedHash(plan.types[column]));
 	}
 }
 
-unique_ptr<GlobalSinkState> ExchangeSink::GetGlobalSinkState(ClientContext &) const {
-	auto gstate = make_uniq<ExchangeSinkGlobalState>();
+unique_ptr<GlobalSinkState> ExchangeSink::GetGlobalSinkState(ClientContext &context) const {
+	auto gstate = make_uniq<ExchangeSinkGlobalState>(wake_handle);
 	if (adaptive.role == AdaptiveRole::NONE) {
 		gstate->streaming_ready.store(true, std::memory_order_relaxed);
+	}
+	if (wake_handle) {
+		wake_handle->Attach(context, *gstate);
 	}
 	return gstate;
 }
@@ -355,7 +629,7 @@ SinkResultType ExchangeSink::Sink(ExecutionContext &context, DataChunk &chunk, O
 	bool send_probe = false;
 	bool already_sent_stats = false;
 	{
-		std::lock_guard<std::mutex> guard(gstate.lock);
+		std::lock_guard<std::mutex> guard(gstate.state_lock);
 		already_sent_stats = gstate.stats_sent;
 		if (!already_sent_stats) {
 			if (chunk.size() > 0) {
@@ -433,7 +707,7 @@ SinkResultType ExchangeSink::Sink(ExecutionContext &context, DataChunk &chunk, O
 		shared_ptr<ColumnDataCollection> keep_alive;
 		DataChunk to_route;
 		{
-			std::lock_guard<std::mutex> guard(gstate.lock);
+			std::lock_guard<std::mutex> guard(gstate.state_lock);
 			if (gstate.buffer_flushed) {
 				break;
 			}
@@ -479,7 +753,7 @@ SinkCombineResultType ExchangeSink::Combine(ExecutionContext &, OperatorSinkComb
 	return SinkCombineResultType::FINISHED;
 }
 
-SinkFinalizeType ExchangeSink::Finalize(Pipeline &, Event &, ClientContext &context,
+SinkFinalizeType ExchangeSink::Finalize(Pipeline &, Event &event, ClientContext &context,
                                         OperatorSinkFinalizeInput &input) const {
 	auto &gstate = input.global_state.Cast<ExchangeSinkGlobalState>();
 	if (adaptive.role != AdaptiveRole::NONE && !gstate.finalize_flushed) {
@@ -488,7 +762,7 @@ SinkFinalizeType ExchangeSink::Finalize(Pipeline &, Event &, ClientContext &cont
 		bool send_build = false;
 		bool send_probe = false;
 		{
-			std::lock_guard<std::mutex> guard(gstate.lock);
+			std::lock_guard<std::mutex> guard(gstate.state_lock);
 			if (!gstate.stats_sent) {
 				gstate.stats_sent = true;
 				if (adaptive.role == AdaptiveRole::BUILD) {
@@ -514,11 +788,17 @@ SinkFinalizeType ExchangeSink::Finalize(Pipeline &, Event &, ClientContext &cont
 			return SinkFinalizeType::BLOCKED;
 		}
 		if (cancelled || output->IsClosed()) {
-			std::lock_guard<std::mutex> guard(gstate.lock);
-			gstate.buffered.reset();
-			gstate.finalize_local.reset();
-			gstate.finalize_flushed = true;
+			{
+				std::lock_guard<std::mutex> guard(gstate.state_lock);
+				gstate.buffered.reset();
+				gstate.finalize_local.reset();
+				gstate.finalize_flushed = true;
+			}
 			output->Finish();
+			if (on_stage_finished && output->HasFinished()) {
+				on_stage_finished();
+			}
+			ScheduleStageCompletionCallback(event, context, wake_handle);
 			return SinkFinalizeType::READY;
 		}
 
@@ -535,12 +815,16 @@ SinkFinalizeType ExchangeSink::Finalize(Pipeline &, Event &, ClientContext &cont
 				gstate.finalize_local.reset();
 				gstate.finalize_flushed = true;
 				output->Finish();
+				if (on_stage_finished && output->HasFinished()) {
+					on_stage_finished();
+				}
+				ScheduleStageCompletionCallback(event, context, wake_handle);
 				return SinkFinalizeType::READY;
 			}
 			shared_ptr<ColumnDataCollection> keep_alive;
 			DataChunk to_route;
 			{
-				std::lock_guard<std::mutex> guard(gstate.lock);
+				std::lock_guard<std::mutex> guard(gstate.state_lock);
 				gstate.decided_mode.store(mode, std::memory_order_relaxed);
 				if (!gstate.buffered || gstate.buffered->Count() == 0) {
 					gstate.buffered.reset();
@@ -573,13 +857,353 @@ SinkFinalizeType ExchangeSink::Finalize(Pipeline &, Event &, ClientContext &cont
 		gstate.finalize_flushed = true;
 	}
 	output->Finish();
+	if (on_stage_finished && output->HasFinished()) {
+		on_stage_finished();
+	}
+	ScheduleStageCompletionCallback(event, context, wake_handle);
 	return SinkFinalizeType::READY;
+}
+
+SinkNextBatchType ExchangeSink::NextBatch(ExecutionContext &, OperatorSinkNextBatchInput &) const {
+	return SinkNextBatchType::READY;
+}
+
+SinkNextBatchType ExchangeSink::UpdateMinBatchIndex(ExecutionContext &, OperatorSinkNextBatchInput &) const {
+	return SinkNextBatchType::READY;
 }
 
 unique_ptr<QueryResult> ExchangeSink::GetResult(GlobalSinkState &) const {
 	return make_uniq<QueryResult>(statement_type, properties, names,
 	                              make_uniq<ColumnDataCollection>(Allocator::DefaultAllocator(), types),
 	                              ClientProperties());
+}
+
+//===--------------------------------------------------------------------===//
+// OrderedExchangeSink
+//===--------------------------------------------------------------------===//
+
+OrderedExchangeSink::OrderedExchangeSink(PreparedStatementData &statement, ResultOrdering ordering_p,
+                                         shared_ptr<ExchangeOutput> output_p, shared_ptr<StageWakeHandle> wake_handle_p,
+                                         std::function<void()> on_stage_finished_p)
+    : PhysicalResultSink(*statement.physical_plan, statement, ordering_p), output(std::move(output_p)),
+      wake_handle(std::move(wake_handle_p)), on_stage_finished(std::move(on_stage_finished_p)) {
+}
+
+unique_ptr<GlobalSinkState> OrderedExchangeSink::GetGlobalSinkState(ClientContext &context) const {
+	const idx_t max_mem = BufferManager::GetBufferManager(context).GetMaxMemory();
+	const idx_t budget =
+	    MinValue<idx_t>(ORDERED_MAX_BUFFER_BYTES, MaxValue<idx_t>(ORDERED_MIN_BUFFER_BYTES, max_mem / 16));
+	auto gstate = make_uniq<OrderedExchangeSinkGlobalState>(budget, wake_handle);
+	if (wake_handle) {
+		wake_handle->Attach(context, *gstate);
+	}
+	return gstate;
+}
+
+unique_ptr<LocalSinkState> OrderedExchangeSink::GetLocalSinkState(ExecutionContext &context) const {
+	return make_uniq<OrderedExchangeSinkLocalState>(context.client, types);
+}
+
+SinkResultType OrderedExchangeSink::Sink(ExecutionContext &, DataChunk &chunk, OperatorSinkInput &input) const {
+	auto &gstate = input.global_state.Cast<OrderedExchangeSinkGlobalState>();
+	auto &lstate = input.local_state.Cast<OrderedExchangeSinkLocalState>();
+	if (output->IsClosed()) {
+		ClearAndWakeOnClosed(gstate);
+		return SinkResultType::FINISHED;
+	}
+
+	const bool batch_ordered = ordering == ResultOrdering::BATCH_INDEX_ORDERED;
+	if (!batch_ordered) {
+		if (!output->CanSend(input.interrupt_state)) {
+			return SinkResultType::BLOCKED;
+		}
+		if (chunk.size() > 0) {
+			lstate.batch.Append(chunk, *FlatVector::IncrementalSelectionVector(), chunk.size(),
+			                    [&](unique_ptr<DataChunk> &rows) { output->SendToAll(rows); });
+		}
+		return SinkResultType::NEED_MORE_INPUT;
+	}
+
+	const idx_t batch_idx = lstate.partition_info.batch_index.GetIndex();
+	const idx_t new_min = lstate.partition_info.min_batch_index.GetIndex();
+	lstate.current_batch = batch_idx;
+	lstate.has_batch = true;
+
+	{
+		vector<InterruptState> to_wake;
+		{
+			std::lock_guard<std::mutex> guard(gstate.state_lock);
+			AdvanceMinBatchLocked(gstate, new_min, to_wake);
+		}
+		WakeAll(to_wake);
+	}
+
+	// If this producer belongs to a higher batch and out-of-order memory is at budget, park BEFORE appending `chunk`
+	// so the minimum batch keeps full headroom and never deadlocks.
+	if (!lstate.chunk_appended) {
+		std::lock_guard<std::mutex> guard(gstate.state_lock);
+		if (batch_idx > gstate.min_batch && gstate.buffered_bytes >= gstate.max_buffered_bytes) {
+			gstate.blocked_higher[batch_idx].push_back(input.interrupt_state);
+			return SinkResultType::BLOCKED;
+		}
+	}
+
+	auto hand_over = [&](unique_ptr<DataChunk> &rows) {
+		if (!rows || rows->size() == 0) {
+			return;
+		}
+		const idx_t chunk_bytes = rows->GetAllocationSize();
+		std::lock_guard<std::mutex> guard(gstate.state_lock);
+		if (batch_idx <= gstate.min_batch) {
+			gstate.ready_to_send.push_back(std::move(rows));
+		} else {
+			auto &bucket = gstate.out_of_order[batch_idx];
+			bucket.chunks.push_back(std::move(rows));
+			bucket.bytes += chunk_bytes;
+			gstate.buffered_bytes += chunk_bytes;
+		}
+	};
+
+	if (!lstate.chunk_appended) {
+		if (chunk.size() > 0) {
+			lstate.batch.Append(chunk, *FlatVector::IncrementalSelectionVector(), chunk.size(), hand_over);
+		}
+		lstate.chunk_appended = true;
+	}
+
+	if (DrainReadyToSend(gstate, *output, input.interrupt_state)) {
+		return SinkResultType::BLOCKED;
+	}
+	lstate.chunk_appended = false;
+	if (output->IsClosed()) {
+		ClearAndWakeOnClosed(gstate);
+		return SinkResultType::FINISHED;
+	}
+	return SinkResultType::NEED_MORE_INPUT;
+}
+
+SinkNextBatchType OrderedExchangeSink::NextBatch(ExecutionContext &, OperatorSinkNextBatchInput &input) const {
+	if (ordering != ResultOrdering::BATCH_INDEX_ORDERED) {
+		return SinkNextBatchType::READY;
+	}
+	auto &gstate = input.global_state.Cast<OrderedExchangeSinkGlobalState>();
+	auto &lstate = input.local_state.Cast<OrderedExchangeSinkLocalState>();
+	if (output->IsClosed()) {
+		ClearAndWakeOnClosed(gstate);
+		return SinkNextBatchType::READY;
+	}
+	if (!lstate.next_batch_flushed) {
+		// Flush the finishing batch before advancing `current_batch`, so no RowBatch ever spans two batch indices.
+		const bool had_prior_batch = lstate.has_batch;
+		const idx_t finished_batch =
+		    had_prior_batch ? lstate.current_batch : lstate.partition_info.batch_index.GetIndex();
+		lstate.batch.Flush([&](unique_ptr<DataChunk> &rows) {
+			if (!rows || rows->size() == 0) {
+				return;
+			}
+			const idx_t chunk_bytes = rows->GetAllocationSize();
+			std::lock_guard<std::mutex> guard(gstate.state_lock);
+			if (finished_batch <= gstate.min_batch) {
+				gstate.ready_to_send.push_back(std::move(rows));
+			} else {
+				auto &bucket = gstate.out_of_order[finished_batch];
+				bucket.chunks.push_back(std::move(rows));
+				bucket.bytes += chunk_bytes;
+				gstate.buffered_bytes += chunk_bytes;
+			}
+		});
+		const idx_t new_min = lstate.partition_info.min_batch_index.GetIndex();
+		vector<InterruptState> to_wake;
+		{
+			std::lock_guard<std::mutex> guard(gstate.state_lock);
+			if (had_prior_batch) {
+				gstate.completed_batches.insert(finished_batch);
+			}
+			AdvanceMinBatchLocked(gstate, new_min, to_wake);
+		}
+		WakeAll(to_wake);
+		lstate.next_batch_flushed = true;
+	}
+	if (DrainReadyToSend(gstate, *output, input.interrupt_state)) {
+		return SinkNextBatchType::BLOCKED;
+	}
+	lstate.next_batch_flushed = false;
+	lstate.current_batch = lstate.partition_info.batch_index.GetIndex();
+	lstate.has_batch = true;
+	return SinkNextBatchType::READY;
+}
+
+SinkNextBatchType OrderedExchangeSink::UpdateMinBatchIndex(ExecutionContext &,
+                                                           OperatorSinkNextBatchInput &input) const {
+	if (ordering != ResultOrdering::BATCH_INDEX_ORDERED) {
+		return SinkNextBatchType::READY;
+	}
+	auto &gstate = input.global_state.Cast<OrderedExchangeSinkGlobalState>();
+	if (output->IsClosed()) {
+		ClearAndWakeOnClosed(gstate);
+		return SinkNextBatchType::READY;
+	}
+	const idx_t new_min = input.local_state.partition_info.min_batch_index.GetIndex();
+	vector<InterruptState> to_wake;
+	{
+		std::lock_guard<std::mutex> guard(gstate.state_lock);
+		AdvanceMinBatchLocked(gstate, new_min, to_wake);
+	}
+	WakeAll(to_wake);
+	if (DrainReadyToSend(gstate, *output, input.interrupt_state)) {
+		return SinkNextBatchType::BLOCKED;
+	}
+	return SinkNextBatchType::READY;
+}
+
+SinkCombineResultType OrderedExchangeSink::Combine(ExecutionContext &, OperatorSinkCombineInput &input) const {
+	auto &gstate = input.global_state.Cast<OrderedExchangeSinkGlobalState>();
+	auto &lstate = input.local_state.Cast<OrderedExchangeSinkLocalState>();
+	if (output->IsClosed()) {
+		ClearAndWakeOnClosed(gstate);
+		return SinkCombineResultType::FINISHED;
+	}
+	if (ordering != ResultOrdering::BATCH_INDEX_ORDERED) {
+		if (!output->CanSend(input.interrupt_state)) {
+			return SinkCombineResultType::BLOCKED;
+		}
+		lstate.batch.Flush([&](unique_ptr<DataChunk> &rows) { output->SendToAll(rows); });
+		return SinkCombineResultType::FINISHED;
+	}
+
+	const bool had_batch = lstate.has_batch;
+	const idx_t batch_idx = had_batch ? lstate.current_batch : 0;
+	lstate.batch.Flush([&](unique_ptr<DataChunk> &rows) {
+		if (!rows || rows->size() == 0) {
+			return;
+		}
+		const idx_t chunk_bytes = rows->GetAllocationSize();
+		std::lock_guard<std::mutex> guard(gstate.state_lock);
+		if (batch_idx <= gstate.min_batch) {
+			gstate.ready_to_send.push_back(std::move(rows));
+		} else {
+			auto &bucket = gstate.out_of_order[batch_idx];
+			bucket.chunks.push_back(std::move(rows));
+			bucket.bytes += chunk_bytes;
+			gstate.buffered_bytes += chunk_bytes;
+		}
+	});
+	const idx_t new_min = lstate.partition_info.min_batch_index.GetIndex();
+	{
+		vector<InterruptState> to_wake;
+		{
+			std::lock_guard<std::mutex> guard(gstate.state_lock);
+			if (had_batch) {
+				gstate.completed_batches.insert(batch_idx);
+			}
+			AdvanceMinBatchLocked(gstate, new_min, to_wake);
+		}
+		WakeAll(to_wake);
+	}
+	if (DrainReadyToSend(gstate, *output, input.interrupt_state)) {
+		return SinkCombineResultType::BLOCKED;
+	}
+	return SinkCombineResultType::FINISHED;
+}
+
+SinkFinalizeType OrderedExchangeSink::Finalize(Pipeline &, Event &event, ClientContext &context,
+                                               OperatorSinkFinalizeInput &input) const {
+	auto &gstate = input.global_state.Cast<OrderedExchangeSinkGlobalState>();
+	if (!output->IsClosed()) {
+		vector<InterruptState> to_wake;
+		{
+			std::lock_guard<std::mutex> guard(gstate.state_lock);
+			for (auto &kv : gstate.out_of_order) {
+				for (auto &chunk : kv.second.chunks) {
+					gstate.ready_to_send.push_back(std::move(chunk));
+				}
+			}
+			gstate.out_of_order.clear();
+			gstate.completed_batches.clear();
+			gstate.buffered_bytes = 0;
+			for (auto &kv : gstate.blocked_higher) {
+				for (auto &w : kv.second) {
+					to_wake.push_back(std::move(w));
+				}
+			}
+			gstate.blocked_higher.clear();
+		}
+		WakeAll(to_wake);
+		if (DrainReadyToSend(gstate, *output, input.interrupt_state)) {
+			return SinkFinalizeType::BLOCKED;
+		}
+	} else {
+		ClearAndWakeOnClosed(gstate);
+	}
+	output->Finish();
+	if (on_stage_finished && output->HasFinished()) {
+		on_stage_finished();
+	}
+	ScheduleStageCompletionCallback(event, context, wake_handle);
+	return SinkFinalizeType::READY;
+}
+
+unique_ptr<QueryResult> OrderedExchangeSink::GetResult(GlobalSinkState &) const {
+	return make_uniq<QueryResult>(statement_type, properties, names,
+	                              make_uniq<ColumnDataCollection>(Allocator::DefaultAllocator(), types),
+	                              ClientProperties());
+}
+
+//===--------------------------------------------------------------------===//
+// StageCollectSink
+//===--------------------------------------------------------------------===//
+
+StageCollectSink::StageCollectSink(PreparedStatementData &statement, ResultOrdering ordering_p,
+                                   shared_ptr<StageWakeHandle> wake_handle_p)
+    : PhysicalResultSink(*statement.physical_plan, statement, ordering_p), wake_handle(std::move(wake_handle_p)) {
+}
+
+unique_ptr<GlobalSinkState> StageCollectSink::GetGlobalSinkState(ClientContext &context) const {
+	auto gstate = make_uniq<StageCollectGlobalState>(PhysicalResultSink::GetGlobalSinkState(context), wake_handle);
+	if (wake_handle) {
+		wake_handle->Attach(context, *gstate);
+	}
+	return gstate;
+}
+
+SinkResultType StageCollectSink::Sink(ExecutionContext &context, DataChunk &chunk, OperatorSinkInput &input) const {
+	auto &gstate = input.global_state.Cast<StageCollectGlobalState>();
+	OperatorSinkInput inner_input {*gstate.inner, input.local_state, input.interrupt_state};
+	return PhysicalResultSink::Sink(context, chunk, inner_input);
+}
+
+SinkCombineResultType StageCollectSink::Combine(ExecutionContext &context, OperatorSinkCombineInput &input) const {
+	auto &gstate = input.global_state.Cast<StageCollectGlobalState>();
+	OperatorSinkCombineInput inner_input {*gstate.inner, input.local_state, input.interrupt_state};
+	return PhysicalResultSink::Combine(context, inner_input);
+}
+
+SinkFinalizeType StageCollectSink::Finalize(Pipeline &pipeline, Event &event, ClientContext &context,
+                                            OperatorSinkFinalizeInput &input) const {
+	auto &gstate = input.global_state.Cast<StageCollectGlobalState>();
+	OperatorSinkFinalizeInput inner_input {*gstate.inner, input.interrupt_state};
+	const auto res = PhysicalResultSink::Finalize(pipeline, event, context, inner_input);
+	if (res == SinkFinalizeType::READY) {
+		ScheduleStageCompletionCallback(event, context, wake_handle);
+	}
+	return res;
+}
+
+SinkNextBatchType StageCollectSink::NextBatch(ExecutionContext &context, OperatorSinkNextBatchInput &input) const {
+	auto &gstate = input.global_state.Cast<StageCollectGlobalState>();
+	OperatorSinkNextBatchInput inner_input {*gstate.inner, input.local_state, input.interrupt_state};
+	return PhysicalResultSink::NextBatch(context, inner_input);
+}
+
+SinkNextBatchType StageCollectSink::UpdateMinBatchIndex(ExecutionContext &context,
+                                                        OperatorSinkNextBatchInput &input) const {
+	auto &gstate = input.global_state.Cast<StageCollectGlobalState>();
+	OperatorSinkNextBatchInput inner_input {*gstate.inner, input.local_state, input.interrupt_state};
+	return PhysicalResultSink::UpdateMinBatchIndex(context, inner_input);
+}
+
+unique_ptr<QueryResult> StageCollectSink::GetResult(GlobalSinkState &state) const {
+	return PhysicalResultSink::GetResult(*state.Cast<StageCollectGlobalState>().inner);
 }
 
 } // namespace duckskein

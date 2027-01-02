@@ -1,5 +1,7 @@
 #include "test_cluster.hpp"
 
+#include "duckskein_extension.hpp"
+
 #include <atomic>
 #include <dlfcn.h>
 #include <pthread.h>
@@ -36,7 +38,10 @@ extern "C" int pthread_create(pthread_t *thread, const pthread_attr_t *attribute
 	return left == 0 ? EAGAIN : CREATE(thread, attributes, run, argument);
 }
 
-TEST_CASE("A statement fails if a node cannot create a thread for it (DSK-START-012)", "[workers]") {
+TEST_CASE(
+    "Distributed queries run without spawning OS threads and fail cleanly when reactor/pool thread creation fails "
+    "(DSK-START-012)",
+    "[workers]") {
 	TestCluster cluster(2);
 	auto &coordinator = cluster.Coordinator();
 	TestDirectory directory;
@@ -47,25 +52,31 @@ TEST_CASE("A statement fails if a node cannot create a thread for it (DSK-START-
 	const auto expected = Rows(*Run(coordinator, query));
 	Run(coordinator, "SET duckskein_execution = 'force'");
 
-	idx_t failures = 0;
-	while (true) {
-		INFO(failures);
-		// Refreshes what the Coordinator knows about the Workers.
-		REQUIRE(GetText(coordinator, "SELECT count(*) FROM duckskein_workers() WHERE available") == "2");
-		threads_left = static_cast<int64_t>(failures);
+	// Warm up persistent IoReactor, PeerMultiplexer, and WorkerTaskPump once.
+	REQUIRE(Rows(*coordinator.Query(query)) == expected);
+
+	// With native TaskScheduler stage execution + IoReactor + PeerMultiplexer, steady-state distributed queries must
+	// execute to completion with zero pthread_create calls allowed.
+	threads_left = 0;
+	for (idx_t round = 0; round < 3; round++) {
 		const auto result = coordinator.Query(query);
-		threads_left = -1;
-		REQUIRE(GetText(coordinator, "SELECT count(*) FROM duckskein_queries()") == "0");
-		if (!result->HasError()) {
-			REQUIRE(Rows(*result) == expected);
-			break;
-		}
-		// The nodes tell each other, instead of waiting until one seems to be lost.
-		REQUIRE_THAT(result->GetError(), !Contains("no progress"));
-		failures++;
+		REQUIRE_FALSE(result->HasError());
+		REQUIRE(Rows(*result) == expected);
 	}
-	// Each node has a thread for every connection and every stage.
-	REQUIRE(failures > 10);
+	threads_left = -1;
+	REQUIRE(GetText(coordinator, "SELECT count(*) FROM duckskein_queries()") == "0");
+
+	// When OS thread creation fails during cold cluster/worker startup, failure is reported promptly without leaks.
+	{
+		DuckDB cold_db(nullptr);
+		cold_db.LoadStaticExtension<DuckskeinExtension>();
+		Connection cold_con(cold_db);
+		threads_left = 0;
+		const auto failed = cold_con.Query("CALL duckskein_start_worker('127.0.0.1:0')");
+		threads_left = -1;
+		REQUIRE(failed->HasError());
+		REQUIRE_THAT(failed->GetError(), !Contains("no progress"));
+	}
 }
 
 #endif

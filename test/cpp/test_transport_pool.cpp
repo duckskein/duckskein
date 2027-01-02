@@ -9,6 +9,7 @@
 #include "duckskein/network/connection_pool.hpp"
 #include "duckskein/network/endpoint.hpp"
 #include "duckskein/network/link.hpp"
+#include "duckskein/network/peer_multiplexer.hpp"
 #include "duckskein/network/tcp_transport.hpp"
 #include "duckskein/planning/cost_model.hpp"
 #include "duckskein/planning/statement_placement.hpp"
@@ -543,7 +544,7 @@ TEST_CASE(
 	REQUIRE(manager->FindAvailableWorkers(cluster_def).size() == 3);
 
 	// Disabling external access stops background heartbeat from opening or reusing connections.
-	ConnectionPool::Get(coord_db)->CloseAll();
+	PeerMultiplexer::Get(coord_db)->CloseAll();
 	Run(coord, "SET enable_external_access = false");
 	const auto before_disabled_tick = manager->HeartbeatTicks();
 	REQUIRE(manager->WaitForHeartbeatTick(before_disabled_tick + 2, std::chrono::seconds(5)));
@@ -848,7 +849,7 @@ TEST_CASE("Idle pooled connections and heartbeats never pin DatabaseInstance ali
 		}
 		cluster.Compare("SELECT k, count(*) FROM '" + dir.Path("t_*.parquet") + "' GROUP BY k ORDER BY k",
 		                /*ordered=*/true);
-		REQUIRE(ConnectionPool::Get(*cluster.Instance(0).instance)->IdleCount() >= 1);
+		REQUIRE(PeerMultiplexer::Get(*cluster.Instance(0).instance)->ChannelCount() >= 1);
 	}
 	// Both DatabaseInstances must be destroyed immediately with zero reference-cycle leaks.
 	REQUIRE(weak_coord.expired());
@@ -889,7 +890,7 @@ TEST_CASE("Worker crash mid-prepare on reused socket or before JOIN_QUERY report
 			reply.build_id = LocalBuildId();
 			const auto encoded = EncodeMessage(reply);
 			stream->WriteFrame(static_cast<uint16_t>(MessageType::HELLO_REPLY), encoded->GetData(),
-			                   encoded->GetPosition(), Link::DEFAULT_TIMEOUT_MS);
+			                   encoded->GetPosition(), Link::DEFAULT_TIMEOUT_MS, f.stream_id);
 			// 2. Accept START_QUERY on the reused socket, then close both the listening socket and stream before
 			// QUERY_READY (simulating SIGKILL mid-prepare so attempt 1's fresh dial gets ECONNREFUSED).
 			if (!stream->ReadFrame(Allocator::DefaultAllocator(), f, Link::DEFAULT_TIMEOUT_MS) ||
@@ -929,13 +930,14 @@ TEST_CASE("Worker crash mid-prepare on reused socket or before JOIN_QUERY report
 	}
 
 	SECTION("Peer refusing JOIN_QUERY after RUN_QUERY reports WORKER_LOST without blacklisting healthy peer") {
-		// Ensure the mock endpoint sorts after at least one real Worker so a real Worker initiates JOIN_QUERY to it.
-		const string min_worker = std::min(cluster.Endpoint(0), cluster.Endpoint(1));
+		// Ensure the mock endpoint sorts after BOTH real Workers so Worker 1 (in a separate DatabaseInstance with no
+		// existing multiplexed channel to the mock) always initiates a fresh JOIN_QUERY dial to it.
+		const string max_worker = std::max(cluster.Endpoint(0), cluster.Endpoint(1));
 		unique_ptr<TcpListener> listener;
 		vector<unique_ptr<TcpListener>> held;
 		for (idx_t attempt = 0; attempt < 64; attempt++) {
 			auto candidate = make_uniq<TcpListener>(Endpoint::Parse("127.0.0.1:0"), TransportSettings());
-			if (candidate->BoundEndpoint().ToString() > min_worker) {
+			if (candidate->BoundEndpoint().ToString() > max_worker) {
 				listener = std::move(candidate);
 				break;
 			}
@@ -958,7 +960,7 @@ TEST_CASE("Worker crash mid-prepare on reused socket or before JOIN_QUERY report
 					reply.build_id = LocalBuildId();
 					const auto encoded = EncodeMessage(reply);
 					stream->WriteFrame(static_cast<uint16_t>(MessageType::HELLO_REPLY), encoded->GetData(),
-					                   encoded->GetPosition(), Link::DEFAULT_TIMEOUT_MS);
+					                   encoded->GetPosition(), Link::DEFAULT_TIMEOUT_MS, f.stream_id);
 				} else if (t == MessageType::START_QUERY) {
 					// Destroy the listening socket so JOIN_QUERY gets immediate ECONNREFUSED, then send QUERY_READY so
 					// the Coordinator issues RUN_QUERY while keeping the Coordinator link alive until STOP_QUERY.
@@ -967,10 +969,10 @@ TEST_CASE("Worker crash mid-prepare on reused socket or before JOIN_QUERY report
 						listener.reset();
 					}
 					stream->WriteFrame(static_cast<uint16_t>(MessageType::QUERY_READY), nullptr, 0,
-					                   Link::DEFAULT_TIMEOUT_MS);
+					                   Link::DEFAULT_TIMEOUT_MS, f.stream_id);
 				} else if (t == MessageType::STOP_QUERY) {
 					stream->WriteFrame(static_cast<uint16_t>(MessageType::QUERY_STOPPED), nullptr, 0,
-					                   Link::DEFAULT_TIMEOUT_MS);
+					                   Link::DEFAULT_TIMEOUT_MS, f.stream_id);
 					return;
 				}
 			}
@@ -1003,40 +1005,58 @@ TEST_CASE("Worker crash mid-prepare on reused socket or before JOIN_QUERY report
 	}
 
 	SECTION("Peer dying mid-JOIN_QUERY on reused pooled socket preserves WORKER_LOST on retry failure") {
-		auto listener = make_uniq<TcpListener>(Endpoint::Parse("127.0.0.1:0"), TransportSettings());
+		const string max_worker = std::max(cluster.Endpoint(0), cluster.Endpoint(1));
+		unique_ptr<TcpListener> listener;
+		vector<unique_ptr<TcpListener>> held;
+		for (idx_t attempt = 0; attempt < 64; attempt++) {
+			auto candidate = make_uniq<TcpListener>(Endpoint::Parse("127.0.0.1:0"), TransportSettings());
+			if (candidate->BoundEndpoint().ToString() > max_worker) {
+				listener = std::move(candidate);
+				break;
+			}
+			held.push_back(std::move(candidate));
+		}
+		held.clear();
+		REQUIRE(listener != nullptr);
 		const string ep = listener->BoundEndpoint().ToString();
 		std::mutex listener_lock;
-		std::promise<void> prewarm_accepted;
 		std::thread peer_die_reused([&]() {
-			// 1st connection: duckskein_add_worker HELLO (older in MRU pool -> taken by Worker 0 for JOIN_QUERY).
+			HelloReply reply;
+			reply.build_id = LocalBuildId();
+			const auto encoded = EncodeMessage(reply);
+
+			// 1st connection: Instance 0 (Coordinator) HELLO -> reused for START_QUERY.
+			auto coord_stream = listener->Accept();
+			if (!coord_stream) {
+				return;
+			}
+			Frame f;
+			if (!coord_stream->ReadFrame(Allocator::DefaultAllocator(), f, Link::DEFAULT_TIMEOUT_MS) ||
+			    static_cast<MessageType>(f.type) != MessageType::HELLO) {
+				return;
+			}
+			coord_stream->WriteFrame(static_cast<uint16_t>(MessageType::HELLO_REPLY), encoded->GetData(),
+			                         encoded->GetPosition(), Link::DEFAULT_TIMEOUT_MS, f.stream_id);
+
+			// 2nd connection: Instance 1 (Worker 1) pre-warmed HELLO -> reused by Worker 1 for JOIN_QUERY.
 			auto peer_stream = listener->Accept();
 			if (!peer_stream) {
 				return;
 			}
-			Frame f;
 			if (!peer_stream->ReadFrame(Allocator::DefaultAllocator(), f, Link::DEFAULT_TIMEOUT_MS) ||
 			    static_cast<MessageType>(f.type) != MessageType::HELLO) {
 				return;
 			}
-			HelloReply reply;
-			reply.build_id = LocalBuildId();
-			const auto encoded = EncodeMessage(reply);
 			peer_stream->WriteFrame(static_cast<uint16_t>(MessageType::HELLO_REPLY), encoded->GetData(),
-			                        encoded->GetPosition(), Link::DEFAULT_TIMEOUT_MS);
+			                        encoded->GetPosition(), Link::DEFAULT_TIMEOUT_MS, f.stream_id);
 
-			// 2nd connection: pre-warmed MRU socket -> taken by Coordinator for START_QUERY.
-			auto coord_stream = listener->Accept();
-			prewarm_accepted.set_value();
-			if (!coord_stream) {
-				return;
-			}
 			while (coord_stream->ReadFrame(Allocator::DefaultAllocator(), f, Link::DEFAULT_TIMEOUT_MS)) {
 				const auto t = static_cast<MessageType>(f.type);
 				if (t == MessageType::START_QUERY) {
 					coord_stream->WriteFrame(static_cast<uint16_t>(MessageType::QUERY_READY), nullptr, 0,
-					                         Link::DEFAULT_TIMEOUT_MS);
-					// Wait for JOIN_QUERY on the reused peer socket, then destroy listener and drop peer_stream so
-					// Worker 0's attempt 0 gets WORKER_LOST and attempt 1 gets ECONNREFUSED.
+					                         Link::DEFAULT_TIMEOUT_MS, f.stream_id);
+					// Wait for JOIN_QUERY on Worker 1's reused persistent channel, then destroy listener and drop
+					// peer_stream so Worker 1's attempt 0 gets WORKER_LOST and attempt 1 gets ECONNREFUSED.
 					Frame jf;
 					if (peer_stream->ReadFrame(Allocator::DefaultAllocator(), jf, Link::DEFAULT_TIMEOUT_MS) &&
 					    static_cast<MessageType>(jf.type) == MessageType::JOIN_QUERY) {
@@ -1048,7 +1068,7 @@ TEST_CASE("Worker crash mid-prepare on reused socket or before JOIN_QUERY report
 					}
 				} else if (t == MessageType::STOP_QUERY) {
 					coord_stream->WriteFrame(static_cast<uint16_t>(MessageType::QUERY_STOPPED), nullptr, 0,
-					                         Link::DEFAULT_TIMEOUT_MS);
+					                         Link::DEFAULT_TIMEOUT_MS, f.stream_id);
 					return;
 				}
 			}
@@ -1071,10 +1091,8 @@ TEST_CASE("Worker crash mid-prepare on reused socket or before JOIN_QUERY report
 		} guard {listener_lock, listener, peer_die_reused};
 
 		Run(coord, "CALL duckskein_add_worker('test', '" + ep + "')");
-		// Pre-warm an MRU socket (taken by Coordinator) so Worker 0 takes the older HELLO socket for JOIN_QUERY.
-		auto prewarm = TcpStream::Connect(Endpoint::Parse(ep), TransportSettings());
-		prewarm_accepted.get_future().wait();
-		ConnectionPool::Get(*cluster.Instance(0).instance)->Release(ep, TransportSettings(), std::move(prewarm));
+		// Pre-warm Worker 1's persistent PeerMultiplexer channel to `ep` so Worker 1 reuses it for JOIN_QUERY.
+		PeerMultiplexer::Get(*cluster.Instance(1).instance)->SendHello(ep, TransportSettings(), 5000);
 
 		const auto err = cluster.FailDistributed("SELECT k, count(*) FROM " + files + " GROUP BY k");
 		REQUIRE_THAT(err, Catch::Matchers::Contains("WORKER_LOST"));

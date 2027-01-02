@@ -62,6 +62,13 @@ struct TransportSettings {
 	bool HasTls() const {
 		return !tls_cert_path.empty() && !tls_key_path.empty() && !tls_ca_path.empty();
 	}
+	bool operator==(const TransportSettings &other) const {
+		return tls_cert_path == other.tls_cert_path && tls_key_path == other.tls_key_path &&
+		       tls_ca_path == other.tls_ca_path && insecure_plaintext == other.insecure_plaintext;
+	}
+	bool operator!=(const TransportSettings &other) const {
+		return !(*this == other);
+	}
 
 	// Fails if the database may not use the network.
 	static TransportSettings Read(const DatabaseInstance &db);

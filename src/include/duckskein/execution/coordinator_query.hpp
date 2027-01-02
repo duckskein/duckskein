@@ -16,7 +16,6 @@
 #include <functional>
 #include <mutex>
 #include <set>
-#include <thread>
 
 namespace duckdb {
 class BufferedData;
@@ -25,7 +24,8 @@ class FileSystem;
 
 namespace duckskein {
 
-// A distributed query while it runs, on its Coordinator. Every Worker has a thread that talks to it.
+// A distributed query while it runs, on its Coordinator. All Worker communication runs over shared persistent
+// PeerMultiplexer streams on IoReactor (zero dedicated threads per query).
 class CoordinatorQuery {
 public:
 	// `new_directory` is the directory of a COPY if the statement has created it.
@@ -65,6 +65,12 @@ public:
 		discard_files = true;
 		discard_copies.push_back({std::move(directory), std::move(file_tag), std::move(copy_new_directory)});
 	}
+	// Clears Coordinator-side COPY discard targets after CoordinatorState::StatementEnd has already swept them.
+	void ClearDiscardCopies() {
+		std::lock_guard<std::mutex> guard(lock);
+		discard_files = false;
+		discard_copies.clear();
+	}
 	// Returns all file paths reported by Workers as created during this query.
 	vector<string> CreatedFiles() {
 		std::lock_guard<std::mutex> guard(lock);
@@ -99,9 +105,11 @@ private:
 		idx_t bytes = 0;
 	};
 
-	void ServeWorker(idx_t worker);
+	void OpenWorkerMuxStream(idx_t worker, idx_t attempt, const shared_ptr<const MemoryStream> &start_message,
+	                         const ErrorData &retry_lost_error);
+	void FinishWorkerLink(idx_t worker, const ErrorData &error);
 	StartQueryMessage CreateStartMessage(idx_t worker) const;
-	void HandleMessage(idx_t worker, MessageType type, AllocatedData payload, ErrorData &worker_error);
+	void HandleMessage(idx_t worker, MessageType type, AllocatedData payload);
 	void HandleRangeSample(idx_t worker, RangeSampleMessage sample);
 	void HandleWindowSummary(idx_t worker, WindowSummaryMessage summary);
 	void HandleWindowHaloInfo(idx_t worker, WindowHaloInfoMessage info);
@@ -246,14 +254,22 @@ private:
 		string new_directory;
 	};
 
+	struct CallbackGate {
+		std::mutex lock;
+		std::condition_variable cv;
+		bool closed = false;
+		idx_t in_flight = 0;
+	};
+
 	bool discard_files = false;
 	vector<DiscardCopyTarget> discard_copies;
 	vector<string> created_files;
+	vector<ErrorData> worker_errors;
+	shared_ptr<CallbackGate> callback_gate;
 
-	// Declared after spool_session and lock/pending state so spool inputs and close callbacks never outlive the spool
-	// FileSystem, mutex, or queues during teardown.
+	// Declared after spool_session, callback_gate, and lock/pending state so spool inputs and close callbacks never
+	// outlive the spool FileSystem, gate, mutex, or queues during teardown.
 	QueryExchanges exchanges;
-	vector<std::thread> threads;
 };
 
 // Runs the distributed queries of a connection. A query starts when the first operator needs it, and ends with the
@@ -337,6 +353,7 @@ private:
 	shared_ptr<const DistributedPlan> active_plan_key;
 	shared_ptr<const DistributedPlan> materialized_plan;
 	bool materializing = false;
+	bool starting_query = false;
 	ErrorData materialization_error;
 	shared_ptr<const DistributedPlan> query_start_error_plan;
 	ErrorData query_start_error;

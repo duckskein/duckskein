@@ -316,26 +316,31 @@ public:
 
 	void WriteFrame(MessageType type, const_data_ptr_t payload, idx_t payload_bytes) const {
 		data_t header[TcpStream::FRAME_HEADER_BYTES];
-		Store<uint32_t>(0x4B534B44U, header);
-		Store<uint16_t>(4, header + 4);
-		Store<uint16_t>(static_cast<uint16_t>(type), header + 6);
-		Store<uint32_t>(UnsafeNumericCast<uint32_t>(payload_bytes), header + 8);
-		Store<uint64_t>(Checksum(payload, payload_bytes), header + 12);
+		TcpStream::EncodeFrameHeader(static_cast<uint16_t>(type), /*stream_id=*/0, payload, payload_bytes, header);
 		WriteAll(header, TcpStream::FRAME_HEADER_BYTES);
 		if (payload_bytes > 0) {
 			WriteAll(payload, payload_bytes);
 		}
 	}
 
-	// Sends only the 20-byte frame header so ReadFrame attempts owner.Allocate(payload_bytes) without leaving unread
-	// payload bytes in the peer's kernel receive buffer (avoiding TCP RST on peer close after OOM).
+	bool TryWriteFrame(MessageType type, const_data_ptr_t payload, idx_t payload_bytes) const {
+		data_t header[TcpStream::FRAME_HEADER_BYTES];
+		TcpStream::EncodeFrameHeader(static_cast<uint16_t>(type), /*stream_id=*/0, payload, payload_bytes, header);
+		if (!TryWriteAll(header, TcpStream::FRAME_HEADER_BYTES)) {
+			return false;
+		}
+		return payload_bytes == 0 || TryWriteAll(payload, payload_bytes);
+	}
+
+	// Sends only the v5 28-byte frame header without payload bytes.
 	void WriteFrameHeader(MessageType type, idx_t payload_bytes) const {
 		data_t header[TcpStream::FRAME_HEADER_BYTES];
 		Store<uint32_t>(0x4B534B44U, header);
-		Store<uint16_t>(4, header + 4);
+		Store<uint16_t>(5, header + 4);
 		Store<uint16_t>(static_cast<uint16_t>(type), header + 6);
 		Store<uint32_t>(UnsafeNumericCast<uint32_t>(payload_bytes), header + 8);
 		Store<uint64_t>(0, header + 12);
+		Store<uint64_t>(0, header + 20);
 		WriteAll(header, TcpStream::FRAME_HEADER_BYTES);
 	}
 
@@ -346,7 +351,7 @@ public:
 			return false;
 		}
 		REQUIRE(Load<uint32_t>(header) == 0x4B534B44U);
-		REQUIRE(Load<uint16_t>(header + 4) == 4);
+		REQUIRE(Load<uint16_t>(header + 4) == 5);
 		type_out = static_cast<MessageType>(Load<uint16_t>(header + 6));
 		const idx_t payload_bytes = Load<uint32_t>(header + 8);
 		payload_out.Reset();
@@ -373,7 +378,7 @@ public:
 	}
 
 private:
-	void WriteAll(const_data_ptr_t data, idx_t bytes) const {
+	bool TryWriteAll(const_data_ptr_t data, idx_t bytes) const {
 #ifdef MSG_NOSIGNAL
 		constexpr int flags = MSG_NOSIGNAL;
 #else
@@ -387,8 +392,15 @@ private:
 			} else if (sent < 0 && errno == EINTR) {
 				continue;
 			} else {
-				FAIL("failed to write frame to worker socket");
+				return false;
 			}
+		}
+		return true;
+	}
+
+	void WriteAll(const_data_ptr_t data, idx_t bytes) const {
+		if (!TryWriteAll(data, bytes)) {
+			FAIL("failed to write frame to worker socket");
 		}
 	}
 
@@ -1613,7 +1625,8 @@ TEST_CASE("A Worker preserves committed COPY files and cleans up incomplete ones
 		REQUIRE(got_stopped);
 
 		Run(worker_con, "SET memory_limit = '100KB'");
-		client->WriteFrameHeader(MessageType::EXCHANGE_ROWS, 200 * 1024);
+		const vector<data_t> oversized_payload(200 * 1024, 0);
+		(void)client->TryWriteFrame(MessageType::EXCHANGE_ROWS, oversized_payload.data(), oversized_payload.size());
 
 		idx_t extra_stopped = 0;
 		idx_t extra_failed = 0;
@@ -1870,7 +1883,8 @@ TEST_CASE("A Worker preserves committed COPY files and cleans up incomplete ones
 		REQUIRE(!committed_files.empty());
 
 		Run(worker_con, "SET memory_limit = '100KB'");
-		client->WriteFrameHeader(MessageType::EXCHANGE_ROWS, 200 * 1024);
+		const vector<data_t> oversized_payload(200 * 1024, 0);
+		client->WriteFrame(MessageType::EXCHANGE_ROWS, oversized_payload.data(), oversized_payload.size());
 
 		MessageType mtype = MessageType::HEARTBEAT;
 		AllocatedData payload;
@@ -2020,10 +2034,11 @@ TEST_CASE("A Worker preserves committed COPY files and cleans up incomplete ones
 		REQUIRE(second_chunk_future.wait_for(std::chrono::seconds(30)) == std::future_status::ready);
 		second_chunk_future.get();
 
-		// Lower memory_limit above Stage 1's small pinned footprint, then send a larger frame header so ReadFrame
-		// throws OOM immediately without leaving unread payload bytes on the socket.
+		// Lower memory_limit above Stage 1's small pinned footprint, then stream a larger frame so incremental
+		// ReadFrame buffer growth hits OOM and drains the payload cleanly.
 		Run(worker1_con, "SET memory_limit = '8MB'");
-		client.WriteFrameHeader(MessageType::EXCHANGE_ROWS, 12 * 1024 * 1024);
+		const vector<data_t> oversized_payload(12 * 1024 * 1024, 0);
+		client.WriteFrame(MessageType::EXCHANGE_ROWS, oversized_payload.data(), oversized_payload.size());
 
 		REQUIRE(state->removing_future.wait_for(std::chrono::seconds(30)) == std::future_status::ready);
 		const string worker1_active =
@@ -2302,7 +2317,9 @@ TEST_CASE("ExchangeOutput::Finish is atomic with Cancel for remote EXCHANGE_END 
 			REQUIRE(SortedFilesUnder(target_dir) == committed_files);
 		} else {
 			Run(worker_con, "SET memory_limit = '100KB'");
-			client.WriteFrameHeader(MessageType::EXCHANGE_ROWS, 200 * 1024);
+			// Stream real payload bytes so incremental read-buffer growth exceeds memory_limit and drains cleanly.
+			vector<data_t> oversized(200 * 1024, 0);
+			client.WriteFrame(MessageType::EXCHANGE_ROWS, oversized.data(), oversized.size());
 
 			idx_t failed_count = 0;
 			string failed_message;

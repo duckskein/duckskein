@@ -58,7 +58,9 @@ set(EXTENSION_SOURCES
     src/interface/sql_functions.cpp
     src/network/connection_pool.cpp
     src/network/endpoint.cpp
+    src/network/io_reactor.cpp
     src/network/link.cpp
+    src/network/peer_multiplexer.cpp
     src/network/tcp_transport.cpp
     src/planning/aqe_planner.cpp
     src/planning/cost_model.cpp

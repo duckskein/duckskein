@@ -1,8 +1,10 @@
 #include "duckskein/execution/distributed_copy.hpp"
 
 #include "duckdb/common/file_system.hpp"
+#include "duckdb/common/operator/add.hpp"
 #include "duckdb/common/path.hpp"
 #include "duckdb/common/types/column/column_data_collection.hpp"
+#include "duckdb/common/unordered_set.hpp"
 #include "duckdb/execution/operator/persistent/physical_copy_to_file.hpp"
 #include "duckdb/execution/operator/projection/physical_projection.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
@@ -24,19 +26,61 @@ namespace duckskein {
 
 namespace {
 
+constexpr idx_t MAX_COPY_REPORTED_FILES = 65536;
+constexpr idx_t MAX_COPY_REPORTED_PATH_BYTES = 4096;
+
+void ValidateNonNegativeStatColumn(const Value &val, const char *label, bool allow_null) {
+	if (val.IsNull()) {
+		if (allow_null) {
+			return;
+		}
+		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "MALFORMED_MESSAGE",
+		                    StringUtil::Format("worker COPY statistics contained NULL %s", label));
+	}
+	switch (val.type().id()) {
+	case LogicalTypeId::BIGINT:
+		if (BigIntValue::Get(val) < 0) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "MALFORMED_MESSAGE",
+			                    StringUtil::Format("worker COPY statistics contained negative %s", label));
+		}
+		break;
+	case LogicalTypeId::UBIGINT:
+		break;
+	default:
+		break;
+	}
+}
+
 class DistributedCopyState : public GlobalSinkState {
 public:
 	DistributedCopyState(ClientContext &context, const vector<LogicalType> &types, bool collects_stats, idx_t copy_id_p)
 	    : copy_id(copy_id_p) {
 		if (collects_stats) {
-			stats_rows = make_uniq<ColumnDataCollection>(BufferAllocator::Get(context), types);
+			stats_rows = make_uniq<ColumnDataCollection>(BufferManager::GetBufferManager(context), types);
 		}
+	}
+
+	void RecordWrittenFile(string path) {
+		if (path.empty() || path.size() > MAX_COPY_REPORTED_PATH_BYTES) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "MALFORMED_MESSAGE",
+			                    "worker COPY report contained an empty or oversized file path");
+		}
+		if (written_files.size() >= MAX_COPY_REPORTED_FILES) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "MALFORMED_MESSAGE",
+			                    "worker COPY report exceeded the maximum number of files");
+		}
+		if (!seen_files.insert(path).second) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "MALFORMED_MESSAGE",
+			                    "duplicate file path '" + path + "' reported by COPY Workers");
+		}
+		written_files.push_back(std::move(path));
 	}
 
 	idx_t copy_id;
 	int64_t rows = 0;
 	vector<Value> files;
 	vector<string> written_files;
+	unordered_set<string> seen_files;
 	unique_ptr<ColumnDataCollection> stats_rows;
 };
 
@@ -395,7 +439,14 @@ SinkResultType DistributedCopy::Sink(ExecutionContext &, DataChunk &chunk, Opera
 				}
 				continue;
 			}
-			state.written_files.push_back(entry.GetValue().GetString());
+			string filename = entry.GetValue().GetString();
+			state.RecordWrittenFile(std::move(filename));
+			if (chunk.ColumnCount() >= 2) {
+				ValidateNonNegativeStatColumn(chunk.GetValue(1, row), "row count", /*allow_null=*/false);
+			}
+			if (chunk.ColumnCount() >= 3) {
+				ValidateNonNegativeStatColumn(chunk.GetValue(2, row), "file size", /*allow_null=*/true);
+			}
 			if (has_null) {
 				non_null_rows.set_index(non_null_count, row);
 			}
@@ -419,15 +470,24 @@ SinkResultType DistributedCopy::Sink(ExecutionContext &, DataChunk &chunk, Opera
 			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "MALFORMED_MESSAGE",
 			                    "worker COPY report contained a NULL row count or file list");
 		}
-		state.rows += count_val.GetValue<int64_t>();
+		const auto row_count = count_val.GetValue<int64_t>();
+		if (row_count < 0) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "MALFORMED_MESSAGE",
+			                    "worker COPY report contained a negative row count");
+		}
+		if (!TryAddOperator::Operation(state.rows, row_count, state.rows)) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "MALFORMED_MESSAGE",
+			                    "worker COPY row count overflow");
+		}
 		const auto &paths = ListValue::GetChildren(files);
 		for (const auto &path : paths) {
 			if (path.IsNull()) {
 				ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "MALFORMED_MESSAGE",
 				                    "worker COPY report contained a NULL file path");
 			}
+			auto path_str = path.GetValue<string>();
+			state.RecordWrittenFile(std::move(path_str));
 			state.files.push_back(path);
-			state.written_files.push_back(path.GetValue<string>());
 		}
 	}
 	return SinkResultType::NEED_MORE_INPUT;

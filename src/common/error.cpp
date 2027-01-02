@@ -70,7 +70,8 @@ ErrorData MakeDuckSkeinError(DuckSkeinErrorClass error_class, const string &sub_
 }
 
 bool IsDuckSkeinError(const ErrorData &error, DuckSkeinErrorClass error_class) {
-	return StringUtil::StartsWith(error.RawMessage(),
+	return error.Type() == GetExceptionType(error_class) &&
+	       StringUtil::StartsWith(error.RawMessage(),
 	                              StringUtil::Format("DuckSkein %s:", ErrorClassToString(error_class)));
 }
 

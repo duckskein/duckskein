@@ -33,6 +33,7 @@ public:
 	std::mutex lock;
 	idx_t active_workers = 0;
 	idx_t pending_groups = 0;
+	idx_t pending_bytes = 0;
 	vector<unique_ptr<GroupedAggregateHashTable>> pending_hts;
 };
 
@@ -62,7 +63,7 @@ public:
 	~AdaptivePartialAggState() override {
 		// If destroyed mid-drain (e.g. early LIMIT / cancellation), destroy any remaining non-trivial aggregate
 		// states inside `drain_data` before releasing the tuple blocks and `ht`'s aggregate allocators.
-		if (drain_data && drain_layout && drain_layout->HasDestructor()) {
+		if (scan_initialized && drain_data && drain_layout && drain_layout->HasDestructor()) {
 			try {
 				RowOperationsState row_state(arena);
 				while (drain_data->Scan(tuple_scan_state, scan_groups)) {
@@ -385,9 +386,12 @@ OperatorResultType AdaptivePartialAggregate::Execute(ExecutionContext &context, 
 	auto &bm = BufferManager::GetBufferManager(context.client);
 	const idx_t max_mem = bm.GetMaxMemory();
 	const idx_t max_ht_bytes = MinValue<idx_t>(MAX_LOCAL_HT_BYTES, MaxValue<idx_t>(MIN_LOCAL_HT_BYTES, max_mem / 32));
-	const bool over_budget = state.ht->GetSizeInBytes() >= max_ht_bytes || bm.GetUsedMemory() >= max_mem - max_mem / 4;
+	const bool external_pressure = bm.GetUsedMemory() >= max_mem - max_mem / 4;
+	const bool over_budget = state.ht->GetSizeInBytes() >= max_ht_bytes || external_pressure;
 	if (over_budget) {
-		if (state.ht->Count() * 100 > state.input_rows * MAX_DISTINCT_PERCENT) {
+		// Under external BufferManager pressure, switch directly to passthrough bypass so we do not thrash
+		// allocate/flush cycles on every chunk while other operators hold memory.
+		if (external_pressure || state.ht->Count() * 100 > state.input_rows * MAX_DISTINCT_PERCENT) {
 			MetricsRegistry::Get(*context.client.db)->RecordAdaptiveAggBypass();
 			state.mode = AdaptiveAggMode::FLUSHING_FOR_BYPASS;
 		} else {
@@ -437,8 +441,11 @@ OperatorFinalizeResultType AdaptivePartialAggregate::FinalExecute(ExecutionConte
 
 	if (state.mode != AdaptiveAggMode::DRAINING_FINAL) {
 		auto &bm = BufferManager::GetBufferManager(context.client);
+		const idx_t max_mem = bm.GetMaxMemory();
 		const idx_t max_ht_bytes =
-		    MinValue<idx_t>(MAX_LOCAL_HT_BYTES, MaxValue<idx_t>(MIN_LOCAL_HT_BYTES, bm.GetMaxMemory() / 32));
+		    MinValue<idx_t>(MAX_LOCAL_HT_BYTES, MaxValue<idx_t>(MIN_LOCAL_HT_BYTES, max_mem / 32));
+		const idx_t max_pending_bytes = max_ht_bytes * 2;
+		const bool under_memory_headroom = bm.GetUsedMemory() < max_mem - max_mem / 4;
 		vector<unique_ptr<GroupedAggregateHashTable>> to_combine;
 		if (state.registered) {
 			std::lock_guard<std::mutex> guard(gstate.lock);
@@ -447,10 +454,13 @@ OperatorFinalizeResultType AdaptivePartialAggregate::FinalExecute(ExecutionConte
 			gstate.active_workers--;
 			// Park non-empty partial hash tables on non-final concurrent threads so the last thread merges all
 			// threads' partial groups into a single Worker-level hash table before network transmission.
+			const idx_t ht_bytes = state.ht ? state.ht->GetSizeInBytes() : 0;
 			if (state.mode == AdaptiveAggMode::AGGREGATING && state.ht && state.ht->Count() > 0 &&
-			    gstate.active_workers > 0 && state.ht->GetSizeInBytes() < max_ht_bytes &&
-			    gstate.pending_groups + state.ht->Count() <= MAX_PENDING_MERGE_GROUPS) {
+			    gstate.active_workers > 0 && under_memory_headroom && ht_bytes < max_ht_bytes &&
+			    gstate.pending_groups + state.ht->Count() <= MAX_PENDING_MERGE_GROUPS &&
+			    gstate.pending_bytes + ht_bytes <= max_pending_bytes) {
 				gstate.pending_groups += state.ht->Count();
+				gstate.pending_bytes += ht_bytes;
 				gstate.pending_hts.push_back(std::move(state.ht));
 				chunk.SetChildCardinality(0);
 				return OperatorFinalizeResultType::FINISHED;
@@ -459,16 +469,19 @@ OperatorFinalizeResultType AdaptivePartialAggregate::FinalExecute(ExecutionConte
 				to_combine = std::move(gstate.pending_hts);
 				gstate.pending_hts.clear();
 				gstate.pending_groups = 0;
+				gstate.pending_bytes = 0;
 			}
 		}
 		for (auto &other : to_combine) {
 			if (!other || other->Count() == 0) {
+				other.reset();
 				continue;
 			}
 			if (!state.ht) {
 				state.ht = std::move(other);
 			} else {
 				state.ht->Combine(*other);
+				other.reset();
 			}
 		}
 		state.mode = AdaptiveAggMode::DRAINING_FINAL;

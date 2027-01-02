@@ -1,7 +1,9 @@
 #include "duckskein/exchange/exchange_input.hpp"
 
+#include "duckdb/storage/buffer_manager.hpp"
 #include "duckdb/storage/storage_info.hpp"
 #include "duckskein/common/metrics.hpp"
+#include "duckskein/exchange/chunk_codec.hpp"
 #include "duckskein/exchange/exchange.hpp"
 
 namespace duckdb {
@@ -56,26 +58,36 @@ void ExchangeInput::Fail(ErrorData error_p) {
 	error = std::move(error_p);
 	vector<InterruptState> readers;
 	for (idx_t producer = 0; producer < producers.size(); producer++) {
-		DropRows(producer);
+		// Collect blocked readers BEFORE DropRows resets `queue.last` (which may hold a blocked_reader).
 		const auto blocked = TakeBlockedReaders(producer);
 		readers.insert(readers.end(), blocked.begin(), blocked.end());
+		DropRows(producer);
 	}
 	guard.unlock();
 	WakeReaders(readers);
+}
+
+void ExchangeInput::CloseAll() {
+	std::unique_lock<std::mutex> guard(lock);
+	if (!error.HasError()) {
+		CloseProducers(0, guard);
+	}
 }
 
 void ExchangeInput::CloseProducers(idx_t first, std::unique_lock<std::mutex> &guard) {
 	vector<InterruptState> readers;
 	vector<idx_t> stopped;
 	for (idx_t producer = first; producer < producers.size(); producer++) {
+		// Collect blocked readers BEFORE DropRows resets `queue.last` (which may hold a blocked_reader).
+		const auto blocked = TakeBlockedReaders(producer);
+		readers.insert(readers.end(), blocked.begin(), blocked.end());
 		DropRows(producer);
+		producers[producer].closed = true;
 		if (producers[producer].finished) {
 			continue;
 		}
 		producers[producer].finished = true;
 		stopped.push_back(producer);
-		const auto blocked = TakeBlockedReaders(producer);
-		readers.insert(readers.end(), blocked.begin(), blocked.end());
 	}
 	guard.unlock();
 	WakeReaders(readers);
@@ -190,7 +202,8 @@ void UnorderedExchangeInput::Close(ExchangeReader &reader) {
 //===--------------------------------------------------------------------===//
 
 OrderedExchangeInput::OrderedExchangeInput(vector<Producer> producers_p, idx_t window_bytes, idx_t threads,
-                                           shared_ptr<MetricsRegistry> metrics_p)
+                                           shared_ptr<MetricsRegistry> metrics_p,
+                                           optional_ptr<BufferManager> buffer_manager_p, vector<LogicalType> types_p)
     : ExchangeInput(std::move(producers_p), window_bytes, std::move(metrics_p)),
       readers_per_producer(MinValue((threads + producers.size() - 1) / producers.size(), MAX_READERS_PER_PRODUCER)),
       // If DuckDB is short of memory, a sink only takes the rows with the smallest index of all threads. A thread
@@ -199,7 +212,8 @@ OrderedExchangeInput::OrderedExchangeInput(vector<Producer> producers_p, idx_t w
       // returned.
       max_batch_bytes(readers_per_producer == 1 ? NumericLimits<idx_t>::Maximum()
                                                 : window_bytes / 2 / (readers_per_producer - 1)),
-      queues(producers.size()) {
+      buffer_manager(buffer_manager_p), types(std::move(types_p)),
+      spill_oom_error(ExceptionType::OUT_OF_MEMORY, "out of memory"), queues(producers.size()) {
 }
 
 idx_t OrderedExchangeInput::MaxReaders() const {
@@ -210,6 +224,252 @@ bool OrderedExchangeInput::HasRoom(const ExchangeBatch &batch, const ExchangeRow
 	return batch.row_count + rows.count <= MAX_BATCH_ROWS && batch.bytes + rows.bytes <= max_batch_bytes;
 }
 
+bool OrderedExchangeInput::IsProducerBlockedLocked(idx_t producer) const {
+	if (producers[producer].finished) {
+		return false;
+	}
+	const auto &queue = queues[producer];
+	return queue.spilling_waiters > 0 || !queue.blocked_readers.empty() ||
+	       (queue.last && queue.last->blocked_reader.has_value());
+}
+
+bool OrderedExchangeInput::HasBlockedEarlierReaderLocked(idx_t producer) const {
+	for (idx_t i = 0; i < producer; i++) {
+		if (IsProducerBlockedLocked(i)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void OrderedExchangeInput::SpillQueueLocked(idx_t producer, optional<ExchangeRows> extra,
+                                            std::unique_lock<std::mutex> &guard) {
+	auto &queue = queues[producer];
+	if (buffer_manager && !types.empty()) {
+		do {
+			idx_t total_items = extra.has_value() ? 1 : 0;
+			for (const auto &batch : queue.batches) {
+				total_items += batch->rows.size();
+			}
+			if (total_items == 0) {
+				return;
+			}
+			// Pre-reserve BEFORE moving any rows so std::bad_alloc never leaves moved-from rows in `queue.batches`.
+			vector<ExchangeRows> to_spill;
+			to_spill.reserve(total_items);
+			idx_t credit_bytes = 0;
+			for (auto &batch : queue.batches) {
+				for (auto &existing : batch->rows) {
+					if (!existing.early_credited) {
+						credit_bytes += existing.bytes;
+					}
+					to_spill.push_back(std::move(existing));
+				}
+			}
+			queue.batches.clear();
+			queue.last.reset();
+			queue.uncredited_bytes = 0;
+			if (extra.has_value()) {
+				credit_bytes += extra->bytes;
+				to_spill.push_back(std::move(*extra));
+				extra.reset();
+			}
+			// Reserve batch index 0 exclusively for `queue.spilled` and move `queue.spilled` out BEFORE unlocking so
+			// both DecodeRows and BufferManager disk-spill Append() execute strictly outside
+			// OrderedExchangeInput::lock.
+			queue.batch_count = MaxValue<idx_t>(queue.batch_count, 1);
+			queue.spilling = true;
+			unique_ptr<ColumnDataCollection> spilled_local = std::move(queue.spilled);
+			ColumnDataAppendState append_local = std::move(queue.spill_append);
+			queue.spill_append = ColumnDataAppendState {};
+			auto &bm = *buffer_manager;
+			auto &allocator = bm.GetBufferAllocator();
+			guard.unlock();
+
+			auto append_chunk = [&](DataChunk &chunk) {
+				if (chunk.size() == 0) {
+					return;
+				}
+				if (!spilled_local) {
+					spilled_local = make_uniq<ColumnDataCollection>(bm, types);
+					spilled_local->InitializeAppend(append_local);
+				}
+				spilled_local->Append(append_local, chunk);
+			};
+			try {
+				for (auto &item : to_spill) {
+					if (item.chunk) {
+						append_chunk(*item.chunk);
+					} else if (item.message.GetSize() > 0) {
+						DataChunk chunk;
+						ChunkCodec::DecodeRows(item.message.get(), item.message.GetSize(), types, chunk, allocator);
+						append_chunk(chunk);
+					}
+					item.chunk.reset();
+					item.message.Reset();
+				}
+			} catch (...) {
+				// Release local spill buffers immediately before attempting ErrorData construction.
+				to_spill.clear();
+				append_local = ColumnDataAppendState {};
+				spilled_local.reset();
+				ErrorData spill_err;
+				try {
+					try {
+						throw;
+					} catch (const std::exception &ex) {
+						spill_err = ErrorData(ex);
+					} catch (...) {
+					}
+				} catch (...) {
+				}
+				guard.lock();
+				queue.spilling = false;
+				const bool fail_all = !error.HasError();
+				if (fail_all) {
+					// Fail the exchange so subsequent Pop() calls cannot silently truncate dropped rows; fall back
+					// to the pre-allocated OOM ErrorData with zero heap allocation under hard std::bad_alloc.
+					error = spill_err.HasError() ? std::move(spill_err) : std::move(spill_oom_error);
+				}
+				// Wake blocked readers per producer with zero heap allocations so std::bad_alloc cannot lose wakeups.
+				const idx_t start_p = fail_all ? 0 : producer;
+				const idx_t end_p = fail_all ? producers.size() : producer + 1;
+				for (idx_t p = start_p; p < end_p; p++) {
+					vector<InterruptState> blocked;
+					optional<InterruptState> batch_reader;
+					unique_ptr<ColumnDataCollection> drop_spilled;
+					auto &pq = queues[p];
+					blocked.swap(pq.blocked_readers);
+					if (pq.last && pq.last->blocked_reader) {
+						std::swap(batch_reader, pq.last->blocked_reader);
+					}
+					if (fail_all) {
+						pq.spill_append = ColumnDataAppendState {};
+						drop_spilled = std::move(pq.spilled);
+						DropRows(p);
+					}
+					guard.unlock();
+					drop_spilled.reset();
+					for (const auto &r : blocked) {
+						try {
+							r.Callback();
+						} catch (...) {
+						}
+					}
+					if (batch_reader) {
+						try {
+							batch_reader->Callback();
+						} catch (...) {
+						}
+					}
+					if (p + 1 < end_p) {
+						guard.lock();
+					}
+				}
+				throw;
+			}
+
+			guard.lock();
+			queue.spilling = false;
+			if (producers[producer].closed || error.HasError()) {
+				auto readers = TakeBlockedReaders(producer);
+				guard.unlock();
+				append_local = ColumnDataAppendState {};
+				spilled_local.reset();
+				WakeReaders(readers);
+				guard.lock();
+				return;
+			}
+			// Retain `spilled_local` even if normal Finish(producer) arrived while decoding; only consumer Close/Fail
+			// discards unread rows.
+			queue.spilled = std::move(spilled_local);
+			queue.spill_append = std::move(append_local);
+			auto readers = TakeBlockedReaders(producer);
+			// Wake blocked readers strictly before ReturnCredit() so an OOM inside grant_credit cannot drop readers.
+			if (!readers.empty()) {
+				guard.unlock();
+				WakeReaders(readers);
+				guard.lock();
+			}
+			if (!producers[producer].closed && !error.HasError()) {
+				ReturnCredit(producer, credit_bytes, guard);
+			}
+			if (!guard.owns_lock()) {
+				guard.lock();
+			}
+		} while (!producers[producer].finished && !error.HasError() && queue.reader_count == 0 && !queue.spill_frozen &&
+		         !queue.spilling && queue.uncredited_bytes > 0 &&
+		         queue.uncredited_bytes + producers[producer].consumed_bytes >= window_bytes / 2 &&
+		         HasBlockedEarlierReaderLocked(producer));
+		return;
+	}
+
+	// Fallback when constructed without BufferManager (direct unit tests): mark buffered rows early-credited so
+	// credit returns without double-granting in Pop().
+	idx_t credit_bytes = 0;
+	for (auto &batch : queue.batches) {
+		for (auto &existing : batch->rows) {
+			if (!existing.early_credited) {
+				existing.early_credited = true;
+				credit_bytes += existing.bytes;
+			}
+		}
+	}
+	queue.uncredited_bytes = 0;
+	if (extra.has_value()) {
+		extra->early_credited = true;
+		credit_bytes += extra->bytes;
+		if (!queue.last || !HasRoom(*queue.last, *extra)) {
+			queue.last = make_shared_ptr<ExchangeBatch>();
+			queue.last->index = queue.batch_count++;
+			queue.batches.push_back(queue.last);
+		}
+		queue.last->row_count += extra->count;
+		queue.last->bytes += extra->bytes;
+		queue.last->rows.push_back(std::move(*extra));
+		extra.reset();
+	}
+	if (credit_bytes > 0) {
+		ReturnCredit(producer, credit_bytes, guard);
+		if (!guard.owns_lock()) {
+			guard.lock();
+		}
+	}
+}
+
+void OrderedExchangeInput::SpillHigherProducersLocked(idx_t blocked_producer,
+                                                      const std::function<bool()> &still_waiting,
+                                                      std::unique_lock<std::mutex> &guard) {
+	queues[blocked_producer].spilling_waiters++;
+	struct WaiterGuard {
+		OrderedExchangeInput &self;
+		idx_t producer;
+		std::unique_lock<std::mutex> &guard;
+		~WaiterGuard() noexcept {
+			if (!guard.owns_lock()) {
+				guard.lock();
+			}
+			self.queues[producer].spilling_waiters--;
+		}
+	} waiter_guard {*this, blocked_producer, guard};
+
+	for (idx_t q = blocked_producer + 1; q < producers.size(); q++) {
+		if (!still_waiting()) {
+			break;
+		}
+		auto &queue = queues[q];
+		if (producers[q].finished || queue.reader_count != 0 || queue.spill_frozen || queue.spilling) {
+			continue;
+		}
+		const bool should_spill =
+		    (queue.spilled != nullptr && !queue.batches.empty()) ||
+		    (queue.uncredited_bytes > 0 && queue.uncredited_bytes + producers[q].consumed_bytes >= window_bytes / 2);
+		if (should_spill) {
+			SpillQueueLocked(q, optional<ExchangeRows>(), guard);
+		}
+	}
+}
+
 void OrderedExchangeInput::Push(idx_t producer, ExchangeRows rows) {
 	std::unique_lock<std::mutex> guard(lock);
 	if (producers[producer].finished || error.HasError()) {
@@ -217,6 +477,23 @@ void OrderedExchangeInput::Push(idx_t producer, ExchangeRows rows) {
 	}
 	RecordReceived(rows);
 	auto &queue = queues[producer];
+
+	// Demand-driven deadlock prevention when consumer_threads < producer_count above a streaming BROADCAST/HASH:
+	// spill unread rows for a higher-numbered producer ONLY while an earlier sibling's reader is actually blocked
+	// waiting for rows, preserving strict credit backpressure for paused cursors and LIMIT queries.
+	const bool blocked_behind_earlier =
+	    queue.reader_count == 0 && !queue.spill_frozen && !queue.spilling && HasBlockedEarlierReaderLocked(producer);
+	const bool should_spill_or_credit =
+	    blocked_behind_earlier &&
+	    (queue.spilled != nullptr ||
+	     queue.uncredited_bytes + producers[producer].consumed_bytes + rows.bytes >= window_bytes / 2);
+
+	if (should_spill_or_credit) {
+		SpillQueueLocked(producer, std::move(rows), guard);
+		return;
+	}
+
+	queue.uncredited_bytes += rows.bytes;
 	optional<InterruptState> reader;
 	if (queue.last) {
 		// It gets the rows, or has to look for another batch, which may be the new one.
@@ -253,11 +530,17 @@ vector<InterruptState> OrderedExchangeInput::TakeBlockedReaders(idx_t producer) 
 }
 
 void OrderedExchangeInput::DropRows(idx_t producer) {
-	queues[producer].batches.clear();
+	auto &queue = queues[producer];
+	queue.batches.clear();
+	queue.last.reset();
+	queue.spilled.reset();
+	queue.spill_append = ColumnDataAppendState {};
+	queue.uncredited_bytes = 0;
 }
 
 bool OrderedExchangeInput::IsTaken(idx_t producer) const {
-	return producers[producer].finished && queues[producer].batches.empty();
+	const auto &queue = queues[producer];
+	return producers[producer].finished && !queue.spilling && !queue.spilled && queue.batches.empty();
 }
 
 bool OrderedExchangeInput::SelectProducer(ExchangeReader &reader) {
@@ -284,16 +567,66 @@ bool OrderedExchangeInput::SelectProducer(ExchangeReader &reader) {
 
 ExchangePopResult OrderedExchangeInput::Pop(ExchangeReader &reader, ExchangeRows &rows,
                                             const InterruptState &interrupt_state) {
+	auto scan_owned_spilled = [&]() -> bool {
+		while (reader.spilled) {
+			auto chunk = make_uniq<DataChunk>();
+			chunk->Initialize(buffer_manager->GetBufferAllocator(), types);
+			if (reader.spilled->Scan(reader.spill_scan, *chunk)) {
+				if (chunk->size() == 0) {
+					continue;
+				}
+				rows = ExchangeRows {};
+				rows.count = chunk->size();
+				rows.bytes = 0;
+				rows.early_credited = true;
+				rows.chunk = std::move(chunk);
+				return true;
+			}
+			reader.spilled.reset();
+		}
+		return false;
+	};
+
 	std::unique_lock<std::mutex> guard(lock);
 	if (error.HasError()) {
+		reader.spilled.reset();
 		error.Throw();
 	}
-	if (!reader.batch || reader.batch->rows.empty()) {
+	if (reader.spilled) {
+		// Scan exclusively-owned batch 0 strictly outside `lock` so disk unswizzling never stalls IoReactor Push().
+		guard.unlock();
+		if (scan_owned_spilled()) {
+			return ExchangePopResult::ROWS;
+		}
+		guard.lock();
+		if (error.HasError()) {
+			error.Throw();
+		}
+	}
+	while (!reader.batch || reader.batch->rows.empty()) {
 		if (reader.batch) {
 			const auto producer = reader.producer.GetIndex();
 			if (reader.batch == queues[producer].last && !producers[producer].finished) {
-				reader.batch->blocked_reader = interrupt_state;
-				return ExchangePopResult::BLOCKED;
+				// Spill higher producers BEFORE publishing `interrupt_state` so IoReactor can never spin on
+				// Executor::RescheduleTask while we decode/spill or livelock if SpillQueueLocked throws.
+				SpillHigherProducersLocked(
+				    producer,
+				    [&]() {
+					    return !error.HasError() && !producers[producer].finished &&
+					           reader.batch == queues[producer].last && reader.batch->rows.empty();
+				    },
+				    guard);
+				if (error.HasError()) {
+					reader.spilled.reset();
+					error.Throw();
+				}
+				if (!reader.batch->rows.empty()) {
+					break;
+				}
+				if (reader.batch == queues[producer].last && !producers[producer].finished) {
+					reader.batch->blocked_reader = interrupt_state;
+					return ExchangePopResult::BLOCKED;
+				}
 			}
 			reader.batch.reset();
 		}
@@ -301,22 +634,65 @@ ExchangePopResult OrderedExchangeInput::Pop(ExchangeReader &reader, ExchangeRows
 			reader.finished = true;
 			return ExchangePopResult::FINISHED;
 		}
-		auto &queue = queues[reader.producer.GetIndex()];
-		if (queue.batches.empty()) {
+		const auto producer = reader.producer.GetIndex();
+		auto &queue = queues[producer];
+		if (queue.spilling) {
 			queue.blocked_readers.push_back(interrupt_state);
+			return ExchangePopResult::BLOCKED;
+		}
+		if (queue.spilled) {
+			// Transfer exclusive ownership of spilled batch 0 to this single reader so sibling readers of the same
+			// producer advance directly to `queue.batches` (index >= 1) and never emit a duplicate batch_index.
+			queue.spill_append = ColumnDataAppendState {};
+			queue.spill_frozen = true;
+			reader.spilled = std::move(queue.spilled);
+			reader.spilled->InitializeScan(reader.spill_scan, ColumnDataScanProperties::DISALLOW_ZERO_COPY);
+			reader.batch_index = Exchange::GetBatchIndex(producer, producers.size(), 0);
+			guard.unlock();
+			if (scan_owned_spilled()) {
+				return ExchangePopResult::ROWS;
+			}
+			guard.lock();
+			if (error.HasError()) {
+				error.Throw();
+			}
+			continue;
+		}
+		if (queue.batches.empty()) {
+			SpillHigherProducersLocked(
+			    producer,
+			    [&]() {
+				    return !error.HasError() && !producers[producer].finished && !queues[producer].spilling &&
+				           !queues[producer].spilled && queues[producer].batches.empty();
+			    },
+			    guard);
+			if (error.HasError()) {
+				reader.spilled.reset();
+				error.Throw();
+			}
+			if (producers[producer].finished || queues[producer].spilling || queues[producer].spilled ||
+			    !queues[producer].batches.empty()) {
+				continue;
+			}
+			queues[producer].blocked_readers.push_back(interrupt_state);
 			return ExchangePopResult::BLOCKED;
 		}
 		reader.batch = std::move(queue.batches.front());
 		queue.batches.pop_front();
-		reader.batch_index = Exchange::GetBatchIndex(reader.producer.GetIndex(), producers.size(), reader.batch->index);
+		reader.batch_index = Exchange::GetBatchIndex(producer, producers.size(), reader.batch->index);
 	}
 	rows = std::move(reader.batch->rows.front());
 	reader.batch->rows.pop_front();
-	ReturnCredit(reader.producer.GetIndex(), rows.bytes, guard);
+	auto &queue = queues[reader.producer.GetIndex()];
+	if (!rows.early_credited) {
+		queue.uncredited_bytes -= MinValue(queue.uncredited_bytes, rows.bytes);
+		ReturnCredit(reader.producer.GetIndex(), rows.bytes, guard);
+	}
 	return ExchangePopResult::ROWS;
 }
 
 void OrderedExchangeInput::Close(ExchangeReader &reader) {
+	reader.spilled.reset();
 	std::unique_lock<std::mutex> guard(lock);
 	// The other threads may still need the rows in front of those that this one has read.
 	if (!reader.finished && reader.producer.IsValid() && !error.HasError()) {

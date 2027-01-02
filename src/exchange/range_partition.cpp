@@ -53,22 +53,6 @@ void BuildSortKeys(const DataChunk &chunk, const vector<RangeOrderKey> &keys, co
 	CreateSortKeyHelpers::CreateSortKey(key_chunk, modifiers, sort_keys);
 }
 
-void WaitForCredit(ExchangeOutput &output, shared_ptr<InterruptDoneSignalState> &signal,
-                   const std::function<bool()> &is_cancelled) {
-	while (!output.CanSend(InterruptState(signal))) {
-		if (is_cancelled && is_cancelled()) {
-			throw InterruptException();
-		}
-		signal->Await();
-		if (output.IsClosed()) {
-			return;
-		}
-	}
-	if (is_cancelled && is_cancelled()) {
-		throw InterruptException();
-	}
-}
-
 } // namespace
 
 void RangeOrderKey::Serialize(Serializer &serializer) const {
@@ -346,29 +330,33 @@ idx_t SelectRangeConsumer(string_t key, const vector<string> &splitters, idx_t c
 	return lo + (tie_breaker++ % span);
 }
 
-void RouteRangeCollection(const ColumnDataCollection &collection, const vector<RangeOrderKey> &keys,
-                          const vector<string> &splitters, bool preserve_peers, ExchangeOutput &output,
-                          Allocator &allocator, const std::function<bool()> &is_cancelled) {
-	const idx_t consumer_count = output.ConsumerCount();
+RangeRouter::RangeRouter(const ColumnDataCollection &collection_p, vector<RangeOrderKey> keys_p,
+                         vector<string> splitters_p, bool preserve_peers_p, ExchangeOutput &output_p,
+                         Allocator &allocator)
+    : collection(collection_p), keys(std::move(keys_p)), splitters(std::move(splitters_p)),
+      preserve_peers(preserve_peers_p), output(output_p), consumer_count(output_p.ConsumerCount()),
+      modifiers(BuildModifiers(keys)), selections(consumer_count), counts(consumer_count, 0),
+      sort_keys_cache(allocator, LogicalType::BLOB, STANDARD_VECTOR_SIZE), sort_keys(sort_keys_cache) {
 	if (collection.Count() == 0 || consumer_count == 0) {
-		output.Finish();
+		scan_done = true;
+		flush_consumer = consumer_count;
 		return;
 	}
-	const auto modifiers = BuildModifiers(keys);
-	const auto key_types = KeyTypes(collection.Types(), keys);
-
-	vector<RowBatch> batches;
 	batches.reserve(consumer_count);
-	vector<SelectionVector> selections(consumer_count);
-	vector<idx_t> counts(consumer_count, 0);
 	for (idx_t c = 0; c < consumer_count; c++) {
 		batches.emplace_back(allocator, collection.Types());
 		selections[c].Initialize(STANDARD_VECTOR_SIZE);
 	}
+	collection.InitializeScanChunk(allocator, scan_chunk);
+	key_chunk.InitializeEmpty(KeyTypes(collection.Types(), keys));
+	collection.InitializeScan(scan_state);
+}
 
-	auto signal = make_shared_ptr<InterruptDoneSignalState>();
+bool RangeRouter::Step(const InterruptState &interrupt_state, const std::function<bool()> &is_cancelled) {
+	if (finished) {
+		return true;
+	}
 	const auto send_batch = [&](idx_t consumer, unique_ptr<DataChunk> &batch) {
-		WaitForCredit(output, signal, is_cancelled);
 		if (output.IsClosed()) {
 			// RowBatch::Append requires send() to empty or take `batch`; leaving it full would loop with step = 0.
 			batch.reset();
@@ -377,19 +365,16 @@ void RouteRangeCollection(const ColumnDataCollection &collection, const vector<R
 		output.Send(consumer, batch);
 	};
 
-	DataChunk scan_chunk;
-	collection.InitializeScanChunk(allocator, scan_chunk);
-	DataChunk key_chunk;
-	key_chunk.InitializeEmpty(key_types);
-	ColumnDataScanState scan_state;
-	collection.InitializeScan(scan_state);
-	VectorCache sort_keys_cache(allocator, LogicalType::BLOB, STANDARD_VECTOR_SIZE);
-	Vector sort_keys(sort_keys_cache);
-	idx_t tie_breaker = 0;
-
-	while (!output.IsClosed() && collection.Scan(scan_state, scan_chunk)) {
+	while (!scan_done && !output.IsClosed()) {
 		if (is_cancelled && is_cancelled()) {
 			throw InterruptException();
+		}
+		if (!output.CanSend(interrupt_state)) {
+			return false;
+		}
+		if (!collection.Scan(scan_state, scan_chunk)) {
+			scan_done = true;
+			break;
 		}
 		if (scan_chunk.size() == 0) {
 			continue;
@@ -414,18 +399,34 @@ void RouteRangeCollection(const ColumnDataCollection &collection, const vector<R
 			}
 		}
 	}
-	if (!output.IsClosed()) {
-		for (idx_t c = 0; c < consumer_count; c++) {
-			if (is_cancelled && is_cancelled()) {
-				throw InterruptException();
-			}
-			if (output.IsClosed()) {
-				break;
-			}
-			batches[c].Flush([&](unique_ptr<DataChunk> &batch) { send_batch(c, batch); });
+
+	while (flush_consumer < consumer_count && !output.IsClosed()) {
+		if (is_cancelled && is_cancelled()) {
+			throw InterruptException();
 		}
+		if (!output.CanSend(interrupt_state)) {
+			return false;
+		}
+		const idx_t c = flush_consumer++;
+		batches[c].Flush([&](unique_ptr<DataChunk> &batch) { send_batch(c, batch); });
 	}
+
 	output.Finish();
+	finished = true;
+	return true;
+}
+
+void RouteRangeCollection(const ColumnDataCollection &collection, const vector<RangeOrderKey> &keys,
+                          const vector<string> &splitters, bool preserve_peers, ExchangeOutput &output,
+                          Allocator &allocator, const std::function<bool()> &is_cancelled) {
+	RangeRouter router(collection, keys, splitters, preserve_peers, output, allocator);
+	auto signal = make_shared_ptr<InterruptDoneSignalState>();
+	while (!router.Step(InterruptState(signal), is_cancelled)) {
+		if (is_cancelled && is_cancelled()) {
+			throw InterruptException();
+		}
+		signal->Await();
+	}
 }
 
 } // namespace duckskein

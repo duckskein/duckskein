@@ -1834,11 +1834,10 @@ TEST_CASE("Coordinator rejects unexpected or duplicate range and window messages
 	TcpListener fake_worker(Endpoint::Parse("127.0.0.1:0"), TransportSettings());
 	const string fake_ep = fake_worker.BoundEndpoint().ToString();
 	std::mutex handler_lock;
-	std::function<void(TcpStream &, const StartQueryMessage &)> on_run;
+	std::function<void(TcpStream &, const StartQueryMessage &, uint64_t, uint64_t)> on_run;
 	std::atomic<bool> stop_server {false};
 
 	auto server_fut = std::async(std::launch::async, [&]() {
-		vector<unique_ptr<TcpStream>> kept_joins;
 		while (!stop_server) {
 			unique_ptr<TcpStream> stream;
 			try {
@@ -1850,48 +1849,82 @@ TEST_CASE("Coordinator rejects unexpected or duplicate range and window messages
 				break;
 			}
 			Frame first;
-			try {
-				if (!stream->ReadFrame(Allocator::DefaultAllocator(), first, Link::DEFAULT_TIMEOUT_MS)) {
-					continue;
-				}
-			} catch (const std::exception &) {
-				continue;
-			}
-			const auto type = static_cast<MessageType>(first.type);
-			if (type == MessageType::HELLO) {
-				HelloReply reply;
-				reply.build_id = LocalBuildId();
-				WriteMessage(*stream, MessageType::HELLO_REPLY, reply);
-			} else if (type == MessageType::JOIN_QUERY) {
-				kept_joins.push_back(std::move(stream));
-			} else if (type == MessageType::START_QUERY) {
-				auto start = DecodeMessage<StartQueryMessage>(first.payload);
-				stream->WriteFrame(static_cast<uint16_t>(MessageType::QUERY_READY), nullptr, 0,
-				                   Link::DEFAULT_TIMEOUT_MS);
-				Frame run_frame;
-				if (!stream->ReadFrame(Allocator::DefaultAllocator(), run_frame, Link::DEFAULT_TIMEOUT_MS)) {
-					continue;
-				}
-				std::function<void(TcpStream &, const StartQueryMessage &)> fn;
-				{
-					std::lock_guard<std::mutex> guard(handler_lock);
-					fn = on_run;
-				}
+			while (!stop_server) {
 				try {
-					if (fn) {
-						fn(*stream, start);
+					if (!stream->ReadFrame(Allocator::DefaultAllocator(), first, Link::DEFAULT_TIMEOUT_MS)) {
+						break;
 					}
-					Frame drain;
-					while (stream->ReadFrame(Allocator::DefaultAllocator(), drain, Link::DEFAULT_TIMEOUT_MS)) {
-						if (static_cast<MessageType>(drain.type) == MessageType::STOP_QUERY) {
-							stream->WriteFrame(static_cast<uint16_t>(MessageType::QUERY_STOPPED), nullptr, 0,
-							                   Link::DEFAULT_TIMEOUT_MS);
+				} catch (const std::exception &) {
+					break;
+				}
+				const auto type = static_cast<MessageType>(first.type);
+				const uint64_t sid = first.stream_id;
+				if (type == MessageType::HELLO) {
+					HelloReply reply;
+					reply.build_id = LocalBuildId();
+					WriteMessage(*stream, MessageType::HELLO_REPLY, reply, sid);
+				} else if (type == MessageType::START_QUERY) {
+					auto start = DecodeMessage<StartQueryMessage>(first.payload);
+					stream->WriteFrame(static_cast<uint16_t>(MessageType::QUERY_READY), nullptr, 0,
+					                   Link::DEFAULT_TIMEOUT_MS, sid);
+					Frame run_frame;
+					bool got_run = false;
+					uint64_t join_sid = 0;
+					while (stream->ReadFrame(Allocator::DefaultAllocator(), run_frame, Link::DEFAULT_TIMEOUT_MS)) {
+						const auto rtype = static_cast<MessageType>(run_frame.type);
+						if (rtype == MessageType::HELLO) {
+							HelloReply reply;
+							reply.build_id = LocalBuildId();
+							WriteMessage(*stream, MessageType::HELLO_REPLY, reply, run_frame.stream_id);
+							continue;
+						}
+						if (rtype == MessageType::JOIN_QUERY) {
+							const auto join = DecodeMessage<JoinQueryMessage>(run_frame.payload);
+							if (join.query_id == start.query_id) {
+								join_sid = run_frame.stream_id;
+							}
+							continue;
+						}
+						if (run_frame.stream_id == sid && rtype == MessageType::RUN_QUERY) {
+							got_run = true;
 							break;
 						}
 					}
-				} catch (const std::exception &) {
+					if (!got_run) {
+						break;
+					}
+					std::function<void(TcpStream &, const StartQueryMessage &, uint64_t, uint64_t)> fn;
+					{
+						std::lock_guard<std::mutex> guard(handler_lock);
+						fn = on_run;
+					}
+					try {
+						if (fn) {
+							fn(*stream, start, sid, join_sid);
+						}
+						Frame drain;
+						while (stream->ReadFrame(Allocator::DefaultAllocator(), drain, Link::DEFAULT_TIMEOUT_MS)) {
+							const auto dtype = static_cast<MessageType>(drain.type);
+							if (dtype == MessageType::HELLO) {
+								HelloReply reply;
+								reply.build_id = LocalBuildId();
+								WriteMessage(*stream, MessageType::HELLO_REPLY, reply, drain.stream_id);
+								continue;
+							}
+							if (drain.stream_id == sid && dtype == MessageType::STOP_QUERY) {
+								stream->WriteFrame(static_cast<uint16_t>(MessageType::QUERY_STOPPED), nullptr, 0,
+								                   Link::DEFAULT_TIMEOUT_MS, sid);
+								break;
+							}
+						}
+					} catch (const std::exception &) {
+					}
+					break;
+				} else if (type == MessageType::HEARTBEAT) {
+					continue;
+				} else {
+					break;
 				}
-				kept_joins.clear();
 			}
 		}
 	});
@@ -1911,14 +1944,51 @@ TEST_CASE("Coordinator rejects unexpected or duplicate range and window messages
 
 	Run(coord, "CALL duckskein_add_worker('test', '" + fake_ep + "')");
 
-	const auto run_case = [&](const string &sql, std::function<void(TcpStream &, const StartQueryMessage &)> fn,
+	// Waits for Worker 0's multiplexed JOIN_QUERY stream on the shared PeerMultiplexer socket `s`.
+	const auto wait_mux_join = [](TcpStream &s, const string &expected_query_id, uint64_t existing_join_sid) {
+		if (existing_join_sid != 0) {
+			return existing_join_sid;
+		}
+		Frame f;
+		while (s.ReadFrame(Allocator::DefaultAllocator(), f, Link::DEFAULT_TIMEOUT_MS)) {
+			const auto msg_type = static_cast<MessageType>(f.type);
+			if (msg_type == MessageType::HELLO) {
+				HelloReply reply;
+				reply.build_id = LocalBuildId();
+				WriteMessage(s, MessageType::HELLO_REPLY, reply, f.stream_id);
+				continue;
+			}
+			if (msg_type == MessageType::JOIN_QUERY) {
+				const auto join = DecodeMessage<JoinQueryMessage>(f.payload);
+				if (join.query_id == expected_query_id) {
+					return f.stream_id;
+				}
+			}
+		}
+		return uint64_t(0);
+	};
+
+	const auto run_case = [&](const string &sql,
+	                          std::function<void(TcpStream &, const StartQueryMessage &, uint64_t)> fn,
 	                          const string &expected_err) {
 		{
 			std::lock_guard<std::mutex> guard(handler_lock);
-			on_run = std::move(fn);
+			on_run = [f = std::move(fn)](TcpStream &s, const StartQueryMessage &m, uint64_t sid, uint64_t) {
+				f(s, m, sid);
+			};
 		}
 		REQUIRE_THAT(cluster.FailDistributed(sql), Contains(expected_err));
 	};
+
+	const auto run_case_with_peer =
+	    [&](const string &sql, std::function<void(TcpStream &, const StartQueryMessage &, uint64_t, uint64_t)> fn,
+	        const string &expected_err) {
+		    {
+			    std::lock_guard<std::mutex> guard(handler_lock);
+			    on_run = std::move(fn);
+		    }
+		    REQUIRE_THAT(cluster.FailDistributed(sql), Contains(expected_err));
+	    };
 
 	const string range_sql = "SELECT i FROM v ORDER BY i";
 	const string patch_sql = "SELECT i, row_number() OVER (ORDER BY i) FROM v";
@@ -1928,136 +1998,136 @@ TEST_CASE("Coordinator rejects unexpected or duplicate range and window messages
 	// RANGE_SAMPLE error paths
 	run_case(
 	    range_sql,
-	    [](TcpStream &s, const StartQueryMessage &) {
-		    WriteMessage(s, MessageType::RANGE_SAMPLE, RangeSampleMessage {999, 0, {}});
+	    [](TcpStream &s, const StartQueryMessage &, uint64_t sid) {
+		    WriteMessage(s, MessageType::RANGE_SAMPLE, RangeSampleMessage {999, 0, {}}, sid);
 	    },
 	    "unknown exchange");
 	run_case(
 	    range_sql,
-	    [](TcpStream &s, const StartQueryMessage &m) {
+	    [](TcpStream &s, const StartQueryMessage &m, uint64_t sid) {
 		    uint32_t non_range = 0;
 		    for (const auto &e : m.exchanges) {
 			    if (e.kind != ExchangeKind::RANGE) {
 				    non_range = e.id;
 			    }
 		    }
-		    WriteMessage(s, MessageType::RANGE_SAMPLE, RangeSampleMessage {non_range, 0, {}});
+		    WriteMessage(s, MessageType::RANGE_SAMPLE, RangeSampleMessage {non_range, 0, {}}, sid);
 	    },
 	    "unexpected range sample");
 	run_case(
 	    range_sql,
-	    [](TcpStream &s, const StartQueryMessage &m) {
+	    [](TcpStream &s, const StartQueryMessage &m, uint64_t sid) {
 		    uint32_t range_id = 0;
 		    for (const auto &e : m.exchanges) {
 			    if (e.kind == ExchangeKind::RANGE) {
 				    range_id = e.id;
 			    }
 		    }
-		    WriteMessage(s, MessageType::RANGE_SAMPLE, RangeSampleMessage {range_id, 0, {}});
-		    WriteMessage(s, MessageType::RANGE_SAMPLE, RangeSampleMessage {range_id, 0, {}});
+		    WriteMessage(s, MessageType::RANGE_SAMPLE, RangeSampleMessage {range_id, 0, {}}, sid);
+		    WriteMessage(s, MessageType::RANGE_SAMPLE, RangeSampleMessage {range_id, 0, {}}, sid);
 	    },
 	    "duplicate range sample");
 
 	// WINDOW_SUMMARY error paths
 	run_case(
 	    patch_sql,
-	    [](TcpStream &s, const StartQueryMessage &) {
-		    WriteMessage(s, MessageType::WINDOW_SUMMARY, WindowSummaryMessage {999, {}});
+	    [](TcpStream &s, const StartQueryMessage &, uint64_t sid) {
+		    WriteMessage(s, MessageType::WINDOW_SUMMARY, WindowSummaryMessage {999, {}}, sid);
 	    },
 	    "unknown stage");
 	run_case(
 	    patch_sql,
-	    [](TcpStream &s, const StartQueryMessage &m) {
+	    [](TcpStream &s, const StartQueryMessage &m, uint64_t sid) {
 		    uint32_t non_patch = 0;
 		    for (const auto &e : m.exchanges) {
 			    if (!e.window_patch.enabled) {
 				    non_patch = e.id;
 			    }
 		    }
-		    WriteMessage(s, MessageType::WINDOW_SUMMARY, WindowSummaryMessage {non_patch, {}});
+		    WriteMessage(s, MessageType::WINDOW_SUMMARY, WindowSummaryMessage {non_patch, {}}, sid);
 	    },
 	    "unexpected window summary");
 	run_case(
 	    patch_sql,
-	    [](TcpStream &s, const StartQueryMessage &m) {
+	    [](TcpStream &s, const StartQueryMessage &m, uint64_t sid) {
 		    uint32_t patch_id = 0;
 		    for (const auto &e : m.exchanges) {
 			    if (e.window_patch.enabled) {
 				    patch_id = e.id;
 			    }
 		    }
-		    WriteMessage(s, MessageType::WINDOW_SUMMARY, WindowSummaryMessage {patch_id, {}});
-		    WriteMessage(s, MessageType::WINDOW_SUMMARY, WindowSummaryMessage {patch_id, {}});
+		    WriteMessage(s, MessageType::WINDOW_SUMMARY, WindowSummaryMessage {patch_id, {}}, sid);
+		    WriteMessage(s, MessageType::WINDOW_SUMMARY, WindowSummaryMessage {patch_id, {}}, sid);
 	    },
 	    "duplicate window summary");
 
 	// WINDOW_HALO_INFO error paths
 	run_case(
 	    row_halo_sql,
-	    [](TcpStream &s, const StartQueryMessage &) {
-		    WriteMessage(s, MessageType::WINDOW_HALO_INFO, WindowHaloInfoMessage {999, {}});
+	    [](TcpStream &s, const StartQueryMessage &, uint64_t sid) {
+		    WriteMessage(s, MessageType::WINDOW_HALO_INFO, WindowHaloInfoMessage {999, {}}, sid);
 	    },
 	    "unknown stage");
 	run_case(
 	    row_halo_sql,
-	    [](TcpStream &s, const StartQueryMessage &m) {
+	    [](TcpStream &s, const StartQueryMessage &m, uint64_t sid) {
 		    uint32_t non_halo = 0;
 		    for (const auto &e : m.exchanges) {
 			    if (!e.window_halo.enabled) {
 				    non_halo = e.id;
 			    }
 		    }
-		    WriteMessage(s, MessageType::WINDOW_HALO_INFO, WindowHaloInfoMessage {non_halo, {}});
+		    WriteMessage(s, MessageType::WINDOW_HALO_INFO, WindowHaloInfoMessage {non_halo, {}}, sid);
 	    },
 	    "unexpected window halo info");
 	run_case(
 	    row_halo_sql,
-	    [](TcpStream &s, const StartQueryMessage &m) {
+	    [](TcpStream &s, const StartQueryMessage &m, uint64_t sid) {
 		    uint32_t halo_id = 0;
 		    for (const auto &e : m.exchanges) {
 			    if (e.window_halo.enabled) {
 				    halo_id = e.id;
 			    }
 		    }
-		    WriteMessage(s, MessageType::WINDOW_HALO_INFO, WindowHaloInfoMessage {halo_id, {}});
-		    WriteMessage(s, MessageType::WINDOW_HALO_INFO, WindowHaloInfoMessage {halo_id, {}});
+		    WriteMessage(s, MessageType::WINDOW_HALO_INFO, WindowHaloInfoMessage {halo_id, {}}, sid);
+		    WriteMessage(s, MessageType::WINDOW_HALO_INFO, WindowHaloInfoMessage {halo_id, {}}, sid);
 	    },
 	    "duplicate window halo info");
 
 	// WINDOW_HALO_SLICE error paths
 	run_case(
 	    range_halo_sql,
-	    [](TcpStream &s, const StartQueryMessage &) {
-		    WriteMessage(s, MessageType::WINDOW_HALO_SLICE, WindowHaloSliceMessage {999, 0, true, {}});
+	    [](TcpStream &s, const StartQueryMessage &, uint64_t sid) {
+		    WriteMessage(s, MessageType::WINDOW_HALO_SLICE, WindowHaloSliceMessage {999, 0, true, {}}, sid);
 	    },
 	    "unknown stage");
 	run_case(
 	    range_halo_sql,
-	    [](TcpStream &s, const StartQueryMessage &m) {
+	    [](TcpStream &s, const StartQueryMessage &m, uint64_t sid) {
 		    uint32_t non_range_halo = 0;
 		    for (const auto &e : m.exchanges) {
 			    if (!e.window_halo.has_range_halo) {
 				    non_range_halo = e.id;
 			    }
 		    }
-		    WriteMessage(s, MessageType::WINDOW_HALO_SLICE, WindowHaloSliceMessage {non_range_halo, 0, true, {}});
+		    WriteMessage(s, MessageType::WINDOW_HALO_SLICE, WindowHaloSliceMessage {non_range_halo, 0, true, {}}, sid);
 	    },
 	    "unexpected window halo slice");
 	run_case(
 	    range_halo_sql,
-	    [](TcpStream &s, const StartQueryMessage &m) {
+	    [](TcpStream &s, const StartQueryMessage &m, uint64_t sid) {
 		    uint32_t halo_id = 0;
 		    for (const auto &e : m.exchanges) {
 			    if (e.window_halo.has_range_halo) {
 				    halo_id = e.id;
 			    }
 		    }
-		    WriteMessage(s, MessageType::WINDOW_HALO_SLICE, WindowHaloSliceMessage {halo_id, 0, true, {}});
+		    WriteMessage(s, MessageType::WINDOW_HALO_SLICE, WindowHaloSliceMessage {halo_id, 0, true, {}}, sid);
 	    },
 	    "arrived before halo info");
 	run_case(
 	    range_halo_sql,
-	    [](TcpStream &s, const StartQueryMessage &m) {
+	    [](TcpStream &s, const StartQueryMessage &m, uint64_t sid) {
 		    uint32_t halo_id = 0;
 		    for (const auto &e : m.exchanges) {
 			    if (e.window_halo.has_range_halo) {
@@ -2065,8 +2135,8 @@ TEST_CASE("Coordinator rejects unexpected or duplicate range and window messages
 			    }
 		    }
 		    // Send valid empty halo info, then an unexpected slice targeting self.
-		    WriteMessage(s, MessageType::WINDOW_HALO_INFO, WindowHaloInfoMessage {halo_id, {}});
-		    WriteMessage(s, MessageType::WINDOW_HALO_SLICE, WindowHaloSliceMessage {halo_id, 1, true, {}});
+		    WriteMessage(s, MessageType::WINDOW_HALO_INFO, WindowHaloInfoMessage {halo_id, {}}, sid);
+		    WriteMessage(s, MessageType::WINDOW_HALO_SLICE, WindowHaloSliceMessage {halo_id, 1, true, {}}, sid);
 	    },
 	    "unexpected or duplicate window halo slice");
 
@@ -2084,7 +2154,7 @@ TEST_CASE("Coordinator rejects unexpected or duplicate range and window messages
 
 	run_case(
 	    range_halo_sql,
-	    [&](TcpStream &s, const StartQueryMessage &m) {
+	    [&](TcpStream &s, const StartQueryMessage &m, uint64_t sid) {
 		    uint32_t halo_id = 0;
 		    for (const auto &e : m.exchanges) {
 			    if (e.window_halo.has_range_halo) {
@@ -2093,12 +2163,13 @@ TEST_CASE("Coordinator rejects unexpected or duplicate range and window messages
 		    }
 		    WindowHaloInfoData info;
 		    info.head_chunks = {row_chunk_bytes};
-		    WriteMessage(s, MessageType::WINDOW_HALO_INFO, WindowHaloInfoMessage {halo_id, std::move(info), false});
+		    WriteMessage(s, MessageType::WINDOW_HALO_INFO, WindowHaloInfoMessage {halo_id, std::move(info), false},
+		                 sid);
 	    },
 	    "must not carry row chunks");
 	run_case(
 	    row_halo_sql,
-	    [&](TcpStream &s, const StartQueryMessage &m) {
+	    [&](TcpStream &s, const StartQueryMessage &m, uint64_t sid) {
 		    uint32_t halo_id = 0;
 		    for (const auto &e : m.exchanges) {
 			    if (e.window_halo.enabled) {
@@ -2109,12 +2180,13 @@ TEST_CASE("Coordinator rejects unexpected or duplicate range and window messages
 		    WindowHaloInfoData info;
 		    info.row_count = 5;
 		    info.tail_chunks = {five_rows_bytes};
-		    WriteMessage(s, MessageType::WINDOW_HALO_INFO, WindowHaloInfoMessage {halo_id, std::move(info), false});
+		    WriteMessage(s, MessageType::WINDOW_HALO_INFO, WindowHaloInfoMessage {halo_id, std::move(info), false},
+		                 sid);
 	    },
 	    "row count exceeds specification");
 	run_case(
 	    row_halo_sql,
-	    [&](TcpStream &s, const StartQueryMessage &m) {
+	    [&](TcpStream &s, const StartQueryMessage &m, uint64_t sid) {
 		    uint32_t halo_id = 0;
 		    for (const auto &e : m.exchanges) {
 			    if (e.window_halo.enabled) {
@@ -2124,25 +2196,27 @@ TEST_CASE("Coordinator rejects unexpected or duplicate range and window messages
 		    for (idx_t batch = 0; batch < 5; batch++) {
 			    WindowHaloInfoData info;
 			    info.tail_chunks.assign(16384, empty_chunk_bytes);
-			    WriteMessage(s, MessageType::WINDOW_HALO_INFO, WindowHaloInfoMessage {halo_id, std::move(info), true});
+			    WriteMessage(s, MessageType::WINDOW_HALO_INFO, WindowHaloInfoMessage {halo_id, std::move(info), true},
+			                 sid);
 		    }
 	    },
 	    "exceeds limit");
 	run_case(
 	    range_halo_sql,
-	    [](TcpStream &s, const StartQueryMessage &m) {
+	    [](TcpStream &s, const StartQueryMessage &m, uint64_t sid) {
 		    uint32_t halo_id = 0;
 		    for (const auto &e : m.exchanges) {
 			    if (e.window_halo.has_range_halo) {
 				    halo_id = e.id;
 			    }
 		    }
-		    WriteMessage(s, MessageType::WINDOW_HALO_SLICE, WindowHaloSliceMessage {halo_id, 0, true, {""}, false});
+		    WriteMessage(s, MessageType::WINDOW_HALO_SLICE, WindowHaloSliceMessage {halo_id, 0, true, {""}, false},
+		                 sid);
 	    },
 	    "MALFORMED_MESSAGE");
-	run_case(
+	run_case_with_peer(
 	    range_halo_sql,
-	    [&](TcpStream &s, const StartQueryMessage &m) {
+	    [&](TcpStream &s, const StartQueryMessage &m, uint64_t sid, uint64_t existing_join_sid) {
 		    uint32_t range_id = 0;
 		    uint32_t halo_id = 0;
 		    for (const auto &e : m.exchanges) {
@@ -2153,15 +2227,14 @@ TEST_CASE("Coordinator rejects unexpected or duplicate range and window messages
 				    halo_id = e.id;
 			    }
 		    }
-		    // Accept Worker 0's peer connection and finish the RANGE exchange so Worker 0 reaches WINDOW_HALO_INFO.
-		    auto peer = fake_worker.Accept();
-		    Frame join_frame;
-		    peer->ReadFrame(Allocator::DefaultAllocator(), join_frame, Link::DEFAULT_TIMEOUT_MS);
+		    // Wait for Worker 0's multiplexed peer stream and finish RANGE so Worker 0 reaches WINDOW_HALO_INFO.
+		    const uint64_t peer_sid = wait_mux_join(s, m.query_id, existing_join_sid);
+		    REQUIRE(peer_sid != 0);
 		    MemoryStream end_payload;
 		    end_payload.Write<uint32_t>(range_id);
-		    peer->WriteFrame(static_cast<uint16_t>(MessageType::EXCHANGE_END), end_payload.GetData(),
-		                     end_payload.GetPosition(), Link::DEFAULT_TIMEOUT_MS);
-		    WriteMessage(s, MessageType::RANGE_SAMPLE, RangeSampleMessage {range_id, 0, {}});
+		    s.WriteFrame(static_cast<uint16_t>(MessageType::EXCHANGE_END), end_payload.GetData(),
+		                 end_payload.GetPosition(), Link::DEFAULT_TIMEOUT_MS, peer_sid);
+		    WriteMessage(s, MessageType::RANGE_SAMPLE, RangeSampleMessage {range_id, 0, {}}, sid);
 
 		    // Advertise minimal first_sort_key so Worker 0 requests a trailing slice from us, then exceed slice cap.
 		    WindowHaloInfoData info;
@@ -2169,10 +2242,18 @@ TEST_CASE("Coordinator rejects unexpected or duplicate range and window messages
 		    info.has_non_null = true;
 		    info.first_sort_key = string(1, '\x00');
 		    info.last_sort_key = string(1, '\xff');
-		    WriteMessage(s, MessageType::WINDOW_HALO_INFO, WindowHaloInfoMessage {halo_id, std::move(info), false});
+		    WriteMessage(s, MessageType::WINDOW_HALO_INFO, WindowHaloInfoMessage {halo_id, std::move(info), false},
+		                 sid);
 		    Frame req_frame;
 		    while (s.ReadFrame(Allocator::DefaultAllocator(), req_frame, Link::DEFAULT_TIMEOUT_MS)) {
-			    if (static_cast<MessageType>(req_frame.type) == MessageType::WINDOW_HALO_REQUEST) {
+			    if (static_cast<MessageType>(req_frame.type) == MessageType::HELLO) {
+				    HelloReply reply;
+				    reply.build_id = LocalBuildId();
+				    WriteMessage(s, MessageType::HELLO_REPLY, reply, req_frame.stream_id);
+				    continue;
+			    }
+			    if (req_frame.stream_id == sid &&
+			        static_cast<MessageType>(req_frame.type) == MessageType::WINDOW_HALO_REQUEST) {
 				    const auto req_msg = DecodeMessage<WindowHaloRequestMessage>(req_frame.payload);
 				    if (!req_msg.requests.empty()) {
 					    const auto &r = req_msg.requests[0];
@@ -2180,7 +2261,8 @@ TEST_CASE("Coordinator rejects unexpected or duplicate range and window messages
 						    vector<string> flood(16384, row_chunk_bytes);
 						    WriteMessage(s, MessageType::WINDOW_HALO_SLICE,
 						                 WindowHaloSliceMessage {halo_id, r.target_producer_idx, r.is_leading,
-						                                         std::move(flood), true});
+						                                         std::move(flood), true},
+						                 sid);
 					    }
 				    }
 				    break;
@@ -2189,9 +2271,16 @@ TEST_CASE("Coordinator rejects unexpected or duplicate range and window messages
 		    // Keep `peer` alive until Coordinator sends STOP_QUERY so Worker 0 doesn't race with WORKER_LOST.
 		    Frame stop_frame;
 		    while (s.ReadFrame(Allocator::DefaultAllocator(), stop_frame, Link::DEFAULT_TIMEOUT_MS)) {
-			    if (static_cast<MessageType>(stop_frame.type) == MessageType::STOP_QUERY) {
+			    if (static_cast<MessageType>(stop_frame.type) == MessageType::HELLO) {
+				    HelloReply reply;
+				    reply.build_id = LocalBuildId();
+				    WriteMessage(s, MessageType::HELLO_REPLY, reply, stop_frame.stream_id);
+				    continue;
+			    }
+			    if (stop_frame.stream_id == sid &&
+			        static_cast<MessageType>(stop_frame.type) == MessageType::STOP_QUERY) {
 				    s.WriteFrame(static_cast<uint16_t>(MessageType::QUERY_STOPPED), nullptr, 0,
-				                 Link::DEFAULT_TIMEOUT_MS);
+				                 Link::DEFAULT_TIMEOUT_MS, sid);
 				    break;
 			    }
 		    }
@@ -2206,7 +2295,8 @@ TEST_CASE("Coordinator rejects unexpected or duplicate range and window messages
 		const string zero_chunk(const_char_ptr_cast(enc_zero[0]->GetData()), enc_zero[0]->GetPosition());
 		{
 			std::lock_guard<std::mutex> guard(handler_lock);
-			on_run = [&, zero_chunk](TcpStream &s, const StartQueryMessage &m) {
+			on_run = [&, zero_chunk](TcpStream &s, const StartQueryMessage &m, uint64_t sid,
+			                         uint64_t existing_join_sid) {
 				uint32_t range_id = 0;
 				uint32_t halo_id = 0;
 				uint32_t gather_id = 0;
@@ -2219,28 +2309,37 @@ TEST_CASE("Coordinator rejects unexpected or duplicate range and window messages
 						gather_id = e.id;
 					}
 				}
-				auto peer = fake_worker.Accept();
-				Frame join_frame;
-				peer->ReadFrame(Allocator::DefaultAllocator(), join_frame, Link::DEFAULT_TIMEOUT_MS);
+				const uint64_t peer_sid = wait_mux_join(s, m.query_id, existing_join_sid);
+				REQUIRE(peer_sid != 0);
 				MemoryStream range_end;
 				range_end.Write<uint32_t>(range_id);
-				peer->WriteFrame(static_cast<uint16_t>(MessageType::EXCHANGE_END), range_end.GetData(),
-				                 range_end.GetPosition(), Link::DEFAULT_TIMEOUT_MS);
-				WriteMessage(s, MessageType::RANGE_SAMPLE, RangeSampleMessage {range_id, 0, {}});
-				WriteMessage(s, MessageType::STAGE_FINISHED, StageFinishedMessage {range_id, {0}, 0});
+				s.WriteFrame(static_cast<uint16_t>(MessageType::EXCHANGE_END), range_end.GetData(),
+				             range_end.GetPosition(), Link::DEFAULT_TIMEOUT_MS, peer_sid);
+				WriteMessage(s, MessageType::RANGE_SAMPLE, RangeSampleMessage {range_id, 0, {}}, sid);
+				WriteMessage(s, MessageType::STAGE_FINISHED, StageFinishedMessage {range_id, {0}, 0}, sid);
 
 				WindowHaloInfoData info;
 				info.row_count = 100;
 				info.has_non_null = true;
 				info.first_sort_key = string(1, '\x00');
 				info.last_sort_key = string(1, '\xff');
-				WriteMessage(s, MessageType::WINDOW_HALO_INFO, WindowHaloInfoMessage {halo_id, std::move(info), false});
+				WriteMessage(s, MessageType::WINDOW_HALO_INFO, WindowHaloInfoMessage {halo_id, std::move(info), false},
+				             sid);
 
 				bool sent_slices = false;
 				bool got_halo_data = false;
 				Frame frame;
 				while (s.ReadFrame(Allocator::DefaultAllocator(), frame, Link::DEFAULT_TIMEOUT_MS)) {
 					const auto msg_type = static_cast<MessageType>(frame.type);
+					if (msg_type == MessageType::HELLO) {
+						HelloReply reply;
+						reply.build_id = LocalBuildId();
+						WriteMessage(s, MessageType::HELLO_REPLY, reply, frame.stream_id);
+						continue;
+					}
+					if (frame.stream_id != sid) {
+						continue;
+					}
 					if (msg_type == MessageType::WINDOW_HALO_REQUEST && !sent_slices) {
 						const auto req_msg = DecodeMessage<WindowHaloRequestMessage>(frame.payload);
 						for (const auto &r : req_msg.requests) {
@@ -2248,26 +2347,28 @@ TEST_CASE("Coordinator rejects unexpected or duplicate range and window messages
 							vector<string> second_batch(9000, zero_chunk);
 							WriteMessage(s, MessageType::WINDOW_HALO_SLICE,
 							             WindowHaloSliceMessage {halo_id, r.target_producer_idx, r.is_leading,
-							                                     std::move(first_batch), /*has_more=*/true});
+							                                     std::move(first_batch), /*has_more=*/true},
+							             sid);
 							WriteMessage(s, MessageType::WINDOW_HALO_SLICE,
 							             WindowHaloSliceMessage {halo_id, r.target_producer_idx, r.is_leading,
-							                                     std::move(second_batch), /*has_more=*/false});
+							                                     std::move(second_batch), /*has_more=*/false},
+							             sid);
 						}
 						sent_slices = true;
 					} else if (msg_type == MessageType::WINDOW_HALO_DATA && !got_halo_data) {
 						const auto data_msg = DecodeMessage<WindowHaloDataMessage>(frame.payload);
 						if (!data_msg.has_more) {
 							got_halo_data = true;
-							WriteMessage(s, MessageType::STAGE_FINISHED, StageFinishedMessage {halo_id, {0}, 0});
+							WriteMessage(s, MessageType::STAGE_FINISHED, StageFinishedMessage {halo_id, {0}, 0}, sid);
 							MemoryStream gather_end;
 							gather_end.Write<uint32_t>(gather_id);
 							s.WriteFrame(static_cast<uint16_t>(MessageType::EXCHANGE_END), gather_end.GetData(),
-							             gather_end.GetPosition(), Link::DEFAULT_TIMEOUT_MS);
-							WriteMessage(s, MessageType::STAGE_FINISHED, StageFinishedMessage {gather_id, {0}, 0});
+							             gather_end.GetPosition(), Link::DEFAULT_TIMEOUT_MS, sid);
+							WriteMessage(s, MessageType::STAGE_FINISHED, StageFinishedMessage {gather_id, {0}, 0}, sid);
 						}
 					} else if (msg_type == MessageType::STOP_QUERY) {
 						s.WriteFrame(static_cast<uint16_t>(MessageType::QUERY_STOPPED), nullptr, 0,
-						             Link::DEFAULT_TIMEOUT_MS);
+						             Link::DEFAULT_TIMEOUT_MS, sid);
 						break;
 					}
 				}
@@ -2308,12 +2409,11 @@ TEST_CASE("Coordinator rejects unexpected or duplicate range and window messages
 		TcpListener mem_fake_worker(Endpoint::Parse("127.0.0.1:0"), TransportSettings());
 		const string mem_fake_ep = mem_fake_worker.BoundEndpoint().ToString();
 		std::mutex mem_handler_lock;
-		std::function<void(TcpStream &, const StartQueryMessage &)> mem_on_run;
+		std::function<void(TcpStream &, const StartQueryMessage &, uint64_t, uint64_t)> mem_on_run;
 		std::atomic<bool> mem_stop {false};
 		string lower_mem_error;
 
 		auto mem_fut = std::async(std::launch::async, [&]() {
-			vector<unique_ptr<TcpStream>> kept_joins;
 			while (!mem_stop) {
 				unique_ptr<TcpStream> stream;
 				try {
@@ -2325,48 +2425,82 @@ TEST_CASE("Coordinator rejects unexpected or duplicate range and window messages
 					break;
 				}
 				Frame first;
-				try {
-					if (!stream->ReadFrame(Allocator::DefaultAllocator(), first, Link::DEFAULT_TIMEOUT_MS)) {
-						continue;
-					}
-				} catch (const std::exception &) {
-					continue;
-				}
-				const auto type = static_cast<MessageType>(first.type);
-				if (type == MessageType::HELLO) {
-					HelloReply reply;
-					reply.build_id = LocalBuildId();
-					WriteMessage(*stream, MessageType::HELLO_REPLY, reply);
-				} else if (type == MessageType::JOIN_QUERY) {
-					kept_joins.push_back(std::move(stream));
-				} else if (type == MessageType::START_QUERY) {
-					auto start = DecodeMessage<StartQueryMessage>(first.payload);
-					stream->WriteFrame(static_cast<uint16_t>(MessageType::QUERY_READY), nullptr, 0,
-					                   Link::DEFAULT_TIMEOUT_MS);
-					Frame run_frame;
-					if (!stream->ReadFrame(Allocator::DefaultAllocator(), run_frame, Link::DEFAULT_TIMEOUT_MS)) {
-						continue;
-					}
-					std::function<void(TcpStream &, const StartQueryMessage &)> fn;
-					{
-						std::lock_guard<std::mutex> guard(mem_handler_lock);
-						fn = mem_on_run;
-					}
+				while (!mem_stop) {
 					try {
-						if (fn) {
-							fn(*stream, start);
+						if (!stream->ReadFrame(Allocator::DefaultAllocator(), first, Link::DEFAULT_TIMEOUT_MS)) {
+							break;
 						}
-						Frame drain;
-						while (stream->ReadFrame(Allocator::DefaultAllocator(), drain, Link::DEFAULT_TIMEOUT_MS)) {
-							if (static_cast<MessageType>(drain.type) == MessageType::STOP_QUERY) {
-								stream->WriteFrame(static_cast<uint16_t>(MessageType::QUERY_STOPPED), nullptr, 0,
-								                   Link::DEFAULT_TIMEOUT_MS);
+					} catch (const std::exception &) {
+						break;
+					}
+					const auto type = static_cast<MessageType>(first.type);
+					const uint64_t sid = first.stream_id;
+					if (type == MessageType::HELLO) {
+						HelloReply reply;
+						reply.build_id = LocalBuildId();
+						WriteMessage(*stream, MessageType::HELLO_REPLY, reply, sid);
+					} else if (type == MessageType::START_QUERY) {
+						auto start = DecodeMessage<StartQueryMessage>(first.payload);
+						stream->WriteFrame(static_cast<uint16_t>(MessageType::QUERY_READY), nullptr, 0,
+						                   Link::DEFAULT_TIMEOUT_MS, sid);
+						Frame run_frame;
+						bool got_run = false;
+						uint64_t join_sid = 0;
+						while (stream->ReadFrame(Allocator::DefaultAllocator(), run_frame, Link::DEFAULT_TIMEOUT_MS)) {
+							const auto rtype = static_cast<MessageType>(run_frame.type);
+							if (rtype == MessageType::HELLO) {
+								HelloReply reply;
+								reply.build_id = LocalBuildId();
+								WriteMessage(*stream, MessageType::HELLO_REPLY, reply, run_frame.stream_id);
+								continue;
+							}
+							if (rtype == MessageType::JOIN_QUERY) {
+								const auto join = DecodeMessage<JoinQueryMessage>(run_frame.payload);
+								if (join.query_id == start.query_id) {
+									join_sid = run_frame.stream_id;
+								}
+								continue;
+							}
+							if (run_frame.stream_id == sid && rtype == MessageType::RUN_QUERY) {
+								got_run = true;
 								break;
 							}
 						}
-					} catch (const std::exception &) {
+						if (!got_run) {
+							break;
+						}
+						std::function<void(TcpStream &, const StartQueryMessage &, uint64_t, uint64_t)> fn;
+						{
+							std::lock_guard<std::mutex> guard(mem_handler_lock);
+							fn = mem_on_run;
+						}
+						try {
+							if (fn) {
+								fn(*stream, start, sid, join_sid);
+							}
+							Frame drain;
+							while (stream->ReadFrame(Allocator::DefaultAllocator(), drain, Link::DEFAULT_TIMEOUT_MS)) {
+								const auto dtype = static_cast<MessageType>(drain.type);
+								if (dtype == MessageType::HELLO) {
+									HelloReply reply;
+									reply.build_id = LocalBuildId();
+									WriteMessage(*stream, MessageType::HELLO_REPLY, reply, drain.stream_id);
+									continue;
+								}
+								if (drain.stream_id == sid && dtype == MessageType::STOP_QUERY) {
+									stream->WriteFrame(static_cast<uint16_t>(MessageType::QUERY_STOPPED), nullptr, 0,
+									                   Link::DEFAULT_TIMEOUT_MS, sid);
+									break;
+								}
+							}
+						} catch (const std::exception &) {
+						}
+						break;
+					} else if (type == MessageType::HEARTBEAT) {
+						continue;
+					} else {
+						break;
 					}
-					kept_joins.clear();
 				}
 			}
 		});
@@ -2396,7 +2530,7 @@ TEST_CASE("Coordinator rejects unexpected or duplicate range and window messages
 		    "FOLLOWING) AS r FROM mv))";
 		{
 			std::lock_guard<std::mutex> guard(mem_handler_lock);
-			mem_on_run = [&](TcpStream &s, const StartQueryMessage &m) {
+			mem_on_run = [&](TcpStream &s, const StartQueryMessage &m, uint64_t sid, uint64_t existing_join_sid) {
 				uint32_t row_halo_id = 0;
 				uint32_t range_halo_id = 0;
 				vector<uint32_t> range_ids;
@@ -2414,22 +2548,21 @@ TEST_CASE("Coordinator rejects unexpected or duplicate range and window messages
 						range_halo_id = e.id;
 					}
 				}
-				auto peer = mem_fake_worker.Accept();
-				Frame join_frame;
-				peer->ReadFrame(Allocator::DefaultAllocator(), join_frame, Link::DEFAULT_TIMEOUT_MS);
+				const uint64_t peer_sid = wait_mux_join(s, m.query_id, existing_join_sid);
+				REQUIRE(peer_sid != 0);
 				for (const auto rid : range_ids) {
 					MemoryStream end_payload;
 					end_payload.Write<uint32_t>(rid);
-					peer->WriteFrame(static_cast<uint16_t>(MessageType::EXCHANGE_END), end_payload.GetData(),
-					                 end_payload.GetPosition(), Link::DEFAULT_TIMEOUT_MS);
-					WriteMessage(s, MessageType::RANGE_SAMPLE, RangeSampleMessage {rid, 0, {}});
+					s.WriteFrame(static_cast<uint16_t>(MessageType::EXCHANGE_END), end_payload.GetData(),
+					             end_payload.GetPosition(), Link::DEFAULT_TIMEOUT_MS, peer_sid);
+					WriteMessage(s, MessageType::RANGE_SAMPLE, RangeSampleMessage {rid, 0, {}}, sid);
 				}
 				// Stream 10 frames (~25 MiB, 5000 rows <= 6000) spanning multiple spillable ColumnDataSegments.
 				for (idx_t f = 0; f < 10; f++) {
 					WindowHaloInfoData frame;
 					frame.tail_chunks = {row_wide_chunk};
 					WriteMessage(s, MessageType::WINDOW_HALO_INFO,
-					             WindowHaloInfoMessage {row_halo_id, std::move(frame), /*has_more=*/true});
+					             WindowHaloInfoMessage {row_halo_id, std::move(frame), /*has_more=*/true}, sid);
 				}
 				// Trigger Coordinator reply on range halo (FIFO barrier proving all 10 frames were processed).
 				WindowHaloInfoData range_info;
@@ -2438,10 +2571,17 @@ TEST_CASE("Coordinator rejects unexpected or duplicate range and window messages
 				range_info.first_sort_key = string(1, '\x00');
 				range_info.last_sort_key = string(1, '\xff');
 				WriteMessage(s, MessageType::WINDOW_HALO_INFO,
-				             WindowHaloInfoMessage {range_halo_id, std::move(range_info), /*has_more=*/false});
+				             WindowHaloInfoMessage {range_halo_id, std::move(range_info), /*has_more=*/false}, sid);
 				Frame reply;
 				while (s.ReadFrame(Allocator::DefaultAllocator(), reply, Link::DEFAULT_TIMEOUT_MS)) {
-					if (static_cast<MessageType>(reply.type) == MessageType::WINDOW_HALO_REQUEST) {
+					if (static_cast<MessageType>(reply.type) == MessageType::HELLO) {
+						HelloReply hreply;
+						hreply.build_id = LocalBuildId();
+						WriteMessage(s, MessageType::HELLO_REPLY, hreply, reply.stream_id);
+						continue;
+					}
+					if (reply.stream_id == sid &&
+					    static_cast<MessageType>(reply.type) == MessageType::WINDOW_HALO_REQUEST) {
 						break;
 					}
 				}
@@ -2456,12 +2596,19 @@ TEST_CASE("Coordinator rejects unexpected or duplicate range and window messages
 				final_frame.row_count = 5500;
 				final_frame.tail_chunks = {row_wide_chunk};
 				WriteMessage(s, MessageType::WINDOW_HALO_INFO,
-				             WindowHaloInfoMessage {row_halo_id, std::move(final_frame), /*has_more=*/false});
+				             WindowHaloInfoMessage {row_halo_id, std::move(final_frame), /*has_more=*/false}, sid);
 				Frame stop_frame;
 				while (s.ReadFrame(Allocator::DefaultAllocator(), stop_frame, Link::DEFAULT_TIMEOUT_MS)) {
-					if (static_cast<MessageType>(stop_frame.type) == MessageType::STOP_QUERY) {
+					if (static_cast<MessageType>(stop_frame.type) == MessageType::HELLO) {
+						HelloReply hreply;
+						hreply.build_id = LocalBuildId();
+						WriteMessage(s, MessageType::HELLO_REPLY, hreply, stop_frame.stream_id);
+						continue;
+					}
+					if (stop_frame.stream_id == sid &&
+					    static_cast<MessageType>(stop_frame.type) == MessageType::STOP_QUERY) {
 						s.WriteFrame(static_cast<uint16_t>(MessageType::QUERY_STOPPED), nullptr, 0,
-						             Link::DEFAULT_TIMEOUT_MS);
+						             Link::DEFAULT_TIMEOUT_MS, sid);
 						break;
 					}
 				}

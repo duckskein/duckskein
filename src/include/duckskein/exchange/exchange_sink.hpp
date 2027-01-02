@@ -1,7 +1,8 @@
 #pragma once
 
+#include "duckdb/common/enums/result_ordering.hpp"
 #include "duckdb/common/unordered_set.hpp"
-#include "duckdb/execution/operator/helper/physical_result_collector.hpp"
+#include "duckdb/execution/operator/helper/physical_result_sink.hpp"
 #include "duckdb/parallel/interrupt.hpp"
 #include "duckskein/exchange/exchange.hpp"
 #include "duckskein/exchange/exchange_output.hpp"
@@ -52,12 +53,36 @@ struct AdaptiveSinkConfig {
 	std::function<void(const AdaptiveProbeStatsMessage &)> send_probe_stats;
 };
 
-// Stands at the end of a stage, where DuckDB would collect the result, and sends the rows through an exchange. All
-// threads of the stage send at once, so the order of the rows is lost.
-class ExchangeSink : public PhysicalResultCollector {
+// Coordinates error-wakeup registration between a stage's root sink GlobalSinkState and StageRunner so that if
+// Pipeline::PreventSinkBlocking() drains blocked_tasks early during normal execution (e.g. LIMIT or empty hash-join
+// probe), StageRunner re-arms `on_done` before parking and never misses a subsequent pipeline error.
+class StageWakeHandle {
+public:
+	explicit StageWakeHandle(InterruptState on_done = InterruptState()) : on_done(std::move(on_done)) {
+	}
+
+	const InterruptState &CallbackState() const {
+		return on_done;
+	}
+	void Attach(ClientContext &context, GlobalSinkState &state);
+	void Detach();
+	void Rearm(ClientContext &context);
+
+private:
+	std::mutex lock;
+	optional_ptr<GlobalSinkState> gstate;
+	bool detached = false;
+	InterruptState on_done;
+};
+
+// Stands at the end of an unordered stage and streams rows directly through an ExchangeOutput on DuckDB's native
+// TaskScheduler. Inherits PhysicalResultSink (BuildsOwnResult() == false) so SubmitInternalStatement schedules all
+// pipelines asynchronously without blocking a caller thread, and wakes `on_done` when pipelines finish or fail.
+class ExchangeSink : public PhysicalResultSink {
 public:
 	ExchangeSink(PreparedStatementData &statement, const Exchange &exchange, shared_ptr<ExchangeOutput> output,
-	             AdaptiveSinkConfig adaptive = {});
+	             AdaptiveSinkConfig adaptive = {}, shared_ptr<StageWakeHandle> wake_handle = nullptr,
+	             std::function<void()> on_stage_finished = nullptr);
 
 	string GetName() const override {
 		return "DUCKSKEIN_EXCHANGE_SINK";
@@ -69,7 +94,9 @@ public:
 	SinkCombineResultType Combine(ExecutionContext &context, OperatorSinkCombineInput &input) const override;
 	SinkFinalizeType Finalize(Pipeline &pipeline, Event &event, ClientContext &context,
 	                          OperatorSinkFinalizeInput &input) const override;
-	// The rows are not here any more, so the result is empty.
+	SinkNextBatchType NextBatch(ExecutionContext &context, OperatorSinkNextBatchInput &input) const override;
+	SinkNextBatchType UpdateMinBatchIndex(ExecutionContext &context, OperatorSinkNextBatchInput &input) const override;
+	// The rows are streamed through the exchange, so the local QueryResult carries an empty collection.
 	unique_ptr<QueryResult> GetResult(GlobalSinkState &state) const override;
 
 	bool ParallelSink() const override {
@@ -92,6 +119,58 @@ private:
 	vector<bool> widened;
 	const shared_ptr<ExchangeOutput> output;
 	const AdaptiveSinkConfig adaptive;
+	const shared_ptr<StageWakeHandle> wake_handle;
+	const std::function<void()> on_stage_finished;
+};
+
+// Native order-preserving exchange sink running directly on DuckDB's TaskScheduler pipelines.
+// Supports both BATCH_INDEX_ORDERED (parallel batch-indexed streaming) and SOURCE_ORDERED (single-threaded ordered
+// streaming), honoring ExchangeOutput credit via BLOCKED / InterruptState::Callback and waking `on_done` on completion
+// or error.
+class OrderedExchangeSink : public PhysicalResultSink {
+public:
+	OrderedExchangeSink(PreparedStatementData &statement, ResultOrdering ordering, shared_ptr<ExchangeOutput> output,
+	                    shared_ptr<StageWakeHandle> wake_handle = nullptr,
+	                    std::function<void()> on_stage_finished = nullptr);
+
+	string GetName() const override {
+		return "DUCKSKEIN_ORDERED_EXCHANGE_SINK";
+	}
+
+	unique_ptr<GlobalSinkState> GetGlobalSinkState(ClientContext &context) const override;
+	unique_ptr<LocalSinkState> GetLocalSinkState(ExecutionContext &context) const override;
+	SinkResultType Sink(ExecutionContext &context, DataChunk &chunk, OperatorSinkInput &input) const override;
+	SinkCombineResultType Combine(ExecutionContext &context, OperatorSinkCombineInput &input) const override;
+	SinkFinalizeType Finalize(Pipeline &pipeline, Event &event, ClientContext &context,
+	                          OperatorSinkFinalizeInput &input) const override;
+	SinkNextBatchType NextBatch(ExecutionContext &context, OperatorSinkNextBatchInput &input) const override;
+	SinkNextBatchType UpdateMinBatchIndex(ExecutionContext &context, OperatorSinkNextBatchInput &input) const override;
+	unique_ptr<QueryResult> GetResult(GlobalSinkState &state) const override;
+
+private:
+	const shared_ptr<ExchangeOutput> output;
+	const shared_ptr<StageWakeHandle> wake_handle;
+	const std::function<void()> on_stage_finished;
+};
+
+// Wraps PhysicalResultSink for MATERIALIZED and RANGE stages so SubmitInternalStatement executes completely on
+// DuckDB's TaskScheduler and wakes `on_done` immediately upon pipeline completion or error.
+class StageCollectSink : public PhysicalResultSink {
+public:
+	StageCollectSink(PreparedStatementData &statement, ResultOrdering ordering,
+	                 shared_ptr<StageWakeHandle> wake_handle);
+
+	unique_ptr<GlobalSinkState> GetGlobalSinkState(ClientContext &context) const override;
+	SinkResultType Sink(ExecutionContext &context, DataChunk &chunk, OperatorSinkInput &input) const override;
+	SinkCombineResultType Combine(ExecutionContext &context, OperatorSinkCombineInput &input) const override;
+	SinkFinalizeType Finalize(Pipeline &pipeline, Event &event, ClientContext &context,
+	                          OperatorSinkFinalizeInput &input) const override;
+	SinkNextBatchType NextBatch(ExecutionContext &context, OperatorSinkNextBatchInput &input) const override;
+	SinkNextBatchType UpdateMinBatchIndex(ExecutionContext &context, OperatorSinkNextBatchInput &input) const override;
+	unique_ptr<QueryResult> GetResult(GlobalSinkState &state) const override;
+
+private:
+	const shared_ptr<StageWakeHandle> wake_handle;
 };
 
 } // namespace duckskein

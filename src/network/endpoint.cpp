@@ -17,8 +17,20 @@ Endpoint Endpoint::Parse(const string &text) {
 		                        "' is not the address of a Worker, such as 192.0.2.1:7400 or [2001:db8::1]:7400");
 	};
 	Endpoint result;
+	if (text.find('\0') != string::npos) {
+		fail();
+	}
 	const auto colon = text.rfind(':');
-	if (colon == string::npos || !TryCast::Operation(string_t(text.substr(colon + 1)), result.port)) {
+	if (colon == string::npos || colon + 1 >= text.size()) {
+		fail();
+	}
+	const auto port_str = text.substr(colon + 1);
+	for (const char ch : port_str) {
+		if (ch < '0' || ch > '9') {
+			fail();
+		}
+	}
+	if (!TryCast::Operation(string_t(port_str), result.port)) {
 		fail();
 	}
 	auto host = text.substr(0, colon);

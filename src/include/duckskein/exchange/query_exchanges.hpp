@@ -23,7 +23,8 @@ public:
 	// Each consumer of an exchange accepts `credit_bytes` under way, divided among the producers.
 	QueryExchanges(DatabaseInstance &db, idx_t position, idx_t participant_count, const vector<Exchange> &exchanges,
 	               idx_t credit_bytes, string spool_directory, optional_ptr<FileSystem> spool_fs = nullptr,
-	               bool exchange_compression = true, close_sender_t send_close = nullptr);
+	               bool exchange_compression = true, close_sender_t send_close = nullptr,
+	               shared_ptr<MetricsRegistry> metrics = nullptr);
 
 	QueryExchanges(const QueryExchanges &) = delete;
 	QueryExchanges &operator=(const QueryExchanges &) = delete;
@@ -68,6 +69,7 @@ private:
 
 	DatabaseInstance &db;
 	FileSystem &spool_fs;
+	const shared_ptr<MetricsRegistry> metrics;
 	const idx_t position;
 	const string spool_directory;
 	const bool exchange_compression;

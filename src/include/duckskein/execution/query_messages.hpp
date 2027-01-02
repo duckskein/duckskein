@@ -279,10 +279,10 @@ shared_ptr<const MemoryStream> EncodeMessage(const T &message, Allocator &alloca
 
 // Writes a message to a connection that has no link.
 template <class T>
-void WriteMessage(TcpStream &stream, MessageType type, const T &message) {
+void WriteMessage(TcpStream &stream, MessageType type, const T &message, uint64_t stream_id = 0) {
 	const auto payload = EncodeMessage(message);
-	stream.WriteFrame(static_cast<uint16_t>(type), payload->GetData(), payload->GetPosition(),
-	                  Link::DEFAULT_TIMEOUT_MS);
+	stream.WriteFrame(static_cast<uint16_t>(type), payload->GetData(), payload->GetPosition(), Link::DEFAULT_TIMEOUT_MS,
+	                  stream_id);
 }
 
 // A message with large parts needs the database, which accounts for their memory.

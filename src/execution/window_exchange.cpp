@@ -38,8 +38,22 @@ namespace {
 constexpr idx_t MAX_HALO_ROWS = 100000;
 constexpr idx_t MAX_HALO_CHUNK_SPLIT_BYTES = 16ULL * 1024ULL * 1024ULL;
 constexpr idx_t MAX_HALO_EXPRS = 256;
+constexpr idx_t MAX_HALO_EXPR_BYTES = 64ULL * 1024ULL;
+constexpr idx_t MAX_HALO_SORT_KEY_BYTES = 1024;
 constexpr idx_t MAX_PATCH_OPS = 1024;
 constexpr idx_t MAX_I64_IDX = static_cast<idx_t>(NumericLimits<int64_t>::Maximum());
+
+void ValidateHaloSortKey(bool present, const string &key, const char *label) {
+	if (!present) {
+		if (!key.empty()) {
+			throw SerializationException("unexpected %s sort key when absent", label);
+		}
+		return;
+	}
+	if (key.size() > MAX_HALO_SORT_KEY_BYTES) {
+		throw SerializationException("window halo %s sort key exceeds limit", label);
+	}
+}
 
 void ValidateNonNullInt64(const Vector &vec, idx_t count) {
 	const auto vals = vec.Values<int64_t>();
@@ -1319,6 +1333,20 @@ WindowHaloSpec WindowHaloSpec::Deserialize(Deserializer &deserializer) {
 		deserializer.ReadProperty(109, "range_order_expr", result.range_order_expr);
 		deserializer.ReadProperty(110, "range_leading_exprs", result.range_leading_exprs);
 		deserializer.ReadProperty(111, "range_trailing_exprs", result.range_trailing_exprs);
+		if (result.range_order_expr.size() > MAX_HALO_EXPR_BYTES ||
+		    result.range_leading_exprs.size() > MAX_HALO_EXPRS || result.range_trailing_exprs.size() > MAX_HALO_EXPRS) {
+			throw SerializationException("window halo range specification exceeds limits");
+		}
+		for (const auto &expr : result.range_leading_exprs) {
+			if (expr.size() > MAX_HALO_EXPR_BYTES) {
+				throw SerializationException("window halo leading bound expression exceeds limit");
+			}
+		}
+		for (const auto &expr : result.range_trailing_exprs) {
+			if (expr.size() > MAX_HALO_EXPR_BYTES) {
+				throw SerializationException("window halo trailing bound expression exceeds limit");
+			}
+		}
 	}
 	deserializer.ReadProperty(112, "global_first_needs_trailing", result.global_first_needs_trailing);
 	return result;
@@ -1372,6 +1400,13 @@ WindowHaloInfoData WindowHaloInfoData::Deserialize(Deserializer &deserializer) {
 	deserializer.ReadProperty(108, "has_need_trailing", result.has_need_trailing);
 	deserializer.ReadProperty(109, "need_trailing_sort_key", result.need_trailing_sort_key);
 	ValidateHaloFrameChunks(result.head_chunks, result.tail_chunks, "info");
+	if (!result.has_non_null && (result.has_need_leading || result.has_need_trailing)) {
+		throw SerializationException("window halo info cannot request range halo without non-NULL keys");
+	}
+	ValidateHaloSortKey(result.has_non_null, result.first_sort_key, "first");
+	ValidateHaloSortKey(result.has_non_null, result.last_sort_key, "last");
+	ValidateHaloSortKey(result.has_need_leading, result.need_leading_sort_key, "leading");
+	ValidateHaloSortKey(result.has_need_trailing, result.need_trailing_sort_key, "trailing");
 	return result;
 }
 
@@ -1392,6 +1427,8 @@ WindowHaloRangeSliceRequest WindowHaloRangeSliceRequest::Deserialize(Deserialize
 	deserializer.ReadProperty(103, "min_sort_key", result.min_sort_key);
 	deserializer.ReadProperty(104, "has_max_key", result.has_max_key);
 	deserializer.ReadProperty(105, "max_sort_key", result.max_sort_key);
+	ValidateHaloSortKey(result.has_min_key, result.min_sort_key, "min");
+	ValidateHaloSortKey(result.has_max_key, result.max_sort_key, "max");
 	return result;
 }
 

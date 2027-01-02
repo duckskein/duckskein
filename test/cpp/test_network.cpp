@@ -333,11 +333,13 @@ TEST_CASE("Connections report what is wrong", "[network]") {
 	const auto read = [&](TcpStream &stream, uint32_t timeout_ms = TIMEOUT_MS) {
 		return stream.ReadFrame(Allocator::DefaultAllocator(), frame, timeout_ms);
 	};
-	// A valid message with the payload "abc", to change
+	// A valid v5 28-byte header message with the payload "abc", to change
 	const string payload = "abc";
-	string valid("DKSK\x04\0\x07\0\x03\0\0\0", 12);
+	string valid("DKSK\x05\0\x07\0\x03\0\0\0", 12);
 	const uint64_t checksum = Checksum(const_data_ptr_cast(payload.data()), payload.size());
-	valid += string(const_char_ptr_cast(&checksum), sizeof(checksum)) + payload;
+	const uint64_t stream_id = 42;
+	valid += string(const_char_ptr_cast(&checksum), sizeof(checksum)) +
+	         string(const_char_ptr_cast(&stream_id), sizeof(stream_id)) + payload;
 
 	SECTION("the bytes of a message") {
 		RawClient client(listener.BoundEndpoint());
@@ -345,13 +347,14 @@ TEST_CASE("Connections report what is wrong", "[network]") {
 		client.Send(valid);
 		REQUIRE(read(*server));
 		REQUIRE(frame.type == 7);
+		REQUIRE(frame.stream_id == 42);
 		REQUIRE(Text(frame.payload) == payload);
 		client.Finish();
 		REQUIRE_FALSE(read(*server));
 	}
 	SECTION("damaged messages") {
 		// one byte of each: the magic number, the version, the size, the checksum, the payload
-		for (const idx_t position : {0, 4, 11, 12, 20}) {
+		for (const idx_t position : {0, 4, 11, 12, 28}) {
 			auto damaged = valid;
 			damaged[position] = static_cast<char>(damaged[position] ^ 0x41);
 			RawClient client(listener.BoundEndpoint());
@@ -363,7 +366,7 @@ TEST_CASE("Connections report what is wrong", "[network]") {
 		}
 	}
 	SECTION("incomplete messages") {
-		for (const idx_t size : {1, 19, 20, 22}) {
+		for (const idx_t size : {1, 27, 28, 30}) {
 			RawClient client(listener.BoundEndpoint());
 			const auto server = listener.Accept();
 			client.Send(valid.substr(0, size));
