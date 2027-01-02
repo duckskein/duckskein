@@ -623,7 +623,8 @@ std::chrono::steady_clock::time_point MuxConnection::NextDeadline() const {
 	}
 	std::lock_guard<std::mutex> guard(lock);
 	if (is_server && !has_received_first_frame) {
-		return created_at + std::chrono::milliseconds(handshake_timeout_ms);
+		const auto first_base = have_header ? MaxValue(created_at, last_recv_at) : created_at;
+		return first_base + std::chrono::milliseconds(handshake_timeout_ms);
 	}
 	if (streams.empty()) {
 		if (!one_shot_outbox.empty() || has_active_write) {
@@ -636,9 +637,10 @@ std::chrono::steady_clock::time_point MuxConnection::NextDeadline() const {
 	uint32_t min_timeout = DEFAULT_ACTIVE_TIMEOUT_MS;
 	auto earliest = std::chrono::steady_clock::time_point::max();
 	auto earliest_open = std::chrono::steady_clock::time_point::max();
+	const auto progress_at = has_active_write ? MaxValue(last_recv_at, last_write_at) : last_recv_at;
 	for (const auto &kv : streams) {
 		min_timeout = MinValue<uint32_t>(min_timeout, kv.second->timeout_ms);
-		const auto stream_recv_base = MaxValue(last_recv_at, kv.second->opened_at);
+		const auto stream_recv_base = MaxValue(progress_at, kv.second->opened_at);
 		earliest = MinValue(earliest, stream_recv_base + std::chrono::milliseconds(kv.second->timeout_ms));
 		earliest_open = MinValue(earliest_open, kv.second->opened_at);
 		std::lock_guard<std::mutex> sguard(kv.second->lock);
@@ -1323,12 +1325,13 @@ bool MuxConnection::OnTimer(std::chrono::steady_clock::time_point now) {
 		}
 		first_missing = is_server && !has_received_first_frame;
 		active_stream_count = streams.size();
+		const auto progress_at = has_active_write ? MaxValue(last_recv_at, last_write_at) : last_recv_at;
 		for (const auto &kv : streams) {
 			min_timeout = MinValue<uint32_t>(min_timeout, kv.second->timeout_ms);
 			earliest_open = MinValue(earliest_open, kv.second->opened_at);
-			// Measure each stream's progress from Max(last_recv_at, opened_at) so a stream opened after an idle period
-			// never inherits stale silence from before it existed.
-			const auto stream_recv_base = MaxValue(last_recv_at, kv.second->opened_at);
+			// Measure each stream's progress from Max(progress_at, opened_at) so active streaming writes and newly
+			// opened streams never inherit stale silence while stalled connections still time out cleanly.
+			const auto stream_recv_base = MaxValue(progress_at, kv.second->opened_at);
 			if (now - stream_recv_base >= std::chrono::milliseconds(kv.second->timeout_ms)) {
 				expired_recv_streams.emplace_back(kv.first, kv.second->timeout_ms);
 			}
@@ -1343,7 +1346,8 @@ bool MuxConnection::OnTimer(std::chrono::steady_clock::time_point now) {
 		DeliverStreamError(sid, ErrorData(ConnectionException("the peer ended the session unexpectedly")));
 	}
 	if (first_missing) {
-		if (now >= created_at + std::chrono::milliseconds(handshake_timeout_ms)) {
+		const auto first_base = have_header ? MaxValue(created_at, last_recv_at) : created_at;
+		if (now >= first_base + std::chrono::milliseconds(handshake_timeout_ms)) {
 			return false;
 		}
 		return true;

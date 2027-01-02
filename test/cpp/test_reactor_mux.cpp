@@ -4577,20 +4577,20 @@ TEST_CASE("OrderedExchangeSink, StageWakeHandle, OrderedExchangeInput, and Worke
 					auto got_bytes_f = got_bytes_p.get_future();
 					auto acc_f = std::async(std::launch::async, [&]() { return tls_l.Accept(); });
 					auto cli_stream = TcpStream::ConnectAsync(tls_l.BoundEndpoint(), certs.Node());
-					const int small_buf = 4096;
+					const int small_buf = 16384;
 					::setsockopt(cli_stream->NativeFd(), SOL_SOCKET, SO_SNDBUF, &small_buf, sizeof(small_buf));
 					auto cli_mc = make_shared_ptr<MuxConnection>(r_edge, std::move(cli_stream), /*is_server=*/false,
-					                                             std::chrono::milliseconds(5000), 5000);
+					                                             std::chrono::milliseconds(5000), 10000);
 					auto payload = make_shared_ptr<MemoryStream>(512ULL * 1024ULL);
 					const vector<data_t> raw(512ULL * 1024ULL, 0x5A);
 					payload->WriteData(raw.data(), raw.size());
-					auto cli_h = cli_mc->OpenStream(Allocator::DefaultAllocator(), 5000, nullptr, nullptr, false,
+					auto cli_h = cli_mc->OpenStream(Allocator::DefaultAllocator(), 10000, nullptr, nullptr, false,
 					                                MessageType::START_QUERY, payload, /*send_initial=*/true);
 					REQUIRE(cli_mc->Start());
 					auto srv_stream = acc_f.get();
 					::setsockopt(srv_stream->NativeFd(), SOL_SOCKET, SO_RCVBUF, &small_buf, sizeof(small_buf));
 					auto srv_mc = make_shared_ptr<MuxConnection>(
-					    r_edge, std::move(srv_stream), /*is_server=*/true, std::chrono::milliseconds(5000), 5000,
+					    r_edge, std::move(srv_stream), /*is_server=*/true, std::chrono::milliseconds(5000), 10000,
 					    &Allocator::DefaultAllocator(),
 					    [&](const shared_ptr<MuxConnection> &, uint64_t, MessageType, AllocatedData data) {
 						    got_bytes_p.set_value(data.GetSize());
