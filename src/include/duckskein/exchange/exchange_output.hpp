@@ -40,8 +40,38 @@ public:
 		return consumers.size();
 	}
 
+	// RAII reservation of in-flight credit held across a single paced send step to prevent multi-thread CanSend TOCTOU
+	// bursts from exceeding the receiver's credit window.
+	class SendPermit {
+	public:
+		SendPermit() = default;
+		~SendPermit();
+		SendPermit(SendPermit &&other) noexcept;
+		SendPermit &operator=(SendPermit &&other) noexcept;
+		SendPermit(const SendPermit &) = delete;
+		SendPermit &operator=(const SendPermit &) = delete;
+
+		explicit operator bool() const {
+			return acquired;
+		}
+		void Release();
+
+	private:
+		friend class ExchangeOutput;
+		SendPermit(ExchangeOutput *owner_p, idx_t reserved_p) : owner(owner_p), reserved(reserved_p), acquired(true) {
+		}
+
+		ExchangeOutput *owner = nullptr;
+		idx_t reserved = 0;
+		bool acquired = false;
+	};
+
 	// Returns false if a consumer has a full window under way. `interrupt_state` is then called when that changes.
 	bool CanSend(const InterruptState &interrupt_state);
+	// Atomically checks credit availability and reserves `estimated_bytes` (capped at `window_bytes`) against each open
+	// non-spooled consumer for the duration of the returned permit. Returns an empty permit and registers
+	// `interrupt_state` when credit is exhausted.
+	SendPermit TryAcquireSendPermit(idx_t estimated_bytes, const InterruptState &interrupt_state);
 	// Whether no consumer needs more rows.
 	bool IsClosed();
 
@@ -79,8 +109,11 @@ private:
 	struct ConsumerState {
 		Consumer target;
 		idx_t bytes_under_way = 0;
+		idx_t reserved_bytes = 0;
 		bool closed = false;
 	};
+
+	void ReleasePermit(idx_t reserved);
 
 	// Counts the bytes as under way. Returns false if the consumer needs no more rows.
 	bool Reserve(ConsumerState &consumer, idx_t bytes);

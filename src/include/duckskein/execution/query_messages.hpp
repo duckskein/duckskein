@@ -291,7 +291,7 @@ T DecodeMessage(const AllocatedData &payload, optional_ptr<DatabaseInstance> db 
 	try {
 		BytesReadStream stream(payload.get(), payload.GetSize());
 		BinaryDeserializer deserializer(stream);
-		deserializer.SetMaxNestingLevel(MAX_WIRE_NESTING_LEVEL);
+		WireLimitsGuard limits(deserializer, stream);
 		if (db) {
 			deserializer.Set<DatabaseInstance &>(*db);
 		}

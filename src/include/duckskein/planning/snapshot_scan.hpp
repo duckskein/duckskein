@@ -67,6 +67,11 @@ bool EnsureSnapshotScanRegistered(DatabaseInstance &db);
 // bounds against the deserialized MultiFileBindData). Throws SerializationException on invalid plans.
 void ValidateDecodedSnapshotScan(ClientContext &context, const PhysicalTableScan &scan);
 
+// Validates all MultiFileColumnDefinition::default_expression trees across all schema containers of a non-snapshot
+// multi-file PhysicalTableScan under the strict wire-default allowlist and per-container intermediate-chunk budget.
+// Used identically on Coordinator (PlaceFileScan) and Worker (DecodePlan). Throws SerializationException on failure.
+void ValidateMultiFileScanDefaultExpressions(ClientContext &context, const PhysicalTableScan &scan);
+
 // Returns true iff `type` is one of the six comparison operators supported by DynamicFilterData.
 bool IsSupportedDynamicFilterComparison(ExpressionType type);
 
@@ -79,6 +84,8 @@ bool IsCompatibleDynamicFilterConstantType(const LogicalType &const_type, const 
 // Validates that a deserialized LogicalType is concrete, well-formed, and within nesting/array bounds.
 // Throws SerializationException on malformed wire types.
 void ValidateSnapshotType(const LogicalType &type, idx_t depth = 0);
+// Validates that a deserialized Value matches its declared LogicalType and satisfies wire invariants.
+void ValidateSnapshotValue(const Value &value, idx_t depth = 0);
 
 // Validates that built-in virtual column IDs carry their canonical DuckDB LogicalType. Multi-file/Parquet IDs
 // (starting at VIRTUAL_COLUMN_START) are checked when `multi_file` is true. Throws SerializationException on mismatch.

@@ -36,10 +36,17 @@ constexpr idx_t MAX_WIRE_VARIANT_DEPTH = 256;
 
 // Validates that a wire LogicalType is a supported runtime SQL type, structurally complete, and depth/array-size
 // bounded.
+constexpr idx_t MAX_WIRE_SCHEMA_ARRAY_BYTES = 512ULL * 1024 * 1024;
 void ValidateWireType(const LogicalType &type, idx_t depth = 0);
+void ValidateWireTypeWithBudget(const LogicalType &type, idx_t depth, idx_t &total_chunk_bytes,
+                                idx_t max_chunk_bytes = MAX_WIRE_SCHEMA_ARRAY_BYTES);
 void ValidateWireTypes(const vector<LogicalType> &types);
 // Validates a decoded VARIANT Value's internal keys/children/values/data tables, offsets, and cycle/depth bounds.
 void ValidateWireVariantValue(const Value &value);
+// Validates the canonical wire encoding of a BIGNUM payload (length header and minimal sign/leading-byte form).
+void ValidateBignumPayload(const_data_ptr_t payload, idx_t len);
+// Validates that a GEOMETRY wire payload is strict canonical little-endian WKB.
+void ValidateGeometryPayload(const_data_ptr_t payload, idx_t len, const char *label = "GEOMETRY wire value");
 
 // Stream-bounded LogicalType deserializer matching LogicalType::Deserialize wire-for-wire while rejecting legacy
 // modifiers/extension_info, checking ENUM values_count against remaining bytes, and validating DECIMAL width/scale.
@@ -49,6 +56,11 @@ struct CheckedWireType {
 	static CheckedWireType Deserialize(Deserializer &deserializer);
 };
 
+// Bounds for wire list/type/value deserialization to prevent unmanaged heap amplification.
+constexpr idx_t MAX_WIRE_TYPE_COLUMNS = 65536;
+constexpr idx_t MAX_WIRE_SCALAR_VALUES = 65536;
+constexpr idx_t MAX_WIRE_VALUE_NODES = 65536;
+
 // Strictly scalar wire Value deserializer that validates tag 100 via CheckedWireType and blocks duplicate type tags
 // before delegating scalar payload decoding to Value::Deserialize.
 struct CheckedWireScalarValue {
@@ -57,8 +69,33 @@ struct CheckedWireScalarValue {
 	static CheckedWireScalarValue Deserialize(Deserializer &deserializer);
 };
 
-vector<LogicalType> ReadCheckedWireTypes(Deserializer &deserializer, uint16_t field_id, const char *name);
-vector<Value> ReadCheckedWireScalarValues(Deserializer &deserializer, uint16_t field_id, const char *name);
+// Bounded wire Value deserializer supporting all concrete SQL types (including nested STRUCT/LIST/MAP/ARRAY/UNION/
+// VARIANT/TYPE) while rejecting legacy GeometryStorageType::SPATIAL and bounding total materialized Value nodes.
+Value ReadCheckedWireValue(Deserializer &deserializer);
+// Stream-bounded LogicalType deserializer (allowing validated ExtensionTypeInfo) sharing any outer WireValueNodeBudget.
+LogicalType ReadCheckedWireType(Deserializer &deserializer);
+
+// Installs a shared wire value node budget on `deserializer` for its lifetime. When `override_outer` is true, any
+// outer budget is temporarily suspended and restored on scope exit (e.g. per-file budgets inside large snapshot scans).
+class WireValueNodeBudgetScope {
+public:
+	explicit WireValueNodeBudgetScope(Deserializer &deserializer, idx_t max_nodes = MAX_WIRE_VALUE_NODES,
+	                                  bool override_outer = false);
+	WireValueNodeBudgetScope(Deserializer &deserializer, idx_t *shared_remaining);
+	~WireValueNodeBudgetScope();
+
+	WireValueNodeBudgetScope(const WireValueNodeBudgetScope &) = delete;
+	WireValueNodeBudgetScope &operator=(const WireValueNodeBudgetScope &) = delete;
+
+private:
+	struct Impl;
+	unique_ptr<Impl> impl;
+};
+
+vector<LogicalType> ReadCheckedWireTypes(Deserializer &deserializer, uint16_t field_id, const char *name,
+                                         idx_t max_count = MAX_WIRE_TYPE_COLUMNS);
+vector<Value> ReadCheckedWireScalarValues(Deserializer &deserializer, uint16_t field_id, const char *name,
+                                          idx_t max_count = MAX_WIRE_SCALAR_VALUES);
 
 // Where a REPARTITION sends the rows that have NULL as a key. If all went to the consumer that their hash selects, it
 // could have most of the work.

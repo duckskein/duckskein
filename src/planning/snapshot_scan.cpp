@@ -1,5 +1,7 @@
 #include "duckskein/planning/snapshot_scan.hpp"
 
+#include "duckskein/exchange/exchange.hpp"
+
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_function_catalog_entry.hpp"
@@ -26,18 +28,18 @@
 #include "duckdb/common/types/interval.hpp"
 #include "duckdb/common/types/variant.hpp"
 #include "duckdb/common/unordered_set.hpp"
+#include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/execution/operator/scan/physical_table_scan.hpp"
 #include "duckdb/execution/physical_plan_codec.hpp"
 #include "duckdb/function/function_serialization.hpp"
 #include "duckdb/function/lambda_functions.hpp"
 #include "duckdb/main/client_data.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
-#include "duckdb/parser/expression/cast_expression.hpp"
-#include "duckdb/parser/expression/function_expression.hpp"
-#include "duckdb/parser/expression/type_expression.hpp"
+#include "duckdb/parser/expression/list.hpp"
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/expression/bound_case_expression.hpp"
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
@@ -64,395 +66,29 @@ namespace duckskein {
 namespace {
 
 constexpr const char *SNAPSHOT_SCAN_NAME = "duckskein_snapshot_scan";
-constexpr idx_t MAX_WIRE_TYPE_DEPTH = 64;
+constexpr idx_t MAX_SNAPSHOT_FILES = 1048576;
+constexpr idx_t MAX_SNAPSHOT_VIRTUAL_COLUMNS = 256;
+constexpr idx_t MAX_SNAPSHOT_NAMED_PARAMS = 4096;
 
-void ValidateSnapshotTypeImpl(const LogicalType &type, idx_t depth, idx_t array_elements) {
-	if (depth > MAX_WIRE_TYPE_DEPTH) {
-		throw SerializationException("snapshot scan type exceeds maximum nesting depth");
-	}
-	const auto info_type = type.GetTypeInfo().type;
-	switch (type.id()) {
-	case LogicalTypeId::SQLNULL:
-	case LogicalTypeId::BOOLEAN:
-	case LogicalTypeId::TINYINT:
-	case LogicalTypeId::SMALLINT:
-	case LogicalTypeId::INTEGER:
-	case LogicalTypeId::BIGINT:
-	case LogicalTypeId::HUGEINT:
-	case LogicalTypeId::UTINYINT:
-	case LogicalTypeId::USMALLINT:
-	case LogicalTypeId::UINTEGER:
-	case LogicalTypeId::UBIGINT:
-	case LogicalTypeId::UHUGEINT:
-	case LogicalTypeId::FLOAT:
-	case LogicalTypeId::DOUBLE:
-	case LogicalTypeId::DATE:
-	case LogicalTypeId::TIME:
-	case LogicalTypeId::TIME_NS:
-	case LogicalTypeId::TIME_TZ:
-	case LogicalTypeId::TIMESTAMP:
-	case LogicalTypeId::TIMESTAMP_SEC:
-	case LogicalTypeId::TIMESTAMP_MS:
-	case LogicalTypeId::TIMESTAMP_NS:
-	case LogicalTypeId::TIMESTAMP_TZ:
-	case LogicalTypeId::TIMESTAMP_TZ_NS:
-	case LogicalTypeId::INTERVAL:
-	case LogicalTypeId::UUID:
-	case LogicalTypeId::VARCHAR:
-	case LogicalTypeId::BLOB:
-	case LogicalTypeId::BIT:
-	case LogicalTypeId::BIGNUM:
-	case LogicalTypeId::GEOMETRY:
-	case LogicalTypeId::TYPE:
-		break;
-	case LogicalTypeId::DECIMAL:
-		if (info_type != LogicalTypeInfoType::DECIMAL_TYPE_INFO ||
-		    !Decimal::IsValidWidthScale(DecimalType::GetWidth(type), DecimalType::GetScale(type))) {
-			throw SerializationException("snapshot scan DECIMAL type is malformed");
-		}
-		break;
-	case LogicalTypeId::ENUM:
-		if (info_type != LogicalTypeInfoType::ENUM_TYPE_INFO) {
-			throw SerializationException("snapshot scan ENUM type lacks ENUM_TYPE_INFO");
-		}
-		break;
-	case LogicalTypeId::LIST:
-		if (info_type != LogicalTypeInfoType::LIST_TYPE_INFO) {
-			throw SerializationException("snapshot scan LIST type lacks LIST_TYPE_INFO");
-		}
-		ValidateSnapshotTypeImpl(ListType::GetChildType(type), depth + 1, array_elements);
-		break;
-	case LogicalTypeId::MAP: {
-		if (info_type != LogicalTypeInfoType::LIST_TYPE_INFO) {
-			throw SerializationException("snapshot scan MAP type lacks LIST_TYPE_INFO");
-		}
-		const auto &child = ListType::GetChildType(type);
-		if (child.id() != LogicalTypeId::STRUCT || child.GetTypeInfo().type != LogicalTypeInfoType::STRUCT_TYPE_INFO) {
-			throw SerializationException("snapshot scan MAP child must be a concrete STRUCT");
-		}
-		const auto &fields = StructType::GetChildTypes(child);
-		if (fields.size() != 2 || fields[0].first.GetIdentifierName() != "key" ||
-		    fields[1].first.GetIdentifierName() != "value") {
-			throw SerializationException("snapshot scan MAP child STRUCT must have 'key' and 'value' fields");
-		}
-		ValidateSnapshotTypeImpl(fields[0].second, depth + 1, array_elements);
-		ValidateSnapshotTypeImpl(fields[1].second, depth + 1, array_elements);
-		break;
-	}
-	case LogicalTypeId::STRUCT:
-	case LogicalTypeId::TUPLE:
-		if (info_type != LogicalTypeInfoType::STRUCT_TYPE_INFO) {
-			throw SerializationException("snapshot scan STRUCT type lacks STRUCT_TYPE_INFO");
-		}
-		for (const auto &child : StructType::GetChildTypes(type)) {
-			ValidateSnapshotTypeImpl(child.second, depth + 1, array_elements);
-		}
-		break;
-	case LogicalTypeId::UNION: {
-		if (info_type != LogicalTypeInfoType::STRUCT_TYPE_INFO) {
-			throw SerializationException("snapshot scan UNION type lacks STRUCT_TYPE_INFO");
-		}
-		const auto &members = StructType::GetChildTypes(type);
-		if (members.size() < 2 || members.size() > UnionType::MAX_UNION_MEMBERS + 1 ||
-		    members[0].second != LogicalType::UTINYINT) {
-			throw SerializationException("snapshot scan UNION type is malformed");
-		}
-		for (idx_t i = 1; i < members.size(); i++) {
-			ValidateSnapshotTypeImpl(members[i].second, depth + 1, array_elements);
-		}
-		break;
-	}
-	case LogicalTypeId::VARIANT:
-		if (info_type != LogicalTypeInfoType::STRUCT_TYPE_INFO ||
-		    StructType::GetChildTypes(type) != StructType::GetChildTypes(LogicalType::VARIANT())) {
-			throw SerializationException("snapshot scan VARIANT type is malformed");
-		}
-		break;
-	case LogicalTypeId::ARRAY: {
-		if (info_type != LogicalTypeInfoType::ARRAY_TYPE_INFO) {
-			throw SerializationException("snapshot scan ARRAY type lacks ARRAY_TYPE_INFO");
-		}
-		const auto size = ArrayType::GetSize(type);
-		if (size == 0 || size > ArrayType::MAX_ARRAY_SIZE || size > ArrayType::MAX_ARRAY_SIZE / array_elements) {
-			throw SerializationException("snapshot scan ARRAY size is out of range");
-		}
-		ValidateSnapshotTypeImpl(ArrayType::GetChildType(type), depth + 1, array_elements * size);
-		break;
-	}
-	default:
-		throw SerializationException("snapshot scan contains an unsupported or non-concrete type");
-	}
-}
+void ValidateSnapshotValueImpl(const Value &value, idx_t depth = 0);
 
-void ValidateSnapshotValue(const Value &value, idx_t depth = 0);
-
-bool TryDecodeVarintU32(const_data_ptr_t data, idx_t size, idx_t &offset, uint32_t &out) {
-	uint32_t result = 0;
-	uint8_t shift = 0;
-	while (offset < size) {
-		const uint8_t byte = data[offset++];
-		if (shift >= 32 || (shift == 28 && (byte & 0x70) != 0)) {
-			return false;
-		}
-		result |= static_cast<uint32_t>(byte & 0x7F) << shift;
-		if ((byte & 0x80) == 0) {
-			out = result;
-			return true;
-		}
-		shift += 7;
-	}
-	return false;
-}
-
-idx_t VariantFixedPayloadSize(VariantLogicalType type_id) {
-	switch (type_id) {
-	case VariantLogicalType::VARIANT_NULL:
-	case VariantLogicalType::BOOL_TRUE:
-	case VariantLogicalType::BOOL_FALSE:
-		return 0;
-	case VariantLogicalType::INT8:
-	case VariantLogicalType::UINT8:
-		return sizeof(uint8_t);
-	case VariantLogicalType::INT16:
-	case VariantLogicalType::UINT16:
-		return sizeof(uint16_t);
-	case VariantLogicalType::INT32:
-	case VariantLogicalType::UINT32:
-	case VariantLogicalType::FLOAT:
-	case VariantLogicalType::DATE:
-		return sizeof(uint32_t);
-	case VariantLogicalType::INT64:
-	case VariantLogicalType::UINT64:
-	case VariantLogicalType::DOUBLE:
-	case VariantLogicalType::TIME_MICROS:
-	case VariantLogicalType::TIME_NANOS:
-	case VariantLogicalType::TIMESTAMP_SEC:
-	case VariantLogicalType::TIMESTAMP_MILIS:
-	case VariantLogicalType::TIMESTAMP_MICROS:
-	case VariantLogicalType::TIMESTAMP_NANOS:
-	case VariantLogicalType::TIME_MICROS_TZ:
-	case VariantLogicalType::TIMESTAMP_MICROS_TZ:
-	case VariantLogicalType::TIMESTAMP_NANOS_TZ:
-		return sizeof(uint64_t);
-	case VariantLogicalType::INT128:
-	case VariantLogicalType::UINT128:
-	case VariantLogicalType::UUID:
-	case VariantLogicalType::INTERVAL:
-		return sizeof(interval_t);
-	default:
-		return DConstants::INVALID_INDEX;
-	}
-}
-
-void ValidateBignumPayload(const_data_ptr_t payload, idx_t len) {
-	if (len < 4) {
-		throw SerializationException("snapshot scan BIGNUM payload is too short");
-	}
-	const bool is_negative = (payload[0] & 0x80u) == 0;
-	uint32_t header_bytes = 0;
-	if (is_negative) {
-		header_bytes = (static_cast<uint32_t>(static_cast<uint8_t>(~payload[0]) & 0x7Fu) << 16) |
-		               (static_cast<uint32_t>(static_cast<uint8_t>(~payload[1])) << 8) |
-		               static_cast<uint32_t>(static_cast<uint8_t>(~payload[2]));
-	} else {
-		header_bytes = (static_cast<uint32_t>(payload[0] & 0x7Fu) << 16) | (static_cast<uint32_t>(payload[1]) << 8) |
-		               static_cast<uint32_t>(payload[2]);
-	}
-	if (static_cast<idx_t>(header_bytes) != len - 3 || (is_negative && payload[3] == 0xFFu) ||
-	    (!is_negative && len > 4 && payload[3] == 0x00u)) {
-		throw SerializationException("snapshot scan BIGNUM encoding is malformed");
-	}
-}
-
-void ValidateVariantValue(const Value &value, idx_t depth) {
-	const auto &fields = StructValue::GetChildren(value);
-	const auto &expected_fields = StructType::GetChildTypes(LogicalType::VARIANT());
-	if (fields.size() != expected_fields.size()) {
-		throw SerializationException("snapshot scan VARIANT value child count mismatch");
-	}
-	for (idx_t i = 0; i < expected_fields.size(); i++) {
-		if (fields[i].IsNull() || fields[i].type() != expected_fields[i].second) {
-			throw SerializationException("snapshot scan VARIANT internal field is null or has wrong type");
-		}
-		ValidateSnapshotValue(fields[i], depth + 1);
-	}
-	const auto &keys = ListValue::GetChildren(fields[0]);
-	const auto &children = ListValue::GetChildren(fields[1]);
-	const auto &values = ListValue::GetChildren(fields[2]);
-	const auto &blob = StringValue::Get(fields[3]);
-	const auto *blob_ptr = const_data_ptr_cast(blob.data());
-	const idx_t blob_size = blob.size();
-	for (const auto &key : keys) {
-		if (key.IsNull()) {
-			throw SerializationException("snapshot scan VARIANT key cannot be null");
-		}
-	}
-	for (const auto &child : children) {
-		if (child.IsNull()) {
-			throw SerializationException("snapshot scan VARIANT child entry cannot be null");
-		}
-		const auto &cfields = StructValue::GetChildren(child);
-		if (!cfields[0].IsNull() && cfields[0].GetValueUnsafe<uint32_t>() >= keys.size()) {
-			throw SerializationException("snapshot scan VARIANT keys_index is out of bounds");
-		}
-		if (cfields[1].IsNull() || cfields[1].GetValueUnsafe<uint32_t>() >= values.size()) {
-			throw SerializationException("snapshot scan VARIANT values_index is out of bounds");
-		}
-	}
-	if (values.empty()) {
-		throw SerializationException("snapshot scan VARIANT values list cannot be empty");
-	}
-	vector<pair<uint32_t, uint32_t>> nested_ranges(values.size(), {0, 0});
-	for (idx_t j = 0; j < values.size(); j++) {
-		if (values[j].IsNull()) {
-			throw SerializationException("snapshot scan VARIANT value entry cannot be null");
-		}
-		const auto &vfields = StructValue::GetChildren(values[j]);
-		if (vfields[0].IsNull() || vfields[1].IsNull()) {
-			throw SerializationException("snapshot scan VARIANT value metadata cannot be null");
-		}
-		const auto type_id_raw = vfields[0].GetValueUnsafe<uint8_t>();
-		const idx_t byte_offset = vfields[1].GetValueUnsafe<uint32_t>();
-		if (type_id_raw >= static_cast<uint8_t>(VariantLogicalType::ENUM_SIZE) || byte_offset > blob_size ||
-		    (j == 0 && type_id_raw == static_cast<uint8_t>(VariantLogicalType::VARIANT_NULL))) {
-			throw SerializationException("snapshot scan VARIANT value type_id or byte_offset is invalid");
-		}
-		const auto type_id = static_cast<VariantLogicalType>(type_id_raw);
-		const auto fixed_size = VariantFixedPayloadSize(type_id);
-		if (fixed_size != DConstants::INVALID_INDEX) {
-			if (fixed_size > blob_size - byte_offset) {
-				throw SerializationException("snapshot scan VARIANT fixed payload exceeds blob bounds");
-			}
-			const auto *payload = blob_ptr + byte_offset;
-			if (type_id == VariantLogicalType::TIME_MICROS) {
-				const auto micros = Load<dtime_t>(payload).value;
-				if (micros < 0 || micros > Interval::MICROS_PER_DAY) {
-					throw SerializationException("snapshot scan VARIANT TIME_MICROS value is out of range");
-				}
-			} else if (type_id == VariantLogicalType::TIME_NANOS) {
-				const auto nanos = Load<dtime_ns_t>(payload).value;
-				if (nanos < 0 || nanos > Interval::NANOS_PER_DAY) {
-					throw SerializationException("snapshot scan VARIANT TIME_NANOS value is out of range");
-				}
-			} else if (type_id == VariantLogicalType::TIME_MICROS_TZ) {
-				const auto time_tz = Load<dtime_tz_t>(payload);
-				const auto micros = time_tz.time().value;
-				const auto offset = time_tz.offset();
-				if (micros < 0 || micros > Interval::MICROS_PER_DAY || offset < dtime_tz_t::MIN_OFFSET ||
-				    offset > dtime_tz_t::MAX_OFFSET) {
-					throw SerializationException("snapshot scan VARIANT TIME_MICROS_TZ value is out of range");
-				}
-			}
-			continue;
-		}
-		idx_t offset = byte_offset;
-		if (type_id == VariantLogicalType::DECIMAL) {
-			uint32_t width = 0;
-			uint32_t scale = 0;
-			if (!TryDecodeVarintU32(blob_ptr, blob_size, offset, width) ||
-			    !TryDecodeVarintU32(blob_ptr, blob_size, offset, scale) || width == 0 ||
-			    width > Decimal::MAX_WIDTH_DECIMAL || scale > width ||
-			    !Decimal::IsValidWidthScale(static_cast<uint8_t>(width), static_cast<uint8_t>(scale))) {
-				throw SerializationException("snapshot scan VARIANT DECIMAL metadata is malformed");
-			}
-			const idx_t dec_bytes =
-			    width <= DecimalWidth<int16_t>::max
-			        ? sizeof(int16_t)
-			        : (width <= DecimalWidth<int32_t>::max
-			               ? sizeof(int32_t)
-			               : (width <= DecimalWidth<int64_t>::max ? sizeof(int64_t) : sizeof(hugeint_t)));
-			if (dec_bytes > blob_size - offset) {
-				throw SerializationException("snapshot scan VARIANT DECIMAL payload exceeds blob bounds");
-			}
-			const auto *payload = blob_ptr + offset;
-			hugeint_t dec_val;
-			if (width <= DecimalWidth<int16_t>::max) {
-				dec_val = hugeint_t(Load<int16_t>(payload));
-			} else if (width <= DecimalWidth<int32_t>::max) {
-				dec_val = hugeint_t(Load<int32_t>(payload));
-			} else if (width <= DecimalWidth<int64_t>::max) {
-				dec_val = hugeint_t(Load<int64_t>(payload));
-			} else {
-				dec_val = Load<hugeint_t>(payload);
-			}
-			const auto &limit = Hugeint::POWERS_OF_TEN[width];
-			if (dec_val <= -limit || dec_val >= limit) {
-				throw SerializationException("snapshot scan VARIANT DECIMAL value exceeds declared width");
-			}
-		} else if (type_id == VariantLogicalType::OBJECT || type_id == VariantLogicalType::ARRAY) {
-			uint32_t length = 0;
-			if (!TryDecodeVarintU32(blob_ptr, blob_size, offset, length)) {
-				throw SerializationException("snapshot scan VARIANT nested length is truncated");
-			}
-			if (length > 0) {
-				uint32_t children_start = 0;
-				if (!TryDecodeVarintU32(blob_ptr, blob_size, offset, children_start) ||
-				    children_start > children.size() || length > children.size() - children_start) {
-					throw SerializationException("snapshot scan VARIANT nested children range is out of bounds");
-				}
-				const bool is_object = type_id == VariantLogicalType::OBJECT;
-				for (idx_t k = 0; k < length; k++) {
-					const bool has_key = !StructValue::GetChildren(children[children_start + k])[0].IsNull();
-					if (has_key != is_object) {
-						throw SerializationException("snapshot scan VARIANT child key validity mismatch");
-					}
-				}
-				nested_ranges[j] = {children_start, length};
-			}
-		} else {
-			// VARCHAR, BLOB, BITSTRING, BIGNUM, GEOMETRY: varint length followed by payload bytes.
-			uint32_t len = 0;
-			if (!TryDecodeVarintU32(blob_ptr, blob_size, offset, len) || len > blob_size - offset) {
-				throw SerializationException("snapshot scan VARIANT string payload exceeds blob bounds");
-			}
-			const auto *payload = blob_ptr + offset;
-			if (type_id == VariantLogicalType::VARCHAR) {
-				if (!Value::StringIsValid(reinterpret_cast<const char *>(payload), len)) {
-					throw SerializationException("snapshot scan VARIANT VARCHAR is not valid UTF-8");
-				}
-			} else if (type_id == VariantLogicalType::BITSTRING) {
-				if (len < 2) {
-					throw SerializationException("snapshot scan VARIANT BITSTRING payload is too short");
-				}
-				const uint8_t padding = payload[0];
-				if (padding >= 8 || (padding != 0 && (payload[1] & static_cast<uint8_t>(0xFFu << (8 - padding))) !=
-				                                         static_cast<uint8_t>(0xFFu << (8 - padding)))) {
-					throw SerializationException("snapshot scan VARIANT BITSTRING padding is invalid");
-				}
-			} else if (type_id == VariantLogicalType::BIGNUM) {
-				ValidateBignumPayload(payload, len);
-			}
-		}
-	}
-	// Reject non-tree (cyclic or shared-DAG) or overly deep VARIANT value graphs before VariantVisitor traverses them.
-	vector<uint8_t> visited(values.size(), 0);
-	std::function<void(uint32_t, idx_t)> check_tree = [&](uint32_t node, idx_t cur_depth) {
-		if (cur_depth > MAX_WIRE_TYPE_DEPTH || visited[node] != 0) {
-			throw SerializationException("snapshot scan VARIANT value graph is not a valid bounded tree");
-		}
-		visited[node] = 1;
-		const auto &range = nested_ranges[node];
-		for (idx_t k = 0; k < range.second; k++) {
-			const auto child_val_idx =
-			    StructValue::GetChildren(children[range.first + k])[1].GetValueUnsafe<uint32_t>();
-			check_tree(child_val_idx, cur_depth + 1);
-		}
-	};
-	check_tree(0, depth);
-}
-
-void ValidateSnapshotValue(const Value &value, idx_t depth) {
-	ValidateSnapshotType(value.type(), depth);
+void ValidateSnapshotValueImpl(const Value &value, idx_t depth) {
+	ValidateWireType(value.type(), depth);
 	if (value.IsNull()) {
 		return;
 	}
 	switch (value.type().id()) {
 	case LogicalTypeId::TYPE:
-		ValidateSnapshotType(TypeValue::GetType(value), depth + 1);
+		ValidateWireType(TypeValue::GetType(value), depth + 1);
 		break;
 	case LogicalTypeId::BIGNUM: {
 		const auto &bytes = StringValue::Get(value);
 		ValidateBignumPayload(const_data_ptr_cast(bytes.data()), bytes.size());
+		break;
+	}
+	case LogicalTypeId::GEOMETRY: {
+		const auto &bytes = StringValue::Get(value);
+		ValidateGeometryPayload(const_data_ptr_cast(bytes.data()), bytes.size());
 		break;
 	}
 	case LogicalTypeId::STRUCT:
@@ -466,7 +102,7 @@ void ValidateSnapshotValue(const Value &value, idx_t depth) {
 			if (children[i].type() != child_types[i].second) {
 				throw SerializationException("snapshot scan STRUCT/TUPLE value child type mismatch");
 			}
-			ValidateSnapshotValue(children[i], depth + 1);
+			ValidateSnapshotValueImpl(children[i], depth + 1);
 		}
 		break;
 	}
@@ -482,12 +118,12 @@ void ValidateSnapshotValue(const Value &value, idx_t depth) {
 			if (children[i + 1].type() != UnionType::GetMemberType(value.type(), i)) {
 				throw SerializationException("snapshot scan UNION value member type mismatch");
 			}
-			ValidateSnapshotValue(children[i + 1], depth + 1);
+			ValidateSnapshotValueImpl(children[i + 1], depth + 1);
 		}
 		break;
 	}
 	case LogicalTypeId::VARIANT:
-		ValidateVariantValue(value, depth);
+		ValidateWireVariantValue(value);
 		break;
 	case LogicalTypeId::LIST:
 	case LogicalTypeId::MAP: {
@@ -506,7 +142,7 @@ void ValidateSnapshotValue(const Value &value, idx_t depth) {
 					throw SerializationException("snapshot scan MAP entry must have a non-null key");
 				}
 			}
-			ValidateSnapshotValue(child, depth + 1);
+			ValidateSnapshotValueImpl(child, depth + 1);
 		}
 		break;
 	}
@@ -520,7 +156,7 @@ void ValidateSnapshotValue(const Value &value, idx_t depth) {
 			if (child.type() != child_type) {
 				throw SerializationException("snapshot scan ARRAY value child type mismatch");
 			}
-			ValidateSnapshotValue(child, depth + 1);
+			ValidateSnapshotValueImpl(child, depth + 1);
 		}
 		break;
 	}
@@ -581,8 +217,10 @@ string FindNamedParameterObstacle(const TableFunction &single_file_fn, const nam
 
 bool InspectFileOptions(const TableFunctionMultiFileWrapper &wrapper, const TableFunctionMultiFileInfo &snapshot_info,
                         const TableFunctionFileReader &file_reader, SerializedParquetOptions &out) {
-	const auto serialize_fn = wrapper.settings.serialize_bind_data ? wrapper.settings.serialize_bind_data
-	                                                               : snapshot_info.settings.serialize_bind_data;
+	auto serialize_fn = TableFunctionMultiFileWrapper::GetBindDataSerializer(wrapper.function.bind);
+	if (!serialize_fn) {
+		serialize_fn = TableFunctionMultiFileWrapper::GetBindDataSerializer(snapshot_info.function.bind);
+	}
 	if (!serialize_fn || !file_reader.bind_data) {
 		return false;
 	}
@@ -601,15 +239,453 @@ bool HasNonSystemQualification(const QualifiedName &qname) {
 	return bad_catalog || bad_schema;
 }
 
-bool ValidateParsedDefaultExpression(const ParsedExpression &expr, string &obstacle, idx_t depth = 0) {
+constexpr idx_t MAX_DEFAULT_EXPR_VECTOR_BYTES = 64ULL * 1024ULL * 1024ULL;
+constexpr idx_t MAX_DEFAULT_EXPR_ENUM_VALUES = 262144;
+
+bool ChargeDefaultExprVectorBytes(idx_t array_elements, idx_t enclosing_arrays, idx_t elem_size,
+                                  idx_t &total_chunk_bytes, string &obstacle) {
+	const idx_t size = MaxValue<idx_t>(elem_size, 1ULL);
+	const idx_t multiplier = enclosing_arrays + 1;
+	if (array_elements > MAX_DEFAULT_EXPR_VECTOR_BYTES / STANDARD_VECTOR_SIZE / size / multiplier) {
+		obstacle = "default expression type vector allocation exceeds limit";
+		return false;
+	}
+	const idx_t bytes = array_elements * STANDARD_VECTOR_SIZE * size * multiplier;
+	if (bytes > MAX_DEFAULT_EXPR_VECTOR_BYTES - total_chunk_bytes) {
+		obstacle = "default expression type vector allocation exceeds limit";
+		return false;
+	}
+	total_chunk_bytes += bytes;
+	return true;
+}
+
+bool ChargeBroadcastBytes(idx_t branch_count, idx_t max_branch_bytes, idx_t &total_chunk_bytes, string &obstacle) {
+	if (branch_count <= 1 || max_branch_bytes == 0) {
+		return true;
+	}
+	const idx_t extra = branch_count - 1;
+	if (max_branch_bytes > MAX_DEFAULT_EXPR_VECTOR_BYTES / extra ||
+	    extra * max_branch_bytes > MAX_DEFAULT_EXPR_VECTOR_BYTES - total_chunk_bytes) {
+		obstacle = "default expression type broadcast allocation exceeds limit";
+		return false;
+	}
+	total_chunk_bytes += extra * max_branch_bytes;
+	return true;
+}
+
+idx_t DefaultTypeLeafByteSize(LogicalTypeId type_id) {
+	switch (type_id) {
+	case LogicalTypeId::BOOLEAN:
+	case LogicalTypeId::TINYINT:
+	case LogicalTypeId::UTINYINT:
+	case LogicalTypeId::SQLNULL:
+		return 1;
+	case LogicalTypeId::SMALLINT:
+	case LogicalTypeId::USMALLINT:
+		return 2;
+	case LogicalTypeId::INTEGER:
+	case LogicalTypeId::UINTEGER:
+	case LogicalTypeId::FLOAT:
+	case LogicalTypeId::DATE:
+	case LogicalTypeId::ENUM:
+		return 4;
+	case LogicalTypeId::BIGINT:
+	case LogicalTypeId::UBIGINT:
+	case LogicalTypeId::DOUBLE:
+	case LogicalTypeId::TIME:
+	case LogicalTypeId::TIME_NS:
+	case LogicalTypeId::TIME_TZ:
+	case LogicalTypeId::TIMESTAMP:
+	case LogicalTypeId::TIMESTAMP_SEC:
+	case LogicalTypeId::TIMESTAMP_MS:
+	case LogicalTypeId::TIMESTAMP_NS:
+	case LogicalTypeId::TIMESTAMP_TZ:
+	case LogicalTypeId::TIMESTAMP_TZ_NS:
+		return 8;
+	case LogicalTypeId::VARIANT:
+		return sizeof(list_entry_t) * 3 + sizeof(string_t);
+	default:
+		return 16;
+	}
+}
+
+bool TryExtractPositiveArraySize(const ConstantExpression &size_expr, idx_t &out_size) {
+	try {
+		const Value val = size_expr.GetLiteral().ToValue();
+		if (val.IsNull() || (val.type().id() != LogicalTypeId::INTEGER && val.type().id() != LogicalTypeId::BIGINT)) {
+			return false;
+		}
+		const int64_t s = val.GetValue<int64_t>();
+		if (s < 1 || s > static_cast<int64_t>(ArrayType::MAX_ARRAY_SIZE)) {
+			return false;
+		}
+		out_size = static_cast<idx_t>(s);
+		return true;
+	} catch (...) {
+		return false;
+	}
+}
+
+// Pre-bind structural validation for TypeExpression trees so oversized nested ARRAY/STRUCT/ENUM/UNION types are
+// rejected before ConstantBinder / ExpressionExecutor::EvaluateScalar can allocate a STANDARD_VECTOR_SIZE vector.
+bool ValidateParsedTypeExpression(const TypeExpression &type_expr, string &obstacle, idx_t depth, idx_t array_elements,
+                                  idx_t enclosing_arrays, idx_t &total_chunk_bytes) {
+	if (depth > MAX_WIRE_TYPE_DEPTH) {
+		obstacle = "default expression type exceeds maximum nesting depth";
+		return false;
+	}
+	if (type_expr.GetTypeName().empty()) {
+		obstacle = "default expression type has empty name";
+		return false;
+	}
+	if (HasNonSystemQualification(type_expr.GetQualifiedName())) {
+		obstacle = "a default expression references a non-system type";
+		return false;
+	}
+	const auto &children = type_expr.GetChildren();
+	for (const auto &child : children) {
+		if (!child || (child->GetExpressionClass() != ExpressionClass::CONSTANT &&
+		               child->GetExpressionClass() != ExpressionClass::TYPE)) {
+			obstacle = "default expression type arguments must be constants or types";
+			return false;
+		}
+	}
+	const auto type_id = TransformStringToLogicalTypeId(type_expr.GetTypeName().GetIdentifierName());
+	if (type_id == LogicalTypeId::VARCHAR && !children.empty() && children.back()->HasAlias() &&
+	    children.back()->GetAlias() == "collation" &&
+	    children.back()->GetExpressionClass() != ExpressionClass::CONSTANT) {
+		obstacle = "default expression VARCHAR collation must be a constant";
+		return false;
+	}
+	switch (type_id) {
+	case LogicalTypeId::ARRAY: {
+		if (children.size() != 2 || children[0]->GetExpressionClass() != ExpressionClass::TYPE ||
+		    children[1]->GetExpressionClass() != ExpressionClass::CONSTANT) {
+			obstacle = "default expression ARRAY type requires a child type and constant integer size";
+			return false;
+		}
+		idx_t array_size = 0;
+		if (!TryExtractPositiveArraySize(children[1]->Cast<ConstantExpression>(), array_size)) {
+			obstacle = "default expression ARRAY size is invalid";
+			return false;
+		}
+		if (array_elements > MAX_DEFAULT_EXPR_VECTOR_BYTES / STANDARD_VECTOR_SIZE / array_size) {
+			obstacle = "default expression ARRAY dimensions exceed limit";
+			return false;
+		}
+		return ValidateParsedTypeExpression(children[0]->Cast<TypeExpression>(), obstacle, depth + 1,
+		                                    array_elements * array_size, enclosing_arrays + 1, total_chunk_bytes);
+	}
+	case LogicalTypeId::LIST: {
+		if (children.size() != 1 || children[0]->GetExpressionClass() != ExpressionClass::TYPE) {
+			obstacle = "default expression LIST type requires one child type";
+			return false;
+		}
+		if (!ChargeDefaultExprVectorBytes(array_elements, enclosing_arrays, sizeof(list_entry_t), total_chunk_bytes,
+		                                  obstacle)) {
+			return false;
+		}
+		return ValidateParsedTypeExpression(children[0]->Cast<TypeExpression>(), obstacle, depth + 1, array_elements,
+		                                    enclosing_arrays, total_chunk_bytes);
+	}
+	case LogicalTypeId::MAP: {
+		if (children.size() != 2 || children[0]->GetExpressionClass() != ExpressionClass::TYPE ||
+		    children[1]->GetExpressionClass() != ExpressionClass::TYPE) {
+			obstacle = "default expression MAP type requires key and value types";
+			return false;
+		}
+		if (!ChargeDefaultExprVectorBytes(array_elements, enclosing_arrays, sizeof(list_entry_t), total_chunk_bytes,
+		                                  obstacle)) {
+			return false;
+		}
+		return ValidateParsedTypeExpression(children[0]->Cast<TypeExpression>(), obstacle, depth + 1, array_elements,
+		                                    enclosing_arrays, total_chunk_bytes) &&
+		       ValidateParsedTypeExpression(children[1]->Cast<TypeExpression>(), obstacle, depth + 1, array_elements,
+		                                    enclosing_arrays, total_chunk_bytes);
+	}
+	case LogicalTypeId::STRUCT:
+	case LogicalTypeId::TUPLE:
+	case LogicalTypeId::UNION: {
+		const idx_t max_fields = type_id == LogicalTypeId::UNION ? UnionType::MAX_UNION_MEMBERS : MAX_WIRE_TYPE_COLUMNS;
+		if (children.size() > max_fields) {
+			obstacle = "default expression composite type exceeds field count limit";
+			return false;
+		}
+		// Charge struct/union validity/tag overhead even for 0-field STRUCT().
+		if (!ChargeDefaultExprVectorBytes(array_elements, enclosing_arrays, 1, total_chunk_bytes, obstacle)) {
+			return false;
+		}
+		for (const auto &child : children) {
+			if (child->GetExpressionClass() != ExpressionClass::TYPE ||
+			    !ValidateParsedTypeExpression(child->Cast<TypeExpression>(), obstacle, depth + 1, array_elements,
+			                                  enclosing_arrays, total_chunk_bytes)) {
+				if (obstacle.empty()) {
+					obstacle = "default expression composite type field must be a type";
+				}
+				return false;
+			}
+		}
+		return true;
+	}
+	case LogicalTypeId::ENUM: {
+		if (children.empty() || children.size() > MAX_DEFAULT_EXPR_ENUM_VALUES) {
+			obstacle = "default expression ENUM value count out of range";
+			return false;
+		}
+		for (const auto &child : children) {
+			if (child->GetExpressionClass() != ExpressionClass::CONSTANT) {
+				obstacle = "default expression ENUM members must be constants";
+				return false;
+			}
+		}
+		return ChargeDefaultExprVectorBytes(array_elements, enclosing_arrays, 4, total_chunk_bytes, obstacle);
+	}
+	default: {
+		if (children.size() > MAX_WIRE_TYPE_COLUMNS) {
+			obstacle = "default expression type exceeds parameter count limit";
+			return false;
+		}
+		for (const auto &child : children) {
+			if (child->GetExpressionClass() == ExpressionClass::TYPE &&
+			    !ValidateParsedTypeExpression(child->Cast<TypeExpression>(), obstacle, depth + 1, array_elements,
+			                                  enclosing_arrays, total_chunk_bytes)) {
+				return false;
+			}
+		}
+		const idx_t leaf_bytes =
+		    (type_id == LogicalTypeId::FLOAT && !children.empty()) ? 8 : DefaultTypeLeafByteSize(type_id);
+		return ChargeDefaultExprVectorBytes(array_elements, enclosing_arrays, leaf_bytes, total_chunk_bytes, obstacle);
+	}
+	}
+}
+
+bool IsConstantOrCastOfConstant(const ParsedExpression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::CONSTANT) {
+		return true;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::CAST) {
+		return expr.Cast<CastExpression>().Child().GetExpressionClass() == ExpressionClass::CONSTANT;
+	}
+	return false;
+}
+
+bool IsIntervalAddOperand(const ParsedExpression &expr) {
+	if (IsConstantOrCastOfConstant(expr)) {
+		return true;
+	}
+	if (expr.GetExpressionClass() != ExpressionClass::FUNCTION) {
+		return false;
+	}
+	const auto name = StringUtil::Lower(expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName());
+	return name == "to_months" || name == "to_days" || name == "to_microseconds" || name == "add";
+}
+
+bool IsWireAllowedDefaultFunction(const FunctionExpression &fn) {
+	const auto name = StringUtil::Lower(fn.FunctionName().GetIdentifierName());
+	const auto &args = fn.GetArguments();
+	// SPECIAL_HANDLING value constructors emitted by ConstantExpression::FromValue (never call TryEvaluateScalar on
+	// arguments during FunctionBinder::BindScalarFunction).
+	if (name == "list_value" || name == "struct_pack" || name == "row" || name == "map" || name == "union_value" ||
+	    name == "array_value" || name == "get_type") {
+		return true;
+	}
+	// DEFAULT_NULL_HANDLING functions emitted by ConstantExpression::FromValue: FunctionBinder::BindScalarFunction
+	// folds non-BOUND_CONSTANT arguments via ExpressionExecutor::TryEvaluateScalar BEFORE bind returns, so restrict
+	// their arguments to the exact constant/constructor AST shapes emitted by ConstantExpression::FromValue.
+	if (name == "to_months" || name == "to_days" || name == "to_microseconds" || name == "st_geomfromwkb") {
+		return args.size() == 1 && !args[0].HasName() && IsConstantOrCastOfConstant(args[0].GetExpression());
+	}
+	if (name == "add") {
+		return args.size() == 2 && !args[0].HasName() && !args[1].HasName() &&
+		       IsIntervalAddOperand(args[0].GetExpression()) && IsIntervalAddOperand(args[1].GetExpression());
+	}
+	if (name == "st_setcrs") {
+		if (args.size() != 2 || args[0].HasName() || args[1].HasName() ||
+		    args[1].GetExpression().GetExpressionClass() != ExpressionClass::CONSTANT) {
+			return false;
+		}
+		const auto &geom_arg = args[0].GetExpression();
+		if (IsConstantOrCastOfConstant(geom_arg)) {
+			return true;
+		}
+		return geom_arg.GetExpressionClass() == ExpressionClass::FUNCTION &&
+		       StringUtil::CIEquals(geom_arg.Cast<FunctionExpression>().FunctionName().GetIdentifierName(),
+		                            "st_geomfromwkb");
+	}
+	// Safe zero-argument volatile defaults.
+	if (args.empty() &&
+	    (name == "random" || name == "uuid" || name == "gen_random_uuid" || name == "uuidv4" || name == "uuidv7")) {
+		return true;
+	}
+	return false;
+}
+
+bool ValidateParsedDefaultExpression(const ParsedExpression &expr, string &obstacle, bool wire_strict, idx_t depth,
+                                     idx_t &total_chunk_bytes, idx_t &out_expr_bytes, idx_t &remaining_nodes) {
 	if (depth > MAX_WIRE_TYPE_DEPTH) {
 		obstacle = "default expression exceeds maximum nesting depth";
 		return false;
 	}
+	if (remaining_nodes == 0) {
+		obstacle = "default expression exceeds maximum node count";
+		return false;
+	}
+	remaining_nodes--;
 	switch (expr.GetExpressionClass()) {
+	case ExpressionClass::CONSTANT: {
+		out_expr_bytes =
+		    expr.Cast<ConstantExpression>().GetLiteral().IsNull() ? STANDARD_VECTOR_SIZE : STANDARD_VECTOR_SIZE * 16ULL;
+		return true;
+	}
+	case ExpressionClass::TYPE: {
+		const idx_t before = total_chunk_bytes;
+		if (!ValidateParsedTypeExpression(expr.Cast<TypeExpression>(), obstacle, depth, 1, 0, total_chunk_bytes)) {
+			return false;
+		}
+		out_expr_bytes = total_chunk_bytes - before;
+		return true;
+	}
+	case ExpressionClass::CAST: {
+		const auto &cast = expr.Cast<CastExpression>();
+		const idx_t before = total_chunk_bytes;
+		if (!ValidateParsedTypeExpression(cast.TargetType(), obstacle, depth + 1, 1, 0, total_chunk_bytes)) {
+			return false;
+		}
+		out_expr_bytes = total_chunk_bytes - before;
+		idx_t child_bytes = 0;
+		return ValidateParsedDefaultExpression(cast.Child(), obstacle, wire_strict, depth + 1, total_chunk_bytes,
+		                                       child_bytes, remaining_nodes);
+	}
+	case ExpressionClass::COLLATE: {
+		const auto &coll = expr.Cast<CollateExpression>();
+		if (!Value::StringIsValid(coll.Collation())) {
+			obstacle = "default expression COLLATE collation is not valid UTF-8";
+			return false;
+		}
+		return ValidateParsedDefaultExpression(coll.Child(), obstacle, wire_strict, depth + 1, total_chunk_bytes,
+		                                       out_expr_bytes, remaining_nodes);
+	}
+	case ExpressionClass::CASE: {
+		const auto &case_expr = expr.Cast<CaseExpression>();
+		idx_t max_branch_bytes = 0;
+		idx_t branch_count = 0;
+		for (const auto &chk : case_expr.CaseChecks()) {
+			idx_t when_bytes = 0;
+			if (!ValidateParsedDefaultExpression(*chk.when_expr, obstacle, wire_strict, depth + 1, total_chunk_bytes,
+			                                     when_bytes, remaining_nodes)) {
+				return false;
+			}
+			idx_t then_bytes = 0;
+			if (!ValidateParsedDefaultExpression(*chk.then_expr, obstacle, wire_strict, depth + 1, total_chunk_bytes,
+			                                     then_bytes, remaining_nodes)) {
+				return false;
+			}
+			max_branch_bytes = MaxValue(max_branch_bytes, then_bytes);
+			branch_count++;
+		}
+		idx_t else_bytes = 0;
+		if (!ValidateParsedDefaultExpression(case_expr.Else(), obstacle, wire_strict, depth + 1, total_chunk_bytes,
+		                                     else_bytes, remaining_nodes)) {
+			return false;
+		}
+		max_branch_bytes = MaxValue(max_branch_bytes, else_bytes);
+		branch_count++;
+		if (!ChargeBroadcastBytes(branch_count, max_branch_bytes, total_chunk_bytes, obstacle)) {
+			return false;
+		}
+		out_expr_bytes = max_branch_bytes;
+		return true;
+	}
+	case ExpressionClass::OPERATOR: {
+		const auto &op = expr.Cast<OperatorExpression>();
+		const auto op_type = op.GetExpressionType();
+		const bool is_wire_allowed_op =
+		    op_type == ExpressionType::OPERATOR_IS_NULL || op_type == ExpressionType::OPERATOR_IS_NOT_NULL ||
+		    op_type == ExpressionType::OPERATOR_NOT || op_type == ExpressionType::OPERATOR_TRY ||
+		    op_type == ExpressionType::OPERATOR_COALESCE || op_type == ExpressionType::COMPARE_IN ||
+		    op_type == ExpressionType::COMPARE_NOT_IN || op_type == ExpressionType::ARRAY_CONSTRUCTOR;
+		if (wire_strict && !is_wire_allowed_op) {
+			obstacle = "a default expression uses a disallowed wire operator";
+			return false;
+		}
+		const auto &children = op.GetChildren();
+		idx_t max_child_bytes = 0;
+		for (const auto &child : children) {
+			idx_t child_bytes = 0;
+			if (!ValidateParsedDefaultExpression(*child, obstacle, wire_strict, depth + 1, total_chunk_bytes,
+			                                     child_bytes, remaining_nodes)) {
+				return false;
+			}
+			max_child_bytes = MaxValue(max_child_bytes, child_bytes);
+		}
+		if ((op_type == ExpressionType::OPERATOR_COALESCE || op_type == ExpressionType::COMPARE_IN ||
+		     op_type == ExpressionType::COMPARE_NOT_IN || op_type == ExpressionType::ARRAY_CONSTRUCTOR) &&
+		    !ChargeBroadcastBytes(children.size(), max_child_bytes, total_chunk_bytes, obstacle)) {
+			return false;
+		}
+		if (op_type == ExpressionType::OPERATOR_IS_NULL || op_type == ExpressionType::OPERATOR_IS_NOT_NULL ||
+		    op_type == ExpressionType::OPERATOR_NOT || op_type == ExpressionType::COMPARE_IN ||
+		    op_type == ExpressionType::COMPARE_NOT_IN) {
+			out_expr_bytes = STANDARD_VECTOR_SIZE;
+		} else if (op_type == ExpressionType::ARRAY_CONSTRUCTOR) {
+			out_expr_bytes = MinValue<idx_t>(MAX_DEFAULT_EXPR_VECTOR_BYTES,
+			                                 sizeof(list_entry_t) * STANDARD_VECTOR_SIZE + max_child_bytes);
+		} else {
+			// Propagate max_child_bytes for value-returning operators (COALESCE, TRY, extract/slice on Coordinator).
+			out_expr_bytes = max_child_bytes;
+		}
+		return true;
+	}
+	case ExpressionClass::COMPARISON:
+	case ExpressionClass::BETWEEN: {
+		bool ok = true;
+		idx_t child_count = 0;
+		idx_t max_child_bytes = 0;
+		ParsedExpressionIterator::EnumerateChildren(expr, [&](const ParsedExpression &child) {
+			if (!ok) {
+				return;
+			}
+			idx_t child_bytes = 0;
+			if (!ValidateParsedDefaultExpression(child, obstacle, wire_strict, depth + 1, total_chunk_bytes,
+			                                     child_bytes, remaining_nodes)) {
+				ok = false;
+				return;
+			}
+			max_child_bytes = MaxValue(max_child_bytes, child_bytes);
+			child_count++;
+		});
+		if (!ok || !ChargeBroadcastBytes(child_count, max_child_bytes, total_chunk_bytes, obstacle)) {
+			return false;
+		}
+		out_expr_bytes = STANDARD_VECTOR_SIZE;
+		return true;
+	}
+	case ExpressionClass::CONJUNCTION: {
+		bool ok = true;
+		ParsedExpressionIterator::EnumerateChildren(expr, [&](const ParsedExpression &child) {
+			if (!ok) {
+				return;
+			}
+			idx_t child_bytes = 0;
+			if (!ValidateParsedDefaultExpression(child, obstacle, wire_strict, depth + 1, total_chunk_bytes,
+			                                     child_bytes, remaining_nodes)) {
+				ok = false;
+			}
+		});
+		out_expr_bytes = STANDARD_VECTOR_SIZE;
+		return ok;
+	}
 	case ExpressionClass::FUNCTION: {
 		const auto &fn = expr.Cast<FunctionExpression>();
+		if (fn.Filter() || fn.Distinct() || fn.ExportState() || (fn.OrderBy() && !fn.OrderBy()->orders.empty())) {
+			obstacle = "default expression function cannot use aggregate modifiers";
+			return false;
+		}
 		const auto &fn_name = fn.FunctionName().GetIdentifierName();
+		if (fn_name.empty()) {
+			obstacle = "default expression function has empty name";
+			return false;
+		}
 		if (IsSessionFunction(fn_name)) {
 			obstacle = "a function uses the state of the session";
 			return false;
@@ -622,42 +698,73 @@ bool ValidateParsedDefaultExpression(const ParsedExpression &expr, string &obsta
 			obstacle = "a default expression references a non-system function";
 			return false;
 		}
-		break;
+		if (wire_strict && !IsWireAllowedDefaultFunction(fn)) {
+			obstacle = "a default expression uses a disallowed wire function";
+			return false;
+		}
+		const auto lower_name = StringUtil::Lower(fn_name);
+		const auto &args = fn.GetArguments();
+		idx_t max_arg_bytes = 0;
+		idx_t sum_arg_bytes = 0;
+		for (const auto &arg : args) {
+			idx_t arg_bytes = 0;
+			if (!ValidateParsedDefaultExpression(arg.GetExpression(), obstacle, wire_strict, depth + 1,
+			                                     total_chunk_bytes, arg_bytes, remaining_nodes)) {
+				return false;
+			}
+			max_arg_bytes = MaxValue(max_arg_bytes, arg_bytes);
+			sum_arg_bytes = arg_bytes > MAX_DEFAULT_EXPR_VECTOR_BYTES - sum_arg_bytes ? MAX_DEFAULT_EXPR_VECTOR_BYTES
+			                                                                          : sum_arg_bytes + arg_bytes;
+		}
+		if (lower_name == "list_value") {
+			if (!ChargeBroadcastBytes(args.size(), max_arg_bytes, total_chunk_bytes, obstacle)) {
+				return false;
+			}
+			out_expr_bytes = MinValue<idx_t>(MAX_DEFAULT_EXPR_VECTOR_BYTES,
+			                                 sizeof(list_entry_t) * STANDARD_VECTOR_SIZE + max_arg_bytes);
+		} else if (lower_name == "struct_pack" || lower_name == "row") {
+			out_expr_bytes = MinValue<idx_t>(MAX_DEFAULT_EXPR_VECTOR_BYTES, STANDARD_VECTOR_SIZE + sum_arg_bytes);
+		} else if (lower_name == "union_value") {
+			out_expr_bytes = MinValue<idx_t>(MAX_DEFAULT_EXPR_VECTOR_BYTES, STANDARD_VECTOR_SIZE + max_arg_bytes);
+		} else if (lower_name == "map") {
+			out_expr_bytes = MinValue<idx_t>(MAX_DEFAULT_EXPR_VECTOR_BYTES,
+			                                 sizeof(list_entry_t) * STANDARD_VECTOR_SIZE + sum_arg_bytes);
+		} else if (lower_name == "array_value") {
+			// Charge sibling type-promotion casts plus the resulting ARRAY(T, arity) output vector once in O(N).
+			const idx_t arity = MaxValue<idx_t>(args.size(), 1ULL);
+			if (!ChargeBroadcastBytes(arity, max_arg_bytes, total_chunk_bytes, obstacle)) {
+				return false;
+			}
+			const idx_t arr_bytes = max_arg_bytes > MAX_DEFAULT_EXPR_VECTOR_BYTES / arity
+			                            ? MAX_DEFAULT_EXPR_VECTOR_BYTES
+			                            : arity * max_arg_bytes;
+			if (arr_bytes > MAX_DEFAULT_EXPR_VECTOR_BYTES / 2 ||
+			    arr_bytes * 2 > MAX_DEFAULT_EXPR_VECTOR_BYTES - total_chunk_bytes) {
+				obstacle = "default expression array_value dimensions exceed limit";
+				return false;
+			}
+			total_chunk_bytes += arr_bytes * 2;
+			out_expr_bytes = arr_bytes;
+		} else {
+			if (args.size() > 1 && !ChargeBroadcastBytes(args.size(), max_arg_bytes, total_chunk_bytes, obstacle)) {
+				return false;
+			}
+			out_expr_bytes = MaxValue<idx_t>(max_arg_bytes, STANDARD_VECTOR_SIZE * 16ULL);
+		}
+		return true;
 	}
-	case ExpressionClass::TYPE:
-		if (HasNonSystemQualification(expr.Cast<TypeExpression>().GetQualifiedName())) {
-			obstacle = "a default expression references a non-system type";
-			return false;
-		}
-		break;
-	case ExpressionClass::CAST:
-		if (!ValidateParsedDefaultExpression(expr.Cast<CastExpression>().TargetType(), obstacle, depth + 1)) {
-			return false;
-		}
-		break;
-	case ExpressionClass::SUBQUERY:
-	case ExpressionClass::LAMBDA:
-	case ExpressionClass::LAMBDA_REF:
-	case ExpressionClass::PARAMETER:
-	case ExpressionClass::COLUMN_REF:
-	case ExpressionClass::STAR:
-	case ExpressionClass::WINDOW:
-	case ExpressionClass::AGGREGATE:
-	case ExpressionClass::POSITIONAL_REFERENCE:
-	case ExpressionClass::DEFAULT:
-	case ExpressionClass::INVALID:
+	default:
 		obstacle = "a default expression uses an unsupported expression class";
 		return false;
-	default:
-		break;
 	}
-	bool ok = true;
-	ParsedExpressionIterator::EnumerateChildren(expr, [&](const ParsedExpression &child) {
-		if (ok && !ValidateParsedDefaultExpression(child, obstacle, depth + 1)) {
-			ok = false;
-		}
-	});
-	return ok;
+}
+
+bool ValidateParsedDefaultExpression(const ParsedExpression &expr, string &obstacle, bool wire_strict) {
+	idx_t total_chunk_bytes = 0;
+	idx_t out_expr_bytes = 0;
+	idx_t remaining_nodes = 1024;
+	return ValidateParsedDefaultExpression(expr, obstacle, wire_strict, 0, total_chunk_bytes, out_expr_bytes,
+	                                       remaining_nodes);
 }
 
 // Returns DuckDB's built-in extension autoload stub callback (`BindExtensionFunction`) when any unloaded
@@ -684,20 +791,17 @@ function_bind_expression_t FindExtensionAutoloadBindCallback(ClientContext &cont
 	return ptr;
 }
 
-bool ValidateDefaultExpressions(ClientContext &context, const MultiFileColumnDefinition &column, bool &has_volatile,
-                                string &obstacle) {
+bool ValidateDefaultExpressionsImpl(ClientContext &context, MultiFileColumnDefinition *mutable_col,
+                                    const MultiFileColumnDefinition &column, bool &has_volatile, string &obstacle,
+                                    bool wire_strict, idx_t &bound_chunk_bytes) {
 	if (column.default_expression) {
-		if (!ValidateParsedDefaultExpression(*column.default_expression, obstacle)) {
+		if (!ValidateParsedDefaultExpression(*column.default_expression, obstacle, wire_strict)) {
 			return false;
 		}
 		const auto autoload_bind_cb = FindExtensionAutoloadBindCallback(context);
 		auto binder = Binder::CreateBinder(context);
 		binder->SetCanContainNulls(true);
-		string catalog_obstacle;
 		binder->SetCatalogLookupCallback([&](CatalogEntry &entry) {
-			if (!catalog_obstacle.empty()) {
-				return;
-			}
 			if (entry.type == CatalogType::TYPE_ENTRY) {
 				// Built-in types are synthesized per-schema by DefaultTypeGenerator with internal == true; user
 				// CREATE TYPE entries have internal == false, and connection-scoped C API custom types are aliased
@@ -705,18 +809,17 @@ bool ValidateDefaultExpressions(ClientContext &context, const MultiFileColumnDef
 				const auto &type_entry = entry.Cast<TypeCatalogEntry>();
 				if (!entry.internal || (entry.ParentCatalog().IsSystemCatalog() && entry.extension_name.empty() &&
 				                        type_entry.user_type.HasAlias())) {
-					catalog_obstacle = "a default expression references a non-builtin type";
+					throw SerializationException("a default expression references a non-builtin type");
 				}
 				return;
 			}
 			if (!entry.ParentCatalog().IsSystemCatalog()) {
-				catalog_obstacle = "a default expression references a non-system catalog entry";
-				return;
+				// Abort immediately before BindMacro / user function expansion runs on a shadowing local entry.
+				throw SerializationException("a default expression references a non-system catalog entry");
 			}
 			if (entry.type == CatalogType::SCALAR_FUNCTION_ENTRY) {
 				if (IsSessionFunction(entry.name.GetIdentifierName())) {
-					catalog_obstacle = "a function uses the state of the session";
-					return;
+					throw SerializationException("a function uses the state of the session");
 				}
 				const auto &scalar_entry = entry.Cast<ScalarFunctionCatalogEntry>();
 				using plain_scalar_function_t = void (*)(DataChunk &, ExpressionState &, Vector &);
@@ -729,8 +832,7 @@ bool ValidateDefaultExpressions(ClientContext &context, const MultiFileColumnDef
 					}
 					if (fn->HasExtraFunctionInfo() ||
 					    (fn->HasFunctionCallback() && !fn->GetFunctionCallback().target<plain_scalar_function_t>())) {
-						catalog_obstacle = "a function is only registered in this process";
-						return;
+						throw SerializationException("a function is only registered in this process");
 					}
 				}
 			}
@@ -738,14 +840,43 @@ bool ValidateDefaultExpressions(ClientContext &context, const MultiFileColumnDef
 		ConstantBinder constant_binder(*binder, context, "default value");
 		auto expr_copy = column.default_expression->Copy();
 		LogicalType target_type = column.type;
-		auto bound = constant_binder.Bind(expr_copy, &target_type);
-		if (!catalog_obstacle.empty()) {
-			obstacle = std::move(catalog_obstacle);
+		unique_ptr<Expression> bound;
+		try {
+			bound = constant_binder.Bind(expr_copy, &target_type);
+		} catch (const SerializationException &ex) {
+			obstacle = ErrorData(ex).RawMessage();
 			return false;
 		}
 		const auto &props = binder->GetStatementProperties();
 		if (props.always_require_rebind || !props.read_databases.empty()) {
 			obstacle = "a default expression depends on session or catalog state";
+			return false;
+		}
+		// Unconditionally validate every bound node's return type and constant values (including trivial constants and
+		// CAST targets) and enforce a cumulative intermediate-chunk budget before returning or folding.
+		try {
+			std::function<void(const Expression &, idx_t)> validate_bound_tree = [&](const Expression &node,
+			                                                                         idx_t depth) {
+				if (depth > 128) {
+					throw SerializationException("snapshot scan default_expression bound tree exceeds depth limit");
+				}
+				const auto node_class = node.GetExpressionClass();
+				if (node_class != ExpressionClass::BOUND_REF && node_class != ExpressionClass::BOUND_CONSTANT &&
+				    node_class != ExpressionClass::BOUND_PARAMETER && node_class != ExpressionClass::BOUND_LAMBDA) {
+					ValidateWireTypeWithBudget(node.GetReturnType(), depth, bound_chunk_bytes,
+					                           MAX_DEFAULT_EXPR_VECTOR_BYTES);
+				} else if (node_class != ExpressionClass::BOUND_LAMBDA) {
+					ValidateWireType(node.GetReturnType(), depth);
+				}
+				if (node_class == ExpressionClass::BOUND_CONSTANT) {
+					ValidateSnapshotValue(node.Cast<BoundConstantExpression>().GetValue(), depth + 1);
+				}
+				ExpressionIterator::EnumerateChildren(
+				    node, [&](const Expression &child) { validate_bound_tree(child, depth + 1); });
+			};
+			validate_bound_tree(*bound, 0);
+		} catch (const SerializationException &ex) {
+			obstacle = ex.what();
 			return false;
 		}
 		if (!IsTrivialExpression(*bound)) {
@@ -758,13 +889,53 @@ bool ValidateDefaultExpressions(ClientContext &context, const MultiFileColumnDef
 				has_volatile = true;
 			}
 		}
+		if (!wire_strict) {
+			// On the Coordinator, if the default expression uses scalar functions outside the strict wire allowlist,
+			// pre-fold deterministic foldable expressions into ConstantExpression::FromValue so Workers never evaluate
+			// arbitrary scalar functions during deserialization; reject non-foldable functions cleanly.
+			string wire_obstacle;
+			if (!ValidateParsedDefaultExpression(*column.default_expression, wire_obstacle, /*wire_strict=*/true)) {
+				if (!mutable_col || !bound->IsFoldable()) {
+					obstacle = "a default expression uses a function that cannot be pre-folded for Workers";
+					return false;
+				}
+				try {
+					const Value folded = ExpressionExecutor::EvaluateScalar(context, *bound, true);
+					ValidateWireType(folded.type());
+					ValidateSnapshotValue(folded);
+					auto folded_expr = ConstantExpression::FromValue(folded);
+					if (!ValidateParsedDefaultExpression(*folded_expr, wire_obstacle, /*wire_strict=*/true)) {
+						obstacle = std::move(wire_obstacle);
+						return false;
+					}
+					mutable_col->default_expression = std::move(folded_expr);
+				} catch (const std::exception &ex) {
+					obstacle = ex.what();
+					return false;
+				}
+			}
+		}
 	}
-	for (const auto &child : column.children) {
-		if (!ValidateDefaultExpressions(context, child, has_volatile, obstacle)) {
+	for (idx_t i = 0; i < column.children.size(); i++) {
+		MultiFileColumnDefinition *child_mut = mutable_col ? &mutable_col->children[i] : nullptr;
+		if (!ValidateDefaultExpressionsImpl(context, child_mut, column.children[i], has_volatile, obstacle, wire_strict,
+		                                    bound_chunk_bytes)) {
 			return false;
 		}
 	}
 	return true;
+}
+
+bool ValidateAndFreezeDefaultExpressions(ClientContext &context, MultiFileColumnDefinition &column, bool &has_volatile,
+                                         string &obstacle, idx_t &bound_chunk_bytes) {
+	return ValidateDefaultExpressionsImpl(context, &column, column, has_volatile, obstacle, /*wire_strict=*/false,
+	                                      bound_chunk_bytes);
+}
+
+bool ValidateDefaultExpressions(ClientContext &context, const MultiFileColumnDefinition &column, bool &has_volatile,
+                                string &obstacle, idx_t &bound_chunk_bytes) {
+	return ValidateDefaultExpressionsImpl(context, nullptr, column, has_volatile, obstacle, /*wire_strict=*/true,
+	                                      bound_chunk_bytes);
 }
 
 void ValidateColumnIdentifiers(const MultiFileColumnDefinition &column, MultiFileColumnMappingMode mapping) {
@@ -1244,7 +1415,7 @@ void ValidateLambdaFunctionExpression(ClientContext &context, const BoundFunctio
 	bound_parameter_map_t parameters;
 	StrictFunctionSerialization read_strict;
 	BinaryDeserializer deserializer(stream);
-	deserializer.SetMaxNestingLevel(PhysicalPlanCodec::MAX_NESTING_LEVEL);
+	Deserializer::LimitsGuard limits(deserializer, PhysicalPlanCodec::MAX_NESTING_LEVEL);
 	deserializer.Set<ClientContext &>(context);
 	deserializer.Set<bound_parameter_map_t &>(parameters);
 	deserializer.GetSerializationData().SetCustom(read_strict);
@@ -1805,8 +1976,9 @@ struct SnapshotFileKeyHash {
 };
 
 SnapshotFileKey MakeSnapshotFileKey(const OpenFileInfo &file) {
-	if (file.row_groups) {
-		return SnapshotFileKey {file.path, true, file.row_groups->start, file.row_groups->end};
+	const auto rg = file.GetRowGroups();
+	if (rg) {
+		return SnapshotFileKey {file.path, true, rg->start, rg->end};
 	}
 	return SnapshotFileKey {file.path, false, 0, 0};
 }
@@ -1964,11 +2136,12 @@ void SerializeSnapshotScan(Serializer &serializer, const optional_ptr<FunctionDa
 		const auto &entry = entries[i];
 		list.WriteObject([&](Serializer &object) {
 			object.WriteProperty(100, "file", entry.file.ToValue());
-			object.WriteProperty(101, "file_index", entry.file.file_index);
-			object.WriteProperty(102, "has_row_groups", entry.file.row_groups.has_value());
-			if (entry.file.row_groups) {
-				object.WriteProperty(103, "start", entry.file.row_groups->start);
-				object.WriteProperty(104, "end", entry.file.row_groups->end);
+			const auto rg = entry.file.GetRowGroups();
+			object.WriteProperty(101, "file_index", entry.file.GetFileIndex());
+			object.WriteProperty(102, "has_row_groups", rg.has_value());
+			if (rg) {
+				object.WriteProperty(103, "start", rg->start);
+				object.WriteProperty(104, "end", rg->end);
 			}
 			object.WriteList(105, "deleted_rows", entry.deleted_rows.size(),
 			                 [&](Serializer::List &rows, idx_t r) { rows.WriteElement(entry.deleted_rows[r]); });
@@ -1996,7 +2169,440 @@ void SerializeSnapshotScan(Serializer &serializer, const optional_ptr<FunctionDa
 	serializer.WriteProperty(111, "multi_file_scan", data.options.multi_file_scan);
 }
 
+struct DefaultExprBudget : public SerializationData::CustomData {
+	idx_t remaining = 1024;
+	idx_t depth = 0;
+
+	static std::string GetType() {
+		return "duckskein_default_expr_budget";
+	}
+};
+
+struct CheckedDefaultExpr {
+	unique_ptr<ParsedExpression> expr;
+
+	static unique_ptr<CheckedDefaultExpr> Deserialize(Deserializer &deserializer);
+};
+
+struct CheckedCaseCheck {
+	CaseCheck check;
+
+	static CheckedCaseCheck Deserialize(Deserializer &deserializer) {
+		auto when_expr = deserializer.ReadPropertyWithDefault<unique_ptr<CheckedDefaultExpr>>(100, "when_expr");
+		auto then_expr = deserializer.ReadPropertyWithDefault<unique_ptr<CheckedDefaultExpr>>(101, "then_expr");
+		if (!when_expr || !when_expr->expr || !then_expr || !then_expr->expr) {
+			throw SerializationException("snapshot scan default_expression CASE branch has null child");
+		}
+		CaseCheck out;
+		out.when_expr = std::move(when_expr->expr);
+		out.then_expr = std::move(then_expr->expr);
+		return {std::move(out)};
+	}
+};
+
+struct CheckedFunctionArgument {
+	FunctionArgument arg;
+
+	static CheckedFunctionArgument Deserialize(Deserializer &deserializer) {
+		auto name = deserializer.ReadPropertyWithDefault<Identifier>(100, "name");
+		auto wrapped = deserializer.ReadPropertyWithDefault<unique_ptr<CheckedDefaultExpr>>(101, "expression");
+		if (!wrapped || !wrapped->expr) {
+			throw SerializationException("snapshot scan default_expression function argument has null expression");
+		}
+		return {FunctionArgument(std::move(name), std::move(wrapped->expr))};
+	}
+};
+
+// Reject legacy ConstantExpression field 200 (value) and CastExpression field 201 (cast_type): DuckDB v2.0.1
+// serializes ConstantExpression::literal (201) and CastExpression::type_expr (203) directly, whereas legacy paths
+// invoke ConstantExpression::FromValue / TypeExpression::FromLogicalType which can amplify a ~50-byte NULL ARRAY or
+// large ENUM into tens of thousands of unbudgeted heap AST nodes.
+struct RejectLegacyDefaultValue {
+	static RejectLegacyDefaultValue Deserialize(Deserializer &) {
+		throw SerializationException("snapshot scan default_expression does not support legacy constant value");
+	}
+};
+
+struct RejectLegacyDefaultType {
+	static RejectLegacyDefaultType Deserialize(Deserializer &) {
+		throw SerializationException("snapshot scan default_expression does not support legacy cast type");
+	}
+};
+
+struct CheckedEmptyOrderModifier {
+	static unique_ptr<CheckedEmptyOrderModifier> Deserialize(Deserializer &deserializer) {
+		const auto mod_type = deserializer.ReadProperty<ResultModifierType>(100, "type");
+		if (mod_type != ResultModifierType::ORDER_MODIFIER) {
+			throw SerializationException("snapshot scan default_expression has non-ORDER BY modifier");
+		}
+		deserializer.ReadOptionalList(200, "orders", [](Deserializer::List &, idx_t) {
+			throw SerializationException("snapshot scan default_expression cannot contain ORDER BY entries");
+		});
+		return make_uniq<CheckedEmptyOrderModifier>();
+	}
+};
+
+unique_ptr<CheckedDefaultExpr> CheckedDefaultExpr::Deserialize(Deserializer &deserializer) {
+	auto *budget = deserializer.GetSerializationData().TryGetCustom<DefaultExprBudget>().get();
+	if (!budget) {
+		throw SerializationException("snapshot scan default_expression budget missing");
+	}
+	if (budget->depth > MAX_WIRE_TYPE_DEPTH) {
+		throw SerializationException("snapshot scan default_expression exceeds maximum nesting depth");
+	}
+	if (budget->remaining == 0) {
+		throw SerializationException("snapshot scan default_expression exceeds maximum node count");
+	}
+	budget->remaining--;
+	budget->depth++;
+	struct DepthGuard {
+		idx_t &depth;
+		~DepthGuard() {
+			depth--;
+		}
+	} depth_guard {budget->depth};
+
+	const auto expression_class = deserializer.ReadProperty<ExpressionClass>(100, "class");
+	const auto type = deserializer.ReadProperty<ExpressionType>(101, "type");
+	auto alias = deserializer.ReadPropertyWithDefault<Identifier>(102, "alias");
+	const auto query_location =
+	    deserializer.ReadPropertyWithExplicitDefault<optional_idx>(103, "query_location", optional_idx());
+	const auto query_location_length =
+	    deserializer.ReadPropertyWithExplicitDefault<uint32_t>(104, "query_location_length", 0);
+
+	const auto unwrap_list = [](vector<unique_ptr<CheckedDefaultExpr>> &wrapped) {
+		vector<unique_ptr<ParsedExpression>> out;
+		out.reserve(wrapped.size());
+		for (auto &item : wrapped) {
+			if (!item || !item->expr) {
+				throw SerializationException("snapshot scan default_expression has null child");
+			}
+			out.push_back(std::move(item->expr));
+		}
+		return out;
+	};
+
+	unique_ptr<ParsedExpression> result;
+	switch (expression_class) {
+	case ExpressionClass::BETWEEN: {
+		if (type != ExpressionType::COMPARE_BETWEEN) {
+			throw SerializationException("snapshot scan default_expression BETWEEN has invalid expression type");
+		}
+		auto input = deserializer.ReadPropertyWithDefault<unique_ptr<CheckedDefaultExpr>>(200, "input");
+		auto lower = deserializer.ReadPropertyWithDefault<unique_ptr<CheckedDefaultExpr>>(201, "lower");
+		auto upper = deserializer.ReadPropertyWithDefault<unique_ptr<CheckedDefaultExpr>>(202, "upper");
+		if (!input || !input->expr || !lower || !lower->expr || !upper || !upper->expr) {
+			throw SerializationException("snapshot scan default_expression BETWEEN has null child");
+		}
+		result = make_uniq<BetweenExpression>(std::move(input->expr), std::move(lower->expr), std::move(upper->expr));
+		break;
+	}
+	case ExpressionClass::CASE: {
+		auto checks = deserializer.ReadPropertyWithDefault<vector<CheckedCaseCheck>>(200, "case_checks");
+		auto else_expr = deserializer.ReadPropertyWithDefault<unique_ptr<CheckedDefaultExpr>>(201, "else_expr");
+		if (checks.empty() || !else_expr || !else_expr->expr) {
+			throw SerializationException("snapshot scan default_expression CASE requires non-empty checks and else");
+		}
+		auto case_expr = make_uniq<CaseExpression>();
+		case_expr->CaseChecksMutable().reserve(checks.size());
+		for (auto &entry : checks) {
+			case_expr->CaseChecksMutable().push_back(std::move(entry.check));
+		}
+		case_expr->ElseMutable() = std::move(else_expr->expr);
+		result = std::move(case_expr);
+		break;
+	}
+	case ExpressionClass::CAST: {
+		auto child = deserializer.ReadPropertyWithDefault<unique_ptr<CheckedDefaultExpr>>(200, "child");
+		(void)deserializer.ReadPropertyWithExplicitDefault<RejectLegacyDefaultType>(201, "cast_type",
+		                                                                            RejectLegacyDefaultType {});
+		const auto try_cast = deserializer.ReadPropertyWithDefault<bool>(202, "try_cast");
+		auto type_expr =
+		    deserializer.ReadPropertyWithExplicitDefault<unique_ptr<CheckedDefaultExpr>>(203, "type_expr", nullptr);
+		if (!child || !child->expr) {
+			throw SerializationException("snapshot scan default_expression CAST has null child");
+		}
+		if (!type_expr || !type_expr->expr) {
+			throw SerializationException("snapshot scan default_expression CAST is missing target type");
+		}
+		if (type_expr->expr->GetExpressionClass() != ExpressionClass::TYPE) {
+			throw SerializationException("snapshot scan default_expression CAST target is not a type expression");
+		}
+		result =
+		    make_uniq<CastExpression>(unique_ptr_cast<ParsedExpression, TypeExpression>(std::move(type_expr->expr)),
+		                              std::move(child->expr), try_cast);
+		break;
+	}
+	case ExpressionClass::COLLATE: {
+		auto child = deserializer.ReadPropertyWithDefault<unique_ptr<CheckedDefaultExpr>>(200, "child");
+		auto collation = deserializer.ReadPropertyWithDefault<string>(201, "collation");
+		if (!child || !child->expr) {
+			throw SerializationException("snapshot scan default_expression COLLATE has null child");
+		}
+		if (!Value::StringIsValid(collation)) {
+			throw SerializationException("snapshot scan default_expression COLLATE collation is not valid UTF-8");
+		}
+		result = make_uniq<CollateExpression>(std::move(collation), std::move(child->expr));
+		break;
+	}
+	case ExpressionClass::COMPARISON: {
+		switch (type) {
+		case ExpressionType::COMPARE_EQUAL:
+		case ExpressionType::COMPARE_NOTEQUAL:
+		case ExpressionType::COMPARE_LESSTHAN:
+		case ExpressionType::COMPARE_GREATERTHAN:
+		case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+		case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+		case ExpressionType::COMPARE_DISTINCT_FROM:
+		case ExpressionType::COMPARE_NOT_DISTINCT_FROM:
+			break;
+		default:
+			throw SerializationException("snapshot scan default_expression COMPARISON has invalid expression type");
+		}
+		auto left = deserializer.ReadPropertyWithDefault<unique_ptr<CheckedDefaultExpr>>(200, "left");
+		auto right = deserializer.ReadPropertyWithDefault<unique_ptr<CheckedDefaultExpr>>(201, "right");
+		if (!left || !left->expr || !right || !right->expr) {
+			throw SerializationException("snapshot scan default_expression COMPARISON has null child");
+		}
+		result = make_uniq<ComparisonExpression>(type, std::move(left->expr), std::move(right->expr));
+		break;
+	}
+	case ExpressionClass::CONJUNCTION: {
+		if (type != ExpressionType::CONJUNCTION_AND && type != ExpressionType::CONJUNCTION_OR) {
+			throw SerializationException("snapshot scan default_expression CONJUNCTION has invalid expression type");
+		}
+		auto children = deserializer.ReadPropertyWithDefault<vector<unique_ptr<CheckedDefaultExpr>>>(200, "children");
+		if (children.empty()) {
+			throw SerializationException("snapshot scan default_expression CONJUNCTION has no children");
+		}
+		result = make_uniq<ConjunctionExpression>(type, unwrap_list(children));
+		break;
+	}
+	case ExpressionClass::CONSTANT: {
+		(void)deserializer.ReadPropertyWithExplicitDefault<RejectLegacyDefaultValue>(200, "value",
+		                                                                             RejectLegacyDefaultValue {});
+		auto literal = deserializer.ReadPropertyWithExplicitDefault<Literal>(201, "literal", Literal());
+		if (literal.kind == LiteralKind::INVALID || literal.kind == LiteralKind::POINTER) {
+			throw SerializationException("snapshot scan default_expression constant has unsupported literal kind");
+		}
+		result = make_uniq<ConstantExpression>(std::move(literal));
+		break;
+	}
+	case ExpressionClass::FUNCTION: {
+		auto function_name = deserializer.ReadPropertyWithDefault<Identifier>(200, "function_name");
+		auto schema = deserializer.ReadPropertyWithDefault<Identifier>(201, "schema");
+		auto legacy_children =
+		    deserializer.ReadPropertyWithDefault<vector<unique_ptr<CheckedDefaultExpr>>>(202, "children");
+		auto filter = deserializer.ReadPropertyWithDefault<unique_ptr<CheckedDefaultExpr>>(203, "filter");
+		(void)deserializer.ReadPropertyWithDefault<unique_ptr<CheckedEmptyOrderModifier>>(204, "order_bys");
+		const auto distinct = deserializer.ReadPropertyWithDefault<bool>(205, "distinct");
+		const auto is_operator = deserializer.ReadPropertyWithDefault<bool>(206, "is_operator");
+		const auto export_state = deserializer.ReadPropertyWithDefault<bool>(207, "export_state");
+		auto catalog = deserializer.ReadPropertyWithDefault<Identifier>(208, "catalog");
+		if ((filter && filter->expr) || distinct || export_state) {
+			throw SerializationException("snapshot scan default_expression function cannot use aggregate modifiers");
+		}
+		vector<FunctionArgument> args;
+		if (legacy_children.empty()) {
+			auto wrapped_args = deserializer.ReadPropertyWithDefault<vector<CheckedFunctionArgument>>(209, "arguments");
+			args.reserve(wrapped_args.size());
+			for (auto &a : wrapped_args) {
+				args.push_back(std::move(a.arg));
+			}
+		}
+		auto qualified_name =
+		    deserializer.ReadPropertyWithExplicitDefault<QualifiedName>(210, "qualified_name", QualifiedName());
+		(void)deserializer.ReadPropertyWithDefault<bool>(211, "is_legacy_function_call");
+		QualifiedName final_name = !qualified_name.Path().empty()
+		                               ? std::move(qualified_name)
+		                               : QualifiedName(std::move(catalog), std::move(schema), std::move(function_name));
+		if (final_name.Name().empty()) {
+			throw SerializationException("snapshot scan default_expression function has empty name");
+		}
+		if (!legacy_children.empty()) {
+			result = make_uniq<FunctionExpression>(std::move(final_name), unwrap_list(legacy_children), nullptr,
+			                                       nullptr, false, is_operator, false);
+		} else {
+			result = make_uniq<FunctionExpression>(std::move(final_name), std::move(args), nullptr, nullptr, false,
+			                                       is_operator, false);
+		}
+		break;
+	}
+	case ExpressionClass::OPERATOR: {
+		auto children = deserializer.ReadPropertyWithDefault<vector<unique_ptr<CheckedDefaultExpr>>>(200, "children");
+		switch (type) {
+		case ExpressionType::OPERATOR_IS_NULL:
+		case ExpressionType::OPERATOR_IS_NOT_NULL:
+		case ExpressionType::OPERATOR_NOT:
+		case ExpressionType::OPERATOR_TRY:
+			if (children.size() != 1) {
+				throw SerializationException("snapshot scan default_expression unary OPERATOR requires 1 child");
+			}
+			break;
+		case ExpressionType::OPERATOR_COALESCE:
+		case ExpressionType::COMPARE_IN:
+		case ExpressionType::COMPARE_NOT_IN:
+			if (children.empty()) {
+				throw SerializationException("snapshot scan default_expression variadic OPERATOR requires >= 1 child");
+			}
+			break;
+		case ExpressionType::ARRAY_CONSTRUCTOR:
+			break;
+		default:
+			throw SerializationException("snapshot scan default_expression OPERATOR has unsupported expression type");
+		}
+		result = make_uniq<OperatorExpression>(type, unwrap_list(children));
+		break;
+	}
+	case ExpressionClass::TYPE: {
+		auto catalog = deserializer.ReadPropertyWithDefault<Identifier>(200, "catalog");
+		auto schema = deserializer.ReadPropertyWithDefault<Identifier>(201, "schema");
+		auto type_name = deserializer.ReadPropertyWithDefault<Identifier>(202, "type_name");
+		auto children = deserializer.ReadPropertyWithDefault<vector<unique_ptr<CheckedDefaultExpr>>>(203, "children");
+		auto qualified_name =
+		    deserializer.ReadPropertyWithExplicitDefault<QualifiedName>(204, "qualified_name", QualifiedName());
+		QualifiedName final_name = !qualified_name.Path().empty()
+		                               ? std::move(qualified_name)
+		                               : QualifiedName(std::move(catalog), std::move(schema), std::move(type_name));
+		if (final_name.Name().empty()) {
+			throw SerializationException("snapshot scan default_expression type has empty name");
+		}
+		auto unwrapped = unwrap_list(children);
+		for (const auto &child : unwrapped) {
+			// Restrict TypeExpression arguments to constants and nested types so ExpressionBinder::BindExpression
+			// never evaluates arbitrary scalar functions (e.g. repeat()) during deserialization.
+			if (child->GetExpressionClass() != ExpressionClass::CONSTANT &&
+			    child->GetExpressionClass() != ExpressionClass::TYPE) {
+				throw SerializationException(
+				    "snapshot scan default_expression type arguments must be constants or types");
+			}
+		}
+		if (TransformStringToLogicalTypeId(final_name.Name().GetIdentifierName()) == LogicalTypeId::VARCHAR &&
+		    !unwrapped.empty() && unwrapped.back()->HasAlias() && unwrapped.back()->GetAlias() == "collation" &&
+		    unwrapped.back()->GetExpressionClass() != ExpressionClass::CONSTANT) {
+			throw SerializationException("snapshot scan default_expression VARCHAR collation must be a constant");
+		}
+		result = make_uniq<TypeExpression>(std::move(final_name), std::move(unwrapped));
+		break;
+	}
+	default:
+		throw SerializationException("snapshot scan default_expression uses an unsupported expression class");
+	}
+	result->SetAlias(std::move(alias));
+	QueryLocation q_loc(query_location);
+	q_loc.length = query_location_length;
+	result->SetQueryLocation(q_loc);
+	result->VerifyDeserialized();
+	auto wrapper = make_uniq<CheckedDefaultExpr>();
+	wrapper->expr = std::move(result);
+	return wrapper;
+}
+
+unique_ptr<ParsedExpression> ReadCheckedDefaultExpressionProperty(Deserializer &deserializer, field_id_t field_id,
+                                                                  const char *name) {
+	DefaultExprBudget local_budget;
+	const bool had_budget = deserializer.GetSerializationData().TryGetCustom<DefaultExprBudget>() != nullptr;
+	if (!had_budget) {
+		deserializer.GetSerializationData().SetCustom(local_budget);
+	}
+	struct BudgetCleanup {
+		Deserializer &deserializer;
+		bool installed;
+		~BudgetCleanup() {
+			if (installed) {
+				deserializer.GetSerializationData().UnsetCustom<DefaultExprBudget>();
+			}
+		}
+	} cleanup {deserializer, !had_budget};
+	auto wrapped = deserializer.ReadPropertyWithDefault<unique_ptr<CheckedDefaultExpr>>(field_id, name);
+	return wrapped ? std::move(wrapped->expr) : nullptr;
+}
+
+MultiFileColumnDefinition ReadCheckedMultiFileColumnDefinition(Deserializer &deserializer, idx_t &schema_chunk_bytes,
+                                                               idx_t depth = 0) {
+	if (depth > MAX_WIRE_TYPE_DEPTH) {
+		throw SerializationException("snapshot scan column definition nesting depth exceeds limit");
+	}
+	auto name = deserializer.ReadPropertyWithDefault<Identifier>(100, "name");
+	LogicalType type;
+	deserializer.ReadObject(101, "type", [&](Deserializer &type_obj) { type = ReadCheckedWireType(type_obj); });
+	ValidateWireTypeWithBudget(type, depth, schema_chunk_bytes);
+	MultiFileColumnDefinition result(std::move(name), std::move(type));
+	deserializer.ReadOptionalList(102, "children", [&](Deserializer::List &list, idx_t i) {
+		if (i >= MAX_WIRE_TYPE_COLUMNS) {
+			throw SerializationException("snapshot scan column definition children exceed maximum count");
+		}
+		list.ReadObject([&](Deserializer &child_obj) {
+			result.children.push_back(ReadCheckedMultiFileColumnDefinition(child_obj, schema_chunk_bytes, depth + 1));
+		});
+	});
+	result.default_expression = ReadCheckedDefaultExpressionProperty(deserializer, 103, "default_expression");
+	deserializer.ReadObject(104, "identifier",
+	                        [&](Deserializer &id_obj) { result.identifier = ReadCheckedWireValue(id_obj); });
+	ValidateSnapshotValue(result.identifier, depth);
+	return result;
+}
+
+MultiFileOptions ReadCheckedMultiFileOptions(Deserializer &deserializer, idx_t &schema_chunk_bytes) {
+	MultiFileOptions result;
+	deserializer.ReadPropertyWithDefault<bool>(100, "filename", result.filename);
+	deserializer.ReadPropertyWithDefault<bool>(101, "hive_partitioning", result.hive_partitioning);
+	deserializer.ReadPropertyWithDefault<bool>(102, "auto_detect_hive_partitioning",
+	                                           result.auto_detect_hive_partitioning);
+	deserializer.ReadPropertyWithDefault<bool>(103, "union_by_name", result.union_by_name);
+	deserializer.ReadPropertyWithDefault<bool>(104, "hive_types_autocast", result.hive_types_autocast);
+	deserializer.ReadOptionalList(105, "hive_types_schema", [&](Deserializer::List &list, idx_t i) {
+		if (i >= MAX_WIRE_TYPE_COLUMNS) {
+			throw SerializationException("snapshot scan hive_types_schema exceeds maximum column count");
+		}
+		list.ReadObject([&](Deserializer &entry_obj) {
+			auto key = entry_obj.ReadProperty<string>(0, "key");
+			LogicalType val;
+			entry_obj.ReadObject(1, "value", [&](Deserializer &type_obj) { val = ReadCheckedWireType(type_obj); });
+			ValidateWireTypeWithBudget(val, 0, schema_chunk_bytes);
+			result.hive_types_schema[std::move(key)] = std::move(val);
+		});
+	});
+	deserializer.ReadPropertyWithExplicitDefault<string>(106, "filename_column", result.filename_column,
+	                                                     MultiFileOptions::DEFAULT_FILENAME_COLUMN);
+	deserializer.ReadPropertyWithDefault<bool>(107, "allow_empty", result.allow_empty);
+	deserializer.ReadPropertyWithExplicitDefault<idx_t>(108, "maximum_sample_files", result.maximum_sample_files, 1);
+	deserializer.ReadPropertyWithExplicitDefault<bool>(109, "sampled_schema_is_union", result.sampled_schema_is_union,
+	                                                   true);
+	deserializer.ReadOptionalList(110, "schema", [&](Deserializer::List &list, idx_t i) {
+		if (i >= MAX_WIRE_TYPE_COLUMNS) {
+			throw SerializationException("snapshot scan file_options.schema exceeds maximum column count");
+		}
+		list.ReadObject([&](Deserializer &col_obj) {
+			result.schema.push_back(ReadCheckedMultiFileColumnDefinition(col_obj, schema_chunk_bytes));
+		});
+	});
+	deserializer.ReadPropertyWithDefault<bool>(111, "file_row_number", result.file_row_number);
+	deserializer.ReadObject(112, "column_statistics",
+	                        [&](Deserializer &val_obj) { result.column_statistics = ReadCheckedWireValue(val_obj); });
+	ValidateSnapshotValue(result.column_statistics);
+	deserializer.ReadOptionalList(113, "bound_schema", [&](Deserializer::List &list, idx_t i) {
+		if (i >= MAX_WIRE_TYPE_COLUMNS) {
+			throw SerializationException("snapshot scan file_options.bound_schema exceeds maximum column count");
+		}
+		list.ReadObject([&](Deserializer &col_obj) {
+			result.bound_schema.push_back(ReadCheckedMultiFileColumnDefinition(col_obj, schema_chunk_bytes));
+		});
+	});
+	return result;
+}
+
+TableColumn ReadCheckedTableColumn(Deserializer &deserializer, idx_t &schema_chunk_bytes) {
+	auto name = deserializer.ReadPropertyWithDefault<Identifier>(100, "name");
+	LogicalType type;
+	deserializer.ReadObject(101, "type", [&](Deserializer &type_obj) { type = ReadCheckedWireType(type_obj); });
+	ValidateWireTypeWithBudget(type, 0, schema_chunk_bytes);
+	return TableColumn(std::move(name), std::move(type));
+}
+
 unique_ptr<FunctionData> DeserializeSnapshotScan(Deserializer &deserializer, BoundTableFunction &function) {
+	WireValueNodeBudgetScope budget_scope(deserializer);
+	idx_t schema_chunk_bytes = 0;
 	const auto info = dynamic_cast<const TableFunctionMultiFileInfo *>(function.function_info.get());
 	if (!info) {
 		throw SerializationException("duckskein_snapshot_scan lacks Parquet reader metadata");
@@ -2010,17 +2616,34 @@ unique_ptr<FunctionData> DeserializeSnapshotScan(Deserializer &deserializer, Bou
 	vector<OpenFileInfo> files;
 	unordered_map<string, SeenSnapshotFile> seen_files;
 	idx_t total_deleted_rows = 0;
-	deserializer.ReadList(100, "entries", [&](Deserializer::List &list, idx_t) {
+	deserializer.ReadList(100, "entries", [&](Deserializer::List &list, idx_t i) {
+		if (i >= MAX_SNAPSHOT_FILES) {
+			throw SerializationException("snapshot scan exceeds maximum file count");
+		}
 		list.ReadObject([&](Deserializer &object) {
+			// Give each file entry its own bounded Value node budget so large scans (>16k files) do not exhaust
+			// the outer schema/options node budget while each entry stays strictly bounded.
+			constexpr idx_t MAX_PER_FILE_VALUE_NODES = 1024;
+			WireValueNodeBudgetScope entry_budget(object, MAX_PER_FILE_VALUE_NODES, /*override_outer=*/true);
 			SnapshotFileEntry entry;
-			entry.file = OpenFileInfo::FromValue(object.ReadProperty<Value>(100, "file"), function.GetName());
+			Value file_val;
+			object.ReadObject(100, "file", [&](Deserializer &val_obj) { file_val = ReadCheckedWireValue(val_obj); });
+			ValidateSnapshotValue(file_val);
+			try {
+				entry.file = OpenFileInfo::FromValue(file_val, function.GetName());
+			} catch (const SerializationException &) {
+				throw;
+			} catch (const std::exception &ex) {
+				throw SerializationException("malformed snapshot scan file value: %s", ErrorData(ex).RawMessage());
+			}
 			if (entry.file.path.empty()) {
 				throw SerializationException("snapshot scan file path cannot be empty");
 			}
 			if (HasEncryptionKey(entry.file)) {
 				throw SerializationException("snapshot scan cannot carry file encryption keys");
 			}
-			entry.file.file_index = object.ReadProperty<optional_idx>(101, "file_index");
+			entry.file.SetFileIndex(object.ReadProperty<optional_idx>(101, "file_index"));
+			optional<RowGroupRange> decoded_rg;
 			if (object.ReadProperty<bool>(102, "has_row_groups")) {
 				RowGroupRange row_groups;
 				row_groups.start = object.ReadProperty<idx_t>(103, "start");
@@ -2028,10 +2651,11 @@ unique_ptr<FunctionData> DeserializeSnapshotScan(Deserializer &deserializer, Bou
 				if (row_groups.start >= row_groups.end) {
 					throw SerializationException("snapshot scan row group range is empty or inverted");
 				}
-				entry.file.row_groups = row_groups;
+				entry.file.SetRowGroups(row_groups);
+				decoded_rg = row_groups;
 			}
 			auto &seen = seen_files[entry.file.path];
-			if (!entry.file.row_groups) {
+			if (!decoded_rg) {
 				if (seen.full_file || !seen.ranges.empty()) {
 					throw SerializationException("snapshot scan contains duplicate file paths");
 				}
@@ -2040,7 +2664,7 @@ unique_ptr<FunctionData> DeserializeSnapshotScan(Deserializer &deserializer, Bou
 				if (seen.full_file) {
 					throw SerializationException("snapshot scan contains duplicate file paths");
 				}
-				const auto &rg = *entry.file.row_groups;
+				const auto &rg = *decoded_rg;
 				const auto it = seen.ranges.lower_bound(rg.start);
 				if ((it != seen.ranges.end() && it->first < rg.end) ||
 				    (it != seen.ranges.begin() && std::prev(it)->second > rg.start)) {
@@ -2060,10 +2684,15 @@ unique_ptr<FunctionData> DeserializeSnapshotScan(Deserializer &deserializer, Bou
 				total_deleted_rows++;
 			});
 			unordered_set<idx_t> seen_const_cols;
-			object.ReadList(106, "constant_columns", [&](Deserializer::List &constants, idx_t) {
+			object.ReadList(106, "constant_columns", [&](Deserializer::List &constants, idx_t c_idx) {
+				if (c_idx >= MAX_WIRE_TYPE_COLUMNS) {
+					throw SerializationException("snapshot scan exceeds maximum constant_columns count");
+				}
 				constants.ReadObject([&](Deserializer &constant_obj) {
 					const auto col_idx = constant_obj.ReadProperty<idx_t>(100, "column_idx");
-					auto value = constant_obj.ReadProperty<Value>(101, "value");
+					Value value;
+					constant_obj.ReadObject(101, "value",
+					                        [&](Deserializer &val_obj) { value = ReadCheckedWireValue(val_obj); });
 					ValidateSnapshotValue(value);
 					if (!seen_const_cols.insert(col_idx).second) {
 						throw SerializationException("snapshot scan contains duplicate constant_columns entries");
@@ -2082,17 +2711,38 @@ unique_ptr<FunctionData> DeserializeSnapshotScan(Deserializer &deserializer, Bou
 	auto *snapshot_reader_ptr = snapshot_reader.get();
 	result->multi_file_reader = std::move(snapshot_reader);
 	result->interface = make_uniq<TableFunctionMultiFileWrapper>(info->function, info->settings);
-	result->file_options = deserializer.ReadProperty<MultiFileOptions>(101, "file_options");
+	deserializer.ReadObject(101, "file_options", [&](Deserializer &opt_obj) {
+		result->file_options = ReadCheckedMultiFileOptions(opt_obj, schema_chunk_bytes);
+	});
 	result->reader_bind = deserializer.ReadProperty<MultiFileReaderBindData>(102, "reader_bind");
-	result->reader_bind.schema = deserializer.ReadProperty<vector<MultiFileColumnDefinition>>(103, "schema");
+	deserializer.ReadList(103, "schema", [&](Deserializer::List &list, idx_t i) {
+		if (i >= MAX_WIRE_TYPE_COLUMNS) {
+			throw SerializationException("snapshot scan schema exceeds maximum column count");
+		}
+		list.ReadObject([&](Deserializer &col_obj) {
+			result->reader_bind.schema.push_back(ReadCheckedMultiFileColumnDefinition(col_obj, schema_chunk_bytes));
+		});
+	});
 	result->reader_bind.mapping = deserializer.ReadProperty<MultiFileColumnMappingMode>(104, "mapping");
 	if (result->reader_bind.mapping != MultiFileColumnMappingMode::BY_NAME &&
 	    result->reader_bind.mapping != MultiFileColumnMappingMode::BY_FIELD_ID) {
 		throw SerializationException("snapshot scan has an unsupported column mapping mode");
 	}
-	result->columns = deserializer.ReadProperty<vector<MultiFileColumnDefinition>>(105, "columns");
-	result->types = deserializer.ReadProperty<vector<LogicalType>>(106, "types");
-	result->names = deserializer.ReadProperty<vector<Identifier>>(107, "names");
+	deserializer.ReadList(105, "columns", [&](Deserializer::List &list, idx_t i) {
+		if (i >= MAX_WIRE_TYPE_COLUMNS) {
+			throw SerializationException("snapshot scan columns exceeds maximum column count");
+		}
+		list.ReadObject([&](Deserializer &col_obj) {
+			result->columns.push_back(ReadCheckedMultiFileColumnDefinition(col_obj, schema_chunk_bytes));
+		});
+	});
+	result->types = ReadCheckedWireTypes(deserializer, 106, "types");
+	deserializer.ReadList(107, "names", [&](Deserializer::List &list, idx_t i) {
+		if (i >= MAX_WIRE_TYPE_COLUMNS) {
+			throw SerializationException("snapshot scan names exceeds maximum column count");
+		}
+		result->names.push_back(list.ReadElement<Identifier>());
+	});
 	if (result->types.size() != result->names.size()) {
 		throw SerializationException("snapshot scan types and names count mismatch");
 	}
@@ -2133,9 +2783,7 @@ unique_ptr<FunctionData> DeserializeSnapshotScan(Deserializer &deserializer, Bou
 			}
 		}
 	}
-	for (const auto &type : result->types) {
-		ValidateSnapshotType(type);
-	}
+	ValidateWireTypes(result->types);
 	for (idx_t i = 0; i < result->columns.size(); i++) {
 		ValidateColumnSchema(result->columns[i], result->types[i]);
 	}
@@ -2148,12 +2796,14 @@ unique_ptr<FunctionData> DeserializeSnapshotScan(Deserializer &deserializer, Bou
 	}
 	auto &context = deserializer.Get<ClientContext &>();
 	const auto validate_defaults = [&](const vector<MultiFileColumnDefinition> &cols) {
+		idx_t default_bound_chunk_bytes = 0;
 		for (const auto &column : cols) {
 			bool ignored_volatile = false;
 			string default_obstacle;
 			bool ok = false;
 			try {
-				ok = ValidateDefaultExpressions(context, column, ignored_volatile, default_obstacle);
+				ok = ValidateDefaultExpressions(context, column, ignored_volatile, default_obstacle,
+				                                default_bound_chunk_bytes);
 			} catch (const std::exception &ex) {
 				if (ErrorData(ex).Type() == ExceptionType::CATALOG) {
 					throw;
@@ -2167,18 +2817,47 @@ unique_ptr<FunctionData> DeserializeSnapshotScan(Deserializer &deserializer, Bou
 	};
 	validate_defaults(result->columns);
 	validate_defaults(result->reader_bind.schema);
+	validate_defaults(result->file_options.schema);
+	validate_defaults(result->file_options.bound_schema);
 
-	result->virtual_columns = deserializer.ReadProperty<virtual_column_map_t>(108, "virtual_columns");
+	deserializer.ReadList(108, "virtual_columns", [&](Deserializer::List &list, idx_t i) {
+		if (i >= MAX_SNAPSHOT_VIRTUAL_COLUMNS) {
+			throw SerializationException("snapshot scan exceeds maximum virtual column count");
+		}
+		list.ReadObject([&](Deserializer &entry_obj) {
+			const auto col_id = entry_obj.ReadProperty<column_t>(0, "key");
+			TableColumn col("", LogicalType::INVALID);
+			entry_obj.ReadObject(
+			    1, "value", [&](Deserializer &tc_obj) { col = ReadCheckedTableColumn(tc_obj, schema_chunk_bytes); });
+			result->virtual_columns.emplace(col_id, std::move(col));
+		});
+	});
 	ValidateVirtualColumns(result->virtual_columns);
 	snapshot_reader_ptr->SetVirtualColumns(result->virtual_columns);
 	if (result->reader_bind.file_row_number_idx.IsValid() &&
 	    !result->virtual_columns.count(MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER)) {
 		throw SerializationException("snapshot scan file_row_number_idx requires the file_row_number virtual column");
 	}
-	result->table_columns = deserializer.ReadProperty<vector<string>>(109, "table_columns");
+	deserializer.ReadList(109, "table_columns", [&](Deserializer::List &list, idx_t i) {
+		if (i >= MAX_WIRE_TYPE_COLUMNS) {
+			throw SerializationException("snapshot scan table_columns exceeds maximum column count");
+		}
+		result->table_columns.push_back(list.ReadElement<string>());
+	});
 
 	auto data = make_uniq<TableFunctionMultiFileData>();
-	data->options.named_parameters = deserializer.ReadProperty<named_argument_map_t>(110, "named_parameters");
+	deserializer.ReadList(110, "named_parameters", [&](Deserializer::List &list, idx_t i) {
+		if (i >= MAX_SNAPSHOT_NAMED_PARAMS) {
+			throw SerializationException("snapshot scan exceeds maximum named parameter count");
+		}
+		list.ReadObject([&](Deserializer &entry_obj) {
+			auto key = entry_obj.ReadProperty<Identifier>(0, "key");
+			Value val;
+			entry_obj.ReadObject(1, "value", [&](Deserializer &val_obj) { val = ReadCheckedWireValue(val_obj); });
+			ValidateSnapshotValue(val);
+			data->options.named_parameters.insert(key, std::move(val));
+		});
+	});
 	const auto param_error = FindNamedParameterObstacle(info->function, data->options.named_parameters);
 	if (!param_error.empty()) {
 		throw SerializationException(param_error);
@@ -2205,7 +2884,7 @@ bool ResolveSnapshotFile(ClientContext &context, const PhysicalTableScan &scan, 
 	}
 	auto &opener = *ClientData::Get(context).file_opener;
 	LocalFileSystem local_fs;
-	auto absolute_path = local_fs.MakePathAbsolute(file.path, &opener);
+	auto absolute_path = ResolveAbsoluteLocalPath(local_fs, opener, file.path);
 	if (absolute_path != file.path) {
 		if (reads_file_name) {
 			return false;
@@ -2215,16 +2894,20 @@ bool ResolveSnapshotFile(ClientContext &context, const PhysicalTableScan &scan, 
 		}
 		file.path = std::move(absolute_path);
 	}
-	// Lakehouse catalogs may supply local file paths without stat metadata. Populate size and mtime from the local
-	// filesystem so SplitScanFiles balances evenly and Workers validate the exact file revision.
+	// Lakehouse catalogs may supply local file paths without stat metadata. Stat without blocking open() (e.g.
+	// FIFOs), reject non-regular files, and populate size/mtime so SplitScanFiles balances and Workers validate.
+	optional<FileMetadata> stats;
+	try {
+		stats = local_fs.GetStatsIfExists(OpenFileInfo(file.path), &opener);
+	} catch (const IOException &) {
+		return false;
+	}
+	if (!stats || stats->file_type != FileType::FILE_TYPE_REGULAR || stats->file_size < 0) {
+		return false;
+	}
 	if (!has_size || !file.extended_info || !file.extended_info->options.count("last_modified")) {
-		auto handle =
-		    local_fs.OpenFile(file.path, FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_NULL_IF_NOT_EXISTS);
-		if (!handle || !handle->CanSeek()) {
-			return false;
-		}
-		const auto disk_size = static_cast<uint64_t>(local_fs.GetFileSize(*handle));
-		const auto disk_mtime = local_fs.GetLastModifiedTime(*handle);
+		const auto disk_size = NumericCast<uint64_t>(stats->file_size);
+		const auto disk_mtime = stats->last_modification_time;
 		// Copy-on-write clone so shared catalog OpenFileInfo metadata is never mutated in place.
 		file.extended_info = file.extended_info ? make_shared_ptr<ExtendedOpenFileInfo>(*file.extended_info)
 		                                        : make_shared_ptr<ExtendedOpenFileInfo>();
@@ -2240,6 +2923,13 @@ bool ResolveSnapshotFile(ClientContext &context, const PhysicalTableScan &scan, 
 	return true;
 }
 
+virtual_column_map_t SnapshotGetVirtualColumns(ClientContext &, optional_ptr<FunctionData> bind_data_p) {
+	if (!bind_data_p) {
+		return virtual_column_map_t {};
+	}
+	return bind_data_p->Cast<MultiFileBindData>().virtual_columns;
+}
+
 TableFunction BuildSnapshotTableFunction(const TableFunction &parquet_fn) {
 	TableFunction snapshot_fn(SNAPSHOT_SCAN_NAME, {}, parquet_fn.function, BindSnapshotScan, parquet_fn.init_global,
 	                          parquet_fn.init_local);
@@ -2249,7 +2939,7 @@ TableFunction BuildSnapshotTableFunction(const TableFunction &parquet_fn) {
 	snapshot_fn.get_bind_info = parquet_fn.get_bind_info;
 	snapshot_fn.get_partition_info = parquet_fn.get_partition_info;
 	snapshot_fn.get_partition_stats = parquet_fn.get_partition_stats;
-	snapshot_fn.get_virtual_columns = parquet_fn.get_virtual_columns;
+	snapshot_fn.get_virtual_columns = SnapshotGetVirtualColumns;
 	snapshot_fn.get_row_id_columns = parquet_fn.get_row_id_columns;
 	snapshot_fn.get_metrics = parquet_fn.get_metrics;
 	snapshot_fn.supports_pushdown_type = parquet_fn.supports_pushdown_type;
@@ -2284,7 +2974,11 @@ void EnsureSchemaCoversColumn(FrozenSnapshotScan &frozen, idx_t col_idx) {
 } // namespace
 
 void ValidateSnapshotType(const LogicalType &type, idx_t depth) {
-	ValidateSnapshotTypeImpl(type, depth, 1);
+	ValidateWireType(type, depth);
+}
+
+void ValidateSnapshotValue(const Value &value, idx_t depth) {
+	ValidateSnapshotValueImpl(value, depth);
 }
 
 void ValidateCanonicalVirtualColumnType(column_t col_id, const LogicalType &type, bool multi_file) {
@@ -2379,6 +3073,46 @@ bool EnsureSnapshotScanRegistered(DatabaseInstance &db) {
 	info.on_conflict = OnCreateConflict::IGNORE_ON_CONFLICT;
 	loader.RegisterFunction(std::move(info));
 	return true;
+}
+
+void ValidateMultiFileScanDefaultExpressions(ClientContext &context, const PhysicalTableScan &scan) {
+	const auto *mf_bind = dynamic_cast<const MultiFileBindData *>(scan.bind_data.get());
+	if (!mf_bind || scan.function.GetName() == SNAPSHOT_SCAN_NAME) {
+		return;
+	}
+	// Validate each schema container with a fresh 64 MiB cumulative chunk budget because MultiFileReader::Bind copies
+	// file_options.schema verbatim into reader_bind.schema (only one global_columns vector is evaluated at open).
+	auto check_columns = [&](const vector<MultiFileColumnDefinition> &columns) {
+		idx_t bound_chunk_bytes = 0;
+		bool has_volatile = false;
+		for (const auto &col : columns) {
+			string obstacle;
+			bool ok = false;
+			try {
+				ok = ValidateDefaultExpressionsImpl(context, nullptr, col, has_volatile, obstacle, /*wire_strict=*/true,
+				                                    bound_chunk_bytes);
+			} catch (const SerializationException &) {
+				throw;
+			} catch (const std::exception &ex) {
+				throw SerializationException("multi-file scan has invalid column default_expression: %s", ex.what());
+			}
+			if (!ok) {
+				throw SerializationException("multi-file scan has unsupported column default_expression: %s", obstacle);
+			}
+		}
+	};
+	check_columns(mf_bind->columns);
+	check_columns(mf_bind->reader_bind.schema);
+	check_columns(mf_bind->file_options.schema);
+	check_columns(mf_bind->file_options.bound_schema);
+	if (const auto *tf_data = dynamic_cast<const TableFunctionMultiFileData *>(mf_bind->bind_data.get());
+	    tf_data && tf_data->options.schema_bind_data) {
+		const auto *mf_info = dynamic_cast<const TableFunctionMultiFileInfo *>(scan.function.function_info.get());
+		if (mf_info && mf_info->settings.get_file_columns) {
+			const auto file_cols = mf_info->settings.get_file_columns(context, *tf_data->options.schema_bind_data);
+			check_columns(file_cols);
+		}
+	}
 }
 
 void ValidateDecodedSnapshotScan(ClientContext &context, const PhysicalTableScan &scan) {
@@ -2524,17 +3258,21 @@ bool TryFreezeSnapshotScan(ClientContext &context, const PhysicalTableScan &scan
 	frozen.named_parameters = source_tf_data->options.named_parameters;
 	frozen.multi_file_scan = source_tf_data->options.multi_file_scan;
 
-	// Validate schema default_expressions before MultiFileColumnMapper folds them into constants during per-file
-	// binding, because the raw ParsedExpression is serialized to Workers and re-bound there.
-	for (const auto &col : frozen.columns) {
-		if (!ValidateDefaultExpressions(context, col, frozen.has_volatile_expression, obstacle)) {
-			return false;
+	// Validate and pre-fold schema default_expressions across all four schema containers before MultiFileColumnMapper
+	// uses them, keeping Coordinator and Worker deserialization validation symmetric (fresh 64 MiB per container).
+	const auto validate_and_freeze = [&](vector<MultiFileColumnDefinition> &cols) {
+		idx_t default_bound_chunk_bytes = 0;
+		for (auto &col : cols) {
+			if (!ValidateAndFreezeDefaultExpressions(context, col, frozen.has_volatile_expression, obstacle,
+			                                         default_bound_chunk_bytes)) {
+				return false;
+			}
 		}
-	}
-	for (const auto &col : frozen.reader_bind.schema) {
-		if (!ValidateDefaultExpressions(context, col, frozen.has_volatile_expression, obstacle)) {
-			return false;
-		}
+		return true;
+	};
+	if (!validate_and_freeze(frozen.columns) || !validate_and_freeze(frozen.reader_bind.schema) ||
+	    !validate_and_freeze(frozen.file_options.schema) || !validate_and_freeze(frozen.file_options.bound_schema)) {
+		return false;
 	}
 
 	bool captured_file_options = false;
@@ -2611,9 +3349,9 @@ bool TryFreezeSnapshotScan(ClientContext &context, const PhysicalTableScan &scan
 		}
 		// Preserve the original file_index from the source MultiFileList so pre-open file_index filters evaluate
 		// identically on Workers even when earlier files were pruned during freezing.
-		if (!snapshot_entry.file.file_index.IsValid()) {
-			snapshot_entry.file.file_index =
-			    orig_file.file_index.IsValid() ? orig_file.file_index : optional_idx(file_idx);
+		if (!snapshot_entry.file.GetFileIndex().IsValid()) {
+			snapshot_entry.file.SetFileIndex(orig_file.GetFileIndex().IsValid() ? orig_file.GetFileIndex()
+			                                                                    : optional_idx(file_idx));
 		}
 
 		if (reader_data.reader->deletion_filter) {
@@ -2703,7 +3441,7 @@ bool TryFreezeSnapshotScan(ClientContext &context, const PhysicalTableScan &scan
 					obstacle = "lakehouse scan overrides virtual file_index column";
 					return false;
 				}
-				snapshot_entry.file.file_index = constant.second.GetValue<uint64_t>();
+				snapshot_entry.file.SetFileIndex(constant.second.GetValue<uint64_t>());
 			} else if (frozen.reader_bind.filename_idx.IsValid() &&
 			           col_id == frozen.reader_bind.filename_idx.GetIndex() && col_id < frozen.types.size()) {
 				if (constant.second != Value(snapshot_entry.file.path)) {
@@ -2823,8 +3561,9 @@ unique_ptr<FunctionData> MakeSnapshotBindData(const FrozenSnapshotScan &frozen,
 		}
 		SnapshotFileEntry worker_entry = frozen.entries[entry_idx.GetIndex()];
 		worker_entry.file = part_file;
-		if (part_file.row_groups && !worker_entry.deleted_rows.empty() && !worker_entry.row_group_offsets.empty()) {
-			const auto &rg = *part_file.row_groups;
+		const auto part_rg = part_file.GetRowGroups();
+		if (part_rg && !worker_entry.deleted_rows.empty() && !worker_entry.row_group_offsets.empty()) {
+			const auto &rg = *part_rg;
 			if (rg.start <= rg.end && rg.end < worker_entry.row_group_offsets.size()) {
 				const idx_t start_row = worker_entry.row_group_offsets[rg.start];
 				const idx_t end_row = worker_entry.row_group_offsets[rg.end];

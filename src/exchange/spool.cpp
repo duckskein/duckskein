@@ -18,6 +18,10 @@ constexpr idx_t BLOCK_BYTES = 1024ULL * 1024ULL;
 // In front of each block: its size and its checksum. At the end of the file: 0 and the number of blocks.
 constexpr idx_t HEADER_BYTES = 2 * sizeof(uint64_t);
 
+// Upper bound on a single spool block: at most BLOCK_BYTES accumulated before the final message (up to one max chunk).
+constexpr idx_t MAX_BLOCK_BYTES = BLOCK_BYTES + sizeof(uint64_t) + ChunkCodec::HEADER_BYTES + sizeof(uint8_t) +
+                                  sizeof(uint32_t) + ChunkCodec::MAX_UNCOMPRESSED_CHUNK_BYTES;
+
 } // namespace
 
 string Spool::QueryDirectory(FileSystem &fs, const string &uri, const string &query_id) {
@@ -68,6 +72,7 @@ void SpoolWriter::Finish() {
 		WriteBlock();
 	}
 	WriteBlock();
+	file->Sync();
 	file->Close();
 	file.reset();
 	block = MemoryStream(nullptr, 0);
@@ -93,7 +98,11 @@ void SpoolReader::Read(data_ptr_t target, idx_t size) {
 bool SpoolReader::ReadBlock(Allocator &allocator, AllocatedData &block, uint64_t &checksum) {
 	if (!file) {
 		file = fs.OpenFile(path, FileFlags::FILE_FLAGS_READ);
-		file_size = file->GetFileSize();
+		const auto raw_size = fs.GetFileSize(*file);
+		if (raw_size < 0) {
+			ThrowDamaged();
+		}
+		file_size = NumericCast<idx_t>(raw_size);
 	}
 	if (file_size - offset < HEADER_BYTES) {
 		ThrowDamaged();
@@ -108,7 +117,7 @@ bool SpoolReader::ReadBlock(Allocator &allocator, AllocatedData &block, uint64_t
 		}
 		return false;
 	}
-	if (file_size - offset < size) {
+	if (size > MAX_BLOCK_BYTES || file_size - offset < size) {
 		ThrowDamaged();
 	}
 	block = allocator.Allocate(size);

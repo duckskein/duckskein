@@ -692,6 +692,10 @@ TEST_CASE("Wire LogicalType validation rejects malformed nested and special type
 	                        1000)},
 	    {"nested ARRAY(UNION(ARRAY(TINYINT, 1000)), 1000)",
 	     LogicalType::ARRAY(LogicalType::UNION({{"a", LogicalType::ARRAY(LogicalType::TINYINT, 1000)}}), 1000)},
+	    {"ARRAY(ARRAY(INT, 1000), 100) exceeds single-chunk allocation cap",
+	     LogicalType::ARRAY(LogicalType::ARRAY(LogicalType::INTEGER, 1000), 100)},
+	    {"ARRAY(ARRAY(TINYINT, 1000), 100) exceeds 3x VectorCacheEntry allocation cap",
+	     LogicalType::ARRAY(LogicalType::ARRAY(LogicalType::TINYINT, 1000), 100)},
 	    {"MAP non-struct child", LogicalType(LogicalTypeId::MAP, make_uniq<ListTypeInfo>(LogicalType::INTEGER))},
 	    {"MAP tuple child",
 	     LogicalType(LogicalTypeId::MAP, make_uniq<ListTypeInfo>(LogicalType::TUPLE(
@@ -789,7 +793,7 @@ TEST_CASE("Wire LogicalType validation rejects malformed nested and special type
 	    {"VARIANT", LogicalType::VARIANT()},
 	    {"ARRAY(INT, 3)", LogicalType::ARRAY(LogicalType::INTEGER, 3)},
 	    {"ARRAY(ARRAY(INT, 100), 100)", LogicalType::ARRAY(LogicalType::ARRAY(LogicalType::INTEGER, 100), 100)},
-	    {"ARRAY(ARRAY(INT, 1000), 100)", LogicalType::ARRAY(LogicalType::ARRAY(LogicalType::INTEGER, 1000), 100)},
+	    {"ARRAY(ARRAY(TINYINT, 500), 100)", LogicalType::ARRAY(LogicalType::ARRAY(LogicalType::TINYINT, 500), 100)},
 	    {"ARRAY(STRUCT(two sibling ARRAYs), 100)",
 	     LogicalType::ARRAY(LogicalType::STRUCT({{"a", LogicalType::ARRAY(LogicalType::TINYINT, 100)},
 	                                             {"b", LogicalType::ARRAY(LogicalType::TINYINT, 100)}}),
@@ -1613,17 +1617,42 @@ TEST_CASE("ChunkCodec rejects invalid boolean, sequence, shredded, and domain ve
 							});
 						});
 					});
+					REQUIRE_THROWS_WITH(ChunkCodec::DecodeRows(trunc_list_array.GetData(),
+					                                           trunc_list_array.GetPosition(), {list_big_array},
+					                                           oom_rows, bounded),
+					                    Catch::Matchers::Contains("wire schema ARRAY allocation exceeds limit"));
+					REQUIRE(lptr->peak < 65536);
+
+					// Schema-valid LIST(ARRAY(BIGINT, 1000)) with truncated payload hits inner vector element bound.
+					const auto list_valid_array = LogicalType::LIST(LogicalType::ARRAY(LogicalType::BIGINT, 1000));
+					auto trunc_list_valid_array = encode_single_column(1, [&](Serializer &obj) {
+						obj.WriteProperty(100, "has_validity_mask", false);
+						obj.WriteProperty<uint64_t>(104, "list_size", 2000ULL);
+						obj.WriteList(105, "entries", 1, [&](Serializer::List &el, idx_t) {
+							el.WriteObject([&](Serializer &e) {
+								e.WriteProperty<uint64_t>(100, "offset", 0);
+								e.WriteProperty<uint64_t>(101, "length", 1);
+							});
+						});
+						obj.WriteObject(106, "child", [&](Serializer &arr) {
+							arr.WriteProperty(100, "has_validity_mask", false);
+							arr.WriteProperty<uint64_t>(103, "array_size", 1000ULL);
+							arr.WriteObject(104, "child", [&](Serializer &leaf) {
+								leaf.WriteProperty(100, "has_validity_mask", false);
+							});
+						});
+					});
 					REQUIRE_THROWS_WITH(
-					    ChunkCodec::DecodeRows(trunc_list_array.GetData(), trunc_list_array.GetPosition(),
-					                           {list_big_array}, oom_rows, bounded),
+					    ChunkCodec::DecodeRows(trunc_list_valid_array.GetData(), trunc_list_valid_array.GetPosition(),
+					                           {list_valid_array}, oom_rows, bounded),
 					    Catch::Matchers::Contains("vector element count exceeds remaining message bytes"));
 					REQUIRE(lptr->peak < 65536);
 
-					// Complete 100,000,000-element LIST(VARIANT) with CONSTANT_VECTOR child decodes cleanly in O(1)
-					// RAM.
+					// Complete 4096-element LIST(VARIANT) with CONSTANT_VECTOR child decodes cleanly in O(1) RAM
+					// within the list materialization budget.
 					auto huge_const_list_variant = encode_single_column(1, [&](Serializer &obj) {
 						obj.WriteProperty(100, "has_validity_mask", false);
-						obj.WriteProperty<uint64_t>(104, "list_size", 100000000ULL);
+						obj.WriteProperty<uint64_t>(104, "list_size", 4096ULL);
 						obj.WriteList(105, "entries", 1, [&](Serializer::List &el, idx_t) {
 							el.WriteObject([&](Serializer &e) {
 								e.WriteProperty<uint64_t>(100, "offset", 0);
@@ -1791,10 +1820,11 @@ TEST_CASE("ChunkCodec rejects invalid boolean, sequence, shredded, and domain ve
 					                                           {LogicalType::VARCHAR}, oom_rows, bounded),
 					                    Catch::Matchers::Contains("string entry count mismatch in vector"));
 
-					// LIST(ARRAY(BIGINT, 100000)) with huge list_size overflowing uint32_t array_size * count rejects.
+					// Schema-valid LIST(ARRAY(TINYINT, 10000)) with list_size overflowing uint32_t array_size * count.
+					const auto list_tiny_array = LogicalType::LIST(LogicalType::ARRAY(LogicalType::TINYINT, 10000));
 					auto overflow_arr_list = encode_single_column(1, [&](Serializer &obj) {
 						obj.WriteProperty(100, "has_validity_mask", false);
-						obj.WriteProperty<uint64_t>(104, "list_size", 50000ULL);
+						obj.WriteProperty<uint64_t>(104, "list_size", 500000ULL);
 						obj.WriteList(105, "entries", 1, [&](Serializer::List &el, idx_t) {
 							el.WriteObject([&](Serializer &e) {
 								e.WriteProperty<uint64_t>(100, "offset", 0);
@@ -1803,11 +1833,11 @@ TEST_CASE("ChunkCodec rejects invalid boolean, sequence, shredded, and domain ve
 						});
 						obj.WriteObject(106, "child", [&](Serializer &arr) {
 							arr.WriteProperty(100, "has_validity_mask", false);
-							arr.WriteProperty<uint64_t>(103, "array_size", 100000ULL);
+							arr.WriteProperty<uint64_t>(103, "array_size", 10000ULL);
 						});
 					});
 					REQUIRE_THROWS_WITH(ChunkCodec::DecodeRows(overflow_arr_list.GetData(),
-					                                           overflow_arr_list.GetPosition(), {list_big_array},
+					                                           overflow_arr_list.GetPosition(), {list_tiny_array},
 					                                           oom_rows, bounded),
 					                    Catch::Matchers::Contains("array child count exceeds maximum supported size"));
 				}
@@ -2593,131 +2623,144 @@ TEST_CASE("ChunkCodec rejects invalid boolean, sequence, shredded, and domain ve
 					REQUIRE(large_rows.size() == 1);
 				}
 
-				// Constant-vector LIST overlay (2048 rows x 100k list elements) and constant-vector unshredded values
-				// (2048 rows x 200k values) must validate in O(1) without allocating multi-GB buffers.
+				// Constant-vector LIST overlay and unshredded values: oversized 2048 x (200k + 100k) multi-GB
+				// materialization bomb must be rejected in O(1), while a bounded 2048 x 128 constant shredded payload
+				// validates in O(1) and decodes cleanly.
 				{
 					const auto const_list_type = LogicalType::LIST(wrapped_int);
 					const auto shredded_type =
 					    LogicalType::STRUCT({{"unshredded", unshredded_type}, {"shredded", const_list_type}});
-					auto amp_stream = encode_single_column(STANDARD_VECTOR_SIZE, [&](Serializer &obj) {
-						obj.WriteProperty(90, "vector_type", VectorType::SHREDDED_VECTOR);
-						obj.WriteProperty(91, "shredded_type", shredded_type);
-						obj.WriteObject(92, "shredded_data", [&](Serializer &sdata) {
-							sdata.WriteProperty(100, "has_validity_mask", false);
-							sdata.WriteList(103, "children", 2, [&](Serializer::List &flist, idx_t fi) {
-								flist.WriteObject([&](Serializer &f) {
-									if (fi == 0) {
-										// FLAT_VECTOR unshredded with 2048 rows sharing CONSTANT_VECTOR values (200k).
-										f.WriteProperty(100, "has_validity_mask", false);
-										f.WriteList(103, "children", 4, [&](Serializer::List &ul, idx_t ui) {
-											ul.WriteObject([&](Serializer &uf) {
-												uf.WriteProperty(90, "vector_type", VectorType::CONSTANT_VECTOR);
-												if (ui < 3) {
-													const uint64_t lsize = (ui == 2) ? 200000ULL : 0ULL;
-													uf.WriteProperty(100, "has_validity_mask", false);
-													uf.WriteProperty<uint64_t>(104, "list_size", lsize);
-													uf.WriteList(105, "entries", 1, [&](Serializer::List &el, idx_t) {
-														el.WriteObject([&](Serializer &e) {
-															e.WriteProperty<uint64_t>(100, "offset", 0);
-															e.WriteProperty<uint64_t>(101, "length", lsize);
-														});
-													});
-													uf.WriteObject(106, "child", [&](Serializer &c) {
-														if (ui == 0) {
-															c.WriteProperty(100, "has_validity_mask", false);
-															c.WriteProperty<optional_idx>(107, "byte_data_length",
-															                              optional_idx(0));
-															c.WriteProperty(108, "length_data", &EMPTY_WIRE_BYTES, 0);
-															c.WriteProperty(109, "byte_data", &EMPTY_WIRE_BYTES, 0);
-														} else if (ui == 1) {
-															c.WriteProperty(100, "has_validity_mask", false);
-															c.WriteList(103, "children", 2,
-															            [&](Serializer::List &cl, idx_t) {
-																            cl.WriteObject([&](Serializer &cf) {
-																	            cf.WriteProperty(
-																	                100, "has_validity_mask", false);
-																	            cf.WriteProperty(102, "data",
-																	                             &EMPTY_WIRE_BYTES, 0);
-																            });
-															            });
-														} else {
-															c.WriteProperty(90, "vector_type",
-															                VectorType::CONSTANT_VECTOR);
-															c.WriteProperty(100, "has_validity_mask", false);
-															c.WriteList(
-															    103, "children", 2,
-															    [&](Serializer::List &cl, idx_t ci) {
-																    cl.WriteObject([&](Serializer &cf) {
-																	    cf.WriteProperty(100, "has_validity_mask",
-																	                     false);
-																	    if (ci == 0) {
-																		    const uint8_t tid = static_cast<uint8_t>(
-																		        VariantLogicalType::BOOL_TRUE);
-																		    cf.WriteProperty(102, "data", &tid, 1);
-																	    } else {
-																		    uint32_t zero = 0;
-																		    cf.WriteProperty(
-																		        102, "data",
-																		        reinterpret_cast<const_data_ptr_t>(
-																		            &zero),
-																		        sizeof(zero));
-																	    }
-																    });
+					const auto make_const_shredded = [&](uint64_t unshredded_n, uint64_t shredded_n) {
+						return encode_single_column(STANDARD_VECTOR_SIZE, [&](Serializer &obj) {
+							obj.WriteProperty(90, "vector_type", VectorType::SHREDDED_VECTOR);
+							obj.WriteProperty(91, "shredded_type", shredded_type);
+							obj.WriteObject(92, "shredded_data", [&](Serializer &sdata) {
+								sdata.WriteProperty(100, "has_validity_mask", false);
+								sdata.WriteList(103, "children", 2, [&](Serializer::List &flist, idx_t fi) {
+									flist.WriteObject([&](Serializer &f) {
+										if (fi == 0) {
+											// FLAT_VECTOR unshredded with 2048 rows sharing CONSTANT_VECTOR values.
+											f.WriteProperty(100, "has_validity_mask", false);
+											f.WriteList(103, "children", 4, [&](Serializer::List &ul, idx_t ui) {
+												ul.WriteObject([&](Serializer &uf) {
+													uf.WriteProperty(90, "vector_type", VectorType::CONSTANT_VECTOR);
+													if (ui < 3) {
+														const uint64_t lsize = (ui == 2) ? unshredded_n : 0ULL;
+														uf.WriteProperty(100, "has_validity_mask", false);
+														uf.WriteProperty<uint64_t>(104, "list_size", lsize);
+														uf.WriteList(
+														    105, "entries", 1, [&](Serializer::List &el, idx_t) {
+															    el.WriteObject([&](Serializer &e) {
+																    e.WriteProperty<uint64_t>(100, "offset", 0);
+																    e.WriteProperty<uint64_t>(101, "length", lsize);
 															    });
-														}
-													});
-												} else {
-													uf.WriteProperty(100, "has_validity_mask", false);
-													uf.WriteProperty<optional_idx>(107, "byte_data_length",
-													                               optional_idx(0));
-													const uint32_t zero = 0;
-													uf.WriteProperty(108, "length_data",
-													                 reinterpret_cast<const_data_ptr_t>(&zero),
-													                 sizeof(zero));
-													uf.WriteProperty(109, "byte_data", &EMPTY_WIRE_BYTES, 0);
-												}
-											});
-										});
-									} else {
-										// CONSTANT_VECTOR LIST with 100k elements referencing CONSTANT_VECTOR leaf.
-										f.WriteProperty(90, "vector_type", VectorType::CONSTANT_VECTOR);
-										f.WriteProperty(100, "has_validity_mask", false);
-										f.WriteProperty<uint64_t>(104, "list_size", 100000);
-										f.WriteList(105, "entries", 1, [&](Serializer::List &el, idx_t) {
-											el.WriteObject([&](Serializer &e) {
-												e.WriteProperty<uint64_t>(100, "offset", 0);
-												e.WriteProperty<uint64_t>(101, "length", 100000);
-											});
-										});
-										f.WriteObject(106, "child", [&](Serializer &c) {
-											c.WriteProperty(90, "vector_type", VectorType::CONSTANT_VECTOR);
-											c.WriteProperty(100, "has_validity_mask", false);
-											c.WriteList(103, "children", 2, [&](Serializer::List &cl, idx_t ci) {
-												cl.WriteObject([&](Serializer &cf) {
-													if (ci == 0) {
-														cf.WriteProperty(100, "has_validity_mask", false);
-														int32_t v = 1;
-														cf.WriteProperty(102, "data",
-														                 reinterpret_cast<const_data_ptr_t>(&v),
-														                 sizeof(v));
+														    });
+														uf.WriteObject(106, "child", [&](Serializer &c) {
+															if (ui == 0) {
+																c.WriteProperty(100, "has_validity_mask", false);
+																c.WriteProperty<optional_idx>(107, "byte_data_length",
+																                              optional_idx(0));
+																c.WriteProperty(108, "length_data", &EMPTY_WIRE_BYTES,
+																                0);
+																c.WriteProperty(109, "byte_data", &EMPTY_WIRE_BYTES, 0);
+															} else if (ui == 1) {
+																c.WriteProperty(100, "has_validity_mask", false);
+																c.WriteList(
+																    103, "children", 2,
+																    [&](Serializer::List &cl, idx_t) {
+																	    cl.WriteObject([&](Serializer &cf) {
+																		    cf.WriteProperty(100, "has_validity_mask",
+																		                     false);
+																		    cf.WriteProperty(102, "data",
+																		                     &EMPTY_WIRE_BYTES, 0);
+																	    });
+																    });
+															} else {
+																c.WriteProperty(90, "vector_type",
+																                VectorType::CONSTANT_VECTOR);
+																c.WriteProperty(100, "has_validity_mask", false);
+																c.WriteList(
+																    103, "children", 2,
+																    [&](Serializer::List &cl, idx_t ci) {
+																	    cl.WriteObject([&](Serializer &cf) {
+																		    cf.WriteProperty(100, "has_validity_mask",
+																		                     false);
+																		    if (ci == 0) {
+																			    const uint8_t tid =
+																			        static_cast<uint8_t>(
+																			            VariantLogicalType::BOOL_TRUE);
+																			    cf.WriteProperty(102, "data", &tid, 1);
+																		    } else {
+																			    uint32_t zero = 0;
+																			    cf.WriteProperty(
+																			        102, "data",
+																			        reinterpret_cast<const_data_ptr_t>(
+																			            &zero),
+																			        sizeof(zero));
+																		    }
+																	    });
+																    });
+															}
+														});
 													} else {
-														write_validity(cf, {false});
-														uint32_t zero = 0;
-														cf.WriteProperty(102, "data",
+														uf.WriteProperty(100, "has_validity_mask", false);
+														uf.WriteProperty<optional_idx>(107, "byte_data_length",
+														                               optional_idx(0));
+														const uint32_t zero = 0;
+														uf.WriteProperty(108, "length_data",
 														                 reinterpret_cast<const_data_ptr_t>(&zero),
 														                 sizeof(zero));
+														uf.WriteProperty(109, "byte_data", &EMPTY_WIRE_BYTES, 0);
 													}
 												});
 											});
-										});
-									}
+										} else {
+											// CONSTANT_VECTOR LIST referencing CONSTANT_VECTOR leaf.
+											f.WriteProperty(90, "vector_type", VectorType::CONSTANT_VECTOR);
+											f.WriteProperty(100, "has_validity_mask", false);
+											f.WriteProperty<uint64_t>(104, "list_size", shredded_n);
+											f.WriteList(105, "entries", 1, [&](Serializer::List &el, idx_t) {
+												el.WriteObject([&](Serializer &e) {
+													e.WriteProperty<uint64_t>(100, "offset", 0);
+													e.WriteProperty<uint64_t>(101, "length", shredded_n);
+												});
+											});
+											f.WriteObject(106, "child", [&](Serializer &c) {
+												c.WriteProperty(90, "vector_type", VectorType::CONSTANT_VECTOR);
+												c.WriteProperty(100, "has_validity_mask", false);
+												c.WriteList(103, "children", 2, [&](Serializer::List &cl, idx_t ci) {
+													cl.WriteObject([&](Serializer &cf) {
+														if (ci == 0) {
+															cf.WriteProperty(100, "has_validity_mask", false);
+															int32_t v = 1;
+															cf.WriteProperty(102, "data",
+															                 reinterpret_cast<const_data_ptr_t>(&v),
+															                 sizeof(v));
+														} else {
+															write_validity(cf, {false});
+															uint32_t zero = 0;
+															cf.WriteProperty(102, "data",
+															                 reinterpret_cast<const_data_ptr_t>(&zero),
+															                 sizeof(zero));
+														}
+													});
+												});
+											});
+										}
+									});
 								});
 							});
 						});
-					});
+					};
+					auto amp_bomb = make_const_shredded(200000ULL, 100000ULL);
+					DataChunk amp_bomb_rows;
+					REQUIRE_THROWS_WITH(ChunkCodec::DecodeRows(amp_bomb.GetData(), amp_bomb.GetPosition(),
+					                                           {LogicalType::VARIANT()}, amp_bomb_rows),
+					                    Catch::Matchers::Contains("list materialization exceeds wire budget"));
+
+					auto amp_ok = make_const_shredded(128ULL, 128ULL);
 					DataChunk amp_rows;
-					ChunkCodec::DecodeRows(amp_stream.GetData(), amp_stream.GetPosition(), {LogicalType::VARIANT()},
-					                       amp_rows);
+					ChunkCodec::DecodeRows(amp_ok.GetData(), amp_ok.GetPosition(), {LogicalType::VARIANT()}, amp_rows);
 					REQUIRE(amp_rows.size() == STANDARD_VECTOR_SIZE);
 				}
 
@@ -2798,21 +2841,27 @@ TEST_CASE("ChunkCodec rejects invalid boolean, sequence, shredded, and domain ve
 						alt_sel.set_index(r, r % 2);
 					}
 					auto &alloc = Allocator::DefaultAllocator();
-					auto verify_sliced_shredded = [&](Vector &shredded_data, idx_t base_rows) {
+					auto verify_sliced_shredded = [&](Vector &shredded_data, idx_t base_rows,
+					                                  idx_t slice_rows = STANDARD_VECTOR_SIZE) {
 						FlatVector::SetSize(shredded_data, base_rows);
 						Vector base_vec(LogicalType::VARIANT(), base_rows);
 						base_vec.Shred(shredded_data, base_rows);
 						DataChunk sliced_chunk;
-						sliced_chunk.Initialize(alloc, {LogicalType::VARIANT()}, STANDARD_VECTOR_SIZE);
-						sliced_chunk.data[0].Slice(base_vec, alt_sel, STANDARD_VECTOR_SIZE);
-						sliced_chunk.SetChildCardinality(STANDARD_VECTOR_SIZE);
+						sliced_chunk.Initialize(alloc, {LogicalType::VARIANT()}, slice_rows);
+						sliced_chunk.data[0].Slice(base_vec, alt_sel, slice_rows);
+						sliced_chunk.SetChildCardinality(slice_rows);
 						for (bool compressed : {false, true}) {
 							auto msgs = ChunkCodec::Encode(0, sliced_chunk, compressed, alloc);
-							DataChunk decoded;
-							ChunkCodec::DecodeRows(msgs[0]->GetData(), msgs[0]->GetPosition(), {LogicalType::VARIANT()},
-							                       decoded, alloc);
-							decoded.Verify();
-							REQUIRE(decoded.size() == STANDARD_VECTOR_SIZE);
+							REQUIRE(!msgs.empty());
+							idx_t total_rows = 0;
+							for (const auto &msg : msgs) {
+								DataChunk decoded;
+								ChunkCodec::DecodeRows(msg->GetData(), msg->GetPosition(), {LogicalType::VARIANT()},
+								                       decoded, alloc);
+								decoded.Verify();
+								total_rows += decoded.size();
+							}
+							REQUIRE(total_rows == slice_rows);
 						}
 					};
 
@@ -2832,6 +2881,7 @@ TEST_CASE("ChunkCodec rejects invalid boolean, sequence, shredded, and domain ve
 						    1,
 						    Value::LIST(wrapped_int, {Value::STRUCT({{"typed_value", Value(LogicalType::INTEGER)},
 						                                             {"untyped_value_index", Value::UINTEGER(1)}})}));
+						verify_sliced_shredded(sd, 2, 128);
 						verify_sliced_shredded(sd, 2);
 					}
 					// Case B: 3-row shredded LIST filtered to {0, 1} leaving 1 unreferenced child in list_size = 1001.
@@ -2865,6 +2915,7 @@ TEST_CASE("ChunkCodec rejects invalid boolean, sequence, shredded, and domain ve
 							tvals[i] = 11;
 							uvals[i] = 0;
 						}
+						verify_sliced_shredded(sd, 2, 128);
 						verify_sliced_shredded(sd, 2);
 					}
 				}
@@ -3413,50 +3464,60 @@ TEST_CASE("ChunkCodec rejects invalid boolean, sequence, shredded, and domain ve
 				                    Catch::Matchers::Contains("UTF-8 validation bytes exceed wire budget"));
 			}
 
-			// Zero-row canonical VARIANT whose keys child has a validity mask must still be rejected to match
-			// VariantUtils::Verify's keys_entry.validity.CannotHaveNull() assertion.
+			// Zero-element nested canonical VARIANT (inside a 1-row LIST) whose keys child has a validity mask must
+			// still be rejected to match VariantUtils::Verify's keys_entry.validity.CannotHaveNull() assertion.
 			{
-				auto zero_row_bad_keys = encode_single_column(0, [&](Serializer &obj) {
-					obj.WriteProperty(100, "has_validity_mask", false);
-					obj.WriteList(103, "children", 4, [&](Serializer::List &flist, idx_t fi) {
-						flist.WriteObject([&](Serializer &f) {
-							if (fi == 0) {
-								f.WriteProperty(100, "has_validity_mask", false);
-								f.WriteProperty<uint64_t>(104, "list_size", 1);
-								f.WriteList(105, "entries", 0, [&](Serializer::List &, idx_t) {});
-								f.WriteObject(106, "child", [&](Serializer &c) {
-									write_validity(c, {false});
-									c.WriteProperty<optional_idx>(107, "byte_data_length", optional_idx(0));
-									const uint32_t zero = 0;
-									c.WriteProperty(108, "length_data", reinterpret_cast<const_data_ptr_t>(&zero),
-									                sizeof(zero));
-									c.WriteProperty(109, "byte_data", &EMPTY_WIRE_BYTES, 0);
-								});
-							} else if (fi == 1 || fi == 2) {
-								f.WriteProperty(100, "has_validity_mask", false);
-								f.WriteProperty<uint64_t>(104, "list_size", 0);
-								f.WriteList(105, "entries", 0, [&](Serializer::List &, idx_t) {});
-								f.WriteObject(106, "child", [&](Serializer &c) {
-									c.WriteProperty(100, "has_validity_mask", false);
-									c.WriteList(103, "children", 2, [&](Serializer::List &cl, idx_t) {
-										cl.WriteObject([&](Serializer &cf) {
-											cf.WriteProperty(100, "has_validity_mask", false);
-											cf.WriteProperty(102, "data", &EMPTY_WIRE_BYTES, 0);
+				auto zero_row_bad_keys = encode_single_column(1, [&](Serializer &outer) {
+					outer.WriteProperty(100, "has_validity_mask", false);
+					outer.WriteProperty<uint64_t>(104, "list_size", 0);
+					outer.WriteList(105, "entries", 1, [&](Serializer::List &el, idx_t) {
+						el.WriteObject([&](Serializer &e) {
+							e.WriteProperty<uint64_t>(100, "offset", 0);
+							e.WriteProperty<uint64_t>(101, "length", 0);
+						});
+					});
+					outer.WriteObject(106, "child", [&](Serializer &obj) {
+						obj.WriteProperty(100, "has_validity_mask", false);
+						obj.WriteList(103, "children", 4, [&](Serializer::List &flist, idx_t fi) {
+							flist.WriteObject([&](Serializer &f) {
+								if (fi == 0) {
+									f.WriteProperty(100, "has_validity_mask", false);
+									f.WriteProperty<uint64_t>(104, "list_size", 1);
+									f.WriteList(105, "entries", 0, [&](Serializer::List &, idx_t) {});
+									f.WriteObject(106, "child", [&](Serializer &c) {
+										write_validity(c, {false});
+										c.WriteProperty<optional_idx>(107, "byte_data_length", optional_idx(0));
+										const uint32_t zero = 0;
+										c.WriteProperty(108, "length_data", reinterpret_cast<const_data_ptr_t>(&zero),
+										                sizeof(zero));
+										c.WriteProperty(109, "byte_data", &EMPTY_WIRE_BYTES, 0);
+									});
+								} else if (fi == 1 || fi == 2) {
+									f.WriteProperty(100, "has_validity_mask", false);
+									f.WriteProperty<uint64_t>(104, "list_size", 0);
+									f.WriteList(105, "entries", 0, [&](Serializer::List &, idx_t) {});
+									f.WriteObject(106, "child", [&](Serializer &c) {
+										c.WriteProperty(100, "has_validity_mask", false);
+										c.WriteList(103, "children", 2, [&](Serializer::List &cl, idx_t) {
+											cl.WriteObject([&](Serializer &cf) {
+												cf.WriteProperty(100, "has_validity_mask", false);
+												cf.WriteProperty(102, "data", &EMPTY_WIRE_BYTES, 0);
+											});
 										});
 									});
-								});
-							} else {
-								f.WriteProperty(100, "has_validity_mask", false);
-								f.WriteProperty<optional_idx>(107, "byte_data_length", optional_idx(0));
-								f.WriteProperty(108, "length_data", &EMPTY_WIRE_BYTES, 0);
-								f.WriteProperty(109, "byte_data", &EMPTY_WIRE_BYTES, 0);
-							}
+								} else {
+									f.WriteProperty(100, "has_validity_mask", false);
+									f.WriteProperty<optional_idx>(107, "byte_data_length", optional_idx(0));
+									f.WriteProperty(108, "length_data", &EMPTY_WIRE_BYTES, 0);
+									f.WriteProperty(109, "byte_data", &EMPTY_WIRE_BYTES, 0);
+								}
+							});
 						});
 					});
 				});
 				DataChunk zr_rows;
 				REQUIRE_THROWS_WITH(ChunkCodec::DecodeRows(zero_row_bad_keys.GetData(), zero_row_bad_keys.GetPosition(),
-				                                           {LogicalType::VARIANT()}, zr_rows),
+				                                           {LogicalType::LIST(LogicalType::VARIANT())}, zr_rows),
 				                    Catch::Matchers::Contains("VARIANT key cannot be NULL"));
 			}
 
@@ -3643,13 +3704,20 @@ TEST_CASE("ChunkCodec rejects invalid boolean, sequence, shredded, and domain ve
 					sliced_chunk.data[0].Slice(dict_chunk->data[0], alt_sel, STANDARD_VECTOR_SIZE);
 					sliced_chunk.SetChildCardinality(STANDARD_VECTOR_SIZE);
 					auto sliced_msgs = ChunkCodec::Encode(0, sliced_chunk, true, alloc);
-					DataChunk sliced_decoded;
-					ChunkCodec::DecodeRows(sliced_msgs[0]->GetData(), sliced_msgs[0]->GetPosition(),
-					                       {LogicalType::VARIANT()}, sliced_decoded, alloc);
-					sliced_decoded.Verify();
-					REQUIRE(sliced_decoded.size() == STANDARD_VECTOR_SIZE);
-					REQUIRE(sliced_decoded.GetValue(0, 0).ToString().size() == 100000);
-					REQUIRE(sliced_decoded.GetValue(0, 1).ToString().size() == 100000);
+					idx_t total_sliced_rows = 0;
+					for (const auto &msg : sliced_msgs) {
+						DataChunk sliced_decoded;
+						ChunkCodec::DecodeRows(msg->GetData(), msg->GetPosition(), {LogicalType::VARIANT()},
+						                       sliced_decoded, alloc);
+						sliced_decoded.Verify();
+						REQUIRE(sliced_decoded.size() > 0);
+						REQUIRE(sliced_decoded.GetValue(0, 0).ToString().size() == 100000);
+						if (sliced_decoded.size() > 1) {
+							REQUIRE(sliced_decoded.GetValue(0, 1).ToString().size() == 100000);
+						}
+						total_sliced_rows += sliced_decoded.size();
+					}
+					REQUIRE(total_sliced_rows == STANDARD_VECTOR_SIZE);
 				}
 			}
 		}
@@ -3687,7 +3755,7 @@ TEST_CASE("ChunkCodec rejects invalid boolean, sequence, shredded, and domain ve
 	    {LogicalType::BIGINT, 3, 9000000000000000000LL, -9000000000000000000LL, "sequence vector underflows range"},
 	    {LogicalType::TINYINT, 1, 200, 0, "sequence vector value is out of range"},
 	    {LogicalType::TINYINT, 1, -200, 0, "sequence vector value is out of range"},
-	    {LogicalType::TINYINT, 0, 200, 0, "sequence vector value is out of range"},
+	    {LogicalType::TINYINT, 0, 200, 0, "empty rows message"},
 	    {LogicalType::TINYINT, 1, 0, 200, "sequence vector value is out of range"},
 	    {LogicalType::TINYINT, 1, 0, -200, "sequence vector value is out of range"},
 	    {LogicalType::TINYINT, 2, 120, 10, "sequence vector overflows range"},
@@ -3701,12 +3769,19 @@ TEST_CASE("ChunkCodec rejects invalid boolean, sequence, shredded, and domain ve
 		REQUIRE_THROWS_WITH(ChunkCodec::DecodeRows(stream.GetData(), stream.GetPosition(), {tc.type}, rows),
 		                    Catch::Matchers::Contains(tc.expected_error));
 	}
-	// Valid sequences across INT8/INT16/INT32/INT64 (including zero count, zero increment, positive and negative
-	// steps).
+	// Valid sequences across INT8/INT16/INT32/INT64 (zero-row wire chunks are rejected; non-empty zero/pos/neg steps
+	// succeed).
 	for (const auto &good_type :
 	     {LogicalType::TINYINT, LogicalType::SMALLINT, LogicalType::INTEGER, LogicalType::BIGINT}) {
+		{
+			auto empty_stream = encode_seq(0, 0, 1);
+			DataChunk empty_rows;
+			REQUIRE_THROWS_WITH(
+			    ChunkCodec::DecodeRows(empty_stream.GetData(), empty_stream.GetPosition(), {good_type}, empty_rows),
+			    Catch::Matchers::Contains("empty rows message"));
+		}
 		for (const auto &params :
-		     vector<std::tuple<uint32_t, int64_t, int64_t>> {{0, 0, 1}, {3, 10, 0}, {3, 10, 2}, {3, 10, -2}}) {
+		     vector<std::tuple<uint32_t, int64_t, int64_t>> {{1, 0, 1}, {3, 10, 0}, {3, 10, 2}, {3, 10, -2}}) {
 			auto stream = encode_seq(std::get<0>(params), std::get<1>(params), std::get<2>(params));
 			DataChunk rows;
 			ChunkCodec::DecodeRows(stream.GetData(), stream.GetPosition(), {good_type}, rows);
@@ -3862,33 +3937,44 @@ TEST_CASE("ChunkCodec rejects invalid boolean, sequence, shredded, and domain ve
 		                                           {map_type}, bad_const_key_rows),
 		                    Catch::Matchers::Contains("MAP key cannot be NULL"));
 
-		// CONSTANT_VECTOR MAP child with 2048 overlapping 1,000,000-element rows validates in O(1), while overlapping
-		// FLAT_VECTOR MAP rows with nullable child/key validity are bounded by the wire-scaled validation budget.
+		// CONSTANT_VECTOR MAP child with 2048 overlapping 1,000,000-element rows (32 GiB materialized) is rejected as
+		// a materialization bomb, while a bounded overlapping CONSTANT_VECTOR MAP child (2048 x 1000) validates in
+		// O(1), and overlapping FLAT_VECTOR MAP rows with nullable child/key validity are bounded by the wire budget.
 		{
-			auto huge_const_map = encode_single_column(STANDARD_VECTOR_SIZE, [&](Serializer &obj) {
-				obj.WriteProperty(100, "has_validity_mask", false);
-				obj.WriteProperty<uint64_t>(104, "list_size", 1000000);
-				obj.WriteList(105, "entries", STANDARD_VECTOR_SIZE, [&](Serializer::List &list, idx_t) {
-					list.WriteObject([&](Serializer &entry) {
-						entry.WriteProperty<uint64_t>(100, "offset", 0);
-						entry.WriteProperty<uint64_t>(101, "length", 1000000);
+			auto make_const_map = [&](uint64_t map_len) {
+				return encode_single_column(STANDARD_VECTOR_SIZE, [&](Serializer &obj) {
+					obj.WriteProperty(100, "has_validity_mask", false);
+					obj.WriteProperty<uint64_t>(104, "list_size", map_len);
+					obj.WriteList(105, "entries", STANDARD_VECTOR_SIZE, [&](Serializer::List &list, idx_t) {
+						list.WriteObject([&](Serializer &entry) {
+							entry.WriteProperty<uint64_t>(100, "offset", 0);
+							entry.WriteProperty<uint64_t>(101, "length", map_len);
+						});
 					});
-				});
-				obj.WriteObject(106, "child", [&](Serializer &child) {
-					child.WriteProperty(90, "vector_type", VectorType::CONSTANT_VECTOR);
-					child.WriteProperty(100, "has_validity_mask", false);
-					child.WriteList(103, "children", 2, [&](Serializer::List &fields, idx_t) {
-						fields.WriteObject([&](Serializer &field) {
-							field.WriteProperty(100, "has_validity_mask", false);
-							int32_t val = 7;
-							field.WriteProperty(102, "data", reinterpret_cast<const_data_ptr_t>(&val), sizeof(val));
+					obj.WriteObject(106, "child", [&](Serializer &child) {
+						child.WriteProperty(90, "vector_type", VectorType::CONSTANT_VECTOR);
+						child.WriteProperty(100, "has_validity_mask", false);
+						child.WriteList(103, "children", 2, [&](Serializer::List &fields, idx_t) {
+							fields.WriteObject([&](Serializer &field) {
+								field.WriteProperty(100, "has_validity_mask", false);
+								int32_t val = 7;
+								field.WriteProperty(102, "data", reinterpret_cast<const_data_ptr_t>(&val), sizeof(val));
+							});
 						});
 					});
 				});
-			});
+			};
+			auto huge_const_map = make_const_map(1000000);
 			DataChunk huge_const_rows;
-			ChunkCodec::DecodeRows(huge_const_map.GetData(), huge_const_map.GetPosition(), {map_type}, huge_const_rows);
-			REQUIRE(huge_const_rows.size() == STANDARD_VECTOR_SIZE);
+			REQUIRE_THROWS_WITH(ChunkCodec::DecodeRows(huge_const_map.GetData(), huge_const_map.GetPosition(),
+			                                           {map_type}, huge_const_rows),
+			                    Catch::Matchers::Contains("list materialization exceeds wire budget"));
+
+			auto bounded_const_map = make_const_map(1000);
+			DataChunk bounded_const_rows;
+			ChunkCodec::DecodeRows(bounded_const_map.GetData(), bounded_const_map.GetPosition(), {map_type},
+			                       bounded_const_rows);
+			REQUIRE(bounded_const_rows.size() == STANDARD_VECTOR_SIZE);
 
 			// Overlapping FLAT_VECTOR MAP rows sharing a child slice (with an unreferenced NULL slot) merge intervals
 			// and validate every referenced child slot once in O(N log N + list_size) instead of tripping a step limit.
@@ -3954,16 +4040,17 @@ TEST_CASE("ChunkCodec rejects invalid boolean, sequence, shredded, and domain ve
 					REQUIRE(decoded.GetValue(0, STANDARD_VECTOR_SIZE - 1) == base_chunk->GetValue(0, 0));
 				}
 
-				// FLAT_VECTOR MAP child with CONSTANT_VECTOR(NULL) key and CONSTANT_VECTOR(valid with mask) key at
-				// huge list_size validate in O(1).
-				auto encode_const_key_map = [&](bool key_valid) {
+				// FLAT_VECTOR MAP child with CONSTANT_VECTOR(NULL) key and CONSTANT_VECTOR(valid with mask) key:
+				// UINT32_MAX list_size (34 GiB) is rejected by the materialization wire budget, while a bounded large
+				// list_size validates key NULL invariants in O(1).
+				auto encode_const_key_map = [&](bool key_valid, uint64_t list_len) {
 					return encode_single_column(1, [&](Serializer &obj) {
 						obj.WriteProperty(100, "has_validity_mask", false);
-						obj.WriteProperty<uint64_t>(104, "list_size", NumericLimits<uint32_t>::Maximum());
+						obj.WriteProperty<uint64_t>(104, "list_size", list_len);
 						obj.WriteList(105, "entries", 1, [&](Serializer::List &el, idx_t) {
 							el.WriteObject([&](Serializer &e) {
 								e.WriteProperty<uint64_t>(100, "offset", 0);
-								e.WriteProperty<uint64_t>(101, "length", NumericLimits<uint32_t>::Maximum());
+								e.WriteProperty<uint64_t>(101, "length", list_len);
 							});
 						});
 						obj.WriteObject(106, "child", [&](Serializer &ch) {
@@ -3986,12 +4073,16 @@ TEST_CASE("ChunkCodec rejects invalid boolean, sequence, shredded, and domain ve
 						});
 					});
 				};
-				auto bad_const_key = encode_const_key_map(/*key_valid=*/false);
+				auto huge_const_key = encode_const_key_map(/*key_valid=*/true, NumericLimits<uint32_t>::Maximum());
 				DataChunk ck_rows;
+				REQUIRE_THROWS_WITH(
+				    ChunkCodec::DecodeRows(huge_const_key.GetData(), huge_const_key.GetPosition(), {map_type}, ck_rows),
+				    Catch::Matchers::Contains("list materialization exceeds wire budget"));
+				auto bad_const_key = encode_const_key_map(/*key_valid=*/false, 100000);
 				REQUIRE_THROWS_WITH(
 				    ChunkCodec::DecodeRows(bad_const_key.GetData(), bad_const_key.GetPosition(), {map_type}, ck_rows),
 				    Catch::Matchers::Contains("MAP key cannot be NULL"));
-				auto ok_const_key = encode_const_key_map(/*key_valid=*/true);
+				auto ok_const_key = encode_const_key_map(/*key_valid=*/true, 100000);
 				ChunkCodec::DecodeRows(ok_const_key.GetData(), ok_const_key.GetPosition(), {map_type}, ck_rows);
 				REQUIRE(ck_rows.size() == 1);
 			}
@@ -4748,18 +4839,20 @@ TEST_CASE("ChunkCodec rejects invalid boolean, sequence, shredded, and domain ve
 		{
 			LimitData *lptr = nullptr;
 			auto bounded = make_bounded_alloc(16ULL << 20, lptr);
-			const auto big_arr = LogicalType::ARRAY(LogicalType::BIGINT, 100000);
+			// Schema-valid ARRAY(BIGINT, 16000) (256 MB <= 256 MiB wire schema cap) exercises the inner
+			// DICTIONARY_VECTOR pre-Slice materialization budget and uint32 child-count overflow checks.
+			const auto big_arr = LogicalType::ARRAY(LogicalType::BIGINT, 16000);
 			auto write_one_big_arr = [&](Serializer &a) {
 				a.WriteProperty(100, "has_validity_mask", false);
-				a.WriteProperty<uint64_t>(103, "array_size", 100000);
+				a.WriteProperty<uint64_t>(103, "array_size", 16000);
 				a.WriteObject(104, "child", [&](Serializer &c) {
 					c.WriteProperty(100, "has_validity_mask", false);
-					vector<int64_t> vals(100000, 1);
+					vector<int64_t> vals(16000, 1);
 					c.WriteProperty(102, "data", reinterpret_cast<const_data_ptr_t>(vals.data()),
 					                vals.size() * sizeof(int64_t));
 				});
 			};
-			// 2048-row DICTIONARY_VECTOR over 1-entry ARRAY(BIGINT, 100000) would materialize 2.46 GB on Slice().
+			// 2048-row DICTIONARY_VECTOR over 1-entry ARRAY(BIGINT, 16000) would materialize ~262 MB on Slice().
 			auto dict_big_arr = encode_single_column(STANDARD_VECTOR_SIZE, [&](Serializer &obj) {
 				obj.WriteProperty(90, "vector_type", VectorType::DICTIONARY_VECTOR);
 				vector<sel_t> sel(STANDARD_VECTOR_SIZE, 0);
@@ -4771,12 +4864,12 @@ TEST_CASE("ChunkCodec rejects invalid boolean, sequence, shredded, and domain ve
 			DataChunk rows;
 			REQUIRE_THROWS_WITH(
 			    ChunkCodec::DecodeRows(dict_big_arr.GetData(), dict_big_arr.GetPosition(), {big_arr}, rows, bounded),
-			    Catch::Matchers::Contains("dictionary slice materialization exceeds wire budget"));
+			    Catch::Matchers::Contains("materialization exceeds wire budget"));
 
-			// LIST(ARRAY(BIGINT, 100000)) with list_size = 50000 overflows uint32 child_count on Slice() (60 GB bomb).
+			// LIST(ARRAY(BIGINT, 16000)) with list_size = 300000 overflows uint32 child_count on Slice().
 			auto list_dict_big_arr = encode_single_column(1, [&](Serializer &obj) {
 				obj.WriteProperty(100, "has_validity_mask", false);
-				obj.WriteProperty<uint64_t>(104, "list_size", 50000);
+				obj.WriteProperty<uint64_t>(104, "list_size", 300000);
 				obj.WriteList(105, "entries", 1, [&](Serializer::List &el, idx_t) {
 					el.WriteObject([&](Serializer &e) {
 						e.WriteProperty<uint64_t>(100, "offset", 0);
@@ -4785,7 +4878,7 @@ TEST_CASE("ChunkCodec rejects invalid boolean, sequence, shredded, and domain ve
 				});
 				obj.WriteObject(106, "child", [&](Serializer &ch) {
 					ch.WriteProperty(90, "vector_type", VectorType::DICTIONARY_VECTOR);
-					vector<sel_t> sel(50000, 0);
+					vector<sel_t> sel(300000, 0);
 					ch.WriteProperty(91, "sel_vector", reinterpret_cast<const_data_ptr_t>(sel.data()),
 					                 sel.size() * sizeof(sel_t));
 					ch.WriteProperty<idx_t>(92, "dict_count", 1);
@@ -4794,7 +4887,7 @@ TEST_CASE("ChunkCodec rejects invalid boolean, sequence, shredded, and domain ve
 			});
 			REQUIRE_THROWS_WITH(ChunkCodec::DecodeRows(list_dict_big_arr.GetData(), list_dict_big_arr.GetPosition(),
 			                                           {LogicalType::LIST(big_arr)}, rows, bounded),
-			                    Catch::Matchers::Contains("dictionary slice materialization exceeds wire budget"));
+			                    Catch::Matchers::Contains("array child count exceeds maximum supported size"));
 
 			// DICTIONARY_VECTOR over ARRAY(LIST(BIGINT), 1) where LIST child is CONSTANT_VECTOR(list_size=500000):
 			// flattening the ARRAY flattens the inner LIST child in-place (4 MB > 1 MiB budget).
@@ -5154,7 +5247,7 @@ TEST_CASE("ChunkCodec rejects invalid boolean, sequence, shredded, and domain ve
 			};
 			auto shred_enum_bomb = encode_single_column(1, [&](Serializer &obj) {
 				obj.WriteProperty(90, "vector_type", VectorType::SHREDDED_VECTOR);
-				obj.WriteObject(91, "shredded_type", [&](Serializer &t) { write_enum_bomb(t, 500000000ULL); });
+				obj.WriteObject(91, "shredded_type", [&](Serializer &t) { write_enum_bomb(t, 100000ULL); });
 			});
 			DataChunk rows;
 			REQUIRE_THROWS_WITH(ChunkCodec::DecodeRows(shred_enum_bomb.GetData(), shred_enum_bomb.GetPosition(),
@@ -5163,7 +5256,7 @@ TEST_CASE("ChunkCodec rejects invalid boolean, sequence, shredded, and domain ve
 			REQUIRE(lptr->peak < 65536);
 
 			const auto type_enum_bomb =
-			    encode_type_col(serialize_raw_type([&](Serializer &t) { write_enum_bomb(t, 500000000ULL); }));
+			    encode_type_col(serialize_raw_type([&](Serializer &t) { write_enum_bomb(t, 100000ULL); }));
 			REQUIRE_THROWS_WITH(ChunkCodec::DecodeRows(type_enum_bomb.GetData(), type_enum_bomb.GetPosition(),
 			                                           {LogicalType::TYPE()}, rows, bounded),
 			                    Catch::Matchers::Contains("exceeds remaining stream bytes"));
@@ -5318,11 +5411,11 @@ TEST_CASE("ChunkCodec rejects invalid boolean, sequence, shredded, and domain ve
 			REQUIRE(tuple_rows.size() == 1);
 		}
 
-		// 5. O(1) and wire-budgeted validation for huge CONSTANT_VECTOR LIST(VARIANT), LIST(UNION), and nullable
-		// LIST(STRUCT).
+		// 5. O(1) and wire-budgeted validation for CONSTANT_VECTOR LIST(VARIANT), LIST(UNION), and nullable
+		// LIST(STRUCT), plus rejection of multi-GiB list_size amplification.
 		{
-			const uint64_t huge_size = NumericLimits<uint32_t>::Maximum();
-			// LIST(VARIANT) with list_size = UINT32_MAX and 4 CONSTANT_VECTOR fields validates in O(1).
+			const uint64_t huge_size = 4096;
+			// LIST(VARIANT) with CONSTANT_VECTOR fields validates in O(1) within the materialization budget.
 			auto huge_const_list_var = encode_single_column(1, [&](Serializer &obj) {
 				obj.WriteProperty(100, "has_validity_mask", false);
 				obj.WriteProperty<uint64_t>(104, "list_size", huge_size);
@@ -5744,10 +5837,9 @@ TEST_CASE("ChunkCodec rejects invalid boolean, sequence, shredded, and domain ve
 				Geometry::ToSpatialGeometry(le_wkb_val, spatial_bytes);
 				auto spatial_msg = encode_geom(GeometryStorageType::SPATIAL, spatial_bytes);
 				DataChunk spatial_rows;
-				ChunkCodec::DecodeRows(spatial_msg.GetData(), spatial_msg.GetPosition(), {LogicalType::GEOMETRY()},
-				                       spatial_rows);
-				spatial_rows.Verify();
-				REQUIRE(spatial_rows.GetValue(0, 0).ToString() == chunk->GetValue(0, 0).ToString());
+				REQUIRE_THROWS_WITH(ChunkCodec::DecodeRows(spatial_msg.GetData(), spatial_msg.GetPosition(),
+				                                           {LogicalType::GEOMETRY()}, spatial_rows),
+				                    Catch::Matchers::Contains("unsupported geometry format"));
 
 				// Valid big-endian WKB POINT(0 0) is normalized to canonical little-endian WKB in GEOMETRY columns...
 				string be_point(21, '\x00');
@@ -5988,12 +6080,17 @@ TEST_CASE("ChunkCodec rejects invalid boolean, sequence, shredded, and domain ve
 				sliced.data[0].Slice(base_v, sel, STANDARD_VECTOR_SIZE);
 				sliced.SetChildCardinality(STANDARD_VECTOR_SIZE);
 				auto msgs = ChunkCodec::Encode(0, sliced, /*compressed=*/true, alloc);
-				REQUIRE(msgs.size() == 1);
-				DataChunk decoded;
-				ChunkCodec::DecodeRows(msgs[0]->GetData(), msgs[0]->GetPosition(), {LogicalType::VARIANT()}, decoded,
-				                       alloc);
-				decoded.Verify();
-				REQUIRE(decoded.size() == STANDARD_VECTOR_SIZE);
+				REQUIRE_FALSE(msgs.empty());
+				idx_t total_rows = 0;
+				for (const auto &msg : msgs) {
+					DataChunk decoded;
+					ChunkCodec::DecodeRows(msg->GetData(), msg->GetPosition(), {LogicalType::VARIANT()}, decoded,
+					                       alloc);
+					decoded.Verify();
+					REQUIRE(decoded.size() > 0);
+					total_rows += decoded.size();
+				}
+				REQUIRE(total_rows == STANDARD_VECTOR_SIZE);
 			}
 		}
 
@@ -6071,7 +6168,7 @@ TEST_CASE("ChunkCodec rejects invalid boolean, sequence, shredded, and domain ve
 			DataChunk rows;
 			REQUIRE_THROWS_WITH(
 			    ChunkCodec::DecodeRows(bomb_a.GetData(), bomb_a.GetPosition(), {arr_list_var}, rows, bounded),
-			    Catch::Matchers::Contains("dictionary slice materialization exceeds wire budget"));
+			    Catch::Matchers::Contains("materialization exceeds wire budget"));
 			REQUIRE(lptr->peak < 65536);
 
 			// Trigger B: 2000 x 100 x 100 x 100 nested CONSTANT_VECTOR LISTs (>20 GiB if unshredded).
@@ -6101,7 +6198,7 @@ TEST_CASE("ChunkCodec rejects invalid boolean, sequence, shredded, and domain ve
 			});
 			REQUIRE_THROWS_WITH(
 			    ChunkCodec::DecodeRows(bomb_b.GetData(), bomb_b.GetPosition(), {arr_list_var}, rows, bounded),
-			    Catch::Matchers::Contains("dictionary slice materialization exceeds wire budget"));
+			    Catch::Matchers::Contains("materialization exceeds wire budget"));
 			REQUIRE(lptr->peak < 65536);
 		}
 

@@ -5,6 +5,7 @@
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/unordered_map.hpp"
 #include "duckskein/common/error.hpp"
+#include "duckskein/network/link.hpp"
 
 #include <arpa/inet.h>
 #include <atomic>
@@ -660,7 +661,12 @@ bool TcpStream::ReadFrame(Allocator &allocator, Frame &frame, uint32_t timeout_m
 	frame.stream_id = header.stream_id;
 	frame.payload.Reset();
 	if (header.payload_bytes > 0) {
-		auto &owner = header.payload_bytes <= MAX_CONTROL_PAYLOAD_BYTES ? Allocator::DefaultAllocator() : allocator;
+		// Data frames (EXCHANGE_ROWS) must always be charged to DuckDB's BufferManager regardless of payload size;
+		// only small control frames bypass the memory limit so query teardown and cancellation can always complete.
+		const bool is_data_frame = frame.type == static_cast<uint16_t>(MessageType::EXCHANGE_ROWS);
+		auto &owner = (!is_data_frame && header.payload_bytes <= MAX_CONTROL_PAYLOAD_BYTES)
+		                  ? Allocator::DefaultAllocator()
+		                  : allocator;
 		idx_t cap =
 		    header.payload_bytes <= INITIAL_READ_BUFFER_BYTES ? header.payload_bytes : INITIAL_READ_BUFFER_BYTES;
 		AllocatedData buffer = owner.Allocate(cap);

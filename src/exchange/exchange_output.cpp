@@ -24,9 +24,46 @@ ExchangeOutput::ExchangeOutput(uint32_t exchange_p, vector<Consumer> consumers_p
 
 ExchangeOutput::~ExchangeOutput() = default;
 
+ExchangeOutput::SendPermit::~SendPermit() {
+	Release();
+}
+
+ExchangeOutput::SendPermit::SendPermit(SendPermit &&other) noexcept
+    : owner(other.owner), reserved(other.reserved), acquired(other.acquired) {
+	other.owner = nullptr;
+	other.reserved = 0;
+	other.acquired = false;
+}
+
+ExchangeOutput::SendPermit &ExchangeOutput::SendPermit::operator=(SendPermit &&other) noexcept {
+	if (this != &other) {
+		Release();
+		owner = other.owner;
+		reserved = other.reserved;
+		acquired = other.acquired;
+		other.owner = nullptr;
+		other.reserved = 0;
+		other.acquired = false;
+	}
+	return *this;
+}
+
+void ExchangeOutput::SendPermit::Release() {
+	if (owner && reserved > 0) {
+		auto *target = owner;
+		const idx_t amount = reserved;
+		owner = nullptr;
+		reserved = 0;
+		target->ReleasePermit(amount);
+	}
+	acquired = false;
+}
+
 bool ExchangeOutput::HasRoom() const {
 	return std::all_of(consumers.begin(), consumers.end(), [this](const ConsumerState &consumer) {
-		return consumer.closed || consumer.bytes_under_way < window_bytes;
+		return consumer.closed || consumer.target.spool ||
+		       (consumer.bytes_under_way < window_bytes &&
+		        consumer.reserved_bytes < window_bytes - consumer.bytes_under_way);
 	});
 }
 
@@ -37,6 +74,34 @@ bool ExchangeOutput::CanSend(const InterruptState &interrupt_state) {
 	}
 	blocked_producers.push_back(interrupt_state);
 	return false;
+}
+
+ExchangeOutput::SendPermit ExchangeOutput::TryAcquireSendPermit(idx_t estimated_bytes,
+                                                                const InterruptState &interrupt_state) {
+	std::lock_guard<std::mutex> guard(lock);
+	if (!HasRoom()) {
+		blocked_producers.push_back(interrupt_state);
+		return {};
+	}
+	const idx_t reserve = ClampValue<idx_t>(estimated_bytes, idx_t(1), MaxValue<idx_t>(window_bytes, idx_t(1)));
+	bool any_paced = false;
+	for (auto &consumer : consumers) {
+		if (!consumer.closed && !consumer.target.spool) {
+			consumer.reserved_bytes += reserve;
+			any_paced = true;
+		}
+	}
+	return SendPermit(any_paced ? this : nullptr, any_paced ? reserve : 0);
+}
+
+void ExchangeOutput::ReleasePermit(idx_t reserved) {
+	std::unique_lock<std::mutex> guard(lock);
+	for (auto &consumer : consumers) {
+		if (!consumer.closed && !consumer.target.spool) {
+			consumer.reserved_bytes -= MinValue(reserved, consumer.reserved_bytes);
+		}
+	}
+	WakeProducers(guard);
 }
 
 bool ExchangeOutput::IsClosed() {

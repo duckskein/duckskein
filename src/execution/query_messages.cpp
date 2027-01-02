@@ -59,18 +59,54 @@ constexpr idx_t MAX_RANGE_SAMPLE_COUNT = 4096;
 constexpr idx_t MAX_RANGE_SPLITTER_COUNT = 65536;
 constexpr idx_t MAX_RANGE_PAYLOAD_BYTES = 16ULL * 1024ULL * 1024ULL;
 constexpr idx_t MAX_HALO_REQUEST_COUNT = 65536;
+constexpr idx_t MAX_ADAPTIVE_HASHES = 64;
+constexpr idx_t MAX_QUERY_WORKERS = 1024;
+constexpr idx_t MAX_QUERY_SETTINGS = 256;
+constexpr idx_t MAX_QUERY_TASKS = 512;
+constexpr idx_t MAX_QUERY_EXCHANGES = 1024;
+constexpr idx_t MAX_QUERY_FILTERS = 1024;
+constexpr idx_t MAX_QUERY_SECRETS = 256;
+constexpr idx_t MAX_SECRET_ENTRIES = 256;
 
-void CheckBoundedStrings(const vector<string> &items, idx_t max_count, idx_t max_bytes, const char *label) {
-	if (items.size() > max_count) {
-		throw SerializationException("too many %s", label);
+template <class T>
+vector<T> ReadBoundedList(Deserializer &deserializer, field_id_t field_id, const char *tag, idx_t max_count,
+                          const char *label, bool optional = false) {
+	vector<T> result;
+	const auto read_elem = [&](Deserializer::List &list, idx_t i) {
+		if (i >= max_count) {
+			throw SerializationException("too many %s", label);
+		}
+		result.push_back(list.ReadElement<T>());
+	};
+	if (optional) {
+		deserializer.ReadOptionalList(field_id, tag, read_elem);
+	} else {
+		deserializer.ReadList(field_id, tag, read_elem);
 	}
+	return result;
+}
+
+vector<string> ReadBoundedStrings(Deserializer &deserializer, field_id_t field_id, const char *tag, idx_t max_count,
+                                  idx_t max_bytes, const char *label, bool optional = false) {
+	vector<string> result;
 	idx_t total_bytes = 0;
-	for (const auto &item : items) {
+	const auto read_elem = [&](Deserializer::List &list, idx_t i) {
+		if (i >= max_count) {
+			throw SerializationException("too many %s", label);
+		}
+		auto item = list.ReadElement<string>();
 		if (item.size() > max_bytes - total_bytes) {
 			throw SerializationException("%s exceed maximum byte size", label);
 		}
 		total_bytes += item.size();
+		result.push_back(std::move(item));
+	};
+	if (optional) {
+		deserializer.ReadOptionalList(field_id, tag, read_elem);
+	} else {
+		deserializer.ReadList(field_id, tag, read_elem);
 	}
+	return result;
 }
 
 } // namespace
@@ -85,8 +121,8 @@ RangeSampleMessage RangeSampleMessage::Deserialize(Deserializer &deserializer) {
 	RangeSampleMessage result;
 	deserializer.ReadProperty(100, "exchange", result.exchange);
 	deserializer.ReadProperty(101, "total_rows", result.total_rows);
-	deserializer.ReadProperty(102, "keys", result.keys);
-	CheckBoundedStrings(result.keys, MAX_RANGE_SAMPLE_COUNT, MAX_RANGE_PAYLOAD_BYTES, "range sample keys");
+	result.keys = ReadBoundedStrings(deserializer, 102, "keys", MAX_RANGE_SAMPLE_COUNT, MAX_RANGE_PAYLOAD_BYTES,
+	                                 "range sample keys");
 	if (result.total_rows == 0 && !result.keys.empty()) {
 		throw SerializationException("range sample row count and key list are inconsistent");
 	}
@@ -101,8 +137,8 @@ void RangeSplittersMessage::Serialize(Serializer &serializer) const {
 RangeSplittersMessage RangeSplittersMessage::Deserialize(Deserializer &deserializer) {
 	RangeSplittersMessage result;
 	deserializer.ReadProperty(100, "exchange", result.exchange);
-	deserializer.ReadProperty(101, "splitters", result.splitters);
-	CheckBoundedStrings(result.splitters, MAX_RANGE_SPLITTER_COUNT, MAX_RANGE_PAYLOAD_BYTES, "range splitters");
+	result.splitters = ReadBoundedStrings(deserializer, 101, "splitters", MAX_RANGE_SPLITTER_COUNT,
+	                                      MAX_RANGE_PAYLOAD_BYTES, "range splitters");
 	for (idx_t i = 1; i < result.splitters.size(); i++) {
 		if (UnsignedByteLess(result.splitters[i], result.splitters[i - 1])) {
 			throw SerializationException("range splitters are not monotonic");
@@ -163,10 +199,8 @@ void WindowHaloRequestMessage::Serialize(Serializer &serializer) const {
 WindowHaloRequestMessage WindowHaloRequestMessage::Deserialize(Deserializer &deserializer) {
 	WindowHaloRequestMessage result;
 	deserializer.ReadProperty(100, "stage", result.stage);
-	deserializer.ReadProperty(101, "requests", result.requests);
-	if (result.requests.size() > MAX_HALO_REQUEST_COUNT) {
-		throw SerializationException("too many window halo range requests");
-	}
+	result.requests = ReadBoundedList<WindowHaloRangeSliceRequest>(
+	    deserializer, 101, "requests", MAX_HALO_REQUEST_COUNT, "window halo range requests");
 	return result;
 }
 
@@ -183,7 +217,8 @@ WindowHaloSliceMessage WindowHaloSliceMessage::Deserialize(Deserializer &deseria
 	deserializer.ReadProperty(100, "stage", result.stage);
 	deserializer.ReadProperty(101, "target_producer_idx", result.target_producer_idx);
 	deserializer.ReadProperty(102, "is_leading", result.is_leading);
-	deserializer.ReadProperty(103, "chunks", result.chunks);
+	result.chunks = ReadBoundedStrings(deserializer, 103, "chunks", MAX_HALO_FRAME_CHUNKS, MAX_HALO_TOTAL_BYTES,
+	                                   "window halo slice chunks");
 	deserializer.ReadPropertyWithDefault(104, "has_more", result.has_more);
 	ValidateHaloFrameChunks(result.chunks, {}, "slice");
 	if (result.has_more && result.chunks.empty()) {
@@ -255,14 +290,11 @@ void AdaptiveProbeStatsMessage::Serialize(Serializer &serializer) const {
 }
 
 AdaptiveProbeStatsMessage AdaptiveProbeStatsMessage::Deserialize(Deserializer &deserializer) {
-	constexpr idx_t MAX_ADAPTIVE_HASHES = 64;
 	AdaptiveProbeStatsMessage result;
 	deserializer.ReadProperty(100, "pair_id", result.pair_id);
 	deserializer.ReadProperty(101, "sampled_rows", result.sampled_rows);
-	deserializer.ReadProperty(102, "top_hashes", result.top_hashes);
-	if (result.top_hashes.size() > MAX_ADAPTIVE_HASHES) {
-		throw SerializationException("too many adaptive probe heavy-hitter hashes");
-	}
+	result.top_hashes = ReadBoundedList<AdaptiveHashCount>(deserializer, 102, "top_hashes", MAX_ADAPTIVE_HASHES,
+	                                                       "adaptive probe heavy-hitter hashes");
 	if (result.sampled_rows == 0 && !result.top_hashes.empty()) {
 		throw SerializationException("adaptive probe stats row count and heavy-hitter list are inconsistent");
 	}
@@ -285,7 +317,6 @@ void AdaptiveRouteMessage::Serialize(Serializer &serializer) const {
 }
 
 AdaptiveRouteMessage AdaptiveRouteMessage::Deserialize(Deserializer &deserializer) {
-	constexpr idx_t MAX_ADAPTIVE_HASHES = 64;
 	AdaptiveRouteMessage result;
 	deserializer.ReadProperty(100, "pair_id", result.pair_id);
 	const auto raw_mode = deserializer.ReadProperty<uint8_t>(101, "mode");
@@ -293,10 +324,8 @@ AdaptiveRouteMessage AdaptiveRouteMessage::Deserialize(Deserializer &deserialize
 		throw SerializationException("unknown adaptive route mode");
 	}
 	result.mode = static_cast<AdaptiveRouteMode>(raw_mode);
-	deserializer.ReadProperty(102, "hot_hashes", result.hot_hashes);
-	if (result.hot_hashes.size() > MAX_ADAPTIVE_HASHES) {
-		throw SerializationException("too many adaptive hot hashes");
-	}
+	result.hot_hashes =
+	    ReadBoundedList<uint64_t>(deserializer, 102, "hot_hashes", MAX_ADAPTIVE_HASHES, "adaptive hot hashes");
 	if (result.mode != AdaptiveRouteMode::HYBRID_SKEW && !result.hot_hashes.empty()) {
 		throw SerializationException("hot hashes are only valid for HYBRID_SKEW adaptive routing");
 	}
@@ -371,8 +400,11 @@ StartQueryMessage StartQueryMessage::Deserialize(Deserializer &deserializer) {
 	deserializer.ReadProperty(100, "build_id", result.build_id);
 	deserializer.ReadProperty(101, "query_id", result.query_id);
 	deserializer.ReadProperty(102, "position", result.position);
-	deserializer.ReadProperty(103, "workers", result.workers);
-	deserializer.ReadList(104, "settings", [&](Deserializer::List &list, idx_t) {
+	result.workers = ReadBoundedList<string>(deserializer, 103, "workers", MAX_QUERY_WORKERS, "query workers");
+	deserializer.ReadList(104, "settings", [&](Deserializer::List &list, idx_t i) {
+		if (i >= MAX_QUERY_SETTINGS) {
+			throw SerializationException("too many query session settings");
+		}
 		list.ReadObject([&](Deserializer &object) {
 			SessionSemanticsEntry entry;
 			object.ReadProperty(100, "name", entry.name);
@@ -383,11 +415,14 @@ StartQueryMessage StartQueryMessage::Deserialize(Deserializer &deserializer) {
 	result.transaction_start = timestamp_t(deserializer.ReadProperty<int64_t>(105, "transaction_start"));
 	deserializer.ReadProperty(106, "exchange_credit_bytes", result.exchange_credit_bytes);
 	deserializer.ReadProperty(107, "spool_directory", result.spool_directory);
-	deserializer.ReadProperty(108, "tasks", result.tasks);
-	deserializer.ReadProperty(109, "exchanges", result.exchanges);
-	deserializer.ReadProperty(110, "filters", result.filters);
+	result.tasks = ReadBoundedList<StageTask>(deserializer, 108, "tasks", MAX_QUERY_TASKS, "query stage tasks");
+	result.exchanges =
+	    ReadBoundedList<Exchange>(deserializer, 109, "exchanges", MAX_QUERY_EXCHANGES, "query exchanges");
+	result.filters =
+	    ReadBoundedList<RuntimeFilter>(deserializer, 110, "filters", MAX_QUERY_FILTERS, "query runtime filters");
 	deserializer.ReadProperty(111, "new_directory", result.new_directory);
-	deserializer.ReadPropertyWithDefault(112, "serialized_secrets", result.serialized_secrets);
+	result.serialized_secrets = ReadBoundedList<string>(deserializer, 112, "serialized_secrets", MAX_QUERY_SECRETS,
+	                                                    "query secrets", /*optional=*/true);
 	deserializer.ReadProperty(113, "runtime_filter_max_wait_ms", result.runtime_filter_max_wait_ms);
 	if (result.runtime_filter_max_wait_ms > MAX_RUNTIME_FILTER_MAX_WAIT_MS) {
 		throw SerializationException("runtime filter wait limit is out of range");
@@ -427,6 +462,7 @@ void StartQueryMessage::CheckBuild(const AllocatedData &payload) {
 	try {
 		BytesReadStream stream(payload.get(), payload.GetSize());
 		BinaryDeserializer deserializer(stream);
+		WireLimitsGuard limits(deserializer, stream);
 		deserializer.Begin();
 		deserializer.ReadProperty(100, "build_id", build_id);
 	} catch (const std::exception &ex) {
@@ -473,7 +509,7 @@ void StageFinishedMessage::Serialize(Serializer &serializer) const {
 StageFinishedMessage StageFinishedMessage::Deserialize(Deserializer &deserializer) {
 	StageFinishedMessage result;
 	deserializer.ReadProperty(100, "stage", result.stage);
-	deserializer.ReadProperty(101, "rows", result.rows);
+	result.rows = ReadBoundedList<idx_t>(deserializer, 101, "rows", MAX_QUERY_EXCHANGES, "too many stage row counters");
 	deserializer.ReadProperty(102, "bytes", result.bytes);
 	return result;
 }
@@ -719,7 +755,13 @@ bool ContainsAny(const LogicalType &type) {
 	}
 }
 
-Value ReadSecretValue(Deserializer &deserializer, const LogicalType &expected_type) {
+constexpr idx_t MAX_SECRET_VALUE_NODES = 65536;
+
+Value ReadSecretValue(Deserializer &deserializer, const LogicalType &expected_type, idx_t &remaining_nodes) {
+	if (remaining_nodes == 0) {
+		throw SerializationException("secret value exceeds maximum node count");
+	}
+	remaining_nodes--;
 	auto parsed_type = deserializer.ReadPropertyWithExplicitDefault<StrictSecretType>(
 	    100, "type", StrictSecretType {LogicalType::INVALID});
 	const bool has_explicit_type = parsed_type.type.id() != LogicalTypeId::INVALID;
@@ -820,7 +862,9 @@ Value ReadSecretValue(Deserializer &deserializer, const LogicalType &expected_ty
 		vector<Value> children;
 		deserializer.ReadObject(102, "value", [&](Deserializer &obj) {
 			obj.ReadList(100, "children", [&](Deserializer::List &list, idx_t) {
-				list.ReadObject([&](Deserializer &elem) { children.push_back(ReadSecretValue(elem, child_type)); });
+				list.ReadObject([&](Deserializer &elem) {
+					children.push_back(ReadSecretValue(elem, child_type, remaining_nodes));
+				});
 			});
 		});
 		return Value::LIST(child_type, std::move(children));
@@ -833,8 +877,9 @@ Value ReadSecretValue(Deserializer &deserializer, const LogicalType &expected_ty
 				if (i >= child_types.size()) {
 					throw SerializationException("too many children for secret STRUCT value");
 				}
-				list.ReadObject(
-				    [&](Deserializer &elem) { children.push_back(ReadSecretValue(elem, child_types[i].second)); });
+				list.ReadObject([&](Deserializer &elem) {
+					children.push_back(ReadSecretValue(elem, child_types[i].second, remaining_nodes));
+				});
 			});
 		});
 		if (children.size() != child_types.size()) {
@@ -851,7 +896,7 @@ Value ReadSecretValue(Deserializer &deserializer, const LogicalType &expected_ty
 		deserializer.ReadObject(102, "value", [&](Deserializer &obj) {
 			obj.ReadList(100, "children", [&](Deserializer::List &list, idx_t) {
 				list.ReadObject([&](Deserializer &elem) {
-					auto entry = ReadSecretValue(elem, entry_type);
+					auto entry = ReadSecretValue(elem, entry_type, remaining_nodes);
 					if (entry.IsNull()) {
 						throw SerializationException("secret MAP entry cannot be NULL");
 					}
@@ -888,13 +933,16 @@ void ValidateSecretMapEntrySchema(const LogicalType &entry_type) {
 unique_ptr<KeyValueSecret> DeserializeValidatedKeyValueSecret(const string &blob) {
 	BytesReadStream stream(const_data_ptr_cast(blob.data()), blob.size());
 	BinaryDeserializer deserializer(stream);
-	deserializer.SetMaxNestingLevel(MAX_WIRE_NESTING_LEVEL);
+	WireLimitsGuard limits(deserializer, stream);
 	deserializer.Begin();
 	const auto secret_type = deserializer.ReadProperty<Identifier>(100, "type");
 	const auto provider = deserializer.ReadProperty<Identifier>(101, "provider");
 	const auto secret_name = deserializer.ReadProperty<Identifier>(102, "name");
 	vector<string> scope;
-	deserializer.ReadList(103, "scope", [&](Deserializer::List &list, idx_t) {
+	deserializer.ReadList(103, "scope", [&](Deserializer::List &list, idx_t i) {
+		if (i >= MAX_SECRET_ENTRIES) {
+			throw SerializationException("secret scope exceeds maximum entry count");
+		}
 		auto prefix = list.ReadElement<string>();
 		if (!Value::StringIsValid(prefix)) {
 			throw SerializationException("secret scope contains invalid UTF-8");
@@ -910,6 +958,7 @@ unique_ptr<KeyValueSecret> DeserializeValidatedKeyValueSecret(const string &blob
 	}
 
 	auto secret = make_uniq<KeyValueSecret>(scope, secret_type, provider, secret_name);
+	idx_t remaining_secret_nodes = MAX_SECRET_VALUE_NODES;
 
 	deserializer.ReadObject(201, "secret_map", [&](Deserializer &map) {
 		const auto stored_type = map.ReadProperty<StrictSecretType>(100, "type").type;
@@ -922,7 +971,10 @@ unique_ptr<KeyValueSecret> DeserializeValidatedKeyValueSecret(const string &blob
 			throw SerializationException("secret map cannot be NULL");
 		}
 		map.ReadObject(102, "value", [&](Deserializer &obj) {
-			obj.ReadList(100, "children", [&](Deserializer::List &list, idx_t) {
+			obj.ReadList(100, "children", [&](Deserializer::List &list, idx_t i) {
+				if (i >= MAX_SECRET_ENTRIES) {
+					throw SerializationException("secret map exceeds maximum entry count");
+				}
 				list.ReadObject([&](Deserializer &entry) {
 					auto parsed_entry_type = entry.ReadPropertyWithExplicitDefault<StrictSecretType>(
 					    100, "type", StrictSecretType {LogicalType::INVALID});
@@ -945,12 +997,12 @@ unique_ptr<KeyValueSecret> DeserializeValidatedKeyValueSecret(const string &blob
 							}
 							fields.ReadObject([&](Deserializer &field) {
 								if (i == 0) {
-									key_val = ReadSecretValue(field, LogicalType::VARCHAR);
+									key_val = ReadSecretValue(field, LogicalType::VARCHAR, remaining_secret_nodes);
 									if (key_val.IsNull()) {
 										throw SerializationException("secret map key cannot be NULL");
 									}
 								} else {
-									entry_val = ReadSecretValue(field, entry_fields[1].second);
+									entry_val = ReadSecretValue(field, entry_fields[1].second, remaining_secret_nodes);
 									if (!entry_val.IsValid()) {
 										throw SerializationException("secret map value is invalid for its type");
 									}
@@ -977,9 +1029,12 @@ unique_ptr<KeyValueSecret> DeserializeValidatedKeyValueSecret(const string &blob
 			throw SerializationException("secret redact_keys cannot be NULL");
 		}
 		redact.ReadObject(102, "value", [&](Deserializer &obj) {
-			obj.ReadList(100, "children", [&](Deserializer::List &list, idx_t) {
+			obj.ReadList(100, "children", [&](Deserializer::List &list, idx_t i) {
+				if (i >= MAX_SECRET_ENTRIES) {
+					throw SerializationException("secret redact_keys exceeds maximum entry count");
+				}
 				list.ReadObject([&](Deserializer &elem) {
-					auto key_val = ReadSecretValue(elem, LogicalType::VARCHAR);
+					auto key_val = ReadSecretValue(elem, LogicalType::VARCHAR, remaining_secret_nodes);
 					if (key_val.IsNull()) {
 						throw SerializationException("secret redact_keys entry cannot be NULL");
 					}

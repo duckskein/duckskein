@@ -3038,8 +3038,8 @@ PhysicalOperator &WorkerQuery::ApplyRuntimeFilters(ClientContext &context, Physi
 									kept.reserve(all_files.size());
 									for (idx_t file_idx = 0; file_idx < all_files.size(); file_idx++) {
 										auto file = all_files[file_idx];
-										if (!file.file_index.IsValid()) {
-											file.file_index = file_idx;
+										if (!file.GetFileIndex().IsValid()) {
+											file.SetFileIndex(file_idx);
 										}
 										const auto parsed = HivePartitioning::Parse(file.path);
 										const auto it = parsed.find(hp->value);

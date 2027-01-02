@@ -13,11 +13,17 @@
 namespace duckdb {
 
 class ClientContext;
+class FileOpener;
+class LocalFileSystem;
 class LogicalGet;
 class PhysicalTableScan;
 struct MultiFileBindData;
 
 namespace duckskein {
+
+// Resolves a local path to an absolute path while preserving `..` segments verbatim (never lexically collapsing
+// `symlink/..`), stripping only redundant `.` segments and extra separators in relative suffixes.
+string ResolveAbsoluteLocalPath(LocalFileSystem &local_fs, FileOpener &opener, const string &path);
 
 struct ScanFile {
 	OpenFileInfo file;

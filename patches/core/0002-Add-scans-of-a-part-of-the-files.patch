@@ -1,99 +1,94 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: yuanyuanli615-ctrl <yuanyuanli615-ctrl@users.noreply.github.com>
-Date: Tue, 22 Dec 2026 14:51:18 +0000
+Date: Sat, 2 Jan 2027 04:16:04 +0000
 Subject: [PATCH 2/4] Add scans of a part of the files
 
 A scan can be split into scans that each read some of its files, or some
-row groups of a file. The creator of a file list says so in the entries:
-OpenFileInfo has the range of row groups to read, and the index that the
-file has in the whole scan, which the virtual column file_index returns.
-A user cannot set either of them.
+row groups of a file. The creator of a file list says so via OpenFileInfo
+accessors (GetFileIndex/SetFileIndex and GetRowGroups/SetRowGroups) backed
+by reserved internal options in ExtendedOpenFileInfo, preserving
+OpenFileInfo's binary ABI layout. A user cannot set or observe either.
 
-A reader has to declare that it supports row group ranges, as the parquet
-reader does. The others refuse such a file. A range that the file does
-not have is an error. The physical plan codec keeps both fields.
+A reader declares row-group range support via TableFunctionMultiFileWrapper
+without altering BaseFileReader or TableFunctionMultiFileSettings ABI.
+Other readers refuse such files, invalid ranges are rejected at bind and
+deserialization, and the physical plan codec preserves both fields.
 
 Seam: NATIVE_PARTIAL_FILE_SCAN
 Seam-Tests: DSK-SOURCE-001, DSK-SOURCE-002, DSK-SOURCE-003, DSK-SOURCE-005, DSK-SOURCE-016
 Seam-Upstream: none
 Seam-Removal: upstream scans can read a range of the row groups of a file
 
-diff --git a/extension/parquet/include/parquet_multi_file_info.hpp b/extension/parquet/include/parquet_multi_file_info.hpp
-index a16aaf14d52..bbde79c9d1d 100644
---- a/extension/parquet/include/parquet_multi_file_info.hpp
-+++ b/extension/parquet/include/parquet_multi_file_info.hpp
-@@ -56,6 +56,8 @@ struct ParquetReadGlobalState : public GlobalTableFunctionState {
- 	}
- 	//! Index of row group within file currently up for scanning
- 	idx_t row_group_index;
-+	//! The row group to stop at, if not at the end of the file
-+	optional_idx row_group_end;
- 	//! (Optional) pointer to physical operator performing the scan
- 	optional_ptr<const PhysicalOperator> op;
- 	//! Row groups read but not yet reported to the profiler
 diff --git a/extension/parquet/parquet_multi_file_info.cpp b/extension/parquet/parquet_multi_file_info.cpp
-index 18ec4822bcf..058fac5307c 100644
+index 18ec4822bcf..2c6fd814915 100644
 --- a/extension/parquet/parquet_multi_file_info.cpp
 +++ b/extension/parquet/parquet_multi_file_info.cpp
 @@ -147,6 +147,9 @@ static vector<ParquetMetadataCacheEntry> LoadMetadataCaches(ClientContext &conte
  	}
  	// caching is enabled - check if we have ALL of the metadata cached
  	for (auto &file : file_list.Files()) {
-+		if (file.row_groups) {
++		if (file.GetRowGroups()) {
 +			return vector<ParquetMetadataCacheEntry>();
 +		}
  		auto metadata_entry = ParquetReader::GetMetadataCacheEntry(context, file);
  		if (!metadata_entry) {
  			// no cache entry found for this file
-@@ -568,8 +571,9 @@ bool ParquetReader::TryInitializeScan(ClientContext &context, GlobalTableFunctio
+@@ -568,8 +571,10 @@ bool ParquetReader::TryInitializeScan(ClientContext &context, GlobalTableFunctio
                                        LocalTableFunctionState &lstate_p) {
  	auto &gstate = gstate_p.Cast<ParquetReadGlobalState>();
  	auto &lstate = lstate_p.Cast<ParquetReadLocalState>();
 -	if (gstate.row_group_index >= NumRowGroups()) {
 -		// scanned all row groups in this file
-+	const auto row_group_end = gstate.row_group_end.IsValid() ? gstate.row_group_end.GetIndex() : NumRowGroups();
++	const auto row_groups = file.GetRowGroups();
++	const auto row_group_end = row_groups ? row_groups->end : NumRowGroups();
 +	if (gstate.row_group_index >= row_group_end) {
 +		// scanned all row groups in this file, or all that were asked for
  		return false;
  	}
  	// The current reader has rowgroups left to be scanned
 diff --git a/extension/parquet/read_single_parquet_file.cpp b/extension/parquet/read_single_parquet_file.cpp
-index 8a6ccb35db0..76198d3424e 100644
+index c14098146ef..b8b90d1c388 100644
 --- a/extension/parquet/read_single_parquet_file.cpp
 +++ b/extension/parquet/read_single_parquet_file.cpp
-@@ -253,7 +253,18 @@ static unique_ptr<GlobalTableFunctionState> ReadSingleParquetFileInitGlobal(Clie
+@@ -285,7 +285,18 @@ static unique_ptr<GlobalTableFunctionState> ReadSingleParquetFileInitGlobal(Clie
  		// by the caller, which outlives this scan
  		reader.deletion_filter = make_uniq<BorrowedDeleteFilter>(*file_input.deletion_filter);
  	}
 -	result->max_threads = MaxValue<idx_t>(reader.NumRowGroups(), 1);
 +	idx_t row_group_count = reader.NumRowGroups();
-+	if (file_input.row_groups) {
-+		auto &range = *file_input.row_groups;
++	if (const auto row_groups = TableFunctionMultiFileWrapper::GetCurrentInitRowGroups()) {
++		const auto &range = *row_groups;
 +		if (range.start > range.end || range.end > row_group_count) {
 +			throw InvalidInputException("Row groups %llu to %llu of file \"%s\" do not exist, it has %llu", range.start,
 +			                            range.end, reader.GetFileName(), row_group_count);
 +		}
++		reader.file.SetRowGroups(range);
 +		result->state.row_group_index = range.start;
-+		result->state.row_group_end = range.end;
 +		row_group_count = range.end - range.start;
 +	}
 +	result->max_threads = MaxValue<idx_t>(row_group_count, 1);
  	return std::move(result);
  }
  
-@@ -616,6 +627,7 @@ TableFunctionMultiFileSettings ParquetScanFunction::GetMultiFileSettings() {
- 	// the order the filters are best applied in is learned while reading, and carries over to the next file
- 	settings.reuses_local_state = true;
+@@ -668,6 +679,7 @@ TableFunctionMultiFileSettings ParquetScanFunction::GetMultiFileSettings() {
  	settings.reports_bytes_scanned = true;
-+	settings.supports_row_group_range = true;
- 	settings.serialize_bind_data = SerializeReadSingleParquetFileData;
- 	settings.deserialize_bind_data = DeserializeReadSingleParquetFileData;
+ 	TableFunctionMultiFileWrapper::RegisterBindDataCodec(ReadSingleParquetFileBind, SerializeReadSingleParquetFileData,
+ 	                                                     DeserializeReadSingleParquetFileData);
++	TableFunctionMultiFileWrapper::RegisterRowGroupRangeSupport(ReadSingleParquetFileBind);
  	return settings;
+ }
+ 
 diff --git a/src/common/multi_file/multi_file_reader.cpp b/src/common/multi_file/multi_file_reader.cpp
-index 685ff1e3e41..958f682597b 100644
+index 4c15aea55a6..cb57096faa6 100644
 --- a/src/common/multi_file/multi_file_reader.cpp
 +++ b/src/common/multi_file/multi_file_reader.cpp
-@@ -772,17 +772,17 @@ void MultiFileReader::GetVirtualColumns(ClientContext &context, MultiFileReaderB
+@@ -1,4 +1,5 @@
+ #include "duckdb/common/multi_file/multi_file_reader.hpp"
++#include "duckdb/common/multi_file/table_function_multi_file.hpp"
+ #include "duckdb/function/partition_stats.hpp"
+ #include "duckdb/storage/statistics/numeric_stats.hpp"
+ #include "duckdb/storage/statistics/struct_stats.hpp"
+@@ -772,17 +773,18 @@ void MultiFileReader::GetVirtualColumns(ClientContext &context, MultiFileReaderB
  
  // Resolves `column_id` to a Value from info known without opening the file: filename, file_index,
  // or hive partitioning columns. `hive_partitions` is a caller-owned lazy cache.
@@ -110,11 +105,12 @@ index 685ff1e3e41..958f682597b 100644
  	}
  	if (column_id == MultiFileReader::COLUMN_IDENTIFIER_FILE_INDEX) {
 -		out_constant = Value::UBIGINT(file_list_idx);
-+		out_constant = Value::UBIGINT(file.file_index.IsValid() ? file.file_index.GetIndex() : file_list_idx);
++		const auto file_index = file.GetFileIndex();
++		out_constant = Value::UBIGINT(file_index.IsValid() ? file_index.GetIndex() : file_list_idx);
  		return true;
  	}
  	auto &hive = reader_bind.hive_partitioning_indexes;
-@@ -792,7 +792,7 @@ static bool TryResolvePreOpenConstant(column_t column_id, const string &file_pat
+@@ -792,7 +794,7 @@ static bool TryResolvePreOpenConstant(column_t column_id, const string &file_pat
  		return false;
  	}
  	if (!hive_partitions_parsed) {
@@ -123,7 +119,7 @@ index 685ff1e3e41..958f682597b 100644
  		hive_partitions_parsed = true;
  	}
  	auto entry = hive_partitions.find(hp->value);
-@@ -810,7 +810,6 @@ void MultiFileReader::FinalizeBind(MultiFileReaderData &reader_data, const Multi
+@@ -810,7 +812,6 @@ void MultiFileReader::FinalizeBind(MultiFileReaderData &reader_data, const Multi
                                     optional_ptr<MultiFileReaderGlobalState> global_state) {
  	// create a map of name -> column index
  	auto &local_columns = reader_data.reader->GetColumns();
@@ -131,7 +127,7 @@ index 685ff1e3e41..958f682597b 100644
  	case_insensitive_map_t<idx_t> name_map;
  	// a column a file lacks is read as NULL when the schema is a union of the files - a schema given up front instead
  	// says what such a column is read as, which the column mapper takes care of
-@@ -828,8 +827,8 @@ void MultiFileReader::FinalizeBind(MultiFileReaderData &reader_data, const Multi
+@@ -828,8 +829,8 @@ void MultiFileReader::FinalizeBind(MultiFileReaderData &reader_data, const Multi
  		auto global_idx = MultiFileGlobalIndex(i);
  		auto &col_id = global_column_ids[i];
  		auto column_id = col_id.GetPrimaryIndex();
@@ -142,12 +138,12 @@ index 685ff1e3e41..958f682597b 100644
  		                              pre_open_constant)) {
  			reader_data.constant_map.Add(global_idx, pre_open_constant);
  			continue;
-@@ -1190,23 +1189,36 @@ ReaderInitializeType MultiFileReader::InitializeReader(MultiFileReaderData &read
+@@ -1194,23 +1195,36 @@ ReaderInitializeType MultiFileReader::InitializeReader(MultiFileReaderData &read
  	                     bind_data.reader_bind, bind_data.virtual_columns);
  }
  
 +static void CheckRowGroupRangeSupport(const OpenFileInfo &file, const BaseFileReader &reader) {
-+	if (file.row_groups && !reader.SupportsRowGroupRange()) {
++	if (file.GetRowGroups() && !TableFunctionMultiFileWrapper::SupportsRowGroupRange(reader)) {
 +		throw InvalidInputException("The %s reader cannot read some row groups of file \"%s\"", reader.GetReaderType(),
 +		                            file.path);
 +	}
@@ -182,7 +178,7 @@ index 685ff1e3e41..958f682597b 100644
  }
  
  bool MultiFileReader::CanSkipFileFromFilters(ClientContext &context, const OpenFileInfo &file, idx_t file_list_idx,
-@@ -1226,7 +1238,7 @@ bool MultiFileReader::CanSkipFileFromFilters(ClientContext &context, const OpenF
+@@ -1230,7 +1244,7 @@ bool MultiFileReader::CanSkipFileFromFilters(ClientContext &context, const OpenF
  		auto projection_idx = it.GetIndex().GetIndex();
  		D_ASSERT(projection_idx < global_column_ids.size());
  		auto column_id = global_column_ids[projection_idx].GetPrimaryIndex();
@@ -192,29 +188,90 @@ index 685ff1e3e41..958f682597b 100644
  			continue;
  		}
 diff --git a/src/common/multi_file/table_function_multi_file.cpp b/src/common/multi_file/table_function_multi_file.cpp
-index 39b6c9c18ff..a1dd23a8ad6 100644
+index 539c71810fd..09c0aa7740b 100644
 --- a/src/common/multi_file/table_function_multi_file.cpp
 +++ b/src/common/multi_file/table_function_multi_file.cpp
-@@ -75,6 +75,10 @@ bool TableFunctionFileReader::UseCastMap() const {
- 	return settings.supports_cast_map;
+@@ -288,6 +288,22 @@ void TableFunctionFileReader::SetScanState(GlobalTableFunctionState &gstate) {
+ 	scan_file_count = scan_state.file_count;
  }
  
-+bool TableFunctionFileReader::SupportsRowGroupRange() const {
-+	return settings.supports_row_group_range;
++namespace {
++
++thread_local optional<RowGroupRange> current_init_row_groups;
++
++struct ScopedInitRowGroups {
++	explicit ScopedInitRowGroups(optional<RowGroupRange> range) : previous(current_init_row_groups) {
++		current_init_row_groups = range;
++	}
++	~ScopedInitRowGroups() {
++		current_init_row_groups = previous;
++	}
++	optional<RowGroupRange> previous;
++};
++
++} // namespace
++
+ void TableFunctionFileReader::InitializeFunctionState(ClientContext &context) {
+ 	CallOnce(initialize_once, [&] {
+ 		if (!function.init_global) {
+@@ -295,6 +311,7 @@ void TableFunctionFileReader::InitializeFunctionState(ClientContext &context) {
+ 		}
+ 		TableFunctionFileInitInput file_input;
+ 		auto init_input = GetInitInput(file_input);
++		ScopedInitRowGroups row_groups_scope(file.GetRowGroups());
+ 		global_state = function.init_global(context, init_input);
+ 	});
+ }
+@@ -863,6 +880,7 @@ struct BindDataCodecEntry {
+ struct BindDataCodecRegistry {
+ 	mutex lock;
+ 	vector<BindDataCodecEntry> entries;
++	vector<table_function_bind_t> row_group_range_binds;
+ };
+ 
+ BindDataCodecRegistry &GetBindDataCodecRegistry() {
+@@ -886,6 +904,40 @@ optional<BindDataCodecEntry> LookupBindDataCodec(table_function_bind_t bind) {
+ 
+ } // namespace
+ 
++void TableFunctionMultiFileWrapper::RegisterRowGroupRangeSupport(table_function_bind_t single_file_bind) {
++	if (!single_file_bind) {
++		return;
++	}
++	auto &registry = GetBindDataCodecRegistry();
++	lock_guard<mutex> guard(registry.lock);
++	for (const auto existing : registry.row_group_range_binds) {
++		if (existing == single_file_bind) {
++			return;
++		}
++	}
++	registry.row_group_range_binds.push_back(single_file_bind);
 +}
 +
- void TableFunctionFileReader::BindFunction(ClientContext &context, const TableFunctionFileReaderOptions &options,
-                                            const MultiFileOptions &file_options, bool schema_only,
-                                            optional_ptr<const FunctionData> file_bind_data) {
-@@ -266,6 +270,7 @@ TableFunctionInitInput TableFunctionFileReader::GetInitInput(TableFunctionFileIn
- 	if (!cast_map.empty()) {
- 		file_input.cast_map = cast_map;
- 	}
-+	file_input.row_groups = file.row_groups;
- 	input.multi_file_input = file_input;
- 	return input;
- }
-@@ -864,11 +869,19 @@ bool TableFunctionMultiFileWrapper::CanSerializeBindData(optional_ptr<const Func
++bool TableFunctionMultiFileWrapper::SupportsRowGroupRange(const BaseFileReader &reader) {
++	auto *tf_reader = dynamic_cast<const TableFunctionFileReader *>(&reader);
++	if (!tf_reader || !tf_reader->GetFunction().bind) {
++		return false;
++	}
++	const auto bind = tf_reader->GetFunction().bind;
++	auto &registry = GetBindDataCodecRegistry();
++	lock_guard<mutex> guard(registry.lock);
++	for (const auto existing : registry.row_group_range_binds) {
++		if (existing == bind) {
++			return true;
++		}
++	}
++	return false;
++}
++
++optional<RowGroupRange> TableFunctionMultiFileWrapper::GetCurrentInitRowGroups() {
++	return current_init_row_groups;
++}
++
+ void TableFunctionMultiFileWrapper::RegisterBindDataCodec(table_function_bind_t single_file_bind,
+                                                           table_function_serialize_bind_data_t serialize,
+                                                           table_function_deserialize_bind_data_t deserialize) {
+@@ -928,11 +980,20 @@ bool TableFunctionMultiFileWrapper::CanSerializeBindData(optional_ptr<const Func
  }
  
  void TableFunctionMultiFileWrapper::SerializeBindData(Serializer &serializer, const MultiFileBindData &bind_data) {
@@ -226,20 +283,21 @@ index 39b6c9c18ff..a1dd23a8ad6 100644
 +	auto files = bind_data.file_list->GetAllFiles();
 +	serializer.WriteList(100, "files", files.size(), [&](Serializer::List &list, idx_t i) {
 +		auto &file = files[i];
++		const auto row_groups = file.GetRowGroups();
 +		list.WriteObject([&](Serializer &object) {
 +			object.WriteProperty(100, "file", file.ToValue());
-+			object.WriteProperty(101, "file_index", file.file_index);
-+			object.WriteProperty(102, "has_row_groups", file.row_groups.has_value());
-+			if (file.row_groups) {
-+				object.WriteProperty(103, "start", file.row_groups->start);
-+				object.WriteProperty(104, "end", file.row_groups->end);
++			object.WriteProperty(101, "file_index", file.GetFileIndex());
++			object.WriteProperty(102, "has_row_groups", row_groups.has_value());
++			if (row_groups) {
++				object.WriteProperty(103, "start", row_groups->start);
++				object.WriteProperty(104, "end", row_groups->end);
 +			}
 +		});
 +	});
  	serializer.WriteProperty(101, "file_options", bind_data.file_options);
  	serializer.WriteProperty(102, "reader_bind", bind_data.reader_bind);
  	serializer.WriteProperty(103, "schema", bind_data.reader_bind.schema);
-@@ -908,9 +921,19 @@ unique_ptr<FunctionData> TableFunctionMultiFileWrapper::DeserializeBindData(Dese
+@@ -977,9 +1038,23 @@ unique_ptr<FunctionData> TableFunctionMultiFileWrapper::DeserializeBindData(Dese
  	}
  	auto result = make_uniq<MultiFileBindData>();
  	vector<OpenFileInfo> files;
@@ -249,12 +307,16 @@ index 39b6c9c18ff..a1dd23a8ad6 100644
 +	deserializer.ReadList(100, "files", [&](Deserializer::List &list, idx_t) {
 +		list.ReadObject([&](Deserializer &object) {
 +			auto file = OpenFileInfo::FromValue(object.ReadProperty<Value>(100, "file"), function.GetName());
-+			file.file_index = object.ReadProperty<optional_idx>(101, "file_index");
++			file.SetFileIndex(object.ReadProperty<optional_idx>(101, "file_index"));
 +			if (object.ReadProperty<bool>(102, "has_row_groups")) {
 +				RowGroupRange row_groups;
 +				row_groups.start = object.ReadProperty<idx_t>(103, "start");
 +				row_groups.end = object.ReadProperty<idx_t>(104, "end");
-+				file.row_groups = row_groups;
++				if (row_groups.start > row_groups.end) {
++					throw SerializationException("Physical plan codec: invalid row group range [%llu, %llu)",
++					                             row_groups.start, row_groups.end);
++				}
++				file.SetRowGroups(row_groups);
 +			}
 +			files.push_back(std::move(file));
 +		});
@@ -262,34 +324,156 @@ index 39b6c9c18ff..a1dd23a8ad6 100644
  	result->file_list = make_shared_ptr<SimpleMultiFileList>(std::move(files));
  	result->multi_file_reader = MultiFileReader::CreateDefault(function.GetName().GetIdentifierName());
  	result->interface = make_uniq<TableFunctionMultiFileWrapper>(info->function, info->settings);
-@@ -946,6 +969,10 @@ vector<PartitionStatistics> TableFunctionMultiFileWrapper::GetPartitionStats(Cli
+@@ -1190,6 +1265,10 @@ vector<PartitionStatistics> TableFunctionMultiFileWrapper::GetPartitionStats(Cli
  	if (bind_data.file_list->GetExpandResult() != FileExpandResult::SINGLE_FILE || !bind_data.initial_reader) {
  		return result;
  	}
 +	const auto first_file = bind_data.file_list->GetFirstFile();
-+	if (first_file.row_groups || bind_data.initial_reader->file.path != first_file.path) {
++	if (first_file.GetRowGroups() || bind_data.initial_reader->file.path != first_file.path) {
 +		return result;
 +	}
  	auto &reader = bind_data.initial_reader->Cast<TableFunctionFileReader>();
  	auto &function = reader.GetFunction();
  	if (!function.get_partition_stats || !reader.bind_data) {
-diff --git a/src/include/duckdb/common/multi_file/base_file_reader.hpp b/src/include/duckdb/common/multi_file/base_file_reader.hpp
-index 41d315b30ac..ac422c221b0 100644
---- a/src/include/duckdb/common/multi_file/base_file_reader.hpp
-+++ b/src/include/duckdb/common/multi_file/base_file_reader.hpp
-@@ -105,6 +105,10 @@ public:
- 		//! Whether or not to push casts into the cast map
- 		return false;
- 	}
-+	//! Whether the reader can read some row groups of its file - see OpenFileInfo::row_groups
-+	virtual bool SupportsRowGroupRange() const {
-+		return false;
+diff --git a/src/common/open_file_info.cpp b/src/common/open_file_info.cpp
+index f3433823280..6b9853f88b0 100644
+--- a/src/common/open_file_info.cpp
++++ b/src/common/open_file_info.cpp
+@@ -7,6 +7,41 @@
+ 
+ namespace duckdb {
+ 
++namespace {
++
++// Internal NUL-prefixed keys stored in ExtendedOpenFileInfo::options so OpenFileInfo keeps its exact ABI layout.
++// OpenFileInfo::FromValue rejects NUL-prefixed keys and OpenFileInfo::ToValue omits them, so users cannot set or see
++// them.
++const string &FileIndexOptionKey() {
++	static const string key("\0__file_index", 13);
++	return key;
++}
++
++const string &RowGroupStartOptionKey() {
++	static const string key("\0__row_group_start", 18);
++	return key;
++}
++
++const string &RowGroupEndOptionKey() {
++	static const string key("\0__row_group_end", 16);
++	return key;
++}
++
++bool IsInternalOptionKey(const string &key) {
++	return !key.empty() && key[0] == '\0';
++}
++
++ExtendedOpenFileInfo &MakeUniqueExtendedInfo(OpenFileInfo &file) {
++	if (!file.extended_info) {
++		file.extended_info = make_shared_ptr<ExtendedOpenFileInfo>();
++	} else if (file.extended_info.use_count() > 1) {
++		file.extended_info = make_shared_ptr<ExtendedOpenFileInfo>(*file.extended_info);
 +	}
- 	//! Adds a virtual column to be projected at the end
- 	virtual void AddVirtualColumn(column_t virtual_column_id) {
- 		throw InternalException("Reader %s does not support AddVirtualColumn", GetReaderType());
++	return *file.extended_info;
++}
++
++} // namespace
++
+ OpenFileInfo OpenFileInfo::FromValue(const Value &input, const Identifier &function_name) {
+ 	if (input.IsNull()) {
+ 		throw ParserException("%s reader cannot take NULL input as parameter", function_name);
+@@ -46,7 +81,11 @@ OpenFileInfo OpenFileInfo::FromValue(const Value &input, const Identifier &funct
+ 			// structs of its entries, which fills the options an entry did not specify with NULL
+ 			continue;
+ 		}
+-		extended_info->options[name.GetIdentifierName()] = child;
++		const auto &option_name = name.GetIdentifierName();
++		if (IsInternalOptionKey(option_name)) {
++			throw ParserException("%s reader cannot accept reserved internal file option", function_name);
++		}
++		extended_info->options[option_name] = child;
+ 	}
+ 	if (!found_path) {
+ 		throw ParserException("%s reader requires a file struct to have a \"%s\" field holding the path of the file",
+@@ -63,8 +102,14 @@ Value OpenFileInfo::ToValue() const {
+ 	// the options are kept unordered - sort them, so the same file always becomes the same value
+ 	vector<string> names;
+ 	for (auto &option : extended_info->options) {
++		if (IsInternalOptionKey(option.first)) {
++			continue;
++		}
+ 		names.push_back(option.first);
+ 	}
++	if (names.empty()) {
++		return Value(path);
++	}
+ 	std::sort(names.begin(), names.end());
+ 	child_list_t<Value> children;
+ 	children.emplace_back(PATH_FIELD, Value(path));
+@@ -74,6 +119,62 @@ Value OpenFileInfo::ToValue() const {
+ 	return Value::STRUCT(std::move(children));
+ }
+ 
++optional_idx OpenFileInfo::GetFileIndex() const {
++	if (!extended_info) {
++		return optional_idx();
++	}
++	const auto it = extended_info->options.find(FileIndexOptionKey());
++	if (it == extended_info->options.end() || it->second.IsNull()) {
++		return optional_idx();
++	}
++	return UBigIntValue::Get(it->second);
++}
++
++void OpenFileInfo::SetFileIndex(optional_idx index) {
++	if (!index.IsValid()) {
++		if (!extended_info || extended_info->options.find(FileIndexOptionKey()) == extended_info->options.end()) {
++			return;
++		}
++		auto &info = MakeUniqueExtendedInfo(*this);
++		info.options.erase(FileIndexOptionKey());
++		return;
++	}
++	auto &info = MakeUniqueExtendedInfo(*this);
++	info.options[FileIndexOptionKey()] = Value::UBIGINT(index.GetIndex());
++}
++
++optional<RowGroupRange> OpenFileInfo::GetRowGroups() const {
++	if (!extended_info) {
++		return optional<RowGroupRange>();
++	}
++	const auto start_it = extended_info->options.find(RowGroupStartOptionKey());
++	const auto end_it = extended_info->options.find(RowGroupEndOptionKey());
++	if (start_it == extended_info->options.end() || end_it == extended_info->options.end() ||
++	    start_it->second.IsNull() || end_it->second.IsNull()) {
++		return optional<RowGroupRange>();
++	}
++	RowGroupRange range;
++	range.start = UBigIntValue::Get(start_it->second);
++	range.end = UBigIntValue::Get(end_it->second);
++	return range;
++}
++
++void OpenFileInfo::SetRowGroups(optional<RowGroupRange> range) {
++	if (!range) {
++		if (!extended_info || (extended_info->options.find(RowGroupStartOptionKey()) == extended_info->options.end() &&
++		                       extended_info->options.find(RowGroupEndOptionKey()) == extended_info->options.end())) {
++			return;
++		}
++		auto &info = MakeUniqueExtendedInfo(*this);
++		info.options.erase(RowGroupStartOptionKey());
++		info.options.erase(RowGroupEndOptionKey());
++		return;
++	}
++	auto &info = MakeUniqueExtendedInfo(*this);
++	info.options[RowGroupStartOptionKey()] = Value::UBIGINT(range->start);
++	info.options[RowGroupEndOptionKey()] = Value::UBIGINT(range->end);
++}
++
+ template <>
+ bool ExtendedOpenFileInfo::TryGetOption(const string &name, bool &result) const {
+ 	auto entry = options.find(name);
 diff --git a/src/include/duckdb/common/multi_file/multi_file_function.hpp b/src/include/duckdb/common/multi_file/multi_file_function.hpp
-index fb8969574c1..60958f8f6d2 100644
+index fb8969574c1..eb95b78f27d 100644
 --- a/src/include/duckdb/common/multi_file/multi_file_function.hpp
 +++ b/src/include/duckdb/common/multi_file/multi_file_function.hpp
 @@ -846,15 +846,24 @@ public:
@@ -302,8 +486,8 @@ index fb8969574c1..60958f8f6d2 100644
 +			bool matches = bind_data.union_readers.size() == files.size();
 +			for (idx_t i = 0; matches && i < files.size(); i++) {
 +				const auto &ufile = bind_data.union_readers[i]->file;
-+				matches = ufile.path == files[i].path && ufile.row_groups == files[i].row_groups &&
-+				          ufile.file_index == files[i].file_index;
++				matches = ufile.path == files[i].path && ufile.GetRowGroups() == files[i].GetRowGroups() &&
++				          ufile.GetFileIndex() == files[i].GetFileIndex();
  			}
 -			if (result->readers.size() != file_list.GetTotalFileCount()) {
 -				result->readers.clear();
@@ -318,8 +502,8 @@ index fb8969574c1..60958f8f6d2 100644
 +			// we can only use the initial reader if it was constructed from the first file with the same slice/index
 +			const auto first_file = file_list.GetFirstFile();
 +			const auto &initial_file = bind_data.initial_reader->file;
-+			if (initial_file.path == first_file.path && initial_file.row_groups == first_file.row_groups &&
-+			    initial_file.file_index == first_file.file_index) {
++			if (initial_file.path == first_file.path && initial_file.GetRowGroups() == first_file.GetRowGroups() &&
++			    initial_file.GetFileIndex() == first_file.GetFileIndex()) {
  				result->readers.push_back(make_uniq<MultiFileReaderData>(std::move(bind_data.initial_reader)));
  			}
  		}
@@ -332,7 +516,7 @@ index fb8969574c1..60958f8f6d2 100644
 +				return nullptr;
 +			}
 +			const auto first_file = bind_data.file_list->GetFirstFile();
-+			if (first_file.row_groups || bind_data.initial_reader->file.path != first_file.path) {
++			if (first_file.GetRowGroups() || bind_data.initial_reader->file.path != first_file.path) {
  				return nullptr;
  			}
  			return bind_data.initial_reader->GetVirtualColumnStatistics(
@@ -390,7 +574,7 @@ index fb8969574c1..60958f8f6d2 100644
 +			const auto files = data.file_list->GetAllFiles();
 +			bool readers_match = data.union_readers.size() == files.size();
 +			for (idx_t i = 0; readers_match && i < files.size(); i++) {
-+				readers_match = data.union_readers[i]->file.path == files[i].path && !files[i].row_groups;
++				readers_match = data.union_readers[i]->file.path == files[i].path && !files[i].GetRowGroups();
 +			}
  			// check if we can get a cardinality estimate from the (already opened) union readers
 -			bool has_exact_cardinality = true;
@@ -399,38 +583,25 @@ index fb8969574c1..60958f8f6d2 100644
  			for (auto &union_data : data.union_readers) {
  				auto file_cardinality = union_data->TryGetCardinalityEstimate();
 diff --git a/src/include/duckdb/common/multi_file/table_function_multi_file.hpp b/src/include/duckdb/common/multi_file/table_function_multi_file.hpp
-index 0a229cd5f4d..036e5e55ba8 100644
+index 95cc50d4379..d9ac91d008b 100644
 --- a/src/include/duckdb/common/multi_file/table_function_multi_file.hpp
 +++ b/src/include/duckdb/common/multi_file/table_function_multi_file.hpp
-@@ -89,6 +89,9 @@ struct TableFunctionFileInitInput {
- 	//! TableFunctionInitInput::op is the operator all those files are read for
- 	optional_idx file_index;
- 	idx_t file_count = 1;
-+	//! (Optional) The only row groups to read of the file. Only set for functions that declare
-+	//! "supports_row_group_range"
-+	optional<RowGroupRange> row_groups;
- 
- 	//! The multi-file input of an initialization - an empty one when the function is not read as part of a
- 	//! multi-file scan
-@@ -214,6 +217,8 @@ struct TableFunctionMultiFileSettings {
- 	//! TableFunctionFileInitInput::cast_map. The function then reports the schema of its own file, and still
- 	//! produces the types of the scan
- 	bool supports_cast_map = false;
-+	//! Whether the function can read some row groups of a file - see TableFunctionFileInitInput::row_groups
-+	bool supports_row_group_range = false;
- 	//! Whether the function counts the bytes it scans, reported as operator.bytes_scanned of the scan
- 	bool reports_bytes_scanned = false;
- };
-@@ -257,6 +262,7 @@ public:
- public:
- 	string GetReaderType() const override;
- 	bool UseCastMap() const override;
-+	bool SupportsRowGroupRange() const override;
- 	shared_ptr<BaseUnionData> GetUnionData(idx_t file_idx) override;
- 	unique_ptr<BaseStatistics> GetStatistics(ClientContext &context, const Identifier &name) override;
- 	unique_ptr<BaseStatistics> GetVirtualColumnStatistics(ClientContext &context, column_t virtual_column_id) override;
+@@ -400,6 +400,13 @@ public:
+ 	                                  table_function_deserialize_bind_data_t deserialize);
+ 	//! Looks up the registered bind-data serializer for a wrapped single-file bind function, or nullptr if none.
+ 	static table_function_serialize_bind_data_t GetBindDataSerializer(table_function_bind_t single_file_bind);
++	//! Registers that a wrapped single-file bind function can scan a row-group range of a file.
++	//! Kept in a static registry rather than TableFunctionMultiFileSettings/BaseFileReader to preserve ABI layout.
++	static void RegisterRowGroupRangeSupport(table_function_bind_t single_file_bind);
++	//! Whether the given reader supports OpenFileInfo::GetRowGroups().
++	static bool SupportsRowGroupRange(const BaseFileReader &reader);
++	//! Returns the active row-group range during a wrapped single-file init_global callback, if any.
++	static optional<RowGroupRange> GetCurrentInitRowGroups();
+ 	//! Whether SerializeBindData supports the bind data of a table function. A reader of another kind, like that of a
+ 	//! table format, has state of its own
+ 	static bool CanSerializeBindData(optional_ptr<const FunctionData> bind_data);
 diff --git a/src/include/duckdb/common/open_file_info.hpp b/src/include/duckdb/common/open_file_info.hpp
-index 29d4088d96a..53c71f5bf1e 100644
+index 29d4088d96a..d27fe004db7 100644
 --- a/src/include/duckdb/common/open_file_info.hpp
 +++ b/src/include/duckdb/common/open_file_info.hpp
 @@ -10,6 +10,8 @@
@@ -462,18 +633,21 @@ index 29d4088d96a..53c71f5bf1e 100644
  struct OpenFileInfo {
  	OpenFileInfo() = default;
  	OpenFileInfo(string path_p) // NOLINT: allow implicit conversion from string
-@@ -51,6 +66,11 @@ struct OpenFileInfo {
+@@ -63,6 +78,14 @@ public:
+ 	//! The inverse of FromValue: the path as a VARCHAR when there are no options, a file struct otherwise
+ 	DUCKDB_API Value ToValue() const;
  
- 	string path;
- 	shared_ptr<ExtendedOpenFileInfo> extended_info;
-+	//! The index of the file in its scan, if that is not its index in the list that holds it: a scan can be split into
-+	//! scans of a part of the files. Like the row groups below, only the creator of a file list can set it, not a user
-+	optional_idx file_index;
-+	//! (Optional) The only row groups to read
-+	optional<RowGroupRange> row_groups;
- 
- 	//! The field of a file struct that holds the path of the file
- 	static constexpr const char *PATH_FIELD = "filename";
++	//! The index of the file in its scan, if that is not its index in the list that holds it (stored as an internal
++	//! option inside extended_info to preserve OpenFileInfo ABI layout). Only the creator of a file list can set it.
++	DUCKDB_API optional_idx GetFileIndex() const;
++	DUCKDB_API void SetFileIndex(optional_idx index);
++	//! (Optional) The only row groups to read (stored as internal options inside extended_info to preserve ABI layout).
++	DUCKDB_API optional<RowGroupRange> GetRowGroups() const;
++	DUCKDB_API void SetRowGroups(optional<RowGroupRange> range);
++
+ 	bool operator<(const OpenFileInfo &rhs) const {
+ 		return path < rhs.path;
+ 	}
 diff --git a/test/api/CMakeLists.txt b/test/api/CMakeLists.txt
 index 471ad0e93c3..2e7975206b8 100644
 --- a/test/api/CMakeLists.txt
@@ -488,18 +662,24 @@ index 471ad0e93c3..2e7975206b8 100644
      test_table_info.cpp
 diff --git a/test/api/test_partial_file_scan.cpp b/test/api/test_partial_file_scan.cpp
 new file mode 100644
-index 00000000000..9e03b121a42
+index 00000000000..fbd0341be19
 --- /dev/null
 +++ b/test/api/test_partial_file_scan.cpp
-@@ -0,0 +1,195 @@
+@@ -0,0 +1,244 @@
 +#include "catch.hpp"
 +#include "test_helpers.hpp"
 +
 +#include "duckdb/common/multi_file/multi_file_list.hpp"
 +#include "duckdb/common/multi_file/multi_file_states.hpp"
++#include "duckdb/common/serializer/memory_stream.hpp"
++#include "duckdb/execution/physical_plan_codec.hpp"
++#include "duckdb/execution/physical_plan_generator.hpp"
 +#include "duckdb/main/config.hpp"
++#include "duckdb/optimizer/optimizer.hpp"
 +#include "duckdb/optimizer/optimizer_extension.hpp"
++#include "duckdb/parser/parser.hpp"
 +#include "duckdb/planner/operator/logical_get.hpp"
++#include "duckdb/planner/planner.hpp"
 +
 +using namespace duckdb;
 +
@@ -542,11 +722,11 @@ index 00000000000..9e03b121a42
 +
 +OpenFileInfo FilePart(const string &path, idx_t file_index, idx_t start, idx_t end) {
 +	OpenFileInfo file(path);
-+	file.file_index = file_index;
++	file.SetFileIndex(file_index);
 +	RowGroupRange row_groups;
 +	row_groups.start = start;
 +	row_groups.end = end;
-+	file.row_groups = row_groups;
++	file.SetRowGroups(row_groups);
 +	return file;
 +}
 +
@@ -581,6 +761,10 @@ index 00000000000..9e03b121a42
 +} // namespace
 +
 +TEST_CASE("Test scans of a part of the files", "[api][partial_file_scan]") {
++	// ABI invariant: OpenFileInfo must not add fields beyond upstream (path + extended_info).
++	static_assert(sizeof(OpenFileInfo) == sizeof(string) + sizeof(shared_ptr<ExtendedOpenFileInfo>),
++	              "OpenFileInfo layout must remain ABI-compatible with upstream DuckDB");
++
 +	PartialScanFixture fixture;
 +	auto &paths = fixture.paths;
 +	const auto files = "['" + StringUtil::Join(paths, "', '") + "']";
@@ -588,7 +772,7 @@ index 00000000000..9e03b121a42
 +	REQUIRE_NO_FAIL(fixture.con.Query("SET debug_verify_physical_plan_codec = " + string(verify ? "true" : "false")));
 +
 +	OpenFileInfo whole(paths[1]);
-+	whole.file_index = 1;
++	whole.SetFileIndex(1);
 +	const vector<vector<OpenFileInfo>> parts {
 +	    {FilePart(paths[0], 0, 0, 5), FilePart(paths[1], 1, 0, 2)},
 +	    {FilePart(paths[1], 1, 2, 3)},
@@ -678,7 +862,7 @@ index 00000000000..9e03b121a42
 +	fixture.replaced->keep_initial_reader = false;
 +}
 +
-+TEST_CASE("Test that a user cannot set the index of a file", "[api][partial_file_scan]") {
++TEST_CASE("Test that a user cannot set internal file_index or row_groups options", "[api][partial_file_scan]") {
 +	PartialScanFixture fixture;
 +	for (const string value : {"7", "'abc'"}) {
 +		auto result = fixture.con.Query("SELECT DISTINCT file_index FROM read_parquet([{'filename': '" +
@@ -686,4 +870,43 @@ index 00000000000..9e03b121a42
 +		REQUIRE_NO_FAIL(*result);
 +		REQUIRE(CHECK_COLUMN(result, 0, {0}));
 +	}
++
++	// OpenFileInfo::FromValue rejects NUL-prefixed internal option names and ToValue omits internal options.
++	child_list_t<Value> forged;
++	forged.emplace_back("filename", Value(fixture.paths[0]));
++	forged.emplace_back(string("\0__file_index", 13), Value::UBIGINT(9));
++	REQUIRE_THROWS_AS(OpenFileInfo::FromValue(Value::STRUCT(std::move(forged)), Identifier("read_parquet")),
++	                  ParserException);
++
++	// Copy-on-write isolation and ToValue hiding internal keys.
++	OpenFileInfo orig = FilePart(fixture.paths[0], 3, 1, 4);
++	REQUIRE(orig.ToValue() == Value(fixture.paths[0]));
++	OpenFileInfo copy = orig;
++	copy.SetFileIndex(9);
++	copy.SetRowGroups(RowGroupRange {2, 3});
++	REQUIRE(orig.GetFileIndex().GetIndex() == 3);
++	REQUIRE(orig.GetRowGroups()->start == 1);
++	REQUIRE(orig.GetRowGroups()->end == 4);
++	REQUIRE(copy.GetFileIndex().GetIndex() == 9);
++	REQUIRE(copy.GetRowGroups()->start == 2);
++	REQUIRE(copy.GetRowGroups()->end == 3);
++
++	// Codec deserialization rejects inverted row_groups (start > end).
++	fixture.con.context->RunFunctionInTransaction([&]() {
++		fixture.replaced->files = vector<OpenFileInfo> {FilePart(fixture.paths[0], 0, 4, 2)};
++		Parser parser(*fixture.con.context);
++		parser.ParseQuery("SELECT i FROM read_parquet('" + fixture.paths[0] + "')");
++		Planner planner(*fixture.con.context);
++		planner.CreatePlan(std::move(parser.statements[0]));
++		Optimizer optimizer(*planner.binder, *fixture.con.context);
++		auto plan = PhysicalPlanGenerator(*fixture.con.context).Plan(optimizer.Optimize(std::move(planner.plan)));
++		fixture.replaced->files.reset();
++		MemoryStream stream;
++		PhysicalPlanCodec::Serialize(*fixture.con.context, plan->Root(), stream);
++		stream.Rewind();
++		auto restored = make_uniq<PhysicalPlan>(Allocator::Get(*fixture.con.context));
++		bound_parameter_map_t params;
++		REQUIRE_THROWS_AS(PhysicalPlanCodec::Deserialize(*fixture.con.context, stream, *restored, params),
++		                  SerializationException);
++	});
 +}

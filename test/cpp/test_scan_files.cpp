@@ -102,6 +102,14 @@ TEST_CASE("Local files of a scan are resolved to absolute paths (DSK-SOURCE-003)
 			REQUIRE(files[0].size_bytes == std::filesystem::file_size(fixture.AbsolutePath()));
 			REQUIRE(files[0].file.extended_info->options.count("last_modified") == 1);
 		}
+#ifndef _WIN32
+		// On POSIX, a literal backslash in a filename is part of the name, not a directory separator.
+		REQUIRE_FALSE(fixture.con.Query("COPY (SELECT i FROM range(10) t(i)) TO 'data/a\\b.parquet'")->HasError());
+		vector<ScanFile> backslash_files;
+		REQUIRE(resolve("SELECT sum(i) FROM read_parquet('data/a\\b.parquet'" + no_hive, backslash_files));
+		REQUIRE(backslash_files.size() == 1);
+		REQUIRE(backslash_files[0].file.path == (fixture.root / "year=2020" / "data" / "a\\b.parquet").string());
+#endif
 	}
 	SECTION("A query that sees the relative path stays local, but not one with an absolute path") {
 		vector<ScanFile> files;
@@ -213,8 +221,9 @@ TEST_CASE("Scans are split into parts of about equal size (DSK-SOURCE-006, DSK-S
 			vector<string> entries;
 			for (auto &entry : list->GetAllFiles()) {
 				entries.push_back(entry.path);
-				if (entry.row_groups) {
-					entries.back() += StringUtil::Format("[%llu,%llu)", entry.row_groups->start, entry.row_groups->end);
+				const auto rg = entry.GetRowGroups();
+				if (rg) {
+					entries.back() += StringUtil::Format("[%llu,%llu)", rg->start, rg->end);
 				}
 			}
 			parts.push_back(StringUtil::Join(entries, " "));
@@ -265,7 +274,7 @@ TEST_CASE("Scans are split into parts of about equal size (DSK-SOURCE-006, DSK-S
 			REQUIRE(entries.size() >= 3);
 			REQUIRE(entries.size() <= 4);
 			for (const auto &entry : entries) {
-				REQUIRE_FALSE(entry.row_groups.has_value());
+				REQUIRE_FALSE(entry.GetRowGroups().has_value());
 				REQUIRE(seen.insert(entry.path).second);
 			}
 		}
@@ -405,7 +414,7 @@ namespace {
 ScanFile MakeScanFile(const string &path, uint64_t size_bytes, idx_t file_index = DConstants::INVALID_INDEX) {
 	OpenFileInfo info(path);
 	if (file_index != DConstants::INVALID_INDEX) {
-		info.file_index = file_index;
+		info.SetFileIndex(file_index);
 	}
 	return ScanFile {std::move(info), size_bytes};
 }
@@ -417,7 +426,7 @@ std::map<string, string> MapWholeFilesToEndpoints(const vector<shared_ptr<MultiF
 	std::map<string, string> mapping;
 	for (idx_t w = 0; w < parts.size(); w++) {
 		for (const auto &entry : parts[w]->GetAllFiles()) {
-			REQUIRE_FALSE(entry.row_groups.has_value());
+			REQUIRE_FALSE(entry.GetRowGroups().has_value());
 			REQUIRE(mapping.emplace(entry.path, workers[w]).second);
 		}
 	}
@@ -448,9 +457,10 @@ vector<double> VerifySplitCoverage(const vector<ScanFile> &files, const vector<s
 			const idx_t total_rgs = file_rgs[entry.path];
 			idx_t start = 0;
 			idx_t end = total_rgs;
-			if (entry.row_groups.has_value()) {
-				start = entry.row_groups->start;
-				end = entry.row_groups->end;
+			const auto rg = entry.GetRowGroups();
+			if (rg.has_value()) {
+				start = rg->start;
+				end = rg->end;
 				REQUIRE(start < end);
 				REQUIRE(end <= total_rgs);
 				// A full-file range must be emitted without row_groups.
@@ -458,9 +468,10 @@ vector<double> VerifySplitCoverage(const vector<ScanFile> &files, const vector<s
 			}
 			// Adjacent ranges of the same file on the same Worker must have been coalesced.
 			if (e > 0 && entries[e - 1].path == entry.path) {
-				REQUIRE(entries[e - 1].row_groups.has_value());
-				REQUIRE(entry.row_groups.has_value());
-				REQUIRE(entries[e - 1].row_groups->end < start);
+				const auto prev_rg = entries[e - 1].GetRowGroups();
+				REQUIRE(prev_rg.has_value());
+				REQUIRE(rg.has_value());
+				REQUIRE(prev_rg->end < start);
 			}
 			for (idx_t rg = start; rg < end; rg++) {
 				REQUIRE_FALSE(covered[entry.path][rg]);
@@ -489,8 +500,9 @@ std::map<pair<string, idx_t>, string> MapRowGroupsToEndpoints(const vector<share
 		for (const auto &entry : parts[w]->GetAllFiles()) {
 			const auto it = row_groups.find(entry.path);
 			const idx_t total_rgs = it == row_groups.end() ? 1 : it->second;
-			const idx_t start = entry.row_groups ? entry.row_groups->start : 0;
-			const idx_t end = entry.row_groups ? entry.row_groups->end : total_rgs;
+			const auto rg = entry.GetRowGroups();
+			const idx_t start = rg ? rg->start : 0;
+			const idx_t end = rg ? rg->end : total_rgs;
 			for (idx_t rg = start; rg < end; rg++) {
 				REQUIRE(mapping.emplace(make_pair(entry.path, rg), workers[w]).second);
 			}
@@ -542,11 +554,12 @@ TEST_CASE("Unordered scans use bounded-load Rendezvous hashing (DSK-SOURCE-006, 
 			idx_t prev_idx = 0;
 			bool first = true;
 			for (const auto &entry : part->GetAllFiles()) {
-				REQUIRE(entry.file_index.IsValid());
+				const auto fi = entry.GetFileIndex();
+				REQUIRE(fi.IsValid());
 				if (!first) {
-					REQUIRE(entry.file_index.GetIndex() > prev_idx);
+					REQUIRE(fi.GetIndex() > prev_idx);
 				}
-				prev_idx = entry.file_index.GetIndex();
+				prev_idx = fi.GetIndex();
 				first = false;
 			}
 		}
@@ -561,7 +574,7 @@ TEST_CASE("Unordered scans use bounded-load Rendezvous hashing (DSK-SOURCE-006, 
 		std::mt19937 rng(42);
 		std::shuffle(shuffled.begin(), shuffled.end(), rng);
 		for (idx_t i = 0; i < shuffled.size(); i++) {
-			shuffled[i].file.file_index = i;
+			shuffled[i].file.SetFileIndex(i);
 		}
 		REQUIRE(MapWholeFilesToEndpoints(run_split(shuffled, four_workers), four_workers) == base_map);
 
@@ -781,7 +794,7 @@ TEST_CASE("Unordered scans use bounded-load Rendezvous hashing (DSK-SOURCE-006, 
 			VerifySplitCoverage(files, parts, row_groups);
 			for (const auto &part : parts) {
 				for (const auto &entry : part->GetAllFiles()) {
-					if ((entry.path == p0 || entry.path == p1) && !entry.row_groups.has_value()) {
+					if ((entry.path == p0 || entry.path == p1) && !entry.GetRowGroups().has_value()) {
 						observed_whole_coalesce = true;
 					}
 				}
@@ -915,11 +928,12 @@ TEST_CASE("Unordered scans use bounded-load Rendezvous hashing (DSK-SOURCE-006, 
 			REQUIRE_FALSE(entries.empty());
 			for (idx_t e = 0; e < entries.size(); e++) {
 				REQUIRE(entries[e].path == "huge.parquet");
-				REQUIRE(entries[e].row_groups.has_value());
-				const auto rg = *entries[e].row_groups;
+				const auto rg_opt = entries[e].GetRowGroups();
+				REQUIRE(rg_opt.has_value());
+				const auto rg = *rg_opt;
 				REQUIRE(rg.start < rg.end);
 				if (e > 0) {
-					REQUIRE(entries[e - 1].row_groups->end < rg.start);
+					REQUIRE(entries[e - 1].GetRowGroups()->end < rg.start);
 				}
 				ranges.emplace_back(rg.start, rg.end);
 			}
@@ -941,8 +955,9 @@ TEST_CASE("Unordered scans use bounded-load Rendezvous hashing (DSK-SOURCE-006, 
 		const auto extract_ranges = [](const shared_ptr<MultiFileList> &list) {
 			vector<pair<idx_t, idx_t>> out;
 			for (const auto &entry : list->GetAllFiles()) {
-				REQUIRE(entry.row_groups.has_value());
-				out.emplace_back(entry.row_groups->start, entry.row_groups->end);
+				const auto rg = entry.GetRowGroups();
+				REQUIRE(rg.has_value());
+				out.emplace_back(rg->start, rg->end);
 			}
 			return out;
 		};

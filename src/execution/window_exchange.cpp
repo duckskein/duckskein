@@ -1,5 +1,12 @@
+#include "duckdb/common/error_data.hpp"
+#include "duckdb/execution/physical_plan_codec.hpp"
+#include "duckdb/function/lambda_functions.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/expression/bound_lambda_expression.hpp"
+#include "duckdb/planner/filter/table_filter_functions.hpp"
+#include "duckskein/planning/snapshot_scan.hpp"
 #include "duckskein/execution/window_exchange.hpp"
-#include "duckskein/exchange/exchange.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/operator/add.hpp"
@@ -588,22 +595,76 @@ pair<idx_t, idx_t> FindValidRange(const ColumnDataCollection &collection, SortKe
 	return {0, lo};
 }
 
-bool TryValidateWindowExpression(const Expression &expr, const vector<LogicalType> &input_types, string &error) {
+constexpr idx_t MAX_WINDOW_EXPR_CHUNK_BYTES = 128ULL * 1024 * 1024;
+constexpr idx_t MAX_WINDOW_EXPR_NODES = 65536;
+
+bool TryValidateWindowExpression(const Expression &expr, string &error, idx_t &total_chunk_bytes,
+                                 idx_t &remaining_nodes) {
+	if (remaining_nodes == 0) {
+		error = "window range expression exceeds maximum node count";
+		return false;
+	}
+	remaining_nodes--;
+	const auto expr_class = expr.GetExpressionClass();
+	if (expr_class == ExpressionClass::BOUND_FUNCTION &&
+	    TableFilterFunctions::IsTableFilterFunction(expr.Cast<BoundFunctionExpression>().Function())) {
+		error = "table filter functions are disallowed in window range expression";
+		return false;
+	}
 	if (expr.IsVolatile()) {
 		error = "window range expression must not be volatile";
 		return false;
 	}
-	switch (expr.GetExpressionClass()) {
-	case ExpressionClass::BOUND_REF: {
-		const auto &ref = expr.Cast<BoundReferenceExpression>();
-		if (ref.Index() >= input_types.size() || ref.GetReturnType() != input_types[ref.Index()]) {
-			error = "window range expression references invalid column";
+	if (expr_class != ExpressionClass::BOUND_LAMBDA) {
+		try {
+			if (expr_class != ExpressionClass::BOUND_REF && expr_class != ExpressionClass::BOUND_CONSTANT &&
+			    expr_class != ExpressionClass::BOUND_PARAMETER) {
+				ValidateWireTypeWithBudget(expr.GetReturnType(), 0, total_chunk_bytes, MAX_WINDOW_EXPR_CHUNK_BYTES);
+			} else {
+				ValidateWireType(expr.GetReturnType());
+			}
+		} catch (const std::exception &ex) {
+			error = ErrorData(ex).RawMessage();
+			return false;
+		}
+	}
+	switch (expr_class) {
+	case ExpressionClass::BOUND_REF:
+		// Index and type bounds are already verified by PhysicalPlanCodec::ValidateExpression().
+		return true;
+	case ExpressionClass::BOUND_CONSTANT: {
+		try {
+			ValidateSnapshotValue(expr.Cast<BoundConstantExpression>().GetValue());
+		} catch (const std::exception &ex) {
+			error = ErrorData(ex).RawMessage();
 			return false;
 		}
 		return true;
 	}
-	case ExpressionClass::BOUND_CONSTANT:
-	case ExpressionClass::BOUND_FUNCTION:
+	case ExpressionClass::BOUND_FUNCTION: {
+		const auto &func = expr.Cast<BoundFunctionExpression>();
+		if (const auto *lambda_data = dynamic_cast<const LambdaFunctionData *>(func.BindInfo().get())) {
+			if (const auto body = lambda_data->GetLambdaExpression()) {
+				if (!TryValidateWindowExpression(*body, error, total_chunk_bytes, remaining_nodes)) {
+					return false;
+				}
+			}
+		}
+		break;
+	}
+	case ExpressionClass::BOUND_LAMBDA: {
+		const auto &lambda = expr.Cast<BoundLambdaExpression>();
+		if (lambda.LambdaExpr() &&
+		    !TryValidateWindowExpression(*lambda.LambdaExpr(), error, total_chunk_bytes, remaining_nodes)) {
+			return false;
+		}
+		for (const auto &capture : lambda.Captures()) {
+			if (capture && !TryValidateWindowExpression(*capture, error, total_chunk_bytes, remaining_nodes)) {
+				return false;
+			}
+		}
+		return true;
+	}
 	case ExpressionClass::BOUND_OPERATOR:
 	case ExpressionClass::BOUND_CASE:
 	case ExpressionClass::BOUND_CONJUNCTION:
@@ -614,16 +675,22 @@ bool TryValidateWindowExpression(const Expression &expr, const vector<LogicalTyp
 	}
 	bool ok = true;
 	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
-		if (ok && !TryValidateWindowExpression(child, input_types, error)) {
+		if (ok && !TryValidateWindowExpression(child, error, total_chunk_bytes, remaining_nodes)) {
 			ok = false;
 		}
 	});
 	return ok;
 }
 
-void ValidateWindowExpression(const Expression &expr, const vector<LogicalType> &input_types) {
+void ValidateWindowExpression(const Expression &expr, const vector<LogicalType> &input_types,
+                              idx_t *shared_chunk_bytes = nullptr, idx_t *shared_remaining_nodes = nullptr) {
+	PhysicalPlanCodec::ValidateExpression(expr, input_types, "window range expression", /*allow_aggregate=*/false);
+	idx_t local_chunk_bytes = 0;
+	idx_t local_remaining_nodes = MAX_WINDOW_EXPR_NODES;
+	idx_t &total_chunk_bytes = shared_chunk_bytes ? *shared_chunk_bytes : local_chunk_bytes;
+	idx_t &remaining_nodes = shared_remaining_nodes ? *shared_remaining_nodes : local_remaining_nodes;
 	string error;
-	if (!TryValidateWindowExpression(expr, input_types, error)) {
+	if (!TryValidateWindowExpression(expr, error, total_chunk_bytes, remaining_nodes)) {
 		throw SerializationException(error);
 	}
 }
@@ -794,10 +861,12 @@ WindowPatchSpec WindowPatchSpec::Deserialize(Deserializer &deserializer) {
 	result.stage_types = ReadCheckedWireTypes(deserializer, 101, "stage_types");
 	ValidateWireTypes(result.stage_types);
 	deserializer.ReadProperty(102, "input_column_count", result.input_column_count);
-	deserializer.ReadProperty(103, "ops", result.ops);
-	if (result.ops.size() > MAX_PATCH_OPS) {
-		throw SerializationException("too many window patch operations");
-	}
+	deserializer.ReadList(103, "ops", [&](Deserializer::List &list, idx_t i) {
+		if (i >= MAX_PATCH_OPS) {
+			throw SerializationException("too many window patch operations");
+		}
+		result.ops.push_back(list.ReadElement<WindowPatchOp>());
+	});
 	return result;
 }
 
@@ -811,10 +880,7 @@ WindowSummaryData WindowSummaryData::Deserialize(Deserializer &deserializer) {
 	WindowSummaryData result;
 	deserializer.ReadProperty(100, "row_count", result.row_count);
 	deserializer.ReadProperty(101, "distinct_groups", result.distinct_groups);
-	result.agg_totals = ReadCheckedWireScalarValues(deserializer, 102, "agg_totals");
-	if (result.agg_totals.size() > MAX_PATCH_OPS * 2) {
-		throw SerializationException("too many window summary aggregate totals");
-	}
+	result.agg_totals = ReadCheckedWireScalarValues(deserializer, 102, "agg_totals", MAX_PATCH_OPS * 2);
 	return result;
 }
 
@@ -888,10 +954,7 @@ WindowPatchData WindowPatchData::Deserialize(Deserializer &deserializer) {
 	deserializer.ReadProperty(100, "total_rows", result.total_rows);
 	deserializer.ReadProperty(101, "prefix_rows", result.prefix_rows);
 	deserializer.ReadProperty(102, "prefix_groups", result.prefix_groups);
-	result.prefix_agg_values = ReadCheckedWireScalarValues(deserializer, 103, "prefix_agg_values");
-	if (result.prefix_agg_values.size() > MAX_PATCH_OPS * 2) {
-		throw SerializationException("too many window patch aggregate values");
-	}
+	result.prefix_agg_values = ReadCheckedWireScalarValues(deserializer, 103, "prefix_agg_values", MAX_PATCH_OPS * 2);
 	return result;
 }
 
@@ -1331,26 +1394,52 @@ WindowHaloSpec WindowHaloSpec::Deserialize(Deserializer &deserializer) {
 		}
 		result.range_null_order = static_cast<OrderByNullType>(raw_null);
 		deserializer.ReadProperty(109, "range_order_expr", result.range_order_expr);
-		deserializer.ReadProperty(110, "range_leading_exprs", result.range_leading_exprs);
-		deserializer.ReadProperty(111, "range_trailing_exprs", result.range_trailing_exprs);
-		if (result.range_order_expr.size() > MAX_HALO_EXPR_BYTES ||
-		    result.range_leading_exprs.size() > MAX_HALO_EXPRS || result.range_trailing_exprs.size() > MAX_HALO_EXPRS) {
+		if (result.range_order_expr.size() > MAX_HALO_EXPR_BYTES) {
 			throw SerializationException("window halo range specification exceeds limits");
 		}
-		for (const auto &expr : result.range_leading_exprs) {
+		deserializer.ReadList(110, "range_leading_exprs", [&](Deserializer::List &list, idx_t i) {
+			if (i >= MAX_HALO_EXPRS) {
+				throw SerializationException("too many window halo range leading expressions");
+			}
+			auto expr = list.ReadElement<string>();
 			if (expr.size() > MAX_HALO_EXPR_BYTES) {
 				throw SerializationException("window halo leading bound expression exceeds limit");
 			}
-		}
-		for (const auto &expr : result.range_trailing_exprs) {
+			result.range_leading_exprs.push_back(std::move(expr));
+		});
+		deserializer.ReadList(111, "range_trailing_exprs", [&](Deserializer::List &list, idx_t i) {
+			if (i >= MAX_HALO_EXPRS) {
+				throw SerializationException("too many window halo range trailing expressions");
+			}
+			auto expr = list.ReadElement<string>();
 			if (expr.size() > MAX_HALO_EXPR_BYTES) {
 				throw SerializationException("window halo trailing bound expression exceeds limit");
 			}
-		}
+			result.range_trailing_exprs.push_back(std::move(expr));
+		});
 	}
 	deserializer.ReadProperty(112, "global_first_needs_trailing", result.global_first_needs_trailing);
 	return result;
 }
+
+namespace {
+
+void ReadBoundedHaloChunkList(Deserializer &deserializer, field_id_t field_id, const char *tag, idx_t max_count,
+                              idx_t &total_bytes, const char *label, vector<string> &out) {
+	deserializer.ReadList(field_id, tag, [&](Deserializer::List &list, idx_t i) {
+		if (i >= max_count) {
+			throw SerializationException("too many window halo %s chunks", label);
+		}
+		auto chunk = list.ReadElement<string>();
+		if (chunk.size() > MAX_HALO_TOTAL_BYTES - total_bytes) {
+			throw SerializationException("window halo %s payload exceeds limit", label);
+		}
+		total_bytes += chunk.size();
+		out.push_back(std::move(chunk));
+	});
+}
+
+} // namespace
 
 void ValidateHaloFrameChunks(const vector<string> &first, const vector<string> &second, const char *label,
                              idx_t max_multi_chunk_bytes, idx_t max_single_chunk_bytes) {
@@ -1389,9 +1478,12 @@ void WindowHaloInfoData::Serialize(Serializer &serializer) const {
 
 WindowHaloInfoData WindowHaloInfoData::Deserialize(Deserializer &deserializer) {
 	WindowHaloInfoData result;
+	idx_t total_bytes = 0;
 	deserializer.ReadProperty(100, "row_count", result.row_count);
-	deserializer.ReadProperty(101, "head_chunks", result.head_chunks);
-	deserializer.ReadProperty(102, "tail_chunks", result.tail_chunks);
+	ReadBoundedHaloChunkList(deserializer, 101, "head_chunks", MAX_HALO_FRAME_CHUNKS, total_bytes, "info",
+	                         result.head_chunks);
+	ReadBoundedHaloChunkList(deserializer, 102, "tail_chunks", MAX_HALO_FRAME_CHUNKS - result.head_chunks.size(),
+	                         total_bytes, "info", result.tail_chunks);
 	deserializer.ReadProperty(103, "has_non_null", result.has_non_null);
 	deserializer.ReadProperty(104, "first_sort_key", result.first_sort_key);
 	deserializer.ReadProperty(105, "last_sort_key", result.last_sort_key);
@@ -1439,8 +1531,11 @@ void WindowHaloDelivery::Serialize(Serializer &serializer) const {
 
 WindowHaloDelivery WindowHaloDelivery::Deserialize(Deserializer &deserializer) {
 	WindowHaloDelivery result;
-	deserializer.ReadProperty(100, "leading_chunks", result.leading_chunks);
-	deserializer.ReadProperty(101, "trailing_chunks", result.trailing_chunks);
+	idx_t total_bytes = 0;
+	ReadBoundedHaloChunkList(deserializer, 100, "leading_chunks", MAX_HALO_FRAME_CHUNKS, total_bytes, "delivery",
+	                         result.leading_chunks);
+	ReadBoundedHaloChunkList(deserializer, 101, "trailing_chunks", MAX_HALO_FRAME_CHUNKS - result.leading_chunks.size(),
+	                         total_bytes, "delivery", result.trailing_chunks);
 	ValidateHaloFrameChunks(result.leading_chunks, result.trailing_chunks, "delivery");
 	return result;
 }
@@ -1450,8 +1545,12 @@ WindowHaloDelivery WindowHaloDelivery::Deserialize(Deserializer &deserializer) {
 //===--------------------------------------------------------------------===//
 
 bool IsAllowedWindowRangeExpression(const Expression &expression, const vector<LogicalType> &input_types) {
-	string error;
-	return TryValidateWindowExpression(expression, input_types, error);
+	try {
+		ValidateWindowExpression(expression, input_types);
+		return true;
+	} catch (const SerializationException &) {
+		return false;
+	}
 }
 
 string EncodeWindowExpression(ClientContext &context, const Expression &expression) {
@@ -1468,27 +1567,55 @@ string EncodeWindowExpression(ClientContext &context, const Expression &expressi
 	return ToBytes(stream);
 }
 
+namespace {
+
+unique_ptr<Expression> DecodeWindowExpressionWithBudget(ClientContext &context, const string &bytes,
+                                                        const vector<LogicalType> &input_types,
+                                                        idx_t *shared_chunk_bytes, idx_t *shared_remaining_nodes) {
+	unique_ptr<Expression> expr;
+	try {
+		context.RunFunctionInTransaction([&]() {
+			BytesReadStream stream(const_data_ptr_cast(bytes.data()), bytes.size());
+			bound_parameter_map_t parameters;
+			StrictFunctionSerialization functions;
+			BinaryDeserializer deserializer(stream);
+			DeserializationPolicy policy;
+			policy.Disallow(LogicalTypeId::INVALID);
+			policy.Disallow(LogicalTypeId::UNBOUND);
+			policy.Disallow(LogicalTypeId::LEGACY_AGGREGATE_STATE);
+			policy.Disallow(LogicalTypeId::CHAR);
+			policy.Disallow(LogicalTypeId::POINTER);
+			policy.Disallow(LogicalTypeId::TABLE);
+			policy.Disallow(LogicalTypeId::TEMPLATE);
+			policy.Disallow(LogicalTypeId::STRING_LITERAL);
+			policy.Disallow(LogicalTypeId::INTEGER_LITERAL);
+			policy.Disallow(LogicalTypeId::VALIDITY);
+			deserializer.SetPolicy(policy);
+			WireLimitsGuard limits(deserializer, stream, MAX_WIRE_NESTING_LEVEL, MAX_WIRE_VALUE_NODES);
+			deserializer.Set<ClientContext &>(context);
+			deserializer.Set<bound_parameter_map_t &>(parameters);
+			deserializer.GetSerializationData().SetCustom(functions);
+			deserializer.Begin();
+			expr = Expression::Deserialize(deserializer);
+			deserializer.End();
+			if (!expr || stream.Remaining() != 0) {
+				throw SerializationException("malformed window range expression");
+			}
+		});
+	} catch (const SerializationException &) {
+		throw;
+	} catch (const std::exception &ex) {
+		throw SerializationException("malformed window range expression: %s", ErrorData(ex).RawMessage());
+	}
+	ValidateWindowExpression(*expr, input_types, shared_chunk_bytes, shared_remaining_nodes);
+	return expr;
+}
+
+} // namespace
+
 unique_ptr<Expression> DecodeWindowExpression(ClientContext &context, const string &bytes,
                                               const vector<LogicalType> &input_types) {
-	unique_ptr<Expression> expr;
-	context.RunFunctionInTransaction([&]() {
-		BytesReadStream stream(const_data_ptr_cast(bytes.data()), bytes.size());
-		bound_parameter_map_t parameters;
-		StrictFunctionSerialization functions;
-		BinaryDeserializer deserializer(stream);
-		deserializer.SetMaxNestingLevel(MAX_WIRE_NESTING_LEVEL);
-		deserializer.Set<ClientContext &>(context);
-		deserializer.Set<bound_parameter_map_t &>(parameters);
-		deserializer.GetSerializationData().SetCustom(functions);
-		deserializer.Begin();
-		expr = Expression::Deserialize(deserializer);
-		deserializer.End();
-		if (!expr || stream.Remaining() != 0) {
-			throw SerializationException("malformed window range expression");
-		}
-	});
-	ValidateWindowExpression(*expr, input_types);
-	return expr;
+	return DecodeWindowExpressionWithBudget(context, bytes, input_types, nullptr, nullptr);
 }
 
 WindowHaloInfoData ExtractWindowHaloInfo(ClientContext &context, const ColumnDataCollection &collection,
@@ -1506,7 +1633,10 @@ WindowHaloInfoData ExtractWindowHaloInfo(ClientContext &context, const ColumnDat
 
 	if (spec.has_range_halo) {
 		const OrderModifiers modifiers(spec.range_order_type, spec.range_null_order);
-		auto order_expr = DecodeWindowExpression(context, spec.range_order_expr, collection.Types());
+		idx_t halo_expr_chunk_bytes = 0;
+		idx_t halo_expr_remaining_nodes = MAX_WINDOW_EXPR_NODES;
+		auto order_expr = DecodeWindowExpressionWithBudget(context, spec.range_order_expr, collection.Types(),
+		                                                   &halo_expr_chunk_bytes, &halo_expr_remaining_nodes);
 		const auto order_type = order_expr->GetReturnType();
 		ExpressionExecutor order_exec(context, *order_expr);
 
@@ -1521,7 +1651,8 @@ WindowHaloInfoData ExtractWindowHaloInfo(ClientContext &context, const ColumnDat
 			evaluator.EvaluateAt(valid_range.second - 1, order_exec, eval_chunk, info.last_sort_key);
 
 			for (const auto &expr_bytes : spec.range_leading_exprs) {
-				auto bound_expr = DecodeWindowExpression(context, expr_bytes, collection.Types());
+				auto bound_expr = DecodeWindowExpressionWithBudget(context, expr_bytes, collection.Types(),
+				                                                   &halo_expr_chunk_bytes, &halo_expr_remaining_nodes);
 				if (bound_expr->GetReturnType() != order_type) {
 					throw SerializationException("window range leading bound type mismatch");
 				}
@@ -1537,7 +1668,8 @@ WindowHaloInfoData ExtractWindowHaloInfo(ClientContext &context, const ColumnDat
 				}
 			}
 			for (const auto &expr_bytes : spec.range_trailing_exprs) {
-				auto bound_expr = DecodeWindowExpression(context, expr_bytes, collection.Types());
+				auto bound_expr = DecodeWindowExpressionWithBudget(context, expr_bytes, collection.Types(),
+				                                                   &halo_expr_chunk_bytes, &halo_expr_remaining_nodes);
 				if (bound_expr->GetReturnType() != order_type) {
 					throw SerializationException("window range trailing bound type mismatch");
 				}

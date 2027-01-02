@@ -1151,7 +1151,10 @@ bool MuxConnection::PumpReads() {
 					read_payload_buf.Reset();
 					read_payload_cap = 0;
 					draining_unknown = true;
-				} else if (current_header.payload_bytes > TcpStream::MAX_CONTROL_PAYLOAD_BYTES) {
+				} else if (current_header.type == static_cast<uint16_t>(MessageType::EXCHANGE_ROWS) ||
+				           current_header.payload_bytes > TcpStream::MAX_CONTROL_PAYLOAD_BYTES) {
+					// Data frames (EXCHANGE_ROWS) always charge DuckDB's BufferManager regardless of payload size;
+					// only small control frames bypass the memory limit so teardown and cancellation can complete.
 					if (target) {
 						owner = &target->allocator;
 					} else if (is_server) {

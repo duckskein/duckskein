@@ -1,12 +1,18 @@
 #include "duckskein/exchange/exchange.hpp"
 
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/extension_type_info.hpp"
 #include "duckdb/common/limits.hpp"
 #include "duckdb/common/logical_type_info.hpp"
+#include "duckdb/common/serializer/binary_deserializer.hpp"
+#include "duckdb/common/serializer/binary_serializer.hpp"
 #include "duckdb/common/serializer/deserializer.hpp"
+#include "duckdb/common/serializer/memory_stream.hpp"
 #include "duckdb/common/serializer/serializer.hpp"
+#include "duckdb/common/types/blob.hpp"
 #include "duckdb/common/types/decimal.hpp"
 #include "duckdb/common/types/geometry.hpp"
+#include "duckdb/common/types/string_heap.hpp"
 #include "duckdb/common/unordered_set.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
 #include "duckdb/common/vector/string_vector.hpp"
@@ -16,6 +22,43 @@
 
 namespace duckdb {
 namespace duckskein {
+
+void ValidateBignumPayload(const_data_ptr_t payload, idx_t len) {
+	if (len < 4) {
+		throw SerializationException("BIGNUM payload is too short");
+	}
+	const bool is_negative = (payload[0] & 0x80U) == 0;
+	uint32_t header_bytes = 0;
+	if (is_negative) {
+		header_bytes = (static_cast<uint32_t>(static_cast<uint8_t>(~payload[0]) & 0x7FU) << 16) |
+		               (static_cast<uint32_t>(static_cast<uint8_t>(~payload[1])) << 8) |
+		               static_cast<uint32_t>(static_cast<uint8_t>(~payload[2]));
+	} else {
+		header_bytes = (static_cast<uint32_t>(payload[0] & 0x7FU) << 16) | (static_cast<uint32_t>(payload[1]) << 8) |
+		               static_cast<uint32_t>(payload[2]);
+	}
+	if (static_cast<idx_t>(header_bytes) != len - 3 || (is_negative && payload[3] == 0xFFU) ||
+	    (!is_negative && len > 4 && payload[3] == 0x00U)) {
+		throw SerializationException("BIGNUM encoding is malformed");
+	}
+}
+
+void ValidateGeometryPayload(const_data_ptr_t payload, idx_t len, const char *label) {
+	if (len > NumericLimits<uint32_t>::Maximum()) {
+		throw SerializationException("%s exceeds maximum length", label);
+	}
+	const string_t raw_wkb(const_char_ptr_cast(payload), NumericCast<uint32_t>(len));
+	StringHeap heap;
+	string_t validated;
+	try {
+		Geometry::FromBinary(raw_wkb, validated, heap, /*strict=*/true);
+	} catch (const std::exception &ex) {
+		throw SerializationException("malformed %s: %s", label, ErrorData(ex).RawMessage());
+	}
+	if (validated != raw_wkb) {
+		throw SerializationException("%s must be canonical little-endian WKB", label);
+	}
+}
 
 const char *ExchangeKindName(ExchangeKind kind) {
 	switch (kind) {
@@ -36,12 +79,32 @@ const char *ExchangeKindName(ExchangeKind kind) {
 
 namespace {
 
-// Enforces the runtime SQL type allowlist and tracks the cumulative enclosing ARRAY element product (forwarded
-// unchanged through LIST/MAP/STRUCT/TUPLE/UNION because VectorCacheEntry propagates capacity unchanged across them).
+void ChargeWireSchemaArrayBytes(idx_t array_elements, idx_t enclosing_arrays, idx_t elem_size, idx_t &total_chunk_bytes,
+                                idx_t max_chunk_bytes) {
+	const idx_t size = MaxValue<idx_t>(elem_size, 1ULL);
+	// DuckDB's VectorCacheEntry for PhysicalType::ARRAY holds both a recursive child VectorCacheEntry and an eager
+	// Vector(child_type, array_size * capacity) across all enclosing ARRAY layers simultaneously.
+	const idx_t multiplier = enclosing_arrays + 1;
+	if (array_elements > max_chunk_bytes / STANDARD_VECTOR_SIZE / size / multiplier) {
+		throw SerializationException("wire schema ARRAY allocation exceeds limit");
+	}
+	const idx_t bytes = array_elements * STANDARD_VECTOR_SIZE * size * multiplier;
+	if (bytes > max_chunk_bytes - total_chunk_bytes) {
+		throw SerializationException("wire schema ARRAY allocation exceeds limit");
+	}
+	total_chunk_bytes += bytes;
+}
+
+// Enforces the runtime SQL type allowlist, tracks the cumulative enclosing ARRAY element product and enclosing ARRAY
+// nesting count (forwarded unchanged through LIST/MAP/STRUCT/TUPLE/UNION because VectorCacheEntry and eager Vector
+// construction propagate capacity unchanged across them), and bounds total worst-case single-chunk ARRAY buffer
+// allocation across sibling fields and columns.
 // When `allow_abstract` is true (used only for Value::TYPE metadata inside ExtensionTypeInfo such as AGGREGATE_STATE
 // signatures like count(ANY)), LogicalType::ANY is accepted while all parameterized concrete types remain strictly
 // validated.
-void ValidateWireTypeInternal(const LogicalType &type, idx_t depth, idx_t array_elements, bool allow_abstract) {
+void ValidateWireTypeInternal(const LogicalType &type, idx_t depth, idx_t array_elements, idx_t enclosing_arrays,
+                              bool allow_abstract, idx_t &total_chunk_bytes,
+                              idx_t max_chunk_bytes = MAX_WIRE_SCHEMA_ARRAY_BYTES) {
 	if (depth > MAX_WIRE_TYPE_DEPTH) {
 		throw SerializationException("wire type nesting depth exceeds limit");
 	}
@@ -87,23 +150,32 @@ void ValidateWireTypeInternal(const LogicalType &type, idx_t depth, idx_t array_
 	case LogicalTypeId::BIGNUM:
 	case LogicalTypeId::GEOMETRY:
 	case LogicalTypeId::TYPE:
+		ChargeWireSchemaArrayBytes(array_elements, enclosing_arrays, GetTypeIdSize(internal), total_chunk_bytes,
+		                           max_chunk_bytes);
 		break;
 	case LogicalTypeId::ENUM:
 		if (info_type != LogicalTypeInfoType::ENUM_TYPE_INFO) {
 			throw SerializationException("ENUM wire type is missing enum type info");
 		}
+		ChargeWireSchemaArrayBytes(array_elements, enclosing_arrays, GetTypeIdSize(internal), total_chunk_bytes,
+		                           max_chunk_bytes);
 		break;
 	case LogicalTypeId::DECIMAL:
 		if (info_type != LogicalTypeInfoType::DECIMAL_TYPE_INFO ||
 		    !Decimal::IsValidWidthScale(DecimalType::GetWidth(type), DecimalType::GetScale(type))) {
 			throw SerializationException("DECIMAL wire type has invalid width or scale");
 		}
+		ChargeWireSchemaArrayBytes(array_elements, enclosing_arrays, GetTypeIdSize(internal), total_chunk_bytes,
+		                           max_chunk_bytes);
 		break;
 	case LogicalTypeId::LIST:
 		if (info_type != LogicalTypeInfoType::LIST_TYPE_INFO) {
 			throw SerializationException("LIST wire type is missing child type info");
 		}
-		ValidateWireTypeInternal(ListType::GetChildType(type), depth + 1, array_elements, allow_abstract);
+		ChargeWireSchemaArrayBytes(array_elements, enclosing_arrays, sizeof(list_entry_t), total_chunk_bytes,
+		                           max_chunk_bytes);
+		ValidateWireTypeInternal(ListType::GetChildType(type), depth + 1, array_elements, enclosing_arrays,
+		                         allow_abstract, total_chunk_bytes, max_chunk_bytes);
 		break;
 	case LogicalTypeId::MAP: {
 		if (info_type != LogicalTypeInfoType::LIST_TYPE_INFO) {
@@ -118,8 +190,12 @@ void ValidateWireTypeInternal(const LogicalType &type, idx_t depth, idx_t array_
 		    child_types[1].first.GetIdentifierName() != "value") {
 			throw SerializationException("MAP wire type child must have key and value fields");
 		}
-		ValidateWireTypeInternal(child_types[0].second, depth + 1, array_elements, allow_abstract);
-		ValidateWireTypeInternal(child_types[1].second, depth + 1, array_elements, allow_abstract);
+		ChargeWireSchemaArrayBytes(array_elements, enclosing_arrays, sizeof(list_entry_t), total_chunk_bytes,
+		                           max_chunk_bytes);
+		ValidateWireTypeInternal(child_types[0].second, depth + 1, array_elements, enclosing_arrays, allow_abstract,
+		                         total_chunk_bytes, max_chunk_bytes);
+		ValidateWireTypeInternal(child_types[1].second, depth + 1, array_elements, enclosing_arrays, allow_abstract,
+		                         total_chunk_bytes, max_chunk_bytes);
 		break;
 	}
 	case LogicalTypeId::STRUCT:
@@ -127,8 +203,11 @@ void ValidateWireTypeInternal(const LogicalType &type, idx_t depth, idx_t array_
 		if (info_type != LogicalTypeInfoType::STRUCT_TYPE_INFO) {
 			throw SerializationException("STRUCT wire type is missing child type info");
 		}
+		// Charge struct validity bitmap overhead even for empty STRUCT/TUPLE inside ARRAY.
+		ChargeWireSchemaArrayBytes(array_elements, enclosing_arrays, 1, total_chunk_bytes, max_chunk_bytes);
 		for (const auto &child : StructType::GetChildTypes(type)) {
-			ValidateWireTypeInternal(child.second, depth + 1, array_elements, allow_abstract);
+			ValidateWireTypeInternal(child.second, depth + 1, array_elements, enclosing_arrays, allow_abstract,
+			                         total_chunk_bytes, max_chunk_bytes);
 		}
 		break;
 	case LogicalTypeId::UNION: {
@@ -140,8 +219,11 @@ void ValidateWireTypeInternal(const LogicalType &type, idx_t depth, idx_t array_
 		    child_types[0].second != LogicalType::UTINYINT) {
 			throw SerializationException("UNION wire type has invalid member layout");
 		}
+		ChargeWireSchemaArrayBytes(array_elements, enclosing_arrays, sizeof(uint8_t), total_chunk_bytes,
+		                           max_chunk_bytes);
 		for (idx_t i = 1; i < child_types.size(); i++) {
-			ValidateWireTypeInternal(child_types[i].second, depth + 1, array_elements, allow_abstract);
+			ValidateWireTypeInternal(child_types[i].second, depth + 1, array_elements, enclosing_arrays, allow_abstract,
+			                         total_chunk_bytes, max_chunk_bytes);
 		}
 		break;
 	}
@@ -150,6 +232,8 @@ void ValidateWireTypeInternal(const LogicalType &type, idx_t depth, idx_t array_
 		    StructType::GetChildTypes(type) != StructType::GetChildTypes(LogicalType::VARIANT())) {
 			throw SerializationException("VARIANT wire type has invalid layout");
 		}
+		ChargeWireSchemaArrayBytes(array_elements, enclosing_arrays, sizeof(list_entry_t) * 3 + sizeof(string_t),
+		                           total_chunk_bytes, max_chunk_bytes);
 		break;
 	case LogicalTypeId::ARRAY: {
 		if (info_type != LogicalTypeInfoType::ARRAY_TYPE_INFO) {
@@ -159,7 +243,8 @@ void ValidateWireTypeInternal(const LogicalType &type, idx_t depth, idx_t array_
 		if (size == 0 || size > ArrayType::MAX_ARRAY_SIZE || size > ArrayType::MAX_ARRAY_SIZE / array_elements) {
 			throw SerializationException("ARRAY wire type has invalid size");
 		}
-		ValidateWireTypeInternal(ArrayType::GetChildType(type), depth + 1, array_elements * size, allow_abstract);
+		ValidateWireTypeInternal(ArrayType::GetChildType(type), depth + 1, array_elements * size, enclosing_arrays + 1,
+		                         allow_abstract, total_chunk_bytes, max_chunk_bytes);
 		break;
 	}
 	default:
@@ -203,37 +288,156 @@ const DeserializationPolicy &DenyAllLogicalTypes() {
 }
 
 Value ReadValidatedScalarPayload(Deserializer &deserializer, const LogicalType &type) {
+	if (type.id() == LogicalTypeId::GEOMETRY) {
+		if (deserializer.ReadProperty<bool>(101, "is_null")) {
+			return Value(type);
+		}
+		auto text = deserializer.ReadProperty<string>(102, "value");
+		const auto geometry_format = deserializer.ReadPropertyWithExplicitDefault<GeometryStorageType>(
+		    103, "geometry_format", GeometryStorageType::SPATIAL);
+		if (geometry_format != GeometryStorageType::WKB) {
+			throw SerializationException("unsupported geometry format in scalar wire value");
+		}
+		string blob;
+		try {
+			blob = Blob::ToBlob(text);
+		} catch (const std::exception &ex) {
+			throw SerializationException("malformed GEOMETRY wire value: %s", ErrorData(ex).RawMessage());
+		}
+		ValidateGeometryPayload(const_data_ptr_cast(blob.data()), blob.size());
+		auto val = GeoType::HasCRS(type)
+		               ? Value::GEOMETRY(const_data_ptr_cast(blob.data()), blob.size(), GeoType::GetCRS(type))
+		               : Value::GEOMETRY(const_data_ptr_cast(blob.data()), blob.size());
+		if (type.HasAlias() || type.GetTypeInfo().extension_info) {
+			return val.WithType(type);
+		}
+		return val;
+	}
 	struct ScopedGuard {
 		Deserializer &deserializer;
+		optional<DeserializationPolicy> prev_policy;
 		~ScopedGuard() {
 			deserializer.Unset<LogicalType>();
-			deserializer.SetPolicy(DeserializationPolicy());
+			if (prev_policy) {
+				deserializer.SetPolicy(*prev_policy);
+			} else {
+				deserializer.ClearPolicy();
+			}
 		}
 	};
+	const auto prev_policy = deserializer.GetPolicy();
 	deserializer.Set<const LogicalType &>(type);
 	deserializer.SetPolicy(DenyAllLogicalTypes());
-	ScopedGuard guard {deserializer};
-	auto value = Value::Deserialize(deserializer);
+	ScopedGuard guard {deserializer, prev_policy};
+	Value value;
+	try {
+		value = Value::Deserialize(deserializer);
+	} catch (const SerializationException &) {
+		throw;
+	} catch (const std::exception &ex) {
+		throw SerializationException("malformed scalar wire value: %s", ErrorData(ex).RawMessage());
+	}
 	if (value.type().id() == LogicalTypeId::SQLNULL && !value.IsNull()) {
 		throw SerializationException("non-null SQLNULL wire value");
+	}
+	if (!value.IsNull() && value.type().id() == LogicalTypeId::BIGNUM) {
+		const auto &raw = StringValue::Get(value);
+		ValidateBignumPayload(const_data_ptr_cast(raw.data()), raw.size());
 	}
 	return value;
 }
 
-Value ReadCheckedExtensionValue(Deserializer &deserializer, optional_ptr<const LogicalType> inherited) {
+constexpr idx_t MAX_WIRE_STRUCT_FIELDS = 65536;
+constexpr idx_t MAX_WIRE_ENUM_VALUES = 262144;
+
+struct WireValueNodeBudget : public SerializationData::CustomData {
+	idx_t local_remaining = MAX_WIRE_VALUE_NODES;
+	idx_t *remaining_ptr = &local_remaining;
+
+	explicit WireValueNodeBudget(idx_t max_nodes = MAX_WIRE_VALUE_NODES)
+	    : local_remaining(max_nodes), remaining_ptr(&local_remaining) {
+	}
+	explicit WireValueNodeBudget(idx_t *shared_remaining) : remaining_ptr(shared_remaining) {
+	}
+
+	idx_t &Remaining() {
+		return *remaining_ptr;
+	}
+
+	static std::string GetType() {
+		return "duckskein_wire_value_node_budget";
+	}
+};
+
+struct WireValueNodeBudgetGuard {
+	Deserializer &deserializer;
+	WireValueNodeBudget local_budget;
+	optional_ptr<WireValueNodeBudget> previous_budget;
+	bool installed = false;
+
+	explicit WireValueNodeBudgetGuard(Deserializer &deserializer_p, idx_t max_nodes = MAX_WIRE_VALUE_NODES,
+	                                  bool override_outer = false)
+	    : deserializer(deserializer_p), local_budget(max_nodes) {
+		auto existing = deserializer.GetSerializationData().TryGetCustom<WireValueNodeBudget>();
+		if (!existing) {
+			deserializer.GetSerializationData().SetCustom(local_budget);
+			installed = true;
+		} else if (override_outer) {
+			previous_budget = existing;
+			deserializer.GetSerializationData().UnsetCustom<WireValueNodeBudget>();
+			deserializer.GetSerializationData().SetCustom(local_budget);
+			installed = true;
+		}
+	}
+
+	WireValueNodeBudgetGuard(Deserializer &deserializer_p, idx_t *shared_remaining)
+	    : deserializer(deserializer_p), local_budget(shared_remaining) {
+		auto existing = deserializer.GetSerializationData().TryGetCustom<WireValueNodeBudget>();
+		if (existing) {
+			previous_budget = existing;
+			deserializer.GetSerializationData().UnsetCustom<WireValueNodeBudget>();
+		}
+		deserializer.GetSerializationData().SetCustom(local_budget);
+		installed = true;
+	}
+
+	~WireValueNodeBudgetGuard() {
+		if (installed) {
+			deserializer.GetSerializationData().UnsetCustom<WireValueNodeBudget>();
+			if (previous_budget) {
+				deserializer.GetSerializationData().SetCustom(*previous_budget);
+			}
+		}
+	}
+
+	WireValueNodeBudget &Budget() {
+		return *deserializer.GetSerializationData().TryGetCustom<WireValueNodeBudget>();
+	}
+};
+
+void ConsumeWireValueNode(idx_t &remaining_nodes) {
+	if (remaining_nodes == 0) {
+		throw SerializationException("wire value node count exceeds limit");
+	}
+	remaining_nodes--;
+}
+
+Value ReadCheckedValueInternal(Deserializer &deserializer, optional_ptr<const LogicalType> inherited,
+                               idx_t &remaining_nodes, bool allow_abstract_type, bool allow_union) {
+	ConsumeWireValueNode(remaining_nodes);
 	auto parsed = deserializer.ReadPropertyWithExplicitDefault<CheckedExchangeWireType>(
 	    100, "type", CheckedExchangeWireType {LogicalType::INVALID});
 	LogicalType type = std::move(parsed.type);
 	if (type.id() == LogicalTypeId::INVALID) {
 		if (!inherited) {
-			throw SerializationException("extension wire value is missing type");
+			throw SerializationException("wire value is missing type");
 		}
 		type = *inherited;
 	} else if (inherited && inherited->id() != LogicalTypeId::ANY && type != *inherited) {
-		throw SerializationException("extension wire value type mismatch");
+		throw SerializationException("wire value type mismatch");
 	}
 	ValidateWireType(type);
-	if (type.id() == LogicalTypeId::UNION) {
+	if (type.id() == LogicalTypeId::UNION && !allow_union) {
 		throw SerializationException("UNION value is not supported in extension type info");
 	}
 	if (!type.IsNested() && type.id() != LogicalTypeId::TYPE) {
@@ -242,12 +446,18 @@ Value ReadCheckedExtensionValue(Deserializer &deserializer, optional_ptr<const L
 	if (deserializer.ReadProperty<bool>(101, "is_null")) {
 		return Value(type);
 	}
+	const auto preserve_type = [&](Value val) -> Value {
+		if (type.HasAlias() || type.GetTypeInfo().extension_info) {
+			return val.WithType(type);
+		}
+		return val;
+	};
 	if (type.id() == LogicalTypeId::TYPE) {
-		// ExtensionTypeInfo function signatures (e.g. AGGREGATE_STATE for count(ANY)) legitimately store abstract
-		// signature types such as ANY inside Value::TYPE, while all parameterized concrete types must remain valid.
 		auto inner = deserializer.ReadProperty<CheckedExchangeWireType>(102, "value").type;
-		ValidateWireTypeInternal(inner, /*depth=*/0, /*array_elements=*/1, /*allow_abstract=*/true);
-		return Value::TYPE(std::move(inner));
+		idx_t total_chunk_bytes = 0;
+		ValidateWireTypeInternal(inner, /*depth=*/0, /*array_elements=*/1, /*enclosing_arrays=*/0, allow_abstract_type,
+		                         total_chunk_bytes);
+		return preserve_type(Value::TYPE(std::move(inner)));
 	}
 	switch (type.InternalType()) {
 	case PhysicalType::LIST: {
@@ -255,14 +465,22 @@ Value ReadCheckedExtensionValue(Deserializer &deserializer, optional_ptr<const L
 		vector<Value> children;
 		deserializer.ReadObject(102, "value", [&](Deserializer &obj) {
 			obj.ReadList(100, "children", [&](Deserializer::List &list, idx_t) {
-				list.ReadObject(
-				    [&](Deserializer &elem) { children.push_back(ReadCheckedExtensionValue(elem, &child_type)); });
+				list.ReadObject([&](Deserializer &elem) {
+					children.push_back(
+					    ReadCheckedValueInternal(elem, &child_type, remaining_nodes, allow_abstract_type, allow_union));
+				});
 			});
 		});
 		if (type.id() == LogicalTypeId::MAP) {
-			return Value::MAP(child_type, std::move(children));
+			try {
+				return preserve_type(Value::MAP(child_type, std::move(children)));
+			} catch (const SerializationException &) {
+				throw;
+			} catch (const std::exception &ex) {
+				throw SerializationException("malformed wire MAP value: %s", ErrorData(ex).RawMessage());
+			}
 		}
-		return Value::LIST(child_type, std::move(children));
+		return preserve_type(Value::LIST(child_type, std::move(children)));
 	}
 	case PhysicalType::STRUCT: {
 		const auto &child_types = StructType::GetChildTypes(type);
@@ -270,15 +488,31 @@ Value ReadCheckedExtensionValue(Deserializer &deserializer, optional_ptr<const L
 		deserializer.ReadObject(102, "value", [&](Deserializer &obj) {
 			obj.ReadList(100, "children", [&](Deserializer::List &list, idx_t i) {
 				if (i >= child_types.size()) {
-					throw SerializationException("too many children in extension STRUCT value");
+					throw SerializationException("too many children in wire STRUCT value");
 				}
 				list.ReadObject([&](Deserializer &elem) {
-					children.push_back(ReadCheckedExtensionValue(elem, &child_types[i].second));
+					children.push_back(ReadCheckedValueInternal(elem, &child_types[i].second, remaining_nodes,
+					                                            allow_abstract_type, allow_union));
 				});
 			});
 		});
 		if (children.size() != child_types.size()) {
-			throw SerializationException("extension STRUCT value child count mismatch");
+			throw SerializationException("wire STRUCT value child count mismatch");
+		}
+		if (type.id() == LogicalTypeId::UNION) {
+			const auto member_count = UnionType::GetMemberCount(type);
+			if (children.empty() || children[0].IsNull() || children[0].type() != LogicalType::UTINYINT) {
+				throw SerializationException("wire UNION value has invalid tag");
+			}
+			const auto tag = children[0].GetValueUnsafe<uint8_t>();
+			if (tag >= member_count) {
+				throw SerializationException("wire UNION tag out of range");
+			}
+			for (idx_t i = 0; i < member_count; i++) {
+				if (i != tag && !children[i + 1].IsNull()) {
+					throw SerializationException("wire UNION has non-null inactive member");
+				}
+			}
 		}
 		auto result = Value::STRUCT(type, std::move(children));
 		if (type.id() == LogicalTypeId::VARIANT) {
@@ -293,62 +527,62 @@ Value ReadCheckedExtensionValue(Deserializer &deserializer, optional_ptr<const L
 		deserializer.ReadObject(102, "value", [&](Deserializer &obj) {
 			obj.ReadList(100, "children", [&](Deserializer::List &list, idx_t i) {
 				if (i >= expected_size) {
-					throw SerializationException("too many children in extension ARRAY value");
+					throw SerializationException("too many children in wire ARRAY value");
 				}
-				list.ReadObject(
-				    [&](Deserializer &elem) { children.push_back(ReadCheckedExtensionValue(elem, &child_type)); });
+				list.ReadObject([&](Deserializer &elem) {
+					children.push_back(
+					    ReadCheckedValueInternal(elem, &child_type, remaining_nodes, allow_abstract_type, allow_union));
+				});
 			});
 		});
 		if (children.size() != expected_size) {
-			throw SerializationException("extension ARRAY value child count mismatch");
+			throw SerializationException("wire ARRAY value child count mismatch");
 		}
-		return Value::ARRAY(child_type, std::move(children));
+		return preserve_type(Value::ARRAY(child_type, std::move(children)));
 	}
 	default:
-		throw SerializationException("unsupported nested type in extension type info");
+		throw SerializationException("unsupported nested type in wire value");
 	}
 }
-
-struct CheckedExtensionValue {
-	Value value;
-
-	static CheckedExtensionValue Deserialize(Deserializer &deserializer) {
-		return {ReadCheckedExtensionValue(deserializer, nullptr)};
-	}
-};
-
-struct CheckedTypeModifier {
-	LogicalTypeModifier modifier;
-
-	static CheckedTypeModifier Deserialize(Deserializer &deserializer) {
-		auto val = deserializer.ReadProperty<CheckedExtensionValue>(100, "value").value;
-		LogicalTypeModifier result(std::move(val));
-		deserializer.ReadPropertyWithDefault<string>(101, "label", result.label);
-		if (!Value::StringIsValid(result.label)) {
-			throw SerializationException("wire type modifier label is not valid UTF-8");
-		}
-		return {std::move(result)};
-	}
-};
 
 struct CheckedExtensionInfo {
 	unique_ptr<ExtensionTypeInfo> info;
 
 	static unique_ptr<CheckedExtensionInfo> Deserialize(Deserializer &deserializer) {
+		WireValueNodeBudgetGuard budget_guard(deserializer);
+		auto &remaining_nodes = budget_guard.Budget().Remaining();
 		auto result = make_uniq<ExtensionTypeInfo>();
-		auto raw_mods = deserializer.ReadPropertyWithDefault<vector<CheckedTypeModifier>>(100, "modifiers");
-		result->modifiers.reserve(raw_mods.size());
-		for (auto &mod : raw_mods) {
-			result->modifiers.push_back(std::move(mod.modifier));
-		}
-		auto raw_props = deserializer.ReadPropertyWithExplicitDefault<unordered_map<string, CheckedExtensionValue>>(
-		    101, "properties", unordered_map<string, CheckedExtensionValue>());
-		for (auto &entry : raw_props) {
-			if (!Value::StringIsValid(entry.first)) {
-				throw SerializationException("wire extension type property key is not valid UTF-8");
-			}
-			result->properties.emplace(entry.first, std::move(entry.second.value));
-		}
+		deserializer.ReadOptionalList(100, "modifiers", [&](Deserializer::List &list, idx_t) {
+			ConsumeWireValueNode(remaining_nodes);
+			list.ReadObject([&](Deserializer &mod_obj) {
+				Value val;
+				mod_obj.ReadObject(100, "value", [&](Deserializer &val_obj) {
+					val = ReadCheckedValueInternal(val_obj, nullptr, remaining_nodes, /*allow_abstract_type=*/true,
+					                               /*allow_union=*/false);
+				});
+				LogicalTypeModifier mod(std::move(val));
+				mod_obj.ReadPropertyWithDefault<string>(101, "label", mod.label);
+				if (!Value::StringIsValid(mod.label)) {
+					throw SerializationException("wire type modifier label is not valid UTF-8");
+				}
+				result->modifiers.push_back(std::move(mod));
+			});
+		});
+		deserializer.ReadOptionalList(101, "properties", [&](Deserializer::List &list, idx_t) {
+			ConsumeWireValueNode(remaining_nodes);
+			list.ReadObject([&](Deserializer &entry_obj) {
+				auto key = entry_obj.ReadProperty<string>(0, "key");
+				if (!Value::StringIsValid(key)) {
+					throw SerializationException("wire extension type property key is not valid UTF-8");
+				}
+				Value val;
+				entry_obj.ReadObject(1, "value", [&](Deserializer &val_obj) {
+					val = ReadCheckedValueInternal(val_obj, nullptr, remaining_nodes, /*allow_abstract_type=*/true,
+					                               /*allow_union=*/false);
+				});
+				result->properties[std::move(key)] = std::move(val);
+			});
+		});
 		auto wrapper = make_uniq<CheckedExtensionInfo>();
 		wrapper->info = std::move(result);
 		return wrapper;
@@ -372,9 +606,14 @@ struct CheckedTypeInfo {
 		deserializer.ReadDeletedProperty<RejectWireModifiers>(102, "modifiers");
 		unique_ptr<ExtensionTypeInfo> extension_info;
 		if constexpr (ALLOW_EXTENSION_INFO) {
-			auto ext = deserializer.ReadPropertyWithDefault<unique_ptr<CheckedExtensionInfo>>(103, "extension_info");
-			if (ext) {
-				extension_info = std::move(ext->info);
+			if (!alias.empty()) {
+				auto ext =
+				    deserializer.ReadPropertyWithDefault<unique_ptr<CheckedExtensionInfo>>(103, "extension_info");
+				if (ext) {
+					extension_info = std::move(ext->info);
+				}
+			} else {
+				(void)deserializer.ReadPropertyWithDefault<unique_ptr<RejectExtensionInfo>>(103, "extension_info");
 			}
 		} else {
 			(void)deserializer.ReadPropertyWithDefault<unique_ptr<RejectExtensionInfo>>(103, "extension_info");
@@ -413,29 +652,32 @@ struct CheckedTypeInfo {
 			break;
 		}
 		case LogicalTypeInfoType::STRUCT_TYPE_INFO: {
-			auto raw_children =
-			    deserializer.ReadPropertyWithDefault<vector<std::pair<Identifier, ChildType>>>(200, "child_types");
 			child_list_t<LogicalType> children;
-			children.reserve(raw_children.size());
-			for (auto &entry : raw_children) {
-				if (!Value::StringIsValid(entry.first.GetIdentifierName())) {
-					throw SerializationException("wire STRUCT field name is not valid UTF-8");
+			deserializer.ReadOptionalList(200, "child_types", [&](Deserializer::List &list, idx_t i) {
+				if (i >= MAX_WIRE_STRUCT_FIELDS) {
+					throw SerializationException("wire STRUCT field count exceeds limit");
 				}
-				children.emplace_back(std::move(entry.first), std::move(entry.second.type));
-			}
+				list.ReadObject([&](Deserializer &entry_obj) {
+					auto field_name = entry_obj.ReadProperty<Identifier>(0, "first");
+					if (!Value::StringIsValid(field_name.GetIdentifierName())) {
+						throw SerializationException("wire STRUCT field name is not valid UTF-8");
+					}
+					auto child_type = entry_obj.ReadProperty<ChildType>(1, "second");
+					children.emplace_back(std::move(field_name), std::move(child_type.type));
+				});
+			});
 			result = make_uniq<StructTypeInfo>(std::move(children));
 			break;
 		}
 		case LogicalTypeInfoType::ENUM_TYPE_INFO: {
 			const auto values_count = deserializer.ReadProperty<idx_t>(200, "values_count");
-			if (values_count > NumericLimits<uint32_t>::Maximum()) {
+			if (values_count > MAX_WIRE_ENUM_VALUES) {
 				throw SerializationException("ENUM size exceeds maximum supported size");
 			}
 			// Each serialized enum string occupies at least 1 byte (varint length) in the binary stream.
 			deserializer.CheckRemainingBytes(values_count);
-			Vector values(LogicalType::VARCHAR, values_count);
-			auto *entries = FlatVector::GetDataMutable<string_t>(values);
-			idx_t read_count = 0;
+			vector<string> raw_strings;
+			unordered_set<string> seen_strings;
 			deserializer.ReadList(201, "values", [&](Deserializer::List &list, idx_t i) {
 				if (i >= values_count) {
 					throw SerializationException("ENUM value count exceeds declared size");
@@ -444,11 +686,18 @@ struct CheckedTypeInfo {
 				if (!Value::StringIsValid(str)) {
 					throw SerializationException("ENUM value is not valid UTF-8");
 				}
-				entries[i] = StringVector::AddString(values, str);
-				read_count++;
+				if (!seen_strings.insert(str).second) {
+					throw SerializationException("ENUM contains duplicate value");
+				}
+				raw_strings.push_back(std::move(str));
 			});
-			if (read_count != values_count) {
+			if (raw_strings.size() != values_count) {
 				throw SerializationException("ENUM value count mismatch");
+			}
+			Vector values(LogicalType::VARCHAR, values_count);
+			auto *entries = FlatVector::GetDataMutable<string_t>(values);
+			for (idx_t i = 0; i < values_count; i++) {
+				entries[i] = StringVector::AddString(values, raw_strings[i]);
 			}
 			result = EnumTypeInfo::CreateTypeInfo(values, values_count);
 			break;
@@ -481,7 +730,14 @@ CheckedWireTypeImpl<ALLOW_EXTENSION_INFO>::Deserialize(Deserializer &deserialize
 			throw SerializationException("invalid DECIMAL width or scale in wire type");
 		}
 	}
-	LogicalType result(id, std::move(type_info));
+	LogicalType result;
+	try {
+		result = LogicalType(id, std::move(type_info));
+	} catch (const SerializationException &) {
+		throw;
+	} catch (const std::exception &ex) {
+		throw SerializationException("invalid logical type in wire type: %s", ErrorData(ex).RawMessage());
+	}
 	if (info_type != LogicalTypeInfoType::INVALID_TYPE_INFO && info_type != LogicalTypeInfoType::GENERIC_TYPE_INFO &&
 	    !result.HasParameters()) {
 		throw SerializationException("type info does not match logical type in wire type");
@@ -507,29 +763,74 @@ CheckedWireScalarValue CheckedWireScalarValue::Deserialize(Deserializer &deseria
 	return {ReadValidatedScalarPayload(deserializer, type)};
 }
 
-vector<LogicalType> ReadCheckedWireTypes(Deserializer &deserializer, field_id_t field_id, const char *name) {
+Value ReadCheckedWireValue(Deserializer &deserializer) {
+	WireValueNodeBudgetGuard budget_guard(deserializer);
+	return ReadCheckedValueInternal(deserializer, nullptr, budget_guard.Budget().Remaining(),
+	                                /*allow_abstract_type=*/false, /*allow_union=*/true);
+}
+
+LogicalType ReadCheckedWireType(Deserializer &deserializer) {
+	WireValueNodeBudgetGuard budget_guard(deserializer);
+	return CheckedExchangeWireType::Deserialize(deserializer).type;
+}
+
+struct WireValueNodeBudgetScope::Impl {
+	Impl(Deserializer &deserializer, idx_t max_nodes, bool override_outer)
+	    : guard(deserializer, max_nodes, override_outer) {
+	}
+	Impl(Deserializer &deserializer, idx_t *shared_remaining) : guard(deserializer, shared_remaining) {
+	}
+	WireValueNodeBudgetGuard guard;
+};
+
+WireValueNodeBudgetScope::WireValueNodeBudgetScope(Deserializer &deserializer, idx_t max_nodes, bool override_outer)
+    : impl(make_uniq<Impl>(deserializer, max_nodes, override_outer)) {
+}
+
+WireValueNodeBudgetScope::WireValueNodeBudgetScope(Deserializer &deserializer, idx_t *shared_remaining)
+    : impl(make_uniq<Impl>(deserializer, shared_remaining)) {
+}
+
+WireValueNodeBudgetScope::~WireValueNodeBudgetScope() = default;
+
+vector<LogicalType> ReadCheckedWireTypes(Deserializer &deserializer, field_id_t field_id, const char *name,
+                                         idx_t max_count) {
+	WireValueNodeBudgetGuard budget_guard(deserializer);
 	vector<LogicalType> result;
-	deserializer.ReadList(field_id, name, [&](Deserializer::List &list, idx_t) {
+	deserializer.ReadList(field_id, name, [&](Deserializer::List &list, idx_t i) {
+		if (i >= max_count) {
+			throw SerializationException("wire type list exceeds maximum column count");
+		}
 		result.push_back(list.ReadElement<CheckedExchangeWireType>().type);
 	});
 	return result;
 }
 
-vector<Value> ReadCheckedWireScalarValues(Deserializer &deserializer, field_id_t field_id, const char *name) {
+vector<Value> ReadCheckedWireScalarValues(Deserializer &deserializer, field_id_t field_id, const char *name,
+                                          idx_t max_count) {
 	vector<Value> result;
-	deserializer.ReadList(field_id, name, [&](Deserializer::List &list, idx_t) {
+	deserializer.ReadList(field_id, name, [&](Deserializer::List &list, idx_t i) {
+		if (i >= max_count) {
+			throw SerializationException("wire scalar value list exceeds limit");
+		}
 		result.push_back(list.ReadElement<CheckedWireScalarValue>().value);
 	});
 	return result;
 }
 
 void ValidateWireType(const LogicalType &type, idx_t depth) {
-	ValidateWireTypeInternal(type, depth, 1, /*allow_abstract=*/false);
+	idx_t total_chunk_bytes = 0;
+	ValidateWireTypeInternal(type, depth, 1, 0, /*allow_abstract=*/false, total_chunk_bytes);
+}
+
+void ValidateWireTypeWithBudget(const LogicalType &type, idx_t depth, idx_t &total_chunk_bytes, idx_t max_chunk_bytes) {
+	ValidateWireTypeInternal(type, depth, 1, 0, /*allow_abstract=*/false, total_chunk_bytes, max_chunk_bytes);
 }
 
 void ValidateWireTypes(const vector<LogicalType> &types) {
+	idx_t total_chunk_bytes = 0;
 	for (const auto &type : types) {
-		ValidateWireType(type, 0);
+		ValidateWireTypeInternal(type, 0, 1, 0, /*allow_abstract=*/false, total_chunk_bytes);
 	}
 }
 
@@ -580,12 +881,23 @@ Exchange Exchange::Deserialize(Deserializer &deserializer) {
 		throw SerializationException("unknown kind of exchange");
 	}
 	result.kind = static_cast<ExchangeKind>(kind);
-	deserializer.ReadProperty(102, "hash_columns", result.hash_columns);
+	constexpr idx_t MAX_EXCHANGE_LIST = 65536;
+	const auto read_bounded_idx_list = [&](uint16_t field_id, const char *name, const char *err) {
+		vector<idx_t> values;
+		deserializer.ReadList(field_id, name, [&](Deserializer::List &list, idx_t i) {
+			if (i >= MAX_EXCHANGE_LIST) {
+				throw SerializationException("%s", err);
+			}
+			values.push_back(list.ReadElement<idx_t>());
+		});
+		return values;
+	};
+	result.hash_columns = read_bounded_idx_list(102, "hash_columns", "too many exchange hash columns");
 	deserializer.ReadProperty(103, "ordered", result.ordered);
 	deserializer.ReadProperty(104, "spooled", result.spooled);
 	result.types = ReadCheckedWireTypes(deserializer, 105, "types");
-	deserializer.ReadProperty(106, "producers", result.producers);
-	deserializer.ReadProperty(107, "consumers", result.consumers);
+	result.producers = read_bounded_idx_list(106, "producers", "too many exchange producers");
+	result.consumers = read_bounded_idx_list(107, "consumers", "too many exchange consumers");
 	const auto has_duplicates = [](const vector<idx_t> &participants) {
 		unordered_set<idx_t> seen;
 		seen.reserve(participants.size());
@@ -604,10 +916,15 @@ Exchange Exchange::Deserialize(Deserializer &deserializer) {
 		throw SerializationException("unknown place for rows with NULL as a key");
 	}
 	result.null_keys = static_cast<NullKeys>(null_keys);
-	deserializer.ReadProperty(109, "range_keys", result.range_keys);
+	deserializer.ReadList(109, "range_keys", [&](Deserializer::List &list, idx_t i) {
+		if (i >= MAX_EXCHANGE_LIST) {
+			throw SerializationException("too many exchange range keys");
+		}
+		result.range_keys.push_back(list.ReadElement<RangeOrderKey>());
+	});
 	deserializer.ReadProperty(110, "preserve_peers", result.preserve_peers);
 	deserializer.ReadProperty(111, "fixed_order", result.fixed_order);
-	deserializer.ReadProperty(112, "reader_counts", result.reader_counts);
+	result.reader_counts = read_bounded_idx_list(112, "reader_counts", "too many exchange reader counts");
 	deserializer.ReadObject(113, "window_patch",
 	                        [&](Deserializer &object) { result.window_patch = WindowPatchSpec::Deserialize(object); });
 	deserializer.ReadObject(114, "window_halo",

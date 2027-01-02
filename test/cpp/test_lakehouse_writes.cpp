@@ -737,8 +737,10 @@ public:
 		}
 		// Attach a BaseStatistics entry on partition_stats when partitioned to exercise cloning in MakePlainCopyToFile.
 		if (ice_copy.partition_output && !ice_copy.partition_columns.empty()) {
-			auto stat = NumericStats::CreateUnknown(LogicalType::BIGINT);
-			ice_copy.partition_stats.push_back(stat.ToUnique());
+			for (const auto col : ice_copy.partition_columns) {
+				auto stat = BaseStatistics::CreateUnknown(ice_copy.expected_types[col]);
+				ice_copy.partition_stats.push_back(stat.ToUnique());
+			}
 		}
 		ice_copy.children.push_back(base_copy.children[0]);
 

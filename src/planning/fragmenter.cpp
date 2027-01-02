@@ -417,7 +417,9 @@ Aggregation DescribeAggregation(const PhysicalOperator &op) {
 	default: {
 		const auto &aggregate = op.Cast<PhysicalHashAggregate>();
 		const auto &data = aggregate.grouped_aggregate_data;
-		Aggregation result {data.groups, data.aggregates, aggregate.filter_indexes, aggregate.group_validity};
+		const auto group_validity = aggregate.groupings.empty() ? TupleDataValidityType::CAN_HAVE_NULL_VALUES
+		                                                        : aggregate.groupings[0].table_data.group_validity;
+		Aggregation result {data.groups, data.aggregates, aggregate.filter_indexes, group_validity};
 		const auto &sets = aggregate.grouping_sets;
 		if (sets.size() != 1 || sets[0].size() != data.groups.size() || !data.grouping_functions.empty()) {
 			result.grouping_sets = sets;
@@ -1036,6 +1038,12 @@ Fragment Fragmenter::PlaceFileScan(PhysicalTableScan &scan, bool order_matters) 
 	} else {
 		result.coordinator_only = FindWorkerObstacle(context, scan);
 		if (!result.coordinator_only.empty()) {
+			return result;
+		}
+		try {
+			ValidateMultiFileScanDefaultExpressions(context, scan);
+		} catch (const SerializationException &ex) {
+			result.coordinator_only = ErrorData(ex).RawMessage();
 			return result;
 		}
 		if (!ResolveScanFiles(context, scan, scan.bind_data->Cast<MultiFileBindData>(), files)) {

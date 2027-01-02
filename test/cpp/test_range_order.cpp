@@ -699,13 +699,11 @@ TEST_CASE(
 			empty_explain->children.clear();
 			for (auto &ext : OptimizerExtension::Iterate(*fresh_conn.context)) {
 				OptimizerExtensionInput input {*fresh_conn.context, optimizer, ext.optimizer_info.get()};
-				if (ext.join_order_search) {
-					REQUIRE(ext.join_order_search(input, *empty_explain) == nullptr);
-				}
 				if (ext.optimize_function) {
 					ext.optimize_function(input, empty_explain);
 				}
 			}
+			REQUIRE(JoinOrderSearch::Create(*fresh_conn.context, optimizer, *empty_explain) == nullptr);
 			REQUIRE(empty_explain->type == LogicalOperatorType::LOGICAL_EXPLAIN);
 			REQUIRE(empty_explain->children.empty());
 		}
@@ -2144,10 +2142,6 @@ TEST_CASE("Coordinator rejects unexpected or duplicate range and window messages
 	auto row_chunk = Run(coord, "SELECT 1::BIGINT")->Fetch();
 	const auto enc_row = ChunkCodec::Encode(0, *row_chunk, /*compressed=*/true, Allocator::DefaultAllocator());
 	const string row_chunk_bytes(const_char_ptr_cast(enc_row[0]->GetData()), enc_row[0]->GetPosition());
-	DataChunk empty_bigint;
-	empty_bigint.Initialize(Allocator::DefaultAllocator(), {LogicalType::BIGINT});
-	const auto enc_empty = ChunkCodec::Encode(0, empty_bigint, /*compressed=*/true, Allocator::DefaultAllocator());
-	const string empty_chunk_bytes(const_char_ptr_cast(enc_empty[0]->GetData()), enc_empty[0]->GetPosition());
 	auto five_rows = Run(coord, "SELECT range::BIGINT FROM range(5)")->Fetch();
 	const auto enc_five = ChunkCodec::Encode(0, *five_rows, /*compressed=*/true, Allocator::DefaultAllocator());
 	const string five_rows_bytes(const_char_ptr_cast(enc_five[0]->GetData()), enc_five[0]->GetPosition());
@@ -2184,8 +2178,10 @@ TEST_CASE("Coordinator rejects unexpected or duplicate range and window messages
 		                 sid);
 	    },
 	    "row count exceeds specification");
+	const string wide_row_halo_sql =
+	    "SELECT i, sum(i) OVER (ORDER BY i ROWS BETWEEN 100000 PRECEDING AND CURRENT ROW) FROM v";
 	run_case(
-	    row_halo_sql,
+	    wide_row_halo_sql,
 	    [&](TcpStream &s, const StartQueryMessage &m, uint64_t sid) {
 		    uint32_t halo_id = 0;
 		    for (const auto &e : m.exchanges) {
@@ -2195,7 +2191,7 @@ TEST_CASE("Coordinator rejects unexpected or duplicate range and window messages
 		    }
 		    for (idx_t batch = 0; batch < 5; batch++) {
 			    WindowHaloInfoData info;
-			    info.tail_chunks.assign(16384, empty_chunk_bytes);
+			    info.tail_chunks.assign(16384, row_chunk_bytes);
 			    WriteMessage(s, MessageType::WINDOW_HALO_INFO, WindowHaloInfoMessage {halo_id, std::move(info), true},
 			                 sid);
 		    }

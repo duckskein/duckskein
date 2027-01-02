@@ -205,7 +205,8 @@ bool AdaptivePartialAggregate::CanWrap(const PhysicalOperator &op) {
 AdaptivePartialAggregate::AdaptivePartialAggregate(PhysicalPlan &physical_plan, ClientContext &,
                                                    const PhysicalHashAggregate &source)
     : PhysicalOperator(physical_plan, TYPE, source.types, source.estimated_cardinality),
-      group_validity(source.group_validity) {
+      group_validity(source.groupings.empty() ? TupleDataValidityType::CAN_HAVE_NULL_VALUES
+                                              : source.groupings[0].table_data.group_validity) {
 	const auto &data = source.grouped_aggregate_data;
 	group_types = data.group_types;
 	payload_types = data.payload_types;
