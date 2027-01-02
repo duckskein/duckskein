@@ -711,11 +711,11 @@ PhysicalOperator &Fragmenter::AddCoordinatorStages(PhysicalOperator &root,
 				}
 			}
 		}
-		const std::function<unordered_map<uint32_t, idx_t>(reference<PhysicalOperator> &)> visit =
-		    [&](reference<PhysicalOperator> &op) {
+		const std::function<unordered_map<uint32_t, idx_t>(reference<PhysicalOperator> &, bool)> visit =
+		    [&](reference<PhysicalOperator> &op, bool record_change) {
 			    unordered_map<uint32_t, idx_t> counts;
 			    for (auto &child : op.get().children) {
-				    for (const auto &entry : visit(child)) {
+				    for (const auto &entry : visit(child, /*record_change=*/true)) {
 					    counts[entry.first] += entry.second;
 				    }
 			    }
@@ -743,11 +743,17 @@ PhysicalOperator &Fragmenter::AddCoordinatorStages(PhysicalOperator &root,
 					    counts.erase(s);
 					    stage_inputs.push_back({stage_roots[s], s});
 				    }
-				    op = physical_plan.Make<CoordinatorStage>(op.get(), std::move(stage_inputs), shared_plan);
+				    auto &stage_op =
+				        physical_plan.Make<CoordinatorStage>(op.get(), std::move(stage_inputs), shared_plan);
+				    if (record_change) {
+					    changes.Set(op, reference<PhysicalOperator>(stage_op));
+				    } else {
+					    op = stage_op;
+				    }
 			    }
 			    return counts;
 		    };
-		visit(tree_root);
+		visit(tree_root, /*record_change=*/false);
 	};
 
 	for (idx_t id = 0; id < stage_count; id++) {

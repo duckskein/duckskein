@@ -26,6 +26,7 @@ struct Cluster {
 // What a Worker has replied when it was asked for its state.
 struct WorkerStatus {
 	string endpoint;
+	string advertise_endpoint;
 	// Why the Worker cannot take part in queries, or an empty string if it can
 	string problem;
 	string build_id;
@@ -44,15 +45,21 @@ public:
 
 	static shared_ptr<ClusterManager> Get(DatabaseInstance &db);
 
-	// Returns the endpoint.
+	// Returns the advertised endpoint (bind == advertise; rejects wildcard addresses).
 	string StartWorker(const string &endpoint);
-	// Starts the Worker using explicit transport settings without reading DBConfig.
+	// Starts the Worker using explicit transport settings without reading DBConfig (bind == advertise).
 	string StartWorker(const string &endpoint, const TransportSettings &settings);
+	// Binds `bind_endpoint` (may be wildcard "0.0.0.0:port" or "[::]:port") and advertises `advertise_endpoint`.
+	// When `advertise_endpoint` has port 0, fills in the actual bound ephemeral port.
+	string StartWorker(const string &bind_endpoint, const string &advertise_endpoint);
+	string StartWorker(const string &bind_endpoint, const string &advertise_endpoint,
+	                   const TransportSettings &settings);
 	// Lets the running queries continue for `wait_ms`, then ends them. Returns whether there was a Worker.
 	bool StopWorker(ClientContext &context, uint32_t wait_ms);
-	// Snapshot of this process's local Worker endpoint, transport settings, and stopping state.
+	// Snapshot of this process's local Worker advertised/bind endpoints, transport settings, and stopping state.
 	struct LocalWorkerState {
 		string endpoint;
+		string bind_endpoint;
 		TransportSettings settings;
 		bool stopping = false;
 	};
@@ -111,6 +118,8 @@ private:
 		uint64_t seq = 0;
 	};
 
+	string StartWorkerEndpoints(const Endpoint &bind_endpoint, const Endpoint &advertise_endpoint,
+	                            const TransportSettings &settings);
 	Cluster &FindCluster(const string &name);
 	// Removes cached reply/invalidation state for endpoints no longer referenced by any cluster. Caller holds `lock`.
 	void PruneUnusedRepliesLocked();

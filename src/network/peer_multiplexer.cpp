@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <thread>
 
 namespace duckdb {
 namespace duckskein {
@@ -253,18 +254,18 @@ MuxConnection::MuxConnection(weak_ptr<IoReactor> reactor_p, unique_ptr<TcpStream
                              std::chrono::milliseconds idle_ttl_p, uint32_t handshake_timeout_ms_p,
                              Allocator *server_allocator_p, new_stream_cb_t on_new_stream_p,
                              conn_closed_cb_t on_conn_closed_p, idx_t max_streams_p,
-                             unmatched_oom_cb_t on_unmatched_oom_p)
-    : weak_reactor(std::move(reactor_p)), tcp(std::move(tcp_p)), cached_fd(tcp->NativeFd()), peer_name(tcp->PeerName()),
-      is_server(is_server_p), idle_ttl(idle_ttl_p), handshake_timeout_ms(handshake_timeout_ms_p),
-      server_allocator(server_allocator_p), on_new_stream(std::move(on_new_stream_p)),
-      on_conn_closed(std::move(on_conn_closed_p)), on_unmatched_oom(std::move(on_unmatched_oom_p)),
-      max_streams(max_streams_p) {
+                             unmatched_oom_cb_t on_unmatched_oom_p, string peer_name_override)
+    : weak_reactor(std::move(reactor_p)), tcp(std::move(tcp_p)),
+      peer_name(tcp ? tcp->PeerName() : std::move(peer_name_override)), is_server(is_server_p), idle_ttl(idle_ttl_p),
+      handshake_timeout_ms(handshake_timeout_ms_p), server_allocator(server_allocator_p),
+      on_new_stream(std::move(on_new_stream_p)), on_conn_closed(std::move(on_conn_closed_p)),
+      on_unmatched_oom(std::move(on_unmatched_oom_p)), max_streams(max_streams_p) {
 	const auto now = std::chrono::steady_clock::now();
 	created_at = now;
 	idle_since = now;
 	last_recv_at = now;
 	last_write_at = now;
-	if (!tcp->IsConnectPending() && !tcp->NeedsHandshake()) {
+	if (tcp && !tcp->IsConnectPending() && !tcp->NeedsHandshake()) {
 		transport_ready.store(true, std::memory_order_release);
 	}
 }
@@ -300,12 +301,14 @@ bool MuxConnection::Start() {
 		return fail_unregistered();
 	}
 	bool has_pending_write = false;
+	bool dial_ready = false;
 	{
 		// Publish reactor_handle under `lock` with seq_cst so concurrent RequestClose()/Retire() (seq_cst) and
-		// NotifyWritable()/SendOneShotReply() (under `lock`) never suffer a Dekker store-load lost wakeup.
+		// NotifyWritable()/SendOneShotReply()/CompleteAsyncDial() (under `lock`) never suffer a lost wakeup.
 		std::lock_guard<std::mutex> guard(lock);
 		reactor_handle.store(handle, std::memory_order_seq_cst);
 		has_pending_write = !ready_streams.empty() || !one_shot_outbox.empty();
+		dial_ready = dial_completed;
 	}
 	if (close_requested.load(std::memory_order_seq_cst)) {
 		// Registration already succeeded, so IoReactor is guaranteed to run OnClosed() on the shard thread; return true
@@ -313,10 +316,36 @@ bool MuxConnection::Start() {
 		RemoveReactorNoThrow(handle);
 		return true;
 	}
-	if (has_pending_write || retire_when_idle.load(std::memory_order_seq_cst)) {
+	if (has_pending_write || dial_ready || retire_when_idle.load(std::memory_order_seq_cst)) {
 		NotifyReactorNoThrow(handle);
 	}
 	return true;
+}
+
+void MuxConnection::CompleteAsyncDial(unique_ptr<TcpStream> connected_tcp, ErrorData error) noexcept {
+	uint64_t handle = 0;
+	bool drop_tcp = false;
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		if (closed.load(std::memory_order_acquire) || close_requested.load(std::memory_order_acquire)) {
+			drop_tcp = true;
+		} else {
+			dial_tcp = std::move(connected_tcp);
+			try {
+				dial_error = std::move(error);
+			} catch (...) {
+			}
+			dial_completed = true;
+			handle = reactor_handle.load(std::memory_order_seq_cst);
+		}
+	}
+	if (drop_tcp) {
+		if (connected_tcp) {
+			connected_tcp->Close();
+		}
+		return;
+	}
+	NotifyReactorNoThrow(handle);
 }
 
 void MuxConnection::EnqueueReadyLocked(uint64_t stream_id) {
@@ -571,11 +600,11 @@ void MuxConnection::DetachStream(uint64_t stream_id, bool unclean, const ErrorDa
 }
 
 int MuxConnection::Fd() const {
-	return cached_fd;
+	return tcp ? tcp->NativeFd() : -1;
 }
 
 uint32_t MuxConnection::DesiredEvents() const {
-	if (closed.load(std::memory_order_acquire) || close_requested.load(std::memory_order_acquire)) {
+	if (closed.load(std::memory_order_acquire) || close_requested.load(std::memory_order_acquire) || !tcp) {
 		return 0;
 	}
 	if (tcp->IsConnectPending()) {
@@ -607,8 +636,8 @@ uint32_t MuxConnection::DesiredEvents() const {
 }
 
 bool MuxConnection::HasPendingRead() const {
-	if (closed.load(std::memory_order_acquire) || read_needs_socket || read_want_write || tcp->IsConnectPending() ||
-	    tcp->NeedsHandshake()) {
+	if (!tcp || closed.load(std::memory_order_acquire) || read_needs_socket || read_want_write ||
+	    tcp->IsConnectPending() || tcp->NeedsHandshake()) {
 		return false;
 	}
 	return tcp->HasPendingTlsRead();
@@ -618,7 +647,7 @@ std::chrono::steady_clock::time_point MuxConnection::NextDeadline() const {
 	if (closed.load(std::memory_order_acquire)) {
 		return std::chrono::steady_clock::time_point::max();
 	}
-	if (tcp->IsConnectPending() || tcp->NeedsHandshake()) {
+	if (!tcp || tcp->IsConnectPending() || tcp->NeedsHandshake()) {
 		return created_at + std::chrono::milliseconds(handshake_timeout_ms);
 	}
 	std::lock_guard<std::mutex> guard(lock);
@@ -1286,6 +1315,40 @@ bool MuxConnection::OnWakeup() {
 	if (close_requested.load(std::memory_order_acquire)) {
 		return false;
 	}
+	if (!tcp) {
+		unique_ptr<TcpStream> ready_tcp;
+		ErrorData err;
+		bool ready = false;
+		{
+			std::lock_guard<std::mutex> guard(lock);
+			if (dial_completed) {
+				ready_tcp = std::move(dial_tcp);
+				err = std::move(dial_error);
+				ready = true;
+			}
+		}
+		if (!ready) {
+			return !(retire_when_idle.load(std::memory_order_acquire) && IsIdle());
+		}
+		if (err.HasError()) {
+			err.Throw();
+		}
+		tcp = std::move(ready_tcp);
+		const auto now = std::chrono::steady_clock::now();
+		last_recv_at = now;
+		last_write_at = now;
+		if (!tcp->IsConnectPending() && !tcp->NeedsHandshake()) {
+			transport_ready.store(true, std::memory_order_release);
+			{
+				std::lock_guard<std::mutex> guard(lock);
+				for (auto &kv : streams) {
+					kv.second->connected_before_close.store(true, std::memory_order_release);
+				}
+			}
+			return PumpWrites();
+		}
+		return true;
+	}
 	if (retire_when_idle.load(std::memory_order_acquire) && IsIdle()) {
 		return false;
 	}
@@ -1299,7 +1362,7 @@ bool MuxConnection::OnTimer(std::chrono::steady_clock::time_point now) {
 	if (close_requested.load(std::memory_order_acquire)) {
 		return false;
 	}
-	if (tcp->IsConnectPending() || tcp->NeedsHandshake()) {
+	if (!tcp || tcp->IsConnectPending() || tcp->NeedsHandshake()) {
 		if (now >= created_at + std::chrono::milliseconds(handshake_timeout_ms)) {
 			throw ConnectionException(
 			    "the connection to " + peer_name +
@@ -1397,6 +1460,12 @@ bool MuxConnection::OnTimer(std::chrono::steady_clock::time_point now) {
 	return true;
 }
 
+void MuxConnection::OnFdSwapped() {
+	if (tcp) {
+		tcp->CloseRetiredFd();
+	}
+}
+
 void MuxConnection::OnClosed(const ErrorData &error) {
 	closed.store(true, std::memory_order_release);
 	read_payload_buf.Reset();
@@ -1406,12 +1475,17 @@ void MuxConnection::OnClosed(const ErrorData &error) {
 	shared_ptr<MuxStreamHandle> aborted_write = std::move(write_stream);
 
 	unordered_map<uint64_t, shared_ptr<MuxStreamHandle>> active;
+	unique_ptr<TcpStream> pending_dial_tcp;
 	{
 		std::lock_guard<std::mutex> guard(lock);
 		active.swap(streams);
 		ready_streams.clear();
 		in_ready_queue.clear();
 		one_shot_outbox.clear();
+		pending_dial_tcp = std::move(dial_tcp);
+	}
+	if (pending_dial_tcp) {
+		pending_dial_tcp->Close();
 	}
 	if (aborted_write) {
 		aborted_write->AbortInFlightWrite();
@@ -1427,6 +1501,7 @@ void MuxConnection::OnClosed(const ErrorData &error) {
 	}
 	if (tcp) {
 		tcp->Close();
+		tcp->CloseRetiredFd();
 	}
 	if (on_conn_closed) {
 		try {
@@ -1454,10 +1529,119 @@ PeerMultiplexer::ChannelKey PeerMultiplexer::MakeKey(const string &endpoint, con
 	                   settings.insecure_plaintext};
 }
 
+// Bounded off-reactor worker pool for asynchronous DNS resolution (`::getaddrinfo`) + non-blocking socket dial so
+// IoReactor shard threads never block on DNS resolution.
+struct PeerMultiplexer::AsyncDnsPool {
+	static constexpr idx_t MAX_WORKERS = 2;
+
+	struct Job {
+		Endpoint endpoint;
+		TransportSettings settings;
+		weak_ptr<MuxConnection> conn;
+	};
+
+	explicit AsyncDnsPool(weak_ptr<IoReactor> reactor_p) : weak_reactor(std::move(reactor_p)) {
+	}
+
+	~AsyncDnsPool() {
+		Stop();
+	}
+
+	bool Submit(Endpoint endpoint, TransportSettings settings, const shared_ptr<MuxConnection> &conn) noexcept {
+		std::lock_guard<std::mutex> guard(lock);
+		if (stopped) {
+			return false;
+		}
+		try {
+			queue.push_back(Job {std::move(endpoint), std::move(settings), conn});
+		} catch (...) {
+			return false;
+		}
+		if (workers.size() < MAX_WORKERS && idle_workers == 0) {
+			try {
+				workers.emplace_back([this]() { WorkerLoop(); });
+			} catch (...) {
+				if (workers.empty()) {
+					queue.pop_back();
+					return false;
+				}
+			}
+		}
+		cv.notify_one();
+		return true;
+	}
+
+	void Stop() {
+		deque<Job> cancelled;
+		vector<std::thread> to_join;
+		{
+			std::lock_guard<std::mutex> guard(lock);
+			if (stopped && workers.empty()) {
+				return;
+			}
+			stopped = true;
+			cancelled.swap(queue);
+			to_join.swap(workers);
+		}
+		cv.notify_all();
+		for (auto &job : cancelled) {
+			if (auto conn = job.conn.lock()) {
+				conn->CompleteAsyncDial(nullptr, ErrorData(ConnectionException("multiplexer is closed")));
+			}
+		}
+		for (auto &worker : to_join) {
+			if (worker.joinable()) {
+				worker.join();
+			}
+		}
+	}
+
+private:
+	void WorkerLoop() {
+		while (true) {
+			Job job;
+			{
+				std::unique_lock<std::mutex> guard(lock);
+				idle_workers++;
+				cv.wait(guard, [this]() { return stopped || !queue.empty(); });
+				idle_workers--;
+				if (stopped && queue.empty()) {
+					return;
+				}
+				job = std::move(queue.front());
+				queue.pop_front();
+			}
+			auto conn = job.conn.lock();
+			if (!conn || conn->IsClosing()) {
+				continue;
+			}
+			if (auto r = weak_reactor.lock()) {
+				D_ASSERT(!r->IsOnReactorThread());
+			}
+			unique_ptr<TcpStream> tcp;
+			ErrorData err;
+			try {
+				tcp = TcpStream::ConnectAsync(job.endpoint, job.settings);
+			} catch (const std::exception &ex) {
+				err = ErrorData(ex);
+			}
+			conn->CompleteAsyncDial(std::move(tcp), std::move(err));
+		}
+	}
+
+	const weak_ptr<IoReactor> weak_reactor;
+	std::mutex lock;
+	std::condition_variable cv;
+	bool stopped = false;
+	idx_t idle_workers = 0;
+	deque<Job> queue;
+	vector<std::thread> workers;
+};
+
 PeerMultiplexer::PeerMultiplexer(DatabaseInstance &db, shared_ptr<IoReactor> reactor_p,
                                  std::chrono::milliseconds idle_ttl_p)
     : allocator(BufferAllocator::Get(db)), reactor(std::move(reactor_p)), idle_ttl(idle_ttl_p),
-      state(make_shared_ptr<ChannelState>()) {
+      state(make_shared_ptr<ChannelState>()), dns_pool(make_uniq<AsyncDnsPool>(reactor)) {
 }
 
 PeerMultiplexer::~PeerMultiplexer() {
@@ -1476,7 +1660,9 @@ PeerMultiplexer::OpenStream(const string &endpoint, const TransportSettings &set
                             MuxStreamHandle::close_cb_t on_closed, bool allow_reuse, MessageType initial_type,
                             shared_ptr<const MemoryStream> initial_payload, bool send_initial,
                             optional_ptr<MetricsRegistry> metrics, uint32_t peer_end_grace_ms) {
-	const auto key = MakeKey(endpoint, settings);
+	const auto parsed = Endpoint::Parse(endpoint);
+	const auto canonical = parsed.ToString();
+	const auto key = MakeKey(canonical, settings);
 	{
 		shared_ptr<MuxConnection> existing;
 		{
@@ -1504,24 +1690,33 @@ PeerMultiplexer::OpenStream(const string &endpoint, const TransportSettings &set
 		}
 	}
 
-	auto tcp = TcpStream::ConnectAsync(Endpoint::Parse(endpoint), settings);
+	unique_ptr<TcpStream> tcp;
+	const bool async_dns = parsed.IsDnsHostname();
+	if (async_dns) {
+		// Validate endpoint and TLS configuration synchronously; offload ::getaddrinfo() + dial to AsyncDnsPool so
+		// IoReactor shard threads never block on DNS resolution.
+		TcpStream::ValidateConnect(parsed, settings);
+	} else {
+		tcp = TcpStream::ConnectAsync(parsed, settings);
+	}
 	if (metrics) {
 		metrics->RecordTransportConnectionOpened();
 	}
 	weak_ptr<ChannelState> weak_state = state;
-	const auto conn = make_shared_ptr<MuxConnection>(reactor, std::move(tcp), /*is_server=*/false, idle_ttl,
-	                                                 TcpStream::CONNECT_TIMEOUT_MS, nullptr, nullptr,
-	                                                 [weak_state, key](const MuxConnection &c) {
-		                                                 auto st = weak_state.lock();
-		                                                 if (!st) {
-			                                                 return;
-		                                                 }
-		                                                 std::lock_guard<std::mutex> guard(st->lock);
-		                                                 const auto it = st->channels.find(key);
-		                                                 if (it != st->channels.end() && it->second.get() == &c) {
-			                                                 st->channels.erase(it);
-		                                                 }
-	                                                 });
+	const auto conn = make_shared_ptr<MuxConnection>(
+	    reactor, std::move(tcp), /*is_server=*/false, idle_ttl, TcpStream::CONNECT_TIMEOUT_MS, nullptr, nullptr,
+	    [weak_state, key](const MuxConnection &c) {
+		    auto st = weak_state.lock();
+		    if (!st) {
+			    return;
+		    }
+		    std::lock_guard<std::mutex> guard(st->lock);
+		    const auto it = st->channels.find(key);
+		    if (it != st->channels.end() && it->second.get() == &c) {
+			    st->channels.erase(it);
+		    }
+	    },
+	    4096, nullptr, canonical);
 
 	// Pre-reserve retirement storage strictly before OpenStream creates the conn <-> stream reference cycle so no
 	// post-OpenStream allocation failure can leak the unregistered connection or its socket FD.
@@ -1581,6 +1776,8 @@ PeerMultiplexer::OpenStream(const string &endpoint, const TransportSettings &set
 	if (closed_during_connect) {
 		// Registration already succeeded, so RequestClose() will fire `on_closed` exactly once; return `stream`
 		// instead of throwing so callers never run both `on_closed` and their `catch` cleanup path.
+		conn->RequestClose();
+	} else if (async_dns && !dns_pool->Submit(parsed, settings, conn)) {
 		conn->RequestClose();
 	}
 	return stream;
@@ -1688,11 +1885,16 @@ AllocatedData PeerMultiplexer::SendHello(const string &endpoint, const Transport
 }
 
 void PeerMultiplexer::Invalidate(const string &endpoint) {
+	string target = endpoint;
+	try {
+		target = Endpoint::Parse(endpoint).ToString();
+	} catch (const std::exception &) {
+	}
 	vector<shared_ptr<MuxConnection>> to_retire;
 	{
 		std::lock_guard<std::mutex> guard(state->lock);
 		for (auto it = state->channels.begin(); it != state->channels.end();) {
-			if (it->first.endpoint == endpoint) {
+			if (it->first.endpoint == target) {
 				to_retire.push_back(std::move(it->second));
 				it = state->channels.erase(it);
 			} else {
@@ -1733,6 +1935,7 @@ void PeerMultiplexer::CloseAll() {
 	for (auto &conn : to_close) {
 		conn->RequestClose();
 	}
+	dns_pool->Stop();
 }
 
 idx_t PeerMultiplexer::ChannelCount() const {

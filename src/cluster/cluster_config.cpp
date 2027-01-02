@@ -64,6 +64,14 @@ Endpoint ParseConfigEndpoint(const string &text) {
 	}
 }
 
+Endpoint ParseConfigBindEndpoint(const string &text) {
+	try {
+		return Endpoint::ParseBind(text);
+	} catch (const std::exception &ex) {
+		ThrowInvalidConfig("invalid bind endpoint '" + text + "': " + ErrorData(ex).RawMessage());
+	}
+}
+
 void CheckUniqueObjectKeys(yyjson_val *obj, const string &context_name) {
 	unordered_set<string> seen_keys;
 	idx_t idx = 0;
@@ -176,6 +184,7 @@ struct ParsedConfig {
 	bool has_default_cluster = false;
 	string default_cluster;
 	string worker_endpoint;
+	string worker_bind_endpoint;
 	vector<Cluster> clusters;
 };
 
@@ -339,6 +348,16 @@ ParsedConfig ParseClusterConfig(string &content, const TransportSettings &curren
 		UsesTls(endpoint, parsed.tls);
 		parsed.worker_endpoint = endpoint.ToString();
 	}
+	string raw_worker_bind_endpoint;
+	if (ReadOptionalString(root, "worker_bind_endpoint", raw_worker_bind_endpoint) &&
+	    !raw_worker_bind_endpoint.empty()) {
+		if (parsed.worker_endpoint.empty()) {
+			ThrowInvalidConfig("field 'worker_bind_endpoint' requires 'worker_endpoint'");
+		}
+		const auto bind_endpoint = ParseConfigBindEndpoint(raw_worker_bind_endpoint);
+		UsesTls(bind_endpoint, parsed.tls);
+		parsed.worker_bind_endpoint = bind_endpoint.ToString();
+	}
 
 	parsed.has_default_cluster = ReadOptionalString(root, "default_cluster", parsed.default_cluster);
 
@@ -410,7 +429,8 @@ bool ResolveLocalWorkerForLoad(const ClusterManager &manager, const ParsedConfig
 		ThrowDuckSkeinError(DuckSkeinErrorClass::WORKER_UNAVAILABLE, "",
 		                    "cannot use the Worker " + local_worker.endpoint + ": it is stopping");
 	}
-	if (local_worker.endpoint != parsed.worker_endpoint) {
+	if (local_worker.endpoint != parsed.worker_endpoint ||
+	    (!parsed.worker_bind_endpoint.empty() && local_worker.bind_endpoint != parsed.worker_bind_endpoint)) {
 		ThrowDuckSkeinError(DuckSkeinErrorClass::ROLE_ACTIVATION_FAILED, "WORKER_ALREADY_RUNNING",
 		                    "this process already runs a Worker on " + local_worker.endpoint);
 	}
@@ -498,6 +518,10 @@ idx_t SaveClusterConfig(ClientContext &context, const string &path) {
 
 	if (!worker_endpoint.empty()) {
 		yyjson_mut_obj_add_strn(doc.get(), root, "worker_endpoint", worker_endpoint.data(), worker_endpoint.size());
+		if (!local_worker.bind_endpoint.empty() && local_worker.bind_endpoint != worker_endpoint) {
+			yyjson_mut_obj_add_strn(doc.get(), root, "worker_bind_endpoint", local_worker.bind_endpoint.data(),
+			                        local_worker.bind_endpoint.size());
+		}
 	}
 	yyjson_mut_obj_add_uint(doc.get(), root, "max_concurrent_queries", max_concurrent);
 	if (!default_cluster.empty()) {
@@ -560,7 +584,11 @@ vector<Cluster> LoadClusterConfig(DatabaseInstance &db, optional_ptr<ClientConte
 	CheckConfigLock(db, parsed);
 
 	if (start_local_worker) {
-		manager->StartWorker(parsed.worker_endpoint, target_transport);
+		if (!parsed.worker_bind_endpoint.empty()) {
+			manager->StartWorker(parsed.worker_bind_endpoint, parsed.worker_endpoint, target_transport);
+		} else {
+			manager->StartWorker(parsed.worker_endpoint, target_transport);
+		}
 	}
 	ApplyClusterSettings(db, context, parsed);
 	if (parsed.has_tls) {

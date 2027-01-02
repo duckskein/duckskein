@@ -10,6 +10,7 @@
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
+#include "duckskein/planning/plan_changes.hpp"
 #include "duckskein/planning/plan_operators.hpp"
 
 namespace duckdb {
@@ -82,7 +83,8 @@ JoinKeyTap::JoinKeyTap(PhysicalPlan &plan, PhysicalOperator &child, unique_ptr<E
 	children.push_back(child);
 }
 
-void JoinKeyTap::Insert(PhysicalPlan &plan, PhysicalOperator &root, const RuntimeFilter &filter, finish_t on_finish) {
+void JoinKeyTap::Insert(PhysicalPlan &plan, PhysicalOperator &root, const RuntimeFilter &filter, finish_t on_finish,
+                        optional_ptr<PlanChanges> changes) {
 	vector<reference<PhysicalHashJoin>> joins;
 	CollectHashJoins(root, joins);
 	if (filter.join >= joins.size() || filter.condition >= joins[filter.join].get().conditions.size()) {
@@ -90,8 +92,13 @@ void JoinKeyTap::Insert(PhysicalPlan &plan, PhysicalOperator &root, const Runtim
 	}
 	auto &join = joins[filter.join].get();
 	auto &build = join.children[1];
-	build = plan.Make<JoinKeyTap>(build.get(), join.conditions[filter.condition].GetRHS().Copy(), filter.estimated_keys,
-	                              std::move(on_finish));
+	auto &tap = plan.Make<JoinKeyTap>(build.get(), join.conditions[filter.condition].GetRHS().Copy(),
+	                                  filter.estimated_keys, std::move(on_finish));
+	if (changes) {
+		changes->Set(build, reference<PhysicalOperator>(tap));
+	} else {
+		build = tap;
+	}
 }
 
 InsertionOrderPreservingMap<string> JoinKeyTap::ParamsToString() const {

@@ -23,7 +23,8 @@ void AddExtension(X509 *certificate, X509V3_CTX *context, int id, const string &
 }
 
 // Without an `issuer`, the certificate is for an authority, which signs it itself.
-void Sign(Certificate &certificate, const string &name, optional_ptr<Certificate> issuer, const string &address = "") {
+void Sign(Certificate &certificate, const string &name, optional_ptr<Certificate> issuer,
+          const string &san_value = "") {
 	auto x509 = certificate.x509.get();
 	auto issuer_x509 = issuer ? issuer->x509.get() : x509;
 	X509_set_version(x509, X509_VERSION_3);
@@ -39,7 +40,9 @@ void Sign(Certificate &certificate, const string &name, optional_ptr<Certificate
 	X509V3_set_ctx(&context, issuer_x509, x509, nullptr, nullptr, 0);
 	if (issuer) {
 		AddExtension(x509, &context, NID_ext_key_usage, "serverAuth,clientAuth");
-		AddExtension(x509, &context, NID_subject_alt_name, "IP:" + address);
+		if (!san_value.empty()) {
+			AddExtension(x509, &context, NID_subject_alt_name, san_value);
+		}
 	} else {
 		AddExtension(x509, &context, NID_basic_constraints, "critical,CA:TRUE");
 		AddExtension(x509, &context, NID_key_usage, "critical,keyCertSign");
@@ -56,11 +59,22 @@ void WriteFile(const string &path, WRITE &&write) {
 
 } // namespace
 
-TestCertificates::TestCertificates(const string &address) {
+TestCertificates::TestCertificates(const string &address) : TestCertificates(RawSanTag {}, "IP:" + address, "node") {
+}
+
+TestCertificates TestCertificates::ForDns(const string &dns_name) {
+	return TestCertificates(RawSanTag {}, "DNS:" + dns_name, dns_name);
+}
+
+TestCertificates TestCertificates::ForSan(const string &san_value, const string &cn) {
+	return TestCertificates(RawSanTag {}, san_value, cn);
+}
+
+TestCertificates::TestCertificates(RawSanTag, const string &san_value, const string &cn) {
 	Certificate authority;
 	Sign(authority, "authority", nullptr);
 	Certificate certificate;
-	Sign(certificate, "node", authority, address);
+	Sign(certificate, cn, authority, san_value);
 
 	node.tls_ca_path = directory.Path("authority.pem");
 	node.tls_cert_path = directory.Path("node.pem");

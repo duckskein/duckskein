@@ -15,24 +15,54 @@
 namespace duckdb {
 namespace duckskein {
 
+namespace {
+
+const Endpoint &ValidateBindAndAdvertise(const Endpoint &bind_endpoint, const Endpoint &advertise_endpoint,
+                                         const TransportSettings &settings) {
+	if (advertise_endpoint.IsWildcard()) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "INVALID_ENDPOINT",
+		                    "advertise endpoint '" + advertise_endpoint.ToString() + "' cannot be a wildcard address");
+	}
+	UsesTls(bind_endpoint, settings);
+	UsesTls(advertise_endpoint, settings);
+	return bind_endpoint;
+}
+
+Endpoint ResolveAdvertiseEndpoint(Endpoint advertise, const Endpoint &bound) {
+	if (advertise.port == 0) {
+		advertise.port = bound.port;
+	}
+	return advertise;
+}
+
+} // namespace
+
 WorkerServer::State::State(DatabaseInstance &db_p)
     : db(db_p), weak_db(db_p.shared_from_this()), db_reaper(make_shared_ptr<WorkerDbReaper>()) {
 }
 
 WorkerServer::WorkerServer(DatabaseInstance &db_p, const Endpoint &endpoint, idx_t max_waiting_connections_p,
                            uint32_t first_message_timeout_ms_p)
-    : WorkerServer(db_p, endpoint, TransportSettings::Read(db_p), max_waiting_connections_p,
+    : WorkerServer(db_p, endpoint, endpoint, TransportSettings::Read(db_p), max_waiting_connections_p,
                    first_message_timeout_ms_p) {
 }
 
 WorkerServer::WorkerServer(DatabaseInstance &db_p, const Endpoint &endpoint, const TransportSettings &settings_p,
                            idx_t max_waiting_connections_p, uint32_t first_message_timeout_ms_p)
+    : WorkerServer(db_p, endpoint, endpoint, settings_p, max_waiting_connections_p, first_message_timeout_ms_p) {
+}
+
+WorkerServer::WorkerServer(DatabaseInstance &db_p, const Endpoint &bind_endpoint_p,
+                           const Endpoint &advertise_endpoint_p, const TransportSettings &settings_p,
+                           idx_t max_waiting_connections_p, uint32_t first_message_timeout_ms_p)
     : db(db_p), max_waiting_connections(max_waiting_connections_p),
       first_message_timeout_ms(first_message_timeout_ms_p), reactor(IoReactor::Get(db_p)),
       task_pump(WorkerTaskPump::Get(db_p)), peer_mux(PeerMultiplexer::Get(db_p)), metrics(MetricsRegistry::Get(db_p)),
-      listener(endpoint, settings_p), state(make_shared_ptr<State>(db_p)) {
+      listener(ValidateBindAndAdvertise(bind_endpoint_p, advertise_endpoint_p, settings_p), settings_p),
+      advertise_endpoint(ResolveAdvertiseEndpoint(advertise_endpoint_p, listener.BoundEndpoint())),
+      state(make_shared_ptr<State>(db_p)) {
 	state->settings = settings_p;
-	state->bound_endpoint = listener.BoundEndpoint().ToString();
+	state->advertise_endpoint = advertise_endpoint.ToString();
 	state->metrics = metrics;
 	state->reactor = reactor;
 	state->task_pump = task_pump;
@@ -244,6 +274,7 @@ shared_ptr<MuxStreamHandle> WorkerServer::HandleNewStream(const shared_ptr<State
 	case MessageType::HELLO: {
 		HelloReply reply;
 		reply.build_id = LocalBuildId();
+		reply.advertise_endpoint = server_state->advertise_endpoint;
 		{
 			std::lock_guard<std::mutex> guard(server_state->lock);
 			reply.active_queries = CountActiveQueries(*server_state);
@@ -370,19 +401,19 @@ shared_ptr<WorkerQuery> WorkerServer::AdmitQuery(const shared_ptr<State> &server
 		if (!problem.empty()) {
 			metrics->RecordWorkerQueryRejected();
 			ThrowDuckSkeinError(DuckSkeinErrorClass::WORKER_UNAVAILABLE, "",
-			                    "cannot use the Worker " + server_state->bound_endpoint + ": " + problem);
+			                    "cannot use the Worker " + server_state->advertise_endpoint + ": " + problem);
 		}
 		if (max_concurrent > 0 && CountActiveQueries(*server_state) >= max_concurrent) {
 			metrics->RecordWorkerQueryRejected();
 			ThrowDuckSkeinError(DuckSkeinErrorClass::RESOURCE_EXHAUSTED, "MAX_CONCURRENT_QUERIES_EXCEEDED",
 			                    StringUtil::Format("the Worker %s is at its limit of %llu concurrent queries",
-			                                       server_state->bound_endpoint, max_concurrent));
+			                                       server_state->advertise_endpoint, max_concurrent));
 		}
 		if (server_state->queries.count(query_id) > 0) {
 			metrics->RecordWorkerQueryRejected();
 			ThrowDuckSkeinError(
 			    DuckSkeinErrorClass::EXCHANGE_FAILED, "DUPLICATE_QUERY",
-			    "the Worker " + server_state->bound_endpoint +
+			    "the Worker " + server_state->advertise_endpoint +
 			        " already takes part in the query; the cluster has it twice, under different names");
 		}
 	};
@@ -415,7 +446,7 @@ shared_ptr<WorkerQuery> WorkerServer::AdmitQuery(const shared_ptr<State> &server
 		if (!services.pinned_db || !services.reactor || !services.task_pump || !services.mux) {
 			metrics->RecordWorkerQueryRejected();
 			ThrowDuckSkeinError(DuckSkeinErrorClass::WORKER_UNAVAILABLE, "",
-			                    "cannot use the Worker " + server_state->bound_endpoint + ": it is stopping");
+			                    "cannot use the Worker " + server_state->advertise_endpoint + ": it is stopping");
 		}
 	}
 	auto query = make_shared_ptr<WorkerQuery>(open_db, server_state->settings, std::move(message), std::move(services));

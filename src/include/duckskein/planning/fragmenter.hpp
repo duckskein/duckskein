@@ -95,9 +95,16 @@ public:
 	void KeepChanges() {
 		changes.Keep();
 	}
+	PlanChanges &Changes() {
+		return changes;
+	}
+	unique_ptr<PlanChanges> TakeChanges() {
+		return changes.Release();
+	}
 	// Tells the exchange sources of the Coordinator which query they read.
 	void SetPlan(const shared_ptr<const DistributedPlan> &plan);
-	// Makes the Coordinator run its own stages. Returns the operator that it runs in place of `root`. Cannot be undone.
+	// Makes the Coordinator run its own stages. Returns the operator that it runs in place of `root`.
+	// Child replacements inside the operator tree are recorded in `changes` so they can be rolled back on retry.
 	PhysicalOperator &AddCoordinatorStages(PhysicalOperator &root, const shared_ptr<const DistributedPlan> &plan);
 	// Puts every stage below the exchange source that reads it, so that EXPLAIN shows them. The plan cannot run then.
 	void ShowStages();

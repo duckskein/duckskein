@@ -52,6 +52,9 @@ public:
 	                                     uint32_t timeout_ms = CONNECT_TIMEOUT_MS,
 	                                     const std::atomic<bool> *cancel = nullptr);
 
+	// Validates endpoint and TLS configuration synchronously without performing DNS resolution or socket I/O.
+	static void ValidateConnect(const Endpoint &endpoint, const TransportSettings &settings);
+
 	// Initiates a non-blocking TCP connection (and prepares client SSL state if TLS is required) without waiting for
 	// completion. Call TryStepConnect() and TryStepHandshake() on the owning IoReactor thread.
 	static unique_ptr<TcpStream> ConnectAsync(const Endpoint &endpoint, const TransportSettings &settings);
@@ -96,8 +99,11 @@ public:
 	bool IsConnectPending() const;
 	bool NeedsHandshake() const;
 	bool HasPendingTlsRead() const;
-	// Completes a pending non-blocking connect(). Throws ConnectionException on failure.
+	// Completes a pending non-blocking connect() (advancing through resolved DNS candidates if needed).
+	// Throws ConnectionException on failure.
 	IoStatus TryStepConnect();
+	// Closes any previous socket descriptor retired when TryStepConnect() switched to a fallback candidate.
+	void CloseRetiredFd();
 	// Advances a client or server TLS handshake. Throws ConnectionException on failure.
 	IoStatus TryStepHandshake();
 	// Attempts one non-blocking read into `dst`. Sets `out_read` when returning IoStatus::OK.

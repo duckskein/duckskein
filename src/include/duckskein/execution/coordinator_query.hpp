@@ -21,13 +21,85 @@ namespace duckdb {
 class BufferedData;
 class ClientContext;
 class FileSystem;
+class LocalSinkState;
+class PhysicalOperator;
+class Pipeline;
+class PipelineBroadcastExchange;
 
 namespace duckskein {
+
+struct RetryExecutionSpec;
+
+// Tracks root pipeline Combine(), top-level constant LIMIT, empty non-spilled HASH_JOIN spill pipelines, and buffered
+// streaming CTE completion so both DistributedResultSink and retry-wrapped execution classify early closes accurately.
+class RootPipelineCompletionTracker {
+public:
+	RootPipelineCompletionTracker();
+	~RootPipelineCompletionTracker();
+
+	static optional_idx ExtractTopLevelConstantLimit(const PhysicalOperator &root);
+
+	void ResetForPipelines(const vector<shared_ptr<Pipeline>> &sink_pipelines, const PhysicalOperator &plan);
+	void OnParallelPipelineScheduled(idx_t task_count) const;
+	void OnGetLocalSinkState(Pipeline &pipeline) const;
+	bool OnSinkChunk(idx_t chunk_size, const LocalSinkState &local_state, bool blocked,
+	                 bool allow_immediate_limit) const;
+	bool OnCombine(ClientContext &context, Pipeline &pipeline) const;
+	bool IsBufferedCteCompleteOnClose(ClientContext &context, idx_t completed, idx_t total,
+	                                  bool allow_buffered_cte) const;
+
+private:
+	struct PipelineTrack {
+		bool initialized = false;
+		bool external_input = false;
+		bool empty_spill = false;
+		bool exact_tasks = false;
+		bool in_parallel_pool = false;
+		idx_t expected_tasks = 0;
+		idx_t combined_tasks = 0;
+		vector<weak_ptr<Pipeline>> external_producers;
+		unordered_map<const Pipeline *, idx_t> external_producer_tasks;
+	};
+
+	struct BufferedCteTrack {
+		bool checked = false;
+		bool active = false;
+		bool spill_scheduled = false;
+		shared_ptr<PipelineBroadcastExchange> exchange;
+		idx_t consumer_idx = 0;
+		optional_ptr<PhysicalOperator> spill_join;
+		shared_ptr<Pipeline> spill_pipeline;
+	};
+
+	void RecordBufferedCteSource(Pipeline &pipeline) const;
+	void ResolveExternalInputInLocalSinkState(Pipeline &pipeline) const;
+	bool AllInitializedPipelinesComplete() const;
+	bool AllTrackedPipelinesComplete() const;
+	bool IsTrackComplete(const PipelineTrack &track) const;
+
+	optional_idx constant_limit;
+	mutable std::mutex track_lock;
+	mutable std::condition_variable resolve_cv;
+	mutable unordered_map<Pipeline *, PipelineTrack> tracked_pipelines;
+	mutable unordered_set<const Pipeline *> resolving_producers;
+	mutable unordered_map<const LocalSinkState *, bool> counted_blocked_chunks;
+	mutable BufferedCteTrack buffered_cte;
+	mutable idx_t pool_pipeline_count = 0;
+	mutable idx_t pool_scheduled_pipelines = 0;
+	mutable idx_t pool_scheduled_tasks = 0;
+	mutable idx_t pool_combined_tasks = 0;
+	mutable idx_t emitted_rows = 0;
+};
+
+// Returns true iff `error` is a transient Worker or network failure eligible for pre-first-row failover retry.
+bool IsRetryableWorkerError(const ErrorData &error);
 
 // A distributed query while it runs, on its Coordinator. All Worker communication runs over shared persistent
 // PeerMultiplexer streams on IoReactor (zero dedicated threads per query).
 class CoordinatorQuery {
 public:
+	using FailureHook = std::function<void(const ErrorData &error)>;
+
 	// `new_directory` is the directory of a COPY if the statement has created it.
 	CoordinatorQuery(ClientContext &context, shared_ptr<const DistributedPlan> plan, string new_directory);
 	// Returns when no Worker works on the query any more, or cannot be reached.
@@ -36,9 +108,15 @@ public:
 	CoordinatorQuery(const CoordinatorQuery &) = delete;
 	CoordinatorQuery &operator=(const CoordinatorQuery &) = delete;
 
-	void Start(ClientContext &context);
+	// Registers a callback invoked on the first CoordinatorQuery failure, strictly before exchanges fail/wake readers.
+	void SetFailureHook(FailureHook hook);
+	void Start(ClientContext &context, bool record_started = true);
 	// Stops all Workers and joins receiver threads; idempotent and safe to call before destruction.
 	void Stop();
+	// Suppresses recording a terminal outcome metric for this query (used when a failed attempt will be retried).
+	void SuppressOutcomeMetric();
+	// Returns endpoints of Workers whose own Coordinator link failed or reported WORKER_UNAVAILABLE.
+	vector<string> FailedWorkers();
 
 	OpenExchange OpenInput(uint32_t exchange) const {
 		return exchanges.OpenInput(exchange);
@@ -265,6 +343,8 @@ private:
 	vector<DiscardCopyTarget> discard_copies;
 	vector<string> created_files;
 	vector<ErrorData> worker_errors;
+	vector<bool> failed_workers;
+	FailureHook failure_hook;
 	shared_ptr<CallbackGate> callback_gate;
 
 	// Declared after spool_session, callback_gate, and lock/pending state so spool inputs and close callbacks never
@@ -278,17 +358,35 @@ class CoordinatorState : public ExchangeProvider {
 public:
 	using CompletionCheck = std::function<bool(ClientContext &, idx_t, idx_t)>;
 
+	CoordinatorState();
+	~CoordinatorState() override;
+
 	static shared_ptr<CoordinatorState> Get(ClientContext &context);
 
 	// Returns the running query of the statement, which has this plan.
 	shared_ptr<CoordinatorQuery> GetQuery(ClientContext &context, const shared_ptr<const DistributedPlan> &plan);
-	// Installs a one-shot result sink wrapper to observe root pipeline Combine() completion on streaming results.
+	// Starts a query attempt controlled by DistributedRetrySource with failure and exchange-error interception hooks.
+	shared_ptr<CoordinatorQuery> StartRetryableAttempt(ClientContext &context,
+	                                                   const shared_ptr<const DistributedPlan> &plan,
+	                                                   CoordinatorQuery::FailureHook on_failure,
+	                                                   std::function<bool(const ErrorData &)> suppress_check,
+	                                                   bool is_retry);
+	// Stops and clears the active CoordinatorQuery after a failed attempt, returning endpoints that failed.
+	vector<string> ResetAttemptForRetry(ClientContext &context, bool suppress_outcome = true);
+	// Installs a one-shot result sink wrapper to observe root pipeline Combine() completion on streaming results, and
+	// optionally wrap execution with pre-first-row failover retry without altering the statement's PhysicalPlan root.
 	void InstallResultCollector(ClientContext &context, bool has_copy = false);
+	void InstallResultCollector(ClientContext &context, bool has_copy, unique_ptr<RetryExecutionSpec> retry_spec);
+	unique_ptr<RetryExecutionSpec> TakePendingRetrySpec();
 	void SetResultBuffer(weak_ptr<BufferedData> buffer);
 	void SetCompletionCheck(weak_ptr<const CompletionCheck> check);
 	void OnRootPipelinesCombined(ClientContext &context);
+	// Marks the active CoordinatorQuery's pipelines complete without looking up Executor::Get(context) (safe during
+	// Executor teardown when active_query->executor is already being reset).
+	void MarkPipelinesCompleted();
 	OpenExchange Open(ClientContext &context, const ExchangeSourceData &source) override;
 	void OnExchangeClose(ClientContext &context) override;
+	bool ShouldSuppressErrorForRetry(ClientContext &context, const ErrorData &error) override;
 	InsertionOrderPreservingMap<string> DescribeStages(uint32_t exchange) override;
 
 	// Prepares the directory that the Workers copy to and returns an opaque handle for MarkCopyProduced. Newly written
@@ -350,6 +448,7 @@ private:
 	std::mutex lock;
 	std::condition_variable state_changed;
 	shared_ptr<CoordinatorQuery> query;
+	std::function<bool(const ErrorData &)> attempt_suppress_check;
 	shared_ptr<const DistributedPlan> active_plan_key;
 	shared_ptr<const DistributedPlan> materialized_plan;
 	bool materializing = false;
@@ -359,6 +458,7 @@ private:
 	ErrorData query_start_error;
 	weak_ptr<BufferedData> result_buffer;
 	weak_ptr<const CompletionCheck> completion_check;
+	unique_ptr<RetryExecutionSpec> pending_retry_spec;
 	bool result_collector_installed = false;
 	bool tracks_pipelines = false;
 	bool statement_writes = false;

@@ -43,6 +43,7 @@ vector<MetricEntry> MetricsRegistry::Snapshot(DatabaseInstance &db) const {
 	    {"exchange_bytes_sent", "counter", exchange_bytes_sent.load(std::memory_order_relaxed)},
 	    {"exchange_rows_received", "counter", exchange_rows_received.load(std::memory_order_relaxed)},
 	    {"exchange_rows_sent", "counter", exchange_rows_sent.load(std::memory_order_relaxed)},
+	    {"queries_retried", "counter", queries_retried.load(std::memory_order_relaxed)},
 	    {"runtime_filter_bytes_sent", "counter", runtime_filter_bytes_sent.load(std::memory_order_relaxed)},
 	    {"runtime_filters_built", "counter", runtime_filters_built.load(std::memory_order_relaxed)},
 	    {"transport_connections_opened", "counter", transport_connections_opened.load(std::memory_order_relaxed)},

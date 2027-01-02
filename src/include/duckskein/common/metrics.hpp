@@ -69,6 +69,9 @@ public:
 	void RecordCoordinatorQueryCancelled() {
 		coordinator_queries_cancelled.fetch_add(1, std::memory_order_relaxed);
 	}
+	void RecordQueryRetried() {
+		queries_retried.fetch_add(1, std::memory_order_relaxed);
+	}
 	void AddExchangeBytesReceived(uint64_t bytes) {
 		exchange_bytes_received.fetch_add(bytes, std::memory_order_relaxed);
 	}
@@ -135,6 +138,7 @@ private:
 	std::atomic<uint64_t> exchange_bytes_sent {0};
 	std::atomic<uint64_t> exchange_rows_received {0};
 	std::atomic<uint64_t> exchange_rows_sent {0};
+	std::atomic<uint64_t> queries_retried {0};
 	std::atomic<uint64_t> runtime_filter_bytes_sent {0};
 	std::atomic<uint64_t> runtime_filters_built {0};
 	std::atomic<uint64_t> transport_connections_opened {0};

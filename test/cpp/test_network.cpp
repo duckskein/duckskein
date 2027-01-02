@@ -139,9 +139,13 @@ TEST_CASE("Endpoints are literal addresses with one spelling", "[network]") {
 	REQUIRE_FALSE(Endpoint::Parse("192.0.2.1:1").IsLoopback());
 	REQUIRE_FALSE(Endpoint::Parse("[2001:db8::1]:1").IsLoopback());
 
-	for (const string text : {"", "127.0.0.1", "127.0.0.1:", "127.0.0.1:65536", "127.0.0.1:-1", "127.0.0.1:x", ":80",
-	                          "localhost:7400", "127.0.0.1.:7400", "::1:7400", "[::1]", "[]:1", "[127.0.0.1]:1",
-	                          "0.0.0.0:7400", "[::]:7400", "[::ffff:0.0.0.0]:7400"}) {
+	REQUIRE(Endpoint::Parse("localhost:7400").ToString() == "localhost:7400");
+	REQUIRE(Endpoint::Parse("localhost:7400").IsDnsHostname());
+	REQUIRE(Endpoint::Parse("localhost:7400").IsLoopback());
+
+	for (const string text :
+	     {"", "127.0.0.1", "127.0.0.1:", "127.0.0.1:65536", "127.0.0.1:-1", "127.0.0.1:x", ":80", "127.0.0.1.:7400",
+	      "::1:7400", "[::1]", "[]:1", "[127.0.0.1]:1", "0.0.0.0:7400", "[::]:7400", "[::ffff:0.0.0.0]:7400"}) {
 		INFO(text);
 		RequireError([&]() { Endpoint::Parse(text); }, "INVALID_ENDPOINT");
 	}

@@ -48,6 +48,7 @@ set(EXTENSION_SOURCES
     src/execution/coordinator_query.cpp
     src/execution/coordinator_stage.cpp
     src/execution/distributed_copy.cpp
+    src/execution/distributed_retry.cpp
     src/execution/query_messages.cpp
     src/execution/running_queries.cpp
     src/execution/session_semantics.cpp

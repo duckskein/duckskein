@@ -38,6 +38,7 @@
 #include "duckskein/exchange/spool.hpp"
 #include "duckskein/execution/coordinator_stage.hpp"
 #include "duckskein/execution/distributed_copy.hpp"
+#include "duckskein/execution/distributed_retry.hpp"
 #include "duckskein/execution/worker_connection.hpp"
 #include "duckskein/network/peer_multiplexer.hpp"
 #include "duckskein/planning/plan_changes.hpp"
@@ -809,13 +810,392 @@ void WakeWaiters(vector<InterruptState> &waiters) {
 	}
 }
 
+} // namespace
+
+RootPipelineCompletionTracker::RootPipelineCompletionTracker() = default;
+RootPipelineCompletionTracker::~RootPipelineCompletionTracker() = default;
+
+optional_idx RootPipelineCompletionTracker::ExtractTopLevelConstantLimit(const PhysicalOperator &root) {
+	return duckdb::duckskein::ExtractTopLevelConstantLimit(root);
+}
+
+void RootPipelineCompletionTracker::ResetForPipelines(const vector<shared_ptr<Pipeline>> &sink_pipelines,
+                                                      const PhysicalOperator &plan) {
+	std::lock_guard<std::mutex> guard(track_lock);
+	constant_limit = duckdb::duckskein::ExtractTopLevelConstantLimit(plan);
+	tracked_pipelines.clear();
+	counted_blocked_chunks.clear();
+	resolving_producers.clear();
+	buffered_cte = BufferedCteTrack {};
+	pool_pipeline_count = 0;
+	pool_scheduled_pipelines = 0;
+	pool_scheduled_tasks = 0;
+	pool_combined_tasks = 0;
+	emitted_rows = 0;
+	for (const auto &pipeline : sink_pipelines) {
+		tracked_pipelines[pipeline.get()] = PipelineTrack {};
+	}
+}
+
+void RootPipelineCompletionTracker::OnGetLocalSinkState(Pipeline &pipeline) const {
+	if (pipeline.IsExternalInput()) {
+		ResolveExternalInputInLocalSinkState(pipeline);
+	} else {
+		RecordBufferedCteSource(pipeline);
+		if (!IsParallelPipeline(pipeline)) {
+			// Pipeline::Schedule always launches 1 sequential task for non-parallel pipelines; parallel non-external
+			// pipelines are recorded directly by GlobalSinkState::MaxThreads() during Pipeline::ScheduleParallel()
+			// without re-calling Pipeline::GetMaxThreads().
+			std::lock_guard<std::mutex> guard(track_lock);
+			auto entry = tracked_pipelines.find(&pipeline);
+			if (entry != tracked_pipelines.end() && !entry->second.initialized) {
+				entry->second.initialized = true;
+				entry->second.exact_tasks = true;
+				entry->second.expected_tasks = 1;
+			}
+		}
+	}
+}
+
+bool RootPipelineCompletionTracker::OnSinkChunk(idx_t chunk_size, const LocalSinkState &local_state, bool blocked,
+                                                bool allow_immediate_limit) const {
+	std::lock_guard<std::mutex> guard(track_lock);
+	bool &counted = counted_blocked_chunks[&local_state];
+	if (blocked) {
+		if (!counted) {
+			emitted_rows += chunk_size;
+			counted = true;
+		}
+	} else if (counted) {
+		counted = false;
+	} else {
+		emitted_rows += chunk_size;
+	}
+	return allow_immediate_limit && constant_limit.IsValid() && emitted_rows >= constant_limit.GetIndex();
+}
+
+bool RootPipelineCompletionTracker::OnCombine(ClientContext &context, Pipeline &pipeline) const {
+	bool all_combined = false;
+	vector<pair<Pipeline *, PhysicalOperator *>> owned_spill_candidates;
+	{
+		std::lock_guard<std::mutex> guard(track_lock);
+		auto entry = tracked_pipelines.find(&pipeline);
+		if (entry != tracked_pipelines.end()) {
+			auto &track = entry->second;
+			const bool was_complete = IsTrackComplete(track);
+			track.combined_tasks++;
+			if (track.in_parallel_pool) {
+				pool_combined_tasks++;
+			}
+			const bool current_just_completed = !was_complete && IsTrackComplete(track);
+			if (current_just_completed && !track.external_input) {
+				// Probe only HASH_JOIN spill pipelines whose probe pipeline is `pipeline` itself. While `pipeline` is
+				// still inside its final Combine(), Finalize() already happened-before and its dependent spill
+				// pipeline cannot have been scheduled yet, keeping GetProgress() race-free.
+				for (const auto &item : tracked_pipelines) {
+					if (item.second.initialized || item.second.empty_spill) {
+						continue;
+					}
+					auto src = item.first->GetSource();
+					if (src && src->type == PhysicalOperatorType::HASH_JOIN &&
+					    PipelineHasIntermediateOperator(pipeline, *src)) {
+						owned_spill_candidates.emplace_back(item.first, src.get());
+					}
+				}
+			}
+			if (owned_spill_candidates.empty()) {
+				all_combined = AllTrackedPipelinesComplete();
+			}
+		}
+	}
+	if (!owned_spill_candidates.empty()) {
+		vector<Pipeline *> confirmed_empty;
+		for (const auto &candidate : owned_spill_candidates) {
+			if (IsEmptyHashJoinSpillPipeline(context, *candidate.second)) {
+				confirmed_empty.push_back(candidate.first);
+			}
+		}
+		std::lock_guard<std::mutex> guard(track_lock);
+		for (auto *empty_pipeline : confirmed_empty) {
+			auto it = tracked_pipelines.find(empty_pipeline);
+			if (it != tracked_pipelines.end()) {
+				it->second.empty_spill = true;
+			}
+		}
+		all_combined = AllTrackedPipelinesComplete();
+	}
+	return all_combined;
+}
+
+void RootPipelineCompletionTracker::RecordBufferedCteSource(Pipeline &pipeline) const {
+	{
+		std::lock_guard<std::mutex> guard(track_lock);
+		if (buffered_cte.checked) {
+			return;
+		}
+		buffered_cte.checked = true;
+		if (tracked_pipelines.size() != 1) {
+			return;
+		}
+	}
+	auto src = pipeline.GetSource();
+	auto *cte_source = dynamic_cast<PhysicalCTEConsumerSource *>(src.get());
+	if (!cte_source || !cte_source->exchange) {
+		return;
+	}
+	for (const auto &op : pipeline.GetIntermediateOperators()) {
+		if (op.get().type != PhysicalOperatorType::PROJECTION) {
+			return;
+		}
+	}
+	auto producers = cte_source->exchange->GetProducerPipelines();
+	optional_ptr<PhysicalOperator> spill_join;
+	shared_ptr<Pipeline> spill_pipeline;
+	if (producers.size() == 2) {
+		for (idx_t i = 0; i < 2; i++) {
+			auto candidate_src = producers[i].get().GetSource();
+			if (candidate_src && candidate_src->type == PhysicalOperatorType::HASH_JOIN &&
+			    PipelineHasIntermediateOperator(producers[1 - i].get(), *candidate_src)) {
+				spill_join = candidate_src;
+				spill_pipeline = producers[i].get().shared_from_this();
+				break;
+			}
+		}
+		if (!spill_join) {
+			return;
+		}
+	} else if (producers.size() != 1) {
+		return;
+	}
+	std::lock_guard<std::mutex> guard(track_lock);
+	buffered_cte.active = true;
+	buffered_cte.exchange = cte_source->exchange;
+	buffered_cte.consumer_idx = cte_source->consumer_idx;
+	buffered_cte.spill_join = spill_join;
+	buffered_cte.spill_pipeline = std::move(spill_pipeline);
+}
+
+bool RootPipelineCompletionTracker::IsBufferedCteCompleteOnClose(ClientContext &context, idx_t completed, idx_t total,
+                                                                 bool allow_buffered_cte) const {
+	shared_ptr<PipelineBroadcastExchange> exchange;
+	idx_t consumer_idx = 0;
+	optional_ptr<PhysicalOperator> spill_join;
+	shared_ptr<Pipeline> spill_pipeline;
+	bool spill_scheduled = false;
+	idx_t sunk_rows = 0;
+	{
+		std::lock_guard<std::mutex> guard(track_lock);
+		if (!buffered_cte.active || !allow_buffered_cte || emitted_rows == 0) {
+			return false;
+		}
+		exchange = buffered_cte.exchange;
+		consumer_idx = buffered_cte.consumer_idx;
+		spill_join = buffered_cte.spill_join;
+		spill_pipeline = buffered_cte.spill_pipeline;
+		spill_scheduled = buffered_cte.spill_scheduled;
+		sunk_rows = emitted_rows;
+	}
+	if (spill_pipeline) {
+		// P_spill has a required intra-dependency on P_probe, so P_spill->ResetSource(false) only runs after every
+		// P_probe task has finished Combine() and P_probe's PipelineEvent has completed. Because
+		// Executor::CancelTasks() has already drained all tasks to zero, HasSourceState() is final.
+		const bool has_source_state = spill_pipeline->HasSourceState();
+		std::lock_guard<std::mutex> guard(track_lock);
+		if (has_source_state) {
+			buffered_cte.spill_scheduled = true;
+		}
+		spill_scheduled = buffered_cte.spill_scheduled;
+		buffered_cte.spill_pipeline.reset();
+	}
+	ProgressData invalid_progress;
+	invalid_progress.SetInvalid();
+	const auto sink_prog = exchange->SinkProgress(invalid_progress, 0);
+	const auto scan_prog = exchange->ScanProgress(consumer_idx, 0);
+	if (!sink_prog.IsValid() || !scan_prog.IsValid()) {
+		return false;
+	}
+	if (sink_prog.total > sink_prog.done) {
+		// Exchange producer_state is still ACTIVE: PhysicalCTE::Finalize() has not run, so P_spill cannot have
+		// completed yet. Require P_spill to have been scheduled (proving P_probe completed) plus completed + 2 ==
+		// total (every other MetaPipeline completed) and an empty non-spilled spill pipeline.
+		if (!spill_join || !spill_scheduled || total < 2 || completed + 2 != total) {
+			return false;
+		}
+		if (scan_prog.done != sink_prog.done || sunk_rows != static_cast<idx_t>(sink_prog.done)) {
+			return false;
+		}
+		return IsEmptyHashJoinSpillPipeline(context, *spill_join);
+	}
+	// Exchange producer_state is FINISHED: every CTE producer finished and pushed all rows.
+	if (scan_prog.done != scan_prog.total || sunk_rows != static_cast<idx_t>(scan_prog.total)) {
+		return false;
+	}
+	return completed + 1 == total || (spill_join && spill_scheduled && total >= 2 && completed + 2 == total &&
+	                                  IsEmptyHashJoinSpillPipeline(context, *spill_join));
+}
+
+void RootPipelineCompletionTracker::OnParallelPipelineScheduled(idx_t task_count) const {
+	vector<Pipeline *> unscheduled;
+	{
+		std::lock_guard<std::mutex> guard(track_lock);
+		for (const auto &item : tracked_pipelines) {
+			if (!item.second.initialized && !item.second.empty_spill) {
+				unscheduled.push_back(item.first);
+			}
+		}
+	}
+	vector<Pipeline *> ready_candidates;
+	for (auto *pipeline : unscheduled) {
+		if (!pipeline->IsExternalInput() && IsParallelPipeline(*pipeline) && pipeline->HasSourceState()) {
+			ready_candidates.push_back(pipeline);
+		}
+	}
+	std::lock_guard<std::mutex> guard(track_lock);
+	vector<Pipeline *> fresh_candidates;
+	for (auto *pipeline : ready_candidates) {
+		auto it = tracked_pipelines.find(pipeline);
+		if (it != tracked_pipelines.end() && !it->second.initialized && !it->second.empty_spill) {
+			fresh_candidates.push_back(pipeline);
+		}
+	}
+	if (pool_scheduled_pipelines == pool_pipeline_count && fresh_candidates.size() == 1) {
+		auto &track = tracked_pipelines[fresh_candidates[0]];
+		track.initialized = true;
+		track.exact_tasks = true;
+		track.expected_tasks = task_count;
+		return;
+	}
+	for (auto *pipeline : fresh_candidates) {
+		auto &track = tracked_pipelines[pipeline];
+		track.initialized = true;
+		track.in_parallel_pool = true;
+		pool_pipeline_count++;
+	}
+	pool_scheduled_pipelines++;
+	pool_scheduled_tasks += task_count;
+}
+
+void RootPipelineCompletionTracker::ResolveExternalInputInLocalSinkState(Pipeline &pipeline) const {
+	vector<weak_ptr<Pipeline>> external_producers;
+	{
+		std::lock_guard<std::mutex> guard(track_lock);
+		auto entry = tracked_pipelines.find(&pipeline);
+		if (entry == tracked_pipelines.end()) {
+			return;
+		}
+		if (entry->second.initialized) {
+			external_producers = entry->second.external_producers;
+		}
+	}
+	if (external_producers.empty()) {
+		CollectLeafExternalProducers(pipeline, external_producers);
+		std::lock_guard<std::mutex> guard(track_lock);
+		auto &track = tracked_pipelines.at(&pipeline);
+		if (!track.initialized) {
+			track.external_input = true;
+			track.external_producers = external_producers;
+			track.initialized = true;
+		} else {
+			external_producers = track.external_producers;
+		}
+	}
+	for (const auto &weak_producer : external_producers) {
+		auto producer = weak_producer.lock();
+		if (!producer || !producer->HasSourceState()) {
+			continue;
+		}
+		std::unique_lock<std::mutex> guard(track_lock);
+		auto &track = tracked_pipelines.at(&pipeline);
+		if (track.external_producer_tasks.count(producer.get())) {
+			continue;
+		}
+		if (!IsParallelPipeline(*producer)) {
+			track.external_producer_tasks.emplace(producer.get(), 1);
+			continue;
+		}
+		// Serialize resolution per leaf external producer so at most one task queries GetMaxThreads(), and sibling
+		// tasks wait before scanning so no task can finalize or call SetZero() concurrently with GetMaxThreads().
+		if (!resolving_producers.insert(producer.get()).second) {
+			resolve_cv.wait(guard, [&]() { return !resolving_producers.count(producer.get()); });
+			continue;
+		}
+		struct ResolveGuard {
+			std::unique_lock<std::mutex> &guard;
+			unordered_set<const Pipeline *> &resolving;
+			std::condition_variable &cv;
+			const Pipeline *producer;
+			~ResolveGuard() {
+				if (!guard.owns_lock()) {
+					guard.lock();
+				}
+				resolving.erase(producer);
+				guard.unlock();
+				cv.notify_all();
+			}
+		} resolve_guard {guard, resolving_producers, resolve_cv, producer.get()};
+		guard.unlock();
+		const idx_t tasks = MaxValue<idx_t>(producer->GetMaxThreads(), 1);
+		guard.lock();
+		tracked_pipelines.at(&pipeline).external_producer_tasks.emplace(producer.get(), tasks);
+	}
+}
+
+bool RootPipelineCompletionTracker::AllInitializedPipelinesComplete() const {
+	bool any_initialized = false;
+	for (const auto &item : tracked_pipelines) {
+		if (item.second.initialized) {
+			any_initialized = true;
+			if (!IsTrackComplete(item.second)) {
+				return false;
+			}
+		}
+	}
+	return any_initialized;
+}
+
+bool RootPipelineCompletionTracker::AllTrackedPipelinesComplete() const {
+	if (constant_limit.IsValid() && emitted_rows >= constant_limit.GetIndex() && AllInitializedPipelinesComplete()) {
+		return true;
+	}
+	if (tracked_pipelines.empty()) {
+		return false;
+	}
+	return std::all_of(tracked_pipelines.begin(), tracked_pipelines.end(),
+	                   [this](const auto &item) { return IsTrackComplete(item.second); });
+}
+
+bool RootPipelineCompletionTracker::IsTrackComplete(const PipelineTrack &track) const {
+	if (track.empty_spill) {
+		return true;
+	}
+	if (!track.initialized) {
+		return false;
+	}
+	if (track.in_parallel_pool) {
+		return pool_scheduled_pipelines == pool_pipeline_count && pool_combined_tasks >= pool_scheduled_tasks;
+	}
+	if (!track.external_input) {
+		return track.exact_tasks && track.combined_tasks >= track.expected_tasks;
+	}
+	if (track.external_producers.empty() || track.external_producer_tasks.size() < track.external_producers.size()) {
+		return false;
+	}
+	idx_t expected = 0;
+	for (const auto &entry : track.external_producer_tasks) {
+		expected += entry.second;
+	}
+	return track.combined_tasks >= expected;
+}
+
+namespace {
+
 // Wraps PhysicalResultSink to detect when all root result work has completed (every root task Combine(), external-input
 // CTE producer tasks, or a top-level constant LIMIT delivering all rows). Streaming consumers (e.g. Python fetchone()
 // or tiny streaming buffers) can close the result right after popping the final chunk, before PipelineCompleteEvent.
 class DistributedResultSink : public PhysicalResultSink {
 public:
 	DistributedResultSink(PhysicalPlan &physical_plan, PreparedStatementData &data, ResultOrdering ordering)
-	    : PhysicalResultSink(physical_plan, data, ordering), constant_limit(ExtractTopLevelConstantLimit(plan)) {
+	    : PhysicalResultSink(physical_plan, data, ordering) {
 	}
 
 	~DistributedResultSink() override {
@@ -826,29 +1206,24 @@ public:
 		PhysicalResultSink::BuildPipelines(current, meta_pipeline);
 		vector<shared_ptr<Pipeline>> sink_pipelines;
 		meta_pipeline.GetChildren().back()->GetPipelines(sink_pipelines, /*recursive=*/false);
-		std::lock_guard<std::mutex> guard(track_lock);
-		tracked_pipelines.clear();
-		counted_blocked_chunks.clear();
-		resolving_producers.clear();
-		buffered_cte = BufferedCteTrack {};
-		pool_pipeline_count = 0;
-		pool_scheduled_pipelines = 0;
-		pool_scheduled_tasks = 0;
-		pool_combined_tasks = 0;
-		emitted_rows = 0;
-		for (const auto &pipeline : sink_pipelines) {
-			tracked_pipelines[pipeline.get()] = PipelineTrack {};
-		}
+		tracker.ResetForPipelines(sink_pipelines, plan);
 	}
 
 	unique_ptr<GlobalSinkState> GetGlobalSinkState(ClientContext &context) const override {
 		auto buf = Executor::Get(context).GetResultBuffer();
 		auto check = make_shared_ptr<CoordinatorState::CompletionCheck>(
 		    [this](ClientContext &ctx, idx_t completed, idx_t total) {
-			    return IsBufferedCteCompleteOnClose(ctx, completed, total);
+			    shared_ptr<BufferedData> current_buf;
+			    {
+				    std::lock_guard<std::mutex> guard(buf_lock);
+				    current_buf = result_buffer_weak.lock();
+			    }
+			    const bool allow_cte = ordering != ResultOrdering::BATCH_INDEX_ORDERED && current_buf &&
+			                           current_buf->Format().Is<ChunkFormat>();
+			    return tracker.IsBufferedCteCompleteOnClose(ctx, completed, total, allow_cte);
 		    });
 		{
-			std::lock_guard<std::mutex> guard(track_lock);
+			std::lock_guard<std::mutex> guard(buf_lock);
 			result_buffer_weak = buf;
 			completion_check = check;
 		}
@@ -860,23 +1235,7 @@ public:
 
 	unique_ptr<LocalSinkState> GetLocalSinkState(ExecutionContext &context) const override {
 		if (context.pipeline) {
-			if (context.pipeline->IsExternalInput()) {
-				ResolveExternalInputInLocalSinkState(*context.pipeline);
-			} else {
-				RecordBufferedCteSource(*context.pipeline);
-				if (!IsParallelPipeline(*context.pipeline)) {
-					// Pipeline::Schedule always launches 1 sequential task for non-parallel pipelines; parallel
-					// non-external pipelines are recorded directly by DistributedGlobalSinkState::MaxThreads() during
-					// Pipeline::ScheduleParallel() without re-calling Pipeline::GetMaxThreads().
-					std::lock_guard<std::mutex> guard(track_lock);
-					auto entry = tracked_pipelines.find(context.pipeline.get());
-					if (entry != tracked_pipelines.end() && !entry->second.initialized) {
-						entry->second.initialized = true;
-						entry->second.exact_tasks = true;
-						entry->second.expected_tasks = 1;
-					}
-				}
-			}
+			tracker.OnGetLocalSinkState(*context.pipeline);
 		}
 		return PhysicalResultSink::GetLocalSinkState(context);
 	}
@@ -886,7 +1245,7 @@ public:
 		OperatorSinkInput inner_input {*gstate.inner, input.local_state, input.interrupt_state};
 		shared_ptr<BufferedData> buf;
 		{
-			std::lock_guard<std::mutex> guard(track_lock);
+			std::lock_guard<std::mutex> guard(buf_lock);
 			buf = result_buffer_weak.lock();
 		}
 		if (buf && buf->Lifetime() == ResultLifetime::UNDECIDED && buf->ParkUndecided(input.interrupt_state)) {
@@ -896,29 +1255,10 @@ public:
 			return SinkResultType::BLOCKED;
 		}
 		const auto result = PhysicalResultSink::Sink(context, chunk, inner_input);
-		bool limit_reached = false;
-		const bool immediate_chunk_visibility = constant_limit.IsValid() &&
-		                                        ordering != ResultOrdering::BATCH_INDEX_ORDERED && buf &&
-		                                        buf->Format().Is<ChunkFormat>();
-		{
-			std::lock_guard<std::mutex> guard(track_lock);
-			bool &counted = counted_blocked_chunks[&input.local_state];
-			if (result == SinkResultType::BLOCKED) {
-				if (!counted) {
-					emitted_rows += chunk.size();
-					counted = true;
-				}
-			} else if (counted) {
-				counted = false;
-			} else {
-				emitted_rows += chunk.size();
-			}
-			// Do not fire early limit completion in Sink() for BATCH_INDEX_ORDERED (BatchedBufferedData::buffer can
-			// hold un-flushed higher batches invisible to HasObservableUnit() until CombineDraining()) or for batching
-			// formats like ArrowFormat (rows can remain buffered inside format_state until Combine() flushes them).
-			limit_reached = immediate_chunk_visibility && emitted_rows >= constant_limit.GetIndex();
-		}
-		if (limit_reached) {
+		const bool immediate_chunk_visibility =
+		    ordering != ResultOrdering::BATCH_INDEX_ORDERED && buf && buf->Format().Is<ChunkFormat>();
+		if (tracker.OnSinkChunk(chunk.size(), input.local_state, result == SinkResultType::BLOCKED,
+		                        immediate_chunk_visibility)) {
 			CoordinatorState::Get(context.client)->OnRootPipelinesCombined(context.client);
 		}
 		return result;
@@ -931,56 +1271,7 @@ public:
 		if (result != SinkCombineResultType::FINISHED || !context.pipeline) {
 			return result;
 		}
-		bool all_combined = false;
-		vector<pair<Pipeline *, PhysicalOperator *>> owned_spill_candidates;
-		{
-			std::lock_guard<std::mutex> guard(track_lock);
-			auto entry = tracked_pipelines.find(context.pipeline.get());
-			if (entry != tracked_pipelines.end()) {
-				auto &track = entry->second;
-				const bool was_complete = IsTrackComplete(track);
-				track.combined_tasks++;
-				if (track.in_parallel_pool) {
-					pool_combined_tasks++;
-				}
-				const bool current_just_completed = !was_complete && IsTrackComplete(track);
-				if (current_just_completed && !track.external_input) {
-					// Probe only HASH_JOIN spill pipelines whose probe pipeline is context.pipeline itself. While
-					// context.pipeline is still inside its final Combine(), Finalize() already happened-before and
-					// its dependent spill pipeline cannot have been scheduled yet, keeping GetProgress() race-free.
-					for (const auto &item : tracked_pipelines) {
-						if (item.second.initialized || item.second.empty_spill) {
-							continue;
-						}
-						auto src = item.first->GetSource();
-						if (src && src->type == PhysicalOperatorType::HASH_JOIN &&
-						    PipelineHasIntermediateOperator(*context.pipeline, *src)) {
-							owned_spill_candidates.emplace_back(item.first, src.get());
-						}
-					}
-				}
-				if (owned_spill_candidates.empty()) {
-					all_combined = AllTrackedPipelinesComplete();
-				}
-			}
-		}
-		if (!owned_spill_candidates.empty()) {
-			vector<Pipeline *> confirmed_empty;
-			for (const auto &candidate : owned_spill_candidates) {
-				if (IsEmptyHashJoinSpillPipeline(context.client, *candidate.second)) {
-					confirmed_empty.push_back(candidate.first);
-				}
-			}
-			std::lock_guard<std::mutex> guard(track_lock);
-			for (auto *empty_pipeline : confirmed_empty) {
-				auto it = tracked_pipelines.find(empty_pipeline);
-				if (it != tracked_pipelines.end()) {
-					it->second.empty_spill = true;
-				}
-			}
-			all_combined = AllTrackedPipelinesComplete();
-		}
-		if (all_combined) {
+		if (tracker.OnCombine(context.client, *context.pipeline)) {
 			CoordinatorState::Get(context.client)->OnRootPipelinesCombined(context.client);
 		}
 		return result;
@@ -1016,10 +1307,8 @@ private:
 		    : sink(sink_p), inner(std::move(inner_p)) {
 		}
 
-		// Invoked by Pipeline::TryGetMaxThreads() under sink->lock exactly once per scheduled parallel root pipeline,
-		// capturing the exact task count launched by Pipeline::ScheduleParallel() without re-calling GetMaxThreads().
 		idx_t MaxThreads(idx_t source_max_threads) override {
-			sink.OnParallelPipelineScheduled(MaxValue<idx_t>(source_max_threads, 1));
+			sink.tracker.OnParallelPipelineScheduled(MaxValue<idx_t>(source_max_threads, 1));
 			return source_max_threads;
 		}
 
@@ -1027,314 +1316,10 @@ private:
 		unique_ptr<GlobalSinkState> inner;
 	};
 
-	struct PipelineTrack {
-		bool initialized = false;
-		bool external_input = false;
-		bool empty_spill = false;
-		bool exact_tasks = false;
-		bool in_parallel_pool = false;
-		idx_t expected_tasks = 0;
-		idx_t combined_tasks = 0;
-		vector<weak_ptr<Pipeline>> external_producers;
-		unordered_map<const Pipeline *, idx_t> external_producer_tasks;
-	};
-
-	struct BufferedCteTrack {
-		bool checked = false;
-		bool active = false;
-		bool spill_scheduled = false;
-		shared_ptr<PipelineBroadcastExchange> exchange;
-		idx_t consumer_idx = 0;
-		optional_ptr<PhysicalOperator> spill_join;
-		// Retained until OnExchangeClose (or sink destruction) so Executor::CancelTasks()'s events.clear() cannot
-		// destroy P_spill before ExchangeSourceGlobalState::~ExchangeSourceGlobalState() observes HasSourceState(),
-		// regardless of std::vector::clear() destruction order across C++ standard libraries.
-		shared_ptr<Pipeline> spill_pipeline;
-	};
-
-	void RecordBufferedCteSource(Pipeline &pipeline) const {
-		{
-			std::lock_guard<std::mutex> guard(track_lock);
-			if (buffered_cte.checked) {
-				return;
-			}
-			buffered_cte.checked = true;
-			if (tracked_pipelines.size() != 1) {
-				return;
-			}
-		}
-		auto src = pipeline.GetSource();
-		auto *cte_source = dynamic_cast<PhysicalCTEConsumerSource *>(src.get());
-		if (!cte_source || !cte_source->exchange) {
-			return;
-		}
-		for (const auto &op : pipeline.GetIntermediateOperators()) {
-			if (op.get().type != PhysicalOperatorType::PROJECTION) {
-				return;
-			}
-		}
-		auto producers = cte_source->exchange->GetProducerPipelines();
-		optional_ptr<PhysicalOperator> spill_join;
-		shared_ptr<Pipeline> spill_pipeline;
-		if (producers.size() == 2) {
-			for (idx_t i = 0; i < 2; i++) {
-				auto candidate_src = producers[i].get().GetSource();
-				if (candidate_src && candidate_src->type == PhysicalOperatorType::HASH_JOIN &&
-				    PipelineHasIntermediateOperator(producers[1 - i].get(), *candidate_src)) {
-					spill_join = candidate_src;
-					spill_pipeline = producers[i].get().shared_from_this();
-					break;
-				}
-			}
-			if (!spill_join) {
-				return;
-			}
-		} else if (producers.size() != 1) {
-			return;
-		}
-		std::lock_guard<std::mutex> guard(track_lock);
-		buffered_cte.active = true;
-		buffered_cte.exchange = cte_source->exchange;
-		buffered_cte.consumer_idx = cte_source->consumer_idx;
-		buffered_cte.spill_join = spill_join;
-		buffered_cte.spill_pipeline = std::move(spill_pipeline);
-	}
-
-	// Called from OnExchangeClose after Executor::CancelTasks() has drained all tasks to zero (while PhysicalPlan
-	// and PhysicalHashJoin::sink_state are still alive). Detects buffered streaming CTEs whose producer pipeline
-	// completed, whose only remaining producer work is an empty non-spilled HASH_JOIN spill pipeline, and whose
-	// emitted rows were completely transferred to BufferedData before the consumer closed without a trailing EOF fetch.
-	bool IsBufferedCteCompleteOnClose(ClientContext &context, idx_t completed, idx_t total) const {
-		shared_ptr<PipelineBroadcastExchange> exchange;
-		idx_t consumer_idx = 0;
-		optional_ptr<PhysicalOperator> spill_join;
-		shared_ptr<Pipeline> spill_pipeline;
-		bool spill_scheduled = false;
-		idx_t sunk_rows = 0;
-		{
-			std::lock_guard<std::mutex> guard(track_lock);
-			if (!buffered_cte.active || ordering == ResultOrdering::BATCH_INDEX_ORDERED) {
-				return false;
-			}
-			auto buf = result_buffer_weak.lock();
-			if (!buf || !buf->Format().Is<ChunkFormat>() || emitted_rows == 0) {
-				return false;
-			}
-			exchange = buffered_cte.exchange;
-			consumer_idx = buffered_cte.consumer_idx;
-			spill_join = buffered_cte.spill_join;
-			spill_pipeline = buffered_cte.spill_pipeline;
-			spill_scheduled = buffered_cte.spill_scheduled;
-			sunk_rows = emitted_rows;
-		}
-		if (spill_pipeline) {
-			// P_spill has a required intra-dependency on P_probe, so P_spill->ResetSource(false) only runs after every
-			// P_probe task has finished Combine() and P_probe's PipelineEvent has completed. Because
-			// Executor::CancelTasks() has already drained all tasks to zero, HasSourceState() is final.
-			const bool has_source_state = spill_pipeline->HasSourceState();
-			std::lock_guard<std::mutex> guard(track_lock);
-			if (has_source_state) {
-				buffered_cte.spill_scheduled = true;
-			}
-			spill_scheduled = buffered_cte.spill_scheduled;
-			buffered_cte.spill_pipeline.reset();
-		}
-		ProgressData invalid_progress;
-		invalid_progress.SetInvalid();
-		const auto sink_prog = exchange->SinkProgress(invalid_progress, 0);
-		const auto scan_prog = exchange->ScanProgress(consumer_idx, 0);
-		if (!sink_prog.IsValid() || !scan_prog.IsValid()) {
-			return false;
-		}
-		if (sink_prog.total > sink_prog.done) {
-			// Exchange producer_state is still ACTIVE: PhysicalCTE::Finalize() has not run, so P_spill cannot have
-			// completed yet. Require P_spill to have been scheduled (proving P_probe completed) plus completed + 2 ==
-			// total (every other MetaPipeline completed) and an empty non-spilled spill pipeline.
-			if (!spill_join || !spill_scheduled || total < 2 || completed + 2 != total) {
-				return false;
-			}
-			if (scan_prog.done != sink_prog.done || sunk_rows != static_cast<idx_t>(sink_prog.done)) {
-				return false;
-			}
-			return IsEmptyHashJoinSpillPipeline(context, *spill_join);
-		}
-		// Exchange producer_state is FINISHED: every CTE producer finished and pushed all rows.
-		if (scan_prog.done != scan_prog.total || sunk_rows != static_cast<idx_t>(scan_prog.total)) {
-			return false;
-		}
-		return completed + 1 == total || (spill_join && spill_scheduled && total >= 2 && completed + 2 == total &&
-		                                  IsEmptyHashJoinSpillPipeline(context, *spill_join));
-	}
-
-	void OnParallelPipelineScheduled(idx_t task_count) const {
-		vector<Pipeline *> unscheduled;
-		{
-			std::lock_guard<std::mutex> guard(track_lock);
-			for (const auto &item : tracked_pipelines) {
-				if (!item.second.initialized && !item.second.empty_spill) {
-					unscheduled.push_back(item.first);
-				}
-			}
-		}
-		vector<Pipeline *> ready_candidates;
-		for (auto *pipeline : unscheduled) {
-			if (!pipeline->IsExternalInput() && IsParallelPipeline(*pipeline) && pipeline->HasSourceState()) {
-				ready_candidates.push_back(pipeline);
-			}
-		}
-		std::lock_guard<std::mutex> guard(track_lock);
-		vector<Pipeline *> fresh_candidates;
-		for (auto *pipeline : ready_candidates) {
-			auto it = tracked_pipelines.find(pipeline);
-			if (it != tracked_pipelines.end() && !it->second.initialized && !it->second.empty_spill) {
-				fresh_candidates.push_back(pipeline);
-			}
-		}
-		if (pool_scheduled_pipelines == pool_pipeline_count && fresh_candidates.size() == 1) {
-			auto &track = tracked_pipelines[fresh_candidates[0]];
-			track.initialized = true;
-			track.exact_tasks = true;
-			track.expected_tasks = task_count;
-			return;
-		}
-		for (auto *pipeline : fresh_candidates) {
-			auto &track = tracked_pipelines[pipeline];
-			track.initialized = true;
-			track.in_parallel_pool = true;
-			pool_pipeline_count++;
-		}
-		pool_scheduled_pipelines++;
-		pool_scheduled_tasks += task_count;
-	}
-
-	void ResolveExternalInputInLocalSinkState(Pipeline &pipeline) const {
-		vector<weak_ptr<Pipeline>> external_producers;
-		{
-			std::lock_guard<std::mutex> guard(track_lock);
-			auto entry = tracked_pipelines.find(&pipeline);
-			if (entry == tracked_pipelines.end()) {
-				return;
-			}
-			if (entry->second.initialized) {
-				external_producers = entry->second.external_producers;
-			}
-		}
-		if (external_producers.empty()) {
-			CollectLeafExternalProducers(pipeline, external_producers);
-			std::lock_guard<std::mutex> guard(track_lock);
-			auto &track = tracked_pipelines.at(&pipeline);
-			if (!track.initialized) {
-				track.external_input = true;
-				track.external_producers = external_producers;
-				track.initialized = true;
-			} else {
-				external_producers = track.external_producers;
-			}
-		}
-		for (const auto &weak_producer : external_producers) {
-			auto producer = weak_producer.lock();
-			if (!producer || !producer->HasSourceState()) {
-				continue;
-			}
-			std::unique_lock<std::mutex> guard(track_lock);
-			auto &track = tracked_pipelines.at(&pipeline);
-			if (track.external_producer_tasks.count(producer.get())) {
-				continue;
-			}
-			if (!IsParallelPipeline(*producer)) {
-				track.external_producer_tasks.emplace(producer.get(), 1);
-				continue;
-			}
-			// Serialize resolution per leaf external producer so at most one task queries GetMaxThreads(), and sibling
-			// tasks wait before scanning so no task can finalize or call SetZero() concurrently with GetMaxThreads().
-			if (!resolving_producers.insert(producer.get()).second) {
-				resolve_cv.wait(guard, [&]() { return !resolving_producers.count(producer.get()); });
-				continue;
-			}
-			struct ResolveGuard {
-				std::unique_lock<std::mutex> &guard;
-				unordered_set<const Pipeline *> &resolving;
-				std::condition_variable &cv;
-				const Pipeline *producer;
-				~ResolveGuard() {
-					if (!guard.owns_lock()) {
-						guard.lock();
-					}
-					resolving.erase(producer);
-					guard.unlock();
-					cv.notify_all();
-				}
-			} resolve_guard {guard, resolving_producers, resolve_cv, producer.get()};
-			guard.unlock();
-			const idx_t tasks = MaxValue<idx_t>(producer->GetMaxThreads(), 1);
-			guard.lock();
-			tracked_pipelines.at(&pipeline).external_producer_tasks.emplace(producer.get(), tasks);
-		}
-	}
-
-	bool AllInitializedPipelinesComplete() const {
-		bool any_initialized = false;
-		for (const auto &item : tracked_pipelines) {
-			if (item.second.initialized) {
-				any_initialized = true;
-				if (!IsTrackComplete(item.second)) {
-					return false;
-				}
-			}
-		}
-		return any_initialized;
-	}
-
-	bool AllTrackedPipelinesComplete() const {
-		if (constant_limit.IsValid() && emitted_rows >= constant_limit.GetIndex() &&
-		    AllInitializedPipelinesComplete()) {
-			return true;
-		}
-		if (tracked_pipelines.empty()) {
-			return false;
-		}
-		return std::all_of(tracked_pipelines.begin(), tracked_pipelines.end(),
-		                   [this](const auto &item) { return IsTrackComplete(item.second); });
-	}
-
-	bool IsTrackComplete(const PipelineTrack &track) const {
-		if (track.empty_spill) {
-			return true;
-		}
-		if (!track.initialized) {
-			return false;
-		}
-		if (track.in_parallel_pool) {
-			return pool_scheduled_pipelines == pool_pipeline_count && pool_combined_tasks >= pool_scheduled_tasks;
-		}
-		if (!track.external_input) {
-			return track.exact_tasks && track.combined_tasks >= track.expected_tasks;
-		}
-		if (track.external_producers.empty() ||
-		    track.external_producer_tasks.size() < track.external_producers.size()) {
-			return false;
-		}
-		idx_t expected = 0;
-		for (const auto &entry : track.external_producer_tasks) {
-			expected += entry.second;
-		}
-		return track.combined_tasks >= expected;
-	}
-
-	const optional_idx constant_limit;
-	mutable std::mutex track_lock;
-	mutable std::condition_variable resolve_cv;
-	mutable unordered_map<Pipeline *, PipelineTrack> tracked_pipelines;
-	mutable unordered_set<const Pipeline *> resolving_producers;
-	mutable unordered_map<const LocalSinkState *, bool> counted_blocked_chunks;
-	mutable BufferedCteTrack buffered_cte;
+	RootPipelineCompletionTracker tracker;
+	mutable std::mutex buf_lock;
 	mutable weak_ptr<BufferedData> result_buffer_weak;
 	mutable shared_ptr<const CoordinatorState::CompletionCheck> completion_check;
-	mutable idx_t pool_pipeline_count = 0;
-	mutable idx_t pool_scheduled_pipelines = 0;
-	mutable idx_t pool_scheduled_tasks = 0;
-	mutable idx_t pool_combined_tasks = 0;
-	mutable idx_t emitted_rows = 0;
 };
 
 unique_ptr<PhysicalOperator> CreateDistributedResultSink(ClientContext &context, PreparedStatementData &data) {
@@ -1350,6 +1335,17 @@ unique_ptr<PhysicalOperator> CreateDistributedResultSink(ClientContext &context,
 }
 
 } // namespace
+
+bool IsRetryableWorkerError(const ErrorData &error) {
+	if (!error.HasError()) {
+		return false;
+	}
+	if (error.Type() == ExceptionType::CONNECTION) {
+		return true;
+	}
+	return IsDuckSkeinError(error, DuckSkeinErrorClass::WORKER_LOST) ||
+	       IsDuckSkeinError(error, DuckSkeinErrorClass::WORKER_UNAVAILABLE);
+}
 
 bool IsPathWithinDirectory(const string &path, const string &directory) {
 	if (directory.empty() || path.empty()) {
@@ -1462,16 +1458,39 @@ CoordinatorQuery::CoordinatorQuery(ClientContext &context, shared_ptr<const Dist
       ready_worker_flags(plan->workers.size(), false), stopped_workers(plan->workers.size(), true),
       link_exited(plan->workers.size(), true), statistics(plan->stages.size()), filters(plan->filters.size()),
       adaptive_pair_states(plan->adaptive_join_pairs.size()), worker_errors(plan->workers.size()),
-      callback_gate(make_shared_ptr<CallbackGate>()),
+      failed_workers(plan->workers.size(), false), callback_gate(make_shared_ptr<CallbackGate>()),
       exchanges(*context.db, plan->Coordinator(), plan->Coordinator() + 1, plan->exchanges, exchange_credit_bytes,
                 spool_directory, spool_session ? optional_ptr<FileSystem>(spool_session->GetFileSystem()) : nullptr,
                 exchange_compression,
                 [this](idx_t worker, uint32_t exchange) { SendExchangeClose(worker, exchange); }) {
 }
 
-void CoordinatorQuery::Start(ClientContext &context) {
+void CoordinatorQuery::SetFailureHook(FailureHook hook) {
+	std::lock_guard<std::mutex> guard(lock);
+	failure_hook = std::move(hook);
+}
+
+void CoordinatorQuery::SuppressOutcomeMetric() {
+	std::lock_guard<std::mutex> guard(lock);
+	outcome_recorded = true;
+}
+
+vector<string> CoordinatorQuery::FailedWorkers() {
+	std::lock_guard<std::mutex> guard(lock);
+	vector<string> result;
+	for (idx_t i = 0; i < failed_workers.size(); i++) {
+		if (failed_workers[i]) {
+			result.push_back(plan->workers[i]);
+		}
+	}
+	return result;
+}
+
+void CoordinatorQuery::Start(ClientContext &context, bool record_started) {
 	running_queries->Add(context, query_id, plan->cluster_name);
-	MetricsRegistry::Get(db)->RecordCoordinatorQueryStarted();
+	if (record_started) {
+		MetricsRegistry::Get(db)->RecordCoordinatorQueryStarted();
+	}
 	try {
 		vector<shared_ptr<const MemoryStream>> start_messages;
 		start_messages.reserve(plan->workers.size());
@@ -1753,6 +1772,7 @@ void CoordinatorQuery::FinishWorkerLink(idx_t worker, const ErrorData &error) {
 	bool mark_unavailable = false;
 	bool first_failure = false;
 	vector<InterruptState> waiters;
+	FailureHook hook;
 	{
 		std::lock_guard<std::mutex> guard(lock);
 		if (error.HasError()) {
@@ -1773,6 +1793,7 @@ void CoordinatorQuery::FinishWorkerLink(idx_t worker, const ErrorData &error) {
 				failed = true;
 				failure_error = error;
 				first_failure = true;
+				hook = failure_hook;
 				waiters.swap(ready_waiters);
 				pending_filters.clear();
 				pending_closes.clear();
@@ -1780,17 +1801,23 @@ void CoordinatorQuery::FinishWorkerLink(idx_t worker, const ErrorData &error) {
 		} else if (worker_errors[worker].HasError()) {
 			mark_unavailable = IsDuckSkeinError(worker_errors[worker], DuckSkeinErrorClass::WORKER_UNAVAILABLE);
 		}
+		if (mark_unavailable) {
+			failed_workers[worker] = true;
+		}
 		stopped_workers[worker] = true;
 		link_exited[worker] = true;
-	}
-	if (first_failure) {
-		exchanges.Fail(error);
-		WakeWaiters(waiters);
 	}
 	if (mark_unavailable) {
 		// Only this node's own connection counts. That another Worker has lost this one says nothing about either.
 		PeerMultiplexer::Get(db)->Invalidate(endpoint);
 		ClusterManager::Get(db)->MarkUnavailable(endpoint);
+	}
+	if (first_failure) {
+		if (hook) {
+			hook(error);
+		}
+		exchanges.Fail(error);
+		WakeWaiters(waiters);
 	}
 	changed.notify_all();
 }
@@ -1805,6 +1832,7 @@ void CoordinatorQuery::SetStopped(idx_t worker) {
 
 void CoordinatorQuery::Fail(const ErrorData &error) {
 	vector<InterruptState> waiters;
+	FailureHook hook;
 	{
 		std::lock_guard<std::mutex> guard(lock);
 		// Whatever comes later is a consequence of the first error, or of the end of the query.
@@ -1813,9 +1841,13 @@ void CoordinatorQuery::Fail(const ErrorData &error) {
 		}
 		failed = true;
 		failure_error = error;
+		hook = failure_hook;
 		waiters.swap(ready_waiters);
 		pending_filters.clear();
 		pending_closes.clear();
+	}
+	if (hook) {
+		hook(error);
 	}
 	exchanges.Fail(error);
 	WakeWaiters(waiters);
@@ -2681,6 +2713,9 @@ InsertionOrderPreservingMap<string> CoordinatorQuery::DescribeStages(uint32_t ex
 // CoordinatorState
 //===--------------------------------------------------------------------===//
 
+CoordinatorState::CoordinatorState() = default;
+CoordinatorState::~CoordinatorState() = default;
+
 shared_ptr<CoordinatorState> CoordinatorState::Get(ClientContext &context) {
 	return context.registered_state->GetOrCreate<CoordinatorState>(STATE_KEY);
 }
@@ -2808,17 +2843,100 @@ shared_ptr<CoordinatorQuery> CoordinatorState::GetQuery(ClientContext &context,
 	}
 }
 
+shared_ptr<CoordinatorQuery>
+CoordinatorState::StartRetryableAttempt(ClientContext &context, const shared_ptr<const DistributedPlan> &plan,
+                                        CoordinatorQuery::FailureHook on_failure,
+                                        std::function<bool(const ErrorData &)> suppress_check, bool is_retry) {
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		attempt_suppress_check = std::move(suppress_check);
+	}
+	shared_ptr<CoordinatorQuery> started;
+	try {
+		started = make_shared_ptr<CoordinatorQuery>(context, plan, string());
+		started->SetFailureHook(std::move(on_failure));
+		started->Start(context, /*record_started=*/!is_retry);
+	} catch (...) {
+		if (started) {
+			started->Stop();
+		}
+		std::lock_guard<std::mutex> guard(lock);
+		attempt_suppress_check = nullptr;
+		throw;
+	}
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		query = started;
+		active_plan_key = plan;
+		materialized_plan.reset();
+		materialization_error = ErrorData();
+		query_start_error_plan.reset();
+		query_start_error = ErrorData();
+	}
+	state_changed.notify_all();
+	return started;
+}
+
+vector<string> CoordinatorState::ResetAttemptForRetry(ClientContext &, bool suppress_outcome) {
+	shared_ptr<CoordinatorQuery> ended;
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		ended = std::move(query);
+		query = nullptr;
+		attempt_suppress_check = nullptr;
+		active_plan_key.reset();
+		materialized_plan.reset();
+		materialization_error = ErrorData();
+		query_start_error_plan.reset();
+		query_start_error = ErrorData();
+	}
+	vector<string> failed;
+	if (ended) {
+		if (suppress_outcome) {
+			ended->SuppressOutcomeMetric();
+		}
+		ended->Stop();
+		failed = ended->FailedWorkers();
+		ended.reset();
+	}
+	return failed;
+}
+
+bool CoordinatorState::ShouldSuppressErrorForRetry(ClientContext &, const ErrorData &error) {
+	std::function<bool(const ErrorData &)> check;
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		check = attempt_suppress_check;
+	}
+	return check && check(error);
+}
+
 void CoordinatorState::InstallResultCollector(ClientContext &context, bool has_copy) {
+	InstallResultCollector(context, has_copy, nullptr);
+}
+
+void CoordinatorState::InstallResultCollector(ClientContext &context, bool has_copy,
+                                              unique_ptr<RetryExecutionSpec> retry_spec) {
 	auto &config = ClientConfig::GetConfig(context);
 	std::lock_guard<std::mutex> guard(lock);
-	if (result_collector_installed || config.get_result_collector) {
+	if (pending_retry_spec) {
+		pending_retry_spec->KeepChanges();
+		pending_retry_spec.reset();
+	}
+	if (!result_collector_installed && config.get_result_collector) {
+		if (retry_spec) {
+			retry_spec->KeepChanges();
+		}
 		return;
 	}
+	pending_retry_spec = std::move(retry_spec);
 	result_collector_installed = true;
 	weak_ptr<CoordinatorState> weak_self = context.registered_state->Get<CoordinatorState>(STATE_KEY);
 	config.get_result_collector = [weak_self, has_copy](ClientContext &ctx,
 	                                                    PreparedStatementData &data) -> unique_ptr<PhysicalOperator> {
+		unique_ptr<RetryExecutionSpec> retry_spec_local;
 		if (auto self = weak_self.lock()) {
+			retry_spec_local = self->TakePendingRetrySpec();
 			self->RestoreResultCollector(ctx);
 			if ((has_copy || data.statement_type == StatementType::COPY_STATEMENT) && data.properties.IsReadOnly()) {
 				// Binder::BindCopyTo leaves modified_databases empty because COPY writes files rather than catalog
@@ -2832,12 +2950,25 @@ void CoordinatorState::InstallResultCollector(ClientContext &context, bool has_c
 			}
 			self->BeginTrackedStatement(!data.properties.IsReadOnly());
 		}
+		if (retry_spec_local && data.physical_plan && retry_spec_local->physical_plan == data.physical_plan.get() &&
+		    retry_spec_local->initial_attempt.root.get() == &data.physical_plan->Root()) {
+			return CreateRetryResultCollector(ctx, data, std::move(*retry_spec_local));
+		}
 		return CreateDistributedResultSink(ctx, data);
 	};
 }
 
+unique_ptr<RetryExecutionSpec> CoordinatorState::TakePendingRetrySpec() {
+	std::lock_guard<std::mutex> guard(lock);
+	return std::move(pending_retry_spec);
+}
+
 void CoordinatorState::RestoreResultCollector(ClientContext &context) {
 	std::lock_guard<std::mutex> guard(lock);
+	if (pending_retry_spec) {
+		pending_retry_spec->KeepChanges();
+		pending_retry_spec.reset();
+	}
 	if (!result_collector_installed) {
 		return;
 	}
@@ -2865,6 +2996,13 @@ void CoordinatorState::OnRootPipelinesCombined(ClientContext &context) {
 	auto &executor = Executor::Get(context);
 	std::lock_guard<std::mutex> guard(lock);
 	if (query && !executor.HasError()) {
+		query->MarkPipelinesCompleted();
+	}
+}
+
+void CoordinatorState::MarkPipelinesCompleted() {
+	std::lock_guard<std::mutex> guard(lock);
+	if (query) {
 		query->MarkPipelinesCompleted();
 	}
 }
@@ -3155,6 +3293,7 @@ void CoordinatorState::DiscardCurrentQueryPending(ClientContext &context) {
 }
 
 void CoordinatorState::StatementBegin(ClientContext &context) {
+	RestoreResultCollector(context);
 	shared_ptr<CoordinatorQuery> previous_query;
 	{
 		std::lock_guard<std::mutex> guard(lock);
@@ -3181,6 +3320,7 @@ void CoordinatorState::StatementEnd(ClientContext &context, optional_ptr<ErrorDa
 		std::lock_guard<std::mutex> guard(lock);
 		ended = std::move(query);
 		query = nullptr;
+		attempt_suppress_check = nullptr;
 		active_plan_key.reset();
 		materialized_plan.reset();
 		materialization_error = ErrorData();
@@ -3330,6 +3470,7 @@ void CoordinatorState::TransactionCommit(MetaTransaction &, ClientContext &conte
 
 void CoordinatorState::TransactionRollback(MetaTransaction &transaction, ClientContext &context,
                                            optional_ptr<ErrorData> error) {
+	RestoreResultCollector(context);
 	const bool has_error = error && error->HasError();
 	const bool discarded_copies = !pending_commits.empty();
 	DiscardAllPending(context);

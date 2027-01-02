@@ -145,11 +145,25 @@ void RegisterSqlFunctions(ExtensionLoader &loader) {
 	const vector<Identifier> cluster_names {"cluster_name", "workers"};
 	const vector<LogicalType> cluster_types {LogicalType::VARCHAR, LogicalType::LIST(LogicalType::VARCHAR)};
 
-	auto start_worker = CreateFunction("duckskein_start_worker", {"endpoint"}, {LogicalType::VARCHAR},
-	                                   [](ClientContext &context, const vector<Value> &arguments) -> row_list_t {
-		                                   return {{Value(GetClusters(context)->StartWorker(arguments[0].ToString()))}};
-	                                   });
-	start_worker.GetSignature().AddParameter("endpoint", LogicalType::VARCHAR, Value(ClusterManager::DEFAULT_ENDPOINT));
+	TableFunctionSet start_worker(Identifier("duckskein_start_worker"));
+	auto start_worker_single =
+	    CreateFunction("duckskein_start_worker", {"endpoint"}, {LogicalType::VARCHAR},
+	                   [](ClientContext &context, const vector<Value> &arguments) -> row_list_t {
+		                   return {{Value(GetClusters(context)->StartWorker(arguments[0].ToString()))}};
+	                   });
+	start_worker_single.GetSignature().AddParameter("endpoint", LogicalType::VARCHAR,
+	                                                Value(ClusterManager::DEFAULT_ENDPOINT));
+	start_worker.AddFunction(std::move(start_worker_single));
+
+	auto start_worker_split = CreateFunction(
+	    "duckskein_start_worker", {"endpoint"}, {LogicalType::VARCHAR},
+	    [](ClientContext &context, const vector<Value> &arguments) -> row_list_t {
+		    return {{Value(GetClusters(context)->StartWorker(arguments[0].ToString(), arguments[1].ToString()))}};
+	    });
+	start_worker_split.GetSignature()
+	    .AddParameter("bind_endpoint", LogicalType::VARCHAR)
+	    .AddParameter("advertise_endpoint", LogicalType::VARCHAR);
+	start_worker.AddFunction(std::move(start_worker_split));
 	loader.RegisterFunction(std::move(start_worker));
 
 	auto stop_worker = CreateFunction(

@@ -44,6 +44,11 @@ public:
 	// Called when an exchange source global state is torn down at pipeline completion or cancellation.
 	virtual void OnExchangeClose(ClientContext &) {
 	}
+	// Returns true when an enclosing retry controller has captured the attempt's Coordinator failure so the inner
+	// pipeline parks cleanly instead of pushing the error into the inner Executor.
+	virtual bool ShouldSuppressErrorForRetry(ClientContext &, const ErrorData &) {
+		return false;
+	}
 	// What EXPLAIN ANALYZE tells about the stages behind an exchange, once its last row has arrived
 	virtual InsertionOrderPreservingMap<string> DescribeStages(uint32_t exchange) {
 		return InsertionOrderPreservingMap<string>();

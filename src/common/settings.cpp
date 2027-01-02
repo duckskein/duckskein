@@ -102,6 +102,14 @@ void CheckRuntimeFilterMaxWait(ClientContext &, SetScope, Value &value) {
 	}
 }
 
+void CheckQueryRetryCount(ClientContext &, SetScope, Value &value) {
+	if (value.IsNull() || value.GetValue<idx_t>() > MAX_QUERY_RETRY_COUNT) {
+		ThrowDuckSkeinError(
+		    DuckSkeinErrorClass::INVALID_ARGUMENT, "INVALID_SETTING_VALUE",
+		    StringUtil::Format("duckskein_query_retry_count must be between 0 and %u", MAX_QUERY_RETRY_COUNT));
+	}
+}
+
 template <class T, class SOURCE>
 void ReadSetting(const SOURCE &source, const string &name, T &result) {
 	Value value;
@@ -161,6 +169,14 @@ QuerySettings QuerySettings::Read(const ClientContext &context) {
 		                    "duckskein_runtime_filter_max_wait_ms must be between 0 and 3600000");
 	}
 	result.runtime_filter_max_wait_ms = NumericCast<uint32_t>(runtime_filter_max_wait_ms);
+	idx_t query_retry_count = DEFAULT_QUERY_RETRY_COUNT;
+	ReadSetting(context, "duckskein_query_retry_count", query_retry_count);
+	if (query_retry_count > MAX_QUERY_RETRY_COUNT) {
+		ThrowDuckSkeinError(
+		    DuckSkeinErrorClass::INVALID_ARGUMENT, "INVALID_SETTING_VALUE",
+		    StringUtil::Format("duckskein_query_retry_count must be between 0 and %u", MAX_QUERY_RETRY_COUNT));
+	}
+	result.query_retry_count = NumericCast<uint32_t>(query_retry_count);
 	return result;
 }
 
@@ -209,6 +225,10 @@ void RegisterSettings(DBConfig &config) {
 	    "eager-only filters across all Workers; > 0 waits eagerly for them)",
 	    LogicalType::UBIGINT, Value::UBIGINT(DEFAULT_RUNTIME_FILTER_MAX_WAIT_MS), CheckRuntimeFilterMaxWait,
 	    SetScope::SESSION);
+	config.AddExtensionOption(
+	    "duckskein_query_retry_count",
+	    "Maximum transparent pre-first-row retries for read-only distributed queries on Worker failure (0 disables)",
+	    LogicalType::UBIGINT, Value::UBIGINT(DEFAULT_QUERY_RETRY_COUNT), CheckQueryRetryCount, SetScope::SESSION);
 
 	AddGlobalSetting(config, "duckskein_tls_cert_path", "The certificate of this node for mutual TLS, in PEM format",
 	                 Value(""), InvalidateTransportCache);

@@ -57,6 +57,7 @@ WorkerStatus AskWorker(DatabaseInstance &db, const string &endpoint, const Trans
 		const auto reply = DecodeMessage<HelloReply>(payload);
 		const std::chrono::duration<double, std::milli> elapsed = std::chrono::steady_clock::now() - start;
 		result.round_trip_ms = elapsed.count();
+		result.advertise_endpoint = reply.advertise_endpoint;
 		result.build_id = reply.build_id;
 		result.active_queries = reply.active_queries;
 		if (reply.build_id != LocalBuildId()) {
@@ -296,16 +297,32 @@ string ClusterManager::StartWorker(const string &text) {
 
 string ClusterManager::StartWorker(const string &text, const TransportSettings &settings) {
 	const auto endpoint = Endpoint::Parse(text);
+	return StartWorkerEndpoints(endpoint, endpoint, settings);
+}
+
+string ClusterManager::StartWorker(const string &bind_text, const string &advertise_text) {
+	return StartWorker(bind_text, advertise_text, TransportSettings::Read(db));
+}
+
+string ClusterManager::StartWorker(const string &bind_text, const string &advertise_text,
+                                   const TransportSettings &settings) {
+	const auto bind_endpoint = Endpoint::ParseBind(bind_text);
+	const auto advertise_endpoint = Endpoint::Parse(advertise_text);
+	return StartWorkerEndpoints(bind_endpoint, advertise_endpoint, settings);
+}
+
+string ClusterManager::StartWorkerEndpoints(const Endpoint &bind_endpoint, const Endpoint &advertise_endpoint,
+                                            const TransportSettings &settings) {
 	std::lock_guard<std::mutex> guard(lock);
 	if (server) {
 		ThrowDuckSkeinError(DuckSkeinErrorClass::ROLE_ACTIVATION_FAILED, "WORKER_ALREADY_RUNNING",
-		                    "this process already runs a Worker on " + server->BoundEndpoint().ToString());
+		                    "this process already runs a Worker on " + server->AdvertiseEndpoint().ToString());
 	}
-	server = make_shared_ptr<WorkerServer>(db, endpoint, settings);
-	const auto bound = server->BoundEndpoint().ToString();
-	replies.erase(bound);
-	invalidated_seq[bound] = ++reply_seq;
-	return bound;
+	server = make_shared_ptr<WorkerServer>(db, bind_endpoint, advertise_endpoint, settings);
+	const auto advertised = server->AdvertiseEndpoint().ToString();
+	replies.erase(advertised);
+	invalidated_seq[advertised] = ++reply_seq;
+	return advertised;
 }
 
 bool ClusterManager::StopWorker(ClientContext &context, uint32_t wait_ms) {
@@ -317,7 +334,7 @@ bool ClusterManager::StopWorker(ClientContext &context, uint32_t wait_ms) {
 	if (!stopped) {
 		return false;
 	}
-	const auto endpoint = stopped->BoundEndpoint().ToString();
+	const auto endpoint = stopped->AdvertiseEndpoint().ToString();
 	stopped->Drain(context, wait_ms);
 	stopped->Stop();
 	PeerMultiplexer::Get(db)->Invalidate(endpoint);
@@ -332,7 +349,7 @@ bool ClusterManager::StopWorker(ClientContext &context, uint32_t wait_ms) {
 
 string ClusterManager::WorkerEndpoint() const {
 	std::lock_guard<std::mutex> guard(lock);
-	return server ? server->BoundEndpoint().ToString() : string();
+	return server ? server->AdvertiseEndpoint().ToString() : string();
 }
 
 ClusterManager::LocalWorkerState ClusterManager::GetLocalWorkerState() const {
@@ -340,7 +357,8 @@ ClusterManager::LocalWorkerState ClusterManager::GetLocalWorkerState() const {
 	if (!server) {
 		return {};
 	}
-	return {server->BoundEndpoint().ToString(), server->Settings(), server->IsStopping()};
+	return {server->AdvertiseEndpoint().ToString(), server->BoundEndpoint().ToString(), server->Settings(),
+	        server->IsStopping()};
 }
 
 idx_t ClusterManager::ActiveWorkerQueries() const {
@@ -377,12 +395,12 @@ Cluster ClusterManager::CreateCluster(const string &name) {
 			server = make_shared_ptr<WorkerServer>(db, Endpoint::Parse("127.0.0.1:0"));
 		} else if (server->IsStopping()) {
 			ThrowDuckSkeinError(DuckSkeinErrorClass::WORKER_UNAVAILABLE, "",
-			                    "cannot use the Worker " + server->BoundEndpoint().ToString() + ": it is stopping");
+			                    "cannot use the Worker " + server->AdvertiseEndpoint().ToString() + ": it is stopping");
 		}
-		const auto bound = server->BoundEndpoint().ToString();
-		cluster = Cluster {name, {bound}};
+		const auto advertised = server->AdvertiseEndpoint().ToString();
+		cluster = Cluster {name, {advertised}};
 		clusters[name] = cluster;
-		replies[bound] = {true, std::chrono::steady_clock::now(), ++reply_seq};
+		replies[advertised] = {true, std::chrono::steady_clock::now(), ++reply_seq};
 	}
 	EnsureHeartbeatStarted();
 	return cluster;

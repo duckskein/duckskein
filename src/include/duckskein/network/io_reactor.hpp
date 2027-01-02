@@ -52,6 +52,10 @@ public:
 	virtual bool OnWakeup() {
 		return true;
 	}
+	// Invoked on the shard thread after the reactor unregisters a replaced fd and adopts the new Fd()
+	// (e.g., when non-blocking connect() advances to the next resolved DNS address).
+	virtual void OnFdSwapped() {
+	}
 	// Invoked exactly once on the shard thread when the handler is permanently removed from the reactor.
 	virtual void OnClosed(const ErrorData &error) = 0;
 };
@@ -91,6 +95,8 @@ public:
 
 	idx_t ShardCount() const;
 	idx_t ActiveConnections() const;
+	// Returns true iff the calling thread is one of this reactor's shard threads.
+	bool IsOnReactorThread() const noexcept;
 
 	static string ObjectType() {
 		return "duckskein_io_reactor";
