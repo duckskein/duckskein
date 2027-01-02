@@ -6132,7 +6132,7 @@ TEST_CASE("OrderedExchangeSink, StageWakeHandle, OrderedExchangeInput, and Worke
 							c2->Close();
 						}
 
-						// 5) TcpStream::ConnectAsync to port 0 hits immediate synchronous connect error path.
+						// 5) TcpStream::ConnectAsync to port 0 fails synchronously on all platforms.
 						REQUIRE_THROWS_AS(TcpStream::ConnectAsync(Endpoint::Parse("127.0.0.1:0"), {}),
 						                  ConnectionException);
 

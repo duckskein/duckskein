@@ -568,6 +568,9 @@ bool TcpStream::DecodeFrameHeader(const_data_ptr_t header, idx_t max_payload_byt
 }
 
 unique_ptr<TcpStream> TcpStream::ConnectAsync(const Endpoint &endpoint, const TransportSettings &settings) {
+	if (endpoint.port == 0) {
+		throw ConnectionException("the connection to " + endpoint.ToString() + " failed: invalid port 0");
+	}
 	SslContext context;
 	if (UsesTls(endpoint, settings)) {
 		context = GetCachedClientSslContext(settings);
