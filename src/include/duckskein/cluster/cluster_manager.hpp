@@ -14,8 +14,8 @@
 namespace duckdb {
 namespace duckskein {
 
-class ConnectionPool;
 class MetricsRegistry;
+class PeerMultiplexer;
 
 struct Cluster {
 	string name;
@@ -50,9 +50,10 @@ public:
 	string StartWorker(const string &endpoint, const TransportSettings &settings);
 	// Lets the running queries continue for `wait_ms`, then ends them. Returns whether there was a Worker.
 	bool StopWorker(ClientContext &context, uint32_t wait_ms);
-	// Snapshot of this process's local Worker endpoint and stopping state.
+	// Snapshot of this process's local Worker endpoint, transport settings, and stopping state.
 	struct LocalWorkerState {
 		string endpoint;
+		TransportSettings settings;
 		bool stopping = false;
 	};
 
@@ -83,6 +84,8 @@ public:
 	vector<string> FindAvailableWorkers(const Cluster &cluster);
 	// Marks a Worker unavailable right away when a query loses contact with it, avoiding stale cached availability.
 	void MarkUnavailable(const string &endpoint);
+	// Clears all cached Worker availability replies (e.g. when global TLS settings change).
+	void InvalidateAvailabilityCache();
 	// Adjusts the background heartbeat interval and wakes the heartbeat thread (useful for tests).
 	void SetHeartbeatInterval(std::chrono::milliseconds interval);
 	// Number of completed background heartbeat cycles.
@@ -109,6 +112,8 @@ private:
 	};
 
 	Cluster &FindCluster(const string &name);
+	// Removes cached reply/invalidation state for endpoints no longer referenced by any cluster. Caller holds `lock`.
+	void PruneUnusedRepliesLocked();
 	// Starts the background heartbeat thread lazily once clusters exist. Caller must NOT hold `lock`.
 	void EnsureHeartbeatStarted();
 	void StopHeartbeat();
@@ -121,16 +126,19 @@ private:
 	case_insensitive_tree_t<Cluster> clusters;
 	// By endpoint
 	unordered_map<string, Reply> replies;
-	// Monotonic counter incremented on every write to `replies` so stale in-flight probes cannot clobber fresher
-	// updates even within the same monotonic clock tick.
+	// Per-endpoint invalidation sequence bumped by StartWorker/StopWorker so only that endpoint's in-flight probes
+	// are ignored without discarding fresh replies for unrelated Workers.
+	unordered_map<string, uint64_t> invalidated_seq;
+	// Monotonic counter incremented on every write to `replies` or `invalidated_seq` so stale in-flight probes cannot
+	// clobber fresher updates even within the same monotonic clock tick.
 	uint64_t reply_seq = 0;
-	// Incremented on explicit availability resets (RestoreClusters, StartWorker, StopWorker) so stale in-flight
-	// probes cannot re-insert outdated results.
+	// Incremented on full availability cache resets (RestoreClusters, global TLS setting changes) so stale in-flight
+	// probes using old transport settings cannot re-insert outdated results.
 	uint64_t replies_epoch = 0;
 
-	// Background heartbeat state: pool and metrics are cached on a foreground thread before spawning so
+	// Background heartbeat state: multiplexer and metrics are cached on a foreground thread before spawning so
 	// HeartbeatLoop never touches db.GetObjectCache() during DatabaseInstance teardown.
-	shared_ptr<ConnectionPool> heartbeat_pool;
+	shared_ptr<PeerMultiplexer> heartbeat_mux;
 	shared_ptr<MetricsRegistry> heartbeat_metrics;
 	std::condition_variable heartbeat_cv;
 	std::chrono::milliseconds heartbeat_interval {std::chrono::seconds(2)};

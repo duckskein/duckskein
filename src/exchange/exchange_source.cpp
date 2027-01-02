@@ -25,6 +25,9 @@ struct ExchangeSourceGlobalState : public GlobalTableFunctionState {
 	      max_threads(exchange.input ? MinValue(threads, exchange.input->MaxReaders()) : threads) {
 	}
 	~ExchangeSourceGlobalState() override {
+		if (exchange.input) {
+			exchange.input->CloseAll();
+		}
 		if (exchange.materialized) {
 			exchange.materialized->Close();
 		}

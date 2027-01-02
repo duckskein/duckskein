@@ -4,8 +4,11 @@
 #include "duckdb/common/enums/order_type.hpp"
 #include "duckdb/common/string.hpp"
 #include "duckdb/common/types/column/column_data_collection.hpp"
+#include "duckdb/common/types/vector_cache.hpp"
 #include "duckdb/common/vector.hpp"
 #include "duckdb/function/create_sort_key.hpp"
+#include "duckdb/parallel/interrupt.hpp"
+#include "duckskein/exchange/row_batch.hpp"
 
 #include <functional>
 
@@ -50,6 +53,39 @@ vector<string> ComputeRangeSplitters(vector<WeightedRangeSample> &samples, idx_t
 // Selects the target consumer in [0, consumer_count) for a byte-comparable sort key.
 idx_t SelectRangeConsumer(string_t key, const vector<string> &splitters, idx_t consumer_count, bool preserve_peers,
                           idx_t &tie_breaker);
+
+// Non-blocking range partition router usable from TaskScheduler tasks without blocking worker threads.
+class RangeRouter {
+public:
+	RangeRouter(const ColumnDataCollection &collection, vector<RangeOrderKey> keys, vector<string> splitters,
+	            bool preserve_peers, ExchangeOutput &output, Allocator &allocator);
+
+	// Advances routing until all rows are flushed and output.Finish() is called (returns true), or returns false when
+	// output lacks credit (registering `interrupt_state` for asynchronous wakeup). Throws InterruptException if
+	// `is_cancelled()` returns true.
+	bool Step(const InterruptState &interrupt_state, const std::function<bool()> &is_cancelled = {});
+
+private:
+	const ColumnDataCollection &collection;
+	const vector<RangeOrderKey> keys;
+	const vector<string> splitters;
+	const bool preserve_peers;
+	ExchangeOutput &output;
+	const idx_t consumer_count;
+	vector<OrderModifiers> modifiers;
+	vector<RowBatch> batches;
+	vector<SelectionVector> selections;
+	vector<idx_t> counts;
+	DataChunk scan_chunk;
+	DataChunk key_chunk;
+	ColumnDataScanState scan_state;
+	VectorCache sort_keys_cache;
+	Vector sort_keys;
+	idx_t tie_breaker = 0;
+	bool scan_done = false;
+	idx_t flush_consumer = 0;
+	bool finished = false;
+};
 
 // Routes all rows of `collection` through `output` according to `splitters`, honoring credit control and cancellation.
 void RouteRangeCollection(const ColumnDataCollection &collection, const vector<RangeOrderKey> &keys,

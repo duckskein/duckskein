@@ -5,7 +5,9 @@
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/settings.hpp"
+#include "duckskein/cluster/cluster_manager.hpp"
 #include "duckskein/common/error.hpp"
+#include "duckskein/network/peer_multiplexer.hpp"
 
 namespace duckdb {
 namespace duckskein {
@@ -32,6 +34,10 @@ ExecutionMode ParseExecutionMode(const string &text) {
 }
 
 void CheckExecutionMode(ClientContext &, SetScope, Value &value) {
+	if (value.IsNull()) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "INVALID_SETTING_VALUE",
+		                    "duckskein_execution must be 'off', 'on' or 'force', not NULL");
+	}
 	value = Value(StringUtil::Lower(value.ToString()));
 	ParseExecutionMode(value.ToString());
 }
@@ -104,8 +110,22 @@ void ReadSetting(const SOURCE &source, const string &name, T &result) {
 	}
 }
 
-void AddGlobalSetting(DBConfig &config, const string &name, string description, const Value &default_value) {
-	ExtensionOption option(std::move(description), default_value.type(), nullptr, default_value, SetScope::GLOBAL,
+void InvalidateTransportCache(ClientContext &context, SetScope, Value &) {
+	if (!context.db) {
+		return;
+	}
+	auto &cache = context.db->GetObjectCache();
+	if (auto manager = cache.Get<ClusterManager>(ClusterManager::ObjectType())) {
+		manager->InvalidateAvailabilityCache();
+	}
+	if (auto mux = cache.Get<PeerMultiplexer>(PeerMultiplexer::ObjectType())) {
+		mux->InvalidateIdleChannels();
+	}
+}
+
+void AddGlobalSetting(DBConfig &config, const string &name, string description, const Value &default_value,
+                      set_option_callback_t set_callback = nullptr) {
+	ExtensionOption option(std::move(description), default_value.type(), set_callback, default_value, SetScope::GLOBAL,
 	                       /*is_debug_p=*/false, /*is_deprecated_p=*/false);
 	option.supports_global = true;
 	option.supports_session = false;
@@ -122,6 +142,11 @@ QuerySettings QuerySettings::Read(const ClientContext &context) {
 	ReadSetting(context, "duckskein_cluster", result.cluster);
 	result.exchange_credit_bytes = DEFAULT_EXCHANGE_CREDIT_BYTES;
 	ReadSetting(context, "duckskein_exchange_credit_bytes", result.exchange_credit_bytes);
+	if (result.exchange_credit_bytes < MIN_EXCHANGE_CREDIT_BYTES ||
+	    result.exchange_credit_bytes > MAX_EXCHANGE_CREDIT_BYTES) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "INVALID_SETTING_VALUE",
+		                    "duckskein_exchange_credit_bytes must be between 1 MiB and 1 GiB");
+	}
 	string exchange_mode = "auto";
 	ReadSetting(context, "duckskein_exchange_mode", exchange_mode);
 	result.exchange_mode = ParseExchangeMode(exchange_mode);
@@ -131,6 +156,10 @@ QuerySettings QuerySettings::Read(const ClientContext &context) {
 	result.exchange_compression = ParseExchangeCompression(compression);
 	idx_t runtime_filter_max_wait_ms = DEFAULT_RUNTIME_FILTER_MAX_WAIT_MS;
 	ReadSetting(context, "duckskein_runtime_filter_max_wait_ms", runtime_filter_max_wait_ms);
+	if (runtime_filter_max_wait_ms > MAX_RUNTIME_FILTER_MAX_WAIT_MS) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "INVALID_SETTING_VALUE",
+		                    "duckskein_runtime_filter_max_wait_ms must be between 0 and 3600000");
+	}
 	result.runtime_filter_max_wait_ms = NumericCast<uint32_t>(runtime_filter_max_wait_ms);
 	return result;
 }
@@ -182,12 +211,14 @@ void RegisterSettings(DBConfig &config) {
 	    SetScope::SESSION);
 
 	AddGlobalSetting(config, "duckskein_tls_cert_path", "The certificate of this node for mutual TLS, in PEM format",
-	                 Value(""));
-	AddGlobalSetting(config, "duckskein_tls_key_path", "The private key of the certificate, in PEM format", Value(""));
+	                 Value(""), InvalidateTransportCache);
+	AddGlobalSetting(config, "duckskein_tls_key_path", "The private key of the certificate, in PEM format", Value(""),
+	                 InvalidateTransportCache);
 	AddGlobalSetting(config, "duckskein_tls_ca_path", "The certificates of the authorities that this node trusts",
-	                 Value(""));
+	                 Value(""), InvalidateTransportCache);
 	AddGlobalSetting(config, "duckskein_insecure_plaintext",
-	                 "Whether nodes may talk over a network without TLS. Only for development", Value::BOOLEAN(false));
+	                 "Whether nodes may talk over a network without TLS. Only for development", Value::BOOLEAN(false),
+	                 InvalidateTransportCache);
 	AddGlobalSetting(config, "duckskein_max_concurrent_queries",
 	                 "Maximum number of concurrent queries admitted by this Worker (0 disables the limit)",
 	                 Value::UBIGINT(0));

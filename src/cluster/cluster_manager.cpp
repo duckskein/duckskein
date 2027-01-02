@@ -4,10 +4,11 @@
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/unordered_set.hpp"
 #include "duckdb/main/database.hpp"
+#include "duckdb/storage/buffer_manager.hpp"
 #include "duckskein/common/error.hpp"
 #include "duckskein/common/metrics.hpp"
-#include "duckskein/network/connection_pool.hpp"
 #include "duckskein/network/link.hpp"
+#include "duckskein/network/peer_multiplexer.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -25,16 +26,22 @@ constexpr std::chrono::seconds UNAVAILABLE_FOR {10};
 constexpr uint32_t PROBE_TIMEOUT_MS = 1000;
 constexpr idx_t MAX_PROBE_CONCURRENCY = 16;
 
-WorkerStatus AskWorker(const string &endpoint, const TransportSettings &settings,
-                       optional_ptr<ConnectionPool> pool = nullptr, optional_ptr<MetricsRegistry> metrics = nullptr) {
+WorkerStatus AskWorker(DatabaseInstance &db, const string &endpoint, const TransportSettings &settings,
+                       optional_ptr<PeerMultiplexer> mux = nullptr, optional_ptr<MetricsRegistry> metrics = nullptr,
+                       const std::atomic<bool> *cancel = nullptr) {
 	WorkerStatus result;
 	try {
 		result.endpoint = endpoint;
 		const auto start = std::chrono::steady_clock::now();
-		auto exchange_hello = [&](unique_ptr<TcpStream> &stream) -> Frame {
+		AllocatedData payload;
+		if (mux) {
+			payload = mux->SendHello(endpoint, settings, PROBE_TIMEOUT_MS, cancel, metrics);
+		} else {
+			auto stream = TcpStream::Connect(Endpoint::Parse(endpoint), settings, PROBE_TIMEOUT_MS, cancel);
 			stream->WriteFrame(static_cast<uint16_t>(MessageType::HELLO), nullptr, 0, PROBE_TIMEOUT_MS);
 			Frame frame;
-			if (!stream->ReadFrame(Allocator::DefaultAllocator(), frame, PROBE_TIMEOUT_MS)) {
+			if (!stream->ReadFrame(BufferAllocator::Get(db), frame, PROBE_TIMEOUT_MS,
+			                       MuxConnection::MAX_HELLO_PAYLOAD_BYTES, /*total_deadline=*/true)) {
 				throw ConnectionException("the Worker has closed the connection");
 			}
 			const auto reply_type = static_cast<MessageType>(frame.type);
@@ -45,32 +52,9 @@ WorkerStatus AskWorker(const string &endpoint, const TransportSettings &settings
 				ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "MALFORMED_MESSAGE",
 				                    "unexpected frame type in HELLO reply");
 			}
-			return frame;
-		};
-		unique_ptr<TcpStream> stream;
-		Frame frame;
-		if (pool) {
-			auto acquired = pool->Acquire(endpoint, settings, PROBE_TIMEOUT_MS, metrics);
-			stream = std::move(acquired.stream);
-			try {
-				frame = exchange_hello(stream);
-			} catch (const std::exception &ex) {
-				if (!acquired.reused || ErrorData(ex).Type() != ExceptionType::CONNECTION) {
-					throw;
-				}
-				// Reused idle keep-alive socket was closed by the server right before HELLO; retry once on a fresh
-				// connection.
-				stream = TcpStream::Connect(Endpoint::Parse(endpoint), settings, PROBE_TIMEOUT_MS);
-				if (metrics) {
-					metrics->RecordTransportConnectionOpened();
-				}
-				frame = exchange_hello(stream);
-			}
-		} else {
-			stream = TcpStream::Connect(Endpoint::Parse(endpoint), settings, PROBE_TIMEOUT_MS);
-			frame = exchange_hello(stream);
+			payload = std::move(frame.payload);
 		}
-		const auto reply = DecodeMessage<HelloReply>(frame.payload);
+		const auto reply = DecodeMessage<HelloReply>(payload);
 		const std::chrono::duration<double, std::milli> elapsed = std::chrono::steady_clock::now() - start;
 		result.round_trip_ms = elapsed.count();
 		result.build_id = reply.build_id;
@@ -79,9 +63,6 @@ WorkerStatus AskWorker(const string &endpoint, const TransportSettings &settings
 			result.problem = "it runs another build than this node, which is " + LocalBuildId();
 		} else {
 			result.problem = reply.problem;
-		}
-		if (pool && result.problem.empty()) {
-			pool->Release(endpoint, settings, std::move(stream));
 		}
 	} catch (const std::exception &ex) {
 		result.problem = ErrorData(ex).RawMessage();
@@ -109,8 +90,8 @@ struct ProbeThreadJoiner {
 	}
 };
 
-vector<WorkerStatus> ProbeWorkers(const vector<string> &endpoints, const TransportSettings &settings,
-                                  optional_ptr<ConnectionPool> pool = nullptr,
+vector<WorkerStatus> ProbeWorkers(DatabaseInstance &db, const vector<string> &endpoints,
+                                  const TransportSettings &settings, optional_ptr<PeerMultiplexer> mux = nullptr,
                                   optional_ptr<MetricsRegistry> metrics = nullptr,
                                   const std::atomic<bool> *stopping = nullptr) {
 	vector<WorkerStatus> results(endpoints.size());
@@ -129,7 +110,7 @@ vector<WorkerStatus> ProbeWorkers(const vector<string> &endpoints, const Transpo
 				return;
 			}
 			try {
-				results[idx] = AskWorker(endpoints[idx], settings, pool, metrics);
+				results[idx] = AskWorker(db, endpoints[idx], settings, mux, metrics, stopping);
 			} catch (const std::exception &ex) {
 				results[idx].problem = ex.what();
 			}
@@ -158,23 +139,25 @@ ClusterManager::ClusterManager(DatabaseInstance &db_p) : db(db_p) {
 
 ClusterManager::~ClusterManager() {
 	StopHeartbeat();
-	if (heartbeat_pool) {
-		heartbeat_pool->CloseAll();
-	}
+	// Stop the local WorkerServer before closing outbound multiplexed channels so active WorkerQueries tear down
+	// cleanly instead of racing with a closed PeerMultiplexer or null ObjectCache during ~DatabaseInstance().
 	if (server) {
 		server->Stop();
+	}
+	if (heartbeat_mux) {
+		heartbeat_mux->CloseAll();
 	}
 }
 
 void ClusterManager::EnsureHeartbeatStarted() {
-	auto pool = ConnectionPool::Get(db);
+	auto mux = PeerMultiplexer::Get(db);
 	auto metrics = MetricsRegistry::Get(db);
 	std::lock_guard<std::mutex> guard(lock);
 	if (heartbeat_stopping) {
 		return;
 	}
-	if (!heartbeat_pool) {
-		heartbeat_pool = std::move(pool);
+	if (!heartbeat_mux) {
+		heartbeat_mux = std::move(mux);
 	}
 	if (!heartbeat_metrics) {
 		heartbeat_metrics = std::move(metrics);
@@ -185,7 +168,7 @@ void ClusterManager::EnsureHeartbeatStarted() {
 }
 
 void ClusterManager::StopHeartbeat() {
-	heartbeat_stop_flag.store(true, std::memory_order_relaxed);
+	heartbeat_stop_flag.store(true, std::memory_order_release);
 	{
 		std::lock_guard<std::mutex> guard(lock);
 		heartbeat_stopping = true;
@@ -199,7 +182,7 @@ void ClusterManager::StopHeartbeat() {
 void ClusterManager::HeartbeatLoop() {
 	while (true) {
 		vector<string> endpoints;
-		shared_ptr<ConnectionPool> pool;
+		shared_ptr<PeerMultiplexer> mux;
 		shared_ptr<MetricsRegistry> metrics;
 		uint64_t probe_epoch = 0;
 		uint64_t probe_seq = 0;
@@ -219,7 +202,7 @@ void ClusterManager::HeartbeatLoop() {
 					}
 				}
 			}
-			pool = heartbeat_pool;
+			mux = heartbeat_mux;
 			metrics = heartbeat_metrics;
 			probe_epoch = replies_epoch;
 			probe_seq = reply_seq;
@@ -233,8 +216,9 @@ void ClusterManager::HeartbeatLoop() {
 				allowed = false;
 			}
 			if (allowed) {
-				const auto results = ProbeWorkers(endpoints, settings, pool.get(), metrics.get(), &heartbeat_stop_flag);
-				if (heartbeat_stop_flag.load(std::memory_order_relaxed)) {
+				const auto results =
+				    ProbeWorkers(db, endpoints, settings, mux.get(), metrics.get(), &heartbeat_stop_flag);
+				if (heartbeat_stop_flag.load(std::memory_order_acquire)) {
 					return;
 				}
 				const auto probe_done = std::chrono::steady_clock::now();
@@ -253,8 +237,11 @@ void ClusterManager::HeartbeatLoop() {
 								continue;
 							}
 							const auto existing = replies.find(status.endpoint);
-							// Never clobber a fresher update (e.g. MarkUnavailable) recorded while this probe ran.
-							if (existing != replies.end() && existing->second.seq > probe_seq) {
+							const auto inv = invalidated_seq.find(status.endpoint);
+							// Never clobber a fresher update (e.g. MarkUnavailable or local Start/StopWorker)
+							// recorded while this probe ran.
+							if ((existing != replies.end() && existing->second.seq > probe_seq) ||
+							    (inv != invalidated_seq.end() && inv->second > probe_seq)) {
 								continue;
 							}
 							replies[status.endpoint] = {status.problem.empty(), probe_done, ++reply_seq};
@@ -264,9 +251,9 @@ void ClusterManager::HeartbeatLoop() {
 						}
 					}
 				}
-				if (pool) {
+				if (mux) {
 					for (const auto &endpoint : to_invalidate) {
-						pool->Invalidate(endpoint);
+						mux->Invalidate(endpoint);
 					}
 				}
 			}
@@ -317,7 +304,7 @@ string ClusterManager::StartWorker(const string &text, const TransportSettings &
 	server = make_shared_ptr<WorkerServer>(db, endpoint, settings);
 	const auto bound = server->BoundEndpoint().ToString();
 	replies.erase(bound);
-	replies_epoch++;
+	invalidated_seq[bound] = ++reply_seq;
 	return bound;
 }
 
@@ -333,13 +320,13 @@ bool ClusterManager::StopWorker(ClientContext &context, uint32_t wait_ms) {
 	const auto endpoint = stopped->BoundEndpoint().ToString();
 	stopped->Drain(context, wait_ms);
 	stopped->Stop();
-	ConnectionPool::Get(db)->Invalidate(endpoint);
+	PeerMultiplexer::Get(db)->Invalidate(endpoint);
 	std::lock_guard<std::mutex> guard(lock);
 	if (server.get() == stopped.get()) {
 		server.reset();
 	}
 	replies.erase(endpoint);
-	replies_epoch++;
+	invalidated_seq[endpoint] = ++reply_seq;
 	return true;
 }
 
@@ -353,7 +340,7 @@ ClusterManager::LocalWorkerState ClusterManager::GetLocalWorkerState() const {
 	if (!server) {
 		return {};
 	}
-	return {server->BoundEndpoint().ToString(), server->IsStopping()};
+	return {server->BoundEndpoint().ToString(), server->Settings(), server->IsStopping()};
 }
 
 idx_t ClusterManager::ActiveWorkerQueries() const {
@@ -401,18 +388,56 @@ Cluster ClusterManager::CreateCluster(const string &name) {
 	return cluster;
 }
 
+void ClusterManager::PruneUnusedRepliesLocked() {
+	unordered_set<string> active;
+	for (const auto &entry : clusters) {
+		for (const auto &worker : entry.second.workers) {
+			active.insert(worker);
+		}
+	}
+	for (auto it = replies.begin(); it != replies.end();) {
+		if (active.count(it->first) == 0) {
+			it = replies.erase(it);
+		} else {
+			++it;
+		}
+	}
+	for (auto it = invalidated_seq.begin(); it != invalidated_seq.end();) {
+		if (active.count(it->first) == 0) {
+			it = invalidated_seq.erase(it);
+		} else {
+			++it;
+		}
+	}
+}
+
 Cluster ClusterManager::DropCluster(const string &name) {
 	std::lock_guard<std::mutex> guard(lock);
 	auto dropped = FindCluster(name);
 	clusters.erase(name);
+	PruneUnusedRepliesLocked();
 	return dropped;
 }
 
 Cluster ClusterManager::AddWorker(const string &name, const string &text) {
-	const auto endpoint = Endpoint::Parse(text).ToString();
-	const auto pool = ConnectionPool::Get(db);
+	const auto parsed = Endpoint::Parse(text);
+	if (parsed.port == 0) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "INVALID_ENDPOINT",
+		                    "worker endpoint must have a non-zero port");
+	}
+	const auto endpoint = parsed.ToString();
+	// Validate cluster existence and duplicate membership before performing any network I/O.
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		const auto &entry = FindCluster(name);
+		if (std::find(entry.workers.begin(), entry.workers.end(), endpoint) != entry.workers.end()) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::WORKER_ALREADY_EXISTS, "",
+			                    "the cluster '" + entry.name + "' already has the Worker " + endpoint);
+		}
+	}
+	const auto mux = PeerMultiplexer::Get(db);
 	const auto metrics = MetricsRegistry::Get(db);
-	const auto status = AskWorker(endpoint, TransportSettings::Read(db), pool.get(), metrics.get());
+	const auto status = AskWorker(db, endpoint, TransportSettings::Read(db), mux.get(), metrics.get());
 	Cluster cluster;
 	{
 		std::lock_guard<std::mutex> guard(lock);
@@ -443,11 +468,12 @@ Cluster ClusterManager::RemoveWorker(const string &name, const string &text) {
 		                    "the cluster '" + cluster.name + "' has no Worker " + endpoint);
 	}
 	cluster.workers.erase(worker);
+	PruneUnusedRepliesLocked();
 	return cluster;
 }
 
 void ClusterManager::VerifyWorkers(const vector<string> &endpoints, const TransportSettings &settings) const {
-	for (const auto &status : ProbeWorkers(endpoints, settings)) {
+	for (const auto &status : ProbeWorkers(db, endpoints, settings)) {
 		if (!status.problem.empty()) {
 			ThrowDuckSkeinError(DuckSkeinErrorClass::WORKER_UNAVAILABLE, "",
 			                    "cannot use the Worker " + status.endpoint + ": " + status.problem);
@@ -461,6 +487,7 @@ void ClusterManager::RestoreClusters(const vector<Cluster> &restored, bool reset
 		std::lock_guard<std::mutex> guard(lock);
 		if (reset_availability_cache) {
 			replies.clear();
+			invalidated_seq.clear();
 			replies_epoch++;
 		}
 		for (const auto &cluster : restored) {
@@ -503,7 +530,7 @@ Cluster ClusterManager::GetCluster(const string &name) const {
 }
 
 vector<WorkerStatus> ClusterManager::AskWorkers(const Cluster &cluster) {
-	const auto pool = ConnectionPool::Get(db);
+	const auto mux = PeerMultiplexer::Get(db);
 	const auto metrics = MetricsRegistry::Get(db);
 	uint64_t probe_epoch = 0;
 	uint64_t probe_seq = 0;
@@ -512,7 +539,7 @@ vector<WorkerStatus> ClusterManager::AskWorkers(const Cluster &cluster) {
 		probe_epoch = replies_epoch;
 		probe_seq = reply_seq;
 	}
-	auto result = ProbeWorkers(cluster.workers, TransportSettings::Read(db), pool.get(), metrics.get());
+	auto result = ProbeWorkers(db, cluster.workers, TransportSettings::Read(db), mux.get(), metrics.get());
 	const auto now = std::chrono::steady_clock::now();
 	vector<string> to_invalidate;
 	{
@@ -520,7 +547,9 @@ vector<WorkerStatus> ClusterManager::AskWorkers(const Cluster &cluster) {
 		if (replies_epoch == probe_epoch) {
 			for (const auto &status : result) {
 				const auto existing = replies.find(status.endpoint);
-				if (existing != replies.end() && existing->second.seq > probe_seq) {
+				const auto inv = invalidated_seq.find(status.endpoint);
+				if ((existing != replies.end() && existing->second.seq > probe_seq) ||
+				    (inv != invalidated_seq.end() && inv->second > probe_seq)) {
 					continue;
 				}
 				replies[status.endpoint] = {status.problem.empty(), now, ++reply_seq};
@@ -531,7 +560,7 @@ vector<WorkerStatus> ClusterManager::AskWorkers(const Cluster &cluster) {
 		}
 	}
 	for (const auto &endpoint : to_invalidate) {
-		pool->Invalidate(endpoint);
+		mux->Invalidate(endpoint);
 	}
 	return result;
 }
@@ -539,8 +568,10 @@ vector<WorkerStatus> ClusterManager::AskWorkers(const Cluster &cluster) {
 vector<string> ClusterManager::FindAvailableWorkers(const Cluster &cluster) {
 	const auto now = std::chrono::steady_clock::now();
 	Cluster unknown {cluster.name, {}};
+	uint64_t start_epoch = 0;
 	{
 		std::lock_guard<std::mutex> guard(lock);
+		start_epoch = replies_epoch;
 		for (const auto &worker : cluster.workers) {
 			const auto reply = replies.find(worker);
 			if (reply == replies.end() ||
@@ -549,30 +580,48 @@ vector<string> ClusterManager::FindAvailableWorkers(const Cluster &cluster) {
 			}
 		}
 	}
+	unordered_map<string, bool> fresh_available;
 	if (!unknown.workers.empty()) {
-		AskWorkers(unknown);
+		for (const auto &status : AskWorkers(unknown)) {
+			fresh_available[status.endpoint] = status.problem.empty();
+		}
 	}
 	vector<string> result;
 	std::lock_guard<std::mutex> guard(lock);
+	const bool epoch_unchanged = replies_epoch == start_epoch;
 	for (const auto &worker : cluster.workers) {
 		const auto it = replies.find(worker);
-		if (it != replies.end() && it->second.available) {
-			result.push_back(worker);
+		if (it != replies.end()) {
+			if (it->second.available) {
+				result.push_back(worker);
+			}
+		} else if (epoch_unchanged) {
+			const auto fresh = fresh_available.find(worker);
+			if (fresh != fresh_available.end() && fresh->second) {
+				result.push_back(worker);
+			}
 		}
 	}
 	return result;
 }
 
 void ClusterManager::MarkUnavailable(const string &endpoint) {
-	shared_ptr<ConnectionPool> pool;
+	shared_ptr<PeerMultiplexer> mux;
 	{
 		std::lock_guard<std::mutex> guard(lock);
 		replies[endpoint] = {false, std::chrono::steady_clock::now(), ++reply_seq};
-		pool = heartbeat_pool;
+		mux = heartbeat_mux;
 	}
-	if (pool) {
-		pool->Invalidate(endpoint);
+	if (mux) {
+		mux->Invalidate(endpoint);
 	}
+}
+
+void ClusterManager::InvalidateAvailabilityCache() {
+	std::lock_guard<std::mutex> guard(lock);
+	replies.clear();
+	invalidated_seq.clear();
+	replies_epoch++;
 }
 
 } // namespace duckskein

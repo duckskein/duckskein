@@ -4,6 +4,7 @@
 #include "duckdb/common/unordered_set.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
+#include "duckdb/storage/buffer_manager.hpp"
 #include "duckskein/common/error.hpp"
 #include "duckskein/common/metrics.hpp"
 #include "duckskein/exchange/chunk_codec.hpp"
@@ -32,8 +33,9 @@ optional_idx FindPosition(const vector<idx_t> &participants, idx_t participant) 
 QueryExchanges::QueryExchanges(DatabaseInstance &db_p, idx_t position_p, idx_t participant_count,
                                const vector<Exchange> &exchanges, idx_t credit_bytes, string spool_directory_p,
                                optional_ptr<FileSystem> spool_fs_p, bool exchange_compression_p,
-                               close_sender_t send_close_p)
-    : db(db_p), spool_fs(spool_fs_p ? *spool_fs_p : FileSystem::GetFileSystem(db_p)), position(position_p),
+                               close_sender_t send_close_p, shared_ptr<MetricsRegistry> metrics_p)
+    : db(db_p), spool_fs(spool_fs_p ? *spool_fs_p : FileSystem::GetFileSystem(db_p)),
+      metrics(metrics_p ? std::move(metrics_p) : MetricsRegistry::Get(db_p)), position(position_p),
       spool_directory(std::move(spool_directory_p)), exchange_compression(exchange_compression_p),
       send_close(std::move(send_close_p)) {
 	for (idx_t i = 0; i < participant_count; i++) {
@@ -198,12 +200,11 @@ void QueryExchanges::CreateInput(State &state, idx_t window_bytes) {
 		producers.push_back(std::move(producer));
 	}
 	if (state.exchange.ordered) {
-		state.input = make_shared_ptr<OrderedExchangeInput>(std::move(producers), window_bytes,
-		                                                    TaskScheduler::GetScheduler(db).NumberOfThreads(),
-		                                                    MetricsRegistry::Get(db));
+		state.input = make_shared_ptr<OrderedExchangeInput>(
+		    std::move(producers), window_bytes, TaskScheduler::GetScheduler(db).NumberOfThreads(), metrics,
+		    optional_ptr<BufferManager>(&BufferManager::GetBufferManager(db)), state.exchange.types);
 	} else {
-		state.input =
-		    make_shared_ptr<UnorderedExchangeInput>(std::move(producers), window_bytes, MetricsRegistry::Get(db));
+		state.input = make_shared_ptr<UnorderedExchangeInput>(std::move(producers), window_bytes, metrics);
 	}
 }
 
@@ -225,9 +226,8 @@ void QueryExchanges::CreateOutput(State &state, idx_t window_bytes) {
 		}
 		consumers.push_back(std::move(consumer));
 	}
-	state.output =
-	    make_shared_ptr<ExchangeOutput>(exchange.id, std::move(consumers), window_bytes, BufferAllocator::Get(db),
-	                                    exchange_compression, MetricsRegistry::Get(db));
+	state.output = make_shared_ptr<ExchangeOutput>(exchange.id, std::move(consumers), window_bytes,
+	                                               BufferAllocator::Get(db), exchange_compression, metrics);
 }
 
 bool QueryExchanges::ExchangesRowsWith(idx_t participant) const {
@@ -275,8 +275,7 @@ OpenExchange QueryExchanges::OpenInput(uint32_t exchange_id) const {
 		for (idx_t producer = 0; producer < state.exchange.producers.size(); producer++) {
 			files.push_back(Spool::FilePath(spool_fs, spool_directory, exchange_id, producer, consumer.GetIndex()));
 		}
-		result.spool =
-		    make_uniq<SpoolInput>(spool_fs, BufferAllocator::Get(db), std::move(files), MetricsRegistry::Get(db));
+		result.spool = make_uniq<SpoolInput>(spool_fs, BufferAllocator::Get(db), std::move(files), metrics);
 	}
 	return result;
 }
@@ -295,8 +294,7 @@ OpenExchange QueryExchanges::OpenReplicatedSource(uint32_t exchange_id) const {
 		for (idx_t producer = 0; producer < state.exchange.producers.size(); producer++) {
 			files.push_back(Spool::FilePath(spool_fs, spool_directory, exchange_id, producer, consumer.GetIndex()));
 		}
-		result.spool =
-		    make_uniq<SpoolInput>(spool_fs, BufferAllocator::Get(db), std::move(files), MetricsRegistry::Get(db));
+		result.spool = make_uniq<SpoolInput>(spool_fs, BufferAllocator::Get(db), std::move(files), metrics);
 	}
 	return result;
 }

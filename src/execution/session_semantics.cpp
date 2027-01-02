@@ -18,8 +18,8 @@ namespace {
 }
 
 // Unlike SET SESSION, this works without a transaction, and also if the Worker has locked its configuration: the lock
-// is meant for the users of that process. The callback of a DuckDB setting only checks and normalizes the value, which
-// the Coordinator has already done.
+// is meant for the users of that process. Still validates values through each option's set_callback so a malformed
+// session manifest can never bypass DuckDB's range/enum checks.
 void SetForSession(ClientContext &context, const Identifier &name, const Value &value) {
 	const auto option = DBConfig::GetOptionByName(name);
 	if (!option) {
@@ -30,8 +30,23 @@ void SetForSession(ClientContext &context, const Identifier &name, const Value &
 		PhysicalSet::SetExtensionVariable(context, name, extension_option, SetScope::SESSION, value);
 		return;
 	}
-	Settings::Set(context, option->setting_idx.GetIndex(), SetScope::SESSION,
-	              value.CastAs(context, DBConfig::ParseLogicalType(option->parameter_type)));
+	Value cast_val = value.CastAs(context, DBConfig::ParseLogicalType(option->parameter_type));
+	if (option->set_callback) {
+		SettingCallbackInfo info(context, SetScope::SESSION);
+		if (context.transaction.HasActiveTransaction()) {
+			option->set_callback(info, cast_val);
+		} else {
+			context.RunFunctionInTransaction([&]() { option->set_callback(info, cast_val); });
+		}
+	}
+	if (option->setting_idx.IsValid()) {
+		Settings::Set(context, option->setting_idx.GetIndex(), SetScope::SESSION, std::move(cast_val));
+	} else if (option->set_local) {
+		option->set_local(context, cast_val);
+	} else {
+		Reject("SESSION_SEMANTICS_UNAVAILABLE",
+		       "setting '" + name.GetIdentifierName() + "' cannot be applied in session scope");
+	}
 }
 
 } // namespace

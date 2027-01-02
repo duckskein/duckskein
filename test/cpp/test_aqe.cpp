@@ -1400,80 +1400,87 @@ TEST_CASE("Worker and Coordinator reject malformed AQE/DPP control messages and 
 		                        rogue_glob + "') a JOIN read_parquet('" + rogue_glob + "') b ON a.k = b.k";
 
 		// Helper that starts 1 real Worker + 1 rogue mock Worker which injects custom frames after QUERY_READY.
-		const auto run_with_rogue = [&](const std::function<void(TcpStream &, const StartQueryMessage &)> &inject,
-		                                const string &expected_substr) {
-			DuckDB real_w_db(nullptr);
-			real_w_db.LoadStaticExtension<DuckskeinExtension>();
-			WorkerServer real_worker(*real_w_db.instance, Endpoint::Parse("127.0.0.1:0"));
-			TcpListener rogue_listener(Endpoint::Parse("127.0.0.1:0"), TransportSettings());
-			const string real_ep = real_worker.BoundEndpoint().ToString();
-			const string rogue_ep = rogue_listener.BoundEndpoint().ToString();
+		const auto run_with_rogue =
+		    [&](const std::function<void(TcpStream &, const StartQueryMessage &, uint64_t)> &inject,
+		        const string &expected_substr) {
+			    DuckDB real_w_db(nullptr);
+			    real_w_db.LoadStaticExtension<DuckskeinExtension>();
+			    WorkerServer real_worker(*real_w_db.instance, Endpoint::Parse("127.0.0.1:0"));
+			    TcpListener rogue_listener(Endpoint::Parse("127.0.0.1:0"), TransportSettings());
+			    const string real_ep = real_worker.BoundEndpoint().ToString();
+			    const string rogue_ep = rogue_listener.BoundEndpoint().ToString();
 
-			std::thread rogue_thread([&]() {
-				while (auto stream = rogue_listener.Accept()) {
-					try {
-						Frame f;
-						if (!stream->ReadFrame(Allocator::DefaultAllocator(), f, Link::DEFAULT_TIMEOUT_MS)) {
-							continue;
-						}
-						const auto t = static_cast<MessageType>(f.type);
-						if (t == MessageType::HELLO) {
-							HelloReply reply;
-							reply.build_id = LocalBuildId();
-							WriteMessage(*stream, MessageType::HELLO_REPLY, reply);
-						} else if (t == MessageType::START_QUERY) {
-							const auto start = DecodeMessage<StartQueryMessage>(f.payload);
-							stream->WriteFrame(static_cast<uint8_t>(MessageType::QUERY_READY), nullptr, 0,
-							                   Link::DEFAULT_TIMEOUT_MS);
-							if (stream->ReadFrame(Allocator::DefaultAllocator(), f, Link::DEFAULT_TIMEOUT_MS) &&
-							    static_cast<MessageType>(f.type) == MessageType::RUN_QUERY) {
-								inject(*stream, start);
-							}
-							while (stream->ReadFrame(Allocator::DefaultAllocator(), f, Link::DEFAULT_TIMEOUT_MS)) {
-								if (static_cast<MessageType>(f.type) == MessageType::STOP_QUERY) {
-									stream->WriteFrame(static_cast<uint8_t>(MessageType::QUERY_STOPPED), nullptr, 0,
-									                   Link::DEFAULT_TIMEOUT_MS);
-									break;
-								}
-							}
-						}
-					} catch (const std::exception &) {
-					}
-				}
-			});
-			struct RogueGuard {
-				TcpListener &listener;
-				std::thread &thread;
-				~RogueGuard() {
-					listener.Stop();
-					if (thread.joinable()) {
-						thread.join();
-					}
-				}
-			} guard {rogue_listener, rogue_thread};
+			    std::thread rogue_thread([&]() {
+				    while (auto stream = rogue_listener.Accept()) {
+					    try {
+						    Frame f;
+						    while (stream->ReadFrame(Allocator::DefaultAllocator(), f, Link::DEFAULT_TIMEOUT_MS)) {
+							    const auto t = static_cast<MessageType>(f.type);
+							    const uint64_t sid = f.stream_id;
+							    if (t == MessageType::HELLO) {
+								    HelloReply reply;
+								    reply.build_id = LocalBuildId();
+								    WriteMessage(*stream, MessageType::HELLO_REPLY, reply, sid);
+							    } else if (t == MessageType::START_QUERY) {
+								    const auto start = DecodeMessage<StartQueryMessage>(f.payload);
+								    stream->WriteFrame(static_cast<uint8_t>(MessageType::QUERY_READY), nullptr, 0,
+								                       Link::DEFAULT_TIMEOUT_MS, sid);
+								    while (
+								        stream->ReadFrame(Allocator::DefaultAllocator(), f, Link::DEFAULT_TIMEOUT_MS)) {
+									    if (f.stream_id != sid) {
+										    continue;
+									    }
+									    const auto inner = static_cast<MessageType>(f.type);
+									    if (inner == MessageType::RUN_QUERY) {
+										    inject(*stream, start, sid);
+									    } else if (inner == MessageType::STOP_QUERY) {
+										    stream->WriteFrame(static_cast<uint8_t>(MessageType::QUERY_STOPPED),
+										                       nullptr, 0, Link::DEFAULT_TIMEOUT_MS, sid);
+										    break;
+									    }
+								    }
+								    break;
+							    } else {
+								    break;
+							    }
+						    }
+					    } catch (const std::exception &) {
+					    }
+				    }
+			    });
+			    struct RogueGuard {
+				    TcpListener &listener;
+				    std::thread &thread;
+				    ~RogueGuard() {
+					    listener.Stop();
+					    if (thread.joinable()) {
+						    thread.join();
+					    }
+				    }
+			    } guard {rogue_listener, rogue_thread};
 
-			DuckDB cdb(nullptr);
-			cdb.LoadStaticExtension<DuckskeinExtension>();
-			Connection c(cdb);
-			Run(c, "CALL duckskein_create_cluster('rogue_c')");
-			Run(c, "CALL duckskein_add_worker('rogue_c', '" + real_ep + "')");
-			Run(c, "CALL duckskein_add_worker('rogue_c', '" + rogue_ep + "')");
-			Run(c, "SET duckskein_cluster = 'rogue_c'");
-			const auto res = c.Query(join_sql);
-			REQUIRE(res->HasError());
-			REQUIRE_THAT(res->GetError(), Contains(expected_substr));
-		};
+			    DuckDB cdb(nullptr);
+			    cdb.LoadStaticExtension<DuckskeinExtension>();
+			    Connection c(cdb);
+			    Run(c, "CALL duckskein_create_cluster('rogue_c')");
+			    Run(c, "CALL duckskein_add_worker('rogue_c', '" + real_ep + "')");
+			    Run(c, "CALL duckskein_add_worker('rogue_c', '" + rogue_ep + "')");
+			    Run(c, "SET duckskein_cluster = 'rogue_c'");
+			    const auto res = c.Query(join_sql);
+			    REQUIRE(res->HasError());
+			    REQUIRE_THAT(res->GetError(), Contains(expected_substr));
+		    };
 
 		// Unknown adaptive build stats pair_id.
 		run_with_rogue(
-		    [](TcpStream &s, const StartQueryMessage &) {
-			    WriteMessage(s, MessageType::ADAPTIVE_BUILD_STATS, AdaptiveBuildStatsMessage {99, 10, 100, false});
+		    [](TcpStream &s, const StartQueryMessage &, uint64_t sid) {
+			    WriteMessage(s, MessageType::ADAPTIVE_BUILD_STATS, AdaptiveBuildStatsMessage {99, 10, 100, false}, sid);
 		    },
 		    "UNEXPECTED_MESSAGE");
 
 		// Duplicate adaptive build stats from same worker (also exercises SaturatingAdd overflow on UINT64_MAX).
 		run_with_rogue(
-		    [](TcpStream &s, const StartQueryMessage &start) {
+		    [](TcpStream &s, const StartQueryMessage &start, uint64_t sid) {
 			    uint32_t pair_id = 0;
 			    for (const auto &ex : start.exchanges) {
 				    if (ex.adaptive_role == AdaptiveRole::BUILD) {
@@ -1483,21 +1490,23 @@ TEST_CASE("Worker and Coordinator reject malformed AQE/DPP control messages and 
 			    }
 			    const idx_t huge = std::numeric_limits<idx_t>::max();
 			    WriteMessage(s, MessageType::ADAPTIVE_BUILD_STATS,
-			                 AdaptiveBuildStatsMessage {pair_id, huge, huge, false});
-			    WriteMessage(s, MessageType::ADAPTIVE_BUILD_STATS, AdaptiveBuildStatsMessage {pair_id, 1, 1, false});
+			                 AdaptiveBuildStatsMessage {pair_id, huge, huge, false}, sid);
+			    WriteMessage(s, MessageType::ADAPTIVE_BUILD_STATS, AdaptiveBuildStatsMessage {pair_id, 1, 1, false},
+			                 sid);
 		    },
 		    "UNEXPECTED_MESSAGE");
 
 		// Unknown adaptive probe stats pair_id.
 		run_with_rogue(
-		    [](TcpStream &s, const StartQueryMessage &) {
-			    WriteMessage(s, MessageType::ADAPTIVE_PROBE_STATS, AdaptiveProbeStatsMessage {99, 10, {{1ULL, 10}}});
+		    [](TcpStream &s, const StartQueryMessage &, uint64_t sid) {
+			    WriteMessage(s, MessageType::ADAPTIVE_PROBE_STATS, AdaptiveProbeStatsMessage {99, 10, {{1ULL, 10}}},
+			                 sid);
 		    },
 		    "UNEXPECTED_MESSAGE");
 
 		// Duplicate adaptive probe stats from same worker.
 		run_with_rogue(
-		    [](TcpStream &s, const StartQueryMessage &start) {
+		    [](TcpStream &s, const StartQueryMessage &start, uint64_t sid) {
 			    uint32_t pair_id = 0;
 			    for (const auto &ex : start.exchanges) {
 				    if (ex.adaptive_role == AdaptiveRole::PROBE) {
@@ -1506,57 +1515,59 @@ TEST_CASE("Worker and Coordinator reject malformed AQE/DPP control messages and 
 				    }
 			    }
 			    WriteMessage(s, MessageType::ADAPTIVE_PROBE_STATS,
-			                 AdaptiveProbeStatsMessage {pair_id, 10, {{1ULL, 10}}});
+			                 AdaptiveProbeStatsMessage {pair_id, 10, {{1ULL, 10}}}, sid);
 			    WriteMessage(s, MessageType::ADAPTIVE_PROBE_STATS,
-			                 AdaptiveProbeStatsMessage {pair_id, 10, {{1ULL, 10}}});
+			                 AdaptiveProbeStatsMessage {pair_id, 10, {{1ULL, 10}}}, sid);
 		    },
 		    "UNEXPECTED_MESSAGE");
 
 		// Unknown stage in STAGE_FINISHED.
 		run_with_rogue(
-		    [](TcpStream &s, const StartQueryMessage &) {
-			    WriteMessage(s, MessageType::STAGE_FINISHED, StageFinishedMessage {999, {0}, 0});
+		    [](TcpStream &s, const StartQueryMessage &, uint64_t sid) {
+			    WriteMessage(s, MessageType::STAGE_FINISHED, StageFinishedMessage {999, {0}, 0}, sid);
 		    },
 		    "UNEXPECTED_MESSAGE");
 
 		// Oversized rows vector in STAGE_FINISHED.
 		run_with_rogue(
-		    [](TcpStream &s, const StartQueryMessage &start) {
+		    [](TcpStream &s, const StartQueryMessage &start, uint64_t sid) {
 			    REQUIRE(!start.tasks.empty());
 			    WriteMessage(s, MessageType::STAGE_FINISHED,
-			                 StageFinishedMessage {start.tasks[0].stage, {1, 2, 3, 4, 5}, 0});
+			                 StageFinishedMessage {start.tasks[0].stage, {1, 2, 3, 4, 5}, 0}, sid);
 		    },
 		    "MALFORMED_MESSAGE");
 
 		// Duplicate STAGE_FINISHED from same participant.
 		run_with_rogue(
-		    [](TcpStream &s, const StartQueryMessage &start) {
+		    [](TcpStream &s, const StartQueryMessage &start, uint64_t sid) {
 			    REQUIRE(!start.tasks.empty());
 			    const auto st = start.tasks[0].stage;
-			    WriteMessage(s, MessageType::STAGE_FINISHED, StageFinishedMessage {st, {1}, 10});
-			    WriteMessage(s, MessageType::STAGE_FINISHED, StageFinishedMessage {st, {1}, 10});
+			    WriteMessage(s, MessageType::STAGE_FINISHED, StageFinishedMessage {st, {1}, 10}, sid);
+			    WriteMessage(s, MessageType::STAGE_FINISHED, StageFinishedMessage {st, {1}, 10}, sid);
 		    },
 		    "UNEXPECTED_MESSAGE");
 
 		// Unknown filter id in RUNTIME_FILTER.
 		run_with_rogue(
-		    [](TcpStream &s, const StartQueryMessage &) {
+		    [](TcpStream &s, const StartQueryMessage &, uint64_t sid) {
 			    auto kf = make_shared_ptr<JoinKeyFilter>(Allocator::DefaultAllocator(), LogicalType::BIGINT, 16);
-			    WriteMessage(s, MessageType::RUNTIME_FILTER, RuntimeFilterMessage {999, std::move(kf)});
+			    WriteMessage(s, MessageType::RUNTIME_FILTER, RuntimeFilterMessage {999, std::move(kf)}, sid);
 		    },
 		    "UNEXPECTED_MESSAGE");
 
 		// Duplicate QUERY_READY from the same Worker must be rejected.
 		run_with_rogue(
-		    [](TcpStream &s, const StartQueryMessage &) {
-			    s.WriteFrame(static_cast<uint16_t>(MessageType::QUERY_READY), nullptr, 0, Link::DEFAULT_TIMEOUT_MS);
+		    [](TcpStream &s, const StartQueryMessage &, uint64_t sid) {
+			    s.WriteFrame(static_cast<uint16_t>(MessageType::QUERY_READY), nullptr, 0, Link::DEFAULT_TIMEOUT_MS,
+			                 sid);
 		    },
 		    "UNEXPECTED_MESSAGE");
 
 		// FILE_CREATED on a read-only SELECT query must be rejected immediately.
 		run_with_rogue(
-		    [](TcpStream &s, const StartQueryMessage &) {
-			    WriteMessage(s, MessageType::FILE_CREATED, FileCreatedMessage {"/tmp/unexpected_select_file.parquet"});
+		    [](TcpStream &s, const StartQueryMessage &, uint64_t sid) {
+			    WriteMessage(s, MessageType::FILE_CREATED, FileCreatedMessage {"/tmp/unexpected_select_file.parquet"},
+			                 sid);
 		    },
 		    "UNEXPECTED_MESSAGE");
 	}
@@ -2153,34 +2164,40 @@ TEST_CASE("Worker and Coordinator reject malformed AQE/DPP control messages and 
 		}
 		REQUIRE(std::filesystem::exists(pre_existing));
 
-		auto run_copy_rogue = [&](const std::function<void(TcpStream &)> &inject, const string &expected_err) {
+		auto run_copy_rogue = [&](const std::function<void(TcpStream &, uint64_t)> &inject,
+		                          const string &expected_err) {
 			TcpListener listener(Endpoint::Parse("127.0.0.1:0"), TransportSettings());
 			const string ep = listener.BoundEndpoint().ToString();
 			std::thread rogue([&]() {
 				while (auto stream = listener.Accept()) {
 					try {
 						Frame f;
-						if (!stream->ReadFrame(Allocator::DefaultAllocator(), f, Link::DEFAULT_TIMEOUT_MS)) {
-							continue;
-						}
-						const auto t = static_cast<MessageType>(f.type);
-						if (t == MessageType::HELLO) {
-							HelloReply reply;
-							reply.build_id = LocalBuildId();
-							WriteMessage(*stream, MessageType::HELLO_REPLY, reply);
-						} else if (t == MessageType::START_QUERY) {
-							stream->WriteFrame(static_cast<uint8_t>(MessageType::QUERY_READY), nullptr, 0,
-							                   Link::DEFAULT_TIMEOUT_MS);
-							if (stream->ReadFrame(Allocator::DefaultAllocator(), f, Link::DEFAULT_TIMEOUT_MS) &&
-							    static_cast<MessageType>(f.type) == MessageType::RUN_QUERY) {
-								inject(*stream);
-							}
-							while (stream->ReadFrame(Allocator::DefaultAllocator(), f, Link::DEFAULT_TIMEOUT_MS)) {
-								if (static_cast<MessageType>(f.type) == MessageType::STOP_QUERY) {
-									stream->WriteFrame(static_cast<uint8_t>(MessageType::QUERY_STOPPED), nullptr, 0,
-									                   Link::DEFAULT_TIMEOUT_MS);
-									break;
+						while (stream->ReadFrame(Allocator::DefaultAllocator(), f, Link::DEFAULT_TIMEOUT_MS)) {
+							const auto t = static_cast<MessageType>(f.type);
+							const uint64_t sid = f.stream_id;
+							if (t == MessageType::HELLO) {
+								HelloReply reply;
+								reply.build_id = LocalBuildId();
+								WriteMessage(*stream, MessageType::HELLO_REPLY, reply, sid);
+							} else if (t == MessageType::START_QUERY) {
+								stream->WriteFrame(static_cast<uint8_t>(MessageType::QUERY_READY), nullptr, 0,
+								                   Link::DEFAULT_TIMEOUT_MS, sid);
+								while (stream->ReadFrame(Allocator::DefaultAllocator(), f, Link::DEFAULT_TIMEOUT_MS)) {
+									if (f.stream_id != sid) {
+										continue;
+									}
+									const auto inner = static_cast<MessageType>(f.type);
+									if (inner == MessageType::RUN_QUERY) {
+										inject(*stream, sid);
+									} else if (inner == MessageType::STOP_QUERY) {
+										stream->WriteFrame(static_cast<uint8_t>(MessageType::QUERY_STOPPED), nullptr, 0,
+										                   Link::DEFAULT_TIMEOUT_MS, sid);
+										break;
+									}
 								}
+								break;
+							} else {
+								break;
 							}
 						}
 					} catch (const std::exception &) {
@@ -2206,18 +2223,19 @@ TEST_CASE("Worker and Coordinator reject malformed AQE/DPP control messages and 
 
 		// 1. Rogue Worker reports a pre-existing untagged file inside target_dir then fails: file MUST remain intact.
 		run_copy_rogue(
-		    [&](TcpStream &s) {
-			    WriteMessage(s, MessageType::FILE_CREATED, FileCreatedMessage {pre_existing});
-			    s.WriteFrame(static_cast<uint16_t>(MessageType::EXCHANGE_ROWS), nullptr, 0, Link::DEFAULT_TIMEOUT_MS);
+		    [&](TcpStream &s, uint64_t sid) {
+			    WriteMessage(s, MessageType::FILE_CREATED, FileCreatedMessage {pre_existing}, sid);
+			    s.WriteFrame(static_cast<uint16_t>(MessageType::EXCHANGE_ROWS), nullptr, 0, Link::DEFAULT_TIMEOUT_MS,
+			                 sid);
 		    },
 		    "MALFORMED_ROWS");
 		REQUIRE(std::filesystem::exists(pre_existing));
 
 		// 2. Rogue Worker reports an oversized (> 4096 byte) FILE_CREATED path -> MALFORMED_MESSAGE.
 		run_copy_rogue(
-		    [&](TcpStream &s) {
+		    [&](TcpStream &s, uint64_t sid) {
 			    WriteMessage(s, MessageType::FILE_CREATED,
-			                 FileCreatedMessage {target_dir + "/" + string(4200, 'a') + ".parquet"});
+			                 FileCreatedMessage {target_dir + "/" + string(4200, 'a') + ".parquet"}, sid);
 		    },
 		    "MALFORMED_MESSAGE");
 

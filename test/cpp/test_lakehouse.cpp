@@ -7372,7 +7372,9 @@ TEST_CASE("SnapshotScan column-index schema checks, constant values, default cat
 			                                                  LogicalType::VARCHAR, CopyEndLatch::GateFlood));
 			worker_con.context->RegisterFunction(gate_info);
 		}
-		Run(worker_con, "SET threads = 1");
+		// CopyEndLatch::GateFlood blocks its SQL execution thread on flood_go_future.wait() until Stage 1 opens its
+		// COPY file, so native TaskScheduler execution requires at least 2 threads for Stage 0 and Stage 1 to progress.
+		Run(worker_con, "SET threads = 2");
 
 		// Saturate the Coordinator TCP link deterministically across both macOS and Linux (where loopback autotunes
 		// up to ~10 MiB):
@@ -7469,11 +7471,8 @@ TEST_CASE("SnapshotScan column-index schema checks, constant values, default cat
 
 			void WriteFrame(MessageType type, const_data_ptr_t payload, idx_t payload_bytes) const {
 				data_t header[TcpStream::FRAME_HEADER_BYTES];
-				Store<uint32_t>(0x4B534B44U, header);
-				Store<uint16_t>(4, header + 4);
-				Store<uint16_t>(static_cast<uint16_t>(type), header + 6);
-				Store<uint32_t>(UnsafeNumericCast<uint32_t>(payload_bytes), header + 8);
-				Store<uint64_t>(Checksum(payload, payload_bytes), header + 12);
+				TcpStream::EncodeFrameHeader(static_cast<uint16_t>(type), /*stream_id=*/0, payload, payload_bytes,
+				                             header);
 				WriteAll(header, TcpStream::FRAME_HEADER_BYTES);
 				if (payload_bytes > 0) {
 					WriteAll(payload, payload_bytes);
@@ -7484,7 +7483,7 @@ TEST_CASE("SnapshotScan column-index schema checks, constant values, default cat
 				data_t header[TcpStream::FRAME_HEADER_BYTES];
 				ReadAll(header, TcpStream::FRAME_HEADER_BYTES);
 				REQUIRE(Load<uint32_t>(header) == 0x4B534B44U);
-				REQUIRE(Load<uint16_t>(header + 4) == 4);
+				REQUIRE(Load<uint16_t>(header + 4) == 5);
 				const auto type = static_cast<MessageType>(Load<uint16_t>(header + 6));
 				idx_t remaining = Load<uint32_t>(header + 8);
 				data_t discard[4096];
@@ -7552,7 +7551,7 @@ TEST_CASE("SnapshotScan column-index schema checks, constant values, default cat
 				Parser parser(*worker_con.context);
 				parser.ParseQuery("COPY (SELECT length(pad)::BIGINT AS id FROM read_parquet('" + pad_schema_pq +
 				                  "')) TO '" + target_broken +
-				                  "' (FORMAT parquet, PER_THREAD_OUTPUT, RETURN_STATS, OVERWRITE_OR_IGNORE)");
+				                  "' (FORMAT parquet, FILE_SIZE_BYTES '1GB', RETURN_STATS, OVERWRITE_OR_IGNORE)");
 				Planner planner(*worker_con.context);
 				planner.CreatePlan(std::move(parser.statements[0]));
 				auto phys = PhysicalPlanGenerator(*worker_con.context).Plan(std::move(planner.plan));

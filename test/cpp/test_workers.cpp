@@ -144,21 +144,37 @@ private:
 // Replies like a Worker, but does not run queries. It answers each of them with one message.
 class ImitatedWorker {
 public:
-	using answer_t = std::function<void(TcpStream &)>;
+	using answer_t = std::function<void(TcpStream &, uint64_t)>;
 
 	explicit ImitatedWorker(answer_t answer_p)
 	    : answer(std::move(answer_p)), listener(Endpoint::Parse("127.0.0.1:0"), TransportSettings()) {
 		thread = std::thread([this]() {
 			while (const auto stream = listener.Accept()) {
+				{
+					std::lock_guard<std::mutex> guard(stream_lock);
+					if (stopping) {
+						break;
+					}
+					active_stream = stream.get();
+				}
 				try {
 					Serve(*stream);
 				} catch (const std::exception &) {
 					// The other side has reset the connection.
 				}
+				std::lock_guard<std::mutex> guard(stream_lock);
+				active_stream = nullptr;
 			}
 		});
 	}
 	~ImitatedWorker() {
+		{
+			std::lock_guard<std::mutex> guard(stream_lock);
+			stopping = true;
+			if (active_stream) {
+				active_stream->Close();
+			}
+		}
 		listener.Stop();
 		thread.join();
 	}
@@ -175,15 +191,15 @@ private:
 			case MessageType::HELLO: {
 				HelloReply reply;
 				reply.build_id = LocalBuildId();
-				WriteMessage(stream, MessageType::HELLO_REPLY, reply);
+				WriteMessage(stream, MessageType::HELLO_REPLY, reply, frame.stream_id);
 				break;
 			}
 			case MessageType::START_QUERY:
-				answer(stream);
+				answer(stream, frame.stream_id);
 				break;
 			case MessageType::STOP_QUERY:
 				stream.WriteFrame(static_cast<uint16_t>(MessageType::QUERY_STOPPED), nullptr, 0,
-				                  Link::DEFAULT_TIMEOUT_MS);
+				                  Link::DEFAULT_TIMEOUT_MS, frame.stream_id);
 				break;
 			default:
 				break;
@@ -193,6 +209,9 @@ private:
 
 	const answer_t answer;
 	TcpListener listener;
+	std::mutex stream_lock;
+	TcpStream *active_stream = nullptr;
+	bool stopping = false;
 	std::thread thread;
 };
 
@@ -335,7 +354,7 @@ TEST_CASE("Only Workers with the same build take part (DSK-CLUSTER-013)", "[work
 		stream->ReadFrame(Allocator::DefaultAllocator(), hello, Link::DEFAULT_TIMEOUT_MS);
 		HelloReply reply;
 		reply.build_id = "another build";
-		WriteMessage(*stream, MessageType::HELLO_REPLY, reply);
+		WriteMessage(*stream, MessageType::HELLO_REPLY, reply, hello.stream_id);
 	});
 	REQUIRE_THAT(GetError(coordinator, "CALL duckskein_add_worker('test', '" + other.BoundEndpoint().ToString() + "')"),
 	             Contains("WORKER_UNAVAILABLE") && Contains("it runs another build than this node"));
@@ -405,9 +424,13 @@ TEST_CASE("A Worker finishes its queries before its database closes (DSK-CLUSTER
 	result.reset();
 	Run(client, "SELECT 1");
 
-	// The thread that served the query closes the database when it ends.
-	fixture.WaitUntil(
-	    [&]() { return GetText(coordinator, "SELECT count(*) FROM duckskein_workers() WHERE available") == "2"; });
+	// The thread that served the query closes the database when it ends. Wait until the Worker listener is fully
+	// gone (build_id IS NULL), not merely replying "the Worker is stopping" while draining.
+	fixture.WaitUntil([&]() {
+		return GetText(coordinator,
+		               "SELECT count(*) FROM duckskein_workers() WHERE NOT available AND build_id IS NULL") == "1";
+	});
+	REQUIRE(GetText(coordinator, "SELECT count(*) FROM duckskein_workers() WHERE available") == "2");
 	REQUIRE(GetText(coordinator, "SELECT problem IS NOT NULL AND build_id IS NULL FROM duckskein_workers() "
 	                             "WHERE NOT available") == "true");
 	fixture.CheckCluster();
@@ -1009,9 +1032,9 @@ TEST_CASE("Only the Worker that is lost is left out of the next queries (DSK-CLU
 		fixture.CheckCluster();
 	}
 	SECTION("A Worker reports that it has lost another one") {
-		ImitatedWorker reporter([](TcpStream &stream) {
+		ImitatedWorker reporter([](TcpStream &stream, uint64_t sid) {
 			WriteMessage(stream, MessageType::QUERY_FAILED,
-			             QueryFailedMessage {MakeDuckSkeinError(DuckSkeinErrorClass::WORKER_LOST, "", "a peer")});
+			             QueryFailedMessage {MakeDuckSkeinError(DuckSkeinErrorClass::WORKER_LOST, "", "a peer")}, sid);
 		});
 		Run(coordinator, "CALL duckskein_add_worker('test', '" + reporter.Endpoint() + "')");
 		REQUIRE_THAT(fixture.cluster.FailDistributed("SELECT sum(i) FROM source"), Contains("WORKER_LOST: a peer"));
@@ -1024,10 +1047,11 @@ TEST_CASE("Only the Worker that is lost is left out of the next queries (DSK-CLU
 		const auto file = target_dir + "/copied.parquet";
 		const auto outside_file = fixture.directory.Path("outside.parquet");
 		std::filesystem::create_directories(target_dir);
-		ImitatedWorker sender([&](TcpStream &stream) {
-			stream.WriteFrame(static_cast<uint16_t>(MessageType::EXCHANGE_ROWS), nullptr, 0, Link::DEFAULT_TIMEOUT_MS);
-			WriteMessage(stream, MessageType::FILE_CREATED, FileCreatedMessage {file});
-			WriteMessage(stream, MessageType::FILE_CREATED, FileCreatedMessage {outside_file});
+		ImitatedWorker sender([&](TcpStream &stream, uint64_t sid) {
+			stream.WriteFrame(static_cast<uint16_t>(MessageType::EXCHANGE_ROWS), nullptr, 0, Link::DEFAULT_TIMEOUT_MS,
+			                  sid);
+			WriteMessage(stream, MessageType::FILE_CREATED, FileCreatedMessage {file}, sid);
+			WriteMessage(stream, MessageType::FILE_CREATED, FileCreatedMessage {outside_file}, sid);
 		});
 		Run(coordinator, "COPY (SELECT 1) TO '" + file + "'");
 		Run(coordinator, "COPY (SELECT 1) TO '" + outside_file + "'");

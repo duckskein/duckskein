@@ -14,6 +14,7 @@
 #include "duckskein/common/error.hpp"
 #include "duckskein/common/settings.hpp"
 #include "duckskein/network/endpoint.hpp"
+#include "duckskein/network/peer_multiplexer.hpp"
 #include "duckskein/network/tcp_transport.hpp"
 #include "yyjson.hpp"
 
@@ -96,6 +97,9 @@ string ReadConfigFile(DatabaseInstance &db, optional_ptr<ClientContext> context,
 	}
 	auto &fs = context ? FileSystem::GetFileSystem(*context) : FileSystem::GetFileSystem(db);
 	try {
+		if (fs.IsPipe(path)) {
+			ThrowInvalidConfig("cluster configuration '" + path + "' is not a regular file");
+		}
 		auto handle = fs.OpenFile(path, FileFlags::FILE_FLAGS_READ);
 		const auto file_type = handle->GetType();
 		if (file_type != FileType::FILE_TYPE_REGULAR && file_type != FileType::FILE_TYPE_INVALID) {
@@ -156,7 +160,10 @@ void WriteFileContent(ClientContext &context, const string &path, string &conten
 		handle->Close();
 		fs.MoveFile(temp_path, path);
 	} catch (const std::exception &) {
-		fs.TryRemoveFile(temp_path);
+		try {
+			fs.TryRemoveFile(temp_path);
+		} catch (const std::exception &) {
+		}
 		throw;
 	}
 }
@@ -190,26 +197,46 @@ void CheckConfigLock(DatabaseInstance &db, const ParsedConfig &parsed) {
 
 void ApplyClusterSettings(DatabaseInstance &db, optional_ptr<ClientContext> context, const ParsedConfig &parsed) {
 	auto &config = DBConfig::GetConfig(db);
-	if (parsed.has_tls) {
-		config.SetOptionByName(Identifier("duckskein_tls_cert_path"), Value(parsed.tls.tls_cert_path));
-		config.SetOptionByName(Identifier("duckskein_tls_key_path"), Value(parsed.tls.tls_key_path));
-		config.SetOptionByName(Identifier("duckskein_tls_ca_path"), Value(parsed.tls.tls_ca_path));
-		config.SetOptionByName(Identifier("duckskein_insecure_plaintext"),
-		                       Value::BOOLEAN(parsed.tls.insecure_plaintext));
-	}
-	if (parsed.has_max_concurrent_queries) {
-		config.SetOptionByName(Identifier("duckskein_max_concurrent_queries"),
-		                       Value::UBIGINT(parsed.max_concurrent_queries));
-	}
-	if (parsed.has_default_cluster) {
-		config.SetOptionByName(Identifier("duckskein_cluster"), Value(parsed.default_cluster));
-		if (context) {
-			ExtensionOption extension_option;
-			if (config.TryGetExtensionOption(Identifier("duckskein_cluster"), extension_option)) {
-				PhysicalSet::SetExtensionVariable(*context, Identifier("duckskein_cluster"), extension_option,
-				                                  SetScope::SESSION, Value(parsed.default_cluster));
+	struct SavedOption {
+		string name;
+		Value value;
+	};
+	vector<SavedOption> rollback;
+	const auto set_tracked = [&](const string &name, const Value &new_value) {
+		Value old_value;
+		if (db.TryGetCurrentSetting(Identifier(name), old_value)) {
+			rollback.push_back({name, std::move(old_value)});
+		}
+		config.SetOptionByName(Identifier(name), new_value);
+	};
+	try {
+		if (parsed.has_tls) {
+			set_tracked("duckskein_tls_cert_path", Value(parsed.tls.tls_cert_path));
+			set_tracked("duckskein_tls_key_path", Value(parsed.tls.tls_key_path));
+			set_tracked("duckskein_tls_ca_path", Value(parsed.tls.tls_ca_path));
+			set_tracked("duckskein_insecure_plaintext", Value::BOOLEAN(parsed.tls.insecure_plaintext));
+		}
+		if (parsed.has_max_concurrent_queries) {
+			set_tracked("duckskein_max_concurrent_queries", Value::UBIGINT(parsed.max_concurrent_queries));
+		}
+		if (parsed.has_default_cluster) {
+			set_tracked("duckskein_cluster", Value(parsed.default_cluster));
+			if (context) {
+				ExtensionOption extension_option;
+				if (config.TryGetExtensionOption(Identifier("duckskein_cluster"), extension_option)) {
+					PhysicalSet::SetExtensionVariable(*context, Identifier("duckskein_cluster"), extension_option,
+					                                  SetScope::SESSION, Value(parsed.default_cluster));
+				}
 			}
 		}
+	} catch (...) {
+		for (auto it = rollback.rbegin(); it != rollback.rend(); ++it) {
+			try {
+				config.SetOptionByName(Identifier(it->name), it->value);
+			} catch (const std::exception &) {
+			}
+		}
+		throw;
 	}
 }
 
@@ -370,7 +397,8 @@ ParsedConfig ParseClusterConfig(string &content, const TransportSettings &curren
 	return parsed;
 }
 
-bool ResolveLocalWorkerForLoad(const ClusterManager &manager, const ParsedConfig &parsed) {
+bool ResolveLocalWorkerForLoad(const ClusterManager &manager, const ParsedConfig &parsed,
+                               const TransportSettings &target_transport) {
 	if (parsed.worker_endpoint.empty()) {
 		return false;
 	}
@@ -385,6 +413,11 @@ bool ResolveLocalWorkerForLoad(const ClusterManager &manager, const ParsedConfig
 	if (local_worker.endpoint != parsed.worker_endpoint) {
 		ThrowDuckSkeinError(DuckSkeinErrorClass::ROLE_ACTIVATION_FAILED, "WORKER_ALREADY_RUNNING",
 		                    "this process already runs a Worker on " + local_worker.endpoint);
+	}
+	if (local_worker.settings != target_transport) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::ROLE_ACTIVATION_FAILED, "WORKER_ALREADY_RUNNING",
+		                    "this process already runs a Worker on " + local_worker.endpoint +
+		                        " with different transport settings");
 	}
 	return false;
 }
@@ -502,13 +535,11 @@ vector<Cluster> LoadClusterConfig(DatabaseInstance &db, optional_ptr<ClientConte
 	const auto parsed = ParseClusterConfig(content, current_transport, env_overrides);
 
 	const auto manager = ClusterManager::Get(db);
-	bool start_local_worker = ResolveLocalWorkerForLoad(*manager, parsed);
-
-	if (context) {
-		CheckConfigLock(db, parsed);
-	}
-
 	const auto target_transport = parsed.has_tls ? parsed.tls : current_transport;
+	bool start_local_worker = ResolveLocalWorkerForLoad(*manager, parsed, target_transport);
+
+	CheckConfigLock(db, parsed);
+
 	if (verify_workers) {
 		// Verify Workers with the target transport settings without mutating DBConfig or the availability cache.
 		vector<string> endpoints_to_verify;
@@ -525,15 +556,16 @@ vector<Cluster> LoadClusterConfig(DatabaseInstance &db, optional_ptr<ClientConte
 
 	// Re-check local Worker state and lock_configuration immediately before mutating state so a concurrent
 	// duckskein_stop_worker() or SET lock_configuration = true during network VerifyWorkers cannot be bypassed.
-	start_local_worker = ResolveLocalWorkerForLoad(*manager, parsed);
-	if (context) {
-		CheckConfigLock(db, parsed);
-	}
+	start_local_worker = ResolveLocalWorkerForLoad(*manager, parsed, target_transport);
+	CheckConfigLock(db, parsed);
 
 	if (start_local_worker) {
 		manager->StartWorker(parsed.worker_endpoint, target_transport);
 	}
 	ApplyClusterSettings(db, context, parsed);
+	if (parsed.has_tls) {
+		PeerMultiplexer::Get(db)->InvalidateIdleChannels();
+	}
 	manager->RestoreClusters(parsed.clusters, /*reset_availability_cache=*/parsed.has_tls);
 	return parsed.clusters;
 }
