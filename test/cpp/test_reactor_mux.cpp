@@ -5188,7 +5188,7 @@ TEST_CASE("OrderedExchangeSink, StageWakeHandle, OrderedExchangeInput, and Worke
 					auto cli_tcp = TcpStream::ConnectAsync(l.BoundEndpoint(), TransportSettings());
 					auto srv_tcp = acc_f.get();
 					REQUIRE(srv_tcp != nullptr);
-					int small_buf = 4096;
+					int small_buf = 16384;
 					::setsockopt(cli_tcp->NativeFd(), SOL_SOCKET, SO_SNDBUF, &small_buf, sizeof(small_buf));
 					::setsockopt(srv_tcp->NativeFd(), SOL_SOCKET, SO_RCVBUF, &small_buf, sizeof(small_buf));
 
@@ -7158,8 +7158,10 @@ TEST_CASE("OrderedExchangeSink, StageWakeHandle, OrderedExchangeInput, and Worke
 						};
 
 						TransportSettings plain;
-						int small_snd = 4096;
-						int small_rcv = 4096;
+						// Use 16 KiB socket buffers: still far smaller than the 2-4 MiB bursts below (so backpressure
+						// triggers deterministically), while avoiding Linux loopback SWS / 40 ms delayed-ACK stalls.
+						int small_snd = 16384;
+						int small_rcv = 16384;
 
 						// 1. Paused server triggers WANT_WRITE; Retire() mid-write closes connection once drained.
 						{
@@ -7308,14 +7310,14 @@ TEST_CASE("OrderedExchangeSink, StageWakeHandle, OrderedExchangeInput, and Worke
 								idx_t count = 0;
 								Frame f;
 								try {
-									while (srv1b->ReadFrame(Allocator::DefaultAllocator(), f, 5000)) {
+									while (srv1b->ReadFrame(Allocator::DefaultAllocator(), f, 10000)) {
 										count++;
 									}
 								} catch (const std::exception &) {
 								}
 								return count;
 							});
-							REQUIRE(closed1b_fut.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+							REQUIRE(closed1b_fut.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
 							REQUIRE(drain1b_fut.get() == 1);
 						}
 
