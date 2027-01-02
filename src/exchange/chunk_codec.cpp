@@ -81,50 +81,6 @@ shared_ptr<MemoryStream> TryCompressLZ4(uint32_t exchange, uint32_t rows, const 
 	return lz4_stream;
 }
 
-// Reads row validity for any already-validated vector without relying on Vector::size() (which DataChunk::DecodeRows
-// sets after per-column deserialization).
-struct VectorValidityView {
-	VectorType vector_type = VectorType::FLAT_VECTOR;
-	UnifiedVectorFormat dict_data;
-	optional_ptr<const ValidityMask> direct_validity;
-
-	explicit VectorValidityView(const Vector &vector) {
-		const Vector *target = &vector;
-		if (target->GetVectorType() == VectorType::SHREDDED_VECTOR) {
-			target = &ShreddedVector::GetShreddedVector(*target);
-		}
-		vector_type = target->GetVectorType();
-		if (vector_type == VectorType::DICTIONARY_VECTOR) {
-			target->ToUnifiedFormat(dict_data);
-		} else if (vector_type != VectorType::SEQUENCE_VECTOR) {
-			direct_validity = &target->Buffer().GetValidityMask();
-		}
-	}
-
-	bool CanHaveNull() const {
-		if (vector_type == VectorType::SEQUENCE_VECTOR) {
-			return false;
-		}
-		if (vector_type == VectorType::DICTIONARY_VECTOR) {
-			return dict_data.validity.CanHaveNull();
-		}
-		return direct_validity->CanHaveNull();
-	}
-
-	bool IsValid(idx_t i) const {
-		if (vector_type == VectorType::SEQUENCE_VECTOR) {
-			return true;
-		}
-		if (vector_type == VectorType::CONSTANT_VECTOR) {
-			return direct_validity->RowIsValid(0);
-		}
-		if (vector_type == VectorType::DICTIONARY_VECTOR) {
-			return dict_data.validity.RowIsValid(dict_data.sel->get_index(i));
-		}
-		return direct_validity->RowIsValid(i);
-	}
-};
-
 // Reads typed elements and validity from FLAT, CONSTANT, or DICTIONARY vectors without relying on Vector::size().
 template <class T>
 struct VectorAccess {
@@ -171,6 +127,72 @@ struct VectorAccess {
 			return dict_data.sel->get_index(i);
 		}
 		return i;
+	}
+};
+
+// Reads row validity for any already-validated vector without relying on Vector::size() (which DataChunk::DecodeRows
+// sets after per-column deserialization). For SHREDDED_VECTOR, matches VariantIterator::RowIsValid so a shredded
+// wrapper whose typed_value is NULL and untyped_value_index is absent/NULL/0 is treated as SQL NULL.
+struct VectorValidityView {
+	VectorType vector_type = VectorType::FLAT_VECTOR;
+	UnifiedVectorFormat dict_data;
+	optional_ptr<const ValidityMask> direct_validity;
+	unique_ptr<VectorValidityView> shredded_typed_validity;
+	unique_ptr<VectorAccess<uint32_t>> shredded_untyped_access;
+
+	explicit VectorValidityView(const Vector &vector) {
+		const Vector *target = &vector;
+		const bool is_shredded = target->GetVectorType() == VectorType::SHREDDED_VECTOR;
+		if (is_shredded) {
+			target = &ShreddedVector::GetShreddedVector(*target);
+		}
+		vector_type = target->GetVectorType();
+		if (vector_type == VectorType::DICTIONARY_VECTOR) {
+			target->ToUnifiedFormat(dict_data);
+		} else if (vector_type != VectorType::SEQUENCE_VECTOR) {
+			direct_validity = &target->Buffer().GetValidityMask();
+		}
+		if (is_shredded && target->GetType().id() == LogicalTypeId::STRUCT) {
+			const auto &fields = StructVector::GetEntries(*target);
+			shredded_typed_validity = make_uniq<VectorValidityView>(fields[0]);
+			if (fields.size() > 1) {
+				shredded_untyped_access = make_uniq<VectorAccess<uint32_t>>(fields[1]);
+			}
+		}
+	}
+
+	bool CanHaveNull() const {
+		if (vector_type == VectorType::SEQUENCE_VECTOR) {
+			return false;
+		}
+		const bool outer_nullable = vector_type == VectorType::DICTIONARY_VECTOR ? dict_data.validity.CanHaveNull()
+		                                                                         : direct_validity->CanHaveNull();
+		if (outer_nullable) {
+			return true;
+		}
+		return shredded_typed_validity && shredded_typed_validity->CanHaveNull();
+	}
+
+	bool IsValid(idx_t i) const {
+		if (vector_type == VectorType::SEQUENCE_VECTOR) {
+			return true;
+		}
+		const idx_t idx = vector_type == VectorType::CONSTANT_VECTOR
+		                      ? 0
+		                      : (vector_type == VectorType::DICTIONARY_VECTOR ? dict_data.sel->get_index(i) : i);
+		const bool outer_valid = vector_type == VectorType::DICTIONARY_VECTOR ? dict_data.validity.RowIsValid(idx)
+		                                                                      : direct_validity->RowIsValid(idx);
+		if (!outer_valid) {
+			return false;
+		}
+		if (!shredded_typed_validity) {
+			return true;
+		}
+		if (shredded_typed_validity->IsValid(idx)) {
+			return true;
+		}
+		return shredded_untyped_access && shredded_untyped_access->IsValid(idx) &&
+		       shredded_untyped_access->Get(idx) > 0;
 	}
 };
 
@@ -318,26 +340,6 @@ void ValidateBitPayload(const_data_ptr_t data, idx_t len) {
 	}
 }
 
-void ValidateBignumPayload(const_data_ptr_t payload, idx_t len) {
-	if (len < 4) {
-		throw SerializationException("BIGNUM payload is too short");
-	}
-	const bool is_negative = (payload[0] & 0x80U) == 0;
-	uint32_t header_bytes = 0;
-	if (is_negative) {
-		header_bytes = (static_cast<uint32_t>(static_cast<uint8_t>(~payload[0]) & 0x7FU) << 16) |
-		               (static_cast<uint32_t>(static_cast<uint8_t>(~payload[1])) << 8) |
-		               static_cast<uint32_t>(static_cast<uint8_t>(~payload[2]));
-	} else {
-		header_bytes = (static_cast<uint32_t>(payload[0] & 0x7FU) << 16) | (static_cast<uint32_t>(payload[1]) << 8) |
-		               static_cast<uint32_t>(payload[2]);
-	}
-	if (static_cast<idx_t>(header_bytes) != len - 3 || (is_negative && payload[3] == 0xFFU) ||
-	    (!is_negative && len > 4 && payload[3] == 0x00U)) {
-		throw SerializationException("BIGNUM encoding is malformed");
-	}
-}
-
 bool TryDecodeVarintU32(const_data_ptr_t data, idx_t size, idx_t &offset, uint32_t &out) {
 	uint32_t result = 0;
 	uint8_t shift = 0;
@@ -413,15 +415,18 @@ struct DecodeValidationBudget {
 	static constexpr idx_t MIN_STEPS = 1000000ULL;
 	static constexpr idx_t MIN_UTF8_BYTES = 1048576ULL;
 	static constexpr idx_t MIN_SLICE_BYTES = 1048576ULL;
+	static constexpr idx_t MAX_LIST_MATERIALIZE_BYTES = ChunkCodec::MAX_UNCOMPRESSED_CHUNK_BYTES;
 
 	idx_t remaining_steps;
 	idx_t remaining_utf8_bytes;
 	idx_t remaining_slice_bytes;
+	idx_t remaining_list_bytes;
 
 	explicit DecodeValidationBudget(idx_t wire_bytes)
 	    : remaining_steps(MaxValue<idx_t>(MIN_STEPS, SaturatingMul(wire_bytes, 4ULL))),
 	      remaining_utf8_bytes(MaxValue<idx_t>(MIN_UTF8_BYTES, SaturatingMul(wire_bytes, 4ULL))),
-	      remaining_slice_bytes(MaxValue<idx_t>(MIN_SLICE_BYTES, SaturatingMul(wire_bytes, 8ULL))) {
+	      remaining_slice_bytes(MaxValue<idx_t>(MIN_SLICE_BYTES, SaturatingMul(wire_bytes, 8ULL))),
+	      remaining_list_bytes(MAX_LIST_MATERIALIZE_BYTES) {
 	}
 
 	void ConsumeSteps(idx_t steps, const char *detail) {
@@ -444,26 +449,39 @@ struct DecodeValidationBudget {
 		}
 		remaining_slice_bytes -= bytes;
 	}
+
+	void ConsumeListBytes(idx_t bytes) {
+		if (bytes > remaining_list_bytes) {
+			throw SerializationException("list materialization exceeds wire budget");
+		}
+		remaining_list_bytes -= bytes;
+	}
 };
 
-idx_t EstimateFlattenInPlaceBytes(const Vector &vec, idx_t elem_count);
+idx_t EstimateFlattenInPlaceBytes(const Vector &vec, idx_t elem_count, bool reject_shredded = false);
 
 // Upper-bound bytes allocated by FlattenSlice(sel, count) on a vector of any representation.
-idx_t EstimateFlatMaterializedBytes(const Vector &vec, idx_t count) {
+idx_t EstimateFlatMaterializedBytes(const Vector &vec, idx_t count, bool reject_shredded = false) {
 	const auto vtype = vec.GetVectorType();
 	const auto &type = vec.GetType();
 	const auto physical = type.InternalType();
 	const idx_t alloc_count = MaxValue<idx_t>(count, STANDARD_VECTOR_SIZE);
 	const idx_t validity_bytes = ValidityMask::ValidityMaskSize(alloc_count);
 	if (vtype == VectorType::SHREDDED_VECTOR) {
-		// Flattening a SHREDDED_VECTOR invokes VariantUtils::UnshredVariantData on DefaultAllocator, which can
-		// amplify nested CONSTANT_VECTOR lists into gigabytes. Vector::Serialize flattens ARRAY descendants before
-		// serialization, so legitimate wire payloads never require implicit unshredding during DICTIONARY Slice().
-		return NumericLimits<idx_t>::Maximum();
+		if (reject_shredded) {
+			// Flattening a SHREDDED_VECTOR invokes VariantUtils::UnshredVariantData on DefaultAllocator, which can
+			// amplify nested CONSTANT_VECTOR lists into gigabytes. Vector::Serialize flattens ARRAY descendants before
+			// serialization, so legitimate wire payloads never require implicit unshredding during DICTIONARY Slice().
+			return NumericLimits<idx_t>::Maximum();
+		}
+		return SaturatingAdd(
+		    validity_bytes,
+		    SaturatingAdd(EstimateFlatMaterializedBytes(ShreddedVector::GetUnshreddedVector(vec), count, false),
+		                  EstimateFlatMaterializedBytes(ShreddedVector::GetShreddedVector(vec), count, false)));
 	}
 	if (vtype == VectorType::DICTIONARY_VECTOR) {
 		return SaturatingAdd(SaturatingMul(count, sizeof(sel_t)),
-		                     EstimateFlatMaterializedBytes(DictionaryVector::Child(vec), count));
+		                     EstimateFlatMaterializedBytes(DictionaryVector::Child(vec), count, reject_shredded));
 	}
 	if (vtype == VectorType::SEQUENCE_VECTOR) {
 		const idx_t elem_size = MaxValue<idx_t>(GetTypeIdSize(physical), 1ULL);
@@ -477,44 +495,45 @@ idx_t EstimateFlatMaterializedBytes(const Vector &vec, idx_t count) {
 		const idx_t child_count = count * array_size;
 		const idx_t child_sel_bytes = SaturatingMul(child_count, sizeof(sel_t));
 		return SaturatingAdd(SaturatingAdd(validity_bytes, child_sel_bytes),
-		                     EstimateFlatMaterializedBytes(ArrayVector::GetChild(vec), child_count));
+		                     EstimateFlatMaterializedBytes(ArrayVector::GetChild(vec), child_count, reject_shredded));
 	}
 	if (physical == PhysicalType::STRUCT) {
 		idx_t total = validity_bytes;
 		for (const auto &child : StructVector::GetEntries(vec)) {
-			total = SaturatingAdd(total, EstimateFlatMaterializedBytes(child, count));
+			total = SaturatingAdd(total, EstimateFlatMaterializedBytes(child, count, reject_shredded));
 		}
 		return total;
 	}
 	if (physical == PhysicalType::LIST) {
 		const idx_t entries_bytes = SaturatingAdd(validity_bytes, SaturatingMul(alloc_count, sizeof(list_entry_t)));
-		return SaturatingAdd(entries_bytes,
-		                     EstimateFlattenInPlaceBytes(ListVector::GetChild(vec), ListVector::GetListSize(vec)));
+		return SaturatingAdd(entries_bytes, EstimateFlattenInPlaceBytes(ListVector::GetChild(vec),
+		                                                                ListVector::GetListSize(vec), reject_shredded));
 	}
 	const idx_t elem_size = MaxValue<idx_t>(GetTypeIdSize(physical), 1ULL);
 	return SaturatingAdd(validity_bytes, SaturatingMul(alloc_count, elem_size));
 }
 
 // Upper-bound bytes allocated by Vector::Flatten() in place on elem_count elements.
-idx_t EstimateFlattenInPlaceBytes(const Vector &vec, idx_t elem_count) {
+idx_t EstimateFlattenInPlaceBytes(const Vector &vec, idx_t elem_count, bool reject_shredded) {
 	if (vec.GetVectorType() != VectorType::FLAT_VECTOR) {
-		return EstimateFlatMaterializedBytes(vec, elem_count);
+		return EstimateFlatMaterializedBytes(vec, elem_count, reject_shredded);
 	}
 	const auto &type = vec.GetType();
 	const auto physical = type.InternalType();
 	if (physical == PhysicalType::STRUCT) {
 		idx_t total = 0;
 		for (const auto &child : StructVector::GetEntries(vec)) {
-			total = SaturatingAdd(total, EstimateFlattenInPlaceBytes(child, elem_count));
+			total = SaturatingAdd(total, EstimateFlattenInPlaceBytes(child, elem_count, reject_shredded));
 		}
 		return total;
 	}
 	if (physical == PhysicalType::LIST) {
-		return EstimateFlattenInPlaceBytes(ListVector::GetChild(vec), ListVector::GetListSize(vec));
+		return EstimateFlattenInPlaceBytes(ListVector::GetChild(vec), ListVector::GetListSize(vec), reject_shredded);
 	}
 	if (physical == PhysicalType::ARRAY) {
 		const idx_t array_size = ArrayType::GetSize(type);
-		return EstimateFlattenInPlaceBytes(ArrayVector::GetChild(vec), SaturatingMul(elem_count, array_size));
+		return EstimateFlattenInPlaceBytes(ArrayVector::GetChild(vec), SaturatingMul(elem_count, array_size),
+		                                   reject_shredded);
 	}
 	return 0;
 }
@@ -529,7 +548,7 @@ idx_t EstimateSliceFlattenBytes(const Vector &vec, idx_t count) {
 		return SaturatingMul(count, sizeof(sel_t));
 	}
 	if (vtype == VectorType::SEQUENCE_VECTOR) {
-		return EstimateFlatMaterializedBytes(vec, count);
+		return EstimateFlatMaterializedBytes(vec, count, /*reject_shredded=*/true);
 	}
 	if (vtype == VectorType::SHREDDED_VECTOR) {
 		const idx_t validity_bytes = ValidityMask::ValidityMaskSize(MaxValue<idx_t>(count, STANDARD_VECTOR_SIZE));
@@ -541,7 +560,7 @@ idx_t EstimateSliceFlattenBytes(const Vector &vec, idx_t count) {
 	const auto &type = vec.GetType();
 	const auto physical = type.InternalType();
 	if (physical == PhysicalType::ARRAY) {
-		return EstimateFlatMaterializedBytes(vec, count);
+		return EstimateFlatMaterializedBytes(vec, count, /*reject_shredded=*/true);
 	}
 	if (physical == PhysicalType::STRUCT) {
 		idx_t total = ValidityMask::ValidityMaskSize(MaxValue<idx_t>(count, STANDARD_VECTOR_SIZE));
@@ -550,7 +569,181 @@ idx_t EstimateSliceFlattenBytes(const Vector &vec, idx_t count) {
 		}
 		return total;
 	}
+	if (physical == PhysicalType::LIST) {
+		const idx_t alloc_count = MaxValue<idx_t>(count, STANDARD_VECTOR_SIZE);
+		const idx_t entries_bytes = SaturatingAdd(ValidityMask::ValidityMaskSize(alloc_count),
+		                                          SaturatingMul(alloc_count, sizeof(list_entry_t)));
+		return SaturatingAdd(
+		    entries_bytes, EstimateFlattenInPlaceBytes(ListVector::GetChild(vec), ListVector::GetListSize(vec), false));
+	}
 	return 0;
+}
+
+// Sweep-line maximum overlap depth across non-empty valid list entries using DuckDB-accounted allocator memory.
+idx_t ComputeListMaxOverlap(const list_entry_t *entries, const ValidityMask &validity, idx_t count,
+                            idx_t non_empty_entries, Allocator &allocator) {
+	if (non_empty_entries == 0) {
+		return 0;
+	}
+	struct RangeEvent {
+		idx_t pos;
+		int delta;
+	};
+	const idx_t event_count = non_empty_entries * 2;
+	auto events_buf = allocator.Allocate(event_count * sizeof(RangeEvent));
+	auto *events = reinterpret_cast<RangeEvent *>(events_buf.get());
+	idx_t idx = 0;
+	for (idx_t i = 0; i < count; i++) {
+		if (validity.RowIsValid(i) && entries[i].length > 0) {
+			events[idx++] = RangeEvent {entries[i].offset, 1};
+			events[idx++] = RangeEvent {entries[i].offset + entries[i].length, -1};
+		}
+	}
+	std::sort(events, events + idx, [](const RangeEvent &a, const RangeEvent &b) {
+		return a.pos != b.pos ? a.pos < b.pos : a.delta < b.delta;
+	});
+	idx_t cur_overlap = 0;
+	idx_t max_overlap = 0;
+	for (idx_t i = 0; i < idx; i++) {
+		cur_overlap = static_cast<idx_t>(static_cast<int64_t>(cur_overlap) + events[i].delta);
+		if (cur_overlap > max_overlap) {
+			max_overlap = cur_overlap;
+		}
+	}
+	return max_overlap;
+}
+
+// Upper-bound bytes materialized into DefaultAllocator when flattening/copying/unshredding `elem_count` elements
+// replicated `fanout` times, including full string/blob/geometry/bignum/bit payload bytes.
+idx_t EstimateExpandedDataBytes(const Vector &vec, idx_t elem_count, idx_t fanout, Allocator &allocator) {
+	if (elem_count == 0 || fanout == 0) {
+		return 0;
+	}
+	const auto vtype = vec.GetVectorType();
+	const auto &type = vec.GetType();
+	const auto physical = type.InternalType();
+	if (vtype == VectorType::SHREDDED_VECTOR) {
+		return SaturatingAdd(
+		    EstimateExpandedDataBytes(ShreddedVector::GetUnshreddedVector(vec), elem_count, fanout, allocator),
+		    EstimateExpandedDataBytes(ShreddedVector::GetShreddedVector(vec), elem_count, fanout, allocator));
+	}
+	if (vtype == VectorType::SEQUENCE_VECTOR) {
+		return SaturatingMul(SaturatingMul(elem_count, fanout), MaxValue<idx_t>(GetTypeIdSize(physical), 1ULL));
+	}
+	if (vtype == VectorType::DICTIONARY_VECTOR) {
+		if (physical == PhysicalType::VARCHAR) {
+			UnifiedVectorFormat uf;
+			vec.ToUnifiedFormat(uf);
+			const auto *strings = UnifiedVectorFormat::GetData<string_t>(uf);
+			idx_t total = 0;
+			for (idx_t i = 0; i < elem_count; i++) {
+				const auto sel_idx = uf.sel->get_index(i);
+				const idx_t row_bytes = uf.validity.RowIsValid(sel_idx) ? strings[sel_idx].GetSize() : 0ULL;
+				total = SaturatingAdd(total, SaturatingAdd(row_bytes, sizeof(string_t)));
+			}
+			return SaturatingMul(total, fanout);
+		}
+		const auto &child = DictionaryVector::Child(vec);
+		const auto &sel = DictionaryVector::SelVector(vec);
+		idx_t dict_count = child.size();
+		if (dict_count == 0) {
+			for (idx_t i = 0; i < elem_count; i++) {
+				dict_count = MaxValue<idx_t>(dict_count, sel.get_index(i) + 1);
+			}
+		}
+		if (dict_count == 0) {
+			return 0;
+		}
+		auto counts_buf = allocator.Allocate(dict_count * sizeof(uint32_t));
+		auto *counts = reinterpret_cast<uint32_t *>(counts_buf.get());
+		std::fill_n(counts, dict_count, 0U);
+		idx_t max_dup = 0;
+		for (idx_t i = 0; i < elem_count; i++) {
+			const auto idx = sel.get_index(i);
+			if (idx < dict_count) {
+				const idx_t freq = ++counts[idx];
+				if (freq > max_dup) {
+					max_dup = freq;
+				}
+			}
+		}
+		counts_buf.Reset();
+		return EstimateExpandedDataBytes(child, dict_count, SaturatingMul(fanout, MaxValue<idx_t>(max_dup, 1ULL)),
+		                                 allocator);
+	}
+	const bool is_const = vtype == VectorType::CONSTANT_VECTOR;
+	const idx_t phys_count = is_const ? 1ULL : elem_count;
+	const idx_t eff_fanout = is_const ? SaturatingMul(fanout, elem_count) : fanout;
+	if (physical == PhysicalType::VARCHAR) {
+		const auto *strings = FlatVector::GetData<string_t>(vec);
+		const auto &validity = vec.Buffer().GetValidityMask();
+		idx_t total = 0;
+		for (idx_t i = 0; i < phys_count; i++) {
+			const idx_t row_bytes = validity.RowIsValid(i) ? strings[i].GetSize() : 0ULL;
+			total = SaturatingAdd(total, SaturatingAdd(row_bytes, sizeof(string_t)));
+		}
+		return SaturatingMul(total, eff_fanout);
+	}
+	if (physical == PhysicalType::STRUCT) {
+		idx_t total = ValidityMask::ValidityMaskSize(SaturatingMul(phys_count, eff_fanout));
+		for (const auto &child : StructVector::GetEntries(vec)) {
+			total = SaturatingAdd(total, EstimateExpandedDataBytes(child, phys_count, eff_fanout, allocator));
+		}
+		return total;
+	}
+	if (physical == PhysicalType::ARRAY) {
+		const idx_t array_size = ArrayType::GetSize(type);
+		const idx_t child_count = SaturatingMul(phys_count, array_size);
+		const idx_t sel_bytes =
+		    eff_fanout > 1 ? SaturatingMul(SaturatingMul(child_count, eff_fanout), sizeof(sel_t)) : 0ULL;
+		return SaturatingAdd(sel_bytes,
+		                     EstimateExpandedDataBytes(ArrayVector::GetChild(vec), child_count, eff_fanout, allocator));
+	}
+	if (physical == PhysicalType::LIST) {
+		const auto *entries = FlatVector::GetData<list_entry_t>(vec);
+		const auto &validity = vec.Buffer().GetValidityMask();
+		const idx_t list_size = ListVector::GetListSize(vec);
+		idx_t sum_lengths = 0;
+		idx_t non_empty = 0;
+		idx_t prev_end = 0;
+		bool disjoint = true;
+		for (idx_t i = 0; i < phys_count; i++) {
+			if (validity.RowIsValid(i) && entries[i].length > 0) {
+				sum_lengths = SaturatingAdd(sum_lengths, entries[i].length);
+				non_empty++;
+				if (entries[i].offset < prev_end) {
+					disjoint = false;
+				}
+				prev_end = MaxValue<idx_t>(prev_end, entries[i].offset + entries[i].length);
+			}
+		}
+		const idx_t max_overlap = disjoint ? (non_empty > 0 ? 1ULL : 0ULL)
+		                                   : ComputeListMaxOverlap(entries, validity, phys_count, non_empty, allocator);
+		const idx_t sel_bytes = SaturatingMul(SaturatingMul(eff_fanout, sum_lengths), sizeof(sel_t));
+		const idx_t child_fanout = list_size > 0 ? MaxValue<idx_t>(1ULL, SaturatingMul(eff_fanout, max_overlap)) : 0ULL;
+		return SaturatingAdd(sel_bytes,
+		                     EstimateExpandedDataBytes(ListVector::GetChild(vec), list_size, child_fanout, allocator));
+	}
+	return SaturatingMul(SaturatingMul(phys_count, eff_fanout), MaxValue<idx_t>(GetTypeIdSize(physical), 1ULL));
+}
+
+idx_t EstimateChunkMaterializedBytes(const DataChunk &chunk, Allocator &allocator) {
+	const idx_t rows = chunk.size();
+	if (rows <= 1) {
+		return 0;
+	}
+	idx_t total = 0;
+	for (idx_t col = 0; col < chunk.ColumnCount(); col++) {
+		const auto &vec = chunk.data[col];
+		const auto vtype = vec.GetVectorType();
+		const auto physical = vec.GetType().InternalType();
+		if (vtype == VectorType::FLAT_VECTOR && TypeIsConstantSize(physical)) {
+			total = SaturatingAdd(total, SaturatingMul(rows, GetTypeIdSize(physical)));
+			continue;
+		}
+		total = SaturatingAdd(total, EstimateExpandedDataBytes(vec, rows, 1ULL, allocator));
+	}
+	return total;
 }
 
 struct StringTBlobHash {
@@ -559,8 +752,29 @@ struct StringTBlobHash {
 	}
 };
 
+static constexpr idx_t MAX_VARIANT_DEDUP_ROWS = 65536ULL;
+
+struct IdxArrayHash {
+	template <size_t N>
+	size_t operator()(const std::array<idx_t, N> &arr) const noexcept {
+		size_t h = 0;
+		for (idx_t v : arr) {
+			h ^= std::hash<idx_t> {}(v) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+		}
+		return h;
+	}
+};
+
 // Zero-copy view over a validated SHREDDED_VECTOR unshredded STRUCT for overlay validation.
 struct UnshreddedView {
+	static constexpr idx_t MAX_NON_ROOTS_CACHE_ENTRIES = 16384ULL;
+	static constexpr idx_t MAX_NON_ROOTS_CACHE_BYTES = 8ULL * 1024ULL * 1024ULL;
+
+	struct NonRootsBitmap {
+		AllocatedData bits;
+		idx_t num_values = 0;
+	};
+
 	bool struct_const = false;
 	const ValidityMask &validity;
 	VectorAccess<list_entry_t> keys_list;
@@ -569,14 +783,21 @@ struct UnshreddedView {
 	VectorAccess<list_entry_t> children_list;
 	bool children_child_const = false;
 	VectorAccess<uint32_t> child_keys_index;
+	VectorAccess<uint32_t> child_values_index;
 	VectorAccess<list_entry_t> values_list;
 	bool values_child_const = false;
 	VectorAccess<uint8_t> value_type_ids;
 	VectorAccess<uint32_t> value_byte_offsets;
 	VectorAccess<string_t> data_blobs;
-	vector<uint32_t> flat_blob_ids;
+	AllocatedData flat_blob_ids_buf;
+	idx_t *flat_blob_ids_ptr = nullptr;
+	mutable unordered_map<std::array<idx_t, 7>, NonRootsBitmap, IdxArrayHash> non_roots_cache;
+	mutable idx_t non_roots_cache_bytes = 0;
+	mutable bool has_scratch_non_roots = false;
+	mutable std::array<idx_t, 7> scratch_non_roots_key {};
+	mutable NonRootsBitmap scratch_non_roots;
 
-	UnshreddedView(const Vector &unshredded, idx_t row_count)
+	UnshreddedView(const Vector &unshredded, idx_t row_count, Allocator &allocator)
 	    : struct_const(unshredded.GetVectorType() == VectorType::CONSTANT_VECTOR),
 	      validity(unshredded.Buffer().GetValidityMask()), keys_list(StructVector::GetEntries(unshredded)[0]),
 	      keys_child_const(ListVector::GetChild(StructVector::GetEntries(unshredded)[0]).GetVectorType() ==
@@ -586,6 +807,8 @@ struct UnshreddedView {
 	      children_child_const(ListVector::GetChild(StructVector::GetEntries(unshredded)[1]).GetVectorType() ==
 	                           VectorType::CONSTANT_VECTOR),
 	      child_keys_index(StructVector::GetEntries(ListVector::GetChild(StructVector::GetEntries(unshredded)[1]))[0]),
+	      child_values_index(
+	          StructVector::GetEntries(ListVector::GetChild(StructVector::GetEntries(unshredded)[1]))[1]),
 	      values_list(StructVector::GetEntries(unshredded)[2]),
 	      values_child_const(ListVector::GetChild(StructVector::GetEntries(unshredded)[2]).GetVectorType() ==
 	                         VectorType::CONSTANT_VECTOR),
@@ -594,17 +817,28 @@ struct UnshreddedView {
 	          StructVector::GetEntries(ListVector::GetChild(StructVector::GetEntries(unshredded)[2]))[1]),
 	      data_blobs(StructVector::GetEntries(unshredded)[3]) {
 		if (!struct_const && data_blobs.vector_type == VectorType::FLAT_VECTOR) {
-			// Intern identical FLAT_VECTOR blob payloads once (O(wire_bytes) total) so nested ShreddedOverlayNode
-			// memoization stays O(1) per lookup while still distinguishing distinct row blobs.
-			flat_blob_ids.resize(row_count, 0);
-			unordered_map<string_t, uint32_t, StringTBlobHash> blob_ids;
+			D_ASSERT(row_count > 0);
+			// Intern identical FLAT_VECTOR blob payloads up to MAX_VARIANT_DEDUP_ROWS so memoization stays O(1) while
+			// bounding map growth on high-cardinality LIST(VARIANT) vectors and tracking array memory in Allocator.
+			flat_blob_ids_buf = allocator.Allocate(row_count * sizeof(idx_t));
+			flat_blob_ids_ptr = reinterpret_cast<idx_t *>(flat_blob_ids_buf.get());
+			memset(flat_blob_ids_ptr, 0, row_count * sizeof(idx_t));
+			unordered_map<string_t, idx_t, StringTBlobHash> blob_ids;
 			for (idx_t r = 0; r < row_count; r++) {
 				if (!validity.RowIsValid(r)) {
 					continue;
 				}
 				const auto blob = data_blobs.Get(r);
-				const auto inserted = blob_ids.emplace(blob, NumericCast<uint32_t>(blob_ids.size()));
-				flat_blob_ids[r] = inserted.first->second;
+				const auto it = blob_ids.find(blob);
+				if (it != blob_ids.end()) {
+					flat_blob_ids_ptr[r] = it->second;
+				} else if (blob_ids.size() < MAX_VARIANT_DEDUP_ROWS) {
+					const idx_t next_id = blob_ids.size();
+					blob_ids.emplace(blob, next_id);
+					flat_blob_ids_ptr[r] = next_id;
+				} else {
+					flat_blob_ids_ptr[r] = MAX_VARIANT_DEDUP_ROWS + r;
+				}
 			}
 		}
 	}
@@ -633,12 +867,87 @@ struct UnshreddedView {
 		const auto ke = keys_list.Get(r);
 		const auto ce = children_list.Get(r);
 		const auto ve = values_list.Get(r);
-		const idx_t blob_id = flat_blob_ids.empty() ? data_blobs.ResolvedIndex(r) : flat_blob_ids[r];
+		const idx_t blob_id = flat_blob_ids_ptr ? flat_blob_ids_ptr[r] : data_blobs.ResolvedIndex(r);
 		return {ke.offset, ke.length, ce.offset, ce.length, ve.offset + 1, ve.length, blob_id};
 	}
 
 	uint8_t ValueType(list_entry_t entry, uint32_t idx) const {
 		return value_type_ids.Get(values_child_const ? 0 : entry.offset + idx);
+	}
+
+	bool IsNonRootValue(idx_t row, uint32_t val_idx, DecodeValidationBudget &budget, Allocator &allocator) const {
+		const idx_t r = struct_const ? 0 : row;
+		const auto children_entry = children_list.Get(r);
+		if (children_entry.length == 0) {
+			return false;
+		}
+		const auto TestBit = [](const NonRootsBitmap &bm, uint32_t idx) -> bool {
+			return idx < bm.num_values && ((bm.bits.get()[idx >> 3] & static_cast<uint8_t>(1U << (idx & 7U))) != 0);
+		};
+		const auto ukey = RowStateKey(row);
+		const auto it = non_roots_cache.find(ukey);
+		if (it != non_roots_cache.end()) {
+			return TestBit(it->second, val_idx);
+		}
+		if (has_scratch_non_roots && scratch_non_roots_key == ukey) {
+			return TestBit(scratch_non_roots, val_idx);
+		}
+		const auto values_entry = values_list.Get(r);
+		// Charge budget before allocating the bitmap so crafted oversized rows fail before touching Allocator.
+		budget.ConsumeSteps(values_entry.length, "shredded variant overlay expansion exceeds limit");
+		const idx_t bitmap_bytes = (values_entry.length + 7ULL) >> 3;
+		D_ASSERT(bitmap_bytes > 0);
+		const bool can_cache = non_roots_cache.size() < MAX_NON_ROOTS_CACHE_ENTRIES &&
+		                       bitmap_bytes <= MAX_NON_ROOTS_CACHE_BYTES - non_roots_cache_bytes;
+		NonRootsBitmap local_bm;
+		NonRootsBitmap *target = nullptr;
+		if (can_cache) {
+			local_bm.bits = allocator.Allocate(bitmap_bytes);
+			local_bm.num_values = values_entry.length;
+			target = &local_bm;
+		} else {
+			has_scratch_non_roots = false;
+			if (scratch_non_roots.bits.GetSize() < bitmap_bytes) {
+				scratch_non_roots.bits = allocator.Allocate(bitmap_bytes);
+			}
+			scratch_non_roots.num_values = values_entry.length;
+			target = &scratch_non_roots;
+		}
+		memset(target->bits.get(), 0, bitmap_bytes);
+		const auto blob = data_blobs.Get(r);
+		const auto *blob_ptr = const_data_ptr_cast(blob.GetData());
+		const idx_t blob_size = blob.GetSize();
+		for (idx_t j = 0; j < values_entry.length; j++) {
+			const idx_t vidx = values_child_const ? 0 : values_entry.offset + j;
+			const auto type_id = static_cast<VariantLogicalType>(value_type_ids.Get(vidx));
+			if (type_id != VariantLogicalType::OBJECT && type_id != VariantLogicalType::ARRAY) {
+				continue;
+			}
+			idx_t offset = value_byte_offsets.Get(vidx);
+			uint32_t length = 0;
+			TryDecodeVarintU32(blob_ptr, blob_size, offset, length);
+			if (length == 0) {
+				continue;
+			}
+			uint32_t children_start = 0;
+			TryDecodeVarintU32(blob_ptr, blob_size, offset, children_start);
+			budget.ConsumeSteps(length, "shredded variant overlay expansion exceeds limit");
+			for (idx_t k = 0; k < length; k++) {
+				const idx_t cidx = children_child_const ? 0 : children_entry.offset + children_start + k;
+				const auto child_val_idx = child_values_index.Get(cidx);
+				if (child_val_idx < target->num_values) {
+					target->bits.get()[child_val_idx >> 3] |= static_cast<uint8_t>(1U << (child_val_idx & 7U));
+				}
+			}
+		}
+		if (can_cache) {
+			non_roots_cache_bytes += bitmap_bytes;
+			const auto inserted = non_roots_cache.emplace(ukey, std::move(local_bm)).first;
+			return TestBit(inserted->second, val_idx);
+		}
+		scratch_non_roots_key = ukey;
+		has_scratch_non_roots = true;
+		return TestBit(scratch_non_roots, val_idx);
 	}
 
 	// Verifies that an already-validated unshredded OBJECT overlay does not duplicate any field already present in
@@ -670,17 +979,6 @@ struct UnshreddedView {
 				throw SerializationException("shredded variant object overlay duplicates shredded field");
 			}
 		}
-	}
-};
-
-struct IdxArrayHash {
-	template <size_t N>
-	size_t operator()(const std::array<idx_t, N> &arr) const noexcept {
-		size_t h = 0;
-		for (idx_t v : arr) {
-			h ^= std::hash<idx_t> {}(v) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
-		}
-		return h;
 	}
 };
 
@@ -745,8 +1043,8 @@ void ValidateVariantStruct(const Vector &variant_struct, idx_t count, bool is_sh
 	                                                     value_type_ids.vector_type == VectorType::CONSTANT_VECTOR &&
 	                                                     value_byte_offsets.vector_type == VectorType::CONSTANT_VECTOR);
 
-	// Deduplicate identical rows for both reusable (CONSTANT/DICTIONARY) and FLAT data_blobs so repeated rows from
-	// uncompressed VariantExtract or sliced VARIANT chunks validate once while distinct overlapping slices stay capped.
+	// Deduplicate identical rows up to MAX_VARIANT_DEDUP_ROWS so repeated rows validate once while bounding
+	// unmanaged hash-set memory on high-cardinality LIST(VARIANT) vectors.
 	const bool reusable_blobs = data_blobs.vector_type != VectorType::FLAT_VECTOR;
 	unordered_set<std::array<idx_t, 7>, IdxArrayHash> seen_rows;
 	unordered_set<FlatVariantRowKey, FlatVariantRowKeyHash> seen_flat_rows;
@@ -767,15 +1065,21 @@ void ValidateVariantStruct(const Vector &variant_struct, idx_t count, bool is_sh
 			const std::array<idx_t, 7> row_key = {
 			    keys_entry.offset,   keys_entry.length,   children_entry.offset,      children_entry.length,
 			    values_entry.offset, values_entry.length, data_blobs.ResolvedIndex(r)};
-			if (!seen_rows.insert(row_key).second) {
+			if (seen_rows.find(row_key) != seen_rows.end()) {
 				continue;
+			}
+			if (seen_rows.size() < MAX_VARIANT_DEDUP_ROWS) {
+				seen_rows.insert(row_key);
 			}
 		} else {
 			const FlatVariantRowKey flat_key {{keys_entry.offset, keys_entry.length, children_entry.offset,
 			                                   children_entry.length, values_entry.offset, values_entry.length},
 			                                  blob};
-			if (!seen_flat_rows.insert(flat_key).second) {
+			if (seen_flat_rows.find(flat_key) != seen_flat_rows.end()) {
 				continue;
+			}
+			if (seen_flat_rows.size() < MAX_VARIANT_DEDUP_ROWS) {
+				seen_flat_rows.insert(flat_key);
 			}
 		}
 
@@ -950,13 +1254,7 @@ void ValidateVariantStruct(const Vector &variant_struct, idx_t count, bool is_sh
 				ValidateBignumPayload(payload, len);
 			} else if (type_id == VariantLogicalType::GEOMETRY) {
 				budget.ConsumeUtf8Bytes(len);
-				const string_t raw_wkb(reinterpret_cast<const char *>(payload), len);
-				StringHeap geom_heap(allocator);
-				string_t validated;
-				Geometry::FromBinary(raw_wkb, validated, geom_heap, /*strict=*/true);
-				if (validated != raw_wkb) {
-					throw SerializationException("VARIANT GEOMETRY must be canonical little-endian WKB");
-				}
+				ValidateGeometryPayload(payload, len, "VARIANT GEOMETRY");
 			}
 			return offset + len;
 		};
@@ -1178,6 +1476,130 @@ void ValidateVariantStruct(const Vector &variant_struct, idx_t count, bool is_sh
 	}
 }
 
+// Per-SHREDDED_VECTOR memoization budget. Because SHREDDED_VECTOR cannot nest another SHREDDED_VECTOR, at most one
+// ShreddedOverlayNode tree is live at any time; scoping the cap per vector prevents earlier columns from starving
+// subsequent columns while keeping peak cache memory identical.
+struct OverlayCacheBudget {
+	static constexpr idx_t MAX_ENTRIES = 65536ULL;
+	static constexpr idx_t MAX_VALUES = 262144ULL;
+
+	idx_t remaining_entries = MAX_ENTRIES;
+	idx_t remaining_values = MAX_VALUES;
+
+	bool TryConsume(idx_t entries, idx_t values) {
+		if (entries > remaining_entries || values > remaining_values) {
+			return false;
+		}
+		remaining_entries -= entries;
+		remaining_values -= values;
+		return true;
+	}
+};
+
+// Allocator-backed sparse-reset bitset tracking per-row untyped_value_index uniqueness without unmanaged heap growth.
+struct UsedOverlayBitset {
+	AllocatedData bits_buf;
+	AllocatedData dirty_buf;
+	idx_t active_bytes = 0;
+	idx_t dirty_cap = 0;
+	idx_t dirty_count = 0;
+	idx_t inserted_count = 0;
+	bool overflowed = false;
+
+	void Reset() {
+		if (active_bytes > 0) {
+			auto *bits = bits_buf.get();
+			if (overflowed) {
+				memset(bits, 0, active_bytes);
+			} else {
+				const auto *dirty = reinterpret_cast<const uint32_t *>(dirty_buf.get());
+				for (idx_t i = 0; i < dirty_count; i++) {
+					bits[dirty[i]] = 0;
+				}
+			}
+		}
+		active_bytes = 0;
+		dirty_count = 0;
+		inserted_count = 0;
+		overflowed = false;
+	}
+
+	bool Insert(uint32_t val_idx, idx_t num_values, Allocator &allocator) {
+		D_ASSERT(val_idx < num_values);
+		if (active_bytes == 0) {
+			const idx_t needed_bytes = (num_values + 7ULL) >> 3;
+			if (bits_buf.GetSize() < needed_bytes) {
+				bits_buf = allocator.Allocate(needed_bytes);
+				memset(bits_buf.get(), 0, needed_bytes);
+			}
+			const idx_t needed_dirty_cap = MaxValue<idx_t>(1ULL, needed_bytes / sizeof(uint32_t));
+			if (dirty_buf.GetSize() < needed_dirty_cap * sizeof(uint32_t)) {
+				dirty_buf = allocator.Allocate(needed_dirty_cap * sizeof(uint32_t));
+			}
+			active_bytes = needed_bytes;
+			dirty_cap = needed_dirty_cap;
+		}
+		const idx_t byte_idx = static_cast<idx_t>(val_idx) >> 3;
+		D_ASSERT(byte_idx < active_bytes);
+		const uint8_t mask = static_cast<uint8_t>(1U << (val_idx & 7U));
+		auto *bits = bits_buf.get();
+		const uint8_t prev = bits[byte_idx];
+		if ((prev & mask) != 0) {
+			return false;
+		}
+		if (prev == 0 && !overflowed) {
+			if (dirty_count < dirty_cap) {
+				reinterpret_cast<uint32_t *>(dirty_buf.get())[dirty_count++] = static_cast<uint32_t>(byte_idx);
+			} else {
+				overflowed = true;
+			}
+		}
+		bits[byte_idx] = static_cast<uint8_t>(prev | mask);
+		inserted_count++;
+		return true;
+	}
+
+	idx_t Count() const {
+		return inserted_count;
+	}
+};
+
+// Bounded collector for list_overlays memoization that immediately releases memory if the cache value cap is exceeded.
+struct OverlayRecorder {
+	vector<uint32_t> values;
+	bool overflowed = false;
+
+	void MarkOverflowed() {
+		if (!overflowed) {
+			overflowed = true;
+			values.clear();
+			values.shrink_to_fit();
+		}
+	}
+
+	void Record(uint32_t overlay, idx_t remaining_budget) {
+		if (overflowed) {
+			return;
+		}
+		if (values.size() >= remaining_budget) {
+			MarkOverflowed();
+			return;
+		}
+		values.push_back(overlay);
+	}
+
+	void Append(const vector<uint32_t> &other, idx_t remaining_budget) {
+		if (overflowed) {
+			return;
+		}
+		if (other.size() > remaining_budget || values.size() > remaining_budget - other.size()) {
+			MarkOverflowed();
+			return;
+		}
+		values.insert(values.end(), other.begin(), other.end());
+	}
+};
+
 // Compiled per-schema validator for shredded VARIANT untyped_value_index overlays. Validates directly against
 // UnshreddedView and memoizes repeated row-level or dictionary-encoded LIST/OBJECT overlays to prevent CPU
 // amplification while accepting legitimate dictionary-sliced shredded vectors.
@@ -1196,7 +1618,7 @@ struct ShreddedOverlayNode {
 	unique_ptr<VectorAccess<list_entry_t>> list_access;
 	unordered_set<string> shredded_field_names;
 	unordered_set<std::array<idx_t, 8>, IdxArrayHash> checked_obj_overlays;
-	unordered_set<std::array<idx_t, 9>, IdxArrayHash> seen_list_entries;
+	unordered_map<std::array<idx_t, 9>, vector<uint32_t>, IdxArrayHash> list_overlays;
 	vector<ShreddedOverlayNode> children;
 
 	static ShreddedOverlayNode Build(const Vector &node, bool is_root, bool at_row_level) {
@@ -1243,7 +1665,9 @@ struct ShreddedOverlayNode {
 		return out;
 	}
 
-	void Check(idx_t elem_idx, idx_t row, const UnshreddedView &unshredded, DecodeValidationBudget &budget) {
+	void Check(idx_t elem_idx, idx_t row, const UnshreddedView &unshredded, DecodeValidationBudget &budget,
+	           OverlayCacheBudget &cache_budget, Allocator &allocator, UsedOverlayBitset &used_overlays,
+	           OverlayRecorder *recorded_overlays = nullptr) {
 		budget.ConsumeSteps(1, "shredded variant overlay expansion exceeds limit");
 		const idx_t idx = node_const ? 0 : elem_idx;
 		if (is_struct) {
@@ -1262,6 +1686,17 @@ struct ShreddedOverlayNode {
 						if (overlay - 1 >= values_entry.length) {
 							throw SerializationException("shredded variant untyped_value_index out of range");
 						}
+						if (!used_overlays.Insert(overlay - 1, values_entry.length, allocator)) {
+							throw SerializationException(
+							    "shredded variant untyped_value_index cannot be referenced multiple times in a row");
+						}
+						if (unshredded.IsNonRootValue(row, overlay - 1, budget, allocator)) {
+							throw SerializationException(
+							    "shredded variant untyped_value_index cannot reference nested child value");
+						}
+						if (recorded_overlays) {
+							recorded_overlays->Record(overlay, cache_budget.remaining_values);
+						}
 						const auto target_type = unshredded.ValueType(values_entry, overlay - 1);
 						if (is_root && !typed_valid &&
 						    target_type == static_cast<uint8_t>(VariantLogicalType::VARIANT_NULL)) {
@@ -1272,18 +1707,20 @@ struct ShreddedOverlayNode {
 								throw SerializationException("shredded variant object overlay must reference OBJECT");
 							}
 							const auto ukey = unshredded.RowStateKey(row);
-							if (!at_row_level ||
-							    checked_obj_overlays
-							        .insert({overlay, ukey[0], ukey[1], ukey[2], ukey[3], ukey[4], ukey[5], ukey[6]})
-							        .second) {
+							const std::array<idx_t, 8> obj_key = {overlay, ukey[0], ukey[1], ukey[2],
+							                                      ukey[3], ukey[4], ukey[5], ukey[6]};
+							if (!at_row_level || checked_obj_overlays.find(obj_key) == checked_obj_overlays.end()) {
 								unshredded.CheckObjectOverlayKeys(row, overlay - 1, shredded_field_names, budget);
+								if (at_row_level && cache_budget.TryConsume(1, 0)) {
+									checked_obj_overlays.insert(obj_key);
+								}
 							}
 						}
 					}
 				}
 			}
 			for (auto &child : children) {
-				child.Check(idx, row, unshredded, budget);
+				child.Check(idx, row, unshredded, budget, cache_budget, allocator, used_overlays, recorded_overlays);
 			}
 			return;
 		}
@@ -1295,20 +1732,64 @@ struct ShreddedOverlayNode {
 			return;
 		}
 		if (list_child_const) {
-			children[0].Check(0, row, unshredded, budget);
+			const idx_t overlays_before = used_overlays.Count();
+			children[0].Check(0, row, unshredded, budget, cache_budget, allocator, used_overlays, recorded_overlays);
+			if (entry.length > 1 && used_overlays.Count() > overlays_before) {
+				throw SerializationException(
+				    "shredded variant constant list elements cannot reuse untyped_value_index");
+			}
 			return;
 		}
 		if (list_memoize) {
 			const auto ukey = unshredded.RowStateKey(row);
-			if (!seen_list_entries
-			         .insert(
-			             {entry.offset, entry.length, ukey[0], ukey[1], ukey[2], ukey[3], ukey[4], ukey[5], ukey[6]})
-			         .second) {
+			const std::array<idx_t, 9> cache_key = {entry.offset, entry.length, ukey[0], ukey[1], ukey[2],
+			                                        ukey[3],      ukey[4],      ukey[5], ukey[6]};
+			const auto it = list_overlays.find(cache_key);
+			if (it != list_overlays.end()) {
+				const auto &cached = it->second;
+				if (!cached.empty()) {
+					const idx_t num_values = unshredded.ValuesEntry(row).length;
+					budget.ConsumeSteps(cached.size(), "shredded variant overlay expansion exceeds limit");
+					for (const uint32_t ov : cached) {
+						if (!used_overlays.Insert(ov - 1, num_values, allocator)) {
+							throw SerializationException(
+							    "shredded variant untyped_value_index cannot be referenced multiple times in a row");
+						}
+						if (recorded_overlays) {
+							recorded_overlays->Record(ov, cache_budget.remaining_values);
+						}
+					}
+				}
 				return;
 			}
+			if (cache_budget.remaining_entries == 0) {
+				if (recorded_overlays) {
+					recorded_overlays->MarkOverflowed();
+				}
+				for (idx_t k = 0; k < entry.length; k++) {
+					children[0].Check(entry.offset + k, row, unshredded, budget, cache_budget, allocator, used_overlays,
+					                  nullptr);
+				}
+				return;
+			}
+			OverlayRecorder local_overlays;
+			for (idx_t k = 0; k < entry.length; k++) {
+				children[0].Check(entry.offset + k, row, unshredded, budget, cache_budget, allocator, used_overlays,
+				                  &local_overlays);
+			}
+			if (!local_overlays.overflowed && cache_budget.TryConsume(1, local_overlays.values.size())) {
+				const auto inserted = list_overlays.emplace(cache_key, std::move(local_overlays.values)).first;
+				if (recorded_overlays) {
+					recorded_overlays->Append(inserted->second, cache_budget.remaining_values);
+				}
+			} else if (recorded_overlays) {
+				recorded_overlays->MarkOverflowed();
+			}
+			return;
 		}
 		for (idx_t k = 0; k < entry.length; k++) {
-			children[0].Check(entry.offset + k, row, unshredded, budget);
+			children[0].Check(entry.offset + k, row, unshredded, budget, cache_budget, allocator, used_overlays,
+			                  recorded_overlays);
 		}
 	}
 };
@@ -1433,7 +1914,7 @@ void ValidateStructInvariants(const Vector &vector, idx_t elem_count, DecodeVali
 	}
 }
 
-void ValidateMapInvariants(const Vector &vector, idx_t elem_count) {
+void ValidateMapInvariants(const Vector &vector, idx_t elem_count, Allocator &allocator) {
 	if (vector.GetType().id() != LogicalTypeId::MAP || elem_count == 0) {
 		return;
 	}
@@ -1462,24 +1943,31 @@ void ValidateMapInvariants(const Vector &vector, idx_t elem_count) {
 	if (!child_validity.CanHaveNull() && !key_needs_scan) {
 		return;
 	}
-	// Sort and merge referenced [offset, offset + length) intervals so every referenced child entry is validated at
-	// most once (O(elem_count log elem_count + list_size)), accepting legitimately sliced MAP chunks without
-	// quadratic work.
-	std::vector<pair<idx_t, idx_t>> ranges;
-	ranges.reserve(elem_count);
+	// Sort and merge referenced [offset, offset + length) intervals using DuckDB-accounted allocator memory so every
+	// referenced child entry is validated at most once (O(n log n + list_size)) without unmanaged heap growth.
+	idx_t non_empty = 0;
 	for (idx_t i = 0; i < elem_count; i++) {
 		if (validity.RowIsValid(i) && entries[i].length > 0) {
-			ranges.emplace_back(entries[i].offset, entries[i].offset + entries[i].length);
+			non_empty++;
 		}
 	}
-	if (ranges.empty()) {
+	if (non_empty == 0) {
 		return;
 	}
-	std::sort(ranges.begin(), ranges.end());
+	using RangePair = pair<idx_t, idx_t>;
+	auto ranges_buf = allocator.Allocate(non_empty * sizeof(RangePair));
+	auto *ranges = reinterpret_cast<RangePair *>(ranges_buf.get());
+	idx_t idx = 0;
+	for (idx_t i = 0; i < elem_count; i++) {
+		if (validity.RowIsValid(i) && entries[i].length > 0) {
+			ranges[idx++] = RangePair(entries[i].offset, entries[i].offset + entries[i].length);
+		}
+	}
+	std::sort(ranges, ranges + idx);
 	idx_t checked_end = 0;
-	for (const auto &range : ranges) {
-		const idx_t start = MaxValue<idx_t>(range.first, checked_end);
-		for (idx_t child_idx = start; child_idx < range.second; child_idx++) {
+	for (idx_t r = 0; r < idx; r++) {
+		const idx_t start = MaxValue<idx_t>(ranges[r].first, checked_end);
+		for (idx_t child_idx = start; child_idx < ranges[r].second; child_idx++) {
 			if (!child_validity.RowIsValid(child_idx)) {
 				throw SerializationException("MAP entry cannot be NULL");
 			}
@@ -1487,7 +1975,7 @@ void ValidateMapInvariants(const Vector &vector, idx_t elem_count) {
 				throw SerializationException("MAP key cannot be NULL");
 			}
 		}
-		checked_end = MaxValue<idx_t>(checked_end, range.second);
+		checked_end = MaxValue<idx_t>(checked_end, ranges[r].second);
 	}
 }
 
@@ -1609,15 +2097,17 @@ void ValidatePrimitiveVector(Vector &vector, idx_t elem_count) {
 	if (logical_type.id() == LogicalTypeId::TYPE) {
 		const auto *blobs = FlatVector::GetData<string_t>(vector);
 		const auto &validity = vector.Buffer().GetValidityMask();
+		idx_t shared_nodes = MAX_WIRE_VALUE_NODES;
 		for (idx_t i = 0; i < elem_count; i++) {
 			if (!validity.RowIsValid(i)) {
 				continue;
 			}
 			BytesReadStream type_stream(const_data_ptr_cast(blobs[i].GetData()), blobs[i].GetSize());
 			BinaryDeserializer type_deserializer(type_stream);
-			type_deserializer.SetMaxNestingLevel(MAX_WIRE_NESTING_LEVEL);
+			WireLimitsGuard type_limits(type_deserializer, type_stream);
+			WireValueNodeBudgetScope node_budget(type_deserializer, &shared_nodes);
 			type_deserializer.Begin();
-			const auto embedded = CheckedWireType::Deserialize(type_deserializer).type;
+			const auto embedded = ReadCheckedWireType(type_deserializer);
 			type_deserializer.End();
 			if (type_stream.Remaining() != 0) {
 				throw SerializationException("unexpected trailing bytes in TYPE value");
@@ -1644,7 +2134,7 @@ void ValidatePrimitiveVector(Vector &vector, idx_t elem_count) {
 // and strict nesting rules so wire payloads cannot trigger InternalException or multi-GiB pre-allocation OOMs.
 void DeserializeCheckedVector(Deserializer &deserializer, Vector &vector, idx_t count, const BytesReadStream &stream,
                               DecodeValidationBudget &budget, Allocator &allocator, bool allow_non_flat = true,
-                              bool in_constant_struct = false, bool require_flat = false) {
+                              bool in_constant_struct = false, bool require_flat = false, idx_t logical_fanout = 1) {
 	Deserializer::NestingGuard nesting(deserializer);
 	const auto &logical_type = vector.GetType();
 	const auto vtype =
@@ -1655,8 +2145,9 @@ void DeserializeCheckedVector(Deserializer &deserializer, Vector &vector, idx_t 
 	if (vtype == VectorType::CONSTANT_VECTOR) {
 		Vector constant_vec(logical_type, buffer_ptr<VectorBuffer>());
 		const bool child_in_const_struct = in_constant_struct || logical_type.InternalType() == PhysicalType::STRUCT;
+		const idx_t next_fanout = SaturatingMul(logical_fanout, count);
 		DeserializeCheckedVector(deserializer, constant_vec, 1, stream, budget, allocator, /*allow_non_flat=*/false,
-		                         child_in_const_struct, /*require_flat=*/false);
+		                         child_in_const_struct, /*require_flat=*/false, next_fanout);
 		constant_vec.SetVectorType(VectorType::CONSTANT_VECTOR);
 		FlatVector::SetSize(constant_vec, count);
 		vector.Reference(constant_vec);
@@ -1696,6 +2187,10 @@ void DeserializeCheckedVector(Deserializer &deserializer, Vector &vector, idx_t 
 				}
 			}
 		}
+		if (logical_fanout > 1) {
+			budget.ConsumeListBytes(
+			    SaturatingMul(SaturatingMul(logical_fanout, count), GetTypeIdSize(logical_type.InternalType())));
+		}
 		vector.Sequence(start, increment, count);
 		return;
 	}
@@ -1714,14 +2209,29 @@ void DeserializeCheckedVector(Deserializer &deserializer, Vector &vector, idx_t 
 		if (dict_count > count) {
 			throw SerializationException("dictionary size exceeds vector size");
 		}
+		AllocatedData ref_counts_buf;
+		uint32_t *ref_counts = nullptr;
+		if (dict_count > 0) {
+			ref_counts_buf = allocator.Allocate(dict_count * sizeof(uint32_t));
+			ref_counts = reinterpret_cast<uint32_t *>(ref_counts_buf.get());
+			std::fill_n(ref_counts, dict_count, 0U);
+		}
+		idx_t max_dup = 0;
 		for (idx_t i = 0; i < count; i++) {
-			if (sel.get_index(i) >= dict_count) {
+			const auto idx = sel.get_index(i);
+			if (idx >= dict_count) {
 				throw SerializationException("dictionary selection index out of range");
 			}
+			const idx_t freq = ++ref_counts[idx];
+			if (freq > max_dup) {
+				max_dup = freq;
+			}
 		}
+		ref_counts_buf.Reset();
 		Vector dict(logical_type, buffer_ptr<VectorBuffer>());
+		const idx_t dict_fanout = dict_count > 0 ? MaxValue<idx_t>(1ULL, SaturatingMul(logical_fanout, max_dup)) : 0ULL;
 		DeserializeCheckedVector(deserializer, dict, dict_count, stream, budget, allocator, /*allow_non_flat=*/true,
-		                         /*in_constant_struct=*/false, /*require_flat=*/false);
+		                         /*in_constant_struct=*/false, /*require_flat=*/false, dict_fanout);
 		FlatVector::SetSize(dict, dict_count);
 		budget.ConsumeSliceBytes(EstimateSliceFlattenBytes(dict, count));
 		dict.Slice(sel, count);
@@ -1751,19 +2261,27 @@ void DeserializeCheckedVector(Deserializer &deserializer, Vector &vector, idx_t 
 		Vector shredded_data(shredded_type, buffer_ptr<VectorBuffer>());
 		deserializer.ReadObject(92, "shredded_data", [&](Deserializer &obj) {
 			DeserializeCheckedVector(obj, shredded_data, count, stream, budget, allocator, /*allow_non_flat=*/true,
-			                         /*in_constant_struct=*/false, /*require_flat=*/false);
+			                         /*in_constant_struct=*/false, /*require_flat=*/false, logical_fanout);
 		});
 		const auto &parts = StructVector::GetEntries(shredded_data);
-		const idx_t row_count = shredded_data.GetVectorType() == VectorType::CONSTANT_VECTOR ? 1 : count;
+		const bool shredded_const = shredded_data.GetVectorType() == VectorType::CONSTANT_VECTOR;
+		const idx_t row_count = shredded_const ? 1 : count;
+		const idx_t shredded_fanout = shredded_const ? SaturatingMul(logical_fanout, count) : logical_fanout;
+		budget.ConsumeListBytes(EstimateFlattenInPlaceBytes(parts[1], row_count));
+		budget.ConsumeListBytes(EstimateExpandedDataBytes(parts[0], row_count, shredded_fanout, allocator));
+		budget.ConsumeListBytes(EstimateExpandedDataBytes(parts[1], row_count, shredded_fanout, allocator));
 		ValidateVariantStruct(parts[0], row_count, /*is_shredded_unshredded=*/true, budget, allocator);
 		if (row_count > 0 && ShreddedTypeHasOverlay(parts[1].GetType())) {
-			const UnshreddedView unshredded_view(parts[0], row_count);
+			const UnshreddedView unshredded_view(parts[0], row_count, allocator);
 			auto checker = ShreddedOverlayNode::Build(parts[1], /*is_root=*/true, /*at_row_level=*/true);
 			const idx_t check_rows =
 			    (unshredded_view.IsSingleRow() && parts[1].GetVectorType() == VectorType::CONSTANT_VECTOR) ? 1
 			                                                                                               : row_count;
+			UsedOverlayBitset used_overlays;
+			OverlayCacheBudget cache_budget;
 			for (idx_t r = 0; r < check_rows; r++) {
-				checker.Check(r, r, unshredded_view, budget);
+				used_overlays.Reset();
+				checker.Check(r, r, unshredded_view, budget, cache_budget, allocator, used_overlays);
 			}
 		}
 		FlatVector::SetSize(shredded_data, count);
@@ -1774,11 +2292,10 @@ void DeserializeCheckedVector(Deserializer &deserializer, Vector &vector, idx_t 
 		throw SerializationException("unsupported vector type in wire chunk");
 	}
 
-	auto geometry_format = GeometryStorageType::WKB;
 	if (logical_type.id() == LogicalTypeId::GEOMETRY) {
-		geometry_format = deserializer.ReadPropertyWithExplicitDefault<GeometryStorageType>(
+		const auto geometry_format = deserializer.ReadPropertyWithExplicitDefault<GeometryStorageType>(
 		    99, "geometry_format", GeometryStorageType::SPATIAL);
-		if (geometry_format != GeometryStorageType::WKB && geometry_format != GeometryStorageType::SPATIAL) {
+		if (geometry_format != GeometryStorageType::WKB) {
 			throw SerializationException("unsupported geometry format in vector");
 		}
 	}
@@ -1812,7 +2329,7 @@ void DeserializeCheckedVector(Deserializer &deserializer, Vector &vector, idx_t 
 			Vector child(child_types[i].second, buffer_ptr<VectorBuffer>());
 			list.ReadObject([&](Deserializer &obj) {
 				DeserializeCheckedVector(obj, child, count, stream, budget, allocator, /*allow_non_flat=*/true,
-				                         in_constant_struct, require_flat);
+				                         in_constant_struct, require_flat, logical_fanout);
 			});
 			children.push_back(std::move(child));
 		});
@@ -1844,6 +2361,10 @@ void DeserializeCheckedVector(Deserializer &deserializer, Vector &vector, idx_t 
 		auto *list_entries = reinterpret_cast<list_entry_t *>(buf->GetData());
 		const auto &buf_validity = buf->GetValidityMask();
 		idx_t entry_count = 0;
+		idx_t sum_lengths = 0;
+		idx_t non_empty_entries = 0;
+		idx_t prev_end = 0;
+		bool disjoint_entries = true;
 		deserializer.ReadList(105, "entries", [&](Deserializer::List &list, idx_t i) {
 			if (i >= count) {
 				throw SerializationException("too many list entries in vector");
@@ -1858,19 +2379,39 @@ void DeserializeCheckedVector(Deserializer &deserializer, Vector &vector, idx_t 
 			} else if (list_entries[i].offset > list_size ||
 			           list_entries[i].length > list_size - list_entries[i].offset) {
 				throw SerializationException("list entry out of range of child vector");
+			} else if (list_entries[i].length > 0) {
+				sum_lengths = SaturatingAdd(sum_lengths, list_entries[i].length);
+				non_empty_entries++;
+				if (list_entries[i].offset < prev_end) {
+					disjoint_entries = false;
+				}
+				prev_end = MaxValue<idx_t>(prev_end, list_entries[i].offset + list_entries[i].length);
 			}
 		});
 		if (entry_count != count) {
 			throw SerializationException("list entry count mismatch in vector");
 		}
+		// Bound downstream DefaultAllocator expansion in ListLoopHash (hash_t per child slot) and
+		// VectorListBuffer::CopyInternal (sel_t per logical expanded element across nested lists).
+		budget.ConsumeListBytes(SaturatingMul(list_size, sizeof(hash_t)));
+		budget.ConsumeListBytes(SaturatingMul(SaturatingMul(logical_fanout, sum_lengths), sizeof(sel_t)));
+		const idx_t max_overlap =
+		    disjoint_entries ? (non_empty_entries > 0 ? 1ULL : 0ULL)
+		                     : ComputeListMaxOverlap(list_entries, buf_validity, count, non_empty_entries, allocator);
+		// Never zero child_fanout when list_size > 0: ListLoopHash unconditionally hashes all list_size child slots
+		// even when outer entries have length 0.
+		const idx_t child_fanout =
+		    list_size > 0 ? MaxValue<idx_t>(1ULL, SaturatingMul(logical_fanout, max_overlap)) : 0ULL;
 		deserializer.ReadObject(106, "child", [&](Deserializer &obj) {
 			DeserializeCheckedVector(obj, *buf->GetChildMutable(), list_size, stream, budget, allocator,
-			                         /*allow_non_flat=*/true, /*in_constant_struct=*/false, /*require_flat=*/false);
+			                         /*allow_non_flat=*/true, /*in_constant_struct=*/false, /*require_flat=*/false,
+			                         child_fanout);
 		});
+		budget.ConsumeListBytes(EstimateFlattenInPlaceBytes(buf->GetChild(), list_size));
 		buf->SetChildSize(list_size);
 		buf->SetVectorSize(count);
 		vector.SetBuffer(std::move(buf));
-		ValidateMapInvariants(vector, count);
+		ValidateMapInvariants(vector, count, allocator);
 		return;
 	}
 	if (physical == PhysicalType::ARRAY) {
@@ -1878,15 +2419,23 @@ void DeserializeCheckedVector(Deserializer &deserializer, Vector &vector, idx_t 
 		if (array_size != ArrayType::GetSize(logical_type)) {
 			throw SerializationException("array size does not match vector type");
 		}
-		if (count > NumericLimits<uint32_t>::Maximum() / array_size) {
+		if (array_size > 0 &&
+		    SaturatingMul(SaturatingMul(logical_fanout, count), array_size) > NumericLimits<uint32_t>::Maximum()) {
 			throw SerializationException("array child count exceeds maximum supported size");
 		}
 		auto child_vec = make_uniq<Vector>(ArrayType::GetChildType(logical_type), buffer_ptr<VectorBuffer>());
 		deserializer.ReadObject(104, "child", [&](Deserializer &obj) {
 			DeserializeCheckedVector(obj, *child_vec, array_size * count, stream, budget, allocator,
-			                         /*allow_non_flat=*/false, /*in_constant_struct=*/false, /*require_flat=*/true);
+			                         /*allow_non_flat=*/false, /*in_constant_struct=*/false, /*require_flat=*/true,
+			                         logical_fanout);
 		});
 		FlatVector::SetSize(*child_vec, array_size * count);
+		if (logical_fanout > 1) {
+			const idx_t expanded_children = SaturatingMul(SaturatingMul(logical_fanout, count), array_size);
+			budget.ConsumeListBytes(SaturatingMul(expanded_children, sizeof(sel_t)));
+			budget.ConsumeListBytes(
+			    EstimateExpandedDataBytes(*child_vec, array_size * count, logical_fanout, allocator));
+		}
 		auto buf = make_buffer<VectorArrayBuffer>(std::move(child_vec), array_size, capacity_t(capacity));
 		if (has_validity_mask) {
 			buf->GetValidityMask() = std::move(validity);
@@ -1902,6 +2451,9 @@ void DeserializeCheckedVector(Deserializer &deserializer, Vector &vector, idx_t 
 			throw SerializationException("vector element count exceeds remaining message bytes");
 		}
 		const idx_t column_size = elem_size * count;
+		if (logical_fanout > 1) {
+			budget.ConsumeListBytes(SaturatingMul(logical_fanout, column_size));
+		}
 		auto buf = make_buffer<StandardVectorBuffer>(allocator, capacity_t(capacity), elem_size);
 		if (has_validity_mask) {
 			buf->GetValidityMask() = std::move(validity);
@@ -1924,6 +2476,9 @@ void DeserializeCheckedVector(Deserializer &deserializer, Vector &vector, idx_t 
 		if (count > stream.Remaining()) {
 			throw SerializationException("geometry element count exceeds remaining message bytes");
 		}
+		if (logical_fanout > 1) {
+			budget.ConsumeListBytes(SaturatingMul(logical_fanout, SaturatingMul(count, sizeof(string_t))));
+		}
 		auto buf = make_buffer<VectorStringBuffer>(allocator, capacity_t(capacity));
 		if (has_validity_mask) {
 			buf->GetValidityMask() = std::move(validity);
@@ -1941,13 +2496,11 @@ void DeserializeCheckedVector(Deserializer &deserializer, Vector &vector, idx_t 
 			auto raw = list.ReadElement<string>();
 			if (!buf_validity.RowIsValid(i)) {
 				blobs[i] = string_t();
-			} else if (geometry_format == GeometryStorageType::WKB) {
-				Geometry::FromBinary(string_t(raw.data(), NumericCast<uint32_t>(raw.size())), blobs[i],
-				                     StringVector::GetStringHeap(vector), /*strict=*/true);
 			} else {
-				string converted;
-				Geometry::FromSpatialGeometry(string_t(raw.data(), NumericCast<uint32_t>(raw.size())), converted);
-				Geometry::FromBinary(string_t(converted.data(), NumericCast<uint32_t>(converted.size())), blobs[i],
+				if (logical_fanout > 1) {
+					budget.ConsumeListBytes(SaturatingMul(logical_fanout, raw.size()));
+				}
+				Geometry::FromBinary(string_t(raw.data(), NumericCast<uint32_t>(raw.size())), blobs[i],
 				                     StringVector::GetStringHeap(vector), /*strict=*/true);
 			}
 		});
@@ -1970,6 +2523,10 @@ void DeserializeCheckedVector(Deserializer &deserializer, Vector &vector, idx_t 
 		                          length_data_length);
 		const idx_t byte_len = byte_data_length.GetIndex();
 		deserializer.CheckRemainingBytes(byte_len);
+		if (logical_fanout > 1) {
+			const idx_t row_bytes = SaturatingAdd(byte_len, SaturatingMul(count, sizeof(string_t)));
+			budget.ConsumeListBytes(SaturatingMul(logical_fanout, row_bytes));
+		}
 		AllocatedData raw_bytes = byte_len > 0 ? allocator.Allocate(byte_len) : AllocatedData();
 		data_t empty_bytes = 0;
 		deserializer.ReadProperty(109, "byte_data", byte_len > 0 ? raw_bytes.get() : &empty_bytes, byte_len);
@@ -2007,6 +2564,9 @@ void DeserializeCheckedVector(Deserializer &deserializer, Vector &vector, idx_t 
 			throw SerializationException("string element count exceeds remaining message bytes");
 		}
 		budget.ConsumeSteps(count, "string list count exceeds wire budget");
+		if (logical_fanout > 1) {
+			budget.ConsumeListBytes(SaturatingMul(logical_fanout, SaturatingMul(count, sizeof(string_t))));
+		}
 		auto buf = make_buffer<VectorStringBuffer>(allocator, capacity_t(capacity));
 		if (has_validity_mask) {
 			buf->GetValidityMask() = std::move(validity);
@@ -2025,6 +2585,9 @@ void DeserializeCheckedVector(Deserializer &deserializer, Vector &vector, idx_t 
 			if (!buf_validity.RowIsValid(i)) {
 				strings[i] = string_t();
 			} else {
+				if (logical_fanout > 1) {
+					budget.ConsumeListBytes(SaturatingMul(logical_fanout, str.size()));
+				}
 				strings[i] = StringVector::AddStringOrBlob(vector, str);
 			}
 		});
@@ -2040,6 +2603,22 @@ void DeserializeCheckedVector(Deserializer &deserializer, Vector &vector, idx_t 
 vector<shared_ptr<const MemoryStream>> ChunkCodec::Encode(uint32_t exchange, const DataChunk &chunk, bool compressed,
                                                           Allocator &allocator, idx_t max_message_bytes) {
 	vector<shared_ptr<const MemoryStream>> result;
+	constexpr idx_t MAX_SINGLE_MESSAGE_MATERIALIZED = MAX_UNCOMPRESSED_CHUNK_BYTES / 2;
+	if (chunk.size() > 1) {
+		const idx_t est_materialized = EstimateChunkMaterializedBytes(chunk, allocator);
+		if (est_materialized > MAX_SINGLE_MESSAGE_MATERIALIZED) {
+			const idx_t target_bytes = MAX_UNCOMPRESSED_CHUNK_BYTES / 4;
+			const idx_t step = MaxValue<idx_t>(1ULL, chunk.size() * target_bytes / est_materialized);
+			for (idx_t begin = 0; begin < chunk.size(); begin += step) {
+				const idx_t end = MinValue<idx_t>(chunk.size(), begin + step);
+				auto slice = CopyRows(chunk, begin, end, allocator);
+				for (auto &message : Encode(exchange, *slice, compressed, allocator, max_message_bytes)) {
+					result.push_back(std::move(message));
+				}
+			}
+			return result;
+		}
+	}
 	auto stream = make_shared_ptr<MemoryStream>(allocator);
 	const auto rows = NumericCast<uint32_t>(chunk.size());
 	stream->Write(exchange);
@@ -2090,8 +2669,8 @@ idx_t ChunkCodec::DecodeRowCount(const_data_ptr_t message, idx_t size) {
 void ChunkCodec::DecodeRows(const_data_ptr_t message, idx_t size, const vector<LogicalType> &types, DataChunk &result,
                             Allocator &allocator) {
 	const auto rows = DecodeRowCount(message, size);
-	if (rows > STANDARD_VECTOR_SIZE) {
-		ThrowMalformed("too many rows");
+	if (rows == 0 || rows > STANDARD_VECTOR_SIZE) {
+		ThrowMalformed(rows == 0 ? "empty rows message" : "too many rows");
 	}
 	if (size <= HEADER_BYTES) {
 		ThrowMalformed("the message is too short");
@@ -2103,6 +2682,9 @@ void ChunkCodec::DecodeRows(const_data_ptr_t message, idx_t size, const vector<L
 	if (codec == CODEC_RAW) {
 		payload_ptr = message + CODEC_HEADER_BYTES;
 		payload_size = size - CODEC_HEADER_BYTES;
+		if (payload_size > MAX_UNCOMPRESSED_CHUNK_BYTES) {
+			ThrowMalformed("rows payload exceeds maximum size");
+		}
 	} else if (codec == CODEC_LZ4) {
 		if (size <= LZ4_HEADER_BYTES) {
 			ThrowMalformed("truncated compressed rows");
@@ -2127,8 +2709,9 @@ void ChunkCodec::DecodeRows(const_data_ptr_t message, idx_t size, const vector<L
 	}
 	BytesReadStream stream(payload_ptr, payload_size);
 	try {
+		ValidateWireTypes(types);
 		BinaryDeserializer deserializer(stream);
-		deserializer.SetMaxNestingLevel(MAX_WIRE_NESTING_LEVEL);
+		WireLimitsGuard limits(deserializer, stream);
 		deserializer.Begin();
 		result.Destroy();
 		result.Initialize(allocator, types, vector<bool>(types.size(), false), 0);
@@ -2165,8 +2748,16 @@ void ValidateWireVariantValue(const Value &value) {
 	if (value.IsNull()) {
 		return;
 	}
+	if (value.type().id() != LogicalTypeId::VARIANT) {
+		throw SerializationException("expected VARIANT wire value");
+	}
+	const auto &fields = StructValue::GetChildren(value);
+	if (fields.size() != 4 || fields[3].IsNull() || fields[3].type().id() != LogicalTypeId::BLOB) {
+		throw SerializationException("VARIANT wire value has invalid internal layout");
+	}
+	const idx_t blob_size = StringValue::Get(fields[3]).size();
 	Vector variant_vec(value, count_t(1));
-	DecodeValidationBudget budget(DecodeValidationBudget::MIN_STEPS);
+	DecodeValidationBudget budget(MaxValue<idx_t>(DecodeValidationBudget::MIN_STEPS, blob_size));
 	ValidateVariantStruct(variant_vec, /*count=*/1, /*is_shredded_unshredded=*/false, budget,
 	                      Allocator::DefaultAllocator());
 }

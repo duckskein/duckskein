@@ -30,6 +30,7 @@ public:
 	}
 
 	RowBatch batch;
+	idx_t pending_chunk_offset = 0;
 };
 
 class CoordinatorStageSink : public PhysicalOperator {
@@ -73,15 +74,39 @@ public:
 			return SinkResultType::FINISHED;
 		}
 		auto &output = state.output;
-		if (!output.CanSend(input.interrupt_state)) {
-			return SinkResultType::BLOCKED;
+		auto &lstate = input.local_state.Cast<CoordinatorStageLocalState>();
+		while (lstate.pending_chunk_offset < chunk.size()) {
+			if (output.IsClosed()) {
+				lstate.pending_chunk_offset = 0;
+				return SinkResultType::FINISHED;
+			}
+			const idx_t step = RowBatch::ChooseCreditStepRows(chunk, lstate.pending_chunk_offset, RowBatch::MAX_BYTES);
+			auto permit = output.TryAcquireSendPermit(RowBatch::MAX_BYTES, input.interrupt_state);
+			if (!permit) {
+				return SinkResultType::BLOCKED;
+			}
+			idx_t consumed = 0;
+			if (lstate.pending_chunk_offset == 0 && step == chunk.size()) {
+				consumed = lstate.batch.Append(
+				    chunk, *FlatVector::IncrementalSelectionVector(), chunk.size(),
+				    [&](unique_ptr<DataChunk> &rows) { output.SendToAll(rows); },
+				    /*stop_after_flush=*/true);
+			} else {
+				DataChunk slice;
+				slice.InitializeEmpty(chunk.GetTypes());
+				SelectionVector sel(step);
+				for (idx_t i = 0; i < step; i++) {
+					sel.set_index(i, lstate.pending_chunk_offset + i);
+				}
+				slice.Slice(chunk, sel, step);
+				consumed = lstate.batch.Append(
+				    slice, *FlatVector::IncrementalSelectionVector(), step,
+				    [&](unique_ptr<DataChunk> &rows) { output.SendToAll(rows); },
+				    /*stop_after_flush=*/true);
+			}
+			lstate.pending_chunk_offset += consumed;
 		}
-		if (output.IsClosed()) {
-			return SinkResultType::FINISHED;
-		}
-		input.local_state.Cast<CoordinatorStageLocalState>().batch.Append(
-		    chunk, *FlatVector::IncrementalSelectionVector(), chunk.size(),
-		    [&](unique_ptr<DataChunk> &rows) { output.SendToAll(rows); });
+		lstate.pending_chunk_offset = 0;
 		return SinkResultType::NEED_MORE_INPUT;
 	}
 	SinkCombineResultType Combine(ExecutionContext &, OperatorSinkCombineInput &input) const override {
@@ -97,8 +122,14 @@ public:
 		if (output.IsClosed()) {
 			return SinkCombineResultType::FINISHED;
 		}
-		input.local_state.Cast<CoordinatorStageLocalState>().batch.Flush(
-		    [&](unique_ptr<DataChunk> &rows) { output.SendToAll(rows); });
+		auto &lstate = input.local_state.Cast<CoordinatorStageLocalState>();
+		if (lstate.batch.HasPending()) {
+			auto permit = output.TryAcquireSendPermit(RowBatch::MAX_BYTES, input.interrupt_state);
+			if (!permit) {
+				return SinkCombineResultType::BLOCKED;
+			}
+			lstate.batch.Flush([&](unique_ptr<DataChunk> &rows) { output.SendToAll(rows); });
+		}
 		return SinkCombineResultType::FINISHED;
 	}
 	SinkFinalizeType Finalize(Pipeline &, Event &, ClientContext &, OperatorSinkFinalizeInput &input) const override {

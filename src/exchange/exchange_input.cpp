@@ -2,6 +2,7 @@
 
 #include "duckdb/storage/buffer_manager.hpp"
 #include "duckdb/storage/storage_info.hpp"
+#include "duckskein/common/error.hpp"
 #include "duckskein/common/metrics.hpp"
 #include "duckskein/exchange/chunk_codec.hpp"
 #include "duckskein/exchange/exchange.hpp"
@@ -98,6 +99,7 @@ void ExchangeInput::CloseProducers(idx_t first, std::unique_lock<std::mutex> &gu
 
 void ExchangeInput::ReturnCredit(idx_t producer, idx_t bytes, std::unique_lock<std::mutex> &guard) {
 	auto &state = producers[producer];
+	state.inflight_bytes -= MinValue(bytes, state.inflight_bytes);
 	state.consumed_bytes += bytes;
 	// A producer only waits once it has a full window under way, so it can be told about the credit in two steps.
 	if (state.finished || state.consumed_bytes < window_bytes / 2) {
@@ -107,6 +109,40 @@ void ExchangeInput::ReturnCredit(idx_t producer, idx_t bytes, std::unique_lock<s
 	state.consumed_bytes = 0;
 	guard.unlock();
 	state.producer.grant_credit(credit);
+}
+
+void ExchangeInput::ChargeInflightOrFail(idx_t producer, const ExchangeRows &rows,
+                                         std::unique_lock<std::mutex> &guard) {
+	if (!rows.message.get() || rows.bytes == 0) {
+		return;
+	}
+	auto &state = producers[producer];
+	// Allow a single frame whenever the producer still has room under its advertised window (inflight_bytes <
+	// window_bytes), so an indivisible wide row sent while credit is open never trips a false positive. Once at or
+	// above window_bytes, allow at most 2x window_bytes + 4 MiB total in-flight slack for concurrent producer threads
+	// pacing at the window edge.
+	constexpr idx_t CONCURRENT_SLACK_BYTES = 4ULL * 1024 * 1024;
+	const idx_t double_window =
+	    window_bytes > NumericLimits<idx_t>::Maximum() / 2 ? NumericLimits<idx_t>::Maximum() : window_bytes * 2;
+	const idx_t max_inflight = double_window > NumericLimits<idx_t>::Maximum() - CONCURRENT_SLACK_BYTES
+	                               ? NumericLimits<idx_t>::Maximum()
+	                               : double_window + CONCURRENT_SLACK_BYTES;
+	const bool exceeds = state.inflight_bytes >= window_bytes &&
+	                     (rows.bytes > max_inflight || state.inflight_bytes > max_inflight - rows.bytes);
+	if (exceeds) {
+		const auto msg = StringUtil::Format("remote producer %llu exceeded exchange credit window (%llu + %llu > %llu)",
+		                                    producer, state.inflight_bytes, rows.bytes, max_inflight);
+		ErrorData err;
+		try {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "CREDIT_EXCEEDED", msg);
+		} catch (const std::exception &ex) {
+			err = ErrorData(ex);
+		}
+		guard.unlock();
+		Fail(err);
+		err.Throw();
+	}
+	state.inflight_bytes += rows.bytes;
 }
 
 //===--------------------------------------------------------------------===//
@@ -127,6 +163,7 @@ void UnorderedExchangeInput::Push(idx_t producer, ExchangeRows rows) {
 	if (producers[producer].finished || error.HasError()) {
 		return;
 	}
+	ChargeInflightOrFail(producer, rows, guard);
 	RecordReceived(rows);
 	queues[producer].push_back(std::move(rows));
 	if (blocked_readers.empty()) {
@@ -147,6 +184,7 @@ vector<InterruptState> UnorderedExchangeInput::TakeBlockedReaders(idx_t) {
 
 void UnorderedExchangeInput::DropRows(idx_t producer) {
 	queues[producer].clear();
+	producers[producer].inflight_bytes = 0;
 }
 
 // Returns a producer with rows.
@@ -475,6 +513,7 @@ void OrderedExchangeInput::Push(idx_t producer, ExchangeRows rows) {
 	if (producers[producer].finished || error.HasError()) {
 		return;
 	}
+	ChargeInflightOrFail(producer, rows, guard);
 	RecordReceived(rows);
 	auto &queue = queues[producer];
 
@@ -536,6 +575,7 @@ void OrderedExchangeInput::DropRows(idx_t producer) {
 	queue.spilled.reset();
 	queue.spill_append = ColumnDataAppendState {};
 	queue.uncredited_bytes = 0;
+	producers[producer].inflight_bytes = 0;
 }
 
 bool OrderedExchangeInput::IsTaken(idx_t producer) const {

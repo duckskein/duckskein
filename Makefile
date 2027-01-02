@@ -9,6 +9,10 @@ GEN ?= ninja
 EXTENSION_STATIC_BUILD ?= 0
 # On Linux, executables keep their symbols to themselves by default. The shell has to share those of DuckDB.
 EXT_FLAGS += -DEXPORT_DYNAMIC_SYMBOLS=1
+# Pin the Compute Build's reported library version to the upstream base tag (v2.0.1) so official signed upstream
+# extensions install and load cleanly against our ABI-compatible Core. DuckSkein still verifies source_id strictly.
+UPSTREAM_DUCKDB_VERSION := $(shell awk 'NR==1 {print $$2}' ${PROJ_DIR}patches/core/UPSTREAM_BASE)
+EXT_FLAGS += -DDUCKDB_EXPLICIT_VERSION=${UPSTREAM_DUCKDB_VERSION}
 # The other SQL files are parts of test/native.
 TESTS_BASE_DIRECTORY ?= test/sql/
 # A test that fails now and then is a failure. By default, the test runner repeats it in CI.

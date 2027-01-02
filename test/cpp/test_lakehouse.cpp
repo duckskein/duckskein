@@ -2184,7 +2184,7 @@ TEST_CASE("Malformed and mutated SnapshotScan plans and StartQueryMessage secret
 			REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored_bad), SerializationException);
 		};
 		test_bad_bind([](FrozenSnapshotScan &b) { b.entries[0].file.path.clear(); });
-		test_bad_bind([](FrozenSnapshotScan &b) { b.entries[0].file.row_groups = RowGroupRange {5, 2}; });
+		test_bad_bind([](FrozenSnapshotScan &b) { b.entries[0].file.SetRowGroups(RowGroupRange {5, 2}); });
 		test_bad_bind([](FrozenSnapshotScan &b) { b.entries[0].deleted_rows = {5, 5}; });
 		test_bad_bind([](FrozenSnapshotScan &b) { b.entries[0].deleted_rows = {9, 3}; });
 		test_bad_bind([](FrozenSnapshotScan &b) { b.types.pop_back(); });
@@ -2800,6 +2800,8 @@ TEST_CASE("Secret forwarding scoping, scheme filtering, pre-allowlist validation
 		};
 		SecretManager::Get(*db.instance).RegisterSecretType(trap_type);
 		Connection con(db);
+		// Disable extension autoload so locally installed v2.0.1 httpfs does not auto-load s3 secret type.
+		Run(con, "SET autoload_known_extensions = false");
 
 		con.context->RunFunctionInTransaction([&]() {
 			// 0. Empty secret type must be rejected BEFORE SecretManager::DeserializeSecret (no D_ASSERT/SIGABRT).
@@ -3686,9 +3688,26 @@ TEST_CASE("InstallQuerySecrets pre-validates redact_keys and nested secret_map V
 	};
 
 	con.context->RunFunctionInTransaction([&]() {
-		// redact_keys = LIST(TYPE) holding Value::TYPE(empty_struct_map) -> OOB [1] in MapType::ValueType.
+		// redact_keys = LIST(TYPE) holding raw serialized empty_struct_map -> rejected as MALFORMED_SECRET.
 		const auto blob_redact_malformed_type = make_blob_with_raw_redact([&](Serializer &ser) {
-			ser.WriteProperty(202, "redact_keys", Value::LIST(LogicalType::TYPE(), {Value::TYPE(empty_struct_map)}));
+			ser.WriteObject(202, "redact_keys", [&](Serializer &rk) {
+				rk.WriteProperty(100, "type", LogicalType::LIST(LogicalType::TYPE()));
+				rk.WriteProperty(101, "is_null", false);
+				rk.WriteObject(102, "value", [&](Serializer &obj) {
+					obj.WriteList(100, "children", 1, [&](Serializer::List &elems, idx_t) {
+						elems.WriteObject([&](Serializer &elem) {
+							elem.WriteProperty(101, "is_null", false);
+							MemoryStream type_ms;
+							BinarySerializer type_ser(type_ms);
+							type_ser.Begin();
+							type_ser.WriteProperty(100, "type", empty_struct_map);
+							type_ser.End();
+							const string raw_type(const_char_ptr_cast(type_ms.GetData()), type_ms.GetPosition());
+							elem.WriteProperty(102, "value", raw_type);
+						});
+					});
+				});
+			});
 		});
 		REQUIRE_THROWS_WITH(InstallQuerySecrets(*con.context, with_tls, {blob_redact_malformed_type}),
 		                    Catch::Matchers::Contains("MALFORMED_SECRET"));
@@ -4870,7 +4889,9 @@ TEST_CASE("SnapshotScan codec validates default_expression, column_ids, types, n
 				                                            MultiFileColumnDefinition("b", LogicalType::VARCHAR)};
 				auto part_list = make_shared_ptr<SimpleMultiFileList>(vector<OpenFileInfo> {ok_nested.entries[0].file});
 				const auto saved_returned_types = scan.returned_types;
+				const auto saved_types = scan.types;
 				scan.returned_types = ok_nested.types;
+				scan.types = ok_nested.types;
 				scan.bind_data = MakeSnapshotBindData(ok_nested, part_list);
 				const auto encoded = EncodePlan(*con.context, scan);
 				PhysicalPlan restored(Allocator::Get(*con.context));
@@ -4887,6 +4908,7 @@ TEST_CASE("SnapshotScan codec validates default_expression, column_ids, types, n
 				REQUIRE_THROWS_AS(DecodePlan(*con.context, EncodePlan(*con.context, scan), restored),
 				                  SerializationException);
 				scan.returned_types = saved_returned_types;
+				scan.types = saved_types;
 			}
 			// Invalid column_ids (named ColumnIndex without primary index, unknown virtual column) and OOB
 			// projection_ids fail ValidateDecodedSnapshotScan, and DynamicFilterPushdown rejects OOB/mismatched
@@ -4974,7 +4996,7 @@ TEST_CASE("SnapshotScan codec validates default_expression, column_ids, types, n
 			for (idx_t w = 0; w < 3; w++) {
 				auto part_files = split[w]->GetAllFiles();
 				REQUIRE(part_files.size() == 1);
-				REQUIRE(part_files[0].row_groups.has_value());
+				REQUIRE(part_files[0].GetRowGroups().has_value());
 				auto bd = MakeSnapshotBindData(frozen, split[w]);
 				// Encode and decode to verify only this Worker's row-group deletes travel over the wire.
 				scan.function = frozen.function;
@@ -4985,7 +5007,7 @@ TEST_CASE("SnapshotScan codec validates default_expression, column_ids, types, n
 				auto &rscan = DecodePlan(*con.context, encoded, restored).Cast<PhysicalTableScan>();
 				// Execute each slice directly and check exact surviving rows.
 				auto &rbd = rscan.bind_data->Cast<MultiFileBindData>();
-				const auto rg = *part_files[0].row_groups;
+				const auto rg = *part_files[0].GetRowGroups();
 				REQUIRE(rg.end < frozen.entries[0].row_group_offsets.size());
 				const idx_t rg_start_row = frozen.entries[0].row_group_offsets[rg.start];
 				const idx_t rg_end_row = frozen.entries[0].row_group_offsets[rg.end];
@@ -5120,8 +5142,8 @@ TEST_CASE("Lakehouse snapshot scans work with unordered Rendezvous disjoint row-
 			const auto &gcols = rbd.reader_bind.schema.empty() ? rbd.columns : rbd.reader_bind.schema;
 
 			for (idx_t s = 0; s < part_files.size(); s++) {
-				REQUIRE(part_files[s].row_groups.has_value());
-				const auto rg = *part_files[s].row_groups;
+				REQUIRE(part_files[s].GetRowGroups().has_value());
+				const auto rg = *part_files[s].GetRowGroups();
 				REQUIRE(rg.start < rg.end);
 				REQUIRE(rg.end < frozen.entries[0].row_group_offsets.size());
 				const idx_t start_row = frozen.entries[0].row_group_offsets[rg.start];
@@ -5161,7 +5183,7 @@ TEST_CASE("Lakehouse snapshot scans work with unordered Rendezvous disjoint row-
 			vector<OpenFileInfo> bad_files;
 			for (const auto &r : ranges) {
 				OpenFileInfo fi = frozen.entries[0].file;
-				fi.row_groups = r;
+				fi.SetRowGroups(r);
 				bad_files.push_back(std::move(fi));
 			}
 			auto bad_list = make_shared_ptr<SimpleMultiFileList>(std::move(bad_files));
@@ -5916,6 +5938,7 @@ TEST_CASE("SnapshotScan wire types, column indexes, filters, defaults, paths, an
 				set_col0_type(ok, good_type);
 				auto part_list = make_shared_ptr<SimpleMultiFileList>(vector<OpenFileInfo> {ok.entries[0].file});
 				scan.returned_types = ok.types;
+				scan.types = ok.types;
 				scan.bind_data = MakeSnapshotBindData(ok, part_list);
 				const auto encoded = EncodePlan(*con.context, scan);
 				PhysicalPlan restored(Allocator::Get(*con.context));
@@ -6048,11 +6071,12 @@ TEST_CASE("SnapshotScan wire types, column indexes, filters, defaults, paths, an
 				ser.WriteProperty<ColumnIndexType>(3, "index_type", ColumnIndexType::PUSHDOWN_EXTRACT);
 				ser.WriteProperty<LogicalType>(4, "type", LogicalType::VARIANT());
 			}));
-			// Crafted ColumnIndexType::INVALID.
-			expect_col_idx_throws(make_raw_column_index([&](Serializer &ser) {
-				ser.WriteProperty<idx_t>(1, "index", 0);
-				ser.WriteProperty<ColumnIndexType>(3, "index_type", ColumnIndexType::INVALID);
-			}));
+			// Crafted ColumnIndexType::INVALID is rejected immediately by Core ColumnIndex::Deserialize.
+			REQUIRE_THROWS_AS(make_raw_column_index([&](Serializer &ser) {
+				                  ser.WriteProperty<idx_t>(1, "index", 0);
+				                  ser.WriteProperty<ColumnIndexType>(3, "index_type", ColumnIndexType::INVALID);
+			                  }),
+			                  SerializationException);
 			// Crafted ColumnIndex with invalid LogicalType in HasType().
 			{
 				ColumnIndex bad_type(0);
@@ -6339,6 +6363,24 @@ TEST_CASE("SnapshotScan wire types, column indexes, filters, defaults, paths, an
 			FrozenSnapshotScan frozen;
 			string obstacle;
 			REQUIRE(TryFreezeSnapshotScan(*con.context, scan, frozen, obstacle));
+			// Coordinator TryFreezeSnapshotScan also validates file_options.schema and file_options.bound_schema
+			// default_expressions (symmetric with Worker DeserializeSnapshotScan).
+			{
+				auto &mf = scan.bind_data->Cast<MultiFileBindData>();
+				MultiFileColumnDefinition bad_opt_col("extra_opt", LogicalType::VARCHAR);
+				bad_opt_col.default_expression = make_trim_session_expr("TimeZone");
+				mf.file_options.schema.push_back(std::move(bad_opt_col));
+				FrozenSnapshotScan rejected;
+				string opt_obstacle;
+				REQUIRE_FALSE(TryFreezeSnapshotScan(*con.context, scan, rejected, opt_obstacle));
+				mf.file_options.schema.clear();
+				MultiFileColumnDefinition bad_bound_col("extra_bound", LogicalType::VARCHAR);
+				bad_bound_col.default_expression = make_trim_session_expr("TimeZone");
+				mf.file_options.bound_schema.push_back(std::move(bad_bound_col));
+				opt_obstacle.clear();
+				REQUIRE_FALSE(TryFreezeSnapshotScan(*con.context, scan, rejected, opt_obstacle));
+				mf.file_options.bound_schema.clear();
+			}
 			scan.function = frozen.function;
 
 			auto expect_default_rejected = [&](unique_ptr<ParsedExpression> expr) {
@@ -6378,14 +6420,19 @@ TEST_CASE("SnapshotScan wire types, column indexes, filters, defaults, paths, an
 				expect_default_rejected(std::move(deep));
 			}
 
-			// Valid constant default expressions still pass DecodePlan.
+			// Raw arbitrary scalar functions (e.g. trim) are rejected on the wire; Coordinator pre-folds built-in
+			// foldable defaults into ConstantExpression::FromValue while wire DecodePlan accepts pure value
+			// constructors (e.g. list_value/struct_pack/CAST) and safe 0-arg volatile defaults.
 			{
 				vector<unique_ptr<ParsedExpression>> trim_args;
 				trim_args.push_back(ConstantExpression::FromValue(Value(" ok ")));
 				trim_args.push_back(ConstantExpression::FromValue(Value(" ")));
+				expect_default_rejected(make_uniq<FunctionExpression>("trim", std::move(trim_args)));
+			}
+			{
 				FrozenSnapshotScan ok = frozen;
 				ok.reader_bind.schema[1].default_expression =
-				    make_uniq<FunctionExpression>("trim", std::move(trim_args));
+				    make_uniq<CastExpression>(LogicalType::VARCHAR, ConstantExpression::FromValue(Value("ok")));
 				auto part_list = make_shared_ptr<SimpleMultiFileList>(vector<OpenFileInfo> {ok.entries[0].file});
 				scan.bind_data = MakeSnapshotBindData(ok, part_list);
 				const auto encoded = EncodePlan(*con.context, scan);
@@ -6393,6 +6440,21 @@ TEST_CASE("SnapshotScan wire types, column indexes, filters, defaults, paths, an
 				REQUIRE_NOTHROW(DecodePlan(*con.context, encoded, restored));
 			}
 		});
+		// End-to-end: built-in foldable scalar function trim(' ok ', ' ') distributes cleanly via Coordinator
+		// pre-folding.
+		{
+			auto trim_spec = make_shared_ptr<LakehouseTableSpec>();
+			trim_spec->files = {OpenFileInfo(pq0), OpenFileInfo(pq1)};
+			trim_spec->mapping = MultiFileColumnMappingMode::BY_NAME;
+			MultiFileColumnDefinition trim_val("val", LogicalType::VARCHAR);
+			vector<unique_ptr<ParsedExpression>> trim_args;
+			trim_args.push_back(ConstantExpression::FromValue(Value(" ok ")));
+			trim_args.push_back(ConstantExpression::FromValue(Value(" ")));
+			trim_val.default_expression = make_uniq<FunctionExpression>("trim", std::move(trim_args));
+			trim_spec->schema = {MultiFileColumnDefinition("id", LogicalType::BIGINT), std::move(trim_val)};
+			RegisterLakehouseTable(cluster.Instance(0), "lake_def_trim_ok", trim_spec);
+			REQUIRE(Rows(*cluster.RunDistributed("SELECT min(val) FROM lake_def_trim_ok()")) == vector<string> {"ok"});
+		}
 	}
 
 	SECTION("IsPathWithinDirectory is exception-safe and blocks remote dot and empty-segment bypasses") {
@@ -7759,10 +7821,6 @@ TEST_CASE("SnapshotScan column-index schema checks, constant values, default cat
 				scan.column_ids = {ColumnIndex(0)};
 				scan.table_filters.reset();
 
-				const auto encoded = EncodePlan(*con.context, scan);
-				PhysicalPlan restored(Allocator::Get(*con.context));
-				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
-
 				if (also_check_validate_and_pushdown) {
 					REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(*con.context, scan), SerializationException);
 					scan.table_filters = make_uniq<TableFilterSet>();
@@ -7774,24 +7832,37 @@ TEST_CASE("SnapshotScan column-index schema checks, constant values, default cat
 					                                   scan.column_ids, *scan.table_filters);
 					REQUIRE_THROWS_AS(mfbd.multi_file_reader->DynamicFilterPushdown(*mfbd.file_list, pinfo),
 					                  SerializationException);
+					scan.table_filters.reset();
 				}
+
+				REQUIRE_THROWS_AS(
+				    [&]() {
+					    const auto encoded = EncodePlan(*con.context, scan);
+					    PhysicalPlan restored(Allocator::Get(*con.context));
+					    DecodePlan(*con.context, encoded, restored);
+				    }(),
+				    SerializationException);
 			};
 
+			// Malformed UNION/MAP/ENUM/ANY TYPE payloads must all be rejected at DecodePlan,
+			// ValidateDecodedSnapshotScan, and DynamicFilterPushdown.
 			expect_const_rejected(Value::TYPE(malformed_union), /*also_check_validate_and_pushdown=*/true);
-			expect_const_rejected(Value::TYPE(malformed_map), false);
-			expect_const_rejected(Value::TYPE(bare_enum), false);
-			expect_const_rejected(Value::STRUCT({{"t", Value::TYPE(malformed_union)}}), false);
-			expect_const_rejected(Value::LIST(LogicalType::TYPE(), {Value::TYPE(malformed_union)}), false);
+			expect_const_rejected(Value::TYPE(malformed_map), /*also_check_validate_and_pushdown=*/true);
+			expect_const_rejected(Value::TYPE(bare_enum), /*also_check_validate_and_pushdown=*/true);
+			expect_const_rejected(Value::TYPE(LogicalType::ANY), /*also_check_validate_and_pushdown=*/true);
+			expect_const_rejected(Value::STRUCT({{"t", Value::TYPE(LogicalType::ANY)}}), false);
+			expect_const_rejected(Value::LIST(LogicalType::TYPE(), {Value::TYPE(LogicalType::ANY)}), false);
 			expect_const_rejected(
-			    Value::MAP(LogicalType::VARCHAR, LogicalType::TYPE(), {Value("k")}, {Value::TYPE(malformed_union)}),
+			    Value::MAP(LogicalType::VARCHAR, LogicalType::TYPE(), {Value("k")}, {Value::TYPE(LogicalType::ANY)}),
 			    false);
-			expect_const_rejected(Value::ARRAY(LogicalType::TYPE(), {Value::TYPE(malformed_union)}), false);
+			expect_const_rejected(Value::ARRAY(LogicalType::TYPE(), {Value::TYPE(LogicalType::ANY)}), false);
 			expect_const_rejected(Value::UNION({{"a", LogicalType::INTEGER}, {"t", LogicalType::TYPE()}}, 1,
-			                                   Value::TYPE(malformed_union)),
+			                                   Value::TYPE(LogicalType::ANY)),
 			                      false);
 
 			// Valid TYPE values (concrete, NULL, and nested in STRUCT) remain accepted.
 			const auto saved_returned_types = scan.returned_types;
+			const auto saved_types = scan.types;
 			for (const auto &good_val : vector<Value> {
 			         Value::TYPE(LogicalType::INTEGER),
 			         Value(LogicalType::TYPE()),
@@ -7804,6 +7875,7 @@ TEST_CASE("SnapshotScan column-index schema checks, constant values, default cat
 				ok.entries[0].constant_columns = {{0, good_val}};
 				auto part_list = make_shared_ptr<SimpleMultiFileList>(vector<OpenFileInfo> {ok.entries[0].file});
 				scan.returned_types = ok.types;
+				scan.types = ok.types;
 				scan.bind_data = MakeSnapshotBindData(ok, part_list);
 				scan.column_ids = {ColumnIndex(0)};
 				scan.table_filters.reset();
@@ -7812,6 +7884,7 @@ TEST_CASE("SnapshotScan column-index schema checks, constant values, default cat
 				REQUIRE_NOTHROW(DecodePlan(*con.context, encoded, restored));
 			}
 			scan.returned_types = saved_returned_types;
+			scan.types = saved_types;
 
 			// Invalid ProjectionIndex in scan.table_filters must throw SerializationException cleanly (checking
 			// IsValid() before GetIndex()) in both ValidateDecodedSnapshotScan and DynamicFilterPushdown.
@@ -8052,29 +8125,24 @@ TEST_CASE("SnapshotScan default overloads, nested FULL_READ casts, schema evolut
 				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
 			};
 
-			// Manually serialized non-NULL TUPLE(INTEGER, INTEGER) with empty children or wrong child type.
+			// Manually serialized non-NULL TUPLE(INTEGER, INTEGER) with empty children or wrong child type is rejected
+			// immediately by Core Value::Deserialize AND by DecodePlan when spliced onto the wire.
 			const auto tuple_t = LogicalType::TUPLE({LogicalType::INTEGER, LogicalType::INTEGER});
-			expect_const_rejected(make_raw_value(tuple_t, {}));
+			REQUIRE_THROWS_AS(make_raw_value(tuple_t, {}), SerializationException);
+			REQUIRE_THROWS_AS(make_raw_value(tuple_t, {Value("bad"), Value::INTEGER(2)}), SerializationException);
 			{
-				const auto bad_tuple_type = make_raw_value(tuple_t, {Value("bad"), Value::INTEGER(2)});
-				FrozenSnapshotScan bad = frozen;
-				bad.types = {tuple_t};
-				bad.columns = {MultiFileColumnDefinition("s", tuple_t)};
-				bad.reader_bind.schema = bad.columns;
-				bad.entries[0].constant_columns = {{0, bad_tuple_type}};
-				auto part_list = make_shared_ptr<SimpleMultiFileList>(vector<OpenFileInfo> {bad.entries[0].file});
-				scan.bind_data = MakeSnapshotBindData(bad, part_list);
-				scan.column_ids = {ColumnIndex(0)};
-				scan.table_filters.reset();
-				REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(*con.context, scan), SerializationException);
-
-				// Also splice the bad TUPLE value onto the wire and verify DecodePlan rejects it.
+				auto part_list = make_shared_ptr<SimpleMultiFileList>(vector<OpenFileInfo> {frozen.entries[0].file});
+				// Splice the bad TUPLE value onto the wire and verify DecodePlan rejects it.
 				const auto valid_tuple = Value::TUPLE({Value::INTEGER(1), Value::INTEGER(2)});
 				FrozenSnapshotScan good = frozen;
 				good.types = {tuple_t};
 				good.columns = {MultiFileColumnDefinition("s", tuple_t)};
 				good.reader_bind.schema = good.columns;
 				good.entries[0].constant_columns = {{0, valid_tuple}};
+				scan.returned_types = good.types;
+				scan.types = good.types;
+				scan.column_ids = {ColumnIndex(0)};
+				scan.table_filters.reset();
 				scan.bind_data = MakeSnapshotBindData(good, part_list);
 				string encoded = EncodePlan(*con.context, scan);
 
@@ -8125,16 +8193,18 @@ TEST_CASE("SnapshotScan default overloads, nested FULL_READ casts, schema evolut
 				}
 			}
 
-			// Malformed VARIANT: wrong child count, null internal field, and corrupted internal metadata/payloads.
-			expect_const_rejected(make_raw_value(LogicalType::VARIANT(), {}));
-			expect_const_rejected(
+			// Malformed VARIANT: wrong child count and null internal fields are rejected immediately by Core
+			// Value::Deserialize.
+			REQUIRE_THROWS_AS(make_raw_value(LogicalType::VARIANT(), {}), SerializationException);
+			REQUIRE_THROWS_AS(
 			    make_raw_value(LogicalType::VARIANT(),
 			                   {Value(LogicalType::LIST(LogicalType::VARCHAR)),
 			                    Value(LogicalType::LIST(LogicalType::STRUCT(
 			                        {{"keys_index", LogicalType::UINTEGER}, {"values_index", LogicalType::UINTEGER}}))),
 			                    Value(LogicalType::LIST(LogicalType::STRUCT(
 			                        {{"type_id", LogicalType::UTINYINT}, {"byte_offset", LogicalType::UINTEGER}}))),
-			                    Value(LogicalType::BLOB)}));
+			                    Value(LogicalType::BLOB)}),
+			    SerializationException);
 
 			const auto children_elem_t =
 			    LogicalType::STRUCT({{"keys_index", LogicalType::UINTEGER}, {"values_index", LogicalType::UINTEGER}});
@@ -8201,6 +8271,7 @@ TEST_CASE("SnapshotScan default overloads, nested FULL_READ casts, schema evolut
 			// TINYINT, SMALLINT, BIGINT, HUGEINT, DOUBLE, and nested TUPLE/UNION/ARRAY/LIST/MAP decode cleanly.
 			{
 				const auto saved_returned_types = scan.returned_types;
+				const auto saved_types = scan.types;
 				for (const auto &good_val : vector<Value> {
 				         valid_variant,
 				         Value::TUPLE({Value::INTEGER(1), Value::INTEGER(2)}),
@@ -8216,6 +8287,7 @@ TEST_CASE("SnapshotScan default overloads, nested FULL_READ casts, schema evolut
 					ok.entries[0].constant_columns = {{0, good_val}};
 					auto part_list = make_shared_ptr<SimpleMultiFileList>(vector<OpenFileInfo> {ok.entries[0].file});
 					scan.returned_types = ok.types;
+					scan.types = ok.types;
 					scan.bind_data = MakeSnapshotBindData(ok, part_list);
 					scan.column_ids = {ColumnIndex(0)};
 					scan.table_filters.reset();
@@ -8224,6 +8296,7 @@ TEST_CASE("SnapshotScan default overloads, nested FULL_READ casts, schema evolut
 					REQUIRE_NOTHROW(DecodePlan(*con.context, encoded, restored));
 				}
 				scan.returned_types = saved_returned_types;
+				scan.types = saved_types;
 			}
 
 			// Table filter containing CAST(BoundConstantExpression(Value::TYPE(ENUM)) AS VARCHAR) = #0.
@@ -8241,9 +8314,13 @@ TEST_CASE("SnapshotScan default overloads, nested FULL_READ casts, schema evolut
 				                                             std::move(ref_expr));
 				scan.table_filters->PushFilter(ProjectionIndex(0), make_uniq<ExpressionFilter>(std::move(cmp)));
 
-				const auto encoded = EncodePlan(*con.context, scan);
-				PhysicalPlan restored(Allocator::Get(*con.context));
-				REQUIRE_THROWS_AS(DecodePlan(*con.context, encoded, restored), SerializationException);
+				REQUIRE_THROWS_AS(
+				    [&]() {
+					    const auto encoded = EncodePlan(*con.context, scan);
+					    PhysicalPlan restored(Allocator::Get(*con.context));
+					    DecodePlan(*con.context, encoded, restored);
+				    }(),
+				    SerializationException);
 				scan.table_filters.reset();
 			}
 
@@ -8292,7 +8369,8 @@ TEST_CASE("SnapshotScan default overloads, nested FULL_READ casts, schema evolut
 		});
 	}
 
-	SECTION("Coordinator-only plain function pointer in default_expression reports EXECUTION_PROFILE_MISMATCH") {
+	SECTION(
+	    "Coordinator-only plain function pointer in default_expression fails closed on Coordinator and falls back") {
 		TestCluster cluster;
 		TestDirectory dir;
 		auto &con = cluster.Coordinator();
@@ -8322,9 +8400,29 @@ TEST_CASE("SnapshotScan default overloads, nested FULL_READ casts, schema evolut
 		spec->schema = {MultiFileColumnDefinition("id", LogicalType::BIGINT), std::move(col_val)};
 		RegisterLakehouseTable(cluster.Instance(0), "lake_coord_plain_udf", spec);
 
-		const auto err = cluster.FailDistributed("SELECT min(val) FROM lake_coord_plain_udf()");
-		REQUIRE_THAT(err, Catch::Matchers::Contains("EXECUTION_PROFILE_MISMATCH"));
-		REQUIRE_THAT(err, Catch::Matchers::Contains("MISSING_ON_WORKER"));
+		// Deterministic foldable plain UDF is pre-folded on the Coordinator into ConstantExpression::FromValue(42) and
+		// distributes cleanly; volatile non-wire-allowlisted UDF fails closed on Coordinator and falls back locally.
+		REQUIRE(Rows(*cluster.RunDistributed("SELECT min(val) FROM lake_coord_plain_udf()")) == vector<string> {"42"});
+
+		ScalarFunction volatile_udf("coord_volatile_udf", {LogicalType::INTEGER}, LogicalType::INTEGER,
+		                            PlainCoordUdf::Exec);
+		volatile_udf.SetVolatile();
+		CreateScalarFunctionInfo vinfo(std::move(volatile_udf));
+		con.context->RegisterFunction(vinfo);
+		auto vexprs = Parser(*con.context).ParseExpressionList("coord_volatile_udf(1)");
+		REQUIRE(vexprs.size() == 1);
+		MultiFileColumnDefinition vcol("val", LogicalType::INTEGER);
+		vcol.default_expression = std::move(vexprs[0]);
+		auto vspec = make_shared_ptr<LakehouseTableSpec>();
+		vspec->files = {OpenFileInfo(pq0), OpenFileInfo(pq1)};
+		vspec->mapping = MultiFileColumnMappingMode::BY_NAME;
+		vspec->schema = {MultiFileColumnDefinition("id", LogicalType::BIGINT), std::move(vcol)};
+		RegisterLakehouseTable(cluster.Instance(0), "lake_coord_volatile_udf", vspec);
+
+		const auto err = cluster.FailDistributed("SELECT min(val) FROM lake_coord_volatile_udf()");
+		REQUIRE_THAT(err, Catch::Matchers::Contains("UNSUPPORTED_STATEMENT"));
+		Run(con, "SET duckskein_execution = 'on'");
+		REQUIRE(GetText(con, "SELECT min(val) FROM lake_coord_volatile_udf()") == "42");
 	}
 
 	SECTION("WorkerQuery preserves COPY files once EXCHANGE_END is written even when later frames stay unsent") {
@@ -8686,8 +8784,7 @@ TEST_CASE("SnapshotScan VARIANT/MAP/lambda filter validation, bind-expression UD
 		Run(con, "SET duckskein_execution = 'off'");
 		con.context->RunFunctionInTransaction([&]() {
 			const auto make_bad_bool_expr = [&]() {
-				const LogicalType bare_enum(LogicalTypeId::ENUM);
-				auto bad_const = make_uniq<BoundConstantExpression>(Value::TYPE(bare_enum));
+				auto bad_const = make_uniq<BoundConstantExpression>(Value::TYPE(LogicalType::ANY));
 				auto cast_expr =
 				    BoundCastExpression::AddCastToType(*con.context, std::move(bad_const), LogicalType::VARCHAR);
 				auto str_const = make_uniq<BoundConstantExpression>(Value("x"));
@@ -8884,6 +8981,7 @@ TEST_CASE("SnapshotScan VARIANT/MAP/lambda filter validation, bind-expression UD
 				ok.entries[0].constant_columns = {{0, good_val}};
 				auto part_list = make_shared_ptr<SimpleMultiFileList>(vector<OpenFileInfo> {ok.entries[0].file});
 				scan.returned_types = ok.types;
+				scan.types = ok.types;
 				scan.bind_data = MakeSnapshotBindData(ok, part_list);
 				scan.column_ids = {ColumnIndex(0)};
 				scan.table_filters.reset();
@@ -9107,7 +9205,11 @@ TEST_CASE("SnapshotScan rejects catalog-altering and mixed bind_expression UDFs,
 			REQUIRE_THAT(cluster.FailDistributed("SELECT min(val) FROM lake_altering_bind_expr()"),
 			             Catch::Matchers::Contains("UNSUPPORTED_STATEMENT"));
 			Run(con, "SET duckskein_execution = 'on'");
+			// Local fallback runs MultiFileReader default binding across scan threads; pin to 1 thread so the test's
+			// synthetic ExtensionLoader::RegisterFunction callback does not race SystemCatalog across parallel readers.
+			Run(con, "SET threads = 1");
 			REQUIRE(GetText(con, "SELECT min(val) FROM lake_altering_bind_expr()") == "99");
+			Run(con, "RESET threads");
 		}
 
 		// 2. Mixed ScalarFunctionSet containing both a plain VARCHAR overload and a local bind_expression + extra_info
@@ -10147,52 +10249,40 @@ TEST_CASE("SnapshotScan validates invoke lambda captures without dereferencing n
 	const string invoke_sql = "SELECT l FROM lake_invoke_cap() WHERE invoke(lambda x: len(x) > 1, l)";
 	Run(con, "SET duckskein_execution = 'off'");
 	con.context->RunFunctionInTransaction([&]() {
-		// (a) Wire invoke filter with LambdaInvokeData::lambda_expr->captures = { nullptr }.
+		// (a) Wire invoke filter with LambdaInvokeData::lambda_expr->captures = { nullptr } is rejected at strict
+		//     LambdaInvokeData deserialization.
 		{
 			unique_ptr<PhysicalPlan> phys;
 			BoundFunctionExpression *fn = nullptr;
-			auto &scan = build_invoke_scan(invoke_sql, phys, fn);
+			build_invoke_scan(invoke_sql, phys, fn);
 			auto bad_lambda = fn->GetChildren()[0]->Copy();
 			bad_lambda->Cast<BoundLambdaExpression>().CapturesMutable().push_back(nullptr);
-			install_lambda_invoke_data(*fn, bad_lambda);
-			REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(*con.context, scan), SerializationException);
-			const auto encoded = EncodePlan(*con.context, scan);
-			PhysicalPlan restored(Allocator::Get(*con.context));
-			REQUIRE_THROWS_WITH(DecodePlan(*con.context, encoded, restored),
-			                    Catch::Matchers::Contains("snapshot scan lambda capture cannot be null"));
+			REQUIRE_THROWS_AS(install_lambda_invoke_data(*fn, bad_lambda), SerializationException);
 		}
-		// (b) Wire invoke filter with LambdaInvokeData::lambda_expr->captures = { IS_NULL(nullptr) }.
+		// (b) Wire invoke filter with LambdaInvokeData::lambda_expr->captures = { IS_NULL(nullptr) } is rejected at
+		//     strict LambdaInvokeData deserialization.
 		{
 			unique_ptr<PhysicalPlan> phys;
 			BoundFunctionExpression *fn = nullptr;
-			auto &scan = build_invoke_scan(invoke_sql, phys, fn);
+			build_invoke_scan(invoke_sql, phys, fn);
 			auto bad_lambda = fn->GetChildren()[0]->Copy();
 			auto bad_op = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_IS_NULL, LogicalType::BOOLEAN);
 			bad_op->GetChildrenMutable().push_back(nullptr);
 			bad_lambda->Cast<BoundLambdaExpression>().CapturesMutable().push_back(std::move(bad_op));
-			install_lambda_invoke_data(*fn, bad_lambda);
-			REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(*con.context, scan), SerializationException);
-			const auto encoded = EncodePlan(*con.context, scan);
-			PhysicalPlan restored(Allocator::Get(*con.context));
-			REQUIRE_THROWS_WITH(DecodePlan(*con.context, encoded, restored),
-			                    Catch::Matchers::Contains("snapshot scan filter contains a null child expression"));
+			REQUIRE_THROWS_AS(install_lambda_invoke_data(*fn, bad_lambda), SerializationException);
 		}
-		// (c) Wire invoke filter with LambdaInvokeData::lambda_expr->captures = { CASE(..., else=nullptr) }.
+		// (c) Wire invoke filter with LambdaInvokeData::lambda_expr->captures = { CASE(..., else=nullptr) } is rejected
+		//     at strict LambdaInvokeData deserialization.
 		{
 			unique_ptr<PhysicalPlan> phys;
 			BoundFunctionExpression *fn = nullptr;
-			auto &scan = build_invoke_scan(invoke_sql, phys, fn);
+			build_invoke_scan(invoke_sql, phys, fn);
 			auto bad_lambda = fn->GetChildren()[0]->Copy();
 			auto bad_case =
 			    make_uniq<BoundCaseExpression>(make_uniq<BoundConstantExpression>(Value::BOOLEAN(true)),
 			                                   make_uniq<BoundConstantExpression>(Value::BOOLEAN(true)), nullptr);
 			bad_lambda->Cast<BoundLambdaExpression>().CapturesMutable().push_back(std::move(bad_case));
-			install_lambda_invoke_data(*fn, bad_lambda);
-			REQUIRE_THROWS_AS(ValidateDecodedSnapshotScan(*con.context, scan), SerializationException);
-			const auto encoded = EncodePlan(*con.context, scan);
-			PhysicalPlan restored(Allocator::Get(*con.context));
-			REQUIRE_THROWS_WITH(DecodePlan(*con.context, encoded, restored),
-			                    Catch::Matchers::Contains("snapshot scan"));
+			REQUIRE_THROWS_AS(install_lambda_invoke_data(*fn, bad_lambda), SerializationException);
 		}
 	});
 }
@@ -14086,12 +14176,15 @@ TEST_CASE("DecodePlan validates canonical virtual columns, unfiltered scans, joi
 				    ColumnIndex(0, {ColumnIndex(0), ColumnIndex(1)}),
 				    ColumnIndex(1, {ColumnIndex("a"), ColumnIndex("b")}),
 				};
+				const auto saved_dup_types = scan.types;
+				scan.types = {scan.returned_types[0], scan.returned_types[1]};
 				REQUIRE_NOTHROW(ValidateDecodedSnapshotScan(*con.context, scan));
 				{
 					const auto encoded = EncodePlan(*con.context, scan);
 					PhysicalPlan restored(Allocator::Get(*con.context));
 					REQUIRE_NOTHROW(DecodePlan(*con.context, encoded, restored));
 				}
+				scan.types = saved_dup_types;
 				scan.column_ids = {
 				    ColumnIndex(2, {ColumnIndex(0)}),
 				    ColumnIndex(3, {ColumnIndex(0), ColumnIndex(1)}),

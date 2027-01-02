@@ -365,26 +365,34 @@ bool RangeRouter::Step(const InterruptState &interrupt_state, const std::functio
 		output.Send(consumer, batch);
 	};
 
-	while (!scan_done && !output.IsClosed()) {
+	while ((has_pending_chunk || !scan_done) && !output.IsClosed()) {
 		if (is_cancelled && is_cancelled()) {
 			throw InterruptException();
 		}
 		if (!output.CanSend(interrupt_state)) {
 			return false;
 		}
-		if (!collection.Scan(scan_state, scan_chunk)) {
-			scan_done = true;
-			break;
+		if (!has_pending_chunk) {
+			if (!collection.Scan(scan_state, scan_chunk)) {
+				scan_done = true;
+				break;
+			}
+			if (scan_chunk.size() == 0) {
+				continue;
+			}
+			sort_keys.ResetFromCache(sort_keys_cache);
+			BuildSortKeys(scan_chunk, keys, modifiers, key_chunk, sort_keys);
+			pending_row_offset = 0;
+			has_pending_chunk = true;
 		}
-		if (scan_chunk.size() == 0) {
-			continue;
-		}
-		sort_keys.ResetFromCache(sort_keys_cache);
-		BuildSortKeys(scan_chunk, keys, modifiers, key_chunk, sort_keys);
+		// Pace wide chunks in <= RowBatch::MAX_BYTES slices so a single Step() never blasts multiple uncredited
+		// frames past the consumer's credit window.
+		const idx_t step = RowBatch::ChooseCreditStepRows(scan_chunk, pending_row_offset, RowBatch::MAX_BYTES);
+		const idx_t end = pending_row_offset + step;
 		const auto blob_values = sort_keys.Values<string_t>();
 
 		std::fill(counts.begin(), counts.end(), 0);
-		for (idx_t row = 0; row < scan_chunk.size(); row++) {
+		for (idx_t row = pending_row_offset; row < end; row++) {
 			const idx_t consumer = SelectRangeConsumer(blob_values[row].GetValue(), splitters, consumer_count,
 			                                           preserve_peers, tie_breaker);
 			selections[consumer].set_index(counts[consumer]++, row);
@@ -397,6 +405,10 @@ bool RangeRouter::Step(const InterruptState &interrupt_state, const std::functio
 				batches[c].Append(scan_chunk, selections[c], counts[c],
 				                  [&](unique_ptr<DataChunk> &batch) { send_batch(c, batch); });
 			}
+		}
+		pending_row_offset = end;
+		if (pending_row_offset >= scan_chunk.size()) {
+			has_pending_chunk = false;
 		}
 	}
 

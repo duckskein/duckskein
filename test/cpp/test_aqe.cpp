@@ -327,23 +327,26 @@ TEST_CASE("AQE wire descriptors, messages, JoinKeyFilter::MayMatchValue, and met
 			REQUIRE(!bounds_only->MayMatchValue(Value::BIGINT(25)));
 		}
 
-		// Non-binary ordered/hashed types (TIME_TZ, BIT, non-binary collated VARCHAR) conservatively return true.
+		// Non-binary ordered/hashed types (TIME_TZ, BIT, non-binary collated VARCHAR) are rejected at the API and wire
+		// boundaries rather than emitting semantically mismatched range predicates or raw-byte Bloom hashes.
 		{
-			JoinKeyFilter timetz_f(allocator, LogicalType::TIME_TZ, 16);
-			timetz_f.AddBounds(Value::TIMETZ(dtime_tz_t(1000)), Value::TIMETZ(dtime_tz_t(2000)));
-			REQUIRE(timetz_f.MayMatchValue(Value::TIMETZ(dtime_tz_t(9999))));
-
-			JoinKeyFilter bit_f(allocator, LogicalType::BIT, 16);
-			bit_f.AddBounds(Value::BIT("01"), Value::BIT("10"));
-			REQUIRE(bit_f.MayMatchValue(Value::BIT("11")));
-
+			REQUIRE_THROWS_AS(JoinKeyFilter(allocator, LogicalType::TIME_TZ, 16), InvalidInputException);
+			REQUIRE_THROWS_AS(JoinKeyFilter(allocator, LogicalType::BIT, 16), InvalidInputException);
 			const auto nocase_type = LogicalType::VARCHAR_COLLATION("NOCASE");
-			JoinKeyFilter nocase_f(allocator, nocase_type, 16);
-			nocase_f.AddBounds(Value("a").WithType(nocase_type), Value("b").WithType(nocase_type));
-			REQUIRE(nocase_f.MayMatchValue(Value("Z").WithType(nocase_type)));
+			REQUIRE_THROWS_AS(JoinKeyFilter(allocator, nocase_type, 16), InvalidInputException);
+			// Binary-order collations remain supported.
+			const auto posix_type = LogicalType::VARCHAR_COLLATION("POSIX");
+			JoinKeyFilter posix_f(allocator, posix_type, 16);
+			posix_f.AddBounds(Value("a").WithType(posix_type), Value("m").WithType(posix_type));
+			Vector keys(posix_type);
+			keys.SetValue(0, Value("b").WithType(posix_type));
+			Vector hashes(LogicalType::HASH);
+			posix_f.AddToBloomFilter(keys, hashes, 1);
+			REQUIRE(posix_f.MayMatchValue(Value("b").WithType(posix_type)));
+			REQUIRE(!posix_f.MayMatchValue(Value("z").WithType(posix_type)));
 		}
 
-		// Deserialize rejects nested types, INTERVAL, inverted bounds, and mismatched collations.
+		// Deserialize rejects nested types, INTERVAL, inverted bounds, and non-binary-order types/collations.
 		const auto expect_bad_filter = [&](const LogicalType &kt, const Value &lo, const Value &hi) {
 			MemoryStream ms;
 			BinarySerializer s(ms);
@@ -366,7 +369,12 @@ TEST_CASE("AQE wire descriptors, messages, JoinKeyFilter::MayMatchValue, and met
 		expect_bad_filter(LogicalType(LogicalTypeId::INTERVAL), Value(LogicalType::INTERVAL),
 		                  Value(LogicalType::INTERVAL));
 		expect_bad_filter(LogicalType(LogicalTypeId::BIGINT), Value::BIGINT(50), Value::BIGINT(10));
+		expect_bad_filter(LogicalType::TIME_TZ, Value::TIMETZ(dtime_tz_t(1000)), Value::TIMETZ(dtime_tz_t(2000)));
+		expect_bad_filter(LogicalType::BIT, Value::BIT("01"), Value::BIT("10"));
 		expect_bad_filter(LogicalType::VARCHAR_COLLATION("NOCASE"), Value("a"), Value("b"));
+		expect_bad_filter(LogicalType::VARCHAR_COLLATION("NOCASE"),
+		                  Value("a").WithType(LogicalType::VARCHAR_COLLATION("NOCASE")),
+		                  Value("b").WithType(LogicalType::VARCHAR_COLLATION("NOCASE")));
 	}
 
 	SECTION("MetricsRegistry exposes all AQE and DPP counters in alphabetical order") {

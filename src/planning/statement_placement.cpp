@@ -518,10 +518,11 @@ bool ShouldSpoolExchange(const Exchange &exchange, idx_t estimated_bytes, Exchan
 }
 
 void RegisterStatementPlacement(ExtensionLoader &loader) {
+	auto &db = loader.GetDatabaseInstance();
+	JoinOrderSearch::Register(db, SearchJoinOrder);
 	OptimizerExtension extension;
-	extension.join_order_search = SearchJoinOrder;
 	extension.optimize_function = PlaceStatement;
-	OptimizerExtension::Register(DBConfig::GetConfig(loader.GetDatabaseInstance()), std::move(extension));
+	OptimizerExtension::Register(DBConfig::GetConfig(db), std::move(extension));
 }
 
 } // namespace duckskein

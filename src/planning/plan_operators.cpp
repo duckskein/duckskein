@@ -364,7 +364,7 @@ string FindWorkerObstacle(ClientContext &context, const Expression &expression) 
 		bound_parameter_map_t parameters;
 		StrictFunctionSerialization restored_functions;
 		BinaryDeserializer deserializer(stream);
-		deserializer.SetMaxNestingLevel(MAX_NESTING_LEVEL);
+		Deserializer::LimitsGuard limits(deserializer, MAX_NESTING_LEVEL);
 		deserializer.Set<ClientContext &>(context);
 		deserializer.Set<bound_parameter_map_t &>(parameters);
 		deserializer.GetSerializationData().SetCustom(restored_functions);

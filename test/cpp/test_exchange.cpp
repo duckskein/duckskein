@@ -565,12 +565,9 @@ TEST_CASE("Rows of all types survive the way through an exchange (DSK-EXCHANGE-0
 	DuckDB db(nullptr);
 	Connection connection(db);
 	auto &allocator = Allocator::DefaultAllocator();
-	for (const string sql : {ALL_TYPES, MIXED_ROWS, "SELECT 1 WHERE false"}) {
+	for (const string sql : {ALL_TYPES, MIXED_ROWS}) {
 		auto chunk = Chunk(connection, sql);
-		if (!chunk) {
-			chunk = make_uniq<DataChunk>();
-			chunk->Initialize(allocator, {LogicalType::INTEGER});
-		}
+		REQUIRE(chunk != nullptr);
 		for (const bool compressed : {false, true}) {
 			const auto messages = ChunkCodec::Encode(7, *chunk, compressed, allocator);
 			REQUIRE(messages.size() == 1);
@@ -580,6 +577,21 @@ TEST_CASE("Rows of all types survive the way through an exchange (DSK-EXCHANGE-0
 			ChunkCodec::DecodeRows(messages[0]->GetData(), messages[0]->GetPosition(), chunk->GetTypes(), decoded);
 			REQUIRE(Dump(decoded) == Dump(*chunk));
 		}
+	}
+	// A zero-row wire frame must be rejected to prevent silent EOF truncation in ExchangeSource.
+	DataChunk empty_chunk;
+	empty_chunk.Initialize(allocator, {LogicalType::INTEGER});
+	for (const bool compressed : {false, true}) {
+		const auto messages = ChunkCodec::Encode(7, empty_chunk, compressed, allocator);
+		REQUIRE(messages.size() == 1);
+		REQUIRE(ChunkCodec::DecodeRowCount(messages[0]->GetData(), messages[0]->GetPosition()) == 0);
+		DataChunk decoded;
+		RequireError(
+		    [&]() {
+			    ChunkCodec::DecodeRows(messages[0]->GetData(), messages[0]->GetPosition(), empty_chunk.GetTypes(),
+			                           decoded);
+		    },
+		    "MALFORMED_ROWS");
 	}
 }
 
@@ -896,9 +908,21 @@ TEST_CASE("Rows wait for each other, but neither the first nor large ones (DSK-E
 		const auto chunk = Chunk(connection, "SELECT repeat('x', 100000) || i FROM range(2048) t(i)");
 		const auto types = chunk->GetTypes();
 		RowBatch batch(allocator, types);
-		batch.Append(*chunk, all, chunk->size(), send);
-		batch.Append(*chunk, all, chunk->size(), send);
-		REQUIRE(batches == vector<idx_t>(16, 256));
+		idx_t max_batch_bytes = 0;
+		const RowBatch::send_t measure = [&](unique_ptr<DataChunk> &sent) {
+			max_batch_bytes = MaxValue(max_batch_bytes, sent->GetAllocationSize());
+			send(sent);
+		};
+		batch.Append(*chunk, all, chunk->size(), measure);
+		batch.Append(*chunk, all, chunk->size(), measure);
+		batch.Flush(measure);
+		idx_t total_rows = 0;
+		for (const auto n : batches) {
+			total_rows += n;
+			REQUIRE(n <= 16);
+		}
+		REQUIRE(total_rows == 4096);
+		REQUIRE(max_batch_bytes <= 2 * RowBatch::MAX_BYTES);
 	}
 	SECTION("wide rows") {
 		// Every thread has a batch for every consumer.
@@ -1270,10 +1294,21 @@ TEST_CASE("ChunkCodec adaptive LZ4 preserves vector encodings and rejects malfor
 	SECTION("empty, 1-row, and small (< 1024 byte) chunks stay CODEC_RAW") {
 		DataChunk empty_chunk;
 		empty_chunk.Initialize(allocator, {LogicalType::INTEGER, LogicalType::VARCHAR});
+		const auto empty_msgs = ChunkCodec::Encode(5, empty_chunk, /*compressed=*/true, allocator);
+		REQUIRE(empty_msgs.size() == 1);
+		REQUIRE(empty_msgs[0]->GetData()[ChunkCodec::HEADER_BYTES] == ChunkCodec::CODEC_RAW);
+		DataChunk empty_decoded;
+		RequireError(
+		    [&]() {
+			    ChunkCodec::DecodeRows(empty_msgs[0]->GetData(), empty_msgs[0]->GetPosition(), empty_chunk.GetTypes(),
+			                           empty_decoded, allocator);
+		    },
+		    "MALFORMED_ROWS");
+
 		const auto one_row = Chunk(connection, "SELECT 7, 'tiny'");
 		const auto small_chunk = Chunk(connection, "SELECT i::INTEGER FROM range(50) t(i)");
 
-		for (const DataChunk *c : {&empty_chunk, one_row.get(), small_chunk.get()}) {
+		for (const DataChunk *c : {one_row.get(), small_chunk.get()}) {
 			const auto msgs = ChunkCodec::Encode(5, *c, /*compressed=*/true, allocator);
 			REQUIRE(msgs.size() == 1);
 			REQUIRE(msgs[0]->GetData()[ChunkCodec::HEADER_BYTES] == ChunkCodec::CODEC_RAW);

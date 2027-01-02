@@ -61,10 +61,10 @@ index 8d2ab96a029..371d6f50bdb 100644
  	// only layouts whose states can reference the arena benefit from spilling
  	bool arena_backed = false;
 diff --git a/src/function/scalar/system/aggregate_export.cpp b/src/function/scalar/system/aggregate_export.cpp
-index cfb6bec31fb..e4f01cbe2a4 100644
+index 7ccc6416769..c8a664d8ce2 100644
 --- a/src/function/scalar/system/aggregate_export.cpp
 +++ b/src/function/scalar/system/aggregate_export.cpp
-@@ -923,6 +923,23 @@ void ExportAggregateFunction::GetSortedStateOrders(const LogicalType &state_type
+@@ -960,6 +960,23 @@ void ExportAggregateFunction::GetSortedStateOrders(const LogicalType &state_type
  	ParseOrderBys(order_entry->second, StructType::GetChildTypes(buffer_struct).size(), orders);
  }
  

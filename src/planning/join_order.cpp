@@ -137,12 +137,12 @@ JoinType GetJoinType(const DPJoinNode &node) {
 
 // DuckDB keeps the cheapest join tree for each set of relations. A more expensive one can be better for the joins above
 // it, if it leaves the rows where they need them. So this keeps the cheapest one for every placement of the result.
-class ClusterPlanEnumerator : public PlanEnumerator {
+class ClusterPlanEnumerator : public JoinOrderEnumerator {
 public:
 	ClusterPlanEnumerator(QueryGraphManager &query_graph_manager, CostModel &cost_model,
 	                      const QueryGraphEdges &query_graph, const StatementInfo &statement_p,
 	                      const DistributedCostModel &dist_cost_model_p)
-	    : PlanEnumerator(query_graph_manager, cost_model, query_graph), statement(statement_p),
+	    : JoinOrderEnumerator(query_graph_manager, cost_model, query_graph), statement(statement_p),
 	      dist_cost(dist_cost_model_p) {
 		CollectColumns();
 		for (const auto &equality_class : query_graph_manager.GetPredicateModel().GetEqualityClasses()) {
@@ -386,7 +386,7 @@ public:
 	}
 
 	bool SolveJoinOrder() override {
-		if (!PlanEnumerator::SolveJoinOrder()) {
+		if (!JoinOrderEnumerator::SolveJoinOrder()) {
 			return false;
 		}
 		unordered_set<RelationIndex> relations;
@@ -884,8 +884,8 @@ public:
 		ReadStatement(plan);
 	}
 
-	unique_ptr<PlanEnumerator> CreateEnumerator(QueryGraphManager &query_graph_manager, CostModel &cost_model,
-	                                            const QueryGraphEdges &query_graph) override {
+	unique_ptr<JoinOrderEnumerator> CreateEnumerator(QueryGraphManager &query_graph_manager, CostModel &cost_model,
+	                                                 const QueryGraphEdges &query_graph) override {
 		return make_uniq<ClusterPlanEnumerator>(query_graph_manager, cost_model, query_graph, statement, dist_cost);
 	}
 

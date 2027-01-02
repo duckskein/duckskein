@@ -338,6 +338,10 @@ void QueryExchanges::HandleMessage(idx_t sender, MessageType type, AllocatedData
 	case MessageType::EXCHANGE_ROWS: {
 		ExchangeRows rows;
 		rows.count = ChunkCodec::DecodeRowCount(payload.get(), payload.GetSize());
+		if (rows.count == 0 || rows.count > STANDARD_VECTOR_SIZE) {
+			ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "MALFORMED_ROWS",
+			                    "EXCHANGE_ROWS frame has an invalid row count");
+		}
 		rows.bytes = payload.GetSize();
 		rows.message = std::move(payload);
 		state.input->Push(producer.GetIndex(), std::move(rows));

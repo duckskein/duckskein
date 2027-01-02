@@ -1,6 +1,7 @@
 #pragma once
 
 #include "duckdb/common/exception.hpp"
+#include "duckdb/common/serializer/deserializer.hpp"
 #include "duckdb/common/serializer/read_stream.hpp"
 
 namespace duckdb {
@@ -32,13 +33,24 @@ public:
 	idx_t Remaining() const {
 		return size;
 	}
-	optional_idx RemainingBytes() const override {
-		return size;
-	}
 
 private:
 	const_data_ptr_t data;
 	idx_t size;
+};
+
+// Attaches nesting-depth, remaining-bytes, and Value-node limits for a BytesReadStream onto a Deserializer.
+class WireLimitsGuard {
+public:
+	WireLimitsGuard(Deserializer &deserializer, const BytesReadStream &stream,
+	                idx_t max_nesting = MAX_WIRE_NESTING_LEVEL, idx_t max_value_nodes = 1048576)
+	    : guard(deserializer, max_nesting, [&stream]() { return optional_idx(stream.Remaining()); }, max_value_nodes) {
+	}
+	WireLimitsGuard(const WireLimitsGuard &) = delete;
+	WireLimitsGuard &operator=(const WireLimitsGuard &) = delete;
+
+private:
+	Deserializer::LimitsGuard guard;
 };
 
 } // namespace duckskein

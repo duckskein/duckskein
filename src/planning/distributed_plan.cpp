@@ -4,6 +4,7 @@
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/multi_file/multi_file_reader.hpp"
 #include "duckdb/common/multi_file/multi_file_states.hpp"
+#include "duckdb/common/multi_file/table_function_multi_file.hpp"
 #include "duckdb/common/serializer/deserializer.hpp"
 #include "duckdb/common/serializer/memory_stream.hpp"
 #include "duckdb/common/serializer/serializer.hpp"
@@ -312,16 +313,22 @@ void ValidateJoinFilterPushdown(const PhysicalComparisonJoin &join,
 
 void ValidateExpressionDynamicFilters(const Expression &expr,
                                       unordered_map<const DynamicFilterData *, LogicalType> &shared_types,
-                                      idx_t &visited_nodes, idx_t depth, bool in_select_context,
-                                      bool require_single_col_ref, const RefChecker &check_ref) {
+                                      idx_t &visited_nodes, idx_t &total_expr_chunk_bytes, idx_t depth,
+                                      bool in_select_context, bool require_single_col_ref,
+                                      const RefChecker &check_ref) {
 	if (depth > MAX_DYNAMIC_FILTER_DEPTH || ++visited_nodes > MAX_DYNAMIC_FILTER_NODES) {
 		throw SerializationException("decoded expression exceeds maximum nesting depth or size");
+	}
+	const auto expr_class = expr.GetExpressionClass();
+	if (expr_class != ExpressionClass::BOUND_REF && expr_class != ExpressionClass::BOUND_CONSTANT &&
+	    expr_class != ExpressionClass::BOUND_PARAMETER && expr_class != ExpressionClass::BOUND_LAMBDA) {
+		ValidateWireTypeWithBudget(expr.GetReturnType(), depth, total_expr_chunk_bytes);
 	}
 	auto visit_child = [&](const unique_ptr<Expression> &child, bool child_select_context, bool child_single_col_ref,
 	                       const RefChecker &child_check_ref) {
 		if (child) {
-			ValidateExpressionDynamicFilters(*child, shared_types, visited_nodes, depth + 1, child_select_context,
-			                                 child_single_col_ref, child_check_ref);
+			ValidateExpressionDynamicFilters(*child, shared_types, visited_nodes, total_expr_chunk_bytes, depth + 1,
+			                                 child_select_context, child_single_col_ref, child_check_ref);
 		}
 	};
 	auto visit_value = [&](const unique_ptr<Expression> &child) {
@@ -387,8 +394,9 @@ void ValidateExpressionDynamicFilters(const Expression &expr,
 						throw SerializationException("decoded optional filter reference index or type mismatch");
 					}
 				};
-				ValidateExpressionDynamicFilters(*optional_child, shared_types, visited_nodes, depth + 1,
-				                                 in_select_context, require_single_col_ref, optional_check_ref);
+				ValidateExpressionDynamicFilters(*optional_child, shared_types, visited_nodes, total_expr_chunk_bytes,
+				                                 depth + 1, in_select_context, require_single_col_ref,
+				                                 optional_check_ref);
 			}
 			return;
 		}
@@ -413,9 +421,9 @@ void ValidateExpressionDynamicFilters(const Expression &expr,
 		if (const auto *lambda_data = dynamic_cast<const LambdaFunctionData *>(func.BindInfo().get())) {
 			if (const auto lambda_expr = lambda_data->GetLambdaExpression()) {
 				// Lambda bodies reference their own local parameter chunk rather than the enclosing operator's input.
-				ValidateExpressionDynamicFilters(*lambda_expr, shared_types, visited_nodes, depth + 1,
-				                                 /*in_select_context=*/false, /*require_single_col_ref=*/false,
-				                                 nullptr);
+				ValidateExpressionDynamicFilters(*lambda_expr, shared_types, visited_nodes, total_expr_chunk_bytes,
+				                                 depth + 1, /*in_select_context=*/false,
+				                                 /*require_single_col_ref=*/false, nullptr);
 			}
 		}
 		for (const auto &child : children) {
@@ -448,8 +456,8 @@ void ValidateExpressionDynamicFilters(const Expression &expr,
 			if (child->GetReturnType() != LogicalType::BOOLEAN) {
 				throw SerializationException("decoded conjunction expression child must return BOOLEAN");
 			}
-			ValidateExpressionDynamicFilters(*child, shared_types, visited_nodes, depth + 1, in_select_context,
-			                                 require_single_col_ref, check_ref);
+			ValidateExpressionDynamicFilters(*child, shared_types, visited_nodes, total_expr_chunk_bytes, depth + 1,
+			                                 in_select_context, require_single_col_ref, check_ref);
 		}
 		return;
 	}
@@ -507,15 +515,16 @@ void ValidateExpressionDynamicFilters(const Expression &expr,
 	}
 }
 
-void ValidateDecodedDynamicFilters(const PhysicalOperator &op,
+void ValidateDecodedDynamicFilters(ClientContext &context, const PhysicalOperator &op,
                                    unordered_map<const DynamicFilterData *, LogicalType> &shared_types,
                                    ScanDynamicFilterMap &scans_by_dynamic_filters,
-                                   vector<const PhysicalComparisonJoin *> &joins_with_pushdown) {
+                                   vector<const PhysicalComparisonJoin *> &joins_with_pushdown,
+                                   idx_t &total_expr_chunk_bytes) {
 	idx_t visited_nodes = 0;
 	auto check_expr = [&](const Expression &expr, bool in_select_context, bool require_single_col_ref,
 	                      const RefChecker &check_ref) {
-		ValidateExpressionDynamicFilters(expr, shared_types, visited_nodes, 0, in_select_context,
-		                                 require_single_col_ref, check_ref);
+		ValidateExpressionDynamicFilters(expr, shared_types, visited_nodes, total_expr_chunk_bytes, 0,
+		                                 in_select_context, require_single_col_ref, check_ref);
 	};
 	auto check_opt = [&](const unique_ptr<Expression> &expr) {
 		if (expr) {
@@ -561,6 +570,20 @@ void ValidateDecodedDynamicFilters(const PhysicalOperator &op,
 			}
 			for (idx_t col = 0; col < mf_bind->types.size(); col++) {
 				ValidateMultiFileBindColumn(*mf_bind, col);
+			}
+			ValidateMultiFileScanDefaultExpressions(context, scan);
+			if (const auto *tf_data = dynamic_cast<const TableFunctionMultiFileData *>(mf_bind->bind_data.get())) {
+				for (const auto &param : tf_data->options.named_parameters) {
+					const auto lower = StringUtil::Lower(param.first.GetIdentifierName());
+					if (lower == "encryption_config" || lower == "rejects_table" || lower == "rejects_scan" ||
+					    (lower == "store_rejects" &&
+					     (param.second.IsNull() || param.second.type() != LogicalType::BOOLEAN ||
+					      BooleanValue::Get(param.second)))) {
+						throw SerializationException("decoded multi-file scan contains disallowed option '%s'",
+						                             param.first.GetIdentifierName());
+					}
+					ValidateSnapshotValue(param.second);
+				}
 			}
 		}
 		vector<LogicalType> column_types;
@@ -720,15 +743,18 @@ void ValidateDecodedDynamicFilters(const PhysicalOperator &op,
 		break;
 	}
 	for (const auto &child : op.children) {
-		ValidateDecodedDynamicFilters(child.get(), shared_types, scans_by_dynamic_filters, joins_with_pushdown);
+		ValidateDecodedDynamicFilters(context, child.get(), shared_types, scans_by_dynamic_filters, joins_with_pushdown,
+		                              total_expr_chunk_bytes);
 	}
 }
 
-void ValidateDecodedDynamicFilters(const PhysicalOperator &root) {
+void ValidateDecodedDynamicFilters(ClientContext &context, const PhysicalOperator &root) {
 	unordered_map<const DynamicFilterData *, LogicalType> shared_types;
 	ScanDynamicFilterMap scans_by_dynamic_filters;
 	vector<const PhysicalComparisonJoin *> joins_with_pushdown;
-	ValidateDecodedDynamicFilters(root, shared_types, scans_by_dynamic_filters, joins_with_pushdown);
+	idx_t total_expr_chunk_bytes = 0;
+	ValidateDecodedDynamicFilters(context, root, shared_types, scans_by_dynamic_filters, joins_with_pushdown,
+	                              total_expr_chunk_bytes);
 	for (const auto *join : joins_with_pushdown) {
 		ValidateJoinFilterPushdown(*join, scans_by_dynamic_filters);
 	}
@@ -762,13 +788,19 @@ void RuntimeFilter::Serialize(Serializer &serializer) const {
 }
 
 RuntimeFilter RuntimeFilter::Deserialize(Deserializer &deserializer) {
+	constexpr idx_t MAX_RUNTIME_FILTER_TARGETS = 16384;
 	RuntimeFilter result;
 	deserializer.ReadProperty(100, "id", result.id);
 	deserializer.ReadProperty(101, "stage", result.stage);
 	deserializer.ReadProperty(102, "join", result.join);
 	deserializer.ReadProperty(103, "condition", result.condition);
 	deserializer.ReadProperty(104, "estimated_keys", result.estimated_keys);
-	deserializer.ReadProperty(105, "targets", result.targets);
+	deserializer.ReadList(105, "targets", [&](Deserializer::List &list, idx_t i) {
+		if (i >= MAX_RUNTIME_FILTER_TARGETS) {
+			throw SerializationException("runtime filter target count exceeds limit");
+		}
+		result.targets.push_back(list.ReadElement<Target>());
+	});
 	return result;
 }
 
@@ -783,11 +815,12 @@ PhysicalOperator &DecodePlan(ClientContext &context, const string &bytes, Physic
 	BytesReadStream stream(const_data_ptr_cast(bytes.data()), bytes.size());
 	bound_parameter_map_t parameters;
 	try {
-		auto &root = PhysicalPlanCodec::Deserialize(context, stream, plan, parameters);
+		auto &root = PhysicalPlanCodec::Deserialize(context, stream, plan, parameters,
+		                                            [&stream]() { return optional_idx(stream.Remaining()); });
 		if (stream.Remaining() != 0) {
 			throw SerializationException("unexpected bytes after the plan");
 		}
-		ValidateDecodedDynamicFilters(root);
+		ValidateDecodedDynamicFilters(context, root);
 		vector<reference<PhysicalTableScan>> scans;
 		CollectTableScans(root, scans);
 		for (auto &scan : scans) {

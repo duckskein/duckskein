@@ -9,6 +9,7 @@
 #include "duckdb/main/profiler/profiling_node.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
+#include "duckskein/common/error.hpp"
 #include "duckskein/common/metrics.hpp"
 #include "duckskein/exchange/chunk_codec.hpp"
 #include "duckskein/exchange/exchange.hpp"
@@ -123,7 +124,12 @@ void ScanExchange(ClientContext &context, TableFunctionInput &data, DataChunk &o
 		ChunkCodec::DecodeRows(rows.message.get(), rows.message.GetSize(), types, decoded,
 		                       BufferAllocator::Get(context));
 	}
-	output.Reference(rows.chunk ? *rows.chunk : decoded);
+	auto &chunk = rows.chunk ? *rows.chunk : decoded;
+	if (chunk.size() == 0) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::EXCHANGE_FAILED, "MALFORMED_ROWS",
+		                    "exchange received an empty row chunk");
+	}
+	output.Reference(chunk);
 	MetricsRegistry::Get(*context.db)->AddExchangeRowsReceived(output.size());
 }
 

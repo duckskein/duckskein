@@ -269,7 +269,7 @@ SplitScanFilesOrdered(const vector<ScanFile> &files, idx_t worker_count,
 			}
 			parts[part].push_back(files[i].file);
 			if (end - begin < unit_count) {
-				parts[part].back().row_groups = RowGroupRange {begin, end};
+				parts[part].back().SetRowGroups(RowGroupRange {begin, end});
 			}
 			begin = end;
 		}
@@ -363,9 +363,9 @@ SplitScanFilesUnordered(const vector<ScanFile> &files, const vector<string> &wor
 			}
 			part.push_back(files[file_idx].file);
 			if (end > 0 && !(start == 0 && end == row_groups[file_idx])) {
-				part.back().row_groups = RowGroupRange {start, end};
+				part.back().SetRowGroups(RowGroupRange {start, end});
 			} else {
-				part.back().row_groups.reset();
+				part.back().SetRowGroups(optional<RowGroupRange>());
 			}
 		}
 		lists.push_back(make_shared_ptr<SimpleMultiFileList>(std::move(part)));
@@ -441,6 +441,52 @@ bool TryMakeHivePartitionColumn(ClientContext &context, const BoundTableFunction
 
 } // namespace
 
+string ResolveAbsoluteLocalPath(LocalFileSystem &local_fs, FileOpener &opener, const string &path) {
+	// Preserve `..` segments verbatim rather than lexically collapsing `symlink/..` via MakePathAbsolute or
+	// JoinPath, so Workers resolve symlinks in the kernel exactly like single-node DuckDB.
+	auto expanded_path = local_fs.ExpandPath(path, &opener);
+	if (local_fs.IsPathAbsolute(expanded_path)) {
+		return expanded_path;
+	}
+	auto cwd = local_fs.GetWorkingDirectory();
+	const auto sep = local_fs.PathSeparator(cwd);
+	const char sep_char = sep.empty() ? '/' : sep[0];
+	// On POSIX, backslash is a literal filename character, never a path separator.
+	const auto is_sep = [sep_char](char c) {
+		return c == '/' || (sep_char == '\\' && c == '\\');
+	};
+	string rel;
+	rel.reserve(expanded_path.size());
+	idx_t i = 0;
+	while (i < expanded_path.size()) {
+		while (i < expanded_path.size() && is_sep(expanded_path[i])) {
+			i++;
+		}
+		if (i >= expanded_path.size()) {
+			break;
+		}
+		idx_t next = i;
+		while (next < expanded_path.size() && !is_sep(expanded_path[next])) {
+			next++;
+		}
+		const idx_t len = next - i;
+		if (!(len == 1 && expanded_path[i] == '.')) {
+			if (!rel.empty()) {
+				rel += sep_char;
+			}
+			rel.append(expanded_path, i, len);
+		}
+		i = next;
+	}
+	if (rel.empty()) {
+		return cwd;
+	}
+	if (!cwd.empty() && !is_sep(cwd.back())) {
+		cwd += sep_char;
+	}
+	return cwd + rel;
+}
+
 bool ResolveScanFiles(ClientContext &context, const PhysicalTableScan &scan, const MultiFileBindData &bind_data,
                       vector<ScanFile> &files) {
 	const bool reads_file_name =
@@ -452,11 +498,28 @@ bool ResolveScanFiles(ClientContext &context, const PhysicalTableScan &scan, con
 		const bool has_size = file.extended_info && file.extended_info->TryGetOption("file_size", size_bytes);
 		ScanFile scan_file {file, MaxValue<uint64_t>(size_bytes, 1)};
 		if (IsLocalPath(file.path)) {
-			// DuckDB lists the size of every regular file, but not of a pipe, which only one process can read.
-			if (!has_size) {
+			auto absolute_path = ResolveAbsoluteLocalPath(local_fs, opener, file.path);
+			// Stat the resolved path without blocking open() (e.g. FIFOs); reject non-regular files because only
+			// seekable regular files on shared storage can be distributed across Workers.
+			optional<FileMetadata> stats;
+			try {
+				stats = local_fs.GetStatsIfExists(OpenFileInfo(absolute_path), &opener);
+			} catch (const IOException &) {
 				return false;
 			}
-			auto absolute_path = local_fs.MakePathAbsolute(file.path, &opener);
+			if (!stats || stats->file_type != FileType::FILE_TYPE_REGULAR || stats->file_size < 0) {
+				return false;
+			}
+			if (!has_size) {
+				size_bytes = NumericCast<uint64_t>(stats->file_size);
+				scan_file.size_bytes = MaxValue<uint64_t>(size_bytes, 1);
+				auto info = scan_file.file.extended_info
+				                ? make_shared_ptr<ExtendedOpenFileInfo>(*scan_file.file.extended_info)
+				                : make_shared_ptr<ExtendedOpenFileInfo>();
+				info->options["file_size"] = Value::UBIGINT(size_bytes);
+				info->options["last_modified"] = Value::TIMESTAMP(stats->last_modification_time);
+				scan_file.file.extended_info = std::move(info);
+			}
 			if (absolute_path != file.path) {
 				if (reads_file_name) {
 					return false;
@@ -470,7 +533,7 @@ bool ResolveScanFiles(ClientContext &context, const PhysicalTableScan &scan, con
 			}
 		}
 		// Each Worker only knows its part of the list.
-		scan_file.file.file_index = files.size();
+		scan_file.file.SetFileIndex(files.size());
 		files.push_back(std::move(scan_file));
 	}
 	return true;
@@ -759,14 +822,17 @@ vector<vector<ColumnBinding>> FindBalancedLogicalPartitions(ClientContext &conte
 void VerifyScanFiles(ClientContext &context, const MultiFileBindData &bind_data) {
 	auto &fs = FileSystem::GetFileSystem(context);
 	for (auto &file : bind_data.file_list->GetAllFiles()) {
-		if (!file.extended_info || !IsLocalPath(file.path)) {
+		if (!IsLocalPath(file.path)) {
 			continue;
 		}
-		auto handle = fs.OpenFile(file.path, FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_NULL_IF_NOT_EXISTS);
-		if (!handle) {
+		auto stats = fs.GetStatsIfExists(file);
+		if (!stats || stats->file_type != FileType::FILE_TYPE_REGULAR || stats->file_size < 0) {
 			ThrowDuckSkeinError(DuckSkeinErrorClass::SNAPSHOT_INVALID, "FILE_NOT_FOUND",
 			                    "the worker has no file '" + file.path +
 			                        "'; local files must be on storage that all workers share");
+		}
+		if (!file.extended_info) {
+			continue;
 		}
 		// The user can state the size of a file, right or wrong, and can turn its validation off. Only the file system
 		// adds both the size and the modification time.
@@ -780,8 +846,7 @@ void VerifyScanFiles(ClientContext &context, const MultiFileBindData &bind_data)
 		if (file.extended_info->TryGetOption("validate_external_file_cache", validate) && !validate) {
 			continue;
 		}
-		if (planned_size != static_cast<idx_t>(fs.GetFileSize(*handle)) ||
-		    planned_time != fs.GetLastModifiedTime(*handle)) {
+		if (planned_size != static_cast<idx_t>(stats->file_size) || planned_time != stats->last_modification_time) {
 			ThrowDuckSkeinError(DuckSkeinErrorClass::SNAPSHOT_INVALID, "FILE_CHANGED",
 			                    "the file '" + file.path +
 			                        "' on the worker differs in size or modification time from the one that the "

@@ -98,6 +98,8 @@ protected:
 		bool closed = false;
 		// Bytes that were taken since the last credit
 		idx_t consumed_bytes = 0;
+		// Bytes currently queued from this producer (for receiver-side credit enforcement on remote wire frames)
+		idx_t inflight_bytes = 0;
 	};
 
 	// A producer may have `window_bytes` under way.
@@ -110,6 +112,8 @@ protected:
 	// Drops the rows of all producers from the given one on, and stops these producers.
 	void CloseProducers(idx_t first, std::unique_lock<std::mutex> &guard);
 	void ReturnCredit(idx_t producer, idx_t bytes, std::unique_lock<std::mutex> &guard);
+	// Charges a remote wire frame against the producer's credit window; fails the exchange and throws if exceeded.
+	void ChargeInflightOrFail(idx_t producer, const ExchangeRows &rows, std::unique_lock<std::mutex> &guard);
 	void RecordReceived(const ExchangeRows &rows) const;
 
 	const idx_t window_bytes;

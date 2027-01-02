@@ -188,6 +188,12 @@ public:
 	vector<UnifiedVectorFormat> nullable_keys;
 	// Where the next rows go that can go anywhere
 	idx_t next_consumer = 0;
+	// Resume offset inside an oversized wide input chunk across SinkResultType::BLOCKED re-entries.
+	idx_t pending_chunk_offset = 0;
+	// Buffered adaptive chunk + resume offset across SinkResultType::BLOCKED re-entries during adaptive flush.
+	DataChunk pending_adaptive_chunk;
+	idx_t pending_adaptive_offset = 0;
+	bool has_pending_adaptive = false;
 };
 
 class ExchangeSinkGlobalState : public GlobalSinkState {
@@ -220,8 +226,13 @@ public:
 
 	// Persistent scratch state across BLOCKED Finalize() re-entries.
 	unique_ptr<ExchangeSinkLocalState> finalize_local;
+	DataChunk finalize_pending_chunk;
+	idx_t finalize_pending_offset = 0;
+	bool finalize_has_pending = false;
 	bool finalize_flushed = false;
 };
+
+// Shared RowBatch::ChooseCreditStepRows replaces local allocation-only step sizing.
 
 void UpdateSpaceSaving(unordered_map<uint64_t, idx_t> &sketch, uint64_t hash) {
 	const auto it = sketch.find(hash);
@@ -275,15 +286,19 @@ struct OrderedReadySource {
 	unique_ptr<ColumnDataCollection> spilled;
 	ColumnDataScanState scan_state;
 	bool scan_initialized = false;
+	unique_ptr<DataChunk> pending_spilled;
+	idx_t pending_spilled_offset = 0;
 };
 
 class OrderedExchangeSinkLocalState : public LocalSinkState {
 public:
 	OrderedExchangeSinkLocalState(ClientContext &context, const vector<LogicalType> &types)
-	    : batch(BufferAllocator::Get(context), types) {
+	    : batch(BufferAllocator::Get(context), types), slice_sel(STANDARD_VECTOR_SIZE) {
 	}
 
 	RowBatch batch;
+	SelectionVector slice_sel;
+	idx_t pending_offset = 0;
 	idx_t current_batch = 0;
 	bool has_batch = false;
 	bool chunk_appended = false;
@@ -468,16 +483,42 @@ bool DrainReadyToSend(OrderedExchangeSinkGlobalState &gstate, ExchangeOutput &ou
 			}
 			bool need_credit = false;
 			while (true) {
-				auto scanned = make_uniq<DataChunk>();
-				scanned->Initialize(gstate.buffer_manager.GetBufferAllocator(), gstate.types);
-				if (!next_src.spilled->Scan(next_src.scan_state, *scanned)) {
-					break;
+				if (!next_src.pending_spilled) {
+					auto scanned = make_uniq<DataChunk>();
+					scanned->Initialize(gstate.buffer_manager.GetBufferAllocator(), gstate.types);
+					if (!next_src.spilled->Scan(next_src.scan_state, *scanned)) {
+						break;
+					}
+					if (scanned->size() == 0) {
+						continue;
+					}
+					next_src.pending_spilled = std::move(scanned);
+					next_src.pending_spilled_offset = 0;
 				}
-				if (scanned->size() == 0) {
-					continue;
+				const auto &src_chunk = *next_src.pending_spilled;
+				const idx_t step =
+				    RowBatch::ChooseCreditStepRows(src_chunk, next_src.pending_spilled_offset, RowBatch::MAX_BYTES);
+				unique_ptr<DataChunk> to_send;
+				if (next_src.pending_spilled_offset == 0 && step == src_chunk.size()) {
+					to_send = std::move(next_src.pending_spilled);
+					next_src.pending_spilled_offset = 0;
+				} else {
+					SelectionVector slice_sel(step);
+					for (idx_t i = 0; i < step; i++) {
+						slice_sel.set_index(i, next_src.pending_spilled_offset + i);
+					}
+					to_send = make_uniq<DataChunk>();
+					to_send->Initialize(gstate.buffer_manager.GetBufferAllocator(), gstate.types, step);
+					to_send->Append(src_chunk, slice_sel, step);
+					next_src.pending_spilled_offset += step;
+					if (next_src.pending_spilled_offset >= src_chunk.size()) {
+						next_src.pending_spilled.reset();
+						next_src.pending_spilled_offset = 0;
+					}
 				}
-				output.SendToAll(scanned);
+				output.SendToAll(to_send);
 				if (output.IsClosed()) {
+					next_src.pending_spilled.reset();
 					next_src.spilled.reset();
 					break;
 				}
@@ -698,16 +739,52 @@ SinkResultType ExchangeSink::Sink(ExecutionContext &context, DataChunk &chunk, O
 	auto &state = input.local_state.Cast<ExchangeSinkLocalState>();
 	auto &gstate = input.global_state.Cast<ExchangeSinkGlobalState>();
 	if (output->IsClosed()) {
+		state.pending_chunk_offset = 0;
+		state.has_pending_adaptive = false;
+		state.pending_adaptive_offset = 0;
 		return SinkResultType::FINISHED;
 	}
 
+	const auto route_paced = [&](DataChunk &src, idx_t &offset, AdaptiveRouteMode route_mode) -> SinkResultType {
+		while (offset < src.size()) {
+			if (output->IsClosed()) {
+				offset = 0;
+				return SinkResultType::FINISHED;
+			}
+			const idx_t step = RowBatch::ChooseCreditStepRows(src, offset, RowBatch::MAX_BYTES);
+			auto permit = output->TryAcquireSendPermit(RowBatch::MAX_BYTES, input.interrupt_state);
+			if (!permit) {
+				return SinkResultType::BLOCKED;
+			}
+			if (offset == 0 && step == src.size()) {
+				RouteChunk(src, state, route_mode);
+			} else {
+				DataChunk slice;
+				slice.InitializeEmpty(src.GetTypes());
+				SelectionVector sel(step);
+				for (idx_t i = 0; i < step; i++) {
+					sel.set_index(i, offset + i);
+				}
+				slice.Slice(src, sel, step);
+				RouteChunk(slice, state, route_mode);
+			}
+			offset += step;
+		}
+		offset = 0;
+		return SinkResultType::NEED_MORE_INPUT;
+	};
+
 	// Steady-state fast path (non-adaptive exchanges, or adaptive exchanges after route decision + buffer flush).
 	if (gstate.streaming_ready.load(std::memory_order_acquire)) {
-		if (!output->CanSend(input.interrupt_state)) {
-			return SinkResultType::BLOCKED;
+		if (state.has_pending_adaptive) {
+			const auto res = route_paced(state.pending_adaptive_chunk, state.pending_adaptive_offset,
+			                             gstate.decided_mode.load(std::memory_order_relaxed));
+			if (res != SinkResultType::NEED_MORE_INPUT) {
+				return res;
+			}
+			state.has_pending_adaptive = false;
 		}
-		RouteChunk(chunk, state, gstate.decided_mode.load(std::memory_order_relaxed));
-		return SinkResultType::NEED_MORE_INPUT;
+		return route_paced(chunk, state.pending_chunk_offset, gstate.decided_mode.load(std::memory_order_relaxed));
 	}
 
 	// Adaptive buffering / sampling phase.
@@ -785,15 +862,22 @@ SinkResultType ExchangeSink::Sink(ExecutionContext &context, DataChunk &chunk, O
 		return SinkResultType::FINISHED;
 	}
 
-	while (!gstate.streaming_ready.load(std::memory_order_acquire)) {
-		if (!output->CanSend(input.interrupt_state)) {
-			return SinkResultType::BLOCKED;
+	while (state.has_pending_adaptive || !gstate.streaming_ready.load(std::memory_order_acquire)) {
+		if (state.has_pending_adaptive) {
+			const auto res = route_paced(state.pending_adaptive_chunk, state.pending_adaptive_offset, mode);
+			if (res != SinkResultType::NEED_MORE_INPUT) {
+				return res;
+			}
+			state.has_pending_adaptive = false;
+			continue;
 		}
 		if (output->IsClosed()) {
 			return SinkResultType::FINISHED;
 		}
+		if (!output->CanSend(input.interrupt_state)) {
+			return SinkResultType::BLOCKED;
+		}
 		shared_ptr<ColumnDataCollection> keep_alive;
-		DataChunk to_route;
 		{
 			std::lock_guard<std::mutex> guard(gstate.state_lock);
 			if (gstate.buffer_flushed) {
@@ -809,33 +893,52 @@ SinkResultType ExchangeSink::Sink(ExecutionContext &context, DataChunk &chunk, O
 			keep_alive = gstate.buffered;
 			if (!gstate.flush_initialized) {
 				gstate.buffered_append = ColumnDataAppendState {};
-				// DISALLOW_ZERO_COPY ensures `to_route` owns independent copies of vector data and string buffers so
-				// parallel flush threads scanning `gstate.flush_scan` cannot unpin or unswizzle another thread's block.
+				// DISALLOW_ZERO_COPY ensures `pending_adaptive_chunk` owns independent copies of vector data and string
+				// buffers so parallel flush threads scanning `gstate.flush_scan` cannot unpin or unswizzle another
+				// thread's block.
 				keep_alive->InitializeScan(gstate.flush_scan, ColumnDataScanProperties::DISALLOW_ZERO_COPY);
 				gstate.flush_initialized = true;
 			}
-			to_route.Initialize(BufferAllocator::Get(context.client), plan.types);
-			if (!keep_alive->Scan(gstate.flush_scan, to_route) || to_route.size() == 0) {
+			state.pending_adaptive_chunk.Destroy();
+			state.pending_adaptive_chunk.Initialize(BufferAllocator::Get(context.client), plan.types);
+			if (!keep_alive->Scan(gstate.flush_scan, state.pending_adaptive_chunk) ||
+			    state.pending_adaptive_chunk.size() == 0) {
 				gstate.buffered.reset();
 				gstate.buffer_flushed = true;
 				gstate.streaming_ready.store(true, std::memory_order_release);
 				break;
 			}
+			state.pending_adaptive_offset = 0;
+			state.has_pending_adaptive = true;
 		}
-		RouteChunk(to_route, state, mode);
 	}
 
-	if (!output->CanSend(input.interrupt_state)) {
-		return SinkResultType::BLOCKED;
-	}
-	RouteChunk(chunk, state, mode);
-	return SinkResultType::NEED_MORE_INPUT;
+	return route_paced(chunk, state.pending_chunk_offset, mode);
 }
 
 SinkCombineResultType ExchangeSink::Combine(ExecutionContext &, OperatorSinkCombineInput &input) const {
 	auto &state = input.local_state.Cast<ExchangeSinkLocalState>();
-	state.broadcast_batch.Flush([&](unique_ptr<DataChunk> &batch) { SendBroadcast(batch); });
+	if (output->IsClosed()) {
+		return SinkCombineResultType::FINISHED;
+	}
+	if (state.broadcast_batch.HasPending()) {
+		auto permit = output->TryAcquireSendPermit(RowBatch::MAX_BYTES, input.interrupt_state);
+		if (!permit) {
+			return SinkCombineResultType::BLOCKED;
+		}
+		state.broadcast_batch.Flush([&](unique_ptr<DataChunk> &batch) { SendBroadcast(batch); });
+	}
 	for (idx_t destination = 0; destination < state.batches.size(); destination++) {
+		if (!state.batches[destination].HasPending()) {
+			continue;
+		}
+		if (output->IsClosed()) {
+			return SinkCombineResultType::FINISHED;
+		}
+		auto permit = output->TryAcquireSendPermit(RowBatch::MAX_BYTES, input.interrupt_state);
+		if (!permit) {
+			return SinkCombineResultType::BLOCKED;
+		}
 		state.batches[destination].Flush([&](unique_ptr<DataChunk> &batch) { Send(destination, batch); });
 	}
 	return SinkCombineResultType::FINISHED;
@@ -894,13 +997,12 @@ SinkFinalizeType ExchangeSink::Finalize(Pipeline &, Event &event, ClientContext 
 			gstate.finalize_local = make_uniq<ExchangeSinkLocalState>(
 			    context, types, kind == ExchangeKind::REPARTITION ? output->ConsumerCount() : 1);
 		}
-		while (!gstate.buffer_flushed) {
-			if (!output->CanSend(input.interrupt_state)) {
-				return SinkFinalizeType::BLOCKED;
-			}
+		while (gstate.finalize_has_pending || !gstate.buffer_flushed) {
 			if (output->IsClosed()) {
 				gstate.buffered.reset();
 				gstate.finalize_local.reset();
+				gstate.finalize_has_pending = false;
+				gstate.finalize_pending_offset = 0;
 				gstate.finalize_flushed = true;
 				output->Finish();
 				if (on_stage_finished && output->HasFinished()) {
@@ -909,8 +1011,39 @@ SinkFinalizeType ExchangeSink::Finalize(Pipeline &, Event &event, ClientContext 
 				ScheduleStageCompletionCallback(event, context, wake_handle);
 				return SinkFinalizeType::READY;
 			}
+			if (gstate.finalize_has_pending) {
+				while (gstate.finalize_pending_offset < gstate.finalize_pending_chunk.size()) {
+					if (output->IsClosed()) {
+						break;
+					}
+					const idx_t step = RowBatch::ChooseCreditStepRows(
+					    gstate.finalize_pending_chunk, gstate.finalize_pending_offset, RowBatch::MAX_BYTES);
+					auto permit = output->TryAcquireSendPermit(RowBatch::MAX_BYTES, input.interrupt_state);
+					if (!permit) {
+						return SinkFinalizeType::BLOCKED;
+					}
+					if (gstate.finalize_pending_offset == 0 && step == gstate.finalize_pending_chunk.size()) {
+						RouteChunk(gstate.finalize_pending_chunk, *gstate.finalize_local, mode);
+					} else {
+						DataChunk slice;
+						slice.InitializeEmpty(gstate.finalize_pending_chunk.GetTypes());
+						SelectionVector sel(step);
+						for (idx_t i = 0; i < step; i++) {
+							sel.set_index(i, gstate.finalize_pending_offset + i);
+						}
+						slice.Slice(gstate.finalize_pending_chunk, sel, step);
+						RouteChunk(slice, *gstate.finalize_local, mode);
+					}
+					gstate.finalize_pending_offset += step;
+				}
+				gstate.finalize_pending_offset = 0;
+				gstate.finalize_has_pending = false;
+				continue;
+			}
+			if (!output->CanSend(input.interrupt_state)) {
+				return SinkFinalizeType::BLOCKED;
+			}
 			shared_ptr<ColumnDataCollection> keep_alive;
-			DataChunk to_route;
 			{
 				std::lock_guard<std::mutex> guard(gstate.state_lock);
 				gstate.decided_mode.store(mode, std::memory_order_relaxed);
@@ -926,18 +1059,37 @@ SinkFinalizeType ExchangeSink::Finalize(Pipeline &, Event &event, ClientContext 
 					keep_alive->InitializeScan(gstate.flush_scan, ColumnDataScanProperties::DISALLOW_ZERO_COPY);
 					gstate.flush_initialized = true;
 				}
-				to_route.Initialize(BufferAllocator::Get(context), plan.types);
-				if (!keep_alive->Scan(gstate.flush_scan, to_route) || to_route.size() == 0) {
+				gstate.finalize_pending_chunk.Destroy();
+				gstate.finalize_pending_chunk.Initialize(BufferAllocator::Get(context), plan.types);
+				if (!keep_alive->Scan(gstate.flush_scan, gstate.finalize_pending_chunk) ||
+				    gstate.finalize_pending_chunk.size() == 0) {
 					gstate.buffered.reset();
 					gstate.buffer_flushed = true;
 					gstate.streaming_ready.store(true, std::memory_order_release);
 					break;
 				}
+				gstate.finalize_pending_offset = 0;
+				gstate.finalize_has_pending = true;
 			}
-			RouteChunk(to_route, *gstate.finalize_local, mode);
 		}
-		gstate.finalize_local->broadcast_batch.Flush([&](unique_ptr<DataChunk> &batch) { SendBroadcast(batch); });
+		if (!output->IsClosed() && gstate.finalize_local->broadcast_batch.HasPending()) {
+			auto permit = output->TryAcquireSendPermit(RowBatch::MAX_BYTES, input.interrupt_state);
+			if (!permit) {
+				return SinkFinalizeType::BLOCKED;
+			}
+			gstate.finalize_local->broadcast_batch.Flush([&](unique_ptr<DataChunk> &batch) { SendBroadcast(batch); });
+		}
 		for (idx_t destination = 0; destination < gstate.finalize_local->batches.size(); destination++) {
+			if (!gstate.finalize_local->batches[destination].HasPending()) {
+				continue;
+			}
+			if (output->IsClosed()) {
+				break;
+			}
+			auto permit = output->TryAcquireSendPermit(RowBatch::MAX_BYTES, input.interrupt_state);
+			if (!permit) {
+				return SinkFinalizeType::BLOCKED;
+			}
 			gstate.finalize_local->batches[destination].Flush(
 			    [&](unique_ptr<DataChunk> &batch) { Send(destination, batch); });
 		}
@@ -1003,13 +1155,23 @@ SinkResultType OrderedExchangeSink::Sink(ExecutionContext &, DataChunk &chunk, O
 
 	const bool batch_ordered = ordering == ResultOrdering::BATCH_INDEX_ORDERED;
 	if (!batch_ordered) {
-		if (!output->CanSend(input.interrupt_state)) {
-			return SinkResultType::BLOCKED;
-		}
-		if (chunk.size() > 0) {
-			lstate.batch.Append(chunk, *FlatVector::IncrementalSelectionVector(), chunk.size(),
+		while (lstate.pending_offset < chunk.size()) {
+			if (output->IsClosed()) {
+				lstate.pending_offset = 0;
+				return SinkResultType::FINISHED;
+			}
+			if (!output->CanSend(input.interrupt_state)) {
+				return SinkResultType::BLOCKED;
+			}
+			const idx_t step = RowBatch::ChooseCreditStepRows(chunk, lstate.pending_offset, RowBatch::MAX_BYTES);
+			for (idx_t i = 0; i < step; i++) {
+				lstate.slice_sel.set_index(i, lstate.pending_offset + i);
+			}
+			lstate.batch.Append(chunk, lstate.slice_sel, step,
 			                    [&](unique_ptr<DataChunk> &rows) { output->SendToAll(rows); });
+			lstate.pending_offset += step;
 		}
+		lstate.pending_offset = 0;
 		return SinkResultType::NEED_MORE_INPUT;
 	}
 

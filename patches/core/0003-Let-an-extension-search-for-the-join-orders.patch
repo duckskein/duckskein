@@ -1,16 +1,17 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: yuanyuanli615-ctrl <yuanyuanli615-ctrl@users.noreply.github.com>
-Date: Tue, 22 Dec 2026 15:51:16 +0000
+Date: Sat, 2 Jan 2027 04:17:09 +0000
 Subject: [PATCH 3/4] Let an extension search for the join orders
 
 DuckDB orders joins by the number of rows that they produce. In a cluster
 the bytes that nodes send to each other cost more than that.
 
-An OptimizerExtension can now return a JoinOrderSearch for a plan. It
-creates the PlanEnumerator for every group of relations that can be
-reordered. DuckDB still finds these groups, estimates the cardinalities
-and builds the plan. A subclass of PlanEnumerator uses the enumeration
-of DuckDB, and decides which join trees are kept.
+An extension can register a JoinOrderSearch callback via
+JoinOrderSearch::Register (stored in DatabaseInstance::GetObjectCache so
+OptimizerExtension and JoinOrderOptimizer keep their exact upstream ABI
+layout). It creates the PlanEnumerator for every group of relations that
+can be reordered. DuckDB still finds these groups, estimates the
+cardinalities and builds the plan.
 
 Without such an extension the plans are the same as before.
 
@@ -20,10 +21,10 @@ Seam-Upstream: none
 Seam-Removal: upstream lets an extension choose the join orders
 
 diff --git a/src/include/duckdb/optimizer/join_order/join_order_optimizer.hpp b/src/include/duckdb/optimizer/join_order/join_order_optimizer.hpp
-index 25407233ea3..6bac6814d80 100644
+index 25407233ea3..b8d4d905435 100644
 --- a/src/include/duckdb/optimizer/join_order/join_order_optimizer.hpp
 +++ b/src/include/duckdb/optimizer/join_order/join_order_optimizer.hpp
-@@ -16,9 +16,12 @@
+@@ -16,6 +16,8 @@
  
  namespace duckdb {
  
@@ -31,26 +32,23 @@ index 25407233ea3..6bac6814d80 100644
 +
  class JoinOrderOptimizer {
  public:
--	explicit JoinOrderOptimizer(ClientContext &context);
-+	//! Without a search, DuckDB's own PlanEnumerator is used
-+	explicit JoinOrderOptimizer(ClientContext &context, optional_ptr<JoinOrderSearch> search = nullptr);
- 
- public:
- 	//! Deepest nesting of child optimizers (one per non-reorderable operator, projection, aggregate, ...) that is still
-@@ -39,6 +42,7 @@ public:
- 
- private:
- 	ClientContext &context;
-+	optional_ptr<JoinOrderSearch> search;
- 
- 	//! manages the query graph, relations, and edges between relations
- 	QueryGraphManager query_graph_manager;
+ 	explicit JoinOrderOptimizer(ClientContext &context);
+@@ -30,6 +32,9 @@ public:
+ 	JoinOrderOptimizer CreateChildOptimizer();
+ 	//! Perform join reordering inside a plan
+ 	unique_ptr<LogicalOperator> Optimize(unique_ptr<LogicalOperator> plan, optional_ptr<RelationStats> stats = nullptr);
++	//! Perform join reordering using an extension-provided JoinOrderSearch (or DuckDB's default when nullptr)
++	unique_ptr<LogicalOperator> OptimizeWithSearch(unique_ptr<LogicalOperator> plan,
++	                                               optional_ptr<JoinOrderSearch> search);
+ 	//! Adds/gets materialized CTE stats
+ 	void AddMaterializedCTEStats(TableIndex index, RelationStats &&stats);
+ 	RelationStats GetMaterializedCTEStats(TableIndex index);
 diff --git a/src/include/duckdb/optimizer/join_order/join_order_search.hpp b/src/include/duckdb/optimizer/join_order/join_order_search.hpp
 new file mode 100644
-index 00000000000..50641112bea
+index 00000000000..6e948112b10
 --- /dev/null
 +++ b/src/include/duckdb/optimizer/join_order/join_order_search.hpp
-@@ -0,0 +1,27 @@
+@@ -0,0 +1,77 @@
 +//===----------------------------------------------------------------------===//
 +//                         DuckDB
 +//
@@ -61,10 +59,51 @@ index 00000000000..50641112bea
 +
 +#pragma once
 +
++#include "duckdb/common/shared_ptr.hpp"
 +#include "duckdb/common/unique_ptr.hpp"
 +#include "duckdb/optimizer/join_order/plan_enumerator.hpp"
++#include "duckdb/optimizer/optimizer_extension.hpp"
 +
 +namespace duckdb {
++class ClientContext;
++class DatabaseInstance;
++class LogicalOperator;
++class Optimizer;
++
++class JoinOrderSearch;
++
++typedef unique_ptr<JoinOrderSearch> (*join_order_search_t)(OptimizerExtensionInput &input, const LogicalOperator &plan);
++
++//! Polymorphic adapter over PlanEnumerator so extensions can customize join-order enumeration without adding a vtable
++//! or changing PlanEnumerator's binary layout.
++class JoinOrderEnumerator {
++public:
++	DUCKDB_API JoinOrderEnumerator(QueryGraphManager &query_graph_manager, CostModel &cost_model,
++	                               const QueryGraphEdges &query_graph);
++	DUCKDB_API virtual ~JoinOrderEnumerator();
++
++	DUCKDB_API virtual void InitLeafPlans();
++	DUCKDB_API virtual bool SolveJoinOrder();
++
++	const reference_map_t<JoinRelationSet, unique_ptr<DPJoinNode>> &GetPlans() const {
++		return enumerator.GetPlans();
++	}
++
++private:
++	friend class PlanEnumerator;
++	PlanEnumerator enumerator;
++
++protected:
++	DUCKDB_API unique_ptr<DPJoinNode> CreateJoinTree(JoinRelationSet &set,
++	                                                 const vector<reference<NeighborInfo>> &possible_connections,
++	                                                 DPJoinNode &left, DPJoinNode &right);
++	DUCKDB_API virtual optional_ptr<DPJoinNode> EmitPair(JoinRelationSet &left, JoinRelationSet &right,
++	                                                     const vector<reference<NeighborInfo>> &info);
++
++	QueryGraphManager &query_graph_manager;
++	CostModel &cost_model;
++	reference_map_t<JoinRelationSet, unique_ptr<DPJoinNode>> &plans;
++};
 +
 +//! Searches for the join orders of one plan with a cost of its own. DuckDB still finds out which relations can be
 +//! reordered and how, estimates their cardinalities and builds the plan.
@@ -72,165 +111,278 @@ index 00000000000..50641112bea
 +public:
 +	virtual ~JoinOrderSearch() = default;
 +
-+	//! Called for every group of relations in the plan that can be reordered. The arguments outlive the enumerator.
-+	virtual unique_ptr<PlanEnumerator> CreateEnumerator(QueryGraphManager &query_graph_manager, CostModel &cost_model,
-+	                                                    const QueryGraphEdges &query_graph) = 0;
++	//! Called for every group of relations in the plan that can be reordered. Returning nullptr falls back to DuckDB's
++	//! native PlanEnumerator. The arguments outlive the enumerator.
++	virtual unique_ptr<JoinOrderEnumerator> CreateEnumerator(QueryGraphManager &query_graph_manager,
++	                                                         CostModel &cost_model,
++	                                                         const QueryGraphEdges &query_graph) = 0;
++
++	//! Registers a join-order search callback on the database instance without altering OptimizerExtension ABI.
++	DUCKDB_API static void Register(DatabaseInstance &db, join_order_search_t callback,
++	                                shared_ptr<OptimizerExtensionInfo> info = nullptr);
++	//! Queries registered callbacks in order and returns the first non-null search, or nullptr.
++	static unique_ptr<JoinOrderSearch> Create(ClientContext &context, Optimizer &optimizer,
++	                                          const LogicalOperator &plan);
 +};
 +
 +} // namespace duckdb
 diff --git a/src/include/duckdb/optimizer/join_order/plan_enumerator.hpp b/src/include/duckdb/optimizer/join_order/plan_enumerator.hpp
-index 1d1b0469cff..ceb2847724d 100644
+index 1d1b0469cff..c8c47225da9 100644
 --- a/src/include/duckdb/optimizer/join_order/plan_enumerator.hpp
 +++ b/src/include/duckdb/optimizer/join_order/plan_enumerator.hpp
-@@ -30,15 +30,16 @@ class PlanEnumerator {
- public:
- 	explicit PlanEnumerator(QueryGraphManager &query_graph_manager, CostModel &cost_model,
- 	                        const QueryGraphEdges &query_graph);
-+	virtual ~PlanEnumerator() = default;
+@@ -25,6 +25,7 @@
+ namespace duckdb {
  
- public:
- 	//! Perform the join order solving
--	bool SolveJoinOrder();
--	void InitLeafPlans();
-+	virtual bool SolveJoinOrder();
-+	virtual void InitLeafPlans();
+ class QueryGraphManager;
++class JoinOrderEnumerator;
  
+ class PlanEnumerator {
+ public:
+@@ -39,6 +40,7 @@ public:
  	const reference_map_t<JoinRelationSet, unique_ptr<DPJoinNode>> &GetPlans() const;
  
--private:
-+protected:
+ private:
++	friend class JoinOrderEnumerator;
  	unique_ptr<DPJoinNode> CreateJoinTree(JoinRelationSet &set,
  	                                      const vector<reference<NeighborInfo>> &possible_connections, DPJoinNode &left,
  	                                      DPJoinNode &right);
-@@ -46,8 +47,18 @@ private:
- 	//! Emit a pair as a potential join candidate. Returns the best plan found for the (left, right) connection (either
- 	//! the newly created plan, or an existing plan). Returns nullptr if the partition violates a non-inner join's
- 	//! semantic input sides.
--	optional_ptr<DPJoinNode> EmitPair(JoinRelationSet &left, JoinRelationSet &right,
--	                                  const vector<reference<NeighborInfo>> &info);
-+	virtual optional_ptr<DPJoinNode> EmitPair(JoinRelationSet &left, JoinRelationSet &right,
-+	                                          const vector<reference<NeighborInfo>> &info);
-+
-+protected:
-+	//! Grant access to the set manager and the relation manager
-+	QueryGraphManager &query_graph_manager;
-+	//! Cost model to evaluate cost of joins
-+	CostModel &cost_model;
-+	//! A map to store the optimal join plan found for a specific JoinRelationSet*
-+	reference_map_t<JoinRelationSet, unique_ptr<DPJoinNode>> plans;
-+
-+private:
- 	//! Tries to emit a potential join candidate pair. Returns false if too many pairs have already been emitted,
- 	//! cancelling the dynamic programming step.
- 	bool TryEmitPair(JoinRelationSet &left, JoinRelationSet &right, const vector<reference<NeighborInfo>> &info);
-@@ -74,12 +85,6 @@ private:
- 	QueryGraphEdges const &query_graph;
- 	//! The total amount of join pairs that have been considered
- 	idx_t pairs = 0;
--	//! Grant access to the set manager and the relation manager
--	QueryGraphManager &query_graph_manager;
--	//! Cost model to evaluate cost of joins
--	CostModel &cost_model;
--	//! A map to store the optimal join plan found for a specific JoinRelationSet*
--	reference_map_t<JoinRelationSet, unique_ptr<DPJoinNode>> plans;
- 	reference_map_t<JoinRelationSet, reference_map_t<JoinRelationSet, vector<reference<NeighborInfo>>>>
- 	    connection_cache;
- 	unordered_map<idx_t, vector<reference<JoinRelationSet>>> neighbor_set_cache;
-diff --git a/src/include/duckdb/optimizer/optimizer_extension.hpp b/src/include/duckdb/optimizer/optimizer_extension.hpp
-index 4ea4b323ddb..7466543e403 100644
---- a/src/include/duckdb/optimizer/optimizer_extension.hpp
-+++ b/src/include/duckdb/optimizer/optimizer_extension.hpp
-@@ -13,6 +13,7 @@
- #include "duckdb/main/extension_callback_manager.hpp"
- 
- namespace duckdb {
-+class JoinOrderSearch;
- struct DBConfig;
- class Optimizer;
- class ClientContext;
-@@ -31,6 +32,8 @@ struct OptimizerExtensionInput {
- 
- typedef void (*optimize_function_t)(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan);
- typedef void (*pre_optimize_function_t)(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan);
-+typedef unique_ptr<JoinOrderSearch> (*join_order_search_t)(OptimizerExtensionInput &input,
-+                                                           const LogicalOperator &plan);
- 
- class OptimizerExtension {
- public:
-@@ -42,6 +45,9 @@ public:
- 	//! Takes a logical query plan as an input, which it can modify in place
- 	//! This runs, before the DuckDB optimizers have run
- 	pre_optimize_function_t pre_optimize_function = nullptr;
-+	//! Called before the joins of a plan are ordered. Returns what searches for the join orders, or nullptr to leave that
-+	//! to DuckDB.
-+	join_order_search_t join_order_search = nullptr;
- 
- 	//! Additional optimizer info passed to the optimize functions
- 	shared_ptr<OptimizerExtensionInfo> optimizer_info;
 diff --git a/src/optimizer/join_order/join_order_optimizer.cpp b/src/optimizer/join_order/join_order_optimizer.cpp
-index 7a2ef16fb6a..ce138fce329 100644
+index 7a2ef16fb6a..5a2bf915884 100644
 --- a/src/optimizer/join_order/join_order_optimizer.cpp
 +++ b/src/optimizer/join_order/join_order_optimizer.cpp
-@@ -5,6 +5,7 @@
+@@ -2,10 +2,15 @@
+ 
+ #include "duckdb/common/enums/join_type.hpp"
+ #include "duckdb/common/limits.hpp"
++#include "duckdb/common/mutex.hpp"
  #include "duckdb/common/pair.hpp"
++#include "duckdb/main/client_context.hpp"
++#include "duckdb/main/database.hpp"
  #include "duckdb/optimizer/join_order/cardinality_estimator.hpp"
  #include "duckdb/optimizer/join_order/cost_model.hpp"
 +#include "duckdb/optimizer/join_order/join_order_search.hpp"
  #include "duckdb/optimizer/join_order/plan_enumerator.hpp"
++#include "duckdb/storage/object_cache.hpp"
  #include "duckdb/planner/expression/list.hpp"
  #include "duckdb/planner/operator/list.hpp"
-@@ -101,12 +102,12 @@ static optional<RelationStats> CombineReorderableStats(const vector<ColumnBindin
+ 
+@@ -101,6 +106,77 @@ static optional<RelationStats> CombineReorderableStats(const vector<ColumnBindin
  	return result;
  }
  
--JoinOrderOptimizer::JoinOrderOptimizer(ClientContext &context)
--    : context(context), query_graph_manager(context), depth(1) {
-+JoinOrderOptimizer::JoinOrderOptimizer(ClientContext &context, optional_ptr<JoinOrderSearch> search)
-+    : context(context), search(search), query_graph_manager(context), depth(1) {
++namespace {
++
++struct JoinOrderSearchEntry {
++	join_order_search_t callback;
++	shared_ptr<OptimizerExtensionInfo> info;
++};
++
++class JoinOrderSearchRegistry : public ObjectCacheEntry {
++public:
++	static string ObjectType() {
++		return "join_order_search_registry";
++	}
++	string GetObjectType() override {
++		return ObjectType();
++	}
++	optional_idx GetEstimatedCacheMemory() const override {
++		return optional_idx();
++	}
++
++	mutex lock;
++	vector<JoinOrderSearchEntry> entries;
++};
++
++thread_local optional_ptr<JoinOrderSearch> current_join_order_search;
++
++struct ScopedJoinOrderSearch {
++	explicit ScopedJoinOrderSearch(optional_ptr<JoinOrderSearch> search) : previous(current_join_order_search) {
++		current_join_order_search = search;
++	}
++	~ScopedJoinOrderSearch() {
++		current_join_order_search = previous;
++	}
++	optional_ptr<JoinOrderSearch> previous;
++};
++
++} // namespace
++
++void JoinOrderSearch::Register(DatabaseInstance &db, join_order_search_t callback,
++                               shared_ptr<OptimizerExtensionInfo> info) {
++	if (!callback) {
++		return;
++	}
++	auto registry = db.GetObjectCache().GetOrCreate<JoinOrderSearchRegistry>(JoinOrderSearchRegistry::ObjectType());
++	lock_guard<mutex> guard(registry->lock);
++	registry->entries.push_back(JoinOrderSearchEntry {callback, std::move(info)});
++}
++
++unique_ptr<JoinOrderSearch> JoinOrderSearch::Create(ClientContext &context, Optimizer &optimizer,
++                                                    const LogicalOperator &plan) {
++	if (!context.db) {
++		return nullptr;
++	}
++	auto registry = context.db->GetObjectCache().Get<JoinOrderSearchRegistry>(JoinOrderSearchRegistry::ObjectType());
++	if (!registry) {
++		return nullptr;
++	}
++	vector<JoinOrderSearchEntry> snapshot;
++	{
++		lock_guard<mutex> guard(registry->lock);
++		snapshot = registry->entries;
++	}
++	for (auto &entry : snapshot) {
++		OptimizerExtensionInput input {context, optimizer, entry.info.get()};
++		auto search = entry.callback(input, plan);
++		if (search) {
++			return search;
++		}
++	}
++	return nullptr;
++}
++
+ JoinOrderOptimizer::JoinOrderOptimizer(ClientContext &context)
+     : context(context), query_graph_manager(context), depth(1) {
+ }
+@@ -114,6 +190,12 @@ JoinOrderOptimizer JoinOrderOptimizer::CreateChildOptimizer() {
+ 	return child_optimizer;
  }
  
- JoinOrderOptimizer JoinOrderOptimizer::CreateChildOptimizer() {
--	JoinOrderOptimizer child_optimizer(context);
-+	JoinOrderOptimizer child_optimizer(context, search);
- 	child_optimizer.materialized_cte_stats = materialized_cte_stats;
- 	child_optimizer.delim_scan_stats = delim_scan_stats;
- 	child_optimizer.depth = depth + 1;
-@@ -140,14 +141,15 @@ unique_ptr<LogicalOperator> JoinOrderOptimizer::Optimize(unique_ptr<LogicalOpera
++unique_ptr<LogicalOperator> JoinOrderOptimizer::OptimizeWithSearch(unique_ptr<LogicalOperator> plan,
++                                                                   optional_ptr<JoinOrderSearch> search) {
++	ScopedJoinOrderSearch scope(search);
++	return Optimize(std::move(plan), optional_ptr<RelationStats>());
++}
++
+ unique_ptr<LogicalOperator> JoinOrderOptimizer::Optimize(unique_ptr<LogicalOperator> plan,
+                                                          optional_ptr<RelationStats> stats) {
+ 	if (depth > MAX_RECURSION_DEPTH) {
+@@ -140,19 +222,32 @@ unique_ptr<LogicalOperator> JoinOrderOptimizer::Optimize(unique_ptr<LogicalOpera
  		auto cost_model = CostModel(cardinality_estimator);
  
  		// Initialize a plan enumerator.
 -		auto plan_enumerator =
 -		    PlanEnumerator(query_graph_manager, cost_model, query_graph_manager.GetQueryGraphEdges());
-+		auto &query_graph = query_graph_manager.GetQueryGraphEdges();
-+		auto plan_enumerator = search ? search->CreateEnumerator(query_graph_manager, cost_model, query_graph)
-+		                              : make_uniq<PlanEnumerator>(query_graph_manager, cost_model, query_graph);
- 
- 		// Initialize the leaf/single node plans
+-
+-		// Initialize the leaf/single node plans
 -		plan_enumerator.InitLeafPlans();
 -		if (plan_enumerator.SolveJoinOrder()) {
-+		plan_enumerator->InitLeafPlans();
-+		if (plan_enumerator->SolveJoinOrder()) {
- 			// now reconstruct a logical plan from the query graph plan
+-			// now reconstruct a logical plan from the query graph plan
 -			query_graph_manager.plans = plan_enumerator.GetPlans();
-+			query_graph_manager.plans = plan_enumerator->GetPlans();
- 			new_logical_plan = query_graph_manager.Reconstruct(std::move(plan), relation_stats);
+-			new_logical_plan = query_graph_manager.Reconstruct(std::move(plan), relation_stats);
++		auto &query_graph = query_graph_manager.GetQueryGraphEdges();
++		unique_ptr<JoinOrderEnumerator> custom_enumerator;
++		if (current_join_order_search) {
++			custom_enumerator =
++			    current_join_order_search->CreateEnumerator(query_graph_manager, cost_model, query_graph);
++		}
++		if (custom_enumerator) {
++			custom_enumerator->InitLeafPlans();
++			if (custom_enumerator->SolveJoinOrder()) {
++				query_graph_manager.plans = custom_enumerator->GetPlans();
++				new_logical_plan = query_graph_manager.Reconstruct(std::move(plan), relation_stats);
++			} else {
++				new_logical_plan = std::move(plan);
++			}
  		} else {
- 			// Approximate enumeration can conservatively reject every remaining partition. The original tree is still
+-			// Approximate enumeration can conservatively reject every remaining partition. The original tree is still
+-			// intact and is always a valid fallback.
+-			new_logical_plan = std::move(plan);
++			PlanEnumerator plan_enumerator(query_graph_manager, cost_model, query_graph);
++			plan_enumerator.InitLeafPlans();
++			if (plan_enumerator.SolveJoinOrder()) {
++				// now reconstruct a logical plan from the query graph plan
++				query_graph_manager.plans = plan_enumerator.GetPlans();
++				new_logical_plan = query_graph_manager.Reconstruct(std::move(plan), relation_stats);
++			} else {
++				// Approximate enumeration can conservatively reject every remaining partition. The original tree is
++				// still intact and is always a valid fallback.
++				new_logical_plan = std::move(plan);
++			}
+ 		}
+ 	} else {
+ 		new_logical_plan = std::move(plan);
 diff --git a/src/optimizer/join_order/plan_enumerator.cpp b/src/optimizer/join_order/plan_enumerator.cpp
-index fbde2dfd332..c8677d03dcf 100644
+index fbde2dfd332..28c4bbd1dcb 100644
 --- a/src/optimizer/join_order/plan_enumerator.cpp
 +++ b/src/optimizer/join_order/plan_enumerator.cpp
-@@ -11,7 +11,7 @@ namespace duckdb {
+@@ -2,6 +2,7 @@
  
+ #include "duckdb/main/client_context.hpp"
+ #include "duckdb/optimizer/join_order/join_node.hpp"
++#include "duckdb/optimizer/join_order/join_order_search.hpp"
+ #include "duckdb/optimizer/join_order/query_graph_manager.hpp"
+ #include "duckdb/main/settings.hpp"
+ 
+@@ -9,6 +10,48 @@
+ 
+ namespace duckdb {
+ 
++namespace {
++
++thread_local pair<const PlanEnumerator *, JoinOrderEnumerator *> active_join_order_enumerator {nullptr, nullptr};
++
++} // namespace
++
++JoinOrderEnumerator::JoinOrderEnumerator(QueryGraphManager &query_graph_manager_p, CostModel &cost_model_p,
++                                         const QueryGraphEdges &query_graph)
++    : enumerator(query_graph_manager_p, cost_model_p, query_graph), query_graph_manager(query_graph_manager_p),
++      cost_model(cost_model_p), plans(enumerator.plans) {
++}
++
++JoinOrderEnumerator::~JoinOrderEnumerator() = default;
++
++void JoinOrderEnumerator::InitLeafPlans() {
++	enumerator.InitLeafPlans();
++}
++
++bool JoinOrderEnumerator::SolveJoinOrder() {
++	const auto saved = active_join_order_enumerator;
++	active_join_order_enumerator = {&enumerator, this};
++	struct RestoreGuard {
++		pair<const PlanEnumerator *, JoinOrderEnumerator *> previous;
++		~RestoreGuard() {
++			active_join_order_enumerator = previous;
++		}
++	} guard {saved};
++	return enumerator.SolveJoinOrder();
++}
++
++unique_ptr<DPJoinNode>
++JoinOrderEnumerator::CreateJoinTree(JoinRelationSet &set,
++                                    const vector<reference<NeighborInfo>> &possible_connections, DPJoinNode &left,
++                                    DPJoinNode &right) {
++	return enumerator.CreateJoinTree(set, possible_connections, left, right);
++}
++
++optional_ptr<DPJoinNode> JoinOrderEnumerator::EmitPair(JoinRelationSet &left, JoinRelationSet &right,
++                                                       const vector<reference<NeighborInfo>> &info) {
++	return enumerator.EmitPair(left, right, info);
++}
++
  PlanEnumerator::PlanEnumerator(QueryGraphManager &query_graph_manager, CostModel &cost_model,
                                 const QueryGraphEdges &query_graph)
--    : query_graph(query_graph), query_graph_manager(query_graph_manager), cost_model(cost_model) {
-+    : query_graph_manager(query_graph_manager), cost_model(cost_model), query_graph(query_graph) {
- }
+     : query_graph(query_graph), query_graph_manager(query_graph_manager), cost_model(cost_model) {
+@@ -192,6 +235,17 @@ unique_ptr<DPJoinNode> PlanEnumerator::CreateJoinTree(JoinRelationSet &set,
  
- static vector<unordered_set<RelationIndex>> AddSuperSets(const vector<unordered_set<RelationIndex>> &current,
+ optional_ptr<DPJoinNode> PlanEnumerator::EmitPair(JoinRelationSet &left, JoinRelationSet &right,
+                                                   const vector<reference<NeighborInfo>> &info) {
++	if (active_join_order_enumerator.first == this && active_join_order_enumerator.second) {
++		auto *delegate = active_join_order_enumerator.second;
++		active_join_order_enumerator.second = nullptr;
++		struct RestoreDelegate {
++			JoinOrderEnumerator *saved;
++			~RestoreDelegate() {
++				active_join_order_enumerator.second = saved;
++			}
++		} restore {delegate};
++		return delegate->EmitPair(left, right, info);
++	}
+ 	// get the left and right join plans
+ 	auto left_plan = plans.find(left);
+ 	auto right_plan = plans.find(right);
 diff --git a/src/optimizer/optimizer.cpp b/src/optimizer/optimizer.cpp
-index c1997736b9a..ccafe7dac14 100644
+index c1997736b9a..2c4f8c7d02d 100644
 --- a/src/optimizer/optimizer.cpp
 +++ b/src/optimizer/optimizer.cpp
 @@ -24,6 +24,7 @@
@@ -241,22 +393,17 @@ index c1997736b9a..ccafe7dac14 100644
  #include "duckdb/optimizer/limit_pushdown.hpp"
  #include "duckdb/optimizer/regex_range_filter.hpp"
  #include "duckdb/optimizer/remove_duplicate_groups.hpp"
-@@ -362,7 +363,14 @@ void Optimizer::RunBuiltInOptimizers() {
+@@ -362,8 +363,9 @@ void Optimizer::RunBuiltInOptimizers() {
  	// then we perform the join ordering optimization
  	// this also rewrites cross products + filters into joins and performs filter pushdowns
  	RunOptimizer(OptimizerType::JOIN_ORDER, [&]() {
--		JoinOrderOptimizer optimizer(context);
-+		unique_ptr<JoinOrderSearch> search;
-+		for (auto &extension : OptimizerExtension::Iterate(context)) {
-+			if (extension.join_order_search && !search) {
-+				OptimizerExtensionInput input {context, *this, extension.optimizer_info.get()};
-+				search = extension.join_order_search(input, *plan);
-+			}
-+		}
-+		JoinOrderOptimizer optimizer(context, search.get());
- 		plan = optimizer.Optimize(std::move(plan));
++		auto search = JoinOrderSearch::Create(context, *this, *plan);
+ 		JoinOrderOptimizer optimizer(context);
+-		plan = optimizer.Optimize(std::move(plan));
++		plan = optimizer.OptimizeWithSearch(std::move(plan), search.get());
  	});
  
+ 	// Reuse exact aggregate payloads exposed by filtering SEMI joins.
 diff --git a/test/optimizer/CMakeLists.txt b/test/optimizer/CMakeLists.txt
 index c6a54fdc713..e349bd774d9 100644
 --- a/test/optimizer/CMakeLists.txt
@@ -271,13 +418,14 @@ index c6a54fdc713..e349bd774d9 100644
    remove_unused_columns.cpp
 diff --git a/test/optimizer/join_order_search.cpp b/test/optimizer/join_order_search.cpp
 new file mode 100644
-index 00000000000..4951c4b5fd1
+index 00000000000..7de10828289
 --- /dev/null
 +++ b/test/optimizer/join_order_search.cpp
-@@ -0,0 +1,159 @@
+@@ -0,0 +1,167 @@
 +#include "catch.hpp"
 +#include "test_helpers.hpp"
 +
++#include "duckdb/main/client_context.hpp"
 +#include "duckdb/main/config.hpp"
 +#include "duckdb/optimizer/join_order/join_order_search.hpp"
 +#include "duckdb/optimizer/join_order/query_graph_manager.hpp"
@@ -287,7 +435,7 @@ index 00000000000..4951c4b5fd1
 +
 +namespace {
 +
-+enum class SearchKind { NONE, NATIVE, MOST_EXPENSIVE, GIVE_UP };
++enum class SearchKind { NONE, NATIVE, DECLINE_ENUMERATOR, MOST_EXPENSIVE, GIVE_UP };
 +
 +struct SearchInfo : OptimizerExtensionInfo {
 +	SearchKind kind = SearchKind::NONE;
@@ -298,9 +446,9 @@ index 00000000000..4951c4b5fd1
 +};
 +
 +//! Keeps the most expensive join tree for each set of relations
-+class MostExpensiveEnumerator : public PlanEnumerator {
++class MostExpensiveEnumerator : public JoinOrderEnumerator {
 +public:
-+	using PlanEnumerator::PlanEnumerator;
++	using JoinOrderEnumerator::JoinOrderEnumerator;
 +
 +protected:
 +	optional_ptr<DPJoinNode> EmitPair(JoinRelationSet &left, JoinRelationSet &right,
@@ -318,9 +466,9 @@ index 00000000000..4951c4b5fd1
 +	}
 +};
 +
-+class GiveUpEnumerator : public PlanEnumerator {
++class GiveUpEnumerator : public JoinOrderEnumerator {
 +public:
-+	using PlanEnumerator::PlanEnumerator;
++	using JoinOrderEnumerator::JoinOrderEnumerator;
 +
 +	bool SolveJoinOrder() override {
 +		return false;
@@ -332,16 +480,18 @@ index 00000000000..4951c4b5fd1
 +	explicit TestSearch(SearchInfo &info) : info(info) {
 +	}
 +
-+	unique_ptr<PlanEnumerator> CreateEnumerator(QueryGraphManager &query_graph_manager, CostModel &cost_model,
-+	                                            const QueryGraphEdges &query_graph) override {
++	unique_ptr<JoinOrderEnumerator> CreateEnumerator(QueryGraphManager &query_graph_manager, CostModel &cost_model,
++	                                                 const QueryGraphEdges &query_graph) override {
 +		info.groups.push_back(query_graph_manager.relation_manager.NumRelations());
 +		switch (info.kind) {
++		case SearchKind::DECLINE_ENUMERATOR:
++			return nullptr;
 +		case SearchKind::MOST_EXPENSIVE:
 +			return make_uniq<MostExpensiveEnumerator>(query_graph_manager, cost_model, query_graph);
 +		case SearchKind::GIVE_UP:
 +			return make_uniq<GiveUpEnumerator>(query_graph_manager, cost_model, query_graph);
 +		default:
-+			return make_uniq<PlanEnumerator>(query_graph_manager, cost_model, query_graph);
++			return make_uniq<JoinOrderEnumerator>(query_graph_manager, cost_model, query_graph);
 +		}
 +	}
 +
@@ -361,10 +511,7 @@ index 00000000000..4951c4b5fd1
 +shared_ptr<SearchInfo> RegisterSearch(Connection &connection, SearchKind kind) {
 +	auto info = make_shared_ptr<SearchInfo>();
 +	info->kind = kind;
-+	OptimizerExtension extension;
-+	extension.optimizer_info = info;
-+	extension.join_order_search = CreateSearch;
-+	OptimizerExtension::Register(DBConfig::GetConfig(*connection.context), std::move(extension));
++	JoinOrderSearch::Register(*connection.context->db, CreateSearch, info);
 +	return info;
 +}
 +
@@ -377,6 +524,8 @@ index 00000000000..4951c4b5fd1
 +} // namespace
 +
 +TEST_CASE("An extension can search for the join orders", "[optimizer][join_order_search]") {
++	static_assert(!std::is_polymorphic<PlanEnumerator>::value,
++	              "PlanEnumerator must remain non-polymorphic for ABI compatibility");
 +	DuckDB db(nullptr);
 +	Connection connection(db);
 +	REQUIRE_NO_FAIL(connection.Query("CREATE TABLE small AS SELECT i FROM range(10) t(i)"));
@@ -401,6 +550,12 @@ index 00000000000..4951c4b5fd1
 +	}
 +	SECTION("DuckDB's own enumerator gives the same plan") {
 +		info->kind = SearchKind::NATIVE;
++		REQUIRE(Explain(connection, three_tables) == native_plan);
++		REQUIRE(info->groups == vector<idx_t> {3});
++		check_rows();
++	}
++	SECTION("Returning nullptr from CreateEnumerator falls back to DuckDB's native PlanEnumerator") {
++		info->kind = SearchKind::DECLINE_ENUMERATOR;
 +		REQUIRE(Explain(connection, three_tables) == native_plan);
 +		REQUIRE(info->groups == vector<idx_t> {3});
 +		check_rows();

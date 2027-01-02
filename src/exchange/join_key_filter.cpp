@@ -184,9 +184,24 @@ FilterPropagateResult CheckLateStatistics(const FunctionStatisticsPruneInput &in
 	return input.bind_data->Cast<LateJoinKeyFilterData>().slot->CheckStatistics(input.ChildStats(0));
 }
 
+// Types whose SQL sort order or equality semantics differ from raw Value::operator< / raw UTF-8 byte hashing.
+bool UsesNonBinaryOrderOrHash(const LogicalType &type) {
+	if (type.id() == LogicalTypeId::TIME_TZ || type.id() == LogicalTypeId::BIT) {
+		return true;
+	}
+	if (type.id() == LogicalTypeId::VARCHAR) {
+		const auto collation = StringUtil::Lower(StringType::GetCollation(type));
+		return !collation.empty() && collation != "binary" && collation != "c" && collation != "posix";
+	}
+	return false;
+}
+
 } // namespace
 
 JoinKeyFilter::JoinKeyFilter(LogicalType key_type_p) : key_type(std::move(key_type_p)), min(key_type), max(key_type) {
+	if (UsesNonBinaryOrderOrHash(key_type)) {
+		throw InvalidInputException("runtime filter does not support non-binary-order type %s", key_type.ToString());
+	}
 }
 
 JoinKeyFilter::JoinKeyFilter(Allocator &allocator, LogicalType key_type_p, idx_t estimated_keys)
@@ -267,6 +282,8 @@ void JoinKeyFilter::Shrink(idx_t contributors) {
 	const auto keys = EstimateKeyCount();
 	if (keys > word_count * BITS_PER_WORD / MIN_BITS_PER_KEY) {
 		word_count = 0;
+		words = nullptr;
+		memory.Reset();
 		return;
 	}
 	// Another bit of the hash does not count any more, so that two words become one.
@@ -287,6 +304,8 @@ void JoinKeyFilter::Merge(const JoinKeyFilter &other) {
 	AddBounds(other.min, other.max);
 	if (word_count == 0 || other.word_count == 0) {
 		word_count = 0;
+		words = nullptr;
+		memory.Reset();
 		return;
 	}
 	// A key of the smaller filter can be in each of the words of the larger one that would shrink to its word.
@@ -322,28 +341,9 @@ idx_t JoinKeyFilter::Select(const Vector &keys, Vector &hashes, idx_t count, Sel
 	return selected;
 }
 
-namespace {
-
-// Types whose SQL sort order or equality semantics differ from raw Value::operator< / raw UTF-8 byte hashing.
-bool UsesNonBinaryOrderOrHash(const LogicalType &type) {
-	if (type.id() == LogicalTypeId::TIME_TZ || type.id() == LogicalTypeId::BIT) {
-		return true;
-	}
-	if (type.id() == LogicalTypeId::VARCHAR) {
-		const auto collation = StringUtil::Lower(StringType::GetCollation(type));
-		return !collation.empty() && collation != "binary" && collation != "c" && collation != "posix";
-	}
-	return false;
-}
-
-} // namespace
-
 bool JoinKeyFilter::MayMatchValue(const Value &val) const {
 	if (val.IsNull() || IsEmpty()) {
 		return false;
-	}
-	if (UsesNonBinaryOrderOrHash(key_type)) {
-		return true;
 	}
 	Value key;
 	if (val.type().EqualsIncludingCollation(key_type)) {
@@ -526,7 +526,8 @@ unique_ptr<JoinKeyFilter> JoinKeyFilter::Deserialize(Deserializer &deserializer)
 	auto key_type = deserializer.ReadProperty<CheckedWireType>(100, "key_type").type;
 	ValidateWireType(key_type);
 	if (key_type.IsNested() || key_type.id() == LogicalTypeId::INTERVAL || key_type.id() == LogicalTypeId::ENUM ||
-	    key_type.id() == LogicalTypeId::TYPE || key_type.id() == LogicalTypeId::SQLNULL) {
+	    key_type.id() == LogicalTypeId::TYPE || key_type.id() == LogicalTypeId::SQLNULL ||
+	    UsesNonBinaryOrderOrHash(key_type)) {
 		throw SerializationException("malformed runtime filter");
 	}
 	auto min = deserializer.ReadProperty<CheckedWireScalarValue>(101, "min").value;
@@ -538,7 +539,7 @@ unique_ptr<JoinKeyFilter> JoinKeyFilter::Deserialize(Deserializer &deserializer)
 	    !max.type().EqualsIncludingCollation(key_type) || min.IsNull() != max.IsNull()) {
 		throw SerializationException("malformed runtime filter");
 	}
-	if (!min.IsNull() && !UsesNonBinaryOrderOrHash(key_type) && min > max) {
+	if (!min.IsNull() && min > max) {
 		throw SerializationException("malformed runtime filter");
 	}
 	auto &allocator = BufferAllocator::Get(deserializer.Get<DatabaseInstance &>());
@@ -546,6 +547,7 @@ unique_ptr<JoinKeyFilter> JoinKeyFilter::Deserialize(Deserializer &deserializer)
 	result->min = std::move(min);
 	result->max = std::move(max);
 	if (word_count > 0) {
+		deserializer.CheckRemainingBytes(word_count * sizeof(uint64_t));
 		result->AllocateWords(allocator, word_count);
 	}
 	uint8_t empty = 0;

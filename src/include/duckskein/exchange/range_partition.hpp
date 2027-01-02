@@ -82,6 +82,8 @@ private:
 	VectorCache sort_keys_cache;
 	Vector sort_keys;
 	idx_t tie_breaker = 0;
+	idx_t pending_row_offset = 0;
+	bool has_pending_chunk = false;
 	bool scan_done = false;
 	idx_t flush_consumer = 0;
 	bool finished = false;
