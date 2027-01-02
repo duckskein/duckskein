@@ -20,7 +20,6 @@ namespace {
 constexpr idx_t ROWS_PER_CHECK = 256;
 constexpr idx_t MAX_EMPTY_BYTES = 256ULL * 1024ULL;
 constexpr idx_t FAST_CHUNK_BYTES = 64ULL * 1024ULL;
-constexpr idx_t FAST_DICTIONARY_BYTES = 512ULL;
 
 idx_t SaturatingAdd(idx_t a, idx_t b, idx_t cap = MAX_EMPTY_BYTES) {
 	const auto capped = MinValue(b, cap);
@@ -169,11 +168,11 @@ bool AccumulateExpandedChunkCheck(const Vector &vec, idx_t chunk_size, idx_t max
 		return chunk_size > 0 && acc_row_bytes > row_budget;
 	}
 	if (vtype == VectorType::DICTIONARY_VECTOR) {
-		const auto &child = DictionaryVector::Child(vec);
-		if (vec.GetAllocationSize() > FAST_DICTIONARY_BYTES || child.GetAllocationSize() > FAST_DICTIONARY_BYTES) {
-			return true;
+		if (TypeIsConstantSize(physical)) {
+			acc_row_bytes = SaturatingAdd(acc_row_bytes, MaxValue<idx_t>(GetTypeIdSize(physical), 1ULL), max_bytes);
+			return chunk_size > 0 && acc_row_bytes > row_budget;
 		}
-		return AccumulateExpandedChunkCheck(child, chunk_size, max_bytes, row_budget, acc_row_bytes, depth + 1);
+		return true;
 	}
 	if (vtype == VectorType::FSST_VECTOR) {
 		return true;
@@ -185,21 +184,23 @@ bool AccumulateExpandedChunkCheck(const Vector &vec, idx_t chunk_size, idx_t max
 		                                    acc_row_bytes, depth + 1);
 	}
 	if (vtype == VectorType::FLAT_VECTOR && physical == PhysicalType::VARCHAR) {
-		// AuxiliaryDataSetHolder (CASE / FlattenSlice), VectorBufferHolder (Slice), PinnedBufferHolder (table scan),
-		// and StringDeserializeHolder all report 0 from GetAllocationSize(); detect any attached auxiliary holder in
-		// O(1) while preserving the fast path for owned inline-only VARCHAR vectors.
-		if (vec.GetBufferRef()) {
-			const auto &aux = vec.Buffer().GetAuxiliaryData();
-			if (aux && !aux->data.empty()) {
-				return true;
-			}
-			const idx_t min_owned_bytes = sizeof(string_t) * chunk_size;
-			const idx_t alloc = vec.GetAllocationSize();
-			if (alloc < min_owned_bytes || alloc > min_owned_bytes + ValidityMask::ValidityMaskSize(chunk_size)) {
+		// Scan string_t lengths directly so zero-copy vectors whose strings live in external scan/sort state
+		// (ColumnDataCollection::Scan, TupleDataCollection::Scan, auxiliary holders) are always detected accurately
+		// while short/inline VARCHAR chunks still take the fast path.
+		const auto *strings = FlatVector::GetData<string_t>(vec);
+		const auto &validity = FlatVector::Validity(vec);
+		const idx_t total_budget = max_bytes / 4;
+		idx_t total_bytes = 0;
+		const bool no_nulls = validity.CannotHaveNull();
+		for (idx_t r = 0; r < chunk_size; r++) {
+			const idx_t len = (no_nulls || validity.RowIsValid(r)) ? strings[r].GetSize() : 0;
+			total_bytes = SaturatingAdd(total_bytes, sizeof(string_t) + len, total_budget + 1);
+			if (total_bytes > total_budget) {
 				return true;
 			}
 		}
-		acc_row_bytes = SaturatingAdd(acc_row_bytes, sizeof(string_t), max_bytes);
+		const idx_t avg_bytes = chunk_size > 0 ? (total_bytes + chunk_size - 1) / chunk_size : sizeof(string_t);
+		acc_row_bytes = SaturatingAdd(acc_row_bytes, avg_bytes, max_bytes);
 		return chunk_size > 0 && acc_row_bytes > row_budget;
 	}
 	if (physical == PhysicalType::STRUCT) {
@@ -220,11 +221,7 @@ bool AccumulateExpandedChunkCheck(const Vector &vec, idx_t chunk_size, idx_t max
 			return true;
 		}
 		acc_row_bytes = SaturatingAdd(acc_row_bytes, sizeof(list_entry_t), max_bytes);
-		if (chunk_size > 0 && acc_row_bytes > row_budget) {
-			return true;
-		}
-		return AccumulateExpandedChunkCheck(ListVector::GetChild(vec), chunk_size, max_bytes, row_budget, acc_row_bytes,
-		                                    depth + 1);
+		return chunk_size > 0 && acc_row_bytes > row_budget;
 	}
 	if (physical == PhysicalType::ARRAY) {
 		const idx_t array_size = ArrayType::GetSize(vec.GetType());
@@ -236,9 +233,13 @@ bool AccumulateExpandedChunkCheck(const Vector &vec, idx_t chunk_size, idx_t max
 			acc_row_bytes = SaturatingAdd(acc_row_bytes, arr_bytes, max_bytes);
 			return chunk_size > 0 && acc_row_bytes > row_budget;
 		}
+		if (array_size == 0 || chunk_size > NumericLimits<idx_t>::Maximum() / array_size) {
+			return array_size > 0;
+		}
 		idx_t child_acc = 0;
-		const idx_t child_budget = array_size > 0 ? row_budget / array_size : row_budget;
-		if (AccumulateExpandedChunkCheck(child, chunk_size, max_bytes, child_budget, child_acc, depth + 1)) {
+		const idx_t child_budget = row_budget / array_size;
+		if (AccumulateExpandedChunkCheck(child, chunk_size * array_size, max_bytes, child_budget, child_acc,
+		                                 depth + 1)) {
 			return true;
 		}
 		const idx_t arr_bytes =

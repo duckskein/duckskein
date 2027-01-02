@@ -3152,6 +3152,42 @@ TEST_CASE("Round-4 wire, snapshot scan, window, credit, and spool hardening", "[
 							REQUIRE(flushed_rows == 4097);
 							REQUIRE(flushed_batches >= 39);
 							REQUIRE(max_batch_rows <= 110);
+
+							// (d3) Zero-copy ColumnDataCollection::Scan produces FLAT_VECTOR VARCHAR strings whose
+							//      heap blocks are pinned externally in the scan state (aux is empty and
+							//      GetAllocationSize() == sizeof(string_t) * count). ChooseCreditStepRows and
+							//      RowBatch::Append must still detect the 10 KiB string lengths and pace batches.
+							ColumnDataCollection zc_col(Allocator::DefaultAllocator(), rb_types);
+							zc_col.Append(*rb_chunk);
+							ColumnDataScanState zc_scan;
+							zc_col.InitializeScan(zc_scan);
+							DataChunk zc_chunk;
+							zc_col.InitializeScanChunk(Allocator::DefaultAllocator(), zc_chunk);
+							REQUIRE(zc_col.Scan(zc_scan, zc_chunk));
+							REQUIRE(zc_chunk.size() == 2048);
+							const idx_t zc_step = RowBatch::ChooseCreditStepRows(zc_chunk, 0, RowBatch::MAX_BYTES);
+							REQUIRE(zc_step > 0);
+							REQUIRE(zc_step <= 110);
+							idx_t zc_flushes = 0;
+							idx_t zc_rows = 0;
+							idx_t zc_max_rows = 0;
+							auto on_zc_flush = [&](unique_ptr<DataChunk> &out) {
+								zc_flushes++;
+								zc_rows += out->size();
+								zc_max_rows = MaxValue(zc_max_rows, out->size());
+								auto encoded =
+								    ChunkCodec::Encode(0, *out, /*compressed=*/false, Allocator::DefaultAllocator());
+								REQUIRE(encoded.size() == 1);
+								REQUIRE(encoded[0]->GetPosition() <= RowBatch::MAX_BYTES + 65536ULL);
+								out->Reset();
+							};
+							RowBatch zc_batch(Allocator::DefaultAllocator(), rb_types);
+							zc_batch.Append(zc_chunk, *FlatVector::IncrementalSelectionVector(), zc_chunk.size(),
+							                on_zc_flush);
+							zc_batch.Flush(on_zc_flush);
+							REQUIRE(zc_rows == 2048);
+							REQUIRE(zc_flushes >= 19);
+							REQUIRE(zc_max_rows <= 110);
 						}
 
 						// (e) End-to-end distributed CASE aliased-string query where `s` actually crosses the exchange
