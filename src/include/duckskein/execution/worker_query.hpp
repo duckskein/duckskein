@@ -73,7 +73,8 @@ public:
 
 	// Registers a Worker ProducerToken (query control tasks or an executing stage's Executor token) and starts the
 	// pump thread on first use. Returns a non-zero registration ID to pass to UnregisterProducer().
-	uint64_t RegisterProducer(ProducerToken &token, bool is_stage = false);
+	uint64_t RegisterProducer(ProducerToken &token, bool is_stage = false,
+	                          std::function<void()> on_idle_poll = nullptr);
 	// Unregisters `id` and waits for any in-flight GetTaskFromProducer() call on that token (~50ns) to finish before
 	// returning, so callers may safely destroy the ProducerToken immediately afterward. Safe to call from inside a
 	// task executing on the pump thread itself.
@@ -98,6 +99,7 @@ private:
 		bool is_stage = false;
 		bool executing = false;
 		bool removed = false;
+		std::function<void()> on_idle_poll;
 	};
 	struct PumpState {
 		explicit PumpState(DatabaseInstance &db_p) : db(db_p) {
@@ -226,10 +228,45 @@ private:
 		idx_t in_flight = 0;
 		bool closed = false;
 
+		struct Guard {
+			shared_ptr<CallbackGate> gate;
+			bool active = false;
+			explicit Guard(shared_ptr<CallbackGate> g) : gate(std::move(g)) {
+				std::lock_guard<std::mutex> l(gate->lock);
+				if (!gate->closed) {
+					gate->in_flight++;
+					active = true;
+				}
+			}
+			~Guard() {
+				if (!active) {
+					return;
+				}
+				std::lock_guard<std::mutex> l(gate->lock);
+				gate->in_flight--;
+				if (gate->in_flight == 0 && gate->closed) {
+					gate->cv.notify_all();
+				}
+			}
+		};
+
 		void CloseAndWait() {
 			std::unique_lock<std::mutex> guard(lock);
 			closed = true;
 			cv.wait(guard, [this]() { return in_flight == 0; });
+		}
+	};
+
+	struct PeerCloseGuard {
+		WorkerQuery &query;
+		bool active = true;
+		void Dismiss() noexcept {
+			active = false;
+		}
+		~PeerCloseGuard() noexcept {
+			if (active) {
+				query.OnPeerStreamClosed();
+			}
 		}
 	};
 
@@ -269,7 +306,10 @@ private:
 	void DiscardFiles();
 	void ReportError(const ErrorData &error);
 	void OnTaskFinished();
-	void OnPeerStreamClosed();
+	void OnPeerStreamClosed() noexcept;
+	void ReportPeerLostNoThrow(const ErrorData &err, bool is_join, bool connected_before_close,
+	                           const ErrorData &prior_lost_error, const shared_ptr<PeerMultiplexer> &active_mux,
+	                           const string &peer_ep) noexcept;
 	// Non-blocking, allocation-free, strictly noexcept interrupt of all running stage contexts, gates, exchanges, and
 	// scheduled tasks (safe on IoReactor shard threads and CoordinatorLifecycleTask::Step OOM catch paths).
 	void InterruptRunningTasks() noexcept;

@@ -66,6 +66,7 @@ public:
 	}
 
 	uint64_t Send(MessageType type, shared_ptr<const MemoryStream> payload = nullptr);
+	uint64_t SendAndEndSession(MessageType type, shared_ptr<const MemoryStream> payload = nullptr);
 	void EndSession();
 	void Flush();
 	void Close(bool clean = false);
@@ -152,10 +153,10 @@ public:
 	// Registers this connection on its IoReactor. Must be called once after construction via shared_ptr.
 	bool Start();
 	// Requests asynchronous closure on the owning reactor shard thread.
-	void RequestClose();
+	void RequestClose() noexcept;
 	// Prevents new streams from using this connection (after removal from PeerMultiplexer) and closes it immediately
 	// once all active streams and one-shot replies finish.
-	void Retire();
+	void Retire() noexcept;
 
 	// Client-side: opens a new logical stream on this connection and optionally enqueues an initial frame
 	// (e.g., START_QUERY, JOIN_QUERY, or HELLO) atomically. Returns nullptr if the connection is closed/unhealthy.
@@ -204,7 +205,10 @@ private:
 		std::chrono::steady_clock::time_point enqueued_at {};
 	};
 
-	void NotifyWritable(uint64_t stream_id);
+	void EnqueueReadyLocked(uint64_t stream_id);
+	void NotifyReactorNoThrow(uint64_t handle) noexcept;
+	void RemoveReactorNoThrow(uint64_t handle) noexcept;
+	void NotifyWritable(uint64_t stream_id) noexcept;
 	void DetachStream(uint64_t stream_id, bool unclean, const ErrorData &error, bool ever_sent = true) noexcept;
 	bool AdvanceConnectAndHandshake();
 	bool PumpWrites();

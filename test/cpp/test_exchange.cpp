@@ -1038,8 +1038,8 @@ TEST_CASE("Participants only accept messages about their exchanges", "[exchange]
 	ExchangeOutput empty_output(0, {}, 1024, BufferAllocator::Get(*db.instance));
 	auto one_row = make_uniq<DataChunk>();
 	one_row->Initialize(BufferAllocator::Get(*db.instance), {LogicalType::INTEGER});
-	one_row->SetValue(0, 0, Value::INTEGER(1));
-	one_row->SetCardinality(1);
+	one_row->data[0].Append(Value::INTEGER(1));
+	one_row->SetChildCardinality(1);
 	empty_output.SendToAll(one_row);
 	REQUIRE(one_row->size() == 0);
 }

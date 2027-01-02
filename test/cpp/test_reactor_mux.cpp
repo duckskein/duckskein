@@ -8,6 +8,7 @@
 #include "duckdb/execution/execution_context.hpp"
 #include "duckdb/execution/executor.hpp"
 #include "duckdb/execution/operator/persistent/physical_copy_to_file.hpp"
+#include "duckdb/execution/operator/scan/physical_dummy_scan.hpp"
 #include "duckdb/execution/physical_plan_codec.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -18,6 +19,7 @@
 #include "duckdb/parallel/event.hpp"
 #include "duckdb/parallel/interrupt.hpp"
 #include "duckdb/parallel/pipeline.hpp"
+#include "duckdb/parallel/pipeline_event.hpp"
 #include "duckdb/parallel/task.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/parallel/thread_context.hpp"
@@ -3075,11 +3077,41 @@ TEST_CASE("OrderedExchangeSink, StageWakeHandle, OrderedExchangeInput, and Worke
 				OperatorSinkFinalizeInput afin {*ags, istate};
 				REQUIRE(asink.Finalize(*null_pipe, ev, *con.context, afin) == SinkFinalizeType::READY);
 				REQUIRE(ad_finished_cb);
+
+				// Also close mid-flush inside adaptive Finalize (after first BLOCKED on credit = 1) to exercise the
+				// in-loop output->IsClosed() + on_stage_finished path.
+				auto recv_ad2 = make_shared_ptr<UnorderedExchangeInput>(vector<ExchangeInput::Producer> {{[](idx_t) {},
+				                                                                                          []() {
+				                                                                                          }}},
+				                                                        1024);
+				vector<ExchangeOutput::Consumer> cad2(1);
+				cad2[0].input = recv_ad2;
+				cad2[0].producer = 0;
+				auto out_ad2 = make_shared_ptr<ExchangeOutput>(10, std::move(cad2), 1, bm.GetBufferAllocator());
+				auto gate2 = make_shared_ptr<AdaptiveRouteGate>();
+				AdaptiveSinkConfig acfg2 = acfg;
+				acfg2.route = gate2;
+				bool ad_finished_cb2 = false;
+				ExchangeSink asink2(prep, ex_ad, out_ad2, acfg2, nullptr, [&]() { ad_finished_cb2 = true; });
+				auto ags2 = asink2.GetGlobalSinkState(*con.context);
+				auto als2 = asink2.GetLocalSinkState(ectx);
+				OperatorSinkInput ain2 {*ags2, *als2, istate};
+				REQUIRE(asink2.Sink(ectx, *row_ch, ain2) == SinkResultType::NEED_MORE_INPUT);
+				REQUIRE(asink2.Sink(ectx, *row_ch, ain2) == SinkResultType::NEED_MORE_INPUT);
+				gate2->SetDecision(AdaptiveRouteMode::NORMAL, {});
+				OperatorSinkFinalizeInput afin2 {*ags2, istate};
+				// First Finalize sends chunk 1 (exhausts window=1), then blocks before chunk 2; closing consumer 0
+				// wakes Finalize into the in-loop output->IsClosed() branch.
+				REQUIRE(asink2.Finalize(*null_pipe, ev, *con.context, afin2) == SinkFinalizeType::BLOCKED);
+				out_ad2->CloseConsumer(0);
+				REQUIRE(asink2.Finalize(*null_pipe, ev, *con.context, afin2) == SinkFinalizeType::READY);
+				REQUIRE(ad_finished_cb2);
 			}
 		});
 
-		// OrderedExchangeSink budget park (blocked_higher) + UpdateMinBatchIndex BLOCKED + Finalize with remaining
-		// out_of_order/blocked_higher/credit BLOCKED.
+		// OrderedExchangeSink spills out-of-order batches exceeding max_buffered_bytes to ColumnDataCollection without
+		// blocking producer threads, drains spilled chunks in exact batch order under credit backpressure, and cleans
+		// up cleanly across UpdateMinBatchIndex, Combine, and Finalize.
 		{
 			DuckDB small_db(nullptr);
 			Connection scon(small_db);
@@ -3119,57 +3151,80 @@ TEST_CASE("OrderedExchangeSink, StageWakeHandle, OrderedExchangeInput, and Worke
 				auto sig_h = make_shared_ptr<InterruptDoneSignalState>();
 				InterruptState istate_h {weak_ptr<InterruptDoneSignalState>(sig_h)};
 
-				auto make_big_str_chunk = [&]() {
+				auto make_big_str_chunk = [&](char fill) {
 					auto ch = make_uniq<DataChunk>();
 					ch->Initialize(*scon.context, {LogicalType::VARCHAR});
-					const string payload(600, 'x');
+					const string payload(600, fill);
 					for (idx_t i = 0; i < STANDARD_VECTOR_SIZE; i++) {
 						ch->data[0].SetValue(i, Value(payload));
 					}
 					ch->SetChildCardinality(STANDARD_VECTOR_SIZE);
 					return ch;
 				};
-				auto big1 = make_big_str_chunk();
+				auto make_tag_chunk = [&](const string &tag) {
+					auto ch = make_uniq<DataChunk>();
+					ch->Initialize(*scon.context, {LogicalType::VARCHAR});
+					ch->data[0].SetValue(0, Value(tag));
+					ch->SetChildCardinality(1);
+					return ch;
+				};
+
+				// Batch 2 first chunk fits within the 1 MiB budget (buffered in chunks), second chunk overflows and
+				// migrates batch 2's existing chunk + new chunk into a BufferManager-backed ColumnDataCollection.
+				auto big2a = make_big_str_chunk('a');
+				auto big2b = make_big_str_chunk('b');
 				lb2->partition_info.batch_index = 2;
 				lb2->partition_info.min_batch_index = 0;
 				OperatorSinkInput in2 {*gs, *lb2, istate_h};
-				REQUIRE(osink.Sink(sectx, *big1, in2) == SinkResultType::NEED_MORE_INPUT);
+				REQUIRE(osink.Sink(sectx, *big2a, in2) == SinkResultType::NEED_MORE_INPUT);
+				REQUIRE(osink.Sink(sectx, *big2b, in2) == SinkResultType::NEED_MORE_INPUT);
+				OperatorSinkCombineInput cmb2 {*gs, *lb2, istate_h};
+				REQUIRE(osink.Combine(sectx, cmb2) == SinkCombineResultType::FINISHED);
 
-				auto small_ch = make_uniq<DataChunk>();
-				small_ch->Initialize(*scon.context, {LogicalType::VARCHAR});
-				small_ch->data[0].SetValue(0, Value("tiny"));
-				small_ch->SetChildCardinality(1);
+				// Batch 3 arrives out-of-order while budget is saturated: must spill without returning BLOCKED.
+				auto tag3 = make_tag_chunk("batch3");
 				lb3->partition_info.batch_index = 3;
 				lb3->partition_info.min_batch_index = 0;
 				OperatorSinkInput in3 {*gs, *lb3, istate_h};
-				REQUIRE(osink.Sink(sectx, *small_ch, in3) == SinkResultType::BLOCKED);
+				REQUIRE(osink.Sink(sectx, *tag3, in3) == SinkResultType::NEED_MORE_INPUT);
+				OperatorSinkCombineInput cmb3 {*gs, *lb3, istate_h};
+				REQUIRE(osink.Combine(sectx, cmb3) == SinkCombineResultType::FINISHED);
 
-				// Advancing min_batch from 0 -> 1 leaves batch 2 buffered (buffered_bytes >= max_buffered_bytes) so
-				// batch 3 stays in blocked_higher (exercises the non-waking ++it branch in AdvanceMinBatchLocked).
+				// Advancing min_batch from 0 -> 1 leaves batch 2 buffered.
 				lb2->partition_info.min_batch_index = 1;
 				OperatorSinkNextBatchInput um1 {*gs, *lb2, istate_h};
 				REQUIRE(osink.UpdateMinBatchIndex(sectx, um1) == SinkNextBatchType::READY);
 
+				// Advancing min_batch to 2 promotes spilled batch 2 (2 chunks) into ready_to_send; with window_bytes=1,
+				// DrainReadyToSend blocks between spilled chunks until credit is replenished.
 				lb2->partition_info.min_batch_index = 2;
 				OperatorSinkNextBatchInput um2 {*gs, *lb2, istate_h};
 				idx_t um_steps = 0;
 				while (osink.UpdateMinBatchIndex(sectx, um2) == SinkNextBatchType::BLOCKED) {
 					REQUIRE(++um_steps <= 32);
-					out->AddCredit(0, 64ULL * 1024ULL * 1024ULL);
+					// Replenish ~1.5 MiB per step (1 chunk is ~1.2 MiB) to exercise mid-spill BLOCKED + push_front.
+					out->AddCredit(0, 1500ULL * 1024ULL);
 				}
+				REQUIRE(um_steps >= 2);
+				out->AddCredit(0, 16ULL * 1024ULL * 1024ULL);
 
-				auto big2 = make_big_str_chunk();
-				lb4->partition_info.batch_index = 4;
-				lb4->partition_info.min_batch_index = 2;
+				// Batch 4 & 5 use indices 5 & 6 (> min_batch=4 after batches 2 & 3 combined), so they arrive
+				// out-of-order and spill; Finalize drains them in exact order.
+				auto big4 = make_big_str_chunk('d');
+				lb4->partition_info.batch_index = 5;
+				lb4->partition_info.min_batch_index = 4;
 				OperatorSinkInput in4 {*gs, *lb4, istate_h};
-				REQUIRE(osink.Sink(sectx, *big2, in4) == SinkResultType::NEED_MORE_INPUT);
+				REQUIRE(osink.Sink(sectx, *big4, in4) == SinkResultType::NEED_MORE_INPUT);
+				OperatorSinkCombineInput cmb4 {*gs, *lb4, istate_h};
+				REQUIRE(osink.Combine(sectx, cmb4) == SinkCombineResultType::FINISHED);
 
-				auto sig_f = make_shared_ptr<InterruptDoneSignalState>();
-				InterruptState istate_f {weak_ptr<InterruptDoneSignalState>(sig_f)};
-				lb5->partition_info.batch_index = 5;
-				lb5->partition_info.min_batch_index = 2;
-				OperatorSinkInput in5 {*gs, *lb5, istate_f};
-				REQUIRE(osink.Sink(sectx, *small_ch, in5) == SinkResultType::BLOCKED);
+				auto big5 = make_big_str_chunk('e');
+				lb5->partition_info.batch_index = 6;
+				lb5->partition_info.min_batch_index = 4;
+				OperatorSinkInput in5 {*gs, *lb5, istate_h};
+				REQUIRE(osink.Sink(sectx, *big5, in5) == SinkResultType::NEED_MORE_INPUT);
+				OperatorSinkCombineInput cmb5 {*gs, *lb5, istate_h};
+				REQUIRE(osink.Combine(sectx, cmb5) == SinkCombineResultType::FINISHED);
 
 				Executor exec(*scon.context);
 				struct DummyEvent2 : public Event {
@@ -3186,7 +3241,76 @@ TEST_CASE("OrderedExchangeSink, StageWakeHandle, OrderedExchangeInput, and Worke
 					REQUIRE(++fin_steps <= 32);
 					out->AddCredit(0, 64ULL * 1024ULL * 1024ULL);
 				}
-				sig_f->Await();
+
+				// Verify exact ordered delivery across spilled and unspilled batches:
+				// batch 2 ('a' * 2048, 'b' * 2048), batch 3 ("batch3"), batch 4 ('d' * 2048), batch 5 ('e' * 2048).
+				vector<string> got_all;
+				ExchangeReader reader;
+				while (true) {
+					ExchangeRows rows;
+					const auto pr = recv_in->Pop(reader, rows, istate_h);
+					if (pr == ExchangePopResult::FINISHED) {
+						break;
+					}
+					REQUIRE(pr == ExchangePopResult::ROWS);
+					REQUIRE(rows.chunk != nullptr);
+					for (idx_t r = 0; r < rows.chunk->size(); r++) {
+						got_all.push_back(rows.chunk->GetValue(0, r).ToString());
+					}
+				}
+				REQUIRE(got_all.size() == 4 * STANDARD_VECTOR_SIZE + 1);
+				REQUIRE(got_all[0] == string(600, 'a'));
+				REQUIRE(got_all[STANDARD_VECTOR_SIZE - 1] == string(600, 'a'));
+				REQUIRE(got_all[STANDARD_VECTOR_SIZE] == string(600, 'b'));
+				REQUIRE(got_all[2 * STANDARD_VECTOR_SIZE - 1] == string(600, 'b'));
+				REQUIRE(got_all[2 * STANDARD_VECTOR_SIZE] == "batch3");
+				REQUIRE(got_all[2 * STANDARD_VECTOR_SIZE + 1] == string(600, 'd'));
+				REQUIRE(got_all[3 * STANDARD_VECTOR_SIZE] == string(600, 'd'));
+				REQUIRE(got_all[3 * STANDARD_VECTOR_SIZE + 1] == string(600, 'e'));
+				REQUIRE(got_all[4 * STANDARD_VECTOR_SIZE] == string(600, 'e'));
+
+				// Also exercise output->IsClosed() firing mid-spill inside DrainReadyToSend (after sending chunk 1 of a
+				// 2-chunk spilled batch).
+				struct CloseOnFirstPushInput : public UnorderedExchangeInput {
+					std::function<void()> on_push;
+					CloseOnFirstPushInput(vector<Producer> p, idx_t w, std::function<void()> cb)
+					    : UnorderedExchangeInput(std::move(p), w), on_push(std::move(cb)) {
+					}
+					void Push(idx_t producer, ExchangeRows rows) override {
+						UnorderedExchangeInput::Push(producer, std::move(rows));
+						if (on_push) {
+							auto cb = std::move(on_push);
+							cb();
+						}
+					}
+				};
+				shared_ptr<ExchangeOutput> out_mid_close;
+				auto close_in =
+				    make_shared_ptr<CloseOnFirstPushInput>(vector<ExchangeInput::Producer> {{[](idx_t) {},
+				                                                                             []() {
+				                                                                             }}},
+				                                           1024, [&]() { out_mid_close->CloseConsumer(0); });
+				vector<ExchangeOutput::Consumer> cmc(1);
+				cmc[0].input = close_in;
+				cmc[0].producer = 0;
+				out_mid_close = make_shared_ptr<ExchangeOutput>(3, std::move(cmc), 64ULL * 1024ULL * 1024ULL,
+				                                                sbm.GetBufferAllocator());
+				OrderedExchangeSink osink_mc(prep, ResultOrdering::BATCH_INDEX_ORDERED, out_mid_close);
+				auto gs_mc = osink_mc.GetGlobalSinkState(*scon.context);
+				auto lb_mc = osink_mc.GetLocalSinkState(sectx);
+				lb_mc->partition_info.batch_index = 2;
+				lb_mc->partition_info.min_batch_index = 0;
+				OperatorSinkInput in_mc {*gs_mc, *lb_mc, istate_h};
+				auto mc_a = make_big_str_chunk('m');
+				auto mc_b = make_big_str_chunk('n');
+				REQUIRE(osink_mc.Sink(sectx, *mc_a, in_mc) == SinkResultType::NEED_MORE_INPUT);
+				REQUIRE(osink_mc.Sink(sectx, *mc_b, in_mc) == SinkResultType::NEED_MORE_INPUT);
+				OperatorSinkCombineInput cmb_mc {*gs_mc, *lb_mc, istate_h};
+				REQUIRE(osink_mc.Combine(sectx, cmb_mc) == SinkCombineResultType::FINISHED);
+				lb_mc->partition_info.min_batch_index = 2;
+				OperatorSinkNextBatchInput um_mc {*gs_mc, *lb_mc, istate_h};
+				REQUIRE(osink_mc.UpdateMinBatchIndex(sectx, um_mc) == SinkNextBatchType::READY);
+				REQUIRE(out_mid_close->IsClosed());
 			});
 		}
 	}
@@ -3208,8 +3332,10 @@ TEST_CASE("OrderedExchangeSink, StageWakeHandle, OrderedExchangeInput, and Worke
 			TcpListener listener(Endpoint::Parse("127.0.0.1:0"), TransportSettings());
 			auto client_fut = std::async(std::launch::async, [&]() -> pair<bool, bool> {
 				auto s = TcpStream::Connect(listener.BoundEndpoint(), {}, 5000);
-				// Send truncated/corrupt RUNTIME_FILTER payload to trigger non-CONNECTION exception.
+				// Send two corrupt RUNTIME_FILTER payloads so the first triggers QUERY_FAILED and the second exercises
+				// ReportError's idempotent early-return when `failed` is already set.
 				const data_t bad[4] = {0xFF, 0xFF, 0xFF, 0xFF};
+				s->WriteFrame(static_cast<uint16_t>(MessageType::RUNTIME_FILTER), bad, sizeof(bad), 5000, 0);
 				s->WriteFrame(static_cast<uint16_t>(MessageType::RUNTIME_FILTER), bad, sizeof(bad), 5000, 0);
 				bool saw_failed = false;
 				bool saw_stopped = false;
@@ -3224,6 +3350,42 @@ TEST_CASE("OrderedExchangeSink, StageWakeHandle, OrderedExchangeInput, and Worke
 					}
 				}
 				return {saw_failed, saw_stopped};
+			});
+			auto srv_tcp = listener.Accept();
+			REQUIRE(srv_tcp != nullptr);
+			wq.ServeCoordinator(std::move(srv_tcp));
+			const auto res = client_fut.get();
+			REQUIRE(res.first);
+			REQUIRE(res.second);
+		}
+
+		// 1b. Standalone ServeCoordinator receiving clean STOP_QUERY with end_session=true uses SendAndEndSession
+		// atomically (QUERY_STOPPED followed by SESSION_END).
+		{
+			StartQueryMessage start;
+			start.query_id = "standalone_clean_end_session";
+			start.build_id = LocalBuildId();
+			start.position = 0;
+			start.workers = {"127.0.0.1:1"};
+			WorkerQuery wq(*db.instance, TransportSettings(), start);
+
+			TcpListener listener(Endpoint::Parse("127.0.0.1:0"), TransportSettings());
+			auto client_fut = std::async(std::launch::async, [&]() -> pair<bool, bool> {
+				auto s = TcpStream::Connect(listener.BoundEndpoint(), {}, 5000);
+				WriteMessage(*s, MessageType::STOP_QUERY, StopQueryMessage {false, /*end_session=*/true}, 0);
+				bool saw_stopped = false;
+				bool saw_end = false;
+				Frame f;
+				while (s->ReadFrame(Allocator::DefaultAllocator(), f, 5000)) {
+					if (f.type == static_cast<uint16_t>(MessageType::QUERY_STOPPED)) {
+						saw_stopped = true;
+					} else if (f.type == static_cast<uint16_t>(MessageType::SESSION_END)) {
+						saw_end = true;
+						s->WriteFrame(static_cast<uint16_t>(MessageType::SESSION_END), nullptr, 0, 5000, 0);
+						break;
+					}
+				}
+				return {saw_stopped, saw_end};
 			});
 			auto srv_tcp = listener.Accept();
 			REQUIRE(srv_tcp != nullptr);
@@ -5421,10 +5583,16 @@ TEST_CASE("OrderedExchangeSink, StageWakeHandle, OrderedExchangeInput, and Worke
 					for (int mode = 0; mode < 5; mode++) {
 						if (mode == 2) {
 							// Prime an idle persistent channel in PeerMultiplexer via HELLO so JOIN_QUERY reuses it.
-							auto prime_fut = std::async(std::launch::async, [&]() {
+							auto prime_fut = std::async(std::launch::async, [&]() -> bool {
 								auto s = peer_l.Accept();
+								if (!s) {
+									return false;
+								}
 								Frame hf;
-								REQUIRE(s->ReadFrame(Allocator::DefaultAllocator(), hf, 5000));
+								if (!s->ReadFrame(Allocator::DefaultAllocator(), hf, 5000)) {
+									s->Close();
+									return false;
+								}
 								HelloReply hr;
 								hr.build_id = LocalBuildId();
 								WriteMessage(*s, MessageType::HELLO_REPLY, hr, hf.stream_id);
@@ -5444,6 +5612,7 @@ TEST_CASE("OrderedExchangeSink, StageWakeHandle, OrderedExchangeInput, and Worke
 								if (s2) {
 									s2->Close();
 								}
+								return true;
 							});
 							PeerMultiplexer::Get(*wdb.instance)->SendHello(peer_ep, TransportSettings(), 5000);
 							auto wq = make_shared_ptr<WorkerQuery>(*wdb.instance, kPlainTransportSettings,
@@ -5478,7 +5647,7 @@ TEST_CASE("OrderedExchangeSink, StageWakeHandle, OrderedExchangeInput, and Worke
 							cli->Close();
 							REQUIRE(ff.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
 							mc->RequestClose();
-							prime_fut.get();
+							REQUIRE(prime_fut.get());
 							continue;
 						}
 						PeerMultiplexer::Get(*wdb.instance)->Invalidate(peer_ep);
@@ -5486,13 +5655,16 @@ TEST_CASE("OrderedExchangeSink, StageWakeHandle, OrderedExchangeInput, and Worke
 						auto peer_joined_f = peer_joined_p.get_future();
 						std::promise<void> peer_done_p;
 						auto peer_done_f = peer_done_p.get_future();
-						auto peer_fut = std::async(std::launch::async, [&]() {
+						auto peer_fut = std::async(std::launch::async, [&]() -> bool {
 							auto s = peer_l.Accept();
 							if (!s) {
-								return;
+								return false;
 							}
 							Frame jf;
-							REQUIRE(s->ReadFrame(Allocator::DefaultAllocator(), jf, 5000));
+							if (!s->ReadFrame(Allocator::DefaultAllocator(), jf, 5000)) {
+								s->Close();
+								return false;
+							}
 							peer_joined_p.set_value();
 							if (mode == 0) {
 								// Malformed EXCHANGE_ROWS payload -> ReportError inside ConnectToWorkersMux on_message.
@@ -5512,6 +5684,7 @@ TEST_CASE("OrderedExchangeSink, StageWakeHandle, OrderedExchangeInput, and Worke
 								peer_done_f.wait();
 							}
 							s->Close();
+							return true;
 						});
 						struct PeerGuard {
 							TcpListener &l;
@@ -5583,7 +5756,7 @@ TEST_CASE("OrderedExchangeSink, StageWakeHandle, OrderedExchangeInput, and Worke
 						cli->Close();
 						REQUIRE(ff.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
 						mc->RequestClose();
-						peer_fut.get();
+						REQUIRE(peer_fut.get());
 					}
 
 					// Subcase 3: AttachPeerStream malformed message (twice -> duplicate ReportError early return) +
@@ -5969,10 +6142,16 @@ TEST_CASE("OrderedExchangeSink, StageWakeHandle, OrderedExchangeInput, and Worke
 							hdb.LoadStaticExtension<DuckskeinExtension>();
 							auto hmux = PeerMultiplexer::Get(*hdb.instance);
 							TcpListener hl(Endpoint::Parse("127.0.0.1:0"), TransportSettings());
-							auto hsrv = std::async(std::launch::async, [&]() {
+							auto hsrv = std::async(std::launch::async, [&]() -> bool {
 								auto s = hl.Accept();
+								if (!s) {
+									return false;
+								}
 								Frame hf;
-								REQUIRE(s->ReadFrame(Allocator::DefaultAllocator(), hf, 5000));
+								if (!s->ReadFrame(Allocator::DefaultAllocator(), hf, 5000)) {
+									s->Close();
+									return false;
+								}
 								// Send two non-HELLO_REPLY frames back-to-back on the HELLO stream.
 								s->WriteFrame(static_cast<uint16_t>(MessageType::QUERY_STOPPED), nullptr, 0, 5000,
 								              hf.stream_id);
@@ -5984,11 +6163,12 @@ TEST_CASE("OrderedExchangeSink, StageWakeHandle, OrderedExchangeInput, and Worke
 								} catch (const std::exception &) {
 								}
 								s->Close();
+								return true;
 							});
 							REQUIRE_THROWS_WITH(
 							    hmux->SendHello(hl.BoundEndpoint().ToString(), TransportSettings(), 5000),
 							    Contains("unexpected reply to HELLO"));
-							hsrv.get();
+							REQUIRE(hsrv.get());
 						}
 
 						r->Stop();
@@ -6086,6 +6266,1525 @@ TEST_CASE("OrderedExchangeSink, StageWakeHandle, OrderedExchangeInput, and Worke
 						stop_ml.store(true);
 						ml.Stop();
 						msrv.get();
+					}
+
+					// WorkerTaskPump on_idle_poll callback fires on idle stage producer ticks and is fenced by
+					// UnregisterProducer().
+					{
+						DuckDB pdb(nullptr);
+						auto pump = WorkerTaskPump::Get(*pdb.instance);
+						auto &scheduler = TaskScheduler::GetScheduler(*pdb.instance);
+						auto tok = scheduler.CreateProducer();
+						std::mutex pm;
+						std::condition_variable pcv;
+						idx_t poll_hits = 0;
+						const uint64_t reg_id = pump->RegisterProducer(*tok, /*is_stage=*/true, [&]() {
+							std::lock_guard<std::mutex> guard(pm);
+							poll_hits++;
+							pcv.notify_all();
+						});
+						struct UnregGuard {
+							shared_ptr<WorkerTaskPump> &pump;
+							uint64_t id;
+							~UnregGuard() {
+								if (id != 0) {
+									pump->UnregisterProducer(id);
+								}
+							}
+						} unreg_guard {pump, reg_id};
+						REQUIRE(reg_id != 0);
+						pump->WakeIfNeeded();
+						{
+							std::unique_lock<std::mutex> guard(pm);
+							REQUIRE(pcv.wait_for(guard, std::chrono::seconds(2), [&]() { return poll_hits > 0; }));
+						}
+					}
+
+					// Link::SendAndEndSession and MuxStreamHandle::SendAndEndSession enqueue final frame + SESSION_END
+					// atomically, reject oversized payloads, and drop subsequent sends cleanly.
+					{
+						// 1. Standalone buffered Link path (pre-mux).
+						Link standalone(Allocator::DefaultAllocator());
+						data_t dummy[1] = {0};
+						auto oversized = make_shared_ptr<MemoryStream>(dummy, TcpStream::MAX_FRAME_PAYLOAD_BYTES + 64);
+						oversized->SetPosition(TcpStream::MAX_FRAME_PAYLOAD_BYTES + 1);
+						REQUIRE_THROWS_WITH(standalone.SendAndEndSession(MessageType::QUERY_STOPPED, oversized),
+						                    Catch::Matchers::Contains("MESSAGE_TOO_LARGE"));
+						const uint64_t seq = standalone.SendAndEndSession(MessageType::QUERY_STOPPED);
+						REQUIRE(seq == 1);
+						REQUIRE(standalone.SendAndEndSession(MessageType::QUERY_STOPPED) == 0);
+						REQUIRE(standalone.HasPending(MessageType::QUERY_STOPPED));
+						REQUIRE(standalone.HasPending(MessageType::SESSION_END));
+						standalone.Close();
+
+						// 2. Attached MuxStreamHandle path delivers large backpressured payload + QUERY_STOPPED +
+						// SESSION_END in exact order (also exercises socket WANT_WRITE partial writes and idle retire).
+						TcpListener sl(Endpoint::Parse("127.0.0.1:0"), TransportSettings());
+						std::promise<void> release_read;
+						auto release_read_fut = release_read.get_future();
+						std::atomic<bool> release_done {false};
+						std::atomic<bool> accepted_ok {false};
+						std::atomic<idx_t> big_payload_bytes {0};
+						std::atomic<bool> saw_stopped {false};
+						std::atomic<bool> saw_session_end {false};
+						std::atomic<bool> order_ok {true};
+						auto srv_fut = std::async(std::launch::async, [&]() {
+							auto s = sl.Accept();
+							if (!s) {
+								return;
+							}
+							accepted_ok.store(true);
+							// Hold reading until client has queued a multi-MiB frame to exercise non-blocking
+							// WANT_WRITE backpressure in MuxConnection::PumpWrites.
+							release_read_fut.wait();
+							Frame f;
+							while (s->ReadFrame(Allocator::DefaultAllocator(), f, 5000)) {
+								if (f.type == static_cast<uint16_t>(MessageType::EXCHANGE_ROWS)) {
+									big_payload_bytes.fetch_add(f.payload.GetSize());
+								} else if (f.type == static_cast<uint16_t>(MessageType::QUERY_STOPPED)) {
+									if (saw_session_end.load()) {
+										order_ok.store(false);
+									}
+									saw_stopped.store(true);
+								} else if (f.type == static_cast<uint16_t>(MessageType::SESSION_END)) {
+									if (!saw_stopped.load()) {
+										order_ok.store(false);
+									}
+									saw_session_end.store(true);
+									break;
+								}
+							}
+							s->Close();
+						});
+						struct ServerCleanupGuard {
+							TcpListener &listener;
+							std::promise<void> &release;
+							std::atomic<bool> &done;
+							~ServerCleanupGuard() {
+								if (!done.exchange(true)) {
+									release.set_value();
+								}
+								listener.Stop();
+							}
+						} server_cleanup {sl, release_read, release_done};
+						DuckDB mdb(nullptr);
+						auto reactor = make_shared_ptr<IoReactor>(1);
+						{
+							PeerMultiplexer mux(*mdb.instance, reactor);
+							Link mux_link(Allocator::DefaultAllocator());
+							auto stream = mux.OpenStream(
+							    sl.BoundEndpoint().ToString(), TransportSettings(), Allocator::DefaultAllocator(), 5000,
+							    [](MessageType, AllocatedData) {}, [](const MuxStreamCloseInfo &) {});
+							REQUIRE(mux_link.AttachMux(stream));
+							// Queue several 1 MiB frames before server drains so socket send buffer fills (WANT_WRITE).
+							constexpr idx_t BIG_SIZE = 1024ULL * 1024ULL;
+							vector<data_t> big_buf(BIG_SIZE, 0x5A);
+							for (idx_t n = 0; n < 4; n++) {
+								auto payload = make_shared_ptr<MemoryStream>(Allocator::DefaultAllocator());
+								payload->WriteData(big_buf.data(), big_buf.size());
+								REQUIRE(mux_link.Send(MessageType::EXCHANGE_ROWS, std::move(payload)) > 0);
+							}
+							REQUIRE(mux_link.SendAndEndSession(MessageType::QUERY_STOPPED) > 0);
+							REQUIRE(mux_link.SendAndEndSession(MessageType::QUERY_STOPPED) == 0);
+							REQUIRE(stream->SendAndEndSession(MessageType::QUERY_STOPPED) == 0);
+							if (!release_done.exchange(true)) {
+								release_read.set_value();
+							}
+							mux_link.Flush();
+							srv_fut.get();
+							REQUIRE(accepted_ok.load());
+							REQUIRE(big_payload_bytes.load() == 4 * BIG_SIZE);
+							REQUIRE(order_ok.load());
+							REQUIRE(saw_stopped.load());
+							REQUIRE(saw_session_end.load());
+							// Retire an idle connection cleanly via OnWakeup, wait for reactor shard detach, then
+							// verify post-close fast-paths with zero concurrency against the shard thread.
+							auto conn = stream->Connection();
+							stream->Close();
+							if (conn) {
+								conn->Retire();
+								conn->RequestClose();
+								WaitUntil([&]() { return reactor->ActiveConnections() == 0; });
+								REQUIRE_FALSE(conn->OnReadable());
+								REQUIRE_FALSE(conn->OnWritable());
+								conn->SendOneShotReply(stream->StreamId(), MessageType::HEARTBEAT);
+								auto s2 =
+								    conn->OpenStream(Allocator::DefaultAllocator(), 5000, nullptr, nullptr, false);
+								REQUIRE(s2 == nullptr);
+							}
+
+							// Exercise PeerMultiplexer::OpenStream against a refused port (fast-fail !IsUsable path).
+							{
+								string refused_ep;
+								{
+									TcpListener unused_l(Endpoint::Parse("127.0.0.1:0"), TransportSettings());
+									refused_ep = unused_l.BoundEndpoint().ToString();
+									unused_l.Stop();
+								}
+								std::promise<void> refused_closed;
+								auto refused_fut = refused_closed.get_future();
+								auto rs = mux.OpenStream(
+								    refused_ep, TransportSettings(), Allocator::DefaultAllocator(), 2000,
+								    [](MessageType, AllocatedData) {},
+								    [&](const MuxStreamCloseInfo &) { refused_closed.set_value(); });
+								REQUIRE(refused_fut.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+								rs->Close();
+							}
+
+							// Exercises PeerMultiplexer::CloseAll() -> SendHello closed rejection.
+							mux.CloseAll();
+							REQUIRE_THROWS_WITH(
+							    mux.SendHello(sl.BoundEndpoint().ToString(), TransportSettings(), 500, nullptr),
+							    Catch::Matchers::Contains("closing"));
+						}
+						reactor->Stop();
+					}
+
+					// Link closed fast-paths and TcpStream WaitUntil cancel/closed paths.
+					{
+						Link closed_link(Allocator::DefaultAllocator());
+						closed_link.Close();
+						REQUIRE_FALSE(closed_link.AttachMux(nullptr));
+						REQUIRE(closed_link.Send(MessageType::HEARTBEAT) == 0);
+
+						TcpListener cl(Endpoint::Parse("127.0.0.1:0"), TransportSettings());
+						auto cli_ep = cl.BoundEndpoint();
+						auto cli_fut = std::async(std::launch::async, [&]() {
+							return TcpStream::Connect(cli_ep, TransportSettings(), 2000);
+						});
+						auto srv = cl.Accept();
+						auto cli = cli_fut.get();
+						REQUIRE(srv != nullptr);
+						REQUIRE(cli != nullptr);
+						Frame unused_f;
+						// Poll slice until deadline expires (timeout_ms = 60ms).
+						REQUIRE_THROWS_AS(cli->ReadFrame(Allocator::DefaultAllocator(), unused_f, 60),
+						                  ConnectionException);
+						// Closed stream fast-path in TryReadBytes / TryWriteBytes / WaitUntil.
+						cli->Close();
+						idx_t io_n = 0;
+						data_t byte = 0;
+						REQUIRE(cli->TryReadBytes(&byte, 1, io_n) == IoStatus::CLOSED);
+						REQUIRE(cli->TryWriteBytes(&byte, 1, io_n) == IoStatus::CLOSED);
+						REQUIRE(cli->TryReadBytes(&byte, 0, io_n) == IoStatus::OK);
+						REQUIRE(cli->TryWriteBytes(&byte, 0, io_n) == IoStatus::OK);
+						REQUIRE(cli->TryStepConnect() == IoStatus::OK);
+						REQUIRE(cli->TryStepHandshake() == IoStatus::OK);
+						// MuxConnection::Start() on a stopped reactor fails cleanly and cleans up streams/fd.
+						{
+							auto stopped_reactor = make_shared_ptr<IoReactor>(1);
+							stopped_reactor->Stop();
+							auto mc_fail = make_shared_ptr<MuxConnection>(stopped_reactor, std::move(srv), true,
+							                                              std::chrono::milliseconds(500), 500);
+							auto st_fail = mc_fail->OpenStream(Allocator::DefaultAllocator(), 500, nullptr, nullptr,
+							                                   false, MessageType::HEARTBEAT, nullptr, true);
+							REQUIRE(st_fail != nullptr);
+							REQUIRE_FALSE(mc_fail->Start());
+							REQUIRE(mc_fail->IsClosing());
+							// Closed MuxStreamHandle fast paths (Send/SendAndEndSession/EndSession on closed conn).
+							st_fail->Close();
+							REQUIRE(st_fail->Send(MessageType::HEARTBEAT) == 0);
+							REQUIRE(st_fail->SendAndEndSession(MessageType::HEARTBEAT) == 0);
+							st_fail->EndSession();
+						}
+						// Peer closes mid-TLS handshake -> TryStepHandshake throws ConnectionException cleanly.
+						{
+							TestCertificates certs;
+							TransportSettings tls_srv = certs.Node();
+							TransportSettings tls_cli = certs.Node();
+							TcpListener tl(Endpoint::Parse("127.0.0.1:0"), tls_srv);
+							auto tl_ep = tl.BoundEndpoint();
+							auto close_srv = std::async(std::launch::async, [&]() {
+								auto s = tl.Accept();
+								if (s) {
+									s->Close();
+								}
+							});
+							auto tcli = TcpStream::ConnectAsync(tl_ep, tls_cli);
+							// Step until closed or error.
+							bool saw_error = false;
+							auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+							while (std::chrono::steady_clock::now() < deadline) {
+								try {
+									if (tcli->IsConnectPending()) {
+										tcli->TryStepConnect();
+									} else if (tcli->NeedsHandshake()) {
+										auto hs = tcli->TryStepHandshake();
+										if (hs == IoStatus::OK || hs == IoStatus::CLOSED) {
+											break;
+										}
+									} else {
+										break;
+									}
+								} catch (const ConnectionException &) {
+									saw_error = true;
+									break;
+								}
+								std::this_thread::yield();
+							}
+							REQUIRE(saw_error);
+							tcli->Close();
+							REQUIRE(tcli->TryStepHandshake() == IoStatus::CLOSED);
+							close_srv.get();
+							tl.Stop();
+						}
+						cl.Stop();
+					}
+
+					// OrderedExchangeInput::Pop throws cleanly if Fail() arrives mid-spill scan.
+					{
+						DuckDB sdb(nullptr);
+						auto &bm = BufferManager::GetBufferManager(*sdb.instance);
+						const vector<LogicalType> types = {LogicalType::BIGINT};
+						vector<ExchangeInput::Producer> prods(2);
+						for (idx_t p = 0; p < 2; p++) {
+							prods[p].grant_credit = [](idx_t) {
+							};
+							prods[p].close = []() {
+							};
+						}
+						OrderedExchangeInput input(std::move(prods), 64ULL * 1024ULL, 1, nullptr, &bm, types);
+						// Push > STANDARD_VECTOR_SIZE rows to producer 1 so spilled batch 0 spans 2 scan chunks.
+						for (idx_t c = 0; c < 2; c++) {
+							auto ch = make_uniq<DataChunk>();
+							ch->Initialize(Allocator::DefaultAllocator(), types);
+							for (idx_t r = 0; r < STANDARD_VECTOR_SIZE; r++) {
+								ch->data[0].Append(Value::BIGINT(static_cast<int64_t>(c * STANDARD_VECTOR_SIZE + r)));
+							}
+							ch->CheckCardinality(STANDARD_VECTOR_SIZE);
+							ExchangeRows er;
+							er.count = ch->size();
+							er.bytes = ch->size() * sizeof(int64_t);
+							er.chunk = std::move(ch);
+							input.Push(1, std::move(er));
+						}
+						ExchangeReader r0;
+						ExchangeRows out;
+						auto sig = make_shared_ptr<InterruptDoneSignalState>();
+						InterruptState dummy_int {weak_ptr<InterruptDoneSignalState>(sig)};
+						REQUIRE(input.Pop(r0, out, dummy_int) == ExchangePopResult::BLOCKED);
+						input.Finish(0);
+						input.Finish(1);
+						// First Pop starts scanning producer 1's spilled batch 0; Fail() before next Pop must throw.
+						REQUIRE(input.Pop(r0, out, dummy_int) == ExchangePopResult::ROWS);
+						REQUIRE(r0.spilled != nullptr);
+						input.Fail(ErrorData(InvalidInputException("mid-spill fail")));
+						REQUIRE_THROWS_WITH(input.Pop(r0, out, dummy_int), Catch::Matchers::Contains("mid-spill fail"));
+					}
+
+					// OrderedExchangeInput::Pop handles a spilled producer batch with 0 rows cleanly.
+					{
+						DuckDB sdb(nullptr);
+						auto &bm = BufferManager::GetBufferManager(*sdb.instance);
+						const vector<LogicalType> types = {LogicalType::BIGINT};
+						vector<ExchangeInput::Producer> prods(2);
+						for (idx_t p = 0; p < 2; p++) {
+							prods[p].grant_credit = [](idx_t) {
+							};
+							prods[p].close = []() {
+							};
+						}
+						OrderedExchangeInput input(std::move(prods), 64ULL * 1024ULL, 1, nullptr, &bm, types);
+						auto empty_ch = make_uniq<DataChunk>();
+						empty_ch->Initialize(Allocator::DefaultAllocator(), types);
+						empty_ch->CheckCardinality(0);
+						ExchangeRows er;
+						er.count = 0;
+						er.bytes = 64ULL * 1024ULL;
+						er.chunk = std::move(empty_ch);
+						input.Push(1, std::move(er));
+						ExchangeReader r0;
+						ExchangeRows out;
+						auto sig = make_shared_ptr<InterruptDoneSignalState>();
+						InterruptState dummy_int {weak_ptr<InterruptDoneSignalState>(sig)};
+						REQUIRE(input.Pop(r0, out, dummy_int) == ExchangePopResult::BLOCKED);
+						input.Finish(0);
+						input.Finish(1);
+						REQUIRE(input.Pop(r0, out, dummy_int) == ExchangePopResult::FINISHED);
+					}
+
+					// MuxConnection max_streams limit, pre-closed server stream rejection, duplicate-channel
+					// retirement, handshake timeout, idle Retire(), and stopped-reactor / closed-stream handling.
+					{
+						struct ScopeGuard {
+							std::function<void()> fn;
+							~ScopeGuard() {
+								if (fn) {
+									fn();
+								}
+							}
+						};
+
+						TransportSettings plain;
+
+						// 1. Server callback returning a pre-closed stream triggers DispatchFrame's reject_created path
+						//    and sends one-shot SESSION_END to the client without closing the connection.
+						{
+							std::mutex srv_lock;
+							std::condition_variable srv_cv;
+							bool srv_rejected = false;
+							shared_ptr<MuxConnection> srv_conn;
+							shared_ptr<MuxConnection> cli_conn;
+							auto reactor = make_shared_ptr<IoReactor>(1);
+							TcpListener ml(Endpoint::Parse("127.0.0.1:0"), plain);
+							const auto ep = ml.BoundEndpoint();
+
+							auto accept_fut = std::async(std::launch::async, [&]() -> bool {
+								auto s = ml.Accept();
+								if (!s) {
+									return false;
+								}
+								auto conn = make_shared_ptr<MuxConnection>(
+								    reactor, std::move(s), /*is_server=*/true, std::chrono::milliseconds(5000), 5000,
+								    &Allocator::DefaultAllocator(),
+								    [&](const shared_ptr<MuxConnection> &c, uint64_t sid, MessageType, AllocatedData) {
+									    auto h =
+									        make_shared_ptr<MuxStreamHandle>(c, sid, Allocator::DefaultAllocator(),
+									                                         5000, nullptr, nullptr, false, 0, true);
+									    // Pre-close handle before returning so DispatchFrame takes reject_created path.
+									    h->Close(/*clean=*/true);
+									    {
+										    std::lock_guard<std::mutex> g(srv_lock);
+										    srv_rejected = true;
+									    }
+									    srv_cv.notify_all();
+									    return h;
+								    },
+								    nullptr, /*max_streams=*/1);
+								if (!conn->Start()) {
+									return false;
+								}
+								{
+									std::lock_guard<std::mutex> g(srv_lock);
+									srv_conn = std::move(conn);
+								}
+								srv_cv.notify_all();
+								return true;
+							});
+							ScopeGuard cleanup {[&]() {
+								ml.Stop();
+								if (accept_fut.valid()) {
+									accept_fut.wait();
+								}
+								if (cli_conn) {
+									cli_conn->RequestClose();
+								}
+								shared_ptr<MuxConnection> sc;
+								{
+									std::lock_guard<std::mutex> g(srv_lock);
+									sc = srv_conn;
+								}
+								if (sc) {
+									sc->RequestClose();
+								}
+								reactor->Stop();
+							}};
+
+							auto cli_tcp = TcpStream::ConnectAsync(ep, plain);
+							cli_conn = make_shared_ptr<MuxConnection>(reactor, std::move(cli_tcp), /*is_server=*/false,
+							                                          std::chrono::milliseconds(5000), 5000, nullptr,
+							                                          nullptr, nullptr, /*max_streams=*/1);
+							auto s1 = cli_conn->OpenStream(Allocator::DefaultAllocator(), 5000, nullptr, nullptr, false,
+							                               MessageType::HELLO, nullptr, /*send_initial=*/true, 0);
+							REQUIRE(s1 != nullptr);
+							// max_streams == 1 rejects a second concurrent stream cleanly.
+							auto s2 = cli_conn->OpenStream(Allocator::DefaultAllocator(), 5000, nullptr, nullptr, false,
+							                               MessageType::HELLO, nullptr, /*send_initial=*/false, 0);
+							REQUIRE(s2 == nullptr);
+							REQUIRE_FALSE(cli_conn->IsUsable());
+							REQUIRE(cli_conn->Start());
+							REQUIRE(accept_fut.get());
+
+							// Wait for server rejection and client stream error via one-shot SESSION_END.
+							const auto s1_err = s1->WaitClosed();
+							REQUIRE(s1_err.HasError());
+							{
+								std::unique_lock<std::mutex> g(srv_lock);
+								REQUIRE(srv_cv.wait_for(g, std::chrono::seconds(5),
+								                        [&]() { return srv_rejected && srv_conn != nullptr; }));
+							}
+							// Closing connection makes SendOneShotReply a no-op and Retire() closes immediately.
+							cli_conn->Retire();
+							srv_conn->RequestClose();
+							cli_conn->RequestClose();
+
+							// Exercise OnClosed() with empty ErrorData on a disposable listener so `ml` is untouched.
+							{
+								TcpListener empty_ml(Endpoint::Parse("127.0.0.1:0"), plain);
+								auto empty_tcp = TcpStream::ConnectAsync(empty_ml.BoundEndpoint(), plain);
+								auto closed_conn = make_shared_ptr<MuxConnection>(
+								    reactor, std::move(empty_tcp),
+								    /*is_server=*/false, std::chrono::milliseconds(5000), 5000);
+								closed_conn->OnClosed(ErrorData());
+								closed_conn->SendOneShotReply(1, MessageType::SESSION_END);
+								REQUIRE_FALSE(closed_conn->IsUsable());
+								empty_ml.Stop();
+							}
+						}
+
+						// 2. PeerMultiplexer duplicate channel retirement (allow_reuse=false while a usable persistent
+						//    channel already exists for the same endpoint) + write backpressure (WANT_WRITE).
+						{
+							DuckDB mdb(nullptr);
+							auto reactor = make_shared_ptr<IoReactor>(1);
+							auto mux = make_shared_ptr<PeerMultiplexer>(*mdb.instance, reactor,
+							                                            std::chrono::milliseconds(5000));
+							TcpListener bp_ml(Endpoint::Parse("127.0.0.1:0"), plain);
+							const string bp_ep_str = bp_ml.BoundEndpoint().ToString();
+
+							std::atomic<idx_t> received_frames {0};
+							std::mutex bp_lock;
+							std::condition_variable bp_cv;
+							vector<shared_ptr<MuxConnection>> bp_conns;
+							shared_ptr<MuxStreamHandle> m1;
+							shared_ptr<MuxStreamHandle> m2;
+							auto bp_accept = std::async(std::launch::async, [&]() -> bool {
+								for (idx_t cidx = 0; cidx < 2; cidx++) {
+									auto s = bp_ml.Accept();
+									if (!s) {
+										return false;
+									}
+									auto c = make_shared_ptr<MuxConnection>(
+									    reactor, std::move(s), /*is_server=*/true, std::chrono::milliseconds(5000),
+									    5000, &Allocator::DefaultAllocator(),
+									    [&](const shared_ptr<MuxConnection> &mc, uint64_t sid, MessageType,
+									        AllocatedData) {
+										    {
+											    std::lock_guard<std::mutex> g(bp_lock);
+											    received_frames.fetch_add(1, std::memory_order_relaxed);
+										    }
+										    bp_cv.notify_all();
+										    return make_shared_ptr<MuxStreamHandle>(
+										        mc, sid, Allocator::DefaultAllocator(), 5000,
+										        [&](MessageType, AllocatedData) {
+											        {
+												        std::lock_guard<std::mutex> g(bp_lock);
+												        received_frames.fetch_add(1, std::memory_order_relaxed);
+											        }
+											        bp_cv.notify_all();
+										        },
+										        nullptr, false, 0, true);
+									    });
+									if (!c->Start()) {
+										return false;
+									}
+									std::lock_guard<std::mutex> g(bp_lock);
+									bp_conns.push_back(std::move(c));
+								}
+								return true;
+							});
+							ScopeGuard cleanup {[&]() {
+								bp_ml.Stop();
+								if (bp_accept.valid()) {
+									bp_accept.wait();
+								}
+								if (m2) {
+									m2->Close(/*clean=*/true);
+								}
+								if (m1) {
+									m1->Close(/*clean=*/true);
+								}
+								{
+									std::lock_guard<std::mutex> g(bp_lock);
+									for (auto &c : bp_conns) {
+										c->RequestClose();
+									}
+								}
+								mux->CloseAll();
+								reactor->Stop();
+							}};
+
+							m1 =
+							    mux->OpenStream(bp_ep_str, plain, Allocator::DefaultAllocator(), 5000, nullptr, nullptr,
+							                    /*allow_reuse=*/true, MessageType::EXCHANGE_ROWS, nullptr, true);
+							// Second stream with allow_reuse=false dials fresh while channel[ep] is usable -> retires
+							// on close.
+							m2 =
+							    mux->OpenStream(bp_ep_str, plain, Allocator::DefaultAllocator(), 5000, nullptr, nullptr,
+							                    /*allow_reuse=*/false, MessageType::EXCHANGE_ROWS, nullptr, true);
+							REQUIRE(m1 != nullptr);
+							REQUIRE(m2 != nullptr);
+							// Burst frames to exercise socket write backpressure (WANT_WRITE) on loopback.
+							auto big_payload = make_shared_ptr<MemoryStream>();
+							vector<data_t> zeroes(65536, 0x5A);
+							big_payload->WriteData(zeroes.data(), zeroes.size());
+							for (idx_t f = 0; f < 32; f++) {
+								m2->Send(MessageType::EXCHANGE_ROWS, big_payload);
+							}
+							m2->Flush();
+							REQUIRE(bp_accept.get());
+							{
+								std::unique_lock<std::mutex> g(bp_lock);
+								REQUIRE(bp_cv.wait_for(g, std::chrono::seconds(5),
+								                       [&]() { return received_frames.load() >= 34; }));
+							}
+						}
+
+						// 3. Stopped-reactor / invalid-handle guards, PeerMultiplexer CloseAll() ->
+						// SendHello/OpenStream
+						//    rejection, idle MuxConnection::Retire() via OnWakeup, and TLS handshake timeout (OnTimer).
+						{
+							auto stopped_reactor = make_shared_ptr<IoReactor>(1);
+							REQUIRE(stopped_reactor->Register(nullptr) == 0);
+							stopped_reactor->Notify(0);
+							stopped_reactor->Remove(0);
+							REQUIRE(stopped_reactor->ScheduleTimer(std::chrono::steady_clock::now(), nullptr) == 0);
+							stopped_reactor->Stop();
+							REQUIRE(stopped_reactor->ScheduleTimer(std::chrono::steady_clock::now(), []() {}) == 0);
+
+							TcpListener sl(Endpoint::Parse("127.0.0.1:0"), plain);
+							const auto s_ep = sl.BoundEndpoint();
+							ScopeGuard sl_guard {[&]() {
+								sl.Stop();
+							}};
+							auto s_tcp = TcpStream::ConnectAsync(s_ep, plain);
+							auto unstarted = make_shared_ptr<MuxConnection>(stopped_reactor, std::move(s_tcp), false,
+							                                                std::chrono::milliseconds(5000), 5000);
+							REQUIRE_FALSE(unstarted->Start());
+
+							DuckDB cdb(nullptr);
+							auto smux = make_shared_ptr<PeerMultiplexer>(*cdb.instance, stopped_reactor,
+							                                             std::chrono::milliseconds(5000));
+							REQUIRE_THROWS_AS(smux->OpenStream(s_ep.ToString(), plain, Allocator::DefaultAllocator(),
+							                                   5000, nullptr, nullptr, true, MessageType::EXCHANGE_ROWS,
+							                                   nullptr, false),
+							                  ConnectionException);
+							smux->CloseAll();
+							REQUIRE_THROWS_AS(smux->SendHello(s_ep.ToString(), plain, 5000), ConnectionException);
+							REQUIRE_THROWS_AS(smux->OpenStream(s_ep.ToString(), plain, Allocator::DefaultAllocator(),
+							                                   5000, nullptr, nullptr, true, MessageType::EXCHANGE_ROWS,
+							                                   nullptr, false),
+							                  ConnectionException);
+						}
+
+						// 4. Idle MuxConnection::Retire() triggers OnWakeup close, and TLS handshake timeout triggers
+						//    OnTimer rejection.
+						{
+							auto reactor = make_shared_ptr<IoReactor>(1);
+							TestCertificates certs;
+							const auto tls = certs.Node();
+							TcpListener raw_l(Endpoint::Parse("127.0.0.1:0"), plain);
+							const auto raw_ep = raw_l.BoundEndpoint();
+							std::mutex held_lock;
+							vector<unique_ptr<TcpStream>> held_peers;
+							std::promise<void> idle_closed_prom;
+							auto idle_closed_fut = idle_closed_prom.get_future();
+							std::promise<void> hs_closed_prom;
+							auto hs_closed_fut = hs_closed_prom.get_future();
+							auto acc = std::async(std::launch::async, [&]() {
+								for (idx_t i = 0; i < 2; i++) {
+									auto s = raw_l.Accept();
+									if (!s) {
+										return;
+									}
+									std::lock_guard<std::mutex> g(held_lock);
+									held_peers.push_back(std::move(s));
+								}
+							});
+							ScopeGuard cleanup {[&]() {
+								raw_l.Stop();
+								if (acc.valid()) {
+									acc.wait();
+								}
+								{
+									std::lock_guard<std::mutex> g(held_lock);
+									for (auto &p : held_peers) {
+										if (p) {
+											p->Close();
+										}
+									}
+								}
+								reactor->Stop();
+							}};
+
+							// (a) Retire() while a stream is open, then detach stream cleanly -> OnWakeup sees
+							//     retire_when_idle && IsIdle() and closes connection without RequestClose().
+							auto idle_tcp = TcpStream::Connect(raw_ep, plain, 5000);
+							auto idle_conn = make_shared_ptr<MuxConnection>(
+							    reactor, std::move(idle_tcp), /*is_server=*/false, std::chrono::milliseconds(5000),
+							    5000, nullptr, nullptr, [&](const MuxConnection &) { idle_closed_prom.set_value(); });
+							auto idle_stream =
+							    idle_conn->OpenStream(Allocator::DefaultAllocator(), 5000, nullptr, nullptr, false,
+							                          MessageType::EXCHANGE_ROWS, nullptr, /*send_initial=*/false, 0);
+							REQUIRE(idle_stream != nullptr);
+							REQUIRE(idle_conn->Start());
+							idle_conn->Retire();
+							idle_stream->Close(/*clean=*/true);
+							REQUIRE(idle_closed_fut.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+
+							// (b) TLS client against silent plain server hits handshake_timeout_ms in OnTimer.
+							auto hs_tcp = TcpStream::ConnectAsync(raw_ep, tls);
+							auto hs_conn = make_shared_ptr<MuxConnection>(
+							    reactor, std::move(hs_tcp), /*is_server=*/false, std::chrono::milliseconds(5000),
+							    /*handshake_timeout_ms=*/25, nullptr, nullptr,
+							    [&](const MuxConnection &) { hs_closed_prom.set_value(); });
+							auto hs_stream = hs_conn->OpenStream(Allocator::DefaultAllocator(), 5000, nullptr, nullptr,
+							                                     false, MessageType::HELLO, nullptr, true, 0);
+							REQUIRE(hs_conn->Start());
+							const auto hs_err = hs_stream->WaitClosed();
+							REQUIRE(hs_err.HasError());
+							REQUIRE(StringUtil::Contains(hs_err.RawMessage(), "handshake"));
+							REQUIRE(hs_closed_fut.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+						}
+
+						// 5. RouteRangeCollection cancellation while credit-blocked throws InterruptException cleanly.
+						{
+							DuckDB rdb(nullptr);
+							auto &bm = BufferManager::GetBufferManager(*rdb.instance);
+							ColumnDataCollection col(bm, {LogicalType::BIGINT});
+							DataChunk c;
+							c.Initialize(Allocator::DefaultAllocator(), {LogicalType::BIGINT});
+							c.data[0].SetValue(0, Value::BIGINT(42));
+							c.SetChildCardinality(1);
+							col.Append(c);
+
+							vector<ExchangeInput::Producer> prods(1);
+							prods[0].grant_credit = [](idx_t) {
+							};
+							prods[0].close = []() {
+							};
+							auto in = make_shared_ptr<UnorderedExchangeInput>(std::move(prods), 64);
+							vector<ExchangeOutput::Consumer> consumers(1);
+							consumers[0].input = in;
+							consumers[0].producer = 0;
+							// Window = 0 bytes so CanSend returns false and RouteRangeCollection hits is_cancelled.
+							ExchangeOutput out(0, std::move(consumers), 0, Allocator::DefaultAllocator());
+							RangeOrderKey key;
+							key.column = 0;
+							key.order_type = OrderType::ASCENDING;
+							key.null_order = OrderByNullType::NULLS_LAST;
+							REQUIRE_THROWS_AS(RouteRangeCollection(col, {key}, {}, false, out,
+							                                       Allocator::DefaultAllocator(),
+							                                       []() { return true; }),
+							                  InterruptException);
+						}
+
+						// 6. Adaptive ExchangeSink::Finalize() when consumer closes mid-flush (on_stage_finished
+						//    still fires cleanly) and OrderedExchangeSink::Sink() with empty chunk.
+						{
+							DuckDB edb(nullptr);
+							Connection econ(edb);
+							auto &ctx = *econ.context;
+							ctx.RunFunctionInTransaction([&]() {
+								auto plan = make_uniq<PhysicalPlan>(Allocator::Get(ctx));
+								auto &root =
+								    plan->Make<PhysicalDummyScan>(vector<LogicalType> {LogicalType::BIGINT}, 1);
+								plan->SetRoot(root);
+								PreparedStatementData prep(StatementType::SELECT_STATEMENT);
+								prep.physical_plan = std::move(plan);
+								prep.types = {LogicalType::BIGINT};
+								prep.names = {"k"};
+
+								Exchange exch;
+								exch.kind = ExchangeKind::GATHER;
+								exch.types = {LogicalType::BIGINT};
+
+								vector<ExchangeInput::Producer> prods(1);
+								prods[0].grant_credit = [](idx_t) {
+								};
+								prods[0].close = []() {
+								};
+								auto in = make_shared_ptr<UnorderedExchangeInput>(std::move(prods), 64ULL * 1024ULL);
+								vector<ExchangeOutput::Consumer> consumers(1);
+								consumers[0].input = in;
+								consumers[0].producer = 0;
+								auto out = make_shared_ptr<ExchangeOutput>(0, std::move(consumers), 64ULL * 1024ULL,
+								                                           Allocator::Get(ctx));
+
+								AdaptiveSinkConfig acfg;
+								acfg.role = AdaptiveRole::BUILD;
+								acfg.pair_id = 0;
+								acfg.buffer_budget_bytes = 64ULL * 1024ULL * 1024ULL;
+								acfg.route = make_shared_ptr<AdaptiveRouteGate>();
+								acfg.route->SetDecision(AdaptiveRouteMode::NORMAL, {});
+
+								bool stage_fin_called = false;
+								ExchangeSink sink(prep, exch, out, acfg, nullptr, [&]() { stage_fin_called = true; });
+								ThreadContext tctx(ctx);
+								ExecutionContext ectx(ctx, tctx, nullptr);
+								auto gstate = sink.GetGlobalSinkState(ctx);
+								auto lstate = sink.GetLocalSinkState(ectx);
+								auto sig = make_shared_ptr<InterruptDoneSignalState>();
+								InterruptState dummy_int {weak_ptr<InterruptDoneSignalState>(sig)};
+								OperatorSinkInput sin {*gstate, *lstate, dummy_int};
+
+								// Buffer 2 full chunks so Finalize() iterates twice in while (!buffer_flushed).
+								DataChunk ch;
+								ch.Initialize(Allocator::Get(ctx), {LogicalType::BIGINT});
+								for (idx_t r = 0; r < STANDARD_VECTOR_SIZE; r++) {
+									ch.data[0].SetValue(r, Value::BIGINT(static_cast<int64_t>(r)));
+								}
+								ch.SetChildCardinality(STANDARD_VECTOR_SIZE);
+								REQUIRE(sink.Sink(ectx, ch, sin) == SinkResultType::NEED_MORE_INPUT);
+								REQUIRE(sink.Sink(ectx, ch, sin) == SinkResultType::NEED_MORE_INPUT);
+
+								// Park a wake callback on `in` that closes consumer 0 when chunk 1 arrives, so
+								// iteration 2 of Finalize()'s flush loop deterministically observes output->IsClosed().
+								struct CloseOnWakeTask final : public Task {
+									explicit CloseOnWakeTask(shared_ptr<ExchangeOutput> out_p) : out(std::move(out_p)) {
+									}
+									TaskExecutionResult Execute(TaskExecutionMode) override {
+										return TaskExecutionResult::TASK_FINISHED;
+									}
+									void Reschedule() override {
+										out->CloseConsumer(0);
+									}
+									shared_ptr<ExchangeOutput> out;
+								};
+								auto close_task = make_shared_ptr<CloseOnWakeTask>(out);
+								InterruptState close_int {weak_ptr<Task>(close_task)};
+								ExchangeReader er;
+								ExchangeRows dummy_rows;
+								REQUIRE(in->Pop(er, dummy_rows, close_int) == ExchangePopResult::BLOCKED);
+
+								Executor exec(ctx);
+								auto pipe = make_shared_ptr<Pipeline>(exec);
+								PipelineEvent ev(pipe);
+								OperatorSinkFinalizeInput fin {*gstate, dummy_int};
+								REQUIRE(sink.Finalize(*pipe, ev, ctx, fin) == SinkFinalizeType::READY);
+								REQUIRE(out->IsClosed());
+								REQUIRE(stage_fin_called);
+
+								// OrderedExchangeSink ignores empty 0-row chunks cleanly.
+								vector<ExchangeInput::Producer> oprods(1);
+								oprods[0].grant_credit = [](idx_t) {
+								};
+								oprods[0].close = []() {
+								};
+								auto oin = make_shared_ptr<UnorderedExchangeInput>(std::move(oprods), 64ULL * 1024ULL);
+								vector<ExchangeOutput::Consumer> ocons(1);
+								ocons[0].input = oin;
+								ocons[0].producer = 0;
+								auto oout = make_shared_ptr<ExchangeOutput>(1, std::move(ocons), 64ULL * 1024ULL,
+								                                            Allocator::Get(ctx));
+								OrderedExchangeSink osink(prep, ResultOrdering::SOURCE_ORDERED, oout);
+								auto ogstate = osink.GetGlobalSinkState(ctx);
+								auto olstate = osink.GetLocalSinkState(ectx);
+								OperatorSinkInput osin {*ogstate, *olstate, dummy_int};
+								DataChunk empty_ch;
+								empty_ch.Initialize(Allocator::Get(ctx), {LogicalType::BIGINT});
+								empty_ch.SetChildCardinality(0);
+								REQUIRE(osink.Sink(ectx, empty_ch, osin) == SinkResultType::NEED_MORE_INPUT);
+							});
+						}
+					}
+
+					// OrderedExchangeInput::SpillHigherProducersLocked re-locks guard cleanly when SpillQueueLocked
+					// throws on corrupt wire bytes during demand-driven spill.
+					{
+						DuckDB sdb(nullptr);
+						auto &bm = BufferManager::GetBufferManager(*sdb.instance);
+						const vector<LogicalType> types = {LogicalType::BIGINT};
+						vector<ExchangeInput::Producer> prods(2);
+						for (idx_t p = 0; p < 2; p++) {
+							prods[p].grant_credit = [](idx_t) {
+							};
+							prods[p].close = []() {
+							};
+						}
+						OrderedExchangeInput input(std::move(prods), 64ULL * 1024ULL, 1, nullptr, &bm, types);
+						ExchangeRows corrupt;
+						corrupt.count = 1;
+						corrupt.bytes = 64ULL * 1024ULL;
+						corrupt.message = Allocator::DefaultAllocator().Allocate(4);
+						memset(corrupt.message.get(), 0xFF, 4);
+						input.Push(1, std::move(corrupt));
+						ExchangeReader r0;
+						ExchangeRows out;
+						auto sig = make_shared_ptr<InterruptDoneSignalState>();
+						InterruptState dummy_int {weak_ptr<InterruptDoneSignalState>(sig)};
+						REQUIRE_THROWS_WITH(input.Pop(r0, out, dummy_int), Contains("MALFORMED_ROWS"));
+					}
+
+					// ReplicatedDrainTask PROCESS_PARTIAL yielding (>64 chunks), concurrent Coordinator EnsureQuery
+					// startup, and CoordinatorQuery::Start failure cleanup when PeerMultiplexer is already closed.
+					{
+						TestDirectory dir;
+						TestCluster cluster(2, 1);
+						auto &coord = cluster.Coordinator();
+						const string p1 = dir.Path("rep1.parquet");
+						const string p2 = dir.Path("rep2.parquet");
+						Run(coord,
+						    "COPY (SELECT i::BIGINT AS k FROM range(0, 300000) t(i)) TO '" + p1 + "' (FORMAT PARQUET)");
+						Run(coord, "COPY (SELECT i::BIGINT AS k FROM range(300000, 600000) t(i)) TO '" + p2 +
+						               "' (FORMAT PARQUET)");
+						Run(coord, "SET duckskein_execution = 'force'");
+						auto rep_res =
+						    Run(coord, "WITH m AS MATERIALIZED (SELECT k FROM read_parquet(['" + p1 + "', '" + p2 +
+						                   "'])) SELECT count(*) FROM m a JOIN m b ON a.k = b.k "
+						                   "WHERE a.k < 100");
+						REQUIRE(Rows(*rep_res) == vector<string> {"100"});
+
+						// Multi-pipeline Coordinator UNION ALL exercises concurrent EnsureQuery startup contention,
+						// and a 140k-row replicated query with threads=4 exercises ReplicatedDrainTask PROCESS_PARTIAL.
+						TestCluster multi_cluster(2, 4);
+						auto &mc = multi_cluster.Coordinator();
+						Run(mc, "SET duckskein_execution = 'force'");
+						auto rep4_res =
+						    Run(mc, "WITH m AS MATERIALIZED (SELECT k FROM read_parquet(['" + p1 + "', '" + p2 +
+						                "'])) SELECT count(*) FROM m a JOIN m b ON a.k = b.k WHERE a.k < 100");
+						REQUIRE(Rows(*rep4_res) == vector<string> {"100"});
+						const string union_sql = "SELECT count(*) FROM read_parquet(['" + p1 + "', '" + p2 +
+						                         "']) "
+						                         "UNION ALL SELECT count(*) FROM read_parquet(['" +
+						                         p1 + "', '" + p2 +
+						                         "']) "
+						                         "UNION ALL SELECT count(*) FROM read_parquet(['" +
+						                         p1 + "', '" + p2 +
+						                         "']) "
+						                         "UNION ALL SELECT count(*) FROM read_parquet(['" +
+						                         p1 + "', '" + p2 + "'])";
+						auto ures = Run(mc, union_sql);
+						REQUIRE(Rows(*ures).size() == 4);
+
+						// Closing PeerMultiplexer before starting a query exercises CoordinatorQuery::Start catch
+						// cleanup and CoordinatorState::EnsureQuery teardown on startup failure.
+						PeerMultiplexer::Get(*multi_cluster.Instance(0).instance)->CloseAll();
+						const auto err = multi_cluster.FailDistributed("SELECT count(*) FROM read_parquet(['" + p1 +
+						                                               "', '" + p2 + "'])");
+						REQUIRE_FALSE(err.empty());
+					}
+
+					// MuxConnection write backpressure (WANT_WRITE), Retire() while write is in flight -> idle close,
+					// peer disconnect mid-write, and concurrent Close() during blocked plain/TLS TcpStream I/O.
+					{
+						struct ScopeGuard {
+							std::function<void()> fn;
+							~ScopeGuard() {
+								if (fn) {
+									fn();
+								}
+							}
+						};
+
+						TransportSettings plain;
+						int small_snd = 4096;
+						int small_rcv = 4096;
+
+						// 1. Paused server triggers WANT_WRITE; Retire() mid-write closes connection once drained.
+						{
+							auto reactor = make_shared_ptr<IoReactor>(1);
+							TcpListener wl(Endpoint::Parse("127.0.0.1:0"), plain);
+							const auto w_ep = wl.BoundEndpoint();
+							std::promise<void> conn_closed_prom;
+							auto conn_closed_fut = conn_closed_prom.get_future();
+							unique_ptr<TcpStream> srv_tcp;
+							shared_ptr<MuxConnection> wconn;
+							shared_ptr<MuxStreamHandle> ws;
+							auto acc_thr = std::async(std::launch::async, [&]() { return wl.Accept(); });
+							std::future<idx_t> drain_fut;
+							ScopeGuard cleanup {[&]() {
+								wl.Stop();
+								if (acc_thr.valid()) {
+									acc_thr.wait();
+								}
+								if (ws) {
+									ws->Close(/*clean=*/true);
+								}
+								if (wconn) {
+									wconn->RequestClose();
+								}
+								if (srv_tcp) {
+									srv_tcp->Close();
+								}
+								if (drain_fut.valid()) {
+									drain_fut.wait();
+								}
+								reactor->Stop();
+							}};
+
+							auto cli_tcp = TcpStream::Connect(w_ep, plain, 5000);
+							::setsockopt(cli_tcp->NativeFd(), SOL_SOCKET, SO_SNDBUF, &small_snd, sizeof(small_snd));
+							const int cli_fd = cli_tcp->NativeFd();
+							srv_tcp = acc_thr.get();
+							REQUIRE(srv_tcp != nullptr);
+							::setsockopt(srv_tcp->NativeFd(), SOL_SOCKET, SO_RCVBUF, &small_rcv, sizeof(small_rcv));
+
+							wconn = make_shared_ptr<MuxConnection>(
+							    reactor, std::move(cli_tcp), /*is_server=*/false, std::chrono::milliseconds(5000), 5000,
+							    nullptr, nullptr, [&](const MuxConnection &) { conn_closed_prom.set_value(); });
+							ws = wconn->OpenStream(Allocator::DefaultAllocator(), 5000, nullptr, nullptr, false,
+							                       MessageType::EXCHANGE_ROWS, nullptr, /*send_initial=*/false, 0);
+							REQUIRE(wconn->Start());
+							auto chunk_buf = make_shared_ptr<MemoryStream>();
+							vector<data_t> fill(16384, 0x33);
+							chunk_buf->WriteData(fill.data(), fill.size());
+							constexpr idx_t BURST = 128;
+							for (idx_t i = 0; i < BURST; i++) {
+								ws->Send(MessageType::EXCHANGE_ROWS, chunk_buf);
+							}
+							{
+								auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+								while (std::chrono::steady_clock::now() < dl) {
+									pollfd pfd {cli_fd, POLLOUT, 0};
+									if (::poll(&pfd, 1, 0) == 0) {
+										break;
+									}
+									std::this_thread::yield();
+								}
+							}
+							wconn->Retire();
+							drain_fut = std::async(std::launch::async, [&]() -> idx_t {
+								idx_t count = 0;
+								Frame f;
+								try {
+									while (count < BURST &&
+									       srv_tcp->ReadFrame(Allocator::DefaultAllocator(), f, 5000)) {
+										count++;
+									}
+								} catch (const std::exception &) {
+								}
+								return count;
+							});
+							ws->Flush();
+							REQUIRE(drain_fut.get() == BURST);
+							ws->Close(/*clean=*/true);
+							REQUIRE(conn_closed_fut.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+						}
+
+						// 1b. Unclean Close() of the sole client stream while a frame is mid-write (active_write ==
+						//     true) defers connection teardown via retire_when_idle until the in-flight frame drains.
+						{
+							auto reactor = make_shared_ptr<IoReactor>(1);
+							TcpListener wl1b(Endpoint::Parse("127.0.0.1:0"), plain);
+							const auto w_ep1b = wl1b.BoundEndpoint();
+							std::promise<void> closed1b_prom;
+							auto closed1b_fut = closed1b_prom.get_future();
+							unique_ptr<TcpStream> srv1b;
+							shared_ptr<MuxConnection> wconn1b;
+							shared_ptr<MuxStreamHandle> ws1b;
+							auto acc1b = std::async(std::launch::async, [&]() { return wl1b.Accept(); });
+							std::future<idx_t> drain1b_fut;
+							ScopeGuard cleanup1b {[&]() {
+								wl1b.Stop();
+								if (acc1b.valid()) {
+									acc1b.wait();
+								}
+								if (ws1b) {
+									ws1b->Close(/*clean=*/true);
+								}
+								if (wconn1b) {
+									wconn1b->RequestClose();
+								}
+								if (srv1b) {
+									srv1b->Close();
+								}
+								if (drain1b_fut.valid()) {
+									drain1b_fut.wait();
+								}
+								reactor->Stop();
+							}};
+
+							auto cli1b = TcpStream::Connect(w_ep1b, plain, 5000);
+							::setsockopt(cli1b->NativeFd(), SOL_SOCKET, SO_SNDBUF, &small_snd, sizeof(small_snd));
+							const int cli1b_fd = cli1b->NativeFd();
+							srv1b = acc1b.get();
+							REQUIRE(srv1b != nullptr);
+							::setsockopt(srv1b->NativeFd(), SOL_SOCKET, SO_RCVBUF, &small_rcv, sizeof(small_rcv));
+
+							wconn1b = make_shared_ptr<MuxConnection>(
+							    reactor, std::move(cli1b), /*is_server=*/false, std::chrono::milliseconds(5000), 5000,
+							    nullptr, nullptr, [&](const MuxConnection &) { closed1b_prom.set_value(); });
+							ws1b = wconn1b->OpenStream(Allocator::DefaultAllocator(), 5000, nullptr, nullptr, false,
+							                           MessageType::EXCHANGE_ROWS, nullptr, /*send_initial=*/false, 0);
+							REQUIRE(wconn1b->Start());
+							auto chunk_buf = make_shared_ptr<MemoryStream>();
+							vector<data_t> fill(4ULL * 1024ULL * 1024ULL, 0x34);
+							chunk_buf->WriteData(fill.data(), fill.size());
+							ws1b->Send(MessageType::EXCHANGE_ROWS, chunk_buf);
+							{
+								auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+								while (std::chrono::steady_clock::now() < dl) {
+									pollfd pfd {cli1b_fd, POLLOUT, 0};
+									if (ws1b->IsWriting() && ::poll(&pfd, 1, 0) == 0) {
+										break;
+									}
+									std::this_thread::yield();
+								}
+							}
+							REQUIRE(ws1b->IsWriting());
+							ws1b->Close(/*clean=*/false);
+							drain1b_fut = std::async(std::launch::async, [&]() -> idx_t {
+								idx_t count = 0;
+								Frame f;
+								try {
+									while (srv1b->ReadFrame(Allocator::DefaultAllocator(), f, 5000)) {
+										count++;
+									}
+								} catch (const std::exception &) {
+								}
+								return count;
+							});
+							REQUIRE(closed1b_fut.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+							REQUIRE(drain1b_fut.get() == 1);
+						}
+
+						// 2. Peer disconnect while write buffer is backpressured triggers PumpWrites CLOSED path.
+						{
+							auto reactor = make_shared_ptr<IoReactor>(1);
+							TcpListener wl(Endpoint::Parse("127.0.0.1:0"), plain);
+							const auto w_ep = wl.BoundEndpoint();
+							std::promise<void> c2_prom;
+							auto c2_fut = c2_prom.get_future();
+							unique_ptr<TcpStream> srv2;
+							shared_ptr<MuxConnection> wconn2;
+							shared_ptr<MuxStreamHandle> ws2;
+							auto acc2 = std::async(std::launch::async, [&]() { return wl.Accept(); });
+							ScopeGuard cleanup {[&]() {
+								wl.Stop();
+								if (acc2.valid()) {
+									acc2.wait();
+								}
+								if (ws2) {
+									ws2->Close(/*clean=*/true);
+								}
+								if (wconn2) {
+									wconn2->RequestClose();
+								}
+								if (srv2) {
+									srv2->Close();
+								}
+								reactor->Stop();
+							}};
+
+							auto cli2 = TcpStream::Connect(w_ep, plain, 5000);
+							::setsockopt(cli2->NativeFd(), SOL_SOCKET, SO_SNDBUF, &small_snd, sizeof(small_snd));
+							const int cli2_fd = cli2->NativeFd();
+							srv2 = acc2.get();
+							REQUIRE(srv2 != nullptr);
+							::setsockopt(srv2->NativeFd(), SOL_SOCKET, SO_RCVBUF, &small_rcv, sizeof(small_rcv));
+							wconn2 = make_shared_ptr<MuxConnection>(
+							    reactor, std::move(cli2), /*is_server=*/false, std::chrono::milliseconds(5000), 5000,
+							    nullptr, nullptr, [&](const MuxConnection &) { c2_prom.set_value(); });
+							ws2 = wconn2->OpenStream(Allocator::DefaultAllocator(), 5000, nullptr, nullptr, false,
+							                         MessageType::EXCHANGE_ROWS, nullptr, false, 0);
+							REQUIRE(wconn2->Start());
+							auto chunk_buf = make_shared_ptr<MemoryStream>();
+							vector<data_t> fill(16384, 0x33);
+							chunk_buf->WriteData(fill.data(), fill.size());
+							for (idx_t i = 0; i < 128; i++) {
+								ws2->Send(MessageType::EXCHANGE_ROWS, chunk_buf);
+							}
+							{
+								auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+								while (std::chrono::steady_clock::now() < dl) {
+									pollfd pfd {cli2_fd, POLLOUT, 0};
+									if (::poll(&pfd, 1, 0) == 0) {
+										break;
+									}
+									std::this_thread::yield();
+								}
+							}
+							srv2->Close();
+							REQUIRE(c2_fut.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+						}
+
+						// 3. Concurrent Close() during blocked TLS WriteFrame exercises CallTls closed fast-path,
+						//    plus closed-stream TryReadBytes / TryWriteBytes / TryStepConnect / TryStepHandshake.
+						{
+							TestCertificates certs;
+							const auto tls = certs.Node();
+							TcpListener tl(Endpoint::Parse("127.0.0.1:0"), tls);
+							const auto t_ep = tl.BoundEndpoint();
+							unique_ptr<TcpStream> tcli;
+							unique_ptr<TcpStream> tsrv;
+							auto tacc = std::async(std::launch::async, [&]() {
+								auto s = tl.Accept();
+								if (s) {
+									s->AcceptTls(5000);
+								}
+								return s;
+							});
+							std::future<bool> writer_fut;
+							ScopeGuard cleanup {[&]() {
+								tl.Stop();
+								if (tcli) {
+									tcli->Close();
+								}
+								if (tsrv) {
+									tsrv->Close();
+								}
+								if (tacc.valid()) {
+									tacc.wait();
+								}
+								if (writer_fut.valid()) {
+									writer_fut.wait();
+								}
+							}};
+
+							tcli = TcpStream::Connect(t_ep, tls, 5000);
+							::setsockopt(tcli->NativeFd(), SOL_SOCKET, SO_SNDBUF, &small_snd, sizeof(small_snd));
+							tsrv = tacc.get();
+							REQUIRE(tsrv != nullptr);
+							::setsockopt(tsrv->NativeFd(), SOL_SOCKET, SO_RCVBUF, &small_rcv, sizeof(small_rcv));
+							idx_t zero_io = 0;
+							REQUIRE(tcli->TryReadBytes(nullptr, 0, zero_io) == IoStatus::OK);
+							REQUIRE(tcli->TryWriteBytes(nullptr, 0, zero_io) == IoStatus::OK);
+							REQUIRE(tcli->TryStepConnect() == IoStatus::OK);
+							REQUIRE(tcli->TryStepHandshake() == IoStatus::OK);
+
+							vector<data_t> big(4ULL * 1024ULL * 1024ULL, 0x42);
+							writer_fut = std::async(std::launch::async, [&, payload = std::move(big)]() -> bool {
+								try {
+									tcli->WriteFrame(static_cast<uint16_t>(MessageType::EXCHANGE_ROWS), payload.data(),
+									                 payload.size(), 5000, 0);
+									return true;
+								} catch (const std::exception &) {
+									return false;
+								}
+							});
+							auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+							while (std::chrono::steady_clock::now() < deadline) {
+								pollfd pfd {tcli->NativeFd(), POLLOUT, 0};
+								if (::poll(&pfd, 1, 0) == 0) {
+									break;
+								}
+								std::this_thread::yield();
+							}
+							tcli->Close();
+							(void)writer_fut.get();
+							data_t byte = 0;
+							REQUIRE(tcli->TryReadBytes(&byte, 1, zero_io) == IoStatus::CLOSED);
+							REQUIRE(tcli->TryWriteBytes(&byte, 1, zero_io) == IoStatus::CLOSED);
+						}
+
+						// 4. Link::SendAndEndSession() queued before AttachMux flushes payload + SESSION_END cleanly.
+						{
+							auto reactor = make_shared_ptr<IoReactor>(1);
+							TcpListener ll(Endpoint::Parse("127.0.0.1:0"), plain);
+							const auto l_ep = ll.BoundEndpoint();
+							std::promise<pair<MessageType, string>> got_prom;
+							auto got_fut = got_prom.get_future();
+							std::promise<void> srv_stream_closed_prom;
+							auto srv_stream_closed_fut = srv_stream_closed_prom.get_future();
+							shared_ptr<MuxConnection> srv_conn;
+							shared_ptr<MuxConnection> cli_conn;
+							shared_ptr<MuxStreamHandle> cli_stream;
+							auto acc = std::async(std::launch::async, [&]() { return ll.Accept(); });
+							ScopeGuard cleanup {[&]() {
+								ll.Stop();
+								if (acc.valid()) {
+									acc.wait();
+								}
+								if (cli_stream) {
+									cli_stream->Close(/*clean=*/true);
+								}
+								if (cli_conn) {
+									cli_conn->RequestClose();
+								}
+								if (srv_conn) {
+									srv_conn->RequestClose();
+								}
+								reactor->Stop();
+							}};
+
+							auto cli_tcp = TcpStream::Connect(l_ep, plain, 5000);
+							auto srv_tcp = acc.get();
+							REQUIRE(srv_tcp != nullptr);
+							srv_conn = make_shared_ptr<MuxConnection>(
+							    reactor, std::move(srv_tcp), /*is_server=*/true, std::chrono::milliseconds(5000), 5000,
+							    &Allocator::DefaultAllocator(),
+							    [&](const shared_ptr<MuxConnection> &mc, uint64_t sid, MessageType type,
+							        AllocatedData payload) {
+								    string body;
+								    if (payload.GetSize() > 0) {
+									    body.assign(reinterpret_cast<const char *>(payload.get()), payload.GetSize());
+								    }
+								    got_prom.set_value({type, std::move(body)});
+								    auto sh = make_shared_ptr<MuxStreamHandle>(
+								        mc, sid, Allocator::DefaultAllocator(), 5000, nullptr,
+								        [&](const MuxStreamCloseInfo &) { srv_stream_closed_prom.set_value(); }, false,
+								        0, true);
+								    sh->EndSession();
+								    return sh;
+							    });
+							REQUIRE(srv_conn->Start());
+
+							cli_conn = make_shared_ptr<MuxConnection>(reactor, std::move(cli_tcp), /*is_server=*/false,
+							                                          std::chrono::milliseconds(5000), 5000);
+							cli_stream = cli_conn->OpenStream(Allocator::DefaultAllocator(), 5000, nullptr, nullptr,
+							                                  false, MessageType::HEARTBEAT, nullptr, false, 0);
+							REQUIRE(cli_conn->Start());
+
+							Link pre_link(Allocator::DefaultAllocator());
+							auto payload = make_shared_ptr<MemoryStream>();
+							const string marker = "pre-attach-end";
+							payload->WriteData(const_data_ptr_cast(marker.data()), marker.size());
+							REQUIRE(pre_link.SendAndEndSession(MessageType::QUERY_STOPPED, payload) == 1);
+							REQUIRE(pre_link.SendAndEndSession(MessageType::QUERY_STOPPED) == 0);
+							REQUIRE(pre_link.AttachMux(cli_stream));
+							pre_link.Flush();
+
+							REQUIRE(got_fut.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+							const auto got = got_fut.get();
+							REQUIRE(got.first == MessageType::QUERY_STOPPED);
+							REQUIRE(got.second == marker);
+							REQUIRE(srv_stream_closed_fut.wait_for(std::chrono::seconds(5)) ==
+							        std::future_status::ready);
+							REQUIRE_FALSE(cli_stream->WaitClosed().HasError());
+						}
+
+						// 5. MuxConnection retirement paths: (a) TLS client one-shot + Retire() before Start() closes
+						//    after handshake in OnReadable -> PumpWrites; (b) idle plain client Retire() takes the
+						//    RequestClose() fast-path; (c) server on_new_stream outbox + close_after_write closes.
+						{
+							TestCertificates certs;
+							const auto tls = certs.Node();
+
+							// (5a) TLS client one-shot + Retire() before Start().
+							{
+								auto reactor = make_shared_ptr<IoReactor>(1);
+								TcpListener l5a(Endpoint::Parse("127.0.0.1:0"), tls);
+								const auto ep5a = l5a.BoundEndpoint();
+								std::promise<void> cli_closed_prom;
+								auto cli_closed_fut = cli_closed_prom.get_future();
+								shared_ptr<MuxConnection> s5a;
+								shared_ptr<MuxConnection> c5a;
+								auto acc5a = std::async(std::launch::async, [&]() { return l5a.Accept(); });
+								ScopeGuard cleanup5a {[&]() {
+									l5a.Stop();
+									if (acc5a.valid()) {
+										acc5a.wait();
+									}
+									if (c5a) {
+										c5a->RequestClose();
+									}
+									if (s5a) {
+										s5a->RequestClose();
+									}
+									reactor->Stop();
+								}};
+								auto c5a_tcp = TcpStream::ConnectAsync(ep5a, tls);
+								auto s5a_tcp = acc5a.get();
+								REQUIRE(s5a_tcp != nullptr);
+								s5a = make_shared_ptr<MuxConnection>(reactor, std::move(s5a_tcp), /*is_server=*/true,
+								                                     std::chrono::milliseconds(5000), 5000,
+								                                     &Allocator::DefaultAllocator());
+								REQUIRE(s5a->Start());
+								c5a = make_shared_ptr<MuxConnection>(
+								    reactor, std::move(c5a_tcp), /*is_server=*/false, std::chrono::milliseconds(5000),
+								    5000, nullptr, nullptr,
+								    [&](const MuxConnection &) { cli_closed_prom.set_value(); });
+								c5a->SendOneShotReply(1, MessageType::HEARTBEAT);
+								c5a->Retire();
+								REQUIRE(c5a->Start());
+								REQUIRE(cli_closed_fut.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+							}
+
+							// (5b) Plain client idle Retire() takes the IsIdle() -> RequestClose() fast-path.
+							{
+								auto reactor = make_shared_ptr<IoReactor>(1);
+								TcpListener l5b(Endpoint::Parse("127.0.0.1:0"), plain);
+								const auto ep5b = l5b.BoundEndpoint();
+								std::promise<void> srv_got_prom;
+								auto srv_got_fut = srv_got_prom.get_future();
+								std::promise<void> cli_closed_prom;
+								auto cli_closed_fut = cli_closed_prom.get_future();
+								shared_ptr<MuxConnection> s5b;
+								shared_ptr<MuxConnection> c5b;
+								shared_ptr<MuxStreamHandle> st5b;
+								auto acc5b = std::async(std::launch::async, [&]() { return l5b.Accept(); });
+								ScopeGuard cleanup5b {[&]() {
+									l5b.Stop();
+									if (acc5b.valid()) {
+										acc5b.wait();
+									}
+									if (st5b) {
+										st5b->Close(/*clean=*/true);
+									}
+									if (c5b) {
+										c5b->RequestClose();
+									}
+									if (s5b) {
+										s5b->RequestClose();
+									}
+									reactor->Stop();
+								}};
+								auto c5b_tcp = TcpStream::Connect(ep5b, plain, 5000);
+								auto s5b_tcp = acc5b.get();
+								REQUIRE(s5b_tcp != nullptr);
+								s5b = make_shared_ptr<MuxConnection>(
+								    reactor, std::move(s5b_tcp), /*is_server=*/true, std::chrono::milliseconds(5000),
+								    5000, &Allocator::DefaultAllocator(),
+								    [&](const shared_ptr<MuxConnection> &, uint64_t, MessageType, AllocatedData) {
+									    srv_got_prom.set_value();
+									    return nullptr;
+								    });
+								REQUIRE(s5b->Start());
+								c5b = make_shared_ptr<MuxConnection>(
+								    reactor, std::move(c5b_tcp), /*is_server=*/false, std::chrono::milliseconds(5000),
+								    5000, nullptr, nullptr,
+								    [&](const MuxConnection &) { cli_closed_prom.set_value(); });
+								st5b = c5b->OpenStream(Allocator::DefaultAllocator(), 5000, nullptr, nullptr, false,
+								                       MessageType::HELLO, nullptr, true, 0);
+								REQUIRE(c5b->Start());
+								REQUIRE(srv_got_fut.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+								st5b->Close(/*clean=*/true);
+								st5b.reset();
+								REQUIRE(c5b->IsIdle());
+								c5b->Retire();
+								REQUIRE(cli_closed_fut.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+							}
+
+							// (5c) Server on_new_stream queues stream outbox + close_after_write one-shot reply.
+							{
+								auto reactor = make_shared_ptr<IoReactor>(1);
+								TcpListener l5c(Endpoint::Parse("127.0.0.1:0"), plain);
+								const auto ep5c = l5c.BoundEndpoint();
+								std::promise<void> srv_closed_prom;
+								auto srv_closed_fut = srv_closed_prom.get_future();
+								shared_ptr<MuxConnection> s5c;
+								shared_ptr<MuxConnection> c5c;
+								shared_ptr<MuxStreamHandle> st5c;
+								auto acc5c = std::async(std::launch::async, [&]() { return l5c.Accept(); });
+								ScopeGuard cleanup5c {[&]() {
+									l5c.Stop();
+									if (acc5c.valid()) {
+										acc5c.wait();
+									}
+									if (st5c) {
+										st5c->Close(/*clean=*/true);
+									}
+									if (c5c) {
+										c5c->RequestClose();
+									}
+									if (s5c) {
+										s5c->RequestClose();
+									}
+									reactor->Stop();
+								}};
+								auto c5c_tcp = TcpStream::Connect(ep5c, plain, 5000);
+								auto s5c_tcp = acc5c.get();
+								REQUIRE(s5c_tcp != nullptr);
+								s5c = make_shared_ptr<MuxConnection>(
+								    reactor, std::move(s5c_tcp), /*is_server=*/true, std::chrono::milliseconds(5000),
+								    5000, &Allocator::DefaultAllocator(),
+								    [&](const shared_ptr<MuxConnection> &mc, uint64_t sid, MessageType, AllocatedData) {
+									    auto sh =
+									        make_shared_ptr<MuxStreamHandle>(mc, sid, Allocator::DefaultAllocator(),
+									                                         5000, nullptr, nullptr, false, 0, true);
+									    sh->Send(MessageType::HEARTBEAT, nullptr);
+									    mc->SendOneShotReply(sid, MessageType::QUERY_STOPPED, nullptr,
+									                         /*close_after_write=*/true);
+									    return sh;
+								    },
+								    [&](const MuxConnection &) { srv_closed_prom.set_value(); });
+								REQUIRE(s5c->Start());
+								c5c = make_shared_ptr<MuxConnection>(reactor, std::move(c5c_tcp), /*is_server=*/false,
+								                                     std::chrono::milliseconds(5000), 5000);
+								st5c = c5c->OpenStream(Allocator::DefaultAllocator(), 5000, nullptr, nullptr, false,
+								                       MessageType::START_QUERY, nullptr, true, 0);
+								REQUIRE(c5c->Start());
+								REQUIRE(srv_closed_fut.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+							}
+
+							// 6. Plain peer sending TLS close_notify alert during handshake hits SSL_ERROR_ZERO_RETURN.
+							{
+								auto reactor = make_shared_ptr<IoReactor>(1);
+								TcpListener l6(Endpoint::Parse("127.0.0.1:0"), plain);
+								const auto ep6 = l6.BoundEndpoint();
+								shared_ptr<MuxConnection> c6;
+								shared_ptr<MuxStreamHandle> st6;
+								auto alert_srv = std::async(std::launch::async, [&]() {
+									auto s = l6.Accept();
+									if (!s) {
+										return;
+									}
+									// Wait for ClientHello bytes before sending TLS 1.2 warning close_notify alert.
+									pollfd pfd {s->NativeFd(), POLLIN, 0};
+									if (::poll(&pfd, 1, 2000) <= 0 || (pfd.revents & (POLLHUP | POLLERR))) {
+										return;
+									}
+									const uint8_t alert[7] = {0x15, 0x03, 0x03, 0x00, 0x02, 0x01, 0x00};
+#ifdef MSG_NOSIGNAL
+									constexpr int send_flags = MSG_NOSIGNAL;
+#else
+									constexpr int send_flags = 0;
+#endif
+									(void)::send(s->NativeFd(), alert, sizeof(alert), send_flags);
+									// Keep socket open briefly until client closes upon receiving close_notify.
+									pollfd pfd2 {s->NativeFd(), POLLIN, 0};
+									uint8_t sink_buf[256];
+									while (::poll(&pfd2, 1, 2000) > 0 &&
+									       ::recv(s->NativeFd(), sink_buf, sizeof(sink_buf), 0) > 0) {
+									}
+								});
+								ScopeGuard cleanup6 {[&]() {
+									l6.Stop();
+									if (st6) {
+										st6->Close(/*clean=*/true);
+									}
+									if (c6) {
+										c6->RequestClose();
+									}
+									reactor->Stop();
+									if (alert_srv.valid()) {
+										alert_srv.wait();
+									}
+								}};
+								auto c6_tcp = TcpStream::ConnectAsync(ep6, tls);
+								c6 = make_shared_ptr<MuxConnection>(reactor, std::move(c6_tcp), /*is_server=*/false,
+								                                    std::chrono::milliseconds(5000), 5000);
+								st6 = c6->OpenStream(Allocator::DefaultAllocator(), 5000, nullptr, nullptr, false,
+								                     MessageType::HELLO, nullptr, true, 0);
+								REQUIRE(c6->Start());
+								const auto err6 = st6->WaitClosed();
+								REQUIRE(err6.HasError());
+								REQUIRE_THAT(err6.RawMessage(), Contains("TLS handshake"));
+							}
+						}
+
+						// 7. Standalone ServeCoordinator OOM arriving after STOP_QUERY flushes QUERY_STOPPED cleanly
+						//    and shuts down its Link without leaking the writer thread or stalling the peer.
+						{
+							DuckDB oom_db(nullptr);
+							oom_db.LoadStaticExtension<DuckskeinExtension>();
+							Connection oom_con(oom_db);
+
+							StartQueryMessage start;
+							start.query_id = "standalone_oom_after_stop";
+							start.build_id = LocalBuildId();
+							start.position = 0;
+							start.workers = {"127.0.0.1:1"};
+							WorkerQuery wq(*oom_db.instance, plain, start);
+							Run(oom_con, "SET memory_limit = '100KB'");
+
+							TcpListener l7(Endpoint::Parse("127.0.0.1:0"), plain);
+							const auto ep7 = l7.BoundEndpoint();
+							std::future<bool> c7_fut;
+							ScopeGuard cleanup7 {[&]() {
+								l7.Stop();
+								wq.Abort();
+								if (c7_fut.valid()) {
+									c7_fut.wait();
+								}
+							}};
+							c7_fut = std::async(std::launch::async, [&]() -> bool {
+								try {
+									auto s = TcpStream::Connect(ep7, {}, 5000);
+									WriteMessage(*s, MessageType::STOP_QUERY, StopQueryMessage {false, false}, 0);
+									const vector<data_t> big(256ULL * 1024ULL, 0x42);
+									try {
+										s->WriteFrame(static_cast<uint16_t>(MessageType::HEARTBEAT), big.data(),
+										              big.size(), 5000, 0);
+									} catch (const std::exception &) {
+									}
+									Frame f;
+									while (s->ReadFrame(Allocator::DefaultAllocator(), f, 5000)) {
+										if (f.type == static_cast<uint16_t>(MessageType::QUERY_STOPPED)) {
+											return true;
+										}
+									}
+								} catch (const std::exception &) {
+									l7.Stop();
+								}
+								return false;
+							});
+							auto s7_tcp = l7.Accept();
+							REQUIRE(s7_tcp != nullptr);
+							wq.ServeCoordinator(std::move(s7_tcp));
+							REQUIRE(c7_fut.get());
+						}
 					}
 				}
 			}

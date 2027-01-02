@@ -89,6 +89,46 @@ bool Link::AttachMux(shared_ptr<MuxStreamHandle> mux_stream) {
 	return true;
 }
 
+uint64_t Link::SendAndEndSession(MessageType type, shared_ptr<const MemoryStream> payload) {
+	if (payload && payload->GetPosition() > TcpStream::MAX_FRAME_PAYLOAD_BYTES) {
+		ThrowDuckSkeinError(
+		    DuckSkeinErrorClass::EXCHANGE_FAILED, "MESSAGE_TOO_LARGE",
+		    StringUtil::Format("a row or a message has %s, but at most %s can be sent",
+		                       StringUtil::BytesToHumanReadableString(payload->GetPosition()),
+		                       StringUtil::BytesToHumanReadableString(TcpStream::MAX_FRAME_PAYLOAD_BYTES)));
+	}
+	std::lock_guard<std::mutex> guard(lock);
+	if (closed || session_ending) {
+		dropped_send = true;
+		return 0;
+	}
+	if (mux) {
+		// Mark sent_after_mux before delegating so ResetIfUnused() never treats a partially-enqueued stream as unused
+		// if NotifyWritable() throws after MuxStreamHandle committed the frames.
+		sent_after_mux = true;
+		try {
+			const auto seq = mux->SendAndEndSession(type, std::move(payload));
+			session_ending = true;
+			return seq;
+		} catch (...) {
+			dropped_send = true;
+			throw;
+		}
+	}
+	const auto seq = next_seq + 1;
+	outbox.push_back({type, std::move(payload), seq});
+	try {
+		outbox.push_back({MessageType::SESSION_END, nullptr, seq + 1});
+	} catch (...) {
+		outbox.pop_back();
+		throw;
+	}
+	next_seq = seq + 1;
+	session_ending = true;
+	changed.notify_all();
+	return seq;
+}
+
 void Link::EndSession() {
 	std::lock_guard<std::mutex> guard(lock);
 	if (closed || session_ending) {
@@ -303,19 +343,12 @@ void Link::Flush() {
 }
 
 void Link::CloseInternal() {
-	shared_ptr<MuxStreamHandle> active_mux;
-	{
-		std::lock_guard<std::mutex> guard(lock);
-		closed = true;
-		outbox.clear();
-		active_mux = mux;
-		changed.notify_all();
-		if (stream) {
-			stream->Close();
-		}
-	}
-	if (active_mux) {
-		active_mux->Close();
+	std::lock_guard<std::mutex> guard(lock);
+	closed = true;
+	outbox.clear();
+	changed.notify_all();
+	if (stream) {
+		stream->Close();
 	}
 }
 

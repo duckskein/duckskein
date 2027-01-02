@@ -173,6 +173,18 @@ void IgnoreExceptions(FN &&fn) noexcept {
 	}
 }
 
+template <class FN, class FALLBACK>
+void RunNoThrowCleanup(FN &&fn, FALLBACK &&fallback) noexcept {
+	bool completed = false;
+	IgnoreExceptions([&]() {
+		fn();
+		completed = true;
+	});
+	if (!completed) {
+		IgnoreExceptions(std::forward<FALLBACK>(fallback));
+	}
+}
+
 void TerminateUnregisteredStream(const shared_ptr<MuxConnection> &conn, uint64_t sid) noexcept {
 	if (!conn) {
 		return;
@@ -272,10 +284,11 @@ shared_ptr<WorkerTaskPump> WorkerTaskPump::Get(DatabaseInstance &db) {
 	return db.GetObjectCache().GetOrCreate<WorkerTaskPump>(ObjectType(), db);
 }
 
-uint64_t WorkerTaskPump::RegisterProducer(ProducerToken &token, bool is_stage) {
+uint64_t WorkerTaskPump::RegisterProducer(ProducerToken &token, bool is_stage, std::function<void()> on_idle_poll) {
 	auto entry = make_shared_ptr<ProducerEntry>();
 	entry->token = &token;
 	entry->is_stage = is_stage;
+	entry->on_idle_poll = std::move(on_idle_poll);
 	{
 		std::lock_guard<std::mutex> guard(state->lock);
 		if (state->stopping) {
@@ -389,6 +402,10 @@ void WorkerTaskPump::PumpLoop(shared_ptr<PumpState> state) {
 				entry->executing = true;
 			}
 			const bool got = scheduler.GetTaskFromProducer(*entry->token, out_task);
+			if (!got && entry->on_idle_poll) {
+				// Run while entry->executing == true so UnregisterProducer() fences destruction of captured Executor.
+				IgnoreExceptions([&]() { entry->on_idle_poll(); });
+			}
 			{
 				std::lock_guard<std::mutex> guard(state->lock);
 				entry->executing = false;
@@ -611,10 +628,6 @@ public:
 		UnregisterStagePump();
 	}
 
-	string TaskType() const override {
-		return "DuckSkeinStageRunner";
-	}
-
 protected:
 	TaskExecutionResult Step(TaskExecutionMode) override {
 		try {
@@ -641,10 +654,7 @@ protected:
 					phase = Phase::POST_EXECUTE;
 					break;
 				case Phase::POST_EXECUTE:
-					if (!DoPostExecute()) {
-						return TaskExecutionResult::TASK_BLOCKED;
-					}
-					if (phase == Phase::DONE) {
+					if (DoPostExecute()) {
 						FinishClean();
 						return TaskExecutionResult::TASK_FINISHED;
 					}
@@ -679,32 +689,24 @@ protected:
 					}
 					FinishClean();
 					return TaskExecutionResult::TASK_FINISHED;
-				case Phase::DONE:
-					FinishClean();
-					return TaskExecutionResult::TASK_FINISHED;
 				}
 			}
 		} catch (const std::exception &ex) {
-			HandleStageCatch([&]() { HandleStageError(ErrorData(ex)); });
+			HandleStageCatch([&]() { return ErrorData(ex); });
 			return TaskExecutionResult::TASK_FINISHED;
 		} catch (...) {
-			HandleStageCatch(
-			    [&]() { HandleStageError(ErrorData(ExceptionType::INTERNAL, "unknown error in Worker stage")); });
+			HandleStageCatch([]() { return ErrorData(ExceptionType::INTERNAL, "unknown error in Worker stage"); });
 			return TaskExecutionResult::TASK_FINISHED;
 		}
 	}
 
-	template <class FN>
-	void HandleStageCatch(FN &&fn) noexcept {
-		bool reported = false;
-		IgnoreExceptions([&]() {
-			fn();
-			reported = true;
-		});
-		if (!reported) {
-			IgnoreExceptions([&]() { CleanupResources(); });
-			IgnoreExceptions([&]() { query.Abort(); });
-		}
+	template <class MAKE_ERROR>
+	void HandleStageCatch(MAKE_ERROR &&make_error) noexcept {
+		RunNoThrowCleanup([&]() { HandleStageError(make_error()); },
+		                  [&]() {
+			                  IgnoreExceptions([&]() { CleanupResources(); });
+			                  IgnoreExceptions([&]() { query.Abort(); });
+		                  });
 	}
 
 	void OnFinalized() override {
@@ -722,8 +724,7 @@ private:
 		WAIT_HALO_REQUEST,
 		WAIT_HALO_DATA,
 		WAIT_RANGE_SPLITTERS,
-		ROUTE_RANGE,
-		DONE
+		ROUTE_RANGE
 	};
 
 	void CancelFilterTimer() noexcept {
@@ -1108,7 +1109,20 @@ private:
 		ThrowIfFailed(*result);
 		if (!context.ExecutionIsFinished()) {
 			if (auto active_pump = query.task_pump.lock()) {
-				stage_pump_id = active_pump->RegisterProducer(Executor::Get(context).GetToken(), /*is_stage=*/true);
+				weak_ptr<ReschedulableTask> weak_runner = shared_ptr_cast<Task, ReschedulableTask>(shared_from_this());
+				// Poll completion/error on idle stage-producer ticks so a race between
+				// PipelineCompleteEvent::FinalizeFinish() and StageCompletionEvent (or an early GetGlobalSinkState()
+				// failure before StageWakeHandle::Attach()) can never strand StageRunner in WAIT_EXECUTION.
+				// ExecutionIsFinished() checks both completed_pipelines >= total_pipelines and HasError() safely under
+				// ClientContext::context_lock.
+				stage_pump_id = active_pump->RegisterProducer(
+				    Executor::Get(context).GetToken(), /*is_stage=*/true, [&context, weak_runner]() {
+					    if (context.ExecutionIsFinished() || context.IsInterrupted()) {
+						    if (auto runner = weak_runner.lock()) {
+							    runner->ScheduleOrWake();
+						    }
+					    }
+				    });
 			}
 		}
 	}
@@ -1157,6 +1171,7 @@ private:
 		return check_once() != 0;
 	}
 
+	// Returns true when the stage finished immediately; false when `phase` advanced to a follow-up async phase.
 	bool DoPostExecute() {
 		const auto &exchange = query.exchanges.Get(task.stage);
 		auto &allocator = BufferAllocator::Get(query.db);
@@ -1171,7 +1186,7 @@ private:
 				    .Send(MessageType::WINDOW_SUMMARY,
 				          EncodeMessage(WindowSummaryMessage {task.stage, std::move(summary)}, allocator));
 				phase = Phase::WAIT_WINDOW_PATCH;
-				return true;
+				return false;
 			}
 			if (exchange.window_halo.enabled) {
 				auto info = ExtractWindowHaloInfo(context, *collected, exchange.window_halo, allocator,
@@ -1215,10 +1230,9 @@ private:
 				          EncodeMessage(WindowHaloInfoMessage {task.stage, std::move(info), /*has_more=*/false},
 				                        allocator));
 				phase = exchange.window_halo.has_range_halo ? Phase::WAIT_HALO_REQUEST : Phase::WAIT_HALO_DATA;
-				return true;
+				return false;
 			}
 			PublishMaterializedAndFinish();
-			phase = Phase::DONE;
 			return true;
 		}
 
@@ -1234,13 +1248,12 @@ private:
 			    .Send(MessageType::RANGE_SAMPLE,
 			          EncodeMessage(RangeSampleMessage {task.stage, total_rows, std::move(sample_keys)}, allocator));
 			phase = Phase::WAIT_RANGE_SPLITTERS;
-			return true;
+			return false;
 		}
 
 		// Streaming exchange stage (ExchangeSink or OrderedExchangeSink): STAGE_FINISHED was already sent synchronously
 		// in Finalize() right after output->Finish().
 		result.reset();
-		phase = Phase::DONE;
 		return true;
 	}
 
@@ -1421,10 +1434,6 @@ public:
 	      exchange_id(exchange_id_p), metrics(query_p.metrics) {
 	}
 
-	string TaskType() const override {
-		return "DuckSkeinReplicatedDrain";
-	}
-
 protected:
 	TaskExecutionResult Step(TaskExecutionMode mode) override {
 		try {
@@ -1497,34 +1506,29 @@ protected:
 			Finish();
 			return TaskExecutionResult::TASK_FINISHED;
 		} catch (const std::exception &ex) {
-			return HandleDrainCatch([&]() { FailDrain(ErrorData(ex)); });
+			return HandleDrainCatch([&]() { return ErrorData(ex); });
 		} catch (...) {
 			return HandleDrainCatch(
-			    [&]() { FailDrain(ErrorData(ExceptionType::INTERNAL, "unknown error in replicated exchange drain")); });
+			    []() { return ErrorData(ExceptionType::INTERNAL, "unknown error in replicated exchange drain"); });
 		}
 	}
 
-	template <class FN>
-	TaskExecutionResult HandleDrainCatch(FN &&fn) noexcept {
-		bool reported = false;
-		IgnoreExceptions([&]() {
-			fn();
-			reported = true;
-		});
-		if (!reported) {
-			IgnoreExceptions([&]() { Finish(); });
-			IgnoreExceptions([&]() { query.Abort(); });
-		}
+	template <class MAKE_ERROR>
+	TaskExecutionResult HandleDrainCatch(MAKE_ERROR &&make_error) noexcept {
+		RunNoThrowCleanup([&]() { FailDrain(make_error()); },
+		                  [&]() {
+			                  IgnoreExceptions([&]() { Finish(); });
+			                  IgnoreExceptions([&]() { query.Abort(); });
+		                  });
 		return TaskExecutionResult::TASK_FINISHED;
 	}
 
-	TaskExecutionResult FailDrain(const ErrorData &error) {
+	void FailDrain(const ErrorData &error) {
 		if (materialized) {
 			materialized->Fail(error);
 		}
 		Finish();
 		query.ReportError(error);
-		return TaskExecutionResult::TASK_FINISHED;
 	}
 
 	void OnFinalized() override {
@@ -1565,10 +1569,6 @@ public:
 	    : ReschedulableTask(query_p->db, query_p->producer_token, query_p->task_pump), query(std::move(query_p)),
 	      coord_conn(std::move(coord_conn_p)), coord_stream_id(coord_stream_id_p),
 	      on_finished(std::move(on_finished_p)) {
-	}
-
-	string TaskType() const override {
-		return "DuckSkeinWorkerQueryLifecycle";
 	}
 
 	// Drops strong query/callback references after TryCancelIfIdle() atomically prevented execution so no transient
@@ -1810,8 +1810,7 @@ private:
 			// of QUERY_STOPPED and both sides complete SESSION_END in <1ms without stalling STOP_TIMEOUT_MS.
 			if (!stop_msg.discard_files && stop_msg.end_session && (clean || coord_stream_id != 0)) {
 				try {
-					coord_link.Send(MessageType::QUERY_STOPPED);
-					coord_link.EndSession();
+					coord_link.SendAndEndSession(MessageType::QUERY_STOPPED);
 				} catch (const std::exception &) {
 					coord_link.Close();
 				}
@@ -2040,7 +2039,7 @@ void WorkerQuery::OnTaskFinished() {
 	}
 }
 
-void WorkerQuery::OnPeerStreamClosed() {
+void WorkerQuery::OnPeerStreamClosed() noexcept {
 	shared_ptr<CoordinatorLifecycleTask> lc;
 	{
 		std::lock_guard<std::mutex> guard(lock);
@@ -2054,6 +2053,34 @@ void WorkerQuery::OnPeerStreamClosed() {
 	}
 	if (lc) {
 		IgnoreExceptions([&]() { lc->ScheduleOrWake(); });
+	}
+}
+
+void WorkerQuery::ReportPeerLostNoThrow(const ErrorData &err, bool is_join, bool connected_before_close,
+                                        const ErrorData &prior_lost_error,
+                                        const shared_ptr<PeerMultiplexer> &active_mux, const string &peer_ep) noexcept {
+	try {
+		ErrorData report = err;
+		if (err.Type() == ExceptionType::CONNECTION) {
+			if (prior_lost_error.HasError() && !connected_before_close) {
+				report = prior_lost_error;
+			} else {
+				string reason = err.RawMessage();
+				if (!StringUtil::Contains(reason, peer_ep)) {
+					reason = is_join
+					             ? ("the connection to " + peer_ep + " failed while joining the query (" + reason + ")")
+					             : ("the connection to " + peer_ep + " failed (" + reason + ")");
+				}
+				report = MakeDuckSkeinError(DuckSkeinErrorClass::WORKER_LOST, "", reason);
+			}
+		}
+		const bool query_stopping = IsStopping();
+		ReportError(report);
+		if (!query_stopping && active_mux) {
+			active_mux->Invalidate(peer_ep);
+		}
+	} catch (...) {
+		IgnoreExceptions([&]() { Abort(); });
 	}
 }
 
@@ -2195,74 +2222,57 @@ bool WorkerQuery::StartCoordinatorStream(const shared_ptr<WorkerQuery> &self, sh
 }
 
 bool WorkerQuery::AttachPeerStream(idx_t worker, shared_ptr<MuxStreamHandle> stream) {
+	if (worker >= Coordinator() || worker == message.position) {
+		return false;
+	}
+	// Pre-construct peer_ep and both std::function callbacks BEFORE incrementing connected_workers so OOM can never
+	// leave an unclosed connected_workers slot behind and SetCallbacks() is strictly noexcept.
+	const string peer_ep = message.workers[worker];
+	const auto gate = callback_gate;
+	MuxStreamHandle::message_cb_t on_msg = [this, gate, worker](MessageType type, AllocatedData payload) {
+		CallbackGate::Guard guard(gate);
+		if (!guard.active) {
+			return;
+		}
+		try {
+			exchanges.HandleMessage(worker, type, std::move(payload));
+		} catch (const std::exception &ex) {
+			ReportError(ErrorData(ex));
+		}
+		WakePump();
+	};
+	MuxStreamHandle::close_cb_t on_closed = [this, gate, peer_ep](const MuxStreamCloseInfo &info) {
+		CallbackGate::Guard guard(gate);
+		if (!guard.active) {
+			return;
+		}
+		PeerCloseGuard close_guard {*this};
+		if (info.error.HasError()) {
+			ReportPeerLostNoThrow(info.error, /*is_join=*/false, info.connected_before_close, ErrorData(), nullptr,
+			                      peer_ep);
+		}
+	};
 	{
 		std::lock_guard<std::mutex> guard(lock);
-		if (!coord_stream_ready || stopping || worker >= Coordinator() || worker == message.position ||
-		    !joined_workers.insert(worker).second) {
+		if (!coord_stream_ready || stopping || !joined_workers.insert(worker).second) {
 			return false;
 		}
 		connected_workers++;
 	}
-	const string peer_ep = message.workers[worker];
 	// AttachMux runs on the reactor thread before `stream` is inserted into MuxConnection::streams, so checking
-	// AttachMux before installing callbacks guarantees OnPeerStreamClosed() runs exactly once on failure.
-	if (!exchanges.GetLink(worker).AttachMux(stream)) {
+	// AttachMux before installing callbacks guarantees OnPeerStreamClosed() runs exactly once on failure or throw.
+	bool attached = false;
+	try {
+		attached = exchanges.GetLink(worker).AttachMux(stream);
+	} catch (...) {
+		OnPeerStreamClosed();
+		throw;
+	}
+	if (!attached) {
 		OnPeerStreamClosed();
 		return false;
 	}
-	struct GateGuard {
-		shared_ptr<CallbackGate> gate;
-		bool active = false;
-		explicit GateGuard(shared_ptr<CallbackGate> g) : gate(std::move(g)) {
-			std::lock_guard<std::mutex> l(gate->lock);
-			if (!gate->closed) {
-				gate->in_flight++;
-				active = true;
-			}
-		}
-		~GateGuard() {
-			if (!active) {
-				return;
-			}
-			std::lock_guard<std::mutex> l(gate->lock);
-			gate->in_flight--;
-			if (gate->in_flight == 0 && gate->closed) {
-				gate->cv.notify_all();
-			}
-		}
-	};
-	const auto gate = callback_gate;
-	stream->SetCallbacks(
-	    [this, gate, worker](MessageType type, AllocatedData payload) {
-		    GateGuard guard(gate);
-		    if (!guard.active) {
-			    return;
-		    }
-		    try {
-			    exchanges.HandleMessage(worker, type, std::move(payload));
-		    } catch (const std::exception &ex) {
-			    ReportError(ErrorData(ex));
-		    }
-		    WakePump();
-	    },
-	    [this, gate, peer_ep](const MuxStreamCloseInfo &info) {
-		    GateGuard guard(gate);
-		    if (!guard.active) {
-			    return;
-		    }
-		    if (info.error.HasError()) {
-			    ErrorData report = info.error;
-			    if (info.error.Type() == ExceptionType::CONNECTION) {
-				    string reason = info.error.RawMessage();
-				    if (!StringUtil::Contains(reason, peer_ep)) {
-					    reason = "the connection to " + peer_ep + " failed (" + reason + ")";
-				    }
-				    report = MakeDuckSkeinError(DuckSkeinErrorClass::WORKER_LOST, "", reason);
-			    }
-			    ReportError(report);
-		    }
-		    OnPeerStreamClosed();
-	    });
+	stream->SetCallbacks(std::move(on_msg), std::move(on_closed));
 	return true;
 }
 
@@ -2291,6 +2301,7 @@ unique_ptr<TcpStream> WorkerQuery::ServeCoordinator(unique_ptr<TcpStream> connec
 		if (error.Type() != ExceptionType::CONNECTION) {
 			if (received_stop_query) {
 				link.Flush();
+				link.CloseAndWait();
 			} else {
 				// The Coordinator would take a Worker that just leaves for lost, and not use it for the next queries.
 				ReportError(error);
@@ -2586,14 +2597,15 @@ void WorkerQuery::HandleCoordinatorMessage(MessageType type, AllocatedData paylo
 		}
 		stopped = true;
 		auto &coord_link = exchanges.GetLink(Coordinator());
-		coord_link.Send(MessageType::QUERY_STOPPED);
 		bool clean = false;
 		{
 			std::lock_guard<std::mutex> guard(lock);
 			clean = !failed;
 		}
 		if (clean && !stop.discard_files && stop.end_session) {
-			coord_link.EndSession();
+			coord_link.SendAndEndSession(MessageType::QUERY_STOPPED);
+		} else {
+			coord_link.Send(MessageType::QUERY_STOPPED);
 		}
 		break;
 	}
@@ -2627,44 +2639,23 @@ shared_ptr<AdaptiveRouteGate> WorkerQuery::GetOrCreateAdaptiveGate(uint32_t pair
 
 void WorkerQuery::OpenPeerMuxStream(idx_t worker, idx_t attempt, const shared_ptr<const MemoryStream> &join_msg,
                                     const ErrorData &prior_lost_error) {
-	const string peer_ep = message.workers[worker];
 	auto peer_mux = mux.lock();
 	auto weak_mux = mux;
 	auto peer_metrics = metrics;
 	const auto gate = callback_gate;
 
-	struct GateGuard {
-		shared_ptr<CallbackGate> gate;
-		bool active = false;
-		explicit GateGuard(shared_ptr<CallbackGate> g) : gate(std::move(g)) {
-			std::lock_guard<std::mutex> l(gate->lock);
-			if (!gate->closed) {
-				gate->in_flight++;
-				active = true;
-			}
-		}
-		~GateGuard() {
-			if (!active) {
-				return;
-			}
-			std::lock_guard<std::mutex> l(gate->lock);
-			gate->in_flight--;
-			if (gate->in_flight == 0 && gate->closed) {
-				gate->cv.notify_all();
-			}
-		}
-	};
-
-	auto received_any = make_shared_ptr<std::atomic<bool>>(false);
-
+	PeerCloseGuard open_close_guard {*this};
+	shared_ptr<MuxStreamHandle> stream;
 	try {
+		const string peer_ep = message.workers[worker];
+		auto received_any = make_shared_ptr<std::atomic<bool>>(false);
 		if (!peer_mux) {
 			throw ConnectionException("multiplexer is closed");
 		}
-		auto stream = peer_mux->OpenStream(
+		stream = peer_mux->OpenStream(
 		    peer_ep, settings, BufferAllocator::Get(db), Link::DEFAULT_TIMEOUT_MS,
 		    [this, gate, worker, received_any](MessageType type, AllocatedData payload) {
-			    GateGuard guard(gate);
+			    CallbackGate::Guard guard(gate);
 			    if (!guard.active) {
 				    return;
 			    }
@@ -2678,10 +2669,11 @@ void WorkerQuery::OpenPeerMuxStream(idx_t worker, idx_t attempt, const shared_pt
 		    },
 		    [this, gate, worker, attempt, join_msg, prior_lost_error, peer_ep, weak_mux,
 		     received_any](const MuxStreamCloseInfo &info) {
-			    GateGuard guard(gate);
+			    CallbackGate::Guard guard(gate);
 			    if (!guard.active) {
 				    return;
 			    }
+			    PeerCloseGuard close_guard {*this};
 			    const bool got_any = received_any->load(std::memory_order_relaxed);
 
 			    // If a reused persistent channel closed before any frame arrived and no outgoing frames were sent,
@@ -2689,59 +2681,56 @@ void WorkerQuery::OpenPeerMuxStream(idx_t worker, idx_t attempt, const shared_pt
 			    if (attempt == 0 && info.reused_connection && !got_any && info.error.HasError() &&
 			        info.error.Type() == ExceptionType::CONNECTION && info.connected_before_close && !IsStopping() &&
 			        exchanges.GetLink(worker).ResetIfUnused() && !IsStopping()) {
-				    string reason = info.error.RawMessage();
-				    if (!StringUtil::Contains(reason, peer_ep)) {
-					    reason = "the connection to " + peer_ep + " failed (" + reason + ")";
+				    try {
+					    string reason = info.error.RawMessage();
+					    if (!StringUtil::Contains(reason, peer_ep)) {
+						    reason = "the connection to " + peer_ep + " failed (" + reason + ")";
+					    }
+					    ErrorData retry_err = MakeDuckSkeinError(DuckSkeinErrorClass::WORKER_LOST, "", reason);
+					    // Hand ownership of the peer slot strictly to the retry attempt before calling
+					    // OpenPeerMuxStream.
+					    close_guard.Dismiss();
+					    OpenPeerMuxStream(worker, 1, join_msg, retry_err);
+					    return;
+				    } catch (...) {
+					    // Fall through under OOM: close_guard remains armed and aborts cleanly below.
+					    IgnoreExceptions([&]() { Abort(); });
+					    return;
 				    }
-				    OpenPeerMuxStream(worker, 1, join_msg,
-				                      MakeDuckSkeinError(DuckSkeinErrorClass::WORKER_LOST, "", reason));
-				    return;
 			    }
 			    if (info.error.HasError()) {
-				    ErrorData report = info.error;
-				    if (info.error.Type() == ExceptionType::CONNECTION) {
-					    if (prior_lost_error.HasError() && !info.connected_before_close) {
-						    report = prior_lost_error;
-					    } else {
-						    // ConnectToWorkers runs strictly after RUN_QUERY (every peer already admitted START_QUERY
-						    // and replied QUERY_READY), so a peer refusing JOIN_QUERY died mid-query: report
-						    // WORKER_LOST so the Coordinator never blacklists this healthy reporting Worker.
-						    string reason = info.error.RawMessage();
-						    if (!StringUtil::Contains(reason, peer_ep)) {
-							    reason =
-							        "the connection to " + peer_ep + " failed while joining the query (" + reason + ")";
-						    }
-						    report = MakeDuckSkeinError(DuckSkeinErrorClass::WORKER_LOST, "", reason);
-					    }
-				    }
-				    const bool query_stopping = IsStopping();
-				    ReportError(report);
-				    if (!query_stopping) {
-					    if (auto active_mux = weak_mux.lock()) {
-						    active_mux->Invalidate(peer_ep);
-					    }
-				    }
+				    // ConnectToWorkers runs strictly after RUN_QUERY (every peer already admitted START_QUERY and
+				    // replied QUERY_READY), so a peer refusing JOIN_QUERY died mid-query: report WORKER_LOST so the
+				    // Coordinator never blacklists this healthy reporting Worker.
+				    ReportPeerLostNoThrow(info.error, /*is_join=*/true, info.connected_before_close, prior_lost_error,
+				                          weak_mux.lock(), peer_ep);
 			    }
-			    OnPeerStreamClosed();
 		    },
 		    /*allow_reuse=*/attempt == 0, MessageType::JOIN_QUERY, join_msg, /*send_initial=*/true, peer_metrics.get(),
 		    PEER_END_GRACE_MS);
-
-		// OpenStream already registered `stream` on MuxConnection, so if AttachMux returns false it calls
-		// stream->Close(), which delivers `on_closed` (invoking OnPeerStreamClosed() exactly once).
-		exchanges.GetLink(worker).AttachMux(std::move(stream));
+		// OpenStream registered `stream` with `on_closed`, which now owns the single OnPeerStreamClosed() call.
+		open_close_guard.Dismiss();
 	} catch (const std::exception &ex) {
-		ErrorData report = prior_lost_error.HasError() ? prior_lost_error
-		                                               : MakeDuckSkeinError(DuckSkeinErrorClass::WORKER_LOST, "",
-		                                                                    "the connection to " + peer_ep +
-		                                                                        " failed while joining the query (" +
-		                                                                        ErrorData(ex).RawMessage() + ")");
-		const bool query_stopping = IsStopping();
-		ReportError(report);
-		if (!query_stopping && peer_mux) {
-			peer_mux->Invalidate(peer_ep);
+		// Guaranteed noexcept cleanup: open_close_guard invokes OnPeerStreamClosed() even if ErrorData(ex) throws OOM.
+		try {
+			ReportPeerLostNoThrow(ErrorData(ex), /*is_join=*/true, /*connected_before_close=*/false, prior_lost_error,
+			                      peer_mux, message.workers[worker]);
+		} catch (...) {
+			IgnoreExceptions([&]() { Abort(); });
 		}
-		OnPeerStreamClosed();
+		return;
+	}
+	// Handle AttachMux outside the OpenStream try/catch so an OOM during pre-queued frame flush closes `stream`
+	// cleanly instead of double-decrementing connected_workers.
+	try {
+		exchanges.GetLink(worker).AttachMux(stream);
+	} catch (const std::exception &ex) {
+		try {
+			ReportError(ErrorData(ex));
+		} catch (...) {
+			IgnoreExceptions([&]() { Abort(); });
+		}
+		IgnoreExceptions([&]() { stream->Close(); });
 	}
 }
 

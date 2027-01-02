@@ -75,6 +75,29 @@ uint64_t MuxStreamHandle::Send(MessageType type, shared_ptr<const MemoryStream> 
 	return seq;
 }
 
+uint64_t MuxStreamHandle::SendAndEndSession(MessageType type, shared_ptr<const MemoryStream> payload) {
+	ValidateFramePayloadSize(payload);
+	uint64_t seq = 0;
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		if (closed || session_ending) {
+			return 0;
+		}
+		seq = next_seq + 1;
+		outbox.push_back({type, std::move(payload), seq});
+		try {
+			outbox.push_back({MessageType::SESSION_END, nullptr, seq + 1});
+		} catch (...) {
+			outbox.pop_back();
+			throw;
+		}
+		next_seq = seq + 1;
+		session_ending = true;
+	}
+	connection->NotifyWritable(stream_id);
+	return seq;
+}
+
 void MuxStreamHandle::EndSession() {
 	{
 		std::lock_guard<std::mutex> guard(lock);
@@ -267,7 +290,12 @@ bool MuxConnection::Start() {
 	if (!reactor) {
 		return fail_unregistered();
 	}
-	const uint64_t handle = reactor->Register(shared_from_this());
+	uint64_t handle = 0;
+	try {
+		handle = reactor->Register(shared_from_this());
+	} catch (...) {
+		return fail_unregistered();
+	}
 	if (handle == 0) {
 		return fail_unregistered();
 	}
@@ -282,26 +310,58 @@ bool MuxConnection::Start() {
 	if (close_requested.load(std::memory_order_seq_cst)) {
 		// Registration already succeeded, so IoReactor is guaranteed to run OnClosed() on the shard thread; return true
 		// so owners (e.g. WorkerServer) keep tracking this connection until OnClosed() completes.
-		reactor->Remove(handle);
+		RemoveReactorNoThrow(handle);
 		return true;
 	}
 	if (has_pending_write || retire_when_idle.load(std::memory_order_seq_cst)) {
-		reactor->Notify(handle);
+		NotifyReactorNoThrow(handle);
 	}
 	return true;
 }
 
-void MuxConnection::RequestClose() {
-	close_requested.store(true, std::memory_order_seq_cst);
-	const uint64_t handle = reactor_handle.load(std::memory_order_seq_cst);
-	if (handle != 0) {
-		if (auto reactor = weak_reactor.lock()) {
-			reactor->Remove(handle);
+void MuxConnection::EnqueueReadyLocked(uint64_t stream_id) {
+	if (in_ready_queue.insert(stream_id).second) {
+		try {
+			ready_streams.push_back(stream_id);
+		} catch (...) {
+			in_ready_queue.erase(stream_id);
+			throw;
 		}
 	}
 }
 
-void MuxConnection::Retire() {
+void MuxConnection::NotifyReactorNoThrow(uint64_t handle) noexcept {
+	if (handle == 0) {
+		return;
+	}
+	if (auto reactor = weak_reactor.lock()) {
+		try {
+			reactor->Notify(handle);
+		} catch (...) {
+			// Best-effort wakeup under OOM: never throw after connection/stream state is committed.
+		}
+	}
+}
+
+void MuxConnection::RemoveReactorNoThrow(uint64_t handle) noexcept {
+	if (handle == 0) {
+		return;
+	}
+	if (auto reactor = weak_reactor.lock()) {
+		try {
+			reactor->Remove(handle);
+		} catch (...) {
+			// Best-effort remove under OOM: close_requested is already set so the next shard tick closes it.
+		}
+	}
+}
+
+void MuxConnection::RequestClose() noexcept {
+	close_requested.store(true, std::memory_order_seq_cst);
+	RemoveReactorNoThrow(reactor_handle.load(std::memory_order_seq_cst));
+}
+
+void MuxConnection::Retire() noexcept {
 	retire_when_idle.store(true, std::memory_order_seq_cst);
 	if (IsIdle()) {
 		RequestClose();
@@ -309,12 +369,7 @@ void MuxConnection::Retire() {
 	}
 	// Wake the shard thread so OnWakeup()/PumpWrites() observe `retire_when_idle` immediately after any concurrent
 	// in-flight write completes (eliminates ARM64/all-CPU store-load race between Retire() and PumpWrites()).
-	const uint64_t handle = reactor_handle.load(std::memory_order_seq_cst);
-	if (handle != 0) {
-		if (auto reactor = weak_reactor.lock()) {
-			reactor->Notify(handle);
-		}
-	}
+	NotifyReactorNoThrow(reactor_handle.load(std::memory_order_seq_cst));
 }
 
 shared_ptr<MuxStreamHandle> MuxConnection::OpenStream(Allocator &allocator, uint32_t timeout_ms,
@@ -351,19 +406,17 @@ shared_ptr<MuxStreamHandle> MuxConnection::OpenStream(Allocator &allocator, uint
 		}
 		streams.emplace(sid, stream);
 		if (send_initial) {
-			if (in_ready_queue.insert(sid).second) {
-				ready_streams.push_back(sid);
+			try {
+				EnqueueReadyLocked(sid);
+			} catch (...) {
+				streams.erase(sid);
+				throw;
 			}
 			notify = true;
 		}
 	}
 	if (notify) {
-		const uint64_t handle = reactor_handle.load(std::memory_order_acquire);
-		if (handle != 0) {
-			if (auto reactor = weak_reactor.lock()) {
-				reactor->Notify(handle);
-			}
-		}
+		NotifyReactorNoThrow(reactor_handle.load(std::memory_order_acquire));
 	}
 	return stream;
 }
@@ -384,11 +437,7 @@ void MuxConnection::SendOneShotReply(uint64_t stream_id, MessageType type, share
 		    {stream_id, type, std::move(payload), close_after_write, std::chrono::steady_clock::now()});
 		handle = reactor_handle.load(std::memory_order_relaxed);
 	}
-	if (handle != 0) {
-		if (auto reactor = weak_reactor.lock()) {
-			reactor->Notify(handle);
-		}
-	}
+	NotifyReactorNoThrow(handle);
 }
 
 bool MuxConnection::IsUsable() const {
@@ -425,26 +474,29 @@ idx_t MuxConnection::ActiveStreamCount() const {
 	return streams.size();
 }
 
-void MuxConnection::NotifyWritable(uint64_t stream_id) {
+void MuxConnection::NotifyWritable(uint64_t stream_id) noexcept {
 	if (closed.load(std::memory_order_acquire)) {
 		return;
 	}
 	uint64_t handle = 0;
+	bool close_conn = false;
 	{
 		std::lock_guard<std::mutex> guard(lock);
 		if (closed.load(std::memory_order_acquire) || streams.count(stream_id) == 0) {
 			return;
 		}
-		if (in_ready_queue.insert(stream_id).second) {
-			ready_streams.push_back(stream_id);
+		try {
+			EnqueueReadyLocked(stream_id);
+		} catch (...) {
+			close_conn = true;
 		}
 		handle = reactor_handle.load(std::memory_order_relaxed);
 	}
-	if (handle != 0) {
-		if (auto reactor = weak_reactor.lock()) {
-			reactor->Notify(handle);
-		}
+	if (close_conn) {
+		RequestClose();
+		return;
 	}
+	NotifyReactorNoThrow(handle);
 }
 
 void MuxConnection::DetachStream(uint64_t stream_id, bool unclean, const ErrorData &error, bool ever_sent) noexcept {
@@ -510,22 +562,11 @@ void MuxConnection::DetachStream(uint64_t stream_id, bool unclean, const ErrorDa
 		stream->DeliverClosed(error);
 	}
 	if (should_close_conn) {
-		try {
-			RequestClose();
-		} catch (...) {
-		}
+		RequestClose();
 		return;
 	}
 	if (notify_write || stream) {
-		const uint64_t handle = reactor_handle.load(std::memory_order_acquire);
-		if (handle != 0) {
-			if (auto reactor = weak_reactor.lock()) {
-				try {
-					reactor->Notify(handle);
-				} catch (...) {
-				}
-			}
-		}
+		NotifyReactorNoThrow(reactor_handle.load(std::memory_order_acquire));
 	}
 }
 
@@ -718,19 +759,8 @@ bool MuxConnection::BeginNextWrite() {
 			// Stream had no pending frames left (e.g. closed); iterate to try another ready stream.
 			continue;
 		}
-		// If this stream still has more frames queued, push it to the back for fair round-robin scheduling.
-		// Never hold stream->lock and MuxConnection::lock simultaneously.
-		bool has_more = false;
-		{
-			std::lock_guard<std::mutex> sguard(stream->lock);
-			has_more = !stream->closed && !stream->outbox.empty();
-		}
-		if (has_more) {
-			std::lock_guard<std::mutex> guard(lock);
-			if (streams.count(sid) > 0 && in_ready_queue.insert(sid).second) {
-				ready_streams.push_back(sid);
-			}
-		}
+		// Install write_stream before any allocating queue operations so std::bad_alloc still lets OnClosed() call
+		// AbortInFlightWrite() and never leaves stream->writing stuck true.
 		const_data_ptr_t data = msg.payload ? msg.payload->GetData() : nullptr;
 		const idx_t size = msg.payload ? msg.payload->GetPosition() : 0;
 		TcpStream::EncodeFrameHeader(static_cast<uint16_t>(msg.type), sid, data, size, write_header_buf);
@@ -746,12 +776,45 @@ bool MuxConnection::BeginNextWrite() {
 		last_write_at = std::chrono::steady_clock::now();
 		has_active_write = true;
 		active_write.store(true, std::memory_order_release);
+		// If this stream still has more frames queued, push it to the back for fair round-robin scheduling.
+		// Never hold stream->lock and MuxConnection::lock simultaneously.
+		bool has_more = false;
+		{
+			std::lock_guard<std::mutex> sguard(write_stream->lock);
+			has_more = !write_stream->closed && !write_stream->outbox.empty();
+		}
+		if (has_more) {
+			std::lock_guard<std::mutex> guard(lock);
+			if (streams.count(sid) > 0) {
+				EnqueueReadyLocked(sid);
+			}
+		}
 		return true;
 	}
 }
 
 bool MuxConnection::PumpWrites() {
 	write_want_read = false;
+	// Returns 1 when `pos == len`, 0 to yield until writable/readable, or -1 to close the connection.
+	auto write_span = [&](const_data_ptr_t data, idx_t len, idx_t &pos) -> int {
+		while (pos < len) {
+			idx_t written = 0;
+			const auto st = tcp->TryWriteBytes(data + pos, len - pos, written);
+			if (st == IoStatus::WANT_WRITE) {
+				return 0;
+			}
+			if (st == IoStatus::WANT_READ) {
+				write_want_read = true;
+				return 0;
+			}
+			if (st == IoStatus::CLOSED) {
+				return -1;
+			}
+			pos += written;
+			last_write_at = std::chrono::steady_clock::now();
+		}
+		return 1;
+	};
 	constexpr idx_t MAX_FRAMES_PER_TICK = 64;
 	for (idx_t frames = 0; frames < MAX_FRAMES_PER_TICK; frames++) {
 		if (!BeginNextWrite()) {
@@ -760,40 +823,15 @@ bool MuxConnection::PumpWrites() {
 			}
 			return true;
 		}
-		while (write_header_pos < TcpStream::FRAME_HEADER_BYTES) {
-			idx_t written = 0;
-			const auto st = tcp->TryWriteBytes(write_header_buf + write_header_pos,
-			                                   TcpStream::FRAME_HEADER_BYTES - write_header_pos, written);
-			if (st == IoStatus::WANT_WRITE) {
-				return true;
-			}
-			if (st == IoStatus::WANT_READ) {
-				write_want_read = true;
-				return true;
-			}
-			if (st == IoStatus::CLOSED) {
-				return false;
-			}
-			write_header_pos += written;
-			last_write_at = std::chrono::steady_clock::now();
+		const int hdr_res = write_span(write_header_buf, TcpStream::FRAME_HEADER_BYTES, write_header_pos);
+		if (hdr_res <= 0) {
+			return hdr_res == 0;
 		}
 		const idx_t total_payload = write_payload ? write_payload->GetPosition() : 0;
-		while (write_payload_pos < total_payload) {
-			idx_t written = 0;
-			const auto st = tcp->TryWriteBytes(write_payload->GetData() + write_payload_pos,
-			                                   total_payload - write_payload_pos, written);
-			if (st == IoStatus::WANT_WRITE) {
-				return true;
-			}
-			if (st == IoStatus::WANT_READ) {
-				write_want_read = true;
-				return true;
-			}
-			if (st == IoStatus::CLOSED) {
-				return false;
-			}
-			write_payload_pos += written;
-			last_write_at = std::chrono::steady_clock::now();
+		const int pay_res =
+		    total_payload > 0 ? write_span(write_payload->GetData(), total_payload, write_payload_pos) : 1;
+		if (pay_res <= 0) {
+			return pay_res == 0;
 		}
 		// Frame finished writing cleanly!
 		const uint64_t finished_sid = write_stream_id;
@@ -935,8 +973,13 @@ bool MuxConnection::DispatchFrame(const FrameHeader &header, AllocatedData paylo
 				if (conn_closed || created->IsClosed() || streams.size() >= max_streams) {
 					reject_created = true;
 				} else {
-					has_received_first_frame = true;
-					streams.emplace(sid, created);
+					try {
+						streams.emplace(sid, created);
+						has_received_first_frame = true;
+					} catch (...) {
+						reject_created = true;
+						conn_closed = true;
+					}
 				}
 			}
 			if (reject_created) {
@@ -970,8 +1013,8 @@ bool MuxConnection::DispatchFrame(const FrameHeader &header, AllocatedData paylo
 			if (has_pending_outbox) {
 				{
 					std::lock_guard<std::mutex> guard(lock);
-					if (streams.count(sid) > 0 && in_ready_queue.insert(sid).second) {
-						ready_streams.push_back(sid);
+					if (streams.count(sid) > 0) {
+						EnqueueReadyLocked(sid);
 					}
 				}
 				if (!PumpWrites()) {
@@ -1024,31 +1067,40 @@ bool MuxConnection::DispatchFrame(const FrameHeader &header, AllocatedData paylo
 bool MuxConnection::PumpReads() {
 	read_want_write = false;
 	read_needs_socket = false;
+	// Returns 1 on progress, 0 to yield until readable/writable, or -1 on clean frame-boundary EOF.
+	auto read_step = [&](data_ptr_t dst, idx_t want, idx_t &pos, bool allow_clean_eof) -> int {
+		idx_t got = 0;
+		const auto st = tcp->TryReadBytes(dst, want, got);
+		if (st == IoStatus::WANT_READ) {
+			read_needs_socket = true;
+			return 0;
+		}
+		if (st == IoStatus::WANT_WRITE) {
+			read_want_write = true;
+			read_needs_socket = true;
+			return 0;
+		}
+		if (st == IoStatus::CLOSED) {
+			if (allow_clean_eof) {
+				return -1;
+			}
+			throw ConnectionException("the connection to " + peer_name +
+			                          " failed: it ended in the middle of a message");
+		}
+		pos += got;
+		last_recv_at = std::chrono::steady_clock::now();
+		return 1;
+	};
 	constexpr idx_t MAX_FRAMES_PER_TICK = 64;
 	for (idx_t frames = 0; frames < MAX_FRAMES_PER_TICK; frames++) {
 		if (!have_header) {
 			while (read_header_pos < TcpStream::FRAME_HEADER_BYTES) {
-				idx_t got = 0;
-				const auto st = tcp->TryReadBytes(read_header_buf + read_header_pos,
-				                                  TcpStream::FRAME_HEADER_BYTES - read_header_pos, got);
-				if (st == IoStatus::WANT_READ) {
-					read_needs_socket = true;
-					return true;
+				const int r = read_step(read_header_buf + read_header_pos,
+				                        TcpStream::FRAME_HEADER_BYTES - read_header_pos, read_header_pos,
+				                        /*allow_clean_eof=*/read_header_pos == 0);
+				if (r <= 0) {
+					return r == 0;
 				}
-				if (st == IoStatus::WANT_WRITE) {
-					read_want_write = true;
-					read_needs_socket = true;
-					return true;
-				}
-				if (st == IoStatus::CLOSED) {
-					if (read_header_pos > 0) {
-						throw ConnectionException("the connection to " + peer_name +
-						                          " failed: it ended in the middle of a message");
-					}
-					return false;
-				}
-				read_header_pos += got;
-				last_recv_at = std::chrono::steady_clock::now();
 			}
 			const uint16_t raw_type = Load<uint16_t>(read_header_buf + 6);
 			const idx_t max_bytes =
@@ -1114,23 +1166,9 @@ bool MuxConnection::PumpReads() {
 					data_t scratch[4096];
 					const idx_t want =
 					    MinValue<idx_t>(sizeof(scratch), current_header.payload_bytes - read_payload_pos);
-					idx_t got = 0;
-					const auto st = tcp->TryReadBytes(scratch, want, got);
-					if (st == IoStatus::WANT_READ) {
-						read_needs_socket = true;
+					if (read_step(scratch, want, read_payload_pos, /*allow_clean_eof=*/false) == 0) {
 						return true;
 					}
-					if (st == IoStatus::WANT_WRITE) {
-						read_want_write = true;
-						read_needs_socket = true;
-						return true;
-					}
-					if (st == IoStatus::CLOSED) {
-						throw ConnectionException("the connection to " + peer_name +
-						                          " failed: it ended in the middle of a message");
-					}
-					read_payload_pos += got;
-					last_recv_at = std::chrono::steady_clock::now();
 					continue;
 				}
 
@@ -1157,24 +1195,10 @@ bool MuxConnection::PumpReads() {
 						continue;
 					}
 				}
-				idx_t got = 0;
-				const auto st = tcp->TryReadBytes(read_payload_buf.get() + read_payload_pos,
-				                                  read_payload_cap - read_payload_pos, got);
-				if (st == IoStatus::WANT_READ) {
-					read_needs_socket = true;
+				if (read_step(read_payload_buf.get() + read_payload_pos, read_payload_cap - read_payload_pos,
+				              read_payload_pos, /*allow_clean_eof=*/false) == 0) {
 					return true;
 				}
-				if (st == IoStatus::WANT_WRITE) {
-					read_want_write = true;
-					read_needs_socket = true;
-					return true;
-				}
-				if (st == IoStatus::CLOSED) {
-					throw ConnectionException("the connection to " + peer_name +
-					                          " failed: it ended in the middle of a message");
-				}
-				read_payload_pos += got;
-				last_recv_at = std::chrono::steady_clock::now();
 			}
 		}
 
@@ -1495,6 +1519,10 @@ PeerMultiplexer::OpenStream(const string &endpoint, const TransportSettings &set
 		                                                 }
 	                                                 });
 
+	// Pre-reserve retirement storage strictly before OpenStream creates the conn <-> stream reference cycle so no
+	// post-OpenStream allocation failure can leak the unregistered connection or its socket FD.
+	vector<shared_ptr<MuxConnection>> to_retire;
+	to_retire.reserve(2);
 	// Open the initial stream BEFORE registering on reactor so the first frame is written immediately once connect
 	// and TLS handshake complete.
 	auto stream = conn->OpenStream(stream_allocator, timeout_ms, std::move(on_message), std::move(on_closed),
@@ -1506,7 +1534,6 @@ PeerMultiplexer::OpenStream(const string &endpoint, const TransportSettings &set
 	if (!conn->Start()) {
 		throw ConnectionException("reactor is shutting down while connecting to " + endpoint);
 	}
-	vector<shared_ptr<MuxConnection>> to_retire;
 	bool closed_during_connect = false;
 	{
 		std::lock_guard<std::mutex> guard(state->lock);
@@ -1527,7 +1554,13 @@ PeerMultiplexer::OpenStream(const string &endpoint, const TransportSettings &set
 				// Fast connection failure (e.g. ECONNREFUSED) already ran OnClosed() before we acquired state->lock;
 				// never insert a dead channel into `state->channels`.
 			} else if (it == state->channels.end()) {
-				state->channels.emplace(key, conn);
+				try {
+					state->channels.emplace(key, conn);
+				} catch (...) {
+					// Registration already succeeded, so never throw after conn->Start(); retire this uncached
+					// channel once its active stream finishes.
+					to_retire.push_back(conn);
+				}
 			} else if (!it->second->IsUsable()) {
 				to_retire.push_back(std::move(it->second));
 				it->second = conn;

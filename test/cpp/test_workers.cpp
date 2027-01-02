@@ -424,9 +424,13 @@ TEST_CASE("A Worker finishes its queries before its database closes (DSK-CLUSTER
 	result.reset();
 	Run(client, "SELECT 1");
 
-	// The thread that served the query closes the database when it ends.
-	fixture.WaitUntil(
-	    [&]() { return GetText(coordinator, "SELECT count(*) FROM duckskein_workers() WHERE available") == "2"; });
+	// The thread that served the query closes the database when it ends. Wait until the Worker listener is fully
+	// gone (build_id IS NULL), not merely replying "the Worker is stopping" while draining.
+	fixture.WaitUntil([&]() {
+		return GetText(coordinator,
+		               "SELECT count(*) FROM duckskein_workers() WHERE NOT available AND build_id IS NULL") == "1";
+	});
+	REQUIRE(GetText(coordinator, "SELECT count(*) FROM duckskein_workers() WHERE available") == "2");
 	REQUIRE(GetText(coordinator, "SELECT problem IS NOT NULL AND build_id IS NULL FROM duckskein_workers() "
 	                             "WHERE NOT available") == "true");
 	fixture.CheckCluster();

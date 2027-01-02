@@ -592,18 +592,20 @@ ExchangePopResult OrderedExchangeInput::Pop(ExchangeReader &reader, ExchangeRows
 		reader.spilled.reset();
 		error.Throw();
 	}
-	if (reader.spilled) {
-		// Scan exclusively-owned batch 0 strictly outside `lock` so disk unswizzling never stalls IoReactor Push().
-		guard.unlock();
-		if (scan_owned_spilled()) {
-			return ExchangePopResult::ROWS;
+	while (reader.spilled || !reader.batch || reader.batch->rows.empty()) {
+		if (reader.spilled) {
+			// Scan exclusively-owned batch 0 strictly outside `lock` so disk unswizzling never stalls IoReactor
+			// Push().
+			guard.unlock();
+			if (scan_owned_spilled()) {
+				return ExchangePopResult::ROWS;
+			}
+			guard.lock();
+			if (error.HasError()) {
+				error.Throw();
+			}
+			continue;
 		}
-		guard.lock();
-		if (error.HasError()) {
-			error.Throw();
-		}
-	}
-	while (!reader.batch || reader.batch->rows.empty()) {
 		if (reader.batch) {
 			const auto producer = reader.producer.GetIndex();
 			if (reader.batch == queues[producer].last && !producers[producer].finished) {
@@ -648,14 +650,6 @@ ExchangePopResult OrderedExchangeInput::Pop(ExchangeReader &reader, ExchangeRows
 			reader.spilled = std::move(queue.spilled);
 			reader.spilled->InitializeScan(reader.spill_scan, ColumnDataScanProperties::DISALLOW_ZERO_COPY);
 			reader.batch_index = Exchange::GetBatchIndex(producer, producers.size(), 0);
-			guard.unlock();
-			if (scan_owned_spilled()) {
-				return ExchangePopResult::ROWS;
-			}
-			guard.lock();
-			if (error.HasError()) {
-				error.Throw();
-			}
 			continue;
 		}
 		if (queue.batches.empty()) {

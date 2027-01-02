@@ -144,7 +144,6 @@ struct IoReactor::Shard : public enable_shared_from_this<IoReactor::Shard> {
 	}
 
 	void Stop() {
-		vector<std::pair<uint64_t, shared_ptr<ReactorHandler>>> unstarted_leftover;
 		bool need_wake = false;
 		{
 			std::lock_guard<std::mutex> start_guard(start_lock);
@@ -153,7 +152,9 @@ struct IoReactor::Shard : public enable_shared_from_this<IoReactor::Shard> {
 				std::lock_guard<std::mutex> guard(pending_lock);
 				stop_requested = true;
 				if (!started) {
-					unstarted_leftover.swap(pending_add);
+					// Register() and ScheduleTimer() call EnsureStarted() before queueing, so pending_add and
+					// pending_timers are empty when `!started`; only clear any stale notify/remove/cancel ids.
+					pending_add.clear();
 					pending_notify.clear();
 					pending_remove.clear();
 					pending_timers.clear();
@@ -165,12 +166,6 @@ struct IoReactor::Shard : public enable_shared_from_this<IoReactor::Shard> {
 		}
 		if (need_wake) {
 			WriteWakeByte();
-		}
-		for (auto &item : unstarted_leftover) {
-			try {
-				item.second->OnClosed(ErrorData(InterruptException()));
-			} catch (const std::exception &) {
-			}
 		}
 		if (thread.joinable()) {
 			if (thread.get_id() == std::this_thread::get_id()) {

@@ -266,6 +266,15 @@ vector<AdaptiveHashCount> ExtractTopHashes(const unordered_map<uint64_t, idx_t> 
 struct OrderedBatch {
 	deque<unique_ptr<DataChunk>> chunks;
 	idx_t bytes = 0;
+	unique_ptr<ColumnDataCollection> spilled;
+	ColumnDataAppendState spill_append;
+};
+
+struct OrderedReadySource {
+	unique_ptr<DataChunk> chunk;
+	unique_ptr<ColumnDataCollection> spilled;
+	ColumnDataScanState scan_state;
+	bool scan_initialized = false;
 };
 
 class OrderedExchangeSinkLocalState : public LocalSinkState {
@@ -283,8 +292,10 @@ public:
 
 class OrderedExchangeSinkGlobalState : public GlobalSinkState {
 public:
-	OrderedExchangeSinkGlobalState(idx_t max_buffered_bytes_p, shared_ptr<StageWakeHandle> wake_handle_p)
-	    : wake_handle(std::move(wake_handle_p)), max_buffered_bytes(max_buffered_bytes_p) {
+	OrderedExchangeSinkGlobalState(BufferManager &buffer_manager_p, vector<LogicalType> types_p,
+	                               idx_t max_buffered_bytes_p, shared_ptr<StageWakeHandle> wake_handle_p)
+	    : buffer_manager(buffer_manager_p), types(std::move(types_p)), wake_handle(std::move(wake_handle_p)),
+	      max_buffered_bytes(max_buffered_bytes_p) {
 	}
 	~OrderedExchangeSinkGlobalState() override {
 		if (wake_handle) {
@@ -292,6 +303,8 @@ public:
 		}
 	}
 
+	BufferManager &buffer_manager;
+	const vector<LogicalType> types;
 	shared_ptr<StageWakeHandle> wake_handle;
 	const idx_t max_buffered_bytes;
 	std::mutex state_lock;
@@ -301,21 +314,23 @@ public:
 	set<idx_t> completed_batches;
 	map<idx_t, OrderedBatch> out_of_order;
 	idx_t buffered_bytes = 0;
-	deque<unique_ptr<DataChunk>> ready_to_send;
+	deque<OrderedReadySource> ready_to_send;
 	// Serializes ExchangeOutput::SendToAll() so chunks from `ready_to_send` never overtake each other on the wire.
 	bool sending = false;
-	// Threads waiting while another thread holds `sending` or while higher-batch buffer exceeds `max_buffered_bytes`.
+	// Threads waiting while another thread holds `sending`.
 	vector<InterruptState> send_waiters;
-	map<idx_t, vector<InterruptState>> blocked_higher;
 };
 
-void WakeAll(vector<InterruptState> &waiters) {
+void WakeAllNoThrow(vector<InterruptState> &waiters) noexcept {
 	for (auto &w : waiters) {
-		w.Callback();
+		try {
+			w.Callback();
+		} catch (...) {
+		}
 	}
 }
 
-void ClearAndWakeOnClosed(OrderedExchangeSinkGlobalState &gstate) {
+void ClearAndWakeOnClosed(OrderedExchangeSinkGlobalState &gstate) noexcept {
 	vector<InterruptState> to_wake;
 	{
 		std::lock_guard<std::mutex> guard(gstate.state_lock);
@@ -324,18 +339,66 @@ void ClearAndWakeOnClosed(OrderedExchangeSinkGlobalState &gstate) {
 		gstate.completed_batches.clear();
 		gstate.buffered_bytes = 0;
 		to_wake.swap(gstate.send_waiters);
-		for (auto &kv : gstate.blocked_higher) {
-			for (auto &w : kv.second) {
-				to_wake.push_back(std::move(w));
-			}
-		}
-		gstate.blocked_higher.clear();
 	}
-	WakeAll(to_wake);
+	WakeAllNoThrow(to_wake);
 }
 
-void AdvanceMinBatchLocked(OrderedExchangeSinkGlobalState &gstate, idx_t new_min_batch,
-                           vector<InterruptState> &to_wake) {
+void AppendOrderedChunkLocked(OrderedExchangeSinkGlobalState &gstate, idx_t batch_idx, unique_ptr<DataChunk> rows) {
+	if (!rows || rows->size() == 0) {
+		return;
+	}
+	if (batch_idx <= gstate.min_batch) {
+		OrderedReadySource src;
+		src.chunk = std::move(rows);
+		gstate.ready_to_send.push_back(std::move(src));
+		return;
+	}
+	auto &bucket = gstate.out_of_order[batch_idx];
+	const idx_t chunk_bytes = rows->GetAllocationSize();
+	if (!bucket.spilled && gstate.buffered_bytes + chunk_bytes <= gstate.max_buffered_bytes) {
+		bucket.chunks.push_back(std::move(rows));
+		bucket.bytes += chunk_bytes;
+		gstate.buffered_bytes += chunk_bytes;
+		return;
+	}
+	// Spill higher-batch rows to a BufferManager-backed ColumnDataCollection instead of blocking the producer thread,
+	// so multi-threaded ordered consumers above a shared streaming producer can never deadlock on upstream credit.
+	// Build into locals first so an OOM mid-migration never leaves rows duplicated across `chunks` and `spilled`.
+	if (!bucket.spilled) {
+		auto spilled_local = make_uniq<ColumnDataCollection>(gstate.buffer_manager, gstate.types);
+		ColumnDataAppendState append_local;
+		spilled_local->InitializeAppend(append_local);
+		for (auto &existing : bucket.chunks) {
+			spilled_local->Append(append_local, *existing);
+		}
+		spilled_local->Append(append_local, *rows);
+		bucket.spilled = std::move(spilled_local);
+		bucket.spill_append = std::move(append_local);
+		bucket.chunks.clear();
+		gstate.buffered_bytes -= MinValue(gstate.buffered_bytes, bucket.bytes);
+		bucket.bytes = 0;
+		return;
+	}
+	bucket.spilled->Append(bucket.spill_append, *rows);
+}
+
+void MoveBucketToReadyLocked(OrderedExchangeSinkGlobalState &gstate, OrderedBatch &bucket) {
+	for (auto &chunk : bucket.chunks) {
+		OrderedReadySource src;
+		src.chunk = std::move(chunk);
+		gstate.ready_to_send.push_back(std::move(src));
+	}
+	gstate.buffered_bytes -= MinValue(gstate.buffered_bytes, bucket.bytes);
+	bucket.bytes = 0;
+	bucket.spill_append = ColumnDataAppendState {};
+	if (bucket.spilled && bucket.spilled->Count() > 0) {
+		OrderedReadySource src;
+		src.spilled = std::move(bucket.spilled);
+		gstate.ready_to_send.push_back(std::move(src));
+	}
+}
+
+void AdvanceMinBatchLocked(OrderedExchangeSinkGlobalState &gstate, idx_t new_min_batch) {
 	const idx_t prev_min = gstate.min_batch;
 	if (new_min_batch > gstate.min_batch) {
 		gstate.min_batch = new_min_batch;
@@ -350,22 +413,8 @@ void AdvanceMinBatchLocked(OrderedExchangeSinkGlobalState &gstate, idx_t new_min
 		return;
 	}
 	for (auto it = gstate.out_of_order.begin(); it != gstate.out_of_order.end() && it->first <= gstate.min_batch;) {
-		for (auto &chunk : it->second.chunks) {
-			gstate.ready_to_send.push_back(std::move(chunk));
-		}
-		gstate.buffered_bytes -= MinValue(gstate.buffered_bytes, it->second.bytes);
+		MoveBucketToReadyLocked(gstate, it->second);
 		it = gstate.out_of_order.erase(it);
-	}
-	// Wake any higher-batch sink whose batch is now <= min_batch, or all blocked higher batches if budget has room.
-	for (auto it = gstate.blocked_higher.begin(); it != gstate.blocked_higher.end();) {
-		if (it->first <= gstate.min_batch || gstate.buffered_bytes < gstate.max_buffered_bytes) {
-			for (auto &w : it->second) {
-				to_wake.push_back(std::move(w));
-			}
-			it = gstate.blocked_higher.erase(it);
-		} else {
-			++it;
-		}
 	}
 }
 
@@ -378,7 +427,7 @@ bool DrainReadyToSend(OrderedExchangeSinkGlobalState &gstate, ExchangeOutput &ou
 			ClearAndWakeOnClosed(gstate);
 			return false;
 		}
-		unique_ptr<DataChunk> next_chunk;
+		OrderedReadySource next_src;
 		{
 			std::lock_guard<std::mutex> guard(gstate.state_lock);
 			if (gstate.ready_to_send.empty()) {
@@ -388,27 +437,66 @@ bool DrainReadyToSend(OrderedExchangeSinkGlobalState &gstate, ExchangeOutput &ou
 				gstate.send_waiters.push_back(interrupt_state);
 				return true;
 			}
-			// Check credit BEFORE popping so a blocked chunk stays at the head of `ready_to_send`.
+			// Check credit BEFORE popping so a blocked item stays at the head of `ready_to_send`.
 			if (!output.CanSend(interrupt_state)) {
 				return true;
 			}
-			next_chunk = std::move(gstate.ready_to_send.front());
+			next_src = std::move(gstate.ready_to_send.front());
 			gstate.ready_to_send.pop_front();
 			gstate.sending = true;
 		}
 		struct SendReleaseGuard {
 			OrderedExchangeSinkGlobalState &gstate;
-			~SendReleaseGuard() {
+			~SendReleaseGuard() noexcept {
 				vector<InterruptState> to_wake;
 				{
 					std::lock_guard<std::mutex> guard(gstate.state_lock);
 					gstate.sending = false;
 					to_wake.swap(gstate.send_waiters);
 				}
-				WakeAll(to_wake);
+				WakeAllNoThrow(to_wake);
 			}
 		} send_guard {gstate};
-		output.SendToAll(next_chunk);
+		if (next_src.chunk) {
+			output.SendToAll(next_src.chunk);
+			continue;
+		}
+		if (next_src.spilled) {
+			if (!next_src.scan_initialized) {
+				next_src.spilled->InitializeScan(next_src.scan_state, ColumnDataScanProperties::DISALLOW_ZERO_COPY);
+				next_src.scan_initialized = true;
+			}
+			bool need_credit = false;
+			while (true) {
+				auto scanned = make_uniq<DataChunk>();
+				scanned->Initialize(gstate.buffer_manager.GetBufferAllocator(), gstate.types);
+				if (!next_src.spilled->Scan(next_src.scan_state, *scanned)) {
+					break;
+				}
+				if (scanned->size() == 0) {
+					continue;
+				}
+				output.SendToAll(scanned);
+				if (output.IsClosed()) {
+					next_src.spilled.reset();
+					break;
+				}
+				// Re-install `next_src` at `ready_to_send.front()` BEFORE calling `output.CanSend(interrupt_state)`
+				// (holding `state_lock` to preserve `state_lock -> output.lock` lock ordering) so any `std::bad_alloc`
+				// precedes waiter registration and a `false` return ALWAYS yields BLOCKED -> Deschedule().
+				std::lock_guard<std::mutex> guard(gstate.state_lock);
+				gstate.ready_to_send.push_front(std::move(next_src));
+				if (!output.CanSend(interrupt_state)) {
+					need_credit = true;
+					break;
+				}
+				next_src = std::move(gstate.ready_to_send.front());
+				gstate.ready_to_send.pop_front();
+			}
+			if (need_credit) {
+				return true;
+			}
+		}
 	}
 }
 
@@ -890,10 +978,11 @@ OrderedExchangeSink::OrderedExchangeSink(PreparedStatementData &statement, Resul
 }
 
 unique_ptr<GlobalSinkState> OrderedExchangeSink::GetGlobalSinkState(ClientContext &context) const {
-	const idx_t max_mem = BufferManager::GetBufferManager(context).GetMaxMemory();
+	auto &bm = BufferManager::GetBufferManager(context);
+	const idx_t max_mem = bm.GetMaxMemory();
 	const idx_t budget =
 	    MinValue<idx_t>(ORDERED_MAX_BUFFER_BYTES, MaxValue<idx_t>(ORDERED_MIN_BUFFER_BYTES, max_mem / 16));
-	auto gstate = make_uniq<OrderedExchangeSinkGlobalState>(budget, wake_handle);
+	auto gstate = make_uniq<OrderedExchangeSinkGlobalState>(bm, types, budget, wake_handle);
 	if (wake_handle) {
 		wake_handle->Attach(context, *gstate);
 	}
@@ -930,38 +1019,13 @@ SinkResultType OrderedExchangeSink::Sink(ExecutionContext &, DataChunk &chunk, O
 	lstate.has_batch = true;
 
 	{
-		vector<InterruptState> to_wake;
-		{
-			std::lock_guard<std::mutex> guard(gstate.state_lock);
-			AdvanceMinBatchLocked(gstate, new_min, to_wake);
-		}
-		WakeAll(to_wake);
-	}
-
-	// If this producer belongs to a higher batch and out-of-order memory is at budget, park BEFORE appending `chunk`
-	// so the minimum batch keeps full headroom and never deadlocks.
-	if (!lstate.chunk_appended) {
 		std::lock_guard<std::mutex> guard(gstate.state_lock);
-		if (batch_idx > gstate.min_batch && gstate.buffered_bytes >= gstate.max_buffered_bytes) {
-			gstate.blocked_higher[batch_idx].push_back(input.interrupt_state);
-			return SinkResultType::BLOCKED;
-		}
+		AdvanceMinBatchLocked(gstate, new_min);
 	}
 
 	auto hand_over = [&](unique_ptr<DataChunk> &rows) {
-		if (!rows || rows->size() == 0) {
-			return;
-		}
-		const idx_t chunk_bytes = rows->GetAllocationSize();
 		std::lock_guard<std::mutex> guard(gstate.state_lock);
-		if (batch_idx <= gstate.min_batch) {
-			gstate.ready_to_send.push_back(std::move(rows));
-		} else {
-			auto &bucket = gstate.out_of_order[batch_idx];
-			bucket.chunks.push_back(std::move(rows));
-			bucket.bytes += chunk_bytes;
-			gstate.buffered_bytes += chunk_bytes;
-		}
+		AppendOrderedChunkLocked(gstate, batch_idx, std::move(rows));
 	};
 
 	if (!lstate.chunk_appended) {
@@ -998,30 +1062,17 @@ SinkNextBatchType OrderedExchangeSink::NextBatch(ExecutionContext &, OperatorSin
 		const idx_t finished_batch =
 		    had_prior_batch ? lstate.current_batch : lstate.partition_info.batch_index.GetIndex();
 		lstate.batch.Flush([&](unique_ptr<DataChunk> &rows) {
-			if (!rows || rows->size() == 0) {
-				return;
-			}
-			const idx_t chunk_bytes = rows->GetAllocationSize();
 			std::lock_guard<std::mutex> guard(gstate.state_lock);
-			if (finished_batch <= gstate.min_batch) {
-				gstate.ready_to_send.push_back(std::move(rows));
-			} else {
-				auto &bucket = gstate.out_of_order[finished_batch];
-				bucket.chunks.push_back(std::move(rows));
-				bucket.bytes += chunk_bytes;
-				gstate.buffered_bytes += chunk_bytes;
-			}
+			AppendOrderedChunkLocked(gstate, finished_batch, std::move(rows));
 		});
 		const idx_t new_min = lstate.partition_info.min_batch_index.GetIndex();
-		vector<InterruptState> to_wake;
 		{
 			std::lock_guard<std::mutex> guard(gstate.state_lock);
 			if (had_prior_batch) {
 				gstate.completed_batches.insert(finished_batch);
 			}
-			AdvanceMinBatchLocked(gstate, new_min, to_wake);
+			AdvanceMinBatchLocked(gstate, new_min);
 		}
-		WakeAll(to_wake);
 		lstate.next_batch_flushed = true;
 	}
 	if (DrainReadyToSend(gstate, *output, input.interrupt_state)) {
@@ -1044,12 +1095,10 @@ SinkNextBatchType OrderedExchangeSink::UpdateMinBatchIndex(ExecutionContext &,
 		return SinkNextBatchType::READY;
 	}
 	const idx_t new_min = input.local_state.partition_info.min_batch_index.GetIndex();
-	vector<InterruptState> to_wake;
 	{
 		std::lock_guard<std::mutex> guard(gstate.state_lock);
-		AdvanceMinBatchLocked(gstate, new_min, to_wake);
+		AdvanceMinBatchLocked(gstate, new_min);
 	}
-	WakeAll(to_wake);
 	if (DrainReadyToSend(gstate, *output, input.interrupt_state)) {
 		return SinkNextBatchType::BLOCKED;
 	}
@@ -1074,31 +1123,17 @@ SinkCombineResultType OrderedExchangeSink::Combine(ExecutionContext &, OperatorS
 	const bool had_batch = lstate.has_batch;
 	const idx_t batch_idx = had_batch ? lstate.current_batch : 0;
 	lstate.batch.Flush([&](unique_ptr<DataChunk> &rows) {
-		if (!rows || rows->size() == 0) {
-			return;
-		}
-		const idx_t chunk_bytes = rows->GetAllocationSize();
 		std::lock_guard<std::mutex> guard(gstate.state_lock);
-		if (batch_idx <= gstate.min_batch) {
-			gstate.ready_to_send.push_back(std::move(rows));
-		} else {
-			auto &bucket = gstate.out_of_order[batch_idx];
-			bucket.chunks.push_back(std::move(rows));
-			bucket.bytes += chunk_bytes;
-			gstate.buffered_bytes += chunk_bytes;
-		}
+		AppendOrderedChunkLocked(gstate, batch_idx, std::move(rows));
 	});
+	lstate.has_batch = false;
 	const idx_t new_min = lstate.partition_info.min_batch_index.GetIndex();
 	{
-		vector<InterruptState> to_wake;
-		{
-			std::lock_guard<std::mutex> guard(gstate.state_lock);
-			if (had_batch) {
-				gstate.completed_batches.insert(batch_idx);
-			}
-			AdvanceMinBatchLocked(gstate, new_min, to_wake);
+		std::lock_guard<std::mutex> guard(gstate.state_lock);
+		if (had_batch) {
+			gstate.completed_batches.insert(batch_idx);
 		}
-		WakeAll(to_wake);
+		AdvanceMinBatchLocked(gstate, new_min);
 	}
 	if (DrainReadyToSend(gstate, *output, input.interrupt_state)) {
 		return SinkCombineResultType::BLOCKED;
@@ -1110,25 +1145,15 @@ SinkFinalizeType OrderedExchangeSink::Finalize(Pipeline &, Event &event, ClientC
                                                OperatorSinkFinalizeInput &input) const {
 	auto &gstate = input.global_state.Cast<OrderedExchangeSinkGlobalState>();
 	if (!output->IsClosed()) {
-		vector<InterruptState> to_wake;
 		{
 			std::lock_guard<std::mutex> guard(gstate.state_lock);
 			for (auto &kv : gstate.out_of_order) {
-				for (auto &chunk : kv.second.chunks) {
-					gstate.ready_to_send.push_back(std::move(chunk));
-				}
+				MoveBucketToReadyLocked(gstate, kv.second);
 			}
 			gstate.out_of_order.clear();
 			gstate.completed_batches.clear();
 			gstate.buffered_bytes = 0;
-			for (auto &kv : gstate.blocked_higher) {
-				for (auto &w : kv.second) {
-					to_wake.push_back(std::move(w));
-				}
-			}
-			gstate.blocked_higher.clear();
 		}
-		WakeAll(to_wake);
 		if (DrainReadyToSend(gstate, *output, input.interrupt_state)) {
 			return SinkFinalizeType::BLOCKED;
 		}

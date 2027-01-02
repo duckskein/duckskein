@@ -88,6 +88,9 @@ public:
 
 	// Enqueues a message for delivery. Returns a monotonic sequence number (> 0), or 0 if the link is already closed.
 	uint64_t Send(MessageType type, shared_ptr<const MemoryStream> payload = nullptr);
+	// Atomically enqueues a final message followed immediately by SESSION_END so no peer SESSION_END can race between
+	// the two frames. Returns the sequence number of `type`, or 0 if already closed or ending.
+	uint64_t SendAndEndSession(MessageType type, shared_ptr<const MemoryStream> payload = nullptr);
 
 	// Attaches this Link to a reactor-backed multiplexed stream. Transfers any pre-queued outbox messages in FIFO
 	// order. Returns false if the Link is already closed (in which case `mux_stream` is closed).
