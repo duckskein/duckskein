@@ -31,6 +31,13 @@ public:
 		undo.clear();
 	}
 
+	// Transfers all recorded undo operations to a new PlanChanges so callers can roll back mutations later.
+	unique_ptr<PlanChanges> Release() {
+		auto released = make_uniq<PlanChanges>();
+		released->undo.swap(undo);
+		return released;
+	}
+
 private:
 	vector<std::function<void()>> undo;
 };

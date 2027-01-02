@@ -27,6 +27,8 @@ struct HelloReply {
 	idx_t active_queries = 0;
 	// Why the Worker accepts no queries, or an empty string if it does
 	string problem;
+	// Endpoint advertised by this Worker (may differ from its bind address).
+	string advertise_endpoint;
 
 	void Serialize(Serializer &serializer) const;
 	static HelloReply Deserialize(Deserializer &deserializer);

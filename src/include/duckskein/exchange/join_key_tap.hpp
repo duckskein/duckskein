@@ -9,6 +9,8 @@ class PhysicalHashJoin;
 
 namespace duckskein {
 
+class PlanChanges;
+
 // Collects the join keys on the way to the build side of a hash join. It is a projection that changes nothing, so that
 // DuckDB knows what the join can expect of its columns.
 class JoinKeyTap : public PhysicalProjection {
@@ -20,7 +22,9 @@ public:
 	           finish_t on_finish);
 
 	// Puts a tap below the join of a runtime filter. `root` is the root of the stage that has the join.
-	static void Insert(PhysicalPlan &plan, PhysicalOperator &root, const RuntimeFilter &filter, finish_t on_finish);
+	// When `changes` is provided, records the child replacement so it can be rolled back on retry.
+	static void Insert(PhysicalPlan &plan, PhysicalOperator &root, const RuntimeFilter &filter, finish_t on_finish,
+	                   optional_ptr<PlanChanges> changes = nullptr);
 
 	string GetName() const override {
 		return "DUCKSKEIN_JOIN_KEYS";

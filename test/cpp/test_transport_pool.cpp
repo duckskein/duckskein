@@ -866,6 +866,8 @@ TEST_CASE("Worker crash mid-prepare on reused socket or before JOIN_QUERY report
 		                              i * 200, (i + 1) * 200, dir.Path(StringUtil::Format("w_%llu.parquet", i))));
 	}
 	const string files = "'" + dir.Path("w_*.parquet") + "'";
+	// Test single-attempt transport error classification without query-level failover retry.
+	Run(coord, "SET duckskein_query_retry_count = 0");
 
 	SECTION("Worker dying after accepting START_QUERY on reused pooled socket reports WORKER_LOST") {
 		auto listener = make_uniq<TcpListener>(Endpoint::Parse("127.0.0.1:0"), TransportSettings());

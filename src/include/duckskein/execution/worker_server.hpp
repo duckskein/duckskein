@@ -31,6 +31,9 @@ public:
 	WorkerServer(DatabaseInstance &db, const Endpoint &endpoint, const TransportSettings &settings,
 	             idx_t max_waiting_connections = MAX_WAITING_CONNECTIONS,
 	             uint32_t first_message_timeout_ms = Link::DEFAULT_TIMEOUT_MS);
+	WorkerServer(DatabaseInstance &db, const Endpoint &bind_endpoint, const Endpoint &advertise_endpoint,
+	             const TransportSettings &settings, idx_t max_waiting_connections = MAX_WAITING_CONNECTIONS,
+	             uint32_t first_message_timeout_ms = Link::DEFAULT_TIMEOUT_MS);
 	// Ends all queries.
 	~WorkerServer();
 
@@ -39,6 +42,9 @@ public:
 
 	const Endpoint &BoundEndpoint() const {
 		return listener.BoundEndpoint();
+	}
+	const Endpoint &AdvertiseEndpoint() const {
+		return advertise_endpoint;
 	}
 	const TransportSettings &Settings() const {
 		return state->settings;
@@ -64,7 +70,7 @@ private:
 		weak_ptr<DatabaseInstance> weak_db;
 		shared_ptr<WorkerDbReaper> db_reaper;
 		TransportSettings settings;
-		string bound_endpoint;
+		string advertise_endpoint;
 		shared_ptr<MetricsRegistry> metrics;
 		weak_ptr<IoReactor> reactor;
 		weak_ptr<WorkerTaskPump> task_pump;
@@ -102,6 +108,7 @@ private:
 	const shared_ptr<PeerMultiplexer> peer_mux;
 	const shared_ptr<MetricsRegistry> metrics;
 	TcpListener listener;
+	const Endpoint advertise_endpoint;
 
 	shared_ptr<State> state;
 	std::mutex stop_lock;

@@ -4,6 +4,7 @@
 #include "duckdb/common/helper.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/unordered_map.hpp"
+#include "duckdb/common/vector.hpp"
 #include "duckskein/common/error.hpp"
 
 #include <arpa/inet.h>
@@ -12,10 +13,12 @@
 #include <cstring>
 #include <fcntl.h>
 #include <mutex>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
+#include <openssl/x509v3.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -44,10 +47,22 @@ struct FileDescriptor {
 	FileDescriptor(FileDescriptor &&other) noexcept : fd(other.fd) {
 		other.fd = -1;
 	}
-	FileDescriptor &operator=(FileDescriptor &&) = delete;
+	FileDescriptor &operator=(FileDescriptor &&other) noexcept {
+		if (this != &other) {
+			Reset();
+			fd = other.fd;
+			other.fd = -1;
+		}
+		return *this;
+	}
 	~FileDescriptor() {
+		Reset();
+	}
+
+	void Reset() noexcept {
 		if (fd >= 0) {
 			::close(fd);
+			fd = -1;
 		}
 	}
 
@@ -87,9 +102,19 @@ struct SocketAddress {
 			size = sizeof(v4);
 		}
 	}
+	SocketAddress(const sockaddr *addr, socklen_t len) {
+		memcpy(&storage, addr, len);
+		size = len;
+	}
 
+	int Family() const {
+		return storage.ss_family;
+	}
 	sockaddr *Get() {
 		return reinterpret_cast<sockaddr *>(&storage);
+	}
+	const sockaddr *Get() const {
+		return reinterpret_cast<const sockaddr *>(&storage);
 	}
 	string ToString() const {
 		Endpoint endpoint;
@@ -110,6 +135,69 @@ struct SocketAddress {
 	sockaddr_storage storage {};
 	socklen_t size = sizeof(storage);
 };
+
+struct AddrInfoDeleter {
+	void operator()(addrinfo *info) const {
+		if (info) {
+			::freeaddrinfo(info);
+		}
+	}
+};
+
+vector<SocketAddress> ResolveEndpoint(const Endpoint &endpoint, string &error_out) {
+	if (endpoint.IsIpLiteral()) {
+		return {SocketAddress(endpoint)};
+	}
+	addrinfo hints {};
+	hints.ai_family = AF_UNSPEC;
+	hints.ai_socktype = SOCK_STREAM;
+	hints.ai_protocol = IPPROTO_TCP;
+	// Do not pass AI_ADDRCONFIG: loopback-only containers without non-loopback routes fail to resolve localhost.
+	const auto port_str = std::to_string(endpoint.port);
+	addrinfo *raw = nullptr;
+	const int rc = ::getaddrinfo(endpoint.host.c_str(), port_str.c_str(), &hints, &raw);
+	std::unique_ptr<addrinfo, AddrInfoDeleter> list(raw);
+	if (rc != 0) {
+		error_out = ::gai_strerror(rc);
+		return {};
+	}
+	vector<SocketAddress> results;
+	for (const addrinfo *cur = list.get(); cur != nullptr; cur = cur->ai_next) {
+		if ((cur->ai_family == AF_INET || cur->ai_family == AF_INET6) && cur->ai_addr &&
+		    cur->ai_addrlen <= sizeof(sockaddr_storage)) {
+			results.emplace_back(cur->ai_addr, static_cast<socklen_t>(cur->ai_addrlen));
+		}
+	}
+	if (results.empty()) {
+		error_out = "no IPv4 or IPv6 addresses returned";
+	}
+	return results;
+}
+
+// Attempts non-blocking socket()+connect() across remaining resolved candidates until one connects or enters
+// EINPROGRESS. Returns true if a socket was opened (`out_connected` distinguishes immediate connect vs EINPROGRESS).
+bool StartNextCandidateConnect(const vector<SocketAddress> &candidates, idx_t &next_candidate,
+                               FileDescriptor &out_socket, bool &out_connected, string &last_error) {
+	while (next_candidate < candidates.size()) {
+		const auto &address = candidates[next_candidate++];
+		FileDescriptor attempt(::socket(address.Family(), SOCK_STREAM, 0));
+		if (attempt.fd < 0) {
+			last_error = SystemError();
+			continue;
+		}
+		ConfigureConnection(attempt);
+		const bool connected = ::connect(attempt.fd, address.Get(), address.size) == 0;
+		const int connect_error = connected ? 0 : errno;
+		if (!connected && connect_error != EINPROGRESS && connect_error != EINTR) {
+			last_error = std::strerror(connect_error);
+			continue;
+		}
+		out_socket = std::move(attempt);
+		out_connected = connected;
+		return true;
+	}
+	return false;
+}
 
 //===--------------------------------------------------------------------===//
 // TLS
@@ -522,6 +610,10 @@ struct TcpStream::Impl {
 	}
 
 	FileDescriptor socket;
+	// Holds a previous socket replaced during DNS multi-address connect fallback until IoReactor unregisters it.
+	FileDescriptor retired_socket;
+	vector<SocketAddress> candidates;
+	idx_t next_candidate = 0;
 	const string peer;
 	bool connect_pending = false;
 	const bool is_server = false;
@@ -567,32 +659,59 @@ bool TcpStream::DecodeFrameHeader(const_data_ptr_t header, idx_t max_payload_byt
 	return true;
 }
 
-unique_ptr<TcpStream> TcpStream::ConnectAsync(const Endpoint &endpoint, const TransportSettings &settings) {
+void TcpStream::ValidateConnect(const Endpoint &endpoint, const TransportSettings &settings) {
 	if (endpoint.port == 0) {
 		throw ConnectionException("the connection to " + endpoint.ToString() + " failed: invalid port 0");
 	}
+	if (endpoint.IsWildcard()) {
+		throw ConnectionException("the connection to " + endpoint.ToString() +
+		                          " failed: cannot connect to a wildcard address");
+	}
+	if (UsesTls(endpoint, settings)) {
+		(void)GetCachedClientSslContext(settings);
+	}
+}
+
+unique_ptr<TcpStream> TcpStream::ConnectAsync(const Endpoint &endpoint, const TransportSettings &settings) {
+	ValidateConnect(endpoint, settings);
 	SslContext context;
 	if (UsesTls(endpoint, settings)) {
 		context = GetCachedClientSslContext(settings);
 	}
-	FileDescriptor socket(::socket(endpoint.is_ipv6 ? AF_INET6 : AF_INET, SOCK_STREAM, 0));
-	if (socket.fd < 0) {
-		throw IOException("cannot create a socket: %s", SystemError());
+	string resolve_error;
+	auto candidates = ResolveEndpoint(endpoint, resolve_error);
+	if (candidates.empty()) {
+		throw ConnectionException("the connection to " + endpoint.ToString() + " failed: cannot resolve '" +
+		                          endpoint.host + "': " + resolve_error);
 	}
-	ConfigureConnection(socket);
-	SocketAddress address(endpoint);
-	const auto connected = ::connect(socket.fd, address.Get(), address.size) == 0;
-	const auto connect_error = connected ? 0 : errno;
-	const bool pending = !connected && (connect_error == EINPROGRESS || connect_error == EINTR);
 
-	auto impl = make_uniq<Impl>(std::move(socket), endpoint.ToString(), pending, /*is_server=*/false);
-	if (!connected && !pending) {
-		impl->Fail(std::strerror(connect_error));
+	FileDescriptor socket;
+	bool connected = false;
+	idx_t next_candidate = 0;
+	string last_error;
+	if (!StartNextCandidateConnect(candidates, next_candidate, socket, connected, last_error)) {
+		throw ConnectionException("the connection to " + endpoint.ToString() + " failed: " + last_error);
 	}
+
+	auto impl = make_uniq<Impl>(std::move(socket), endpoint.ToString(), !connected, /*is_server=*/false);
+	impl->candidates = std::move(candidates);
+	impl->next_candidate = next_candidate;
 	if (context) {
 		impl->StartTls(context);
-		// The certificate of the Worker must be for the address that we connect to.
-		if (X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(impl->ssl.get()), endpoint.host.c_str()) != 1) {
+		auto *param = SSL_get0_param(impl->ssl.get());
+		if (endpoint.IsDnsHostname()) {
+			if (SSL_set_tlsext_host_name(impl->ssl.get(), endpoint.host.c_str()) != 1) {
+				impl->Fail(TlsError());
+			}
+			unsigned int host_flags = X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS;
+#ifdef X509_CHECK_FLAG_NEVER_CHECK_SUBJECT
+			host_flags |= X509_CHECK_FLAG_NEVER_CHECK_SUBJECT;
+#endif
+			X509_VERIFY_PARAM_set_hostflags(param, host_flags);
+			if (X509_VERIFY_PARAM_set1_host(param, endpoint.host.c_str(), endpoint.host.size()) != 1) {
+				impl->Fail(TlsError());
+			}
+		} else if (X509_VERIFY_PARAM_set1_ip_asc(param, endpoint.host.c_str()) != 1) {
 			impl->Fail(TlsError());
 		}
 	}
@@ -603,17 +722,19 @@ unique_ptr<TcpStream> TcpStream::Connect(const Endpoint &endpoint, const Transpo
                                          uint32_t timeout_ms, const std::atomic<bool> *cancel) {
 	auto stream = ConnectAsync(endpoint, settings);
 	auto &impl = *stream->impl;
-	if (impl.connect_pending) {
-		impl.Wait(POLLOUT, timeout_ms, cancel);
-		int error = 0;
-		socklen_t size = sizeof(error);
-		if (::getsockopt(impl.socket.fd, SOL_SOCKET, SO_ERROR, &error, &size) != 0) {
-			impl.Fail(SystemError());
+	const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+	while (impl.connect_pending) {
+		if (!impl.WaitUntil(POLLOUT, end, cancel)) {
+			if (cancel && cancel->load(std::memory_order_acquire)) {
+				impl.Fail("cancelled");
+			}
+			impl.Fail(StringUtil::Format("no progress for %u ms", timeout_ms));
 		}
-		if (error != 0) {
-			impl.Fail(std::strerror(error));
+		const auto status = stream->TryStepConnect();
+		stream->CloseRetiredFd();
+		if (status == IoStatus::CLOSED) {
+			impl.Fail("it is closed");
 		}
-		impl.connect_pending = false;
 	}
 	if (impl.ssl) {
 		impl.Handshake(timeout_ms, SSL_connect, cancel);
@@ -801,6 +922,18 @@ IoStatus TcpStream::TryStepConnect() {
 	if (impl->closed.load(std::memory_order_acquire)) {
 		return IoStatus::CLOSED;
 	}
+	// Check readiness before reading SO_ERROR, because getsockopt(SO_ERROR) returns 0 while EINPROGRESS is active.
+	pollfd entry {impl->socket.fd, POLLOUT | POLLERR | POLLHUP, 0};
+	int ready;
+	do {
+		ready = ::poll(&entry, 1, 0);
+	} while (ready < 0 && errno == EINTR);
+	if (ready < 0) {
+		impl->Fail(SystemError());
+	}
+	if (ready == 0) {
+		return IoStatus::WANT_WRITE;
+	}
 	int error = 0;
 	socklen_t size = sizeof(error);
 	if (::getsockopt(impl->socket.fd, SOL_SOCKET, SO_ERROR, &error, &size) != 0) {
@@ -809,11 +942,31 @@ IoStatus TcpStream::TryStepConnect() {
 	if (error == EINPROGRESS || error == EALREADY) {
 		return IoStatus::WANT_WRITE;
 	}
-	if (error != 0) {
-		impl->Fail(std::strerror(error));
+	if (error == 0) {
+		impl->connect_pending = false;
+		return IoStatus::OK;
 	}
-	impl->connect_pending = false;
-	return IoStatus::OK;
+	string last_error = std::strerror(error);
+	FileDescriptor next_socket;
+	bool connected = false;
+	if (StartNextCandidateConnect(impl->candidates, impl->next_candidate, next_socket, connected, last_error)) {
+		// Keep the reactor-registered descriptor open in retired_socket until CloseRetiredFd() so the OS cannot
+		// recycle the fd number before IoReactor unregisters it.
+		if (impl->retired_socket.fd < 0) {
+			impl->retired_socket = std::move(impl->socket);
+		}
+		impl->socket = std::move(next_socket);
+		if (connected) {
+			impl->connect_pending = false;
+			return IoStatus::OK;
+		}
+		return IoStatus::WANT_WRITE;
+	}
+	impl->Fail(last_error);
+}
+
+void TcpStream::CloseRetiredFd() {
+	impl->retired_socket.Reset();
 }
 
 IoStatus TcpStream::TryStepHandshake() {
@@ -953,36 +1106,54 @@ struct TcpListener::Impl {
 };
 
 TcpListener::TcpListener(const Endpoint &endpoint, const TransportSettings &settings) : impl(make_uniq<Impl>()) {
-	const auto fail = [&]() {
+	const auto fail_msg = [&](const string &reason) {
 		ThrowDuckSkeinError(DuckSkeinErrorClass::ROLE_ACTIVATION_FAILED, "LISTEN_FAILED",
-		                    "cannot listen on " + endpoint.ToString() + ": " + SystemError());
+		                    "cannot listen on " + endpoint.ToString() + ": " + reason);
 	};
 	if (UsesTls(endpoint, settings)) {
 		impl->ssl_context = CreateSslContextUncached(settings, /*is_server=*/true);
 	}
 	int stop_pipe[2];
 	if (::pipe(stop_pipe) != 0) {
-		fail();
+		fail_msg(SystemError());
 	}
 	impl->stop_reader = make_uniq<FileDescriptor>(stop_pipe[0]);
 	impl->stop_writer = make_uniq<FileDescriptor>(stop_pipe[1]);
 	impl->stop_reader->SetNonBlocking();
 	impl->stop_writer->SetNonBlocking();
 
-	impl->socket = make_uniq<FileDescriptor>(::socket(endpoint.is_ipv6 ? AF_INET6 : AF_INET, SOCK_STREAM, 0));
-	const auto fd = impl->socket->fd;
-	if (fd < 0) {
-		fail();
+	string resolve_error;
+	auto candidates = ResolveEndpoint(endpoint, resolve_error);
+	if (candidates.empty()) {
+		fail_msg("cannot resolve '" + endpoint.host + "': " + resolve_error);
 	}
-	const int on = 1;
-	::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
-	impl->socket->SetNonBlocking();
-	SocketAddress address(endpoint);
-	if (::bind(fd, address.Get(), address.size) != 0 || ::listen(fd, SOMAXCONN) != 0 ||
-	    ::getsockname(fd, address.Get(), &address.size) != 0) {
-		fail();
+
+	string last_error;
+	for (auto &address : candidates) {
+		auto candidate_socket = make_uniq<FileDescriptor>(::socket(address.Family(), SOCK_STREAM, 0));
+		const auto fd = candidate_socket->fd;
+		if (fd < 0) {
+			last_error = SystemError();
+			continue;
+		}
+		const int on = 1;
+		::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+		if (address.Family() == AF_INET6 && endpoint.IsWildcard()) {
+			// Best-effort dual-stack wildcard bind so IPv4 and IPv6 clients can connect to [::].
+			const int off = 0;
+			::setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof(off));
+		}
+		candidate_socket->SetNonBlocking();
+		if (::bind(fd, address.Get(), address.size) != 0 || ::listen(fd, SOMAXCONN) != 0 ||
+		    ::getsockname(fd, address.Get(), &address.size) != 0) {
+			last_error = SystemError();
+			continue;
+		}
+		impl->socket = std::move(candidate_socket);
+		impl->endpoint = Endpoint::ParseBind(address.ToString());
+		return;
 	}
-	impl->endpoint = Endpoint::Parse(address.ToString());
+	fail_msg(last_error);
 }
 
 TcpListener::~TcpListener() = default;

@@ -812,6 +812,7 @@ TEST_CASE("A stage that waits for a runtime filter can be stopped (DSK-FILTER-00
 	auto &observer = fixture.cluster.Coordinator();
 	Connection client(fixture.cluster.Instance(0));
 	Run(client, "SET duckskein_execution = 'force'");
+	Run(client, "SET duckskein_query_retry_count = 0");
 	// The probe side aggregates in its own stage (which waits for the runtime filter of `b`), while `b` first
 	// repartitions `d` across all Workers before signaling `test_signal_build_running` and entering a slow 3-way join.
 	const string sql =
@@ -1037,6 +1038,7 @@ TEST_CASE("Only the Worker that is lost is left out of the next queries (DSK-CLU
 			             QueryFailedMessage {MakeDuckSkeinError(DuckSkeinErrorClass::WORKER_LOST, "", "a peer")}, sid);
 		});
 		Run(coordinator, "CALL duckskein_add_worker('test', '" + reporter.Endpoint() + "')");
+		Run(coordinator, "SET duckskein_query_retry_count = 0");
 		REQUIRE_THAT(fixture.cluster.FailDistributed("SELECT sum(i) FROM source"), Contains("WORKER_LOST: a peer"));
 		REQUIRE(available_workers().size() == 4);
 		Run(coordinator, "CALL duckskein_remove_worker('test', '" + reporter.Endpoint() + "')");

@@ -91,25 +91,32 @@ void ScanExchange(ClientContext &context, TableFunctionInput &data, DataChunk &o
 	if (!data.interrupt_state) {
 		throw InternalException("an exchange source has to wait for rows without a callback");
 	}
-	if (global.exchange.materialized) {
-		const auto result = global.exchange.materialized->Pop(local.materialized_scan, local.pinned_materialized,
-		                                                      output, local.reader.batch_index, *data.interrupt_state);
-		if (result == ExchangePopResult::BLOCKED) {
+	DataChunk decoded;
+	ExchangeRows rows;
+	ExchangePopResult result;
+	try {
+		if (global.exchange.materialized) {
+			result = global.exchange.materialized->Pop(local.materialized_scan, local.pinned_materialized, output,
+			                                           local.reader.batch_index, *data.interrupt_state);
+		} else {
+			result = local.input->Pop(local.reader, rows, *data.interrupt_state);
+		}
+	} catch (const std::exception &ex) {
+		if (global.provider->ShouldSuppressErrorForRetry(context, ErrorData(ex))) {
 			data.async_result = AsyncResultType::BLOCKED;
 			return;
 		}
+		throw;
+	}
+	if (result == ExchangePopResult::BLOCKED) {
+		data.async_result = AsyncResultType::BLOCKED;
+		return;
+	}
+	if (global.exchange.materialized) {
 		if (result == ExchangePopResult::FINISHED) {
 			local.pinned_materialized.reset();
 			local.finished = true;
-			return;
 		}
-		return;
-	}
-	DataChunk decoded;
-	ExchangeRows rows;
-	const auto result = local.input->Pop(local.reader, rows, *data.interrupt_state);
-	if (result == ExchangePopResult::BLOCKED) {
-		data.async_result = AsyncResultType::BLOCKED;
 		return;
 	}
 	if (result == ExchangePopResult::FINISHED) {

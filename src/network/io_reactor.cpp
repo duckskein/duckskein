@@ -39,6 +39,8 @@ struct TimerItem {
 	std::function<void()> callback;
 };
 
+thread_local const IoReactor *active_reactor_on_thread = nullptr;
+
 } // namespace
 
 struct IoReactor::Shard : public enable_shared_from_this<IoReactor::Shard> {
@@ -49,7 +51,7 @@ struct IoReactor::Shard : public enable_shared_from_this<IoReactor::Shard> {
 		shared_ptr<ReactorHandler> handler;
 	};
 
-	Shard() {
+	explicit Shard(const IoReactor *owner_p) : owner(owner_p) {
 		int fds[2];
 		if (::pipe(fds) != 0) {
 			throw IOException("cannot create reactor wakeup pipe: %s", std::strerror(errno));
@@ -176,7 +178,39 @@ struct IoReactor::Shard : public enable_shared_from_this<IoReactor::Shard> {
 		}
 	}
 
+	void UnregisterFd(Entry &entry) {
+		if (entry.registered_events == 0 || entry.fd < 0) {
+			entry.registered_events = 0;
+			return;
+		}
+#ifdef DUCKSKEIN_REACTOR_KQUEUE
+		struct kevent changes[2];
+		int n = 0;
+		if ((entry.registered_events & REACTOR_READ) != 0) {
+			EV_SET(&changes[n++], entry.fd, EVFILT_READ, EV_DELETE, 0, 0, reinterpret_cast<void *>(entry.handle));
+		}
+		if ((entry.registered_events & REACTOR_WRITE) != 0) {
+			EV_SET(&changes[n++], entry.fd, EVFILT_WRITE, EV_DELETE, 0, 0, reinterpret_cast<void *>(entry.handle));
+		}
+		if (n > 0) {
+			while (::kevent(poller_fd, changes, n, nullptr, 0, nullptr) < 0 && errno == EINTR) {
+			}
+		}
+#elif defined(DUCKSKEIN_REACTOR_EPOLL)
+		::epoll_ctl(poller_fd, EPOLL_CTL_DEL, entry.fd, nullptr);
+#endif
+		entry.registered_events = 0;
+	}
+
 	void UpdatePoller(Entry &entry, uint32_t desired) {
+		const int current_fd = entry.handler ? entry.handler->Fd() : entry.fd;
+		if (current_fd != entry.fd) {
+			UnregisterFd(entry);
+			entry.fd = current_fd;
+			if (entry.handler) {
+				entry.handler->OnFdSwapped();
+			}
+		}
 		if (entry.registered_events == desired || entry.fd < 0) {
 			return;
 		}
@@ -227,7 +261,7 @@ struct IoReactor::Shard : public enable_shared_from_this<IoReactor::Shard> {
 		auto entry = std::move(it->second);
 		entries.erase(it);
 		// Remove from kernel poller BEFORE OnClosed() closes the socket fd so a recycled fd never collides.
-		UpdatePoller(entry, 0);
+		UnregisterFd(entry);
 		active_count.fetch_sub(1, std::memory_order_relaxed);
 		if (entry.handler) {
 			try {
@@ -392,12 +426,14 @@ struct IoReactor::Shard : public enable_shared_from_this<IoReactor::Shard> {
 		}
 		bool keep = true;
 		ErrorData err;
+		const int initial_fd = it->second.fd;
 		try {
 			// Run OnWritable first when both are ready so pending TLS writes clear wbuf before reads.
 			if (writable && keep) {
 				keep = it->second.handler->OnWritable();
 			}
-			if ((readable || has_error) && keep) {
+			// Skip stale readable/error readiness from a replaced fd (e.g., DNS address fallback during connect).
+			if ((readable || has_error) && keep && it->second.handler->Fd() == initial_fd) {
 				keep = it->second.handler->OnReadable();
 			}
 		} catch (const std::exception &ex) {
@@ -415,6 +451,16 @@ struct IoReactor::Shard : public enable_shared_from_this<IoReactor::Shard> {
 	}
 
 	void Run() {
+		struct ReactorThreadScope {
+			const IoReactor *prev;
+			explicit ReactorThreadScope(const IoReactor *cur) : prev(active_reactor_on_thread) {
+				active_reactor_on_thread = cur;
+			}
+			~ReactorThreadScope() {
+				active_reactor_on_thread = prev;
+			}
+		} scope(owner);
+
 		while (true) {
 			DrainWakePipe();
 			ProcessPending();
@@ -499,6 +545,9 @@ struct IoReactor::Shard : public enable_shared_from_this<IoReactor::Shard> {
 			pfds.push_back({wake_read, POLLIN, 0});
 			handles.push_back(0);
 			for (const auto &kv : entries) {
+				if (kv.second.fd < 0) {
+					continue;
+				}
 				short ev = 0;
 				if (kv.second.registered_events & REACTOR_READ) {
 					ev |= POLLIN;
@@ -552,6 +601,7 @@ struct IoReactor::Shard : public enable_shared_from_this<IoReactor::Shard> {
 		}
 	}
 
+	const IoReactor *const owner;
 	int wake_read = -1;
 	int wake_write = -1;
 #if defined(DUCKSKEIN_REACTOR_KQUEUE) || defined(DUCKSKEIN_REACTOR_EPOLL)
@@ -581,7 +631,7 @@ IoReactor::IoReactor(idx_t shard_count) {
 	const idx_t count = MaxValue<idx_t>(shard_count, 1);
 	shards.reserve(count);
 	for (idx_t i = 0; i < count; i++) {
-		shards.push_back(make_shared_ptr<Shard>());
+		shards.push_back(make_shared_ptr<Shard>(this));
 	}
 }
 
@@ -722,6 +772,10 @@ idx_t IoReactor::ActiveConnections() const {
 		total += shard->active_count.load(std::memory_order_relaxed);
 	}
 	return total;
+}
+
+bool IoReactor::IsOnReactorThread() const noexcept {
+	return active_reactor_on_thread == this;
 }
 
 } // namespace duckskein

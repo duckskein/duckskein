@@ -320,6 +320,7 @@ void HelloReply::Serialize(Serializer &serializer) const {
 	serializer.WriteProperty(100, "build_id", build_id);
 	serializer.WriteProperty(101, "active_queries", active_queries);
 	serializer.WriteProperty(102, "problem", problem);
+	serializer.WritePropertyWithDefault(103, "advertise_endpoint", advertise_endpoint);
 }
 
 HelloReply HelloReply::Deserialize(Deserializer &deserializer) {
@@ -327,6 +328,7 @@ HelloReply HelloReply::Deserialize(Deserializer &deserializer) {
 	deserializer.ReadProperty(100, "build_id", result.build_id);
 	deserializer.ReadProperty(101, "active_queries", result.active_queries);
 	deserializer.ReadProperty(102, "problem", result.problem);
+	deserializer.ReadPropertyWithDefault(103, "advertise_endpoint", result.advertise_endpoint);
 	return result;
 }
 

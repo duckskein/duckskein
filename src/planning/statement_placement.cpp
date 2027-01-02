@@ -11,19 +11,28 @@
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/main/query_profiler.hpp"
 #include "duckdb/main/settings.hpp"
+#include "duckdb/function/window_function.hpp"
 #include "duckdb/optimizer/optimizer_extension.hpp"
 #include "duckdb/parser/parsed_data/copy_info.hpp"
+#include "duckdb/planner/expression/bound_aggregate_expression.hpp"
+#include "duckdb/planner/expression/bound_window_expression.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
+#include "duckdb/planner/filter/expression_filter.hpp"
+#include "duckdb/planner/logical_operator_visitor.hpp"
 #include "duckdb/planner/operator/logical_copy_to_file.hpp"
 #include "duckdb/planner/operator/logical_explain.hpp"
 #include "duckdb/planner/operator/logical_extension_operator.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/planner/operator/logical_sample.hpp"
 #include "duckskein/cluster/cluster_manager.hpp"
 #include "duckskein/common/error.hpp"
 #include "duckskein/common/metrics.hpp"
 #include "duckskein/common/settings.hpp"
 #include "duckskein/exchange/join_key_tap.hpp"
 #include "duckskein/execution/coordinator_query.hpp"
+#include "duckskein/execution/distributed_retry.hpp"
 #include "duckskein/planning/aqe_planner.hpp"
 #include "duckskein/planning/cost_model.hpp"
 #include "duckskein/planning/fragmenter.hpp"
@@ -109,6 +118,7 @@ struct StatementPlacement {
 	string cluster_name;
 	vector<string> workers;
 	bool only_explain = false;
+	bool is_explain = false;
 };
 
 enum class FallbackCategory : uint8_t { NO_WORKERS, SINGLE_WORKER, UNSUPPORTED };
@@ -138,10 +148,6 @@ private:
 	bool has_record = false;
 	PlacementRecord record;
 };
-
-void RecordLastPlacement(ClientContext &context, PlacementRecord record) {
-	context.registered_state->GetOrCreate<LastPlacementState>(LastPlacementState::STATE_KEY)->Set(std::move(record));
-}
 
 PlacementRecord MakeLocalPlacement(const string &cluster_name, const string &reason) {
 	PlacementRecord record;
@@ -216,17 +222,226 @@ bool UsesSeveralWorkers(const DistributedPlan &plan) {
 // Collects the keys of the runtime filters whose joins the Coordinator runs itself.
 void CollectFilterKeys(PhysicalPlan &physical_plan, PhysicalOperator &root,
                        const vector<reference<PhysicalOperator>> &stage_roots,
-                       const shared_ptr<const DistributedPlan> &plan) {
+                       const shared_ptr<const DistributedPlan> &plan, optional_ptr<PlanChanges> changes = nullptr) {
 	for (const auto &filter : plan->filters) {
 		if (filter.stage.IsValid() && !plan->IsRunByCoordinator(filter.stage.GetIndex())) {
 			continue;
 		}
 		auto &join_root = filter.stage.IsValid() ? stage_roots[filter.stage.GetIndex()].get() : root;
-		JoinKeyTap::Insert(physical_plan, join_root, filter, [plan, id = filter.id](ClientContext &context, auto keys) {
-			const auto query = CoordinatorState::Get(context)->GetQuery(context, plan);
-			query->AddFilterKeys(plan->Coordinator(), RuntimeFilterMessage {id, keys});
-		});
+		JoinKeyTap::Insert(
+		    physical_plan, join_root, filter,
+		    [plan, id = filter.id](ClientContext &context, auto keys) {
+			    const auto query = CoordinatorState::Get(context)->GetQuery(context, plan);
+			    query->AddFilterKeys(plan->Coordinator(), RuntimeFilterMessage {id, keys});
+		    },
+		    changes);
 	}
+}
+
+bool IsReadOnlyLogicalOperatorType(LogicalOperatorType type) {
+	switch (type) {
+	case LogicalOperatorType::LOGICAL_PROJECTION:
+	case LogicalOperatorType::LOGICAL_FILTER:
+	case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
+	case LogicalOperatorType::LOGICAL_WINDOW:
+	case LogicalOperatorType::LOGICAL_UNNEST:
+	case LogicalOperatorType::LOGICAL_LIMIT:
+	case LogicalOperatorType::LOGICAL_ORDER_BY:
+	case LogicalOperatorType::LOGICAL_TOP_N:
+	case LogicalOperatorType::LOGICAL_DISTINCT:
+	case LogicalOperatorType::LOGICAL_SAMPLE:
+	case LogicalOperatorType::LOGICAL_PIVOT:
+	case LogicalOperatorType::LOGICAL_SECURE_VIEW:
+	case LogicalOperatorType::LOGICAL_GET:
+	case LogicalOperatorType::LOGICAL_CHUNK_GET:
+	case LogicalOperatorType::LOGICAL_DELIM_GET:
+	case LogicalOperatorType::LOGICAL_EXPRESSION_GET:
+	case LogicalOperatorType::LOGICAL_DUMMY_SCAN:
+	case LogicalOperatorType::LOGICAL_EMPTY_RESULT:
+	case LogicalOperatorType::LOGICAL_CTE_REF:
+	case LogicalOperatorType::LOGICAL_JOIN:
+	case LogicalOperatorType::LOGICAL_DELIM_JOIN:
+	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+	case LogicalOperatorType::LOGICAL_ANY_JOIN:
+	case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
+	case LogicalOperatorType::LOGICAL_POSITIONAL_JOIN:
+	case LogicalOperatorType::LOGICAL_ASOF_JOIN:
+	case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
+	case LogicalOperatorType::LOGICAL_UNION:
+	case LogicalOperatorType::LOGICAL_EXCEPT:
+	case LogicalOperatorType::LOGICAL_INTERSECT:
+	case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
+		return true;
+	default:
+		return false;
+	}
+}
+
+bool ExpressionIsRetrySafe(const Expression &expr) {
+	if (expr.IsVolatile()) {
+		return false;
+	}
+	bool safe = true;
+	ExpressionIterator::VisitExpression<BoundAggregateExpression>(expr, [&](const auto &aggregate) {
+		safe = safe && aggregate.Function().GetStability() != FunctionStability::VOLATILE;
+	});
+	ExpressionIterator::VisitExpression<BoundWindowExpression>(expr, [&](const auto &window) {
+		safe = safe &&
+		       (!window.AggregateFunction() ||
+		        window.AggregateFunction()->GetStability() != FunctionStability::VOLATILE) &&
+		       (!window.WindowFunction() || window.WindowFunction()->GetStability() != FunctionStability::VOLATILE);
+	});
+	return safe;
+}
+
+bool IsLogicalPlanRetryable(const LogicalOperator &op) {
+	if (op.HasSideEffects() || !IsReadOnlyLogicalOperatorType(op.type)) {
+		return false;
+	}
+	if (op.type == LogicalOperatorType::LOGICAL_SAMPLE) {
+		const auto &sample = op.Cast<LogicalSample>();
+		if (sample.sample_options && !sample.sample_options->repeatable) {
+			return false;
+		}
+	}
+	if (op.type == LogicalOperatorType::LOGICAL_GET) {
+		const auto &get = op.Cast<LogicalGet>();
+		if (get.extra_info.sample_options && !get.extra_info.sample_options->repeatable) {
+			return false;
+		}
+		const auto fn_name = StringUtil::Lower(get.function.GetName().GetIdentifierName());
+		if (StringUtil::StartsWith(fn_name, "duckskein_")) {
+			return false;
+		}
+		for (const auto &entry : get.table_filters) {
+			const auto &filter = entry.Filter();
+			if (filter.filter_type == TableFilterType::EXPRESSION_FILTER &&
+			    !ExpressionIsRetrySafe(*filter.Cast<ExpressionFilter>().expr)) {
+				return false;
+			}
+		}
+		for (const auto &filter : get.table_filters.GetMultiColumnFilters()) {
+			if (filter->filter_type == TableFilterType::EXPRESSION_FILTER &&
+			    !ExpressionIsRetrySafe(*filter->Cast<ExpressionFilter>().expr)) {
+				return false;
+			}
+		}
+	}
+	bool has_unsafe_expr = false;
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](const unique_ptr<Expression> *expr) {
+		if (!has_unsafe_expr && expr && *expr && !ExpressionIsRetrySafe(**expr)) {
+			has_unsafe_expr = true;
+		}
+	});
+	if (has_unsafe_expr) {
+		return false;
+	}
+	for (const auto &child : op.children) {
+		if (!IsLogicalPlanRetryable(*child)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+string TryCutFragmenter(Fragmenter &fragmenter, PhysicalOperator &native, optional_ptr<PhysicalOperator> &root) {
+	try {
+		root = fragmenter.Cut(native);
+	} catch (const std::exception &ex) {
+		// The Fragmenter checks what Workers can run. Whatever it misses fails while a stage is encoded, and DuckDB
+		// can still run the statement.
+		const ErrorData error(ex);
+		if (error.Type() == ExceptionType::INTERRUPT || error.Type() == ExceptionType::INTERNAL ||
+		    error.Type() == ExceptionType::FATAL) {
+			throw;
+		}
+		return error.RawMessage();
+	}
+	return fragmenter.Refusal();
+}
+
+DistributedAttemptPlan BuildDistributedAttempt(ClientContext &context, PhysicalPlan &physical_plan,
+                                               PhysicalOperator &native, const StatementPlacement &placement,
+                                               const vector<string> &workers, FallbackCategory &fallback_category,
+                                               bool for_explain, bool record_undo) {
+	DistributedAttemptPlan built;
+	auto plan = make_shared_ptr<DistributedPlan>();
+	plan->cluster_name = placement.cluster_name;
+	plan->workers = workers;
+
+	Fragmenter fragmenter(context, physical_plan, *plan);
+	optional_ptr<PhysicalOperator> root;
+	built.refusal = TryCutFragmenter(fragmenter, native, root);
+	fallback_category = FallbackCategory::UNSUPPORTED;
+	if (built.refusal.empty() && placement.settings.execution != ExecutionMode::FORCE && !UsesSeveralWorkers(*plan)) {
+		built.refusal = "no part of it would run on several Workers";
+		fallback_category = FallbackCategory::SINGLE_WORKER;
+	}
+	if (!built.refusal.empty()) {
+		return built;
+	}
+	if (placement.settings.exchange_mode == ExchangeMode::OBJECT_STORE &&
+	    placement.settings.exchange_spool_uri.empty()) {
+		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "MISSING_SPOOL_URI",
+		                    "duckskein_exchange_mode = 'object_store' requires duckskein_exchange_spool_uri to be "
+		                    "set");
+	}
+	const auto coordinator = plan->Coordinator();
+	const auto &stage_roots = fragmenter.StageRoots();
+	idx_t direct_exchanges = 0;
+	idx_t spooled_exchanges = 0;
+	for (idx_t i = 0; i < plan->exchanges.size(); i++) {
+		auto &exchange = plan->exchanges[i];
+		const idx_t estimated_bytes =
+		    i < stage_roots.size() ? EstimateExchangeBytes(exchange, stage_roots[i].get()) : 0;
+		bool auto_selected = false;
+		exchange.spooled = ShouldSpoolExchange(exchange, estimated_bytes, placement.settings.exchange_mode,
+		                                       placement.settings.exchange_spool_uri, coordinator, auto_selected);
+		if (auto_selected && !for_explain) {
+			MetricsRegistry::Get(*context.db)->RecordExchangeAutoSpooled();
+		}
+		if (exchange.spooled) {
+			spooled_exchanges++;
+		} else if (exchange.kind != ExchangeKind::MATERIALIZED || exchange.replicated) {
+			direct_exchanges++;
+		}
+	}
+	if (spooled_exchanges > 0) {
+		plan->spool_uri = placement.settings.exchange_spool_uri;
+	}
+	plan->filters = PlanRuntimeFilters(*plan, stage_roots, *root, placement.settings.runtime_filter_max_wait_ms > 0,
+	                                   Settings::Get<DefaultCollationSetting>(context));
+	PlanAQE(*plan, stage_roots, *root);
+	fragmenter.SetPlan(plan);
+	unordered_set<idx_t> worker_ids;
+	for (const auto &stage : plan->stages) {
+		for (const auto participant : stage.participants) {
+			if (participant != coordinator) {
+				worker_ids.insert(participant);
+			}
+		}
+	}
+	built.placement_record.execution_mode = "distributed";
+	built.placement_record.cluster_name = plan->cluster_name;
+	built.placement_record.workers_used = worker_ids.size();
+	built.placement_record.stages = plan->stages.size();
+	built.placement_record.direct_exchanges = direct_exchanges;
+	built.placement_record.spooled_exchanges = spooled_exchanges;
+	built.plan = plan;
+	if (for_explain) {
+		fragmenter.KeepChanges();
+		fragmenter.ShowStages();
+		built.root = root;
+		return built;
+	}
+	CollectFilterKeys(physical_plan, *root, stage_roots, plan, record_undo ? &fragmenter.Changes() : nullptr);
+	built.root = fragmenter.AddCoordinatorStages(*root, plan);
+	if (record_undo) {
+		built.changes = fragmenter.TakeChanges();
+	} else {
+		fragmenter.KeepChanges();
+	}
+	return built;
 }
 
 // Stands above a statement that Workers may be able to run parts of. DuckDB plans the statement as always. Then its
@@ -253,80 +468,49 @@ public:
 	}
 
 	PhysicalOperator &CreatePlan(ClientContext &context, PhysicalPlanGenerator &planner) override {
+		// Check logical plan retryability BEFORE planner.CreatePlan() moves table_filters out of LogicalGet nodes.
+		const bool eligible_for_retry =
+		    !placement.is_explain && !placement.only_explain && placement.settings.query_retry_count > 0 &&
+		    !QueryProfiler::Get(context).IsEnabled() && IsLogicalPlanRetryable(*children[0]);
 		auto &native = planner.CreatePlan(*children[0]);
-		auto plan = make_shared_ptr<DistributedPlan>();
-		plan->cluster_name = placement.cluster_name;
-		plan->workers = placement.workers;
 
-		Fragmenter fragmenter(context, planner.PlanRef(), *plan);
-		optional_ptr<PhysicalOperator> root;
-		auto refusal = TryCut(fragmenter, native, root);
 		FallbackCategory fallback_category = FallbackCategory::UNSUPPORTED;
-		if (refusal.empty() && placement.settings.execution != ExecutionMode::FORCE && !UsesSeveralWorkers(*plan)) {
-			refusal = "no part of it would run on several Workers";
-			fallback_category = FallbackCategory::SINGLE_WORKER;
-		}
-		if (!refusal.empty()) {
-			RunLocally(context, placement, refusal, fallback_category);
+		auto attempt =
+		    BuildDistributedAttempt(context, planner.PlanRef(), native, placement, placement.workers, fallback_category,
+		                            /*for_explain=*/placement.only_explain, /*record_undo=*/eligible_for_retry);
+		if (!attempt.refusal.empty()) {
+			RunLocally(context, placement, attempt.refusal, fallback_category);
 			return native;
 		}
-		if (placement.settings.exchange_mode == ExchangeMode::OBJECT_STORE &&
-		    placement.settings.exchange_spool_uri.empty()) {
-			ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "MISSING_SPOOL_URI",
-			                    "duckskein_exchange_mode = 'object_store' requires duckskein_exchange_spool_uri to be "
-			                    "set");
-		}
-		const auto coordinator = plan->Coordinator();
-		const auto &stage_roots = fragmenter.StageRoots();
-		idx_t direct_exchanges = 0;
-		idx_t spooled_exchanges = 0;
-		for (idx_t i = 0; i < plan->exchanges.size(); i++) {
-			auto &exchange = plan->exchanges[i];
-			const idx_t estimated_bytes =
-			    i < stage_roots.size() ? EstimateExchangeBytes(exchange, stage_roots[i].get()) : 0;
-			bool auto_selected = false;
-			exchange.spooled = ShouldSpoolExchange(exchange, estimated_bytes, placement.settings.exchange_mode,
-			                                       placement.settings.exchange_spool_uri, coordinator, auto_selected);
-			if (auto_selected && !placement.only_explain) {
-				MetricsRegistry::Get(*context.db)->RecordExchangeAutoSpooled();
-			}
-			if (exchange.spooled) {
-				spooled_exchanges++;
-			} else if (exchange.kind != ExchangeKind::MATERIALIZED || exchange.replicated) {
-				direct_exchanges++;
-			}
-		}
-		if (spooled_exchanges > 0) {
-			plan->spool_uri = placement.settings.exchange_spool_uri;
-		}
-		plan->filters = PlanRuntimeFilters(*plan, stage_roots, *root, placement.settings.runtime_filter_max_wait_ms > 0,
-		                                   Settings::Get<DefaultCollationSetting>(context));
-		PlanAQE(*plan, stage_roots, *root);
-		fragmenter.KeepChanges();
-		fragmenter.SetPlan(plan);
-		unordered_set<idx_t> worker_ids;
-		for (const auto &stage : plan->stages) {
-			for (const auto participant : stage.participants) {
-				if (participant != coordinator) {
-					worker_ids.insert(participant);
-				}
-			}
-		}
-		PlacementRecord record;
-		record.execution_mode = "distributed";
-		record.cluster_name = plan->cluster_name;
-		record.workers_used = worker_ids.size();
-		record.stages = plan->stages.size();
-		record.direct_exchanges = direct_exchanges;
-		record.spooled_exchanges = spooled_exchanges;
-		RecordLastPlacement(context, std::move(record));
+		RecordLastPlacement(context, attempt.placement_record);
 		if (placement.only_explain) {
-			fragmenter.ShowStages();
-			return *root;
+			return *attempt.root;
 		}
-		CoordinatorState::Get(context)->InstallResultCollector(context, plan->HasCopy());
-		CollectFilterKeys(planner.PlanRef(), *root, stage_roots, plan);
-		return fragmenter.AddCoordinatorStages(*root, plan);
+		const bool has_copy = attempt.plan->HasCopy();
+		unique_ptr<RetryExecutionSpec> retry_spec;
+		if (eligible_for_retry) {
+			D_ASSERT(!has_copy);
+			retry_spec = make_uniq<RetryExecutionSpec>();
+			retry_spec->physical_plan = &planner.PlanRef();
+			retry_spec->native = &native;
+			retry_spec->cluster_name = placement.cluster_name;
+			retry_spec->execution_mode = placement.settings.execution;
+			retry_spec->max_retries = placement.settings.query_retry_count;
+			retry_spec->initial_attempt = std::move(attempt);
+			StatementPlacement replan_placement = placement;
+			retry_spec->replan = [replan_placement](ClientContext &ctx, PhysicalPlan &plan_ref,
+			                                        PhysicalOperator &native_ref,
+			                                        const vector<string> &healthy_workers) {
+				FallbackCategory category = FallbackCategory::UNSUPPORTED;
+				return BuildDistributedAttempt(ctx, plan_ref, native_ref, replan_placement, healthy_workers, category,
+				                               /*for_explain=*/false, /*record_undo=*/true);
+			};
+			auto &attempt_root = *retry_spec->initial_attempt.root;
+			CoordinatorState::Get(context)->InstallResultCollector(context, has_copy, std::move(retry_spec));
+			return attempt_root;
+		}
+		CoordinatorState::Get(context)->InstallResultCollector(context, has_copy);
+		return *attempt.root;
 	}
 
 protected:
@@ -335,23 +519,6 @@ protected:
 	}
 
 private:
-	// Returns why it is not possible, or an empty string.
-	string TryCut(Fragmenter &fragmenter, PhysicalOperator &native, optional_ptr<PhysicalOperator> &root) const {
-		try {
-			root = fragmenter.Cut(native);
-		} catch (const std::exception &ex) {
-			// The Fragmenter checks what Workers can run. Whatever it misses fails while a stage is encoded, and DuckDB
-			// can still run the statement.
-			const ErrorData error(ex);
-			if (error.Type() == ExceptionType::INTERRUPT || error.Type() == ExceptionType::INTERNAL ||
-			    error.Type() == ExceptionType::FATAL) {
-				throw;
-			}
-			return error.RawMessage();
-		}
-		return fragmenter.Refusal();
-	}
-
 	const StatementPlacement placement;
 };
 
@@ -440,6 +607,7 @@ void PlaceStatement(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> 
 	StatementPlacement placement;
 	while (true) {
 		if (cursor.get()->type == LogicalOperatorType::LOGICAL_EXPLAIN && !cursor.get()->children.empty()) {
+			placement.is_explain = true;
 			placement.only_explain = placement.only_explain ||
 			                         cursor.get()->Cast<LogicalExplain>().explain_type == ExplainType::EXPLAIN_STANDARD;
 			cursor = cursor.get()->children[0];
@@ -479,6 +647,10 @@ void PlaceStatement(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> 
 }
 
 } // namespace
+
+void RecordLastPlacement(ClientContext &context, PlacementRecord record) {
+	context.registered_state->GetOrCreate<LastPlacementState>(LastPlacementState::STATE_KEY)->Set(std::move(record));
+}
 
 bool TryGetLastPlacement(ClientContext &context, PlacementRecord &out) {
 	const auto state = context.registered_state->Get<LastPlacementState>(LastPlacementState::STATE_KEY);

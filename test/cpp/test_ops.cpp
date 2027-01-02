@@ -332,6 +332,7 @@ TEST_CASE("duckskein_metrics exposes live counters and gauges (DSK-IFACE-015)", 
 	    "exchange_bytes_sent",
 	    "exchange_rows_received",
 	    "exchange_rows_sent",
+	    "queries_retried",
 	    "runtime_filter_bytes_sent",
 	    "runtime_filters_built",
 	    "transport_connections_opened",
@@ -4245,6 +4246,7 @@ TEST_CASE("Worker admission pre-checks, streaming write lifecycle, exchange acco
 		auto &coord = fixture.cluster.Coordinator();
 		Run(coord, "CREATE SECRET s3_spool (TYPE s3, SCOPE 's3://remote-spool/', KEY_ID 'k1', SECRET 's1')");
 		Run(coord, "SET duckskein_execution = 'force'");
+		Run(coord, "SET duckskein_query_retry_count = 0");
 		Run(coord, "SET duckskein_exchange_mode = 'object_store'");
 		Run(coord, "SET duckskein_exchange_spool_uri = 's3://remote-spool/run'");
 		// Warm up availability cache so Worker 1 is selected for the upcoming distributed query.

@@ -144,7 +144,7 @@ public:
 	              std::chrono::milliseconds idle_ttl, uint32_t handshake_timeout_ms,
 	              Allocator *server_allocator = nullptr, new_stream_cb_t on_new_stream = nullptr,
 	              conn_closed_cb_t on_conn_closed = nullptr, idx_t max_streams = 4096,
-	              unmatched_oom_cb_t on_unmatched_oom = nullptr);
+	              unmatched_oom_cb_t on_unmatched_oom = nullptr, string peer_name_override = string());
 	~MuxConnection() override;
 
 	MuxConnection(const MuxConnection &) = delete;
@@ -152,6 +152,8 @@ public:
 
 	// Registers this connection on its IoReactor. Must be called once after construction via shared_ptr.
 	bool Start();
+	// Delivers the result of an off-reactor asynchronous DNS+connect dial to this pending client connection.
+	void CompleteAsyncDial(unique_ptr<TcpStream> connected_tcp, ErrorData error) noexcept;
 	// Requests asynchronous closure on the owning reactor shard thread.
 	void RequestClose() noexcept;
 	// Prevents new streams from using this connection (after removal from PeerMultiplexer) and closes it immediately
@@ -192,6 +194,7 @@ public:
 	bool OnWritable() override;
 	bool OnTimer(std::chrono::steady_clock::time_point now) override;
 	bool OnWakeup() override;
+	void OnFdSwapped() override;
 	void OnClosed(const ErrorData &error) override;
 
 private:
@@ -221,7 +224,6 @@ private:
 	// ~IoReactor() always runs on a teardown thread rather than on a shard thread detaching a MuxConnection.
 	const weak_ptr<IoReactor> weak_reactor;
 	unique_ptr<TcpStream> tcp;
-	const int cached_fd;
 	const string peer_name;
 	const bool is_server;
 	const std::chrono::milliseconds idle_ttl;
@@ -248,6 +250,9 @@ private:
 	std::chrono::steady_clock::time_point created_at;
 	std::chrono::steady_clock::time_point idle_since;
 	bool has_received_first_frame = false;
+	bool dial_completed = false;
+	unique_ptr<TcpStream> dial_tcp;
+	ErrorData dial_error;
 
 	// Reactor-thread-only I/O state (no lock required on shard thread):
 	std::chrono::steady_clock::time_point last_recv_at;
@@ -364,12 +369,15 @@ private:
 		unordered_map<ChannelKey, shared_ptr<MuxConnection>, ChannelKeyHash> channels;
 	};
 
+	struct AsyncDnsPool;
+
 	static ChannelKey MakeKey(const string &endpoint, const TransportSettings &settings);
 
 	Allocator &allocator;
 	const shared_ptr<IoReactor> reactor;
 	const std::chrono::milliseconds idle_ttl;
 	shared_ptr<ChannelState> state;
+	unique_ptr<AsyncDnsPool> dns_pool;
 };
 
 } // namespace duckskein

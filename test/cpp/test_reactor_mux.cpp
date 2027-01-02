@@ -3912,6 +3912,7 @@ TEST_CASE("OrderedExchangeSink, StageWakeHandle, OrderedExchangeInput, and Worke
 
 			PeerMultiplexer::Get(*cluster.Instance(0).instance)->CloseAll();
 			Run(coord, "SET duckskein_execution = 'force'");
+			Run(coord, "SET duckskein_query_retry_count = 0");
 			const auto res = coord.Query("SELECT count(*) FROM rep_t");
 			REQUIRE(res->HasError());
 			REQUIRE_THAT(res->GetError(), Contains("WORKER_UNAVAILABLE"));

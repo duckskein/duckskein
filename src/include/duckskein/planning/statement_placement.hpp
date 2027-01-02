@@ -25,6 +25,9 @@ struct PlacementRecord {
 	idx_t spooled_exchanges = 0;
 };
 
+// Records how DuckSkein placed the most recent statement on this ClientContext.
+void RecordLastPlacement(ClientContext &context, PlacementRecord record);
+
 // Returns true and fills `out` if this ClientContext has placed at least one statement.
 bool TryGetLastPlacement(ClientContext &context, PlacementRecord &out);
 
