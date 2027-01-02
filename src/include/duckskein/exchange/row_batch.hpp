@@ -45,6 +45,9 @@ private:
 	unique_ptr<DataChunk> batch;
 	// The memory of a batch without rows
 	idx_t empty_bytes = 0;
+	// Accumulated logical expanded bytes of rows appended since the last Flush (tracks aliased strings/lists whose
+	// GetAllocationSize() stays small on the batch while expanding on the wire).
+	idx_t logical_bytes = 0;
 	idx_t rows_sent = 0;
 };
 

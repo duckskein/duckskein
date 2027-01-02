@@ -250,11 +250,12 @@ bool AccumulateExpandedChunkCheck(const Vector &vec, idx_t chunk_size, idx_t max
 	return chunk_size > 0 && acc_row_bytes > row_budget;
 }
 
-bool ChunkNeedsRowSizing(const DataChunk &chunk, idx_t max_bytes) {
+bool ChunkNeedsRowSizing(const DataChunk &chunk, idx_t max_bytes, idx_t min_rows = 0) {
 	if (chunk.GetAllocationSize() > MinValue<idx_t>(FAST_CHUNK_BYTES, max_bytes / 4)) {
 		return true;
 	}
-	const idx_t row_budget = chunk.size() > 0 ? (max_bytes / 4) / chunk.size() : max_bytes;
+	const idx_t effective_rows = MaxValue<idx_t>(chunk.size(), min_rows);
+	const idx_t row_budget = effective_rows > 0 ? (max_bytes / 4) / effective_rows : max_bytes;
 	idx_t acc_row_bytes = 0;
 	for (idx_t col = 0; col < chunk.ColumnCount(); col++) {
 		if (AccumulateExpandedChunkCheck(chunk.data[col], chunk.size(), max_bytes, row_budget, acc_row_bytes)) {
@@ -265,24 +266,27 @@ bool ChunkNeedsRowSizing(const DataChunk &chunk, idx_t max_bytes) {
 }
 
 idx_t ChooseSelectedStepRows(const DataChunk &chunk, const SelectionVector &indexes, idx_t done, idx_t count,
-                             idx_t max_bytes, idx_t row_limit) {
+                             idx_t max_bytes, idx_t row_limit, idx_t *out_bytes = nullptr, bool allow_zero = false) {
 	const idx_t remaining = MinValue<idx_t>(count - done, row_limit);
-	if (remaining <= 1 || !ChunkNeedsRowSizing(chunk, max_bytes)) {
+	if (remaining == 0 || (!out_bytes && (remaining == 1 || !ChunkNeedsRowSizing(chunk, max_bytes)))) {
 		return remaining;
 	}
 	const idx_t cap = MaxValue<idx_t>(max_bytes, 1ULL);
+	const idx_t row_cap = cap < NumericLimits<idx_t>::Maximum() ? cap + 1 : cap;
 	idx_t acc_bytes = 0;
 	idx_t step = 0;
 	for (; step < remaining; step++) {
 		const idx_t row_idx = indexes.get_index(done + step);
 		idx_t row_bytes = 0;
 		for (idx_t col = 0; col < chunk.ColumnCount(); col++) {
-			row_bytes = SaturatingAdd(row_bytes, EstimateExpandedRowBytes(chunk.data[col], row_idx, cap), cap);
-			if (row_bytes >= cap) {
+			row_bytes = SaturatingAdd(row_bytes, EstimateExpandedRowBytes(chunk.data[col], row_idx, row_cap), row_cap);
+			if (row_bytes >= row_cap) {
 				break;
 			}
 		}
-		if (step > 0 && acc_bytes + row_bytes > cap) {
+		if ((step > 0 || allow_zero) && row_bytes > cap - acc_bytes) {
+			// Cannot fit the next row within `cap`, so report `cap` to trigger an immediate flush of the full batch.
+			acc_bytes = cap;
 			break;
 		}
 		acc_bytes = SaturatingAdd(acc_bytes, row_bytes, cap);
@@ -291,7 +295,10 @@ idx_t ChooseSelectedStepRows(const DataChunk &chunk, const SelectionVector &inde
 			break;
 		}
 	}
-	return MaxValue<idx_t>(step, 1ULL);
+	if (out_bytes) {
+		*out_bytes = acc_bytes;
+	}
+	return allow_zero ? step : MaxValue<idx_t>(step, 1ULL);
 }
 
 // The bytes that a chunk allocates for each row, saturated at MAX_EMPTY_BYTES so nested arrays cannot overflow.
@@ -341,34 +348,46 @@ idx_t RowBatch::ChooseCreditStepRows(const DataChunk &chunk, idx_t offset, idx_t
 
 // The first batches are small: the consumer may only want a few rows, and stop the stage once it has them.
 bool RowBatch::IsFull() const {
-	return batch->size() >= MinValue(rows_sent, capacity) || batch->GetAllocationSize() - empty_bytes >= MAX_BYTES;
+	return batch->size() >= MinValue(rows_sent, capacity) || logical_bytes >= MAX_BYTES ||
+	       batch->GetAllocationSize() - empty_bytes >= MAX_BYTES;
 }
 
 idx_t RowBatch::Append(const DataChunk &chunk, const SelectionVector &rows, idx_t count, const send_t &send,
                        bool stop_after_flush) {
 	static const auto ALL_ROWS = SelectionVector::Incremental(STANDARD_VECTOR_SIZE);
 	SelectionVector indexes(rows.IsSet() ? rows : ALL_ROWS);
-	const bool check_row_sizing = !has_constant_size && count > 0 && ChunkNeedsRowSizing(chunk, MAX_BYTES);
+	const bool check_row_sizing = !has_constant_size && count > 0 && ChunkNeedsRowSizing(chunk, MAX_BYTES, capacity);
 	idx_t done = 0;
 	while (done < count) {
 		if (!batch) {
 			batch = make_uniq<DataChunk>();
 			batch->Initialize(allocator, types, capacity);
 			empty_bytes = batch->GetAllocationSize();
+			logical_bytes = 0;
 		}
 		auto step = MinValue(count - done, capacity - batch->size());
+		idx_t step_bytes = 0;
 		if (!has_constant_size) {
 			if (check_row_sizing) {
-				const idx_t used_bytes =
+				const idx_t alloc_used =
 				    batch->GetAllocationSize() > empty_bytes ? batch->GetAllocationSize() - empty_bytes : 0;
+				const idx_t used_bytes = MaxValue(logical_bytes, alloc_used);
 				const idx_t room_bytes = used_bytes < MAX_BYTES ? MAX_BYTES - used_bytes : 1;
 				step = ChooseSelectedStepRows(chunk, indexes, done, count, room_bytes,
-				                              MinValue<idx_t>(step, ROWS_PER_CHECK));
+				                              MinValue<idx_t>(step, ROWS_PER_CHECK), &step_bytes, batch->size() > 0);
+				if (step == 0) {
+					Flush(send);
+					if (stop_after_flush && done > 0) {
+						return done;
+					}
+					continue;
+				}
 			} else {
 				step = MinValue(step, ROWS_PER_CHECK);
 			}
 		}
 		batch->Append(chunk, SelectionVector(indexes.data() + done, count - done), step);
+		logical_bytes = SaturatingAdd(logical_bytes, step_bytes, MAX_BYTES);
 		done += step;
 		if (IsFull()) {
 			Flush(send);
@@ -381,6 +400,7 @@ idx_t RowBatch::Append(const DataChunk &chunk, const SelectionVector &rows, idx_
 }
 
 void RowBatch::Flush(const send_t &send) {
+	logical_bytes = 0;
 	if (batch && batch->size() > 0) {
 		rows_sent += batch->size();
 		send(batch);

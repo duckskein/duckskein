@@ -3107,6 +3107,53 @@ TEST_CASE("Round-4 wire, snapshot scan, window, credit, and spool hardening", "[
 							REQUIRE(fsst_step <= 100);
 						}
 
+						// (d2) RowBatch::Append tracks logical expanded bytes across aliased VARCHAR strings so
+						//      multiple appends never accumulate > RowBatch::MAX_BYTES before flushing.
+						{
+							DuckDB rb_db(nullptr);
+							Connection rb_con(rb_db);
+							auto rb_res = rb_con.Query(
+							    "SELECT i::BIGINT AS k, CASE WHEN i > 0 THEN repeat('A', 10000) ELSE '' END AS s "
+							    "FROM range(0, 2048) t(i)");
+							REQUIRE(!rb_res->HasError());
+							auto rb_chunk = rb_res->Fetch();
+							REQUIRE(rb_chunk);
+							REQUIRE(rb_chunk->size() == 2048);
+
+							const auto rb_types = rb_chunk->GetTypes();
+							RowBatch batch(Allocator::DefaultAllocator(), rb_types);
+							idx_t flushed_batches = 0;
+							idx_t flushed_rows = 0;
+							idx_t max_batch_rows = 0;
+							auto on_flush = [&](unique_ptr<DataChunk> &out) {
+								flushed_batches++;
+								flushed_rows += out->size();
+								max_batch_rows = MaxValue(max_batch_rows, out->size());
+								auto encoded =
+								    ChunkCodec::Encode(0, *out, /*compressed=*/false, Allocator::DefaultAllocator());
+								REQUIRE(encoded.size() == 1);
+								REQUIRE(encoded[0]->GetPosition() <= RowBatch::MAX_BYTES + 65536ULL);
+								out->Reset();
+							};
+							// Warm up rows_sent above 256 so batch->size() >= rows_sent cannot mask logical_bytes.
+							for (idx_t pass = 0; pass < 2; pass++) {
+								batch.Append(*rb_chunk, *FlatVector::IncrementalSelectionVector(), rb_chunk->size(),
+								             on_flush);
+							}
+							// Appending a 700 KiB row onto a partially-filled batch flushes the existing batch first so
+							// the combined chunk never exceeds RowBatch::MAX_BYTES.
+							auto wide_res = rb_con.Query("SELECT 99999::BIGINT AS k, repeat('W', 700000) AS s");
+							REQUIRE(!wide_res->HasError());
+							auto wide_chunk = wide_res->Fetch();
+							REQUIRE(wide_chunk);
+							REQUIRE(wide_chunk->size() == 1);
+							batch.Append(*wide_chunk, *FlatVector::IncrementalSelectionVector(), 1, on_flush);
+							batch.Flush(on_flush);
+							REQUIRE(flushed_rows == 4097);
+							REQUIRE(flushed_batches >= 39);
+							REQUIRE(max_batch_rows <= 110);
+						}
+
 						// (e) End-to-end distributed CASE aliased-string query where `s` actually crosses the exchange
 						//     (ORDER BY k without collapsing outer aggregate) under 1 MiB credit succeeds cleanly.
 						TestCluster credit_cluster(2, 1);
