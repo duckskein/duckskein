@@ -534,7 +534,7 @@ struct TcpStream::Impl {
 	std::mutex ssl_lock;
 	// True while an SSL_write has a partial record pending in OpenSSL's wbuf (skip SSL_shutdown on Close()).
 	bool write_pending = false;
-	// Whether this side has closed the stream (checked lock-free by IsIdleHealthy()).
+	// Whether this side has closed the stream.
 	std::atomic<bool> closed {false};
 };
 
@@ -622,12 +622,6 @@ unique_ptr<TcpStream> TcpStream::Connect(const Endpoint &endpoint, const Transpo
 	return stream;
 }
 
-void TcpStream::AcceptTls(uint32_t timeout_ms) {
-	if (impl->ssl && !impl->handshake_done) {
-		impl->Handshake(timeout_ms, SSL_accept);
-	}
-}
-
 void TcpStream::WriteFrame(uint16_t type, const_data_ptr_t payload, idx_t payload_bytes, uint32_t timeout_ms,
                            uint64_t stream_id) {
 	if (payload_bytes > MAX_FRAME_PAYLOAD_BYTES) {
@@ -707,70 +701,6 @@ void TcpStream::Close() {
 	}
 	// This wakes the other threads. The descriptor stays reserved until none of them can use it any more.
 	::shutdown(impl->socket.fd, SHUT_RDWR);
-}
-
-bool TcpStream::IsIdleHealthy() const {
-	if (impl->closed.load(std::memory_order_acquire)) {
-		return false;
-	}
-	if (impl->ssl) {
-		std::lock_guard<std::mutex> guard(impl->ssl_lock);
-		if (impl->closed.load(std::memory_order_relaxed) || SSL_has_pending(impl->ssl.get()) != 0) {
-			return false;
-		}
-	}
-	pollfd entry {impl->socket.fd, POLLIN | POLLERR | POLLHUP, 0};
-	int ready;
-	do {
-		ready = ::poll(&entry, 1, 0);
-	} while (ready < 0 && errno == EINTR);
-	return ready == 0;
-}
-
-bool TcpStream::WaitReadable(uint32_t timeout_ms) const {
-	if (impl->closed.load(std::memory_order_acquire)) {
-		return false;
-	}
-	if (impl->ssl) {
-		std::lock_guard<std::mutex> guard(impl->ssl_lock);
-		if (impl->closed.load(std::memory_order_relaxed)) {
-			return false;
-		}
-		if (SSL_has_pending(impl->ssl.get()) != 0) {
-			return true;
-		}
-	}
-	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-	bool polled_once = false;
-	while (true) {
-		if (impl->closed.load(std::memory_order_acquire)) {
-			return false;
-		}
-		const auto now = std::chrono::steady_clock::now();
-		int wait_ms = 0;
-		if (now >= deadline) {
-			if (polled_once) {
-				return false;
-			}
-		} else {
-			const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
-			wait_ms =
-			    static_cast<int>(MinValue<int64_t>(MaxValue<int64_t>(remaining, 1), NumericLimits<int>::Maximum()));
-		}
-		pollfd entry {impl->socket.fd, POLLIN | POLLERR | POLLHUP, 0};
-		const int ready = ::poll(&entry, 1, wait_ms);
-		if (ready < 0) {
-			if (errno == EINTR) {
-				continue;
-			}
-			return false;
-		}
-		polled_once = true;
-		if (ready == 0) {
-			continue;
-		}
-		return !impl->closed.load(std::memory_order_acquire);
-	}
 }
 
 int TcpStream::NativeFd() const {

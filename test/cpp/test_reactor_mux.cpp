@@ -1,5 +1,6 @@
 #include "test_certificates.hpp"
 #include "test_cluster.hpp"
+#include "test_transport_helpers.hpp"
 
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/serializer/binary_deserializer.hpp"
@@ -2306,7 +2307,7 @@ TEST_CASE("PeerMultiplexer, MuxConnection, Link, IoReactor, and TcpStream protoc
 				if (!s) {
 					return false;
 				}
-				s->AcceptTls(5000);
+				AcceptTlsForTest(*s, 5000);
 				// Write an incomplete 64-byte TLS Application Data record directly to the raw socket so SSL_read
 				// buffers it in OpenSSL's rbuf (SSL_has_pending == 1) and returns SSL_ERROR_WANT_READ.
 				const data_t partial_tls_record[10] = {0x17, 0x03, 0x03, 0x00, 0x40, 0x01, 0x02, 0x03, 0x04, 0x05};
@@ -7389,7 +7390,7 @@ TEST_CASE("OrderedExchangeSink, StageWakeHandle, OrderedExchangeInput, and Worke
 							auto tacc = std::async(std::launch::async, [&]() {
 								auto s = tl.Accept();
 								if (s) {
-									s->AcceptTls(5000);
+									AcceptTlsForTest(*s, 5000);
 								}
 								return s;
 							});

@@ -1,12 +1,16 @@
 #include "test_certificates.hpp"
 #include "test_cluster.hpp"
+#include "test_transport_helpers.hpp"
 
 #include "duckdb/main/client_context.hpp"
 #include "duckskein/cluster/cluster_manager.hpp"
+#include "duckskein/common/callback_gate.hpp"
+#include "duckskein/common/math_util.hpp"
 #include "duckskein/common/metrics.hpp"
+#include "duckskein/common/path_util.hpp"
 #include "duckskein/common/settings.hpp"
+#include "duckskein/common/wake_util.hpp"
 #include "duckskein/exchange/exchange.hpp"
-#include "duckskein/network/connection_pool.hpp"
 #include "duckskein/network/endpoint.hpp"
 #include "duckskein/network/link.hpp"
 #include "duckskein/network/peer_multiplexer.hpp"
@@ -44,277 +48,83 @@ string PayloadText(const AllocatedData &payload) {
 	return string(const_char_ptr_cast(payload.get()), payload.GetSize());
 }
 
-// Loopback TCP listener that accepts connections on a background thread and keeps server sockets alive until stopped.
-class HoldingAcceptServer {
-public:
-	explicit HoldingAcceptServer(const TransportSettings &settings_p = TransportSettings())
-	    : settings(settings_p), listener(Endpoint::Parse("127.0.0.1:0"), settings),
-	      endpoint(listener.BoundEndpoint().ToString()) {
-		worker = std::thread([this]() { AcceptLoop(); });
-	}
-
-	~HoldingAcceptServer() {
-		Stop();
-	}
-
-	const string &EndpointString() const {
-		return endpoint;
-	}
-
-	void CloseAllAccepted() {
-		vector<unique_ptr<TcpStream>> to_close;
-		{
-			std::lock_guard<std::mutex> guard(lock);
-			to_close.swap(accepted);
-		}
-		for (auto &stream : to_close) {
-			stream->Close();
-		}
-	}
-
-	void WaitForAcceptedCount(idx_t count) {
-		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-		while (std::chrono::steady_clock::now() < deadline) {
-			{
-				std::lock_guard<std::mutex> guard(lock);
-				if (accepted.size() >= count) {
-					return;
-				}
-			}
-			std::this_thread::yield();
-		}
-		FAIL("timed out waiting for HoldingAcceptServer accept count");
-	}
-
-	void SendStrayFrameToLast() {
-		std::lock_guard<std::mutex> guard(lock);
-		REQUIRE_FALSE(accepted.empty());
-		const string payload = "stray";
-		accepted.back()->WriteFrame(99, const_data_ptr_cast(payload.data()), payload.size(), POOL_TEST_TIMEOUT_MS);
-	}
-
-	void Stop() {
-		listener.Stop();
-		if (worker.joinable()) {
-			worker.join();
-		}
-		listener.Close();
-		CloseAllAccepted();
-	}
-
-private:
-	void AcceptLoop() {
-		while (true) {
-			auto stream = listener.Accept();
-			if (!stream) {
-				break;
-			}
-			try {
-				stream->AcceptTls(POOL_TEST_TIMEOUT_MS);
-			} catch (...) {
-				continue;
-			}
-			std::lock_guard<std::mutex> guard(lock);
-			accepted.push_back(std::move(stream));
-		}
-	}
-
-	TransportSettings settings;
-	TcpListener listener;
-	string endpoint;
-	std::mutex lock;
-	vector<unique_ptr<TcpStream>> accepted;
-	std::thread worker;
-};
-
 } // namespace
 
-TEST_CASE("ConnectionPool reuses healthy idle streams, isolates keys, enforces bounds, and drops stale sockets",
-          "[network][pool]") {
-	SECTION("MRU reuse, key isolation, metrics, and null release") {
-		HoldingAcceptServer server;
-		DuckDB db;
-		db.LoadStaticExtension<DuckskeinExtension>();
-		const auto metrics = MetricsRegistry::Get(*db.instance);
-		ConnectionPool pool;
-		TransportSettings settings;
+TEST_CASE("Common utility headers enforce CallbackGate, path classification, saturating math, and waiter wakeups",
+          "[common][network]") {
+	SECTION("CallbackGate blocks new entries once closed and waits for in-flight guards") {
+		auto gate = make_shared_ptr<CallbackGate>();
+		std::promise<void> entered;
+		std::promise<void> release;
+		auto entered_fut = entered.get_future();
+		auto release_fut = release.get_future();
 
-		pool.Release(server.EndpointString(), settings, nullptr);
-		REQUIRE(pool.IdleCount() == 0);
+		std::thread worker([&]() {
+			CallbackGate::Guard guard(gate);
+			REQUIRE(guard.active);
+			entered.set_value();
+			release_fut.wait();
+		});
+		entered_fut.wait();
 
-		auto first = pool.Acquire(server.EndpointString(), settings, POOL_TEST_TIMEOUT_MS, metrics.get());
-		REQUIRE(first.stream != nullptr);
-		REQUIRE_FALSE(first.reused);
-		auto *first_ptr = first.stream.get();
-
-		auto second = pool.Acquire(server.EndpointString(), settings, POOL_TEST_TIMEOUT_MS, metrics.get());
-		REQUIRE(second.stream != nullptr);
-		REQUIRE_FALSE(second.reused);
-		auto *second_ptr = second.stream.get();
-
-		pool.Release(server.EndpointString(), settings, std::move(first.stream));
-		pool.Release(server.EndpointString(), settings, std::move(second.stream));
-		REQUIRE(pool.IdleCount() == 2);
-
-		// MRU checkout returns the most recently released stream first.
-		auto third = pool.Acquire(server.EndpointString(), settings, POOL_TEST_TIMEOUT_MS, metrics.get());
-		REQUIRE(third.reused);
-		REQUIRE(third.stream.get() == second_ptr);
-
-		// Different TransportSettings key does not reuse the plaintext key's idle stream.
-		TransportSettings other_settings;
-		other_settings.insecure_plaintext = true;
-		auto fourth = pool.Acquire(server.EndpointString(), other_settings, POOL_TEST_TIMEOUT_MS, metrics.get());
-		REQUIRE_FALSE(fourth.reused);
-		REQUIRE(fourth.stream.get() != first_ptr);
-		REQUIRE(pool.IdleCount() == 1);
-
-		auto fifth = pool.Acquire(server.EndpointString(), settings, POOL_TEST_TIMEOUT_MS, metrics.get());
-		REQUIRE(fifth.reused);
-		REQUIRE(fifth.stream.get() == first_ptr);
-
-		Connection conn(db);
-		REQUIRE(ReadMetric(conn, "transport_connections_opened") == 3);
-		REQUIRE(ReadMetric(conn, "transport_connections_reused") == 2);
-	}
-
-	SECTION("Closed, peer-closed, and tainted idle streams are discarded on Release and Acquire") {
-		HoldingAcceptServer server;
-		ConnectionPool pool;
-		TransportSettings settings;
-
-		// Closed stream is rejected on Release().
-		auto a = pool.Acquire(server.EndpointString(), settings, POOL_TEST_TIMEOUT_MS);
-		a.stream->Close();
-		pool.Release(server.EndpointString(), settings, std::move(a.stream));
-		REQUIRE(pool.IdleCount() == 0);
-
-		// Peer-closed socket released while healthy is discarded on Acquire() checkout, forcing a fresh dial.
-		auto b = pool.Acquire(server.EndpointString(), settings, POOL_TEST_TIMEOUT_MS);
-		server.WaitForAcceptedCount(2);
-		auto *b_raw = b.stream.get();
-		pool.Release(server.EndpointString(), settings, std::move(b.stream));
-		REQUIRE(pool.IdleCount() == 1);
-		server.CloseAllAccepted();
-		// Wait deterministically until kernel delivers FIN so b_raw->IsIdleHealthy() is guaranteed false.
+		std::atomic<bool> closed_done {false};
+		std::thread closer([&]() {
+			gate->CloseAndWait();
+			closed_done.store(true, std::memory_order_release);
+		});
+		// Wait until CloseAndWait() marks the gate closed so a late guard sees active == false.
 		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-		while (b_raw->IsIdleHealthy() && std::chrono::steady_clock::now() < deadline) {
+		while (std::chrono::steady_clock::now() < deadline) {
+			CallbackGate::Guard late(gate);
+			if (!late.active) {
+				break;
+			}
 			std::this_thread::yield();
 		}
-		auto b_fresh = pool.Acquire(server.EndpointString(), settings, POOL_TEST_TIMEOUT_MS);
-		REQUIRE_FALSE(b_fresh.reused);
-		REQUIRE(pool.IdleCount() == 0);
+		REQUIRE_FALSE(closed_done.load(std::memory_order_acquire));
+		release.set_value();
+		worker.join();
+		closer.join();
+		REQUIRE(closed_done.load(std::memory_order_acquire));
 
-		// Unexpected unread bytes arriving while idle in the pool also fail checkout and force a fresh dial.
-		server.WaitForAcceptedCount(1);
-		auto *stray_raw = b_fresh.stream.get();
-		pool.Release(server.EndpointString(), settings, std::move(b_fresh.stream));
-		REQUIRE(pool.IdleCount() == 1);
-		server.SendStrayFrameToLast();
-		while (stray_raw->IsIdleHealthy() && std::chrono::steady_clock::now() < deadline) {
-			std::this_thread::yield();
-		}
-		auto after_stray = pool.Acquire(server.EndpointString(), settings, POOL_TEST_TIMEOUT_MS);
-		REQUIRE_FALSE(after_stray.reused);
-		REQUIRE(pool.IdleCount() == 0);
-
-		// Already-tainted stream is also rejected directly by Release().
-		TcpListener stray_listener(Endpoint::Parse("127.0.0.1:0"), settings);
-		auto accepted = std::async(std::launch::async, [&]() { return stray_listener.Accept(); });
-		auto client = TcpStream::Connect(stray_listener.BoundEndpoint(), settings, POOL_TEST_TIMEOUT_MS);
-		auto peer = accepted.get();
-		const string junk = "unexpected";
-		peer->WriteFrame(7, const_data_ptr_cast(junk.data()), junk.size(), POOL_TEST_TIMEOUT_MS);
-		while (client->IsIdleHealthy() && std::chrono::steady_clock::now() < deadline) {
-			std::this_thread::yield();
-		}
-		REQUIRE_FALSE(client->IsIdleHealthy());
-		pool.Release(stray_listener.BoundEndpoint().ToString(), settings, std::move(client));
-		REQUIRE(pool.IdleCount() == 0);
+		CallbackGate::Guard after_close(gate);
+		REQUIRE_FALSE(after_close.active);
 	}
 
-	SECTION("TTL expiry, per-key and total capacity bounds, Invalidate, and CloseAll") {
-		HoldingAcceptServer server_a;
-		HoldingAcceptServer server_b;
-		TransportSettings settings;
-
-		// Zero TTL expires entries immediately on next checkout.
-		ConnectionPool ttl_pool(std::chrono::milliseconds(0));
-		auto s0 = ttl_pool.Acquire(server_a.EndpointString(), settings, POOL_TEST_TIMEOUT_MS);
-		ttl_pool.Release(server_a.EndpointString(), settings, std::move(s0.stream));
-		auto s1 = ttl_pool.Acquire(server_a.EndpointString(), settings, POOL_TEST_TIMEOUT_MS);
-		REQUIRE_FALSE(s1.reused);
-
-		// Per-key cap (MAX_IDLE_PER_KEY = 8).
-		ConnectionPool bounded_pool;
-		vector<unique_ptr<TcpStream>> held;
-		for (idx_t i = 0; i < ConnectionPool::MAX_IDLE_PER_KEY + 2; i++) {
-			held.push_back(bounded_pool.Acquire(server_a.EndpointString(), settings, POOL_TEST_TIMEOUT_MS).stream);
-		}
-		for (auto &stream : held) {
-			bounded_pool.Release(server_a.EndpointString(), settings, std::move(stream));
-		}
-		REQUIRE(bounded_pool.IdleCount() == ConnectionPool::MAX_IDLE_PER_KEY);
-
-		// Invalidate removes only target endpoint.
-		auto b_stream = bounded_pool.Acquire(server_b.EndpointString(), settings, POOL_TEST_TIMEOUT_MS);
-		bounded_pool.Release(server_b.EndpointString(), settings, std::move(b_stream.stream));
-		REQUIRE(bounded_pool.IdleCount() == ConnectionPool::MAX_IDLE_PER_KEY + 1);
-		bounded_pool.Invalidate(server_a.EndpointString());
-		REQUIRE(bounded_pool.IdleCount() == 1);
-
-		// CloseAll drops remaining idle sockets and rejects future Release().
-		bounded_pool.CloseAll();
-		REQUIRE(bounded_pool.IdleCount() == 0);
-		auto post_close = bounded_pool.Acquire(server_b.EndpointString(), settings, POOL_TEST_TIMEOUT_MS);
-		bounded_pool.Release(server_b.EndpointString(), settings, std::move(post_close.stream));
-		REQUIRE(bounded_pool.IdleCount() == 0);
-
-		// Total capacity cap (MAX_TOTAL_IDLE = 64) across 9 distinct listeners.
-		vector<unique_ptr<HoldingAcceptServer>> servers;
-		for (idx_t i = 0; i < 9; i++) {
-			servers.push_back(make_uniq<HoldingAcceptServer>());
-		}
-		ConnectionPool cap_pool;
-		for (auto &srv : servers) {
-			vector<unique_ptr<TcpStream>> batch;
-			for (idx_t j = 0; j < ConnectionPool::MAX_IDLE_PER_KEY; j++) {
-				batch.push_back(cap_pool.Acquire(srv->EndpointString(), settings, POOL_TEST_TIMEOUT_MS).stream);
-			}
-			for (auto &stream : batch) {
-				cap_pool.Release(srv->EndpointString(), settings, std::move(stream));
-			}
-		}
-		REQUIRE(cap_pool.IdleCount() == ConnectionPool::MAX_TOTAL_IDLE);
+	SECTION("IsLocalPath and IsRemotePath classify local paths and remote URIs consistently") {
+		REQUIRE(IsLocalPath("/tmp/data.parquet"));
+		REQUIRE(IsLocalPath("relative/file.parquet"));
+		REQUIRE_FALSE(IsRemotePath("/tmp/data.parquet"));
+		REQUIRE(IsRemotePath("s3://bucket/prefix/data.parquet"));
+		REQUIRE_FALSE(IsLocalPath("s3://bucket/prefix/data.parquet"));
 	}
 
-	SECTION("Concurrent Acquire and Release remain race-free") {
-		HoldingAcceptServer server;
-		ConnectionPool pool;
-		TransportSettings settings;
-		vector<std::thread> threads;
-		std::atomic<idx_t> iterations {0};
-		std::atomic<idx_t> null_streams {0};
-		for (idx_t t = 0; t < 4; t++) {
-			threads.emplace_back([&]() {
-				for (idx_t i = 0; i < 10; i++) {
-					auto acq = pool.Acquire(server.EndpointString(), settings, POOL_TEST_TIMEOUT_MS);
-					if (!acq.stream) {
-						null_streams.fetch_add(1, std::memory_order_relaxed);
-						continue;
-					}
-					pool.Release(server.EndpointString(), settings, std::move(acq.stream));
-					iterations.fetch_add(1, std::memory_order_relaxed);
-				}
-			});
-		}
-		for (auto &t : threads) {
-			t.join();
-		}
-		REQUIRE(null_streams.load() == 0);
-		REQUIRE(iterations.load() == 40);
-		REQUIRE(pool.IdleCount() >= 1);
-		REQUIRE(pool.IdleCount() <= ConnectionPool::MAX_IDLE_PER_KEY);
+	SECTION("SaturatingAdd, SaturatingAddCapped, and SaturatingMul clamp on overflow") {
+		const idx_t max_val = NumericLimits<idx_t>::Maximum();
+		bool overflowed = false;
+		REQUIRE(SaturatingAdd(10, 20, &overflowed) == 30);
+		REQUIRE_FALSE(overflowed);
+		REQUIRE(SaturatingAdd(max_val - 5, 10, &overflowed) == max_val);
+		REQUIRE(overflowed);
+		REQUIRE(SaturatingAdd(max_val, 1) == max_val);
+
+		REQUIRE(SaturatingAddCapped(10, 20, 100) == 30);
+		REQUIRE(SaturatingAddCapped(90, 20, 100) == 100);
+		REQUIRE(SaturatingAddCapped(10, 200, 100) == 100);
+
+		REQUIRE(SaturatingMul(0, max_val) == 0);
+		REQUIRE(SaturatingMul(max_val, 0) == 0);
+		REQUIRE(SaturatingMul(7, 6) == 42);
+		REQUIRE(SaturatingMul(max_val, 2) == max_val);
+	}
+
+	SECTION("WakeWaiters and WakeWaitersNoThrow wake registered InterruptState signals") {
+		auto s1 = make_shared_ptr<InterruptDoneSignalState>();
+		auto s2 = make_shared_ptr<InterruptDoneSignalState>();
+		WakeWaiters({InterruptState(s1)});
+		s1->Await();
+		WakeWaitersNoThrow({InterruptState(s2)});
+		s2->Await();
 	}
 }
 
@@ -327,7 +137,7 @@ TEST_CASE("Link::EndSession cleanly detaches keep-alive streams and rejects unex
 	TcpListener listener(Endpoint::Parse("127.0.0.1:0"), settings);
 	auto accepted = std::async(std::launch::async, [&]() {
 		auto s = listener.Accept();
-		s->AcceptTls(POOL_TEST_TIMEOUT_MS);
+		AcceptTlsForTest(*s, POOL_TEST_TIMEOUT_MS);
 		return s;
 	});
 	auto client = TcpStream::Connect(listener.BoundEndpoint(), settings, POOL_TEST_TIMEOUT_MS);
@@ -372,8 +182,6 @@ TEST_CASE("Link::EndSession cleanly detaches keep-alive streams and rejects unex
 			REQUIRE(client_seen == "pong_" + std::to_string(round));
 			REQUIRE(client_reusable != nullptr);
 			REQUIRE(server_reusable != nullptr);
-			REQUIRE(client_reusable->IsIdleHealthy());
-			REQUIRE(server_reusable->IsIdleHealthy());
 			client = std::move(client_reusable);
 			server = std::move(server_reusable);
 		}
@@ -405,19 +213,7 @@ TEST_CASE("Link::EndSession cleanly detaches keep-alive streams and rejects unex
 		REQUIRE(server_type == MessageType::HELLO);
 	}
 
-	SECTION("TcpStream::WaitReadable(0) polls once and Link::ResetIfUnused honors concurrent sends and Close") {
-		REQUIRE_FALSE(client->WaitReadable(0));
-		const string ping = "probe";
-		server->WriteFrame(static_cast<uint16_t>(MessageType::HELLO), const_data_ptr_cast(ping.data()), ping.size(),
-		                   POOL_TEST_TIMEOUT_MS);
-		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-		while (!client->WaitReadable(0) && std::chrono::steady_clock::now() < deadline) {
-			std::this_thread::yield();
-		}
-		REQUIRE(client->WaitReadable(0));
-		Frame drained;
-		REQUIRE(client->ReadFrame(Allocator::DefaultAllocator(), drained, POOL_TEST_TIMEOUT_MS));
-
+	SECTION("Link::ResetIfUnused honors concurrent sends and Close") {
 		// ResetIfUnused succeeds on an unused Link after peer EOF, and refuses once any Send() or Close() occurred.
 		Link link(Allocator::DefaultAllocator());
 		server->Close();

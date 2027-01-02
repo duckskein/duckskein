@@ -1,5 +1,7 @@
 #include "duckskein/exchange/materialized_exchange.hpp"
 
+#include "duckskein/common/wake_util.hpp"
+
 namespace duckdb {
 namespace duckskein {
 
@@ -10,9 +12,7 @@ void MaterializedExchange::WakeReaders(std::unique_lock<std::mutex> &guard) {
 	vector<InterruptState> waiting;
 	waiting.swap(blocked_readers);
 	guard.unlock();
-	for (auto &reader : waiting) {
-		reader.Callback();
-	}
+	WakeWaiters(waiting);
 }
 
 bool MaterializedExchange::Publish(unique_ptr<ColumnDataCollection> data) {

@@ -10,7 +10,7 @@ namespace duckskein {
 
 // Streaming replacement for a 2-stage partial grouped PhysicalHashAggregate on Workers.
 // Samples the first SAMPLE_ROWS rows per thread in a thread-local GroupedAggregateHashTable; when distinct group
-// cardinality remains above MAX_DISTINCT_RATIO (less than 30% reduction), flushes accumulated partial states once,
+// cardinality remains above MAX_DISTINCT_PERCENT (less than 20% reduction), flushes accumulated partial states once,
 // frees the hash table, and streams subsequent chunks as single-row exported states with zero hashing overhead.
 class AdaptivePartialAggregate : public PhysicalOperator {
 public:

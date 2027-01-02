@@ -22,6 +22,7 @@
 #include "duckdb/transaction/meta_transaction.hpp"
 #include "duckskein/common/error.hpp"
 #include "duckskein/common/metrics.hpp"
+#include "duckskein/common/path_util.hpp"
 #include "duckskein/exchange/chunk_codec.hpp"
 #include "duckskein/exchange/exchange_sink.hpp"
 #include "duckskein/exchange/join_key_tap.hpp"
@@ -161,10 +162,6 @@ void ThrowIfFailed(const RESULT &result) {
 	}
 }
 
-bool IsRemotePath(const string &path) {
-	return FileSystem::IsRemoteFile(path) || !Path::FromString(path).IsLocal();
-}
-
 template <class FN>
 void IgnoreExceptions(FN &&fn) noexcept {
 	try {
@@ -197,15 +194,6 @@ void TerminateUnregisteredStream(const shared_ptr<MuxConnection> &conn, uint64_t
 		}
 	}
 	IgnoreExceptions([&]() { conn->RequestClose(); });
-}
-
-unique_ptr<QuerySecretSession> MaybeCreateWorkerSpoolSession(DatabaseInstance &db, const TransportSettings &settings,
-                                                             const StartQueryMessage &message) {
-	if (message.spool_directory.empty() || !IsRemotePath(message.spool_directory) ||
-	    message.serialized_secrets.empty()) {
-		return nullptr;
-	}
-	return make_uniq<QuerySecretSession>(db, settings, message.serialized_secrets);
 }
 
 } // namespace
@@ -1902,7 +1890,7 @@ WorkerQuery::WorkerQuery(DatabaseInstance &db_p, const TransportSettings &settin
       metrics(services.metrics ? std::move(services.metrics) : MetricsRegistry::Get(db_p)),
       callback_gate(make_shared_ptr<CallbackGate>()),
       producer_token(shared_ptr<ProducerToken>(TaskScheduler::GetScheduler(db_p).CreateProducer().release())),
-      spool_session(MaybeCreateWorkerSpoolSession(db, settings, message)),
+      spool_session(MaybeCreateSpoolSession(db, settings, message.spool_directory, message.serialized_secrets)),
       exchanges(db, message.position, message.workers.size() + 1, message.exchanges, message.exchange_credit_bytes,
                 message.spool_directory,
                 spool_session ? optional_ptr<FileSystem>(spool_session->GetFileSystem()) : nullptr,

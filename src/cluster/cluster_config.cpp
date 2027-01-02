@@ -12,6 +12,7 @@
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckskein/common/error.hpp"
+#include "duckskein/common/path_util.hpp"
 #include "duckskein/common/settings.hpp"
 #include "duckskein/network/endpoint.hpp"
 #include "duckskein/network/peer_multiplexer.hpp"
@@ -146,7 +147,7 @@ void WriteAllBytes(FileHandle &handle, ClientContext &context, string &content) 
 void WriteFileContent(ClientContext &context, const string &path, string &content) {
 	auto &fs = FileSystem::GetFileSystem(context);
 	const auto flags = FileFlags::FILE_FLAGS_WRITE | FileFlags::FILE_FLAGS_FILE_CREATE_NEW;
-	if (FileSystem::IsRemoteFile(path) || !Path::FromString(path).IsLocal()) {
+	if (IsRemotePath(path)) {
 		auto handle = fs.OpenFile(path, flags);
 		WriteAllBytes(*handle, context, content);
 		handle->Close();

@@ -1,5 +1,6 @@
 #include "test_certificates.hpp"
 #include "test_cluster.hpp"
+#include "test_transport_helpers.hpp"
 
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/main/query_result_stream.hpp"

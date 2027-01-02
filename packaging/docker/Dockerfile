@@ -43,7 +43,7 @@ ENV DUCKSKEIN_EXTENSION_PATH=/usr/local/lib/duckskein/duckskein.duckdb_extension
 
 EXPOSE 7400
 
-HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=3 \
+HEALTHCHECK --interval=10s --timeout=5s --start-period=5s --retries=3 \
     CMD ["/usr/local/bin/duckskein-worker.sh", "--healthcheck"]
 
 USER duckskein

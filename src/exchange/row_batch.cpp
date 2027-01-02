@@ -8,6 +8,7 @@
 #include "duckdb/common/vector/list_vector.hpp"
 #include "duckdb/common/vector/shredded_vector.hpp"
 #include "duckdb/common/vector/struct_vector.hpp"
+#include "duckskein/common/math_util.hpp"
 
 #include <algorithm>
 
@@ -22,8 +23,7 @@ constexpr idx_t MAX_EMPTY_BYTES = 256ULL * 1024ULL;
 constexpr idx_t FAST_CHUNK_BYTES = 64ULL * 1024ULL;
 
 idx_t SaturatingAdd(idx_t a, idx_t b, idx_t cap = MAX_EMPTY_BYTES) {
-	const auto capped = MinValue(b, cap);
-	return a >= cap - capped ? cap : a + capped;
+	return SaturatingAddCapped(a, b, cap);
 }
 
 // Fixed-slot bytes allocated and serialized for a single row of `type` even when the outer entry is NULL

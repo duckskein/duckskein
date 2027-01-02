@@ -1,6 +1,7 @@
 #include "duckskein/exchange/exchange_output.hpp"
 
 #include "duckskein/common/metrics.hpp"
+#include "duckskein/common/wake_util.hpp"
 #include "duckskein/exchange/chunk_codec.hpp"
 #include "duckskein/exchange/exchange_input.hpp"
 #include "duckskein/exchange/spool.hpp"
@@ -286,9 +287,7 @@ void ExchangeOutput::WakeProducers(std::unique_lock<std::mutex> &guard) {
 	vector<InterruptState> waiting;
 	waiting.swap(blocked_producers);
 	guard.unlock();
-	for (auto &producer : waiting) {
-		producer.Callback();
-	}
+	WakeWaiters(waiting);
 }
 
 void ExchangeOutput::AddCredit(idx_t consumer, idx_t bytes) {
@@ -319,9 +318,7 @@ void ExchangeOutput::WakeBlockedProducers() {
 		std::lock_guard<std::mutex> guard(lock);
 		waiting.swap(blocked_producers);
 	}
-	for (auto &producer : waiting) {
-		producer.Callback();
-	}
+	WakeWaiters(waiting);
 }
 
 } // namespace duckskein

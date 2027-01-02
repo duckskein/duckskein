@@ -5,6 +5,7 @@
 #include "duckdb/common/unordered_map.hpp"
 #include "duckdb/common/unordered_set.hpp"
 #include "duckdb/execution/operator/persistent/copy_output_lifecycle.hpp"
+#include "duckskein/common/callback_gate.hpp"
 #include "duckskein/exchange/query_exchanges.hpp"
 #include "duckskein/exchange/range_partition.hpp"
 #include "duckskein/execution/query_messages.hpp"
@@ -252,13 +253,6 @@ private:
 		string directory;
 		string file_tag;
 		string new_directory;
-	};
-
-	struct CallbackGate {
-		std::mutex lock;
-		std::condition_variable cv;
-		bool closed = false;
-		idx_t in_flight = 0;
 	};
 
 	bool discard_files = false;

@@ -1043,7 +1043,7 @@ TEST_CASE("WindowPatch and WindowHalo helpers validate specs, handle overflows, 
 		REQUIRE_THROWS_AS(DecodeWindowExpression(*conn.context, param_bytes, {LogicalType::BIGINT}),
 		                  SerializationException);
 
-		// ComputeRangeHaloRequests returns empty when !has_range_halo; ExtractRangeHaloSlice handles empty & all-NULL.
+		// ComputeRangeHaloRequests returns empty when !has_range_halo; ExtractRangeHaloSlices handles empty & all-NULL.
 		WindowHaloSpec no_range;
 		no_range.enabled = true;
 		no_range.input_types = {LogicalType::BIGINT};
@@ -1054,12 +1054,44 @@ TEST_CASE("WindowPatch and WindowHalo helpers validate specs, handle overflows, 
 		range_spec.input_types = {LogicalType::BIGINT};
 		range_spec.has_range_halo = true;
 		range_spec.range_order_expr = expr_bytes;
-		REQUIRE(ExtractRangeHaloSlice(*conn.context, *empty_coll, range_spec, {}, allocator).empty());
+		REQUIRE(ExtractRangeHaloSlices(*conn.context, *empty_coll, range_spec, {WindowHaloRangeSliceRequest {}},
+		                               allocator)[0]
+		            .empty());
 		auto null_coll = make_uniq<ColumnDataCollection>(allocator, vector<LogicalType> {LogicalType::BIGINT});
 		null_coll->Append(*Run(conn, "SELECT NULL::BIGINT")->Fetch());
-		REQUIRE(ExtractRangeHaloSlice(*conn.context, *null_coll, range_spec, {}, allocator).empty());
+		REQUIRE(ExtractRangeHaloSlices(*conn.context, *null_coll, range_spec, {WindowHaloRangeSliceRequest {}},
+		                               allocator)[0]
+		            .empty());
 
 		// Multi-hop row-count, global_first, and global_last halos skipping an empty middle Worker [rows, empty, rows].
+		const auto decode_collection = [&](const vector<string> &chunks, const vector<LogicalType> &types_p) {
+			auto coll = make_uniq<ColumnDataCollection>(bm, types_p);
+			ColumnDataAppendState append_state;
+			coll->InitializeAppend(append_state);
+			for (const auto &raw : chunks) {
+				DataChunk decoded;
+				ChunkCodec::DecodeRows(const_data_ptr_cast(raw.data()), raw.size(), types_p, decoded, allocator);
+				if (decoded.size() > 0) {
+					coll->Append(append_state, decoded);
+				}
+			}
+			return coll;
+		};
+		const auto compute_all_deliveries = [&](const WindowHaloSpec &spec_p, const vector<WindowHaloInfoData> &infos) {
+			vector<idx_t> row_counts(infos.size());
+			vector<unique_ptr<ColumnDataCollection>> heads;
+			vector<unique_ptr<ColumnDataCollection>> tails;
+			for (idx_t p = 0; p < infos.size(); p++) {
+				row_counts[p] = infos[p].row_count;
+				heads.push_back(decode_collection(infos[p].head_chunks, spec_p.input_types));
+				tails.push_back(decode_collection(infos[p].tail_chunks, spec_p.input_types));
+			}
+			vector<WindowHaloDelivery> deliveries(infos.size());
+			for (idx_t t = 0; t < infos.size(); t++) {
+				deliveries[t] = ComputeRowHaloDelivery(spec_p, t, row_counts, heads, tails, allocator);
+			}
+			return deliveries;
+		};
 		const auto decode_bigint_chunks = [&](const vector<string> &chunks) {
 			vector<int64_t> values;
 			for (const auto &raw : chunks) {
@@ -1086,7 +1118,7 @@ TEST_CASE("WindowPatch and WindowHalo helpers validate specs, handle overflows, 
 		const auto i0 = ExtractWindowHaloInfo(*conn.context, *row_coll_0, prec_foll, allocator);
 		const auto i1 = ExtractWindowHaloInfo(*conn.context, *empty_coll, prec_foll, allocator);
 		const auto i2 = ExtractWindowHaloInfo(*conn.context, *row_coll_2, prec_foll, allocator);
-		const auto d_pf = ComputeRowHaloDeliveries(prec_foll, {i0, i1, i2}, allocator);
+		const auto d_pf = compute_all_deliveries(prec_foll, {i0, i1, i2});
 		REQUIRE(decode_bigint_chunks(d_pf[0].leading_chunks).empty());
 		REQUIRE(decode_bigint_chunks(d_pf[0].trailing_chunks) == vector<int64_t> {10, 11});
 		REQUIRE(decode_bigint_chunks(d_pf[1].leading_chunks).empty());
@@ -1103,10 +1135,10 @@ TEST_CASE("WindowPatch and WindowHalo helpers validate specs, handle overflows, 
 		const auto g1 = ExtractWindowHaloInfo(*conn.context, *row_coll_0, glob, allocator);
 		const auto g2 = ExtractWindowHaloInfo(*conn.context, *empty_coll, glob, allocator);
 		const auto g3 = ExtractWindowHaloInfo(*conn.context, *row_coll_2, glob, allocator);
-		const auto d_glob = ComputeRowHaloDeliveries(glob, {g0, g1, g2, g3}, allocator);
+		const auto d_glob = compute_all_deliveries(glob, {g0, g1, g2, g3});
 		REQUIRE(decode_bigint_chunks(d_glob[3].leading_chunks) == vector<int64_t> {0, 1});
 		REQUIRE(decode_bigint_chunks(d_glob[1].trailing_chunks) == vector<int64_t> {11, 12});
-		const auto d_glob2 = ComputeRowHaloDeliveries(glob, {g1, g2, g3, g0}, allocator);
+		const auto d_glob2 = compute_all_deliveries(glob, {g1, g2, g3, g0});
 		REQUIRE(decode_bigint_chunks(d_glob2[0].trailing_chunks) == vector<int64_t> {11, 12});
 
 		// global_first_needs_trailing delivers ordered trailing rows across an empty intermediate Worker.
@@ -1118,14 +1150,16 @@ TEST_CASE("WindowPatch and WindowHalo helpers validate specs, handle overflows, 
 		const auto n0 = ExtractWindowHaloInfo(*conn.context, *row_coll_0, nth_spec, allocator);
 		const auto n1 = ExtractWindowHaloInfo(*conn.context, *empty_coll, nth_spec, allocator);
 		const auto n2 = ExtractWindowHaloInfo(*conn.context, *row_coll_2, nth_spec, allocator);
-		const auto d_nth = ComputeRowHaloDeliveries(nth_spec, {n0, n1, n2}, allocator);
+		const auto d_nth = compute_all_deliveries(nth_spec, {n0, n1, n2});
 		REQUIRE(decode_bigint_chunks(d_nth[0].leading_chunks).empty());
 		REQUIRE(decode_bigint_chunks(d_nth[0].trailing_chunks) == vector<int64_t> {10, 11});
 		REQUIRE(decode_bigint_chunks(d_nth[2].leading_chunks) == vector<int64_t> {0, 1, 2});
 		REQUIRE(decode_bigint_chunks(d_nth[2].trailing_chunks).empty());
 
 		// AssembleWindowHaloCollection sets `is_local` and strictly monotonic `row_seq`.
-		auto assembled = AssembleWindowHaloCollection(*row_coll_2, d_pf[2], valid_halo_types, bm);
+		auto leading_2 = decode_collection(d_pf[2].leading_chunks, {LogicalType::BIGINT});
+		auto trailing_2 = decode_collection(d_pf[2].trailing_chunks, {LogicalType::BIGINT});
+		auto assembled = AssembleWindowHaloCollection(*row_coll_2, *leading_2, *trailing_2, valid_halo_types, bm);
 		const auto assembled_rows = CollectRows(*assembled, allocator);
 		REQUIRE(assembled_rows.size() == 5);
 		const vector<int64_t> expected_vals = {1, 2, 10, 11, 12};

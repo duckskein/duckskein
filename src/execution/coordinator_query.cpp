@@ -32,13 +32,15 @@
 #include "duckdb/transaction/meta_transaction.hpp"
 #include "duckskein/cluster/cluster_manager.hpp"
 #include "duckskein/common/error.hpp"
+#include "duckskein/common/math_util.hpp"
 #include "duckskein/common/metrics.hpp"
+#include "duckskein/common/path_util.hpp"
 #include "duckskein/common/settings.hpp"
+#include "duckskein/common/wake_util.hpp"
 #include "duckskein/exchange/chunk_codec.hpp"
 #include "duckskein/exchange/spool.hpp"
 #include "duckskein/execution/coordinator_stage.hpp"
 #include "duckskein/execution/distributed_copy.hpp"
-#include "duckskein/execution/worker_connection.hpp"
 #include "duckskein/network/peer_multiplexer.hpp"
 #include "duckskein/planning/plan_changes.hpp"
 #include "duckskein/planning/plan_operators.hpp"
@@ -150,19 +152,6 @@ void SendBatchedAllocatedHaloDelivery(Link &link, uint32_t stage, map<idx_t, vec
 	flush(/*has_more=*/false);
 }
 
-bool IsRemotePath(const string &path) {
-	return FileSystem::IsRemoteFile(path) || !Path::FromString(path).IsLocal();
-}
-
-unique_ptr<QuerySecretSession> MaybeCreateSpoolSession(DatabaseInstance &db, const TransportSettings &settings,
-                                                       const string &spool_directory,
-                                                       const vector<string> &serialized_secrets) {
-	if (spool_directory.empty() || !IsRemotePath(spool_directory) || serialized_secrets.empty()) {
-		return nullptr;
-	}
-	return make_uniq<QuerySecretSession>(db, settings, serialized_secrets);
-}
-
 // Runs a FileSystem operation against `target_path`. When `target_path` is remote and the caller's transaction has
 // already ended (such as inside TransactionCommit / TransactionRollback callbacks after ClearTransaction()), opens an
 // internal transaction with forwarded secrets installed so KeyValueSecretReader never calls ActiveTransaction() on an
@@ -190,7 +179,7 @@ string CreateSpoolDirectory(ClientContext &context, FileSystem &fs, const Distri
 		ThrowDuckSkeinError(DuckSkeinErrorClass::INVALID_ARGUMENT, "MISSING_SPOOL_URI",
 		                    "spooled exchanges require duckskein_exchange_spool_uri to be set");
 	}
-	if (!FileSystem::IsRemoteFile(uri) && Path::FromString(uri).IsLocal()) {
+	if (IsLocalPath(uri)) {
 		LocalFileSystem local_fs;
 		uri = local_fs.MakePathAbsolute(uri, ClientData::Get(context).file_opener);
 	}
@@ -204,16 +193,6 @@ idx_t GetExchangeCredit(ClientContext &context) {
 	constexpr idx_t PART_OF_MEMORY = 16;
 	return MinValue(QuerySettings::Read(context).exchange_credit_bytes,
 	                BufferManager::GetBufferManager(context).GetMaxMemory() / PART_OF_MEMORY);
-}
-
-idx_t SaturatingAdd(idx_t a, idx_t b, bool *overflowed = nullptr) {
-	if (b > std::numeric_limits<idx_t>::max() - a) {
-		if (overflowed) {
-			*overflowed = true;
-		}
-		return std::numeric_limits<idx_t>::max();
-	}
-	return a + b;
 }
 
 // Overflow-free check for `count * 100 >= total * percent` when `0 < percent <= 100`.
@@ -800,12 +779,6 @@ void CollectLeafExternalProducers(const Pipeline &pipeline, vector<weak_ptr<Pipe
 		if (producer && seen.insert(producer.get()).second) {
 			out.push_back(std::move(producer));
 		}
-	}
-}
-
-void WakeWaiters(vector<InterruptState> &waiters) {
-	for (auto &waiter : waiters) {
-		waiter.Callback();
 	}
 }
 
@@ -1530,11 +1503,7 @@ void CoordinatorQuery::Stop() {
 		exchanges.GetLink(worker).Close();
 	}
 	// Fence out all reactor callbacks before Stop() returns so ~CoordinatorQuery() can never race with IoReactor.
-	{
-		std::unique_lock<std::mutex> gate_guard(callback_gate->lock);
-		callback_gate->closed = true;
-		callback_gate->cv.wait(gate_guard, [this]() { return callback_gate->in_flight == 0; });
-	}
+	callback_gate->CloseAndWait();
 	{
 		std::lock_guard<std::mutex> guard(lock);
 		std::fill(link_exited.begin(), link_exited.end(), true);
@@ -1634,33 +1603,11 @@ void CoordinatorQuery::OpenWorkerMuxStream(idx_t worker, idx_t attempt,
 	auto gate = callback_gate;
 	auto received_any = make_shared_ptr<std::atomic<bool>>(false);
 
-	struct GateGuard {
-		shared_ptr<CallbackGate> gate;
-		bool active = false;
-		explicit GateGuard(shared_ptr<CallbackGate> gate_p) : gate(std::move(gate_p)) {
-			std::lock_guard<std::mutex> g(gate->lock);
-			if (!gate->closed) {
-				gate->in_flight++;
-				active = true;
-			}
-		}
-		~GateGuard() {
-			if (!active) {
-				return;
-			}
-			std::lock_guard<std::mutex> g(gate->lock);
-			gate->in_flight--;
-			if (gate->in_flight == 0 && gate->closed) {
-				gate->cv.notify_all();
-			}
-		}
-	};
-
 	try {
 		auto stream = mux->OpenStream(
 		    endpoint, settings, BufferAllocator::Get(db), Link::DEFAULT_TIMEOUT_MS,
 		    [this, gate, worker, received_any](MessageType type, AllocatedData payload) {
-			    GateGuard guard(gate);
+			    CallbackGate::Guard guard(gate);
 			    if (!guard.active) {
 				    return;
 			    }
@@ -1674,7 +1621,7 @@ void CoordinatorQuery::OpenWorkerMuxStream(idx_t worker, idx_t attempt,
 		    },
 		    [this, gate, worker, attempt, start_message, retry_lost_error, endpoint,
 		     received_any](const MuxStreamCloseInfo &info) {
-			    GateGuard guard(gate);
+			    CallbackGate::Guard guard(gate);
 			    if (!guard.active) {
 				    return;
 			    }

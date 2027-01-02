@@ -25,6 +25,11 @@ include third_party/extension-ci-tools/makefiles/duckdb_extension.Makefile
 test_artifact:
 	python3 ${PROJ_DIR}test/artifact/test_artifact.py
 
+# Verifies official signed upstream DuckDB extensions install, load, and run distributed on a 4-Worker release cluster.
+.PHONY: test_official_extensions
+test_official_extensions:
+	python3 ${PROJ_DIR}test/artifact/test_official_extensions.py
+
 # Runs the SQL tests of DuckDB with the loadable binary: first with distributed execution off, then on a cluster.
 .PHONY: test_native
 test_native:

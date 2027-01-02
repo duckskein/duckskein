@@ -1,4 +1,5 @@
 #include "test_certificates.hpp"
+#include "test_transport_helpers.hpp"
 
 #include "duckdb/common/checksum.hpp"
 #include "duckskein/execution/worker_connection.hpp"
@@ -52,7 +53,7 @@ struct TestConnection {
 	    : listener(Endpoint::Parse(address), server_settings) {
 		auto accepted = std::async(std::launch::async, [&]() {
 			auto stream = listener.Accept();
-			server_error = ErrorOf([&]() { stream->AcceptTls(TIMEOUT_MS); });
+			server_error = ErrorOf([&]() { AcceptTlsForTest(*stream, TIMEOUT_MS); });
 			return stream;
 		});
 		client_error = ErrorOf([&]() {
@@ -232,20 +233,20 @@ TEST_CASE("Nodes only talk to nodes that their authority has certified", "[netwo
 		RawClient client(listener.BoundEndpoint());
 		client.Send(string(100, 'x'));
 		const auto server = listener.Accept();
-		RequireError([&]() { server->AcceptTls(TIMEOUT_MS); }, "SSL routines");
+		RequireError([&]() { AcceptTlsForTest(*server, TIMEOUT_MS); }, "SSL routines");
 	}
 	SECTION("the client closes before the TLS handshake finishes") {
 		TcpListener listener(Endpoint::Parse("127.0.0.1:0"), certificates.Node());
 		RawClient client(listener.BoundEndpoint());
 		client.Finish();
 		const auto server = listener.Accept();
-		RequireError([&]() { server->AcceptTls(TIMEOUT_MS); }, "the connection was closed");
+		RequireError([&]() { AcceptTlsForTest(*server, TIMEOUT_MS); }, "the connection was closed");
 	}
 	SECTION("the client says nothing") {
 		TcpListener listener(Endpoint::Parse("127.0.0.1:0"), certificates.Node());
 		RawClient client(listener.BoundEndpoint());
 		const auto server = listener.Accept();
-		RequireError([&]() { server->AcceptTls(50); }, "the TLS handshake did not finish within 50 ms");
+		RequireError([&]() { AcceptTlsForTest(*server, 50); }, "the TLS handshake did not finish within 50 ms");
 	}
 	SECTION("the client always sends a little") {
 		TcpListener listener(Endpoint::Parse("127.0.0.1:0"), certificates.Node());
@@ -259,7 +260,7 @@ TEST_CASE("Nodes only talk to nodes that their authority has certified", "[netwo
 				client.Send("x");
 			}
 		});
-		RequireError([&]() { server->AcceptTls(100); }, "the TLS handshake did not finish within 100 ms");
+		RequireError([&]() { AcceptTlsForTest(*server, 100); }, "the TLS handshake did not finish within 100 ms");
 		finished = true;
 		sender.get();
 	}

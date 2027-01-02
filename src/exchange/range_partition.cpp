@@ -428,18 +428,5 @@ bool RangeRouter::Step(const InterruptState &interrupt_state, const std::functio
 	return true;
 }
 
-void RouteRangeCollection(const ColumnDataCollection &collection, const vector<RangeOrderKey> &keys,
-                          const vector<string> &splitters, bool preserve_peers, ExchangeOutput &output,
-                          Allocator &allocator, const std::function<bool()> &is_cancelled) {
-	RangeRouter router(collection, keys, splitters, preserve_peers, output, allocator);
-	auto signal = make_shared_ptr<InterruptDoneSignalState>();
-	while (!router.Step(InterruptState(signal), is_cancelled)) {
-		if (is_cancelled && is_cancelled()) {
-			throw InterruptException();
-		}
-		signal->Await();
-	}
-}
-
 } // namespace duckskein
 } // namespace duckdb
