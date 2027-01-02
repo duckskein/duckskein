@@ -817,8 +817,8 @@ private:
 			std::lock_guard<std::mutex> guard(query.lock);
 			// Coordination waits (RANGE_SPLITTERS, WINDOW_*) wake on failed and throw InterruptException;
 			// treat those and DatabaseInstance shutdown as expected aborts rather than a stage failure.
-			expected_stop = query.stopping || query.db.weak_from_this().expired() ||
-			                (query.failed && error.Type() == ExceptionType::INTERRUPT);
+			expected_stop =
+			    query.stopping || query.weak_db.expired() || (query.failed && error.Type() == ExceptionType::INTERRUPT);
 		}
 		if (stage_started && !expected_stop) {
 			metrics->RecordWorkerStageFailed();
@@ -827,7 +827,7 @@ private:
 	}
 
 	void DoPrepare() {
-		if (query.IsStopping() || query.db.weak_from_this().expired()) {
+		if (query.IsStopping() || query.weak_db.expired()) {
 			throw InterruptException();
 		}
 		connection = make_uniq<Connection>(Connection::CreateInternal(query.db));
@@ -1895,7 +1895,8 @@ private:
 
 WorkerQuery::WorkerQuery(DatabaseInstance &db_p, const TransportSettings &settings_p, StartQueryMessage message_p,
                          WorkerRuntimeServices services)
-    : db(db_p), pinned_db_guard(std::move(services.pinned_db), std::move(services.db_reaper)), settings(settings_p),
+    : db(db_p), weak_db(db_p.shared_from_this()),
+      pinned_db_guard(std::move(services.pinned_db), std::move(services.db_reaper)), settings(settings_p),
       message(std::move(message_p)), reactor(services.reactor ? services.reactor : IoReactor::Get(db_p)),
       task_pump(services.task_pump ? services.task_pump : WorkerTaskPump::Get(db_p)),
       mux(services.mux ? services.mux : PeerMultiplexer::Get(db_p)),

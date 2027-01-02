@@ -16,7 +16,7 @@ namespace duckdb {
 namespace duckskein {
 
 WorkerServer::State::State(DatabaseInstance &db_p)
-    : db(db_p), weak_db(db_p.weak_from_this()), db_reaper(make_shared_ptr<WorkerDbReaper>()) {
+    : db(db_p), weak_db(db_p.shared_from_this()), db_reaper(make_shared_ptr<WorkerDbReaper>()) {
 }
 
 WorkerServer::WorkerServer(DatabaseInstance &db_p, const Endpoint &endpoint, idx_t max_waiting_connections_p,
@@ -446,7 +446,7 @@ shared_ptr<WorkerQuery> WorkerServer::FindQuery(const State &server_state, const
 }
 
 string WorkerServer::FindProblem(const State &server_state, DatabaseInstance &open_db) {
-	if (server_state.draining > 0 || server_state.stopping || open_db.weak_from_this().expired() ||
+	if (server_state.draining > 0 || server_state.stopping || server_state.weak_db.expired() ||
 	    server_state.reactor.expired() || server_state.task_pump.expired() || server_state.peer_mux.expired()) {
 		return "it is stopping";
 	}

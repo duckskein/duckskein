@@ -2494,7 +2494,7 @@ TEST_CASE("PeerMultiplexer, MuxConnection, Link, IoReactor, and TcpStream protoc
 			for (const idx_t t : {idx_t(1), idx_t(2)}) {
 				auto mid_wdb = make_uniq<DuckDB>(nullptr);
 				mid_wdb->LoadStaticExtension<DuckskeinExtension>();
-				weak_ptr<DatabaseInstance> weak_inst = mid_wdb->instance->weak_from_this();
+				weak_ptr<DatabaseInstance> weak_inst = mid_wdb->instance;
 				string mid_ep_str;
 				{
 					Connection mid_con(*mid_wdb);
@@ -2590,7 +2590,7 @@ TEST_CASE("PeerMultiplexer, MuxConnection, Link, IoReactor, and TcpStream protoc
 				auto sp_wdb = make_uniq<DuckDB>(nullptr);
 				sp_wdb->LoadStaticExtension<DuckskeinExtension>();
 				register_s3_type(*sp_wdb);
-				weak_ptr<DatabaseInstance> weak_inst = sp_wdb->instance->weak_from_this();
+				weak_ptr<DatabaseInstance> weak_inst = sp_wdb->instance;
 				string sp_ep_str;
 				{
 					Connection sp_con(*sp_wdb);

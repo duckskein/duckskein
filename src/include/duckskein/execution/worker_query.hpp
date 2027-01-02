@@ -292,6 +292,9 @@ private:
 	};
 
 	DatabaseInstance &db;
+	// Captured at construction (while db is live) so shutdown checks work across libstdc++/libc++ without
+	// relying on duckdb::enable_shared_from_this::weak_from_this(), which is libc++-only in DuckDB v2.0.1.
+	const weak_ptr<DatabaseInstance> weak_db;
 	// Declared strictly BEFORE producer_token, spool_session, exchanges, and contexts so reverse member destruction
 	// ALWAYS destroys every ClientContext and spool_session while DatabaseInstance is still pinned, then hands the pin
 	// to WorkerDbReaper off-scheduler regardless of which thread drops the final shared_ptr<WorkerQuery>.
