@@ -7158,10 +7158,10 @@ TEST_CASE("OrderedExchangeSink, StageWakeHandle, OrderedExchangeInput, and Worke
 						};
 
 						TransportSettings plain;
-						// Use 16 KiB socket buffers: still far smaller than the 2-4 MiB bursts below (so backpressure
-						// triggers deterministically), while avoiding Linux loopback SWS / 40 ms delayed-ACK stalls.
-						int small_snd = 16384;
-						int small_rcv = 16384;
+						// Use 128 KiB socket buffers (>= 2x Linux loopback 64 KiB MSS, so draining avoids 40 ms
+						// delayed-ACK / SWS stalls while still far smaller than the 2-4 MiB bursts below).
+						int small_snd = 131072;
+						int small_rcv = 131072;
 
 						// 1. Paused server triggers WANT_WRITE; Retire() mid-write closes connection once drained.
 						{
