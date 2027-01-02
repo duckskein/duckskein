@@ -2759,3 +2759,188 @@ TEST_CASE("Worker and Coordinator reject malformed AQE/DPP control messages and 
 		}
 	}
 }
+
+TEST_CASE("A5: EmptyShortCircuitRule cancels transitive exclusive ancestors and CloseAll unblocks exchanges "
+          "(DSK-OPT-026)",
+          "[aqe]") {
+	SECTION("ExchangeInput::CloseAll unblocks both Unordered and Ordered inputs cleanly") {
+		auto make_producers = [](std::atomic<idx_t> &closed_count) {
+			vector<ExchangeInput::Producer> producers(2);
+			for (auto &p : producers) {
+				p.grant_credit = [](idx_t) {
+				};
+				p.close = [&closed_count]() {
+					closed_count.fetch_add(1);
+				};
+			}
+			return producers;
+		};
+		// UnorderedExchangeInput: CloseAll invokes close on every producer and transitions Pop to FINISHED.
+		{
+			std::atomic<idx_t> closed_count {0};
+			UnorderedExchangeInput input(make_producers(closed_count), /*window_bytes=*/1024);
+			input.CloseAll();
+			REQUIRE(closed_count.load() == 2);
+			ExchangeReader reader;
+			ExchangeRows rows;
+			auto signal = make_shared_ptr<InterruptDoneSignalState>();
+			InterruptState interrupt(signal);
+			REQUIRE(input.Pop(reader, rows, interrupt) == ExchangePopResult::FINISHED);
+		}
+		// OrderedExchangeInput: Close(invalid ExchangeReader) is a no-op, whereas CloseAll() closes every producer
+		// and signals blocked readers!
+		{
+			std::atomic<idx_t> closed_count {0};
+			OrderedExchangeInput input(make_producers(closed_count), /*window_bytes=*/1024, /*threads=*/2);
+			ExchangeReader reader;
+			input.Close(reader);
+			REQUIRE(closed_count.load() == 0);
+			ExchangeRows rows;
+			auto signal = make_shared_ptr<InterruptDoneSignalState>();
+			InterruptState interrupt(signal);
+			REQUIRE(input.Pop(reader, rows, interrupt) == ExchangePopResult::BLOCKED);
+			input.CloseAll();
+			signal->Await();
+			REQUIRE(closed_count.load() == 2);
+			ExchangeReader reader2;
+			REQUIRE(input.Pop(reader2, rows, interrupt) == ExchangePopResult::FINISHED);
+		}
+	}
+
+	SECTION("PlanAQE emits transitive exclusive ancestor rules and guards RF-producing ancestors") {
+		DuckDB db(nullptr);
+		Connection con(db);
+		auto make_three_stage_plan = [&](bool ancestor_has_rf, bool ancestor_shared) {
+			DistributedPlan p;
+			p.workers = {"w0", "w1"};
+			// Stage 0 -> Stage 1 -> root JOIN Stage 2 (empty trigger).
+			// If ancestor_shared, Stage 3 also reads Stage 0.
+			const uint32_t stage_count = ancestor_shared ? 4 : 3;
+			for (uint32_t s = 0; s < stage_count; s++) {
+				Stage st;
+				st.id = s;
+				st.participants = {0, 1};
+				if (s == 1 || s == 3) {
+					st.input_exchanges.push_back(0);
+				}
+				p.stages.push_back(std::move(st));
+				Exchange ex;
+				ex.id = s;
+				ex.kind = ExchangeKind::REPARTITION;
+				ex.hash_columns = {0};
+				ex.types = {LogicalType::BIGINT};
+				ex.producers = {0, 1};
+				ex.consumers = {0, 1};
+				p.exchanges.push_back(std::move(ex));
+			}
+			if (ancestor_has_rf) {
+				RuntimeFilter rf;
+				rf.id = 0;
+				rf.stage = 0;
+				RuntimeFilter::Target t;
+				t.stage = 2;
+				rf.targets.push_back(t);
+				p.filters.push_back(std::move(rf));
+			}
+			auto plan_holder = make_uniq<PhysicalPlan>(Allocator::Get(*db.instance));
+			auto &s1 = CreateExchangeSource(*plan_holder, p.exchanges[1], 100);
+			auto &s2 = CreateExchangeSource(*plan_holder, p.exchanges[2], 100);
+			auto &dummy = plan_holder->Make<PhysicalDummyScan>(vector<LogicalType> {LogicalType::BIGINT}, idx_t(1));
+			auto &join = plan_holder
+			                 ->Make<PhysicalHashJoin>(vector<LogicalType> {LogicalType::BIGINT, LogicalType::BIGINT},
+			                                          JoinType::INNER, idx_t(100))
+			                 .Cast<PhysicalHashJoin>();
+			join.conditions.emplace_back(make_uniq<BoundReferenceExpression>(LogicalType::BIGINT, 0),
+			                             make_uniq<BoundReferenceExpression>(LogicalType::BIGINT, 0),
+			                             ExpressionType::COMPARE_EQUAL);
+			join.children.push_back(s1);
+			join.children.push_back(s2);
+			vector<reference<PhysicalOperator>> roots;
+			for (uint32_t s = 0; s < stage_count; s++) {
+				roots.push_back(dummy);
+			}
+			PlanAQE(p, roots, join);
+			return p.short_circuit_rules;
+		};
+
+		// Clean exclusive chain S0 -> S1 -> root JOIN S2: cancels BOTH S1 and transitive ancestor S0 (plus S2 from S1).
+		const auto clean_rules = make_three_stage_plan(/*ancestor_has_rf=*/false, /*ancestor_shared=*/false);
+		bool cancels_s1 = false;
+		bool cancels_s0 = false;
+		for (const auto &r : clean_rules) {
+			if (r.trigger_stage == 2 && r.target_stage == 1) {
+				cancels_s1 = true;
+			}
+			if (r.trigger_stage == 2 && r.target_stage == 0) {
+				cancels_s0 = true;
+			}
+		}
+		REQUIRE(cancels_s1);
+		REQUIRE(cancels_s0);
+
+		// Ancestor S0 produces a RuntimeFilter -> must NOT cancel S1 or S0 on trigger S2.
+		const auto rf_rules = make_three_stage_plan(/*ancestor_has_rf=*/true, /*ancestor_shared=*/false);
+		for (const auto &r : rf_rules) {
+			REQUIRE_FALSE((r.trigger_stage == 2 && (r.target_stage == 1 || r.target_stage == 0)));
+		}
+
+		// Ancestor S0 is shared with non-cancelled consumer S3 -> cancels S1 ONLY, NOT S0!
+		const auto shared_rules = make_three_stage_plan(/*ancestor_has_rf=*/false, /*ancestor_shared=*/true);
+		bool shared_cancels_s1 = false;
+		bool shared_cancels_s0 = false;
+		for (const auto &r : shared_rules) {
+			if (r.trigger_stage == 2 && r.target_stage == 1) {
+				shared_cancels_s1 = true;
+			}
+			if (r.trigger_stage == 2 && r.target_stage == 0) {
+				shared_cancels_s0 = true;
+			}
+		}
+		REQUIRE(shared_cancels_s1);
+		REQUIRE_FALSE(shared_cancels_s0);
+	}
+
+	SECTION("Multi-stage pipeline > credit_bytes short-circuits cleanly under EXPLAIN ANALYZE without 10s hang") {
+		TestCluster cluster(3);
+		TestDirectory dir;
+		auto &con = cluster.Coordinator();
+
+		for (int p = 0; p < 3; p++) {
+			Run(con, "COPY (SELECT (i % 40000)::BIGINT AS k, (i % 20000)::BIGINT AS j, repeat('z', 100) AS pad "
+			         "      FROM range(" +
+			             to_string(p * 40000) + ", " + to_string((p + 1) * 40000) + ") t(i)) TO '" +
+			             dir.Path("ms_big_" + to_string(p) + ".parquet") + "' (FORMAT PARQUET)");
+			Run(con, "COPY (SELECT (i % 20000)::BIGINT AS j, 's_' || i AS tag "
+			         "      FROM range(" +
+			             to_string(p * 50) + ", " + to_string((p + 1) * 50) + ") t(i)) TO '" +
+			             dir.Path("ms_empty_" + to_string(p) + ".parquet") + "' (FORMAT PARQUET)");
+		}
+		const string big_glob = dir.Path("ms_big_*.parquet");
+		const string empty_glob = dir.Path("ms_empty_*.parquet");
+
+		// Minimum exchange credit (1 MiB << 12 MiB upstream stage S0) guarantees S0 blocks on credit if not
+		// transitively cancelled and its consumer's input_exchanges are not closed!
+		Run(con, "SET duckskein_exchange_credit_bytes = 1048576");
+		const string sql = "SELECT count(*) FROM ("
+		                   "  SELECT k, max(j) AS j, max(md5(pad || k::VARCHAR)) AS h "
+		                   "  FROM read_parquet('" +
+		                   big_glob +
+		                   "') "
+		                   "  GROUP BY k"
+		                   ") agg JOIN ("
+		                   "  SELECT j FROM read_parquet('" +
+		                   empty_glob +
+		                   "') WHERE md5(tag) = 'impossible_digest'"
+		                   ") e ON agg.j = e.j";
+		cluster.Compare(sql);
+
+		const auto t0 = std::chrono::steady_clock::now();
+		const auto analyzed = Run(con, "EXPLAIN ANALYZE " + sql);
+		const auto elapsed_ms =
+		    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+		REQUIRE(!analyzed->HasError());
+		// Must finish far faster than the 10,000 ms REPORT_TIMEOUT_MS hang window!
+		REQUIRE(elapsed_ms < 5000);
+		Run(con, "RESET duckskein_exchange_credit_bytes");
+	}
+}

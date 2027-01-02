@@ -109,9 +109,58 @@ struct StatementPlacement {
 	string cluster_name;
 	vector<string> workers;
 	bool only_explain = false;
+	shared_ptr<ParquetWidthCache> width_cache;
 };
 
 enum class FallbackCategory : uint8_t { NO_WORKERS, SINGLE_WORKER, UNSUPPORTED };
+
+// Statement-scoped cache of Parquet footer column widths shared between logical join-order search and physical DP
+// analysis so remote footers are never fetched twice within the same statement. Automatically cleared on
+// StatementEnd / QueryEnd so no entries leak across queries and no DatabaseInstance references are retained.
+class StatementWidthCacheState : public ClientContextState {
+public:
+	static constexpr const char *STATE_KEY = "duckskein_statement_width_cache";
+
+	shared_ptr<ParquetWidthCache> GetOrCreate() {
+		std::lock_guard<std::mutex> guard(lock);
+		if (!cache) {
+			cache = make_shared_ptr<ParquetWidthCache>();
+		}
+		return cache;
+	}
+
+	shared_ptr<ParquetWidthCache> Take() {
+		std::lock_guard<std::mutex> guard(lock);
+		return std::move(cache);
+	}
+
+	void StatementEnd(ClientContext &) override {
+		Clear();
+	}
+
+	void QueryEnd() override {
+		Clear();
+	}
+
+private:
+	void Clear() {
+		std::lock_guard<std::mutex> guard(lock);
+		cache.reset();
+	}
+
+	std::mutex lock;
+	shared_ptr<ParquetWidthCache> cache;
+};
+
+shared_ptr<ParquetWidthCache> GetOrCreateStatementWidthCache(ClientContext &context) {
+	return context.registered_state->GetOrCreate<StatementWidthCacheState>(StatementWidthCacheState::STATE_KEY)
+	    ->GetOrCreate();
+}
+
+shared_ptr<ParquetWidthCache> TakeStatementWidthCache(ClientContext &context) {
+	const auto state = context.registered_state->Get<StatementWidthCacheState>(StatementWidthCacheState::STATE_KEY);
+	return state ? state->Take() : nullptr;
+}
 
 // Stores the most recent statement placement decision on a ClientContext.
 class LastPlacementState : public ClientContextState {
@@ -164,8 +213,8 @@ bool IsSpoolEligibleExchange(const Exchange &exchange, idx_t coordinator) {
 	return !has_coordinator(exchange.consumers) && !has_coordinator(exchange.producers);
 }
 
-idx_t EstimateExchangeBytes(const Exchange &exchange, const PhysicalOperator &stage_root) {
-	double bytes = EstimateBytes(stage_root);
+idx_t EstimateExchangeBytes(const Exchange &exchange, double stage_bytes) {
+	double bytes = stage_bytes;
 	if (exchange.kind == ExchangeKind::BROADCAST ||
 	    (exchange.kind == ExchangeKind::MATERIALIZED && exchange.replicated)) {
 		bytes *= static_cast<double>(exchange.consumers.size());
@@ -258,7 +307,7 @@ public:
 		plan->cluster_name = placement.cluster_name;
 		plan->workers = placement.workers;
 
-		Fragmenter fragmenter(context, planner.PlanRef(), *plan);
+		Fragmenter fragmenter(context, planner.PlanRef(), *plan, placement.width_cache.get());
 		optional_ptr<PhysicalOperator> root;
 		auto refusal = TryCut(fragmenter, native, root);
 		FallbackCategory fallback_category = FallbackCategory::UNSUPPORTED;
@@ -283,7 +332,7 @@ public:
 		for (idx_t i = 0; i < plan->exchanges.size(); i++) {
 			auto &exchange = plan->exchanges[i];
 			const idx_t estimated_bytes =
-			    i < stage_roots.size() ? EstimateExchangeBytes(exchange, stage_roots[i].get()) : 0;
+			    i < stage_roots.size() ? EstimateExchangeBytes(exchange, fragmenter.EstimateStageBytes(i)) : 0;
 			bool auto_selected = false;
 			exchange.spooled = ShouldSpoolExchange(exchange, estimated_bytes, placement.settings.exchange_mode,
 			                                       placement.settings.exchange_spool_uri, coordinator, auto_selected);
@@ -344,7 +393,7 @@ private:
 			// can still run the statement.
 			const ErrorData error(ex);
 			if (error.Type() == ExceptionType::INTERRUPT || error.Type() == ExceptionType::INTERNAL ||
-			    error.Type() == ExceptionType::FATAL) {
+			    error.Type() == ExceptionType::FATAL || error.Type() == ExceptionType::OUT_OF_MEMORY) {
 				throw;
 			}
 			return error.RawMessage();
@@ -427,7 +476,8 @@ unique_ptr<JoinOrderSearch> SearchJoinOrder(OptimizerExtensionInput &input, cons
 		return nullptr;
 	}
 	return MakeJoinOrderSearch(input.context, plan,
-	                           DistributedCostModel::FromContext(input.context, placement.workers.size()));
+	                           DistributedCostModel::FromContext(input.context, placement.workers.size()),
+	                           GetOrCreateStatementWidthCache(input.context));
 }
 
 void PlaceStatement(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
@@ -438,6 +488,7 @@ void PlaceStatement(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> 
 	reference<unique_ptr<LogicalOperator>> statement(plan);
 	reference<unique_ptr<LogicalOperator>> cursor(plan);
 	StatementPlacement placement;
+	placement.width_cache = TakeStatementWidthCache(context);
 	while (true) {
 		if (cursor.get()->type == LogicalOperatorType::LOGICAL_EXPLAIN && !cursor.get()->children.empty()) {
 			placement.only_explain = placement.only_explain ||
@@ -505,12 +556,8 @@ bool ShouldSpoolExchange(const Exchange &exchange, idx_t estimated_bytes, Exchan
 	if (spool_uri.empty()) {
 		return false;
 	}
-	const idx_t producers = exchange.producers.size();
-	const idx_t consumers = exchange.consumers.size();
-	const bool high_fanout = producers >= DistributedCostModel::AUTO_SPOOL_MIN_FANOUT ||
-	                         consumers >= DistributedCostModel::AUTO_SPOOL_MIN_FANOUT ||
-	                         producers * consumers >= DistributedCostModel::AUTO_SPOOL_MIN_FANOUT;
-	if (estimated_bytes >= DistributedCostModel::AUTO_SPOOL_MIN_BYTES || high_fanout) {
+	if (DistributedCostModel::ShouldAutoSpool(static_cast<double>(estimated_bytes), exchange.producers.size(),
+	                                          exchange.consumers.size())) {
 		auto_selected = true;
 		return true;
 	}

@@ -13,6 +13,7 @@
 #include "duckdb/planner/expression/bound_window_expression.hpp"
 #include "duckskein/exchange/exchange_source.hpp"
 #include "duckskein/exchange/join_key_filter.hpp"
+#include "duckskein/planning/cost_model.hpp"
 #include "duckskein/planning/plan_operators.hpp"
 
 #include <algorithm>
@@ -342,7 +343,8 @@ private:
 				memo.emplace(stage, reduces);
 				return reduces;
 			}
-			return scan.table_filters && scan.table_filters->HasFilters();
+			return scan.table_filters &&
+			       (scan.table_filters->HasFilters() || scan.table_filters->HasMultiColumnFilters());
 		}
 		case PhysicalOperatorType::EMPTY_RESULT:
 		case PhysicalOperatorType::FILTER:
@@ -374,9 +376,16 @@ private:
 	}
 
 	bool IsWorthwhile(const RuntimeFilter &filter, const PhysicalOperator &probe) const {
+		// Above JoinKeyFilter's Bloom capacity, the Bloom filter is dropped at runtime and only min/max remains.
+		if (filter.estimated_keys > DistributedCostModel::MAX_RUNTIME_FILTER_BLOOM_KEYS) {
+			return false;
+		}
 		// An unfiltered build side with many keys is likely to have all keys of the probe side.
-		constexpr idx_t MIN_RATIO = 10;
-		return filter.estimated_keys * (build_is_filtered ? 1 : MIN_RATIO) < probe.estimated_cardinality;
+		// Compare without idx_t multiplication overflow on large estimated_keys.
+		const idx_t ratio = build_is_filtered ? 1 : DistributedCostModel::UNFILTERED_RF_MIN_RATIO;
+		const idx_t quotient = probe.estimated_cardinality / ratio;
+		const idx_t remainder = probe.estimated_cardinality % ratio;
+		return filter.estimated_keys < quotient || (filter.estimated_keys == quotient && remainder > 0);
 	}
 
 	// Follows a column of `op` through the exchanges to the stages that its values come from. Within the stage of `op`,

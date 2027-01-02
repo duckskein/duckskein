@@ -789,6 +789,16 @@ double MaxBroadcastBytes(ClientContext &context) {
 	return MinValue(HARD_LIMIT_BYTES, max_memory / MEMORY_FRACTION);
 }
 
+double MaxQueryBroadcastBytes(ClientContext &context) {
+	constexpr double QUERY_MEMORY_FRACTION = 4.0;
+	const auto max_memory = static_cast<double>(BufferManager::GetBufferManager(context).GetMaxMemory());
+	return MinValue(max_memory / QUERY_MEMORY_FRACTION, 2.0 * MaxBroadcastBytes(context));
+}
+
+idx_t LowCardinalityKeyThreshold(idx_t worker_count) {
+	return MaxValue<idx_t>(4, worker_count / 2);
+}
+
 double EstimateBytes(const PhysicalOperator &op) {
 	double row_bytes = 0;
 	for (const auto &type : op.types) {
@@ -860,6 +870,137 @@ JoinColumn GetJoinColumn(const PhysicalHashJoin &join, idx_t output_column) {
 		}
 	}
 	return result;
+}
+
+bool ContainsColumn(const vector<idx_t> &columns, idx_t column) {
+	return std::find(columns.begin(), columns.end(), column) != columns.end();
+}
+
+bool IsColumnSubset(const vector<idx_t> &subset, const vector<idx_t> &superset) {
+	return !subset.empty() &&
+	       std::all_of(subset.begin(), subset.end(), [&](idx_t col) { return ContainsColumn(superset, col); });
+}
+
+bool AreAllBoolean(const vector<LogicalType> &types, const vector<idx_t> &columns) {
+	return !columns.empty() && std::all_of(columns.begin(), columns.end(), [&](idx_t col) {
+		return col < types.size() && types[col].id() == LogicalTypeId::BOOLEAN;
+	});
+}
+
+vector<idx_t> GetBoundRefColumns(const vector<unique_ptr<Expression>> &expressions) {
+	vector<idx_t> columns;
+	columns.reserve(expressions.size());
+	for (const auto &expression : expressions) {
+		if (expression->GetExpressionClass() != ExpressionClass::BOUND_REF) {
+			return {};
+		}
+		columns.push_back(expression->Cast<BoundReferenceExpression>().Index());
+	}
+	return columns;
+}
+
+vector<idx_t> MapColumns(const vector<idx_t> &columns, const vector<idx_t> &from, const vector<idx_t> &to) {
+	vector<idx_t> result;
+	result.reserve(columns.size());
+	for (const auto column : columns) {
+		const auto entry = std::find(from.begin(), from.end(), column);
+		if (entry == from.end()) {
+			return {};
+		}
+		result.push_back(to[NumericCast<idx_t>(entry - from.begin())]);
+	}
+	return result;
+}
+
+vector<unique_ptr<Expression>> CopyExpressions(const vector<unique_ptr<Expression>> &expressions) {
+	vector<unique_ptr<Expression>> result;
+	result.reserve(expressions.size());
+	for (const auto &expression : expressions) {
+		result.push_back(expression->Copy());
+	}
+	return result;
+}
+
+idx_t EstimateRowsBeforeFilters(ClientContext &context, const PhysicalTableScan &scan) {
+	const auto statistics =
+	    scan.function.cardinality ? scan.function.cardinality(context, scan.bind_data.get()) : nullptr;
+	return statistics && statistics->has_estimated_cardinality ? statistics->estimated_cardinality
+	                                                           : scan.estimated_cardinality;
+}
+
+JoinType GetPhysicalJoinType(const PhysicalOperator &op) {
+	return op.type == PhysicalOperatorType::CROSS_PRODUCT ? JoinType::INNER
+	                                                      : static_cast<const PhysicalJoin &>(op).join_type;
+}
+
+vector<idx_t> MapPreferredToJoinSide(const PhysicalHashJoin &join, JoinSide side, const vector<idx_t> &preferred) {
+	vector<idx_t> mapped;
+	for (const auto out_col : preferred) {
+		if (out_col >= join.types.size()) {
+			continue;
+		}
+		const auto src = GetJoinColumn(join, out_col);
+		if (src.side == side && src.column.IsValid() && !ContainsColumn(mapped, src.column.GetIndex())) {
+			mapped.push_back(src.column.GetIndex());
+		}
+	}
+	return mapped;
+}
+
+vector<idx_t> GetJoinedHashColumns(const PhysicalOperator &op, JoinSide side, const vector<idx_t> &columns) {
+	if (columns.empty()) {
+		return {};
+	}
+	const auto other_side = side == JoinSide::LEFT ? JoinSide::RIGHT : JoinSide::LEFT;
+	if (op.type != PhysicalOperatorType::HASH_JOIN || !CanReplicate(GetPhysicalJoinType(op), other_side)) {
+		return {};
+	}
+	vector<idx_t> from;
+	vector<idx_t> to;
+	for (idx_t i = 0; i < op.types.size(); i++) {
+		const auto source = GetJoinColumn(op.Cast<PhysicalHashJoin>(), i);
+		if (source.side == side && source.column.IsValid()) {
+			from.push_back(source.column.GetIndex());
+			to.push_back(i);
+		}
+	}
+	return MapColumns(columns, from, to);
+}
+
+vector<idx_t> MapProjectionPreferred(const PhysicalProjection &proj, const vector<idx_t> &preferred) {
+	vector<idx_t> out;
+	for (const auto out_col : preferred) {
+		if (out_col < proj.select_list.size() &&
+		    proj.select_list[out_col]->GetExpressionClass() == ExpressionClass::BOUND_REF) {
+			const auto src = proj.select_list[out_col]->Cast<BoundReferenceExpression>().Index();
+			if (!ContainsColumn(out, src)) {
+				out.push_back(src);
+			}
+		}
+	}
+	return out;
+}
+
+vector<idx_t> MapProjectionHashForward(const PhysicalProjection &proj, const vector<idx_t> &child_hash) {
+	if (child_hash.empty()) {
+		return {};
+	}
+	vector<idx_t> from;
+	vector<idx_t> to;
+	for (idx_t i = 0; i < proj.select_list.size(); i++) {
+		if (proj.select_list[i]->GetExpressionClass() == ExpressionClass::BOUND_REF) {
+			from.push_back(proj.select_list[i]->Cast<BoundReferenceExpression>().Index());
+			to.push_back(i);
+		}
+	}
+	return MapColumns(child_hash, from, to);
+}
+
+bool IsCustomMultiFileScan(const PhysicalTableScan &scan) {
+	const auto *multi_file_bind = dynamic_cast<const MultiFileBindData *>(scan.bind_data.get());
+	const auto *multi_file_reader = multi_file_bind ? multi_file_bind->multi_file_reader.get() : nullptr;
+	return !TryGetExchangeSource(scan) && multi_file_reader && typeid(*multi_file_reader) != typeid(MultiFileReader) &&
+	       !TableFunctionMultiFileWrapper::CanSerializeBindData(scan.bind_data.get());
 }
 
 } // namespace duckskein

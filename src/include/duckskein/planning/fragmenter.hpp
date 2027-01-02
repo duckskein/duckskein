@@ -11,6 +11,7 @@
 #include "duckskein/planning/plan_operators.hpp"
 #include "duckskein/planning/scan_files.hpp"
 #include "duckskein/planning/snapshot_scan.hpp"
+#include "duckskein/planning/zonemap_stats.hpp"
 
 namespace duckdb {
 struct BoundOrderByNode;
@@ -79,7 +80,8 @@ struct Fragment {
 class Fragmenter {
 public:
 	// Adds the stages to `plan`, which has the Workers already.
-	Fragmenter(ClientContext &context, PhysicalPlan &physical_plan, DistributedPlan &plan);
+	Fragmenter(ClientContext &context, PhysicalPlan &physical_plan, DistributedPlan &plan,
+	           ParquetWidthCache *width_cache = nullptr);
 
 	// Returns the operator that the Coordinator runs in place of `root`. The end of the Fragmenter takes the changes to
 	// the plan back unless they are kept.
@@ -91,6 +93,9 @@ public:
 	const vector<reference<PhysicalOperator>> &StageRoots() const {
 		return stage_roots;
 	}
+	// Parquet-aware estimated output bytes for `stage_id` (preserves footer-measured variable-length widths across
+	// cuts).
+	double EstimateStageBytes(idx_t stage_id) const;
 
 	void KeepChanges() {
 		changes.Keep();
@@ -212,11 +217,24 @@ private:
 	DistributedPlan &plan;
 	const idx_t worker_count;
 	const DistributedCostModel cost_model;
+	ParquetWidthCache *shared_width_cache = nullptr;
 	PhysicalDPPlan dp_plan;
 	PlanChanges changes;
 	string refusal;
+	// Parquet-aware row/operator size and verified low-cardinality key helpers (propagated across ExchangeSources).
+	double EstimateRowBytes(const PhysicalOperator &op) const;
+	double EstimateOpBytes(const PhysicalOperator &op) const;
+	vector<bool> GetLowCardinalityColumns(const PhysicalOperator &op) const;
+	bool AreAllLowCardinality(const PhysicalOperator &op, const vector<idx_t> &columns) const;
+	void RecordStageMetadata(const PhysicalOperator &root, const PhysicalOperator *source = nullptr);
+
 	// The root operators of the stages, and all exchange sources that read each stage's exchange
 	vector<reference<PhysicalOperator>> stage_roots;
+	vector<double> stage_row_bytes;
+	vector<vector<bool>> stage_low_card_cols;
+	unordered_map<const PhysicalOperator *, double> operator_row_bytes;
+	unordered_map<const PhysicalOperator *, vector<bool>> operator_low_card_cols;
+	double used_broadcast_bytes = 0.0;
 	vector<vector<reference<PhysicalTableScan>>> sources;
 	vector<reference<DistributedCopy>> distributed_copies;
 	// Scoped map of active Worker-materialized CTEs while placing PhysicalCTE::children[1].

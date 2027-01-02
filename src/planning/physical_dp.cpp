@@ -1,5 +1,6 @@
 #include "duckskein/planning/physical_dp.hpp"
 
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/multi_file/multi_file_states.hpp"
 #include "duckdb/common/multi_file/table_function_multi_file.hpp"
@@ -12,6 +13,7 @@
 #include "duckdb/execution/operator/aggregate/physical_window.hpp"
 #include "duckdb/execution/operator/join/physical_comparison_join.hpp"
 #include "duckdb/execution/operator/join/physical_hash_join.hpp"
+#include "duckdb/execution/operator/order/physical_order.hpp"
 #include "duckdb/execution/operator/persistent/physical_copy_to_file.hpp"
 #include "duckdb/execution/operator/projection/physical_projection.hpp"
 #include "duckdb/execution/operator/scan/physical_column_data_scan.hpp"
@@ -24,6 +26,7 @@
 #include "duckskein/planning/distributed_plan.hpp"
 #include "duckskein/planning/plan_operators.hpp"
 #include "duckskein/planning/two_stage_aggregate.hpp"
+#include "duckskein/planning/zonemap_stats.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -34,26 +37,21 @@ namespace duckskein {
 
 namespace {
 
-constexpr idx_t MAX_DP_REPLICATED_SCAN_ROWS = 1000;
 constexpr idx_t MAX_INTERESTING_KEYSETS_PER_OP = 12;
 constexpr double DP_IMPOSSIBLE = std::numeric_limits<double>::infinity();
 constexpr double NARROW_SUBSET_EPSILON = 1e-6;
 
-bool ContainsCol(const vector<idx_t> &cols, idx_t col) {
-	return std::find(cols.begin(), cols.end(), col) != cols.end();
-}
-
-bool AreAllBooleanTypes(const vector<LogicalType> &types, const vector<idx_t> &cols) {
-	return !cols.empty() && std::all_of(cols.begin(), cols.end(), [&](idx_t col) {
-		return col < types.size() && types[col].id() == LogicalTypeId::BOOLEAN;
-	});
+bool IsFatalException(const std::exception &ex) {
+	const auto type = ErrorData(ex).Type();
+	return type == ExceptionType::INTERRUPT || type == ExceptionType::INTERNAL || type == ExceptionType::FATAL ||
+	       type == ExceptionType::OUT_OF_MEMORY;
 }
 
 vector<idx_t> DeduplicateCols(const vector<idx_t> &cols, idx_t max_col) {
 	vector<idx_t> out;
 	out.reserve(cols.size());
 	for (const auto c : cols) {
-		if (c < max_col && !ContainsCol(out, c)) {
+		if (c < max_col && !ContainsColumn(out, c)) {
 			out.push_back(c);
 		}
 	}
@@ -63,65 +61,11 @@ vector<idx_t> DeduplicateCols(const vector<idx_t> &cols, idx_t max_col) {
 vector<idx_t> IntersectCols(const vector<idx_t> &a, const vector<idx_t> &b) {
 	vector<idx_t> out;
 	for (const auto c : a) {
-		if (ContainsCol(b, c) && !ContainsCol(out, c)) {
+		if (ContainsColumn(b, c) && !ContainsColumn(out, c)) {
 			out.push_back(c);
 		}
 	}
 	return out;
-}
-
-vector<idx_t> GetBoundRefColumns(const vector<unique_ptr<Expression>> &exprs) {
-	vector<idx_t> cols;
-	cols.reserve(exprs.size());
-	for (const auto &expr : exprs) {
-		if (expr->GetExpressionClass() != ExpressionClass::BOUND_REF) {
-			return {};
-		}
-		cols.push_back(expr->Cast<BoundReferenceExpression>().Index());
-	}
-	return cols;
-}
-
-vector<idx_t> MapColumnsDP(const vector<idx_t> &cols, const vector<idx_t> &from, const vector<idx_t> &to) {
-	vector<idx_t> out;
-	out.reserve(cols.size());
-	for (const auto c : cols) {
-		const auto it = std::find(from.begin(), from.end(), c);
-		if (it == from.end()) {
-			return {};
-		}
-		out.push_back(to[NumericCast<idx_t>(it - from.begin())]);
-	}
-	return out;
-}
-
-vector<idx_t> MapProjectionPreferred(const PhysicalProjection &proj, const vector<idx_t> &preferred) {
-	vector<idx_t> out;
-	for (const auto out_col : preferred) {
-		if (out_col < proj.select_list.size() &&
-		    proj.select_list[out_col]->GetExpressionClass() == ExpressionClass::BOUND_REF) {
-			const auto src = proj.select_list[out_col]->Cast<BoundReferenceExpression>().Index();
-			if (!ContainsCol(out, src)) {
-				out.push_back(src);
-			}
-		}
-	}
-	return out;
-}
-
-vector<idx_t> MapProjectionHashForward(const PhysicalProjection &proj, const vector<idx_t> &child_hash) {
-	if (child_hash.empty()) {
-		return {};
-	}
-	vector<idx_t> from;
-	vector<idx_t> to;
-	for (idx_t i = 0; i < proj.select_list.size(); i++) {
-		if (proj.select_list[i]->GetExpressionClass() == ExpressionClass::BOUND_REF) {
-			from.push_back(proj.select_list[i]->Cast<BoundReferenceExpression>().Index());
-			to.push_back(i);
-		}
-	}
-	return MapColumnsDP(child_hash, from, to);
 }
 
 struct DPJoinKeys {
@@ -130,17 +74,12 @@ struct DPJoinKeys {
 	bool has_any = false;
 };
 
-JoinType GetDPJoinType(const PhysicalOperator &op) {
-	return op.type == PhysicalOperatorType::CROSS_PRODUCT ? JoinType::INNER
-	                                                      : static_cast<const PhysicalJoin &>(op).join_type;
-}
-
 DPJoinKeys ExtractDPJoinKeys(const PhysicalOperator &op) {
 	DPJoinKeys result;
 	if (op.type != PhysicalOperatorType::HASH_JOIN && op.type != PhysicalOperatorType::ASOF_JOIN) {
 		return result;
 	}
-	if (GetDPJoinType(op) == JoinType::MARK) {
+	if (GetPhysicalJoinType(op) == JoinType::MARK) {
 		return result;
 	}
 	const auto &conditions = static_cast<const PhysicalComparisonJoin &>(op).conditions;
@@ -159,40 +98,6 @@ DPJoinKeys ExtractDPJoinKeys(const PhysicalOperator &op) {
 		}
 	}
 	return result;
-}
-
-vector<idx_t> MapPreferredToJoinSideDP(const PhysicalHashJoin &join, JoinSide side, const vector<idx_t> &preferred) {
-	vector<idx_t> mapped;
-	for (const auto out_col : preferred) {
-		if (out_col >= join.types.size()) {
-			continue;
-		}
-		const auto src = GetJoinColumn(join, out_col);
-		if (src.side == side && src.column.IsValid() && !ContainsCol(mapped, src.column.GetIndex())) {
-			mapped.push_back(src.column.GetIndex());
-		}
-	}
-	return mapped;
-}
-
-vector<idx_t> MapJoinHashForward(const PhysicalHashJoin &join, JoinSide side, const vector<idx_t> &side_hash) {
-	if (side_hash.empty()) {
-		return {};
-	}
-	const auto other_side = side == JoinSide::LEFT ? JoinSide::RIGHT : JoinSide::LEFT;
-	if (!CanReplicate(join.join_type, other_side)) {
-		return {};
-	}
-	vector<idx_t> from;
-	vector<idx_t> to;
-	for (idx_t i = 0; i < join.types.size(); i++) {
-		const auto src = GetJoinColumn(join, i);
-		if (src.side == side && src.column.IsValid()) {
-			from.push_back(src.column.GetIndex());
-			to.push_back(i);
-		}
-	}
-	return MapColumnsDP(side_hash, from, to);
 }
 
 vector<idx_t> ExtractAggregateGroupColumns(const PhysicalOperator &op) {
@@ -240,7 +145,10 @@ bool IsAggregateSplittable(ClientContext &context, const PhysicalOperator &op) {
 		default:
 			return false;
 		}
-	} catch (const std::exception &) {
+	} catch (const std::exception &ex) {
+		if (IsFatalException(ex)) {
+			throw;
+		}
 		return false;
 	}
 }
@@ -259,10 +167,7 @@ vector<idx_t> ExtractWindowPartitionColumns(const PhysicalWindow &window) {
 // Consumer demand record collected for each CTE_SCAN inside a PhysicalCTE's consumer subtree.
 struct CTEConsumerDemand {
 	vector<idx_t> demanded_hash_cols;
-	double consumer_rows = 0.0;
-	double consumer_bytes = 0.0;
 	bool prefers_broadcast = false;
-	bool requires_exact_key_order = false;
 };
 
 struct CTEDemandSummary {
@@ -304,12 +209,16 @@ bool SubtreeReadsLocalFiles(const PhysicalOperator &root) {
 // Read-only analyzer state.
 class PhysicalDPAnalyzer {
 public:
-	PhysicalDPAnalyzer(ClientContext &context_p, const DistributedCostModel &cost_model_p)
-	    : context(context_p), cost_model(cost_model_p) {
+	PhysicalDPAnalyzer(ClientContext &context_p, const DistributedCostModel &cost_model_p,
+	                   ParquetWidthCache *shared_width_cache_p)
+	    : context(context_p), cost_model(cost_model_p),
+	      width_cache(shared_width_cache_p ? *shared_width_cache_p : local_width_cache) {
 	}
 
 	PhysicalDPPlan Run(PhysicalOperator &root) {
 		reads_local_files = SubtreeReadsLocalFiles(root);
+		// Pass 0: Bottom-up Parquet column-width & verified low-cardinality metadata propagation.
+		AnalyzeColumnMetadata(root);
 		// Pass 1: Top-down demand analysis + global CTE optimization (handles arbitrarily nested CTEs in O(N)).
 		CollectDemands(root, /*preferred=*/ {}, /*as_broadcast_side=*/false, /*in_secure_view=*/false,
 		               /*order_matters=*/true);
@@ -321,9 +230,179 @@ public:
 	}
 
 private:
+	struct ColumnMeta {
+		vector<double> bytes;
+		vector<bool> low_card;
+	};
+
+	ColumnMeta DefaultColumnMeta(const PhysicalOperator &op) const {
+		ColumnMeta meta;
+		meta.bytes.resize(op.types.size());
+		meta.low_card.resize(op.types.size(), false);
+		for (idx_t i = 0; i < op.types.size(); i++) {
+			meta.bytes[i] = EstimateValueBytes(op.types[i]);
+			meta.low_card[i] = op.types[i].id() == LogicalTypeId::BOOLEAN;
+		}
+		return meta;
+	}
+
+	const ColumnMeta &AnalyzeColumnMetadata(const PhysicalOperator &op) {
+		const auto existing = op_meta_cache.find(&op);
+		if (existing != op_meta_cache.end()) {
+			return existing->second;
+		}
+		ColumnMeta meta = DefaultColumnMeta(op);
+		switch (op.type) {
+		case PhysicalOperatorType::TABLE_SCAN: {
+			const auto &scan = op.Cast<PhysicalTableScan>();
+			if (!TryGetExchangeSource(scan)) {
+				auto scanned = InspectPhysicalScanColumnMetadata(context, scan, cost_model.WorkerCount(), width_cache);
+				meta.bytes = std::move(scanned.column_bytes);
+				meta.low_card = std::move(scanned.low_cardinality_columns);
+			}
+			break;
+		}
+		case PhysicalOperatorType::CTE: {
+			const auto &cte = op.Cast<PhysicalCTE>();
+			const auto body_meta = AnalyzeColumnMetadata(cte.children[0].get());
+			const auto prev = cte_meta.find(cte.table_index);
+			const bool had_prev = prev != cte_meta.end();
+			ColumnMeta saved = had_prev ? prev->second : ColumnMeta {};
+			cte_meta[cte.table_index] = body_meta;
+			meta = AnalyzeColumnMetadata(cte.children[1].get());
+			if (had_prev) {
+				cte_meta[cte.table_index] = std::move(saved);
+			} else {
+				cte_meta.erase(cte.table_index);
+			}
+			break;
+		}
+		case PhysicalOperatorType::CTE_SCAN: {
+			const auto &scan = op.Cast<PhysicalColumnDataScan>();
+			const auto it = cte_meta.find(scan.cte_index);
+			if (it != cte_meta.end() && it->second.bytes.size() == op.types.size()) {
+				meta = it->second;
+			}
+			break;
+		}
+		case PhysicalOperatorType::FILTER:
+		case PhysicalOperatorType::SECURE_VIEW:
+		case PhysicalOperatorType::TOP_N:
+		case PhysicalOperatorType::LIMIT:
+		case PhysicalOperatorType::STREAMING_LIMIT: {
+			if (op.children.size() == 1) {
+				const auto &child = AnalyzeColumnMetadata(op.children[0].get());
+				if (child.bytes.size() == op.types.size()) {
+					meta = child;
+				}
+			}
+			break;
+		}
+		case PhysicalOperatorType::ORDER_BY: {
+			if (op.children.size() == 1) {
+				const auto &child = AnalyzeColumnMetadata(op.children[0].get());
+				const auto &order = op.Cast<PhysicalOrder>();
+				if (order.projections.empty()) {
+					if (child.bytes.size() == op.types.size()) {
+						meta = child;
+					}
+				} else {
+					for (idx_t i = 0; i < op.types.size() && i < order.projections.size(); i++) {
+						const idx_t src = order.projections[i];
+						if (src < child.bytes.size()) {
+							meta.bytes[i] = MaxValue(meta.bytes[i], child.bytes[src]);
+							meta.low_card[i] = meta.low_card[i] || child.low_card[src];
+						}
+					}
+				}
+			}
+			break;
+		}
+		case PhysicalOperatorType::PROJECTION: {
+			if (op.children.size() == 1) {
+				const auto &child = AnalyzeColumnMetadata(op.children[0].get());
+				const auto &proj = op.Cast<PhysicalProjection>();
+				for (idx_t i = 0; i < op.types.size() && i < proj.select_list.size(); i++) {
+					if (proj.select_list[i]->GetExpressionClass() == ExpressionClass::BOUND_REF) {
+						const idx_t src = proj.select_list[i]->Cast<BoundReferenceExpression>().Index();
+						if (src < child.bytes.size()) {
+							meta.bytes[i] = MaxValue(meta.bytes[i], child.bytes[src]);
+							meta.low_card[i] = meta.low_card[i] || child.low_card[src];
+						}
+					}
+				}
+			}
+			break;
+		}
+		case PhysicalOperatorType::HASH_JOIN: {
+			const auto &hj = op.Cast<PhysicalHashJoin>();
+			const auto &left = AnalyzeColumnMetadata(op.children[0].get());
+			const auto &right = AnalyzeColumnMetadata(op.children[1].get());
+			for (idx_t i = 0; i < op.types.size(); i++) {
+				const auto src = GetJoinColumn(hj, i);
+				if (!src.column.IsValid()) {
+					continue;
+				}
+				const auto &side_meta = src.side == JoinSide::LEFT ? left : right;
+				const idx_t col = src.column.GetIndex();
+				if (col < side_meta.bytes.size()) {
+					meta.bytes[i] = MaxValue(meta.bytes[i], side_meta.bytes[col]);
+					meta.low_card[i] = meta.low_card[i] || side_meta.low_card[col];
+				}
+			}
+			break;
+		}
+		case PhysicalOperatorType::UNION: {
+			for (const auto &child_op : op.children) {
+				const auto &child = AnalyzeColumnMetadata(child_op.get());
+				for (idx_t i = 0; i < op.types.size() && i < child.bytes.size(); i++) {
+					meta.bytes[i] = MaxValue(meta.bytes[i], child.bytes[i]);
+				}
+			}
+			break;
+		}
+		case PhysicalOperatorType::HASH_GROUP_BY:
+		case PhysicalOperatorType::PERFECT_HASH_GROUP_BY:
+		case PhysicalOperatorType::PARTITIONED_AGGREGATE: {
+			if (op.children.size() == 1) {
+				const auto &child = AnalyzeColumnMetadata(op.children[0].get());
+				const auto group_cols = ExtractAggregateGroupColumns(op);
+				for (idx_t g = 0; g < group_cols.size() && g < op.types.size(); g++) {
+					const idx_t src = group_cols[g];
+					if (src < child.bytes.size()) {
+						meta.bytes[g] = MaxValue(meta.bytes[g], child.bytes[src]);
+						meta.low_card[g] = meta.low_card[g] || child.low_card[src];
+					}
+				}
+			}
+			break;
+		}
+		case PhysicalOperatorType::WINDOW:
+		case PhysicalOperatorType::STREAMING_WINDOW: {
+			if (op.children.size() == 1) {
+				const auto &child = AnalyzeColumnMetadata(op.children[0].get());
+				for (idx_t i = 0; i < child.bytes.size() && i < op.types.size(); i++) {
+					meta.bytes[i] = MaxValue(meta.bytes[i], child.bytes[i]);
+					meta.low_card[i] = meta.low_card[i] || child.low_card[i];
+				}
+			}
+			break;
+		}
+		default: {
+			for (const auto &child_op : op.children) {
+				AnalyzeColumnMetadata(child_op.get());
+			}
+			break;
+		}
+		}
+		result.op_column_bytes[&op] = meta.bytes;
+		result.op_low_card_cols[&op] = meta.low_card;
+		return op_meta_cache.emplace(&op, std::move(meta)).first->second;
+	}
+
 	void AddInterestingKeyset(const PhysicalOperator &op, const vector<idx_t> &cols) {
 		auto dedup = DeduplicateCols(cols, op.types.size());
-		if (dedup.empty() || AreAllBooleanTypes(op.types, dedup)) {
+		if (dedup.empty() || result.AreAllLowCardinality(op, dedup)) {
 			return;
 		}
 		auto &list = interesting_keysets[&op];
@@ -339,7 +418,7 @@ private:
 		if (in_secure_view || cost_model.WorkerCount() <= 1) {
 			return false;
 		}
-		if (!cost_model.CanBroadcastBytes(EstimateBytes(op))) {
+		if (!cost_model.CanBroadcastBytes(result.EstimateOpBytes(op))) {
 			return false;
 		}
 		const PhysicalOperator *cur = &op;
@@ -367,18 +446,15 @@ private:
 				if (!FindWorkerObstacle(context, scan).empty()) {
 					return false;
 				}
-				// Tiny single-file scans (<= MAX_DP_REPLICATED_SCAN_ROWS) are already read locally on every Worker
-				// with zero exchange; only share subtrees that would otherwise incur a network broadcast.
+				// Tiny single-file scans (<= MAX_REPLICATED_SCAN_ROWS) are already read locally on every Worker with
+				// zero exchange; only share subtrees that would otherwise incur a network broadcast.
 				const auto &mf = scan.bind_data->Cast<MultiFileBindData>();
-				const auto files = mf.file_list ? mf.file_list->GetAllFiles() : vector<OpenFileInfo>();
-				if (files.empty()) {
+				const idx_t file_count = mf.file_list ? mf.file_list->GetTotalFileCount() : 0;
+				if (file_count == 0) {
 					return false;
 				}
-				const auto stats =
-				    scan.function.cardinality ? scan.function.cardinality(context, scan.bind_data.get()) : nullptr;
-				const idx_t base_rows = stats && stats->has_estimated_cardinality ? stats->estimated_cardinality
-				                                                                  : scan.estimated_cardinality;
-				if (files.size() <= 1 && base_rows <= MAX_DP_REPLICATED_SCAN_ROWS) {
+				const idx_t base_rows = EstimateRowsBeforeFilters(context, scan);
+				if (file_count <= 1 && base_rows <= MAX_REPLICATED_SCAN_ROWS) {
 					return false;
 				}
 				return true;
@@ -400,7 +476,10 @@ private:
 			}
 			result.shared_broadcast_counts[encoded]++;
 			result.shared_broadcast_keys.emplace(&op, std::move(encoded));
-		} catch (const std::exception &) {
+		} catch (const std::exception &ex) {
+			if (IsFatalException(ex)) {
+				throw;
+			}
 		}
 	}
 
@@ -412,7 +491,7 @@ private:
 		}
 		const auto &body = cte.children[0].get();
 		const double body_rows = static_cast<double>(body.estimated_cardinality);
-		const double body_bytes = EstimateBytes(body);
+		const double body_bytes = result.EstimateOpBytes(body);
 		const double single_repart = cost_model.RepartitionCost(body_rows, body_bytes);
 		const double single_bcast = cost_model.WorkerBroadcastCost(body_rows, body_bytes);
 
@@ -421,7 +500,7 @@ private:
 		vector<vector<idx_t>> candidate_keys;
 		const auto add_key = [&](vector<idx_t> key) {
 			key = DeduplicateCols(key, body.types.size());
-			if (key.empty() || AreAllBooleanTypes(body.types, key)) {
+			if (key.empty() || result.AreAllLowCardinality(body, key)) {
 				return;
 			}
 			if (std::find(candidate_keys.begin(), candidate_keys.end(), key) == candidate_keys.end()) {
@@ -463,8 +542,7 @@ private:
 				if (c.demanded_hash_cols.empty()) {
 					continue;
 				}
-				const bool satisfied = std::all_of(key.begin(), key.end(),
-				                                   [&](idx_t col) { return ContainsCol(c.demanded_hash_cols, col); });
+				const bool satisfied = IsColumnSubset(key, c.demanded_hash_cols);
 				if (!satisfied) {
 					consumer_cost += single_repart;
 				}
@@ -554,11 +632,9 @@ private:
 				}
 				CTEConsumerDemand demand;
 				demand.demanded_hash_cols = DeduplicateCols(preferred, scan.types.size());
-				if (AreAllBooleanTypes(scan.types, demand.demanded_hash_cols)) {
+				if (result.AreAllLowCardinality(scan, demand.demanded_hash_cols)) {
 					demand.demanded_hash_cols.clear();
 				}
-				demand.consumer_rows = static_cast<double>(scan.estimated_cardinality);
-				demand.consumer_bytes = EstimateBytes(scan);
 				demand.prefers_broadcast = as_broadcast_side;
 				summary.consumers.push_back(std::move(demand));
 			}
@@ -591,21 +667,21 @@ private:
 			if (!group_cols.empty() && !preferred.empty()) {
 				vector<idx_t> narrowed;
 				for (const auto out_col : preferred) {
-					if (out_col < group_cols.size() && !ContainsCol(narrowed, group_cols[out_col])) {
+					if (out_col < group_cols.size() && !ContainsColumn(narrowed, group_cols[out_col])) {
 						narrowed.push_back(group_cols[out_col]);
 					}
 				}
-				if (!narrowed.empty() && !AreAllBooleanTypes(op.children[0].get().types, narrowed)) {
+				if (!narrowed.empty() && !result.AreAllLowCardinality(op.children[0].get(), narrowed)) {
 					child_pref = std::move(narrowed);
 				}
 			}
-			if (AreAllBooleanTypes(op.children[0].get().types, child_pref)) {
+			if (result.AreAllLowCardinality(op.children[0].get(), child_pref)) {
 				child_pref.clear();
 			}
 			AddInterestingKeyset(op.children[0].get(), group_cols);
 			const bool forward_bcast = as_broadcast_side && op.type == PhysicalOperatorType::HASH_GROUP_BY &&
 			                           op.Cast<PhysicalHashAggregate>().grouped_aggregate_data.aggregates.empty() &&
-			                           cost_model.CanBroadcastBytes(EstimateBytes(op.children[0].get()));
+			                           cost_model.CanBroadcastBytes(result.EstimateOpBytes(op.children[0].get()));
 			const bool agg_needs_order = NeedsOrderedInput(op, 0, false) && !IsAggregateSplittable(context, op);
 			CollectDemands(op.children[0].get(), child_pref, forward_bcast, child_secure, agg_needs_order);
 			return;
@@ -615,11 +691,11 @@ private:
 			vector<idx_t> child_pref = part_cols;
 			if (!part_cols.empty() && !preferred.empty()) {
 				auto narrowed = IntersectCols(preferred, part_cols);
-				if (!narrowed.empty() && !AreAllBooleanTypes(op.children[0].get().types, narrowed)) {
+				if (!narrowed.empty() && !result.AreAllLowCardinality(op.children[0].get(), narrowed)) {
 					child_pref = std::move(narrowed);
 				}
 			}
-			if (AreAllBooleanTypes(op.children[0].get().types, child_pref)) {
+			if (result.AreAllLowCardinality(op.children[0].get(), child_pref)) {
 				child_pref.clear();
 			}
 			AddInterestingKeyset(op.children[0].get(), part_cols);
@@ -639,12 +715,12 @@ private:
 		case PhysicalOperatorType::IE_JOIN:
 		case PhysicalOperatorType::BLOCKWISE_NL_JOIN:
 		case PhysicalOperatorType::CROSS_PRODUCT: {
-			const auto type = GetDPJoinType(op);
+			const auto type = GetPhysicalJoinType(op);
 			const auto keys = ExtractDPJoinKeys(op);
 			const double left_rows = static_cast<double>(op.children[0].get().estimated_cardinality);
 			const double right_rows = static_cast<double>(op.children[1].get().estimated_cardinality);
-			const double left_bytes = EstimateBytes(op.children[0].get());
-			const double right_bytes = EstimateBytes(op.children[1].get());
+			const double left_bytes = result.EstimateOpBytes(op.children[0].get());
+			const double right_bytes = result.EstimateOpBytes(op.children[1].get());
 
 			const double bcast_right =
 			    (CanReplicate(type, JoinSide::RIGHT) && (!keys.has_any || cost_model.CanBroadcastBytes(right_bytes)))
@@ -676,26 +752,27 @@ private:
 			if (op.type == PhysicalOperatorType::HASH_JOIN) {
 				const auto &hj = op.Cast<PhysicalHashJoin>();
 				if (likely_bcast_right && !preferred.empty()) {
-					left_pref = MapPreferredToJoinSideDP(hj, JoinSide::LEFT, preferred);
+					left_pref = MapPreferredToJoinSide(hj, JoinSide::LEFT, preferred);
 				}
 				if (likely_bcast_left && !preferred.empty()) {
-					right_pref = MapPreferredToJoinSideDP(hj, JoinSide::RIGHT, preferred);
+					right_pref = MapPreferredToJoinSide(hj, JoinSide::RIGHT, preferred);
 				}
 				// Try narrowing join keys to preferred output columns when hash-repartitioning.
 				if (!preferred.empty() && !keys.left.empty() && left_pref.empty() && right_pref.empty()) {
-					auto l_mapped = MapPreferredToJoinSideDP(hj, JoinSide::LEFT, preferred);
-					auto r_mapped = MapPreferredToJoinSideDP(hj, JoinSide::RIGHT, preferred);
+					auto l_mapped = MapPreferredToJoinSide(hj, JoinSide::LEFT, preferred);
+					auto r_mapped = MapPreferredToJoinSide(hj, JoinSide::RIGHT, preferred);
 					vector<idx_t> chosen_left;
 					vector<idx_t> chosen_right;
 					for (idx_t i = 0; i < keys.left.size(); i++) {
-						if (ContainsCol(l_mapped, keys.left[i]) || ContainsCol(r_mapped, keys.right[i])) {
-							if (!ContainsCol(chosen_left, keys.left[i]) && !ContainsCol(chosen_right, keys.right[i])) {
+						if (ContainsColumn(l_mapped, keys.left[i]) || ContainsColumn(r_mapped, keys.right[i])) {
+							if (!ContainsColumn(chosen_left, keys.left[i]) &&
+							    !ContainsColumn(chosen_right, keys.right[i])) {
 								chosen_left.push_back(keys.left[i]);
 								chosen_right.push_back(keys.right[i]);
 							}
 						}
 					}
-					if (!chosen_left.empty() && !AreAllBooleanTypes(op.children[0].get().types, chosen_left)) {
+					if (!chosen_left.empty() && !result.AreAllLowCardinality(op.children[0].get(), chosen_left)) {
 						left_pref = std::move(chosen_left);
 						right_pref = std::move(chosen_right);
 					}
@@ -773,23 +850,25 @@ private:
 		}
 		vector<DPCandidate> candidates;
 		const double rows = static_cast<double>(op.estimated_cardinality);
-		const double bytes = EstimateBytes(op);
+		const double bytes = result.EstimateOpBytes(op);
 		const bool worker_ok = FindWorkerObstacle(context, op).empty();
 
 		switch (op.type) {
 		case PhysicalOperatorType::TABLE_SCAN: {
 			const auto &scan = op.Cast<PhysicalTableScan>();
-			if (!worker_ok) {
+			// Custom multi-file lakehouse scans (e.g. Iceberg / Delta) are frozen into Worker-capable Parquet
+			// snapshots by Fragmenter::PlaceFileScan when they have no expression obstacles.
+			const bool scan_worker_ok =
+			    IsCustomMultiFileScan(scan) ? FindExpressionObstacle(context, scan).empty() : worker_ok;
+			if (!scan_worker_ok) {
 				AddParetoCandidate(candidates,
 				                   {DistributionProperty {PhysicalDistKind::SINGLE_COORD, {}}, 0.0, {}, {}});
 			} else {
 				const auto *mf = dynamic_cast<const MultiFileBindData *>(scan.bind_data.get());
-				const auto files = mf && mf->file_list ? mf->file_list->GetAllFiles() : vector<OpenFileInfo>();
-				const auto stats =
-				    scan.function.cardinality ? scan.function.cardinality(context, scan.bind_data.get()) : nullptr;
-				const idx_t base_rows = stats && stats->has_estimated_cardinality ? stats->estimated_cardinality
-				                                                                  : scan.estimated_cardinality;
-				if (files.size() <= 1 && base_rows <= MAX_DP_REPLICATED_SCAN_ROWS) {
+				const idx_t file_count = mf && mf->file_list ? mf->file_list->GetTotalFileCount() : 0;
+				const idx_t base_rows = EstimateRowsBeforeFilters(context, scan);
+				if (!IsVolatile(scan) && file_count <= 1 && base_rows <= MAX_REPLICATED_SCAN_ROWS &&
+				    cost_model.CanBroadcastBytes(bytes)) {
 					AddParetoCandidate(candidates,
 					                   {DistributionProperty {PhysicalDistKind::REPLICATED, {}}, 0.0, {}, {}});
 				} else {
@@ -811,7 +890,7 @@ private:
 			const auto &body_cands = BuildDP(cte.children[0].get());
 			const auto *cte_dec = result.FindCTEDecision(cte);
 			const double body_rows = static_cast<double>(cte.children[0].get().estimated_cardinality);
-			const double body_bytes = EstimateBytes(cte.children[0].get());
+			const double body_bytes = result.EstimateOpBytes(cte.children[0].get());
 
 			DistributionProperty cte_prop {PhysicalDistKind::SINGLE_COORD, {}};
 			double best_body_cost = DP_IMPOSSIBLE;
@@ -832,6 +911,7 @@ private:
 				}
 			} else if (cte_dec && !cte_dec->target_hash_columns.empty()) {
 				const auto &target = cte_dec->target_hash_columns;
+				bool best_aligned = false;
 				for (idx_t i = 0; i < body_cands.size(); i++) {
 					if (body_cands[i].prop.kind == PhysicalDistKind::SINGLE_COORD) {
 						continue;
@@ -843,9 +923,14 @@ private:
 					                                          cost_model.MaterializeLocalCost(body_rows, body_bytes)
 					                                    : cost_model.MaterializeLocalCost(body_rows, body_bytes));
 					const double c = body_cands[i].cost + extra;
-					if (c < best_body_cost) {
+					// Prefer an aligned candidate over an unaligned one when costs differ only by tie-break epsilon.
+					const bool better = (aligned && !best_aligned && c <= best_body_cost + 1.0) ||
+					                    ((aligned == best_aligned || !aligned) && c < best_body_cost - 1.0) ||
+					                    (aligned == best_aligned && c < best_body_cost);
+					if (better) {
 						best_body_cost = c;
 						best_body_idx = i;
+						best_aligned = aligned;
 						if (aligned) {
 							cte_prop = body_cands[i].prop;
 						} else if (cte_dec->enforce_repartition) {
@@ -927,7 +1012,7 @@ private:
 			const auto group_cols = ExtractAggregateGroupColumns(op);
 			const bool splittable = worker_ok && IsAggregateSplittable(context, op);
 			const double child_rows = static_cast<double>(op.children[0].get().estimated_cardinality);
-			const double child_bytes = EstimateBytes(op.children[0].get());
+			const double child_bytes = result.EstimateOpBytes(op.children[0].get());
 
 			vector<idx_t> full_out_groups;
 			for (idx_t g = 0; g < group_cols.size(); g++) {
@@ -940,7 +1025,7 @@ private:
 			if (it_int != interesting_keysets.end() && !full_out_groups.empty()) {
 				for (const auto &want : it_int->second) {
 					auto sub = IntersectCols(want, full_out_groups);
-					if (!sub.empty() && sub.size() < full_out_groups.size() && !AreAllBooleanTypes(op.types, sub) &&
+					if (!sub.empty() && sub.size() < full_out_groups.size() && !result.AreAllLowCardinality(op, sub) &&
 					    std::find(narrow_targets.begin(), narrow_targets.end(), sub) == narrow_targets.end()) {
 						narrow_targets.push_back(std::move(sub));
 					}
@@ -955,27 +1040,33 @@ private:
 					                 ? PhysicalDistKind::SINGLE_WORKER
 					                 : PhysicalDistKind::SINGLE_COORD,
 					             {}};
-					cand.cost = child.cost +
-					            (child.prop.IsPartitioned() ? cost_model.GatherCost(child_rows, child_bytes) : 0.0);
+					cand.cost =
+					    child.cost + (child.prop.IsPartitioned()
+					                      ? cost_model.GatherCost(child_rows, child_bytes,
+					                                              cand.prop.kind == PhysicalDistKind::SINGLE_COORD)
+					                      : 0.0);
 					cand.child_indices = {i};
 					AddParetoCandidate(candidates, std::move(cand));
 					continue;
 				}
 				// Case 1: Child is already partitioned by a subset of group_cols -> 0-shuffle 1-stage aggregate.
 				if (!group_cols.empty() && child.prop.SatisfiesSubset(group_cols)) {
-					auto out_hash = MapColumnsDP(child.prop.hash_columns, group_cols, full_out_groups);
+					auto out_hash = MapColumns(child.prop.hash_columns, group_cols, full_out_groups);
 					DPCandidate cand;
 					cand.prop = {PhysicalDistKind::PARTITIONED, out_hash};
 					cand.cost = child.cost;
 					cand.child_indices = {i};
-					cand.decision.preferred_hash_columns = out_hash;
+					if (out_hash.size() < full_out_groups.size()) {
+						cand.decision.preferred_hash_columns = out_hash;
+					}
 					AddParetoCandidate(candidates, std::move(cand));
 					continue;
 				}
 				// Case 2: Ungrouped or grouping sets -> 2-stage partial + gather.
 				if (group_cols.empty()) {
-					const double move_cost = splittable ? cost_model.GatherCost(rows, bytes)
-					                                    : cost_model.GatherCost(child_rows, child_bytes);
+					const double move_cost =
+					    splittable ? cost_model.GatherCost(rows, bytes, /*to_coordinator=*/false)
+					               : cost_model.GatherCost(child_rows, child_bytes, /*to_coordinator=*/false);
 					DPCandidate cand;
 					cand.prop = {PhysicalDistKind::SINGLE_WORKER, {}};
 					cand.cost = child.cost + move_cost;
@@ -993,7 +1084,6 @@ private:
 					cand.prop = {PhysicalDistKind::PARTITIONED, full_out_groups};
 					cand.cost = child.cost + repart_cost;
 					cand.child_indices = {i};
-					cand.decision.preferred_hash_columns = full_out_groups;
 					AddParetoCandidate(candidates, std::move(cand));
 				}
 				for (const auto &narrow : narrow_targets) {
@@ -1014,19 +1104,19 @@ private:
 			const auto keys = ExtractDPJoinKeys(op);
 			const double left_rows = static_cast<double>(op.children[0].get().estimated_cardinality);
 			const double right_rows = static_cast<double>(op.children[1].get().estimated_cardinality);
-			const double left_bytes = EstimateBytes(op.children[0].get());
-			const double right_bytes = EstimateBytes(op.children[1].get());
+			const double left_bytes = result.EstimateOpBytes(op.children[0].get());
+			const double right_bytes = result.EstimateOpBytes(op.children[1].get());
 
 			// Interesting join key index subsets requested by ancestors.
 			vector<vector<idx_t>> subset_indices;
 			const auto it_int = interesting_keysets.find(&op);
 			if (it_int != interesting_keysets.end() && keys.left.size() > 1) {
 				for (const auto &want : it_int->second) {
-					auto l_want = MapPreferredToJoinSideDP(hj, JoinSide::LEFT, want);
-					auto r_want = MapPreferredToJoinSideDP(hj, JoinSide::RIGHT, want);
+					auto l_want = MapPreferredToJoinSide(hj, JoinSide::LEFT, want);
+					auto r_want = MapPreferredToJoinSide(hj, JoinSide::RIGHT, want);
 					vector<idx_t> chosen;
 					for (idx_t k = 0; k < keys.left.size(); k++) {
-						if (ContainsCol(l_want, keys.left[k]) || ContainsCol(r_want, keys.right[k])) {
+						if (ContainsColumn(l_want, keys.left[k]) || ContainsColumn(r_want, keys.right[k])) {
 							chosen.push_back(k);
 						}
 					}
@@ -1035,7 +1125,7 @@ private:
 						for (const auto k : chosen) {
 							l_cols.push_back(keys.left[k]);
 						}
-						if (!AreAllBooleanTypes(op.children[0].get().types, l_cols) &&
+						if (!result.AreAllLowCardinality(op.children[0].get(), l_cols) &&
 						    std::find(subset_indices.begin(), subset_indices.end(), chosen) == subset_indices.end()) {
 							subset_indices.push_back(std::move(chosen));
 						}
@@ -1075,11 +1165,11 @@ private:
 						continue;
 					}
 
-					// Option B: Broadcast Right into partitioned Left.
+					// Option B: Broadcast Right into partitioned Left (enforce MaxBroadcastBytes even for Coordinator
+					// RHS when equality keys exist so DP matches Fragmenter and JoinOrder).
 					if (lc.prop.IsPartitioned() && CanReplicate(hj.join_type, JoinSide::RIGHT)) {
 						const bool coord_right = rc.prop.kind == PhysicalDistKind::SINGLE_COORD;
-						if (rc.prop.IsReplicated() || !keys.has_any || cost_model.CanBroadcastBytes(right_bytes) ||
-						    coord_right) {
+						if (rc.prop.IsReplicated() || !keys.has_any || cost_model.CanBroadcastBytes(right_bytes)) {
 							const double bcost =
 							    rc.prop.IsReplicated()
 							        ? 0.0
@@ -1087,10 +1177,9 @@ private:
 							                       : cost_model.WorkerBroadcastCost(right_rows, right_bytes));
 							DPCandidate cand;
 							cand.prop = {PhysicalDistKind::PARTITIONED,
-							             MapJoinHashForward(hj, JoinSide::LEFT, lc.prop.hash_columns)};
+							             GetJoinedHashColumns(op, JoinSide::LEFT, lc.prop.hash_columns)};
 							cand.cost = base_cost + bcost;
 							cand.child_indices = {li, ri};
-							cand.decision.prefer_broadcast_child = 1;
 							AddParetoCandidate(candidates, std::move(cand));
 						}
 					}
@@ -1103,10 +1192,9 @@ private:
 							    lc.prop.IsReplicated() ? 0.0 : cost_model.WorkerBroadcastCost(left_rows, left_bytes);
 							DPCandidate cand;
 							cand.prop = {PhysicalDistKind::PARTITIONED,
-							             MapJoinHashForward(hj, JoinSide::RIGHT, rc.prop.hash_columns)};
+							             GetJoinedHashColumns(op, JoinSide::RIGHT, rc.prop.hash_columns)};
 							cand.cost = base_cost + bcost;
 							cand.child_indices = {li, ri};
-							cand.decision.prefer_broadcast_child = 0;
 							AddParetoCandidate(candidates, std::move(cand));
 						}
 					}
@@ -1123,9 +1211,9 @@ private:
 							    !r_keys.empty() && rc.prop.IsPartitioned() && rc.prop.hash_columns == r_keys;
 							const double move_l = l_aligned ? 0.0 : cost_model.RepartitionCost(left_rows, left_bytes);
 							const double move_r = r_aligned ? 0.0 : cost_model.RepartitionCost(right_rows, right_bytes);
-							auto out_hash = MapJoinHashForward(hj, JoinSide::LEFT, l_keys);
+							auto out_hash = GetJoinedHashColumns(op, JoinSide::LEFT, l_keys);
 							if (out_hash.empty()) {
-								out_hash = MapJoinHashForward(hj, JoinSide::RIGHT, r_keys);
+								out_hash = GetJoinedHashColumns(op, JoinSide::RIGHT, r_keys);
 							}
 							DPCandidate cand;
 							cand.prop = {PhysicalDistKind::PARTITIONED, out_hash};
@@ -1138,11 +1226,11 @@ private:
 						};
 
 						// Check existing left or right partner alignment first (0-shuffle or 1-sided shuffle).
-						const auto r_partner = MapColumnsDP(lc.prop.hash_columns, keys.left, keys.right);
+						const auto r_partner = MapColumns(lc.prop.hash_columns, keys.left, keys.right);
 						if (!r_partner.empty()) {
 							eval_hash_keys(lc.prop.hash_columns, r_partner, 0.0);
 						}
-						const auto l_partner = MapColumnsDP(rc.prop.hash_columns, keys.right, keys.left);
+						const auto l_partner = MapColumns(rc.prop.hash_columns, keys.right, keys.left);
 						if (!l_partner.empty()) {
 							eval_hash_keys(l_partner, rc.prop.hash_columns, 0.0);
 						}
@@ -1166,35 +1254,72 @@ private:
 		case PhysicalOperatorType::UNION: {
 			vector<const vector<DPCandidate> *> child_lists;
 			child_lists.reserve(op.children.size());
-			vector<idx_t> best_any_idx;
-			double best_any_cost = 0.0;
-			bool any_coord = false;
-			bool any_part = false;
 			vector<vector<idx_t>> candidate_hashes;
+			vector<idx_t> coord_indices;
+			coord_indices.reserve(op.children.size());
+			double coord_cost = 0.0;
+			vector<idx_t> repl_indices;
+			repl_indices.reserve(op.children.size());
+			double repl_cost = 0.0;
+			bool all_have_replicated = worker_ok && !op.children.empty();
+			vector<idx_t> worker_indices;
+			worker_indices.reserve(op.children.size());
+			double worker_cost = 0.0;
+			bool all_have_worker = worker_ok && !op.children.empty();
+			bool any_worker_part = false;
 
-			for (auto &child : op.children) {
-				const auto &cands = BuildDP(child.get());
+			for (idx_t c = 0; c < op.children.size(); c++) {
+				const auto &cands = BuildDP(op.children[c].get());
 				child_lists.push_back(&cands);
-				idx_t best_i = 0;
-				for (idx_t i = 1; i < cands.size(); i++) {
-					if (cands[i].cost < cands[best_i].cost) {
-						best_i = i;
+				const double crows = static_cast<double>(op.children[c].get().estimated_cardinality);
+				const double cbytes = result.EstimateOpBytes(op.children[c].get());
+
+				// Best child candidate when gathering UNION onto the Coordinator.
+				double best_coord_c = DP_IMPOSSIBLE;
+				idx_t best_coord_i = 0;
+				double best_repl_c = DP_IMPOSSIBLE;
+				idx_t best_repl_i = 0;
+				double best_worker_c = DP_IMPOSSIBLE;
+				idx_t best_worker_i = 0;
+				for (idx_t i = 0; i < cands.size(); i++) {
+					const double pull_coord =
+					    cands[i].prop.IsPartitioned() ? cost_model.GatherCost(crows, cbytes) : 0.0;
+					if (cands[i].cost + pull_coord < best_coord_c) {
+						best_coord_c = cands[i].cost + pull_coord;
+						best_coord_i = i;
 					}
-				}
-				best_any_idx.push_back(best_i);
-				best_any_cost += cands[best_i].cost;
-				if (cands[best_i].prop.kind == PhysicalDistKind::SINGLE_COORD) {
-					any_coord = true;
-				}
-				if (cands[best_i].prop.IsPartitioned()) {
-					any_part = true;
-				}
-				for (const auto &c : cands) {
-					if (c.prop.IsPartitioned() && !c.prop.hash_columns.empty() &&
-					    std::find(candidate_hashes.begin(), candidate_hashes.end(), c.prop.hash_columns) ==
+					if (cands[i].prop.IsReplicated() && cands[i].cost < best_repl_c) {
+						best_repl_c = cands[i].cost;
+						best_repl_i = i;
+					}
+					if (cands[i].prop.kind != PhysicalDistKind::SINGLE_COORD) {
+						const double spread =
+						    cands[i].prop.IsPartitioned() ? 0.0 : cost_model.RepartitionCost(crows, cbytes);
+						if (cands[i].cost + spread < best_worker_c) {
+							best_worker_c = cands[i].cost + spread;
+							best_worker_i = i;
+						}
+					}
+					if (cands[i].prop.IsPartitioned() && !cands[i].prop.hash_columns.empty() &&
+					    std::find(candidate_hashes.begin(), candidate_hashes.end(), cands[i].prop.hash_columns) ==
 					        candidate_hashes.end()) {
-						candidate_hashes.push_back(c.prop.hash_columns);
+						candidate_hashes.push_back(cands[i].prop.hash_columns);
 					}
+				}
+				coord_cost += best_coord_c;
+				coord_indices.push_back(best_coord_i);
+				if (best_repl_c < DP_IMPOSSIBLE) {
+					repl_cost += best_repl_c;
+					repl_indices.push_back(best_repl_i);
+				} else {
+					all_have_replicated = false;
+				}
+				if (best_worker_c < DP_IMPOSSIBLE) {
+					worker_cost += best_worker_c;
+					worker_indices.push_back(best_worker_i);
+					any_worker_part |= cands[best_worker_i].prop.IsPartitioned();
+				} else {
+					all_have_worker = false;
 				}
 			}
 			const auto it_int = interesting_keysets.find(&op);
@@ -1206,28 +1331,28 @@ private:
 				}
 			}
 
-			if (any_coord || !any_part) {
+			// Always emit Coordinator fallback with accurate GatherCost for every PARTITIONED branch.
+			{
 				DPCandidate cand;
-				cand.prop = {any_coord ? PhysicalDistKind::SINGLE_COORD : PhysicalDistKind::REPLICATED, {}};
-				cand.cost = best_any_cost;
-				cand.child_indices = best_any_idx;
+				cand.prop = {PhysicalDistKind::SINGLE_COORD, {}};
+				cand.cost = coord_cost;
+				cand.child_indices = std::move(coord_indices);
 				AddParetoCandidate(candidates, std::move(cand));
-			} else {
-				// Unpartitioned union candidate.
+			}
+			if (all_have_replicated) {
+				DPCandidate cand;
+				cand.prop = {PhysicalDistKind::REPLICATED, {}};
+				cand.cost = repl_cost;
+				cand.child_indices = std::move(repl_indices);
+				AddParetoCandidate(candidates, std::move(cand));
+			}
+			if (all_have_worker && any_worker_part) {
+				// Unpartitioned Worker union candidate.
 				{
-					double spread_cost = 0.0;
-					for (idx_t c = 0; c < op.children.size(); c++) {
-						const auto &chosen = (*child_lists[c])[best_any_idx[c]];
-						if (!chosen.prop.IsPartitioned()) {
-							spread_cost += cost_model.RepartitionCost(
-							    static_cast<double>(op.children[c].get().estimated_cardinality),
-							    EstimateBytes(op.children[c].get()));
-						}
-					}
 					DPCandidate cand;
 					cand.prop = {PhysicalDistKind::PARTITIONED, {}};
-					cand.cost = best_any_cost + spread_cost;
-					cand.child_indices = best_any_idx;
+					cand.cost = worker_cost;
+					cand.child_indices = std::move(worker_indices);
 					AddParetoCandidate(candidates, std::move(cand));
 				}
 				// Hash-aligned union candidates: each child uses its matching HASH(K) candidate or repartitions to K.
@@ -1239,7 +1364,7 @@ private:
 					for (idx_t c = 0; c < op.children.size(); c++) {
 						const auto &cands = *child_lists[c];
 						const double crows = static_cast<double>(op.children[c].get().estimated_cardinality);
-						const double cbytes = EstimateBytes(op.children[c].get());
+						const double cbytes = result.EstimateOpBytes(op.children[c].get());
 						double best_c = DP_IMPOSSIBLE;
 						idx_t best_ci = 0;
 						for (idx_t i = 0; i < cands.size(); i++) {
@@ -1279,7 +1404,21 @@ private:
 			const auto &child_cands = BuildDP(op.children[0].get());
 			const auto part_cols = ExtractWindowPartitionColumns(op.Cast<PhysicalWindow>());
 			const double child_rows = static_cast<double>(op.children[0].get().estimated_cardinality);
-			const double child_bytes = EstimateBytes(op.children[0].get());
+			const double child_bytes = result.EstimateOpBytes(op.children[0].get());
+
+			vector<vector<idx_t>> narrow_targets;
+			const auto it_int = interesting_keysets.find(&op);
+			if (it_int != interesting_keysets.end() && part_cols.size() > 1) {
+				for (const auto &want : it_int->second) {
+					auto sub = IntersectCols(want, part_cols);
+					if (!sub.empty() && sub.size() < part_cols.size() &&
+					    !result.AreAllLowCardinality(op.children[0].get(), sub) &&
+					    std::find(narrow_targets.begin(), narrow_targets.end(), sub) == narrow_targets.end()) {
+						narrow_targets.push_back(std::move(sub));
+					}
+				}
+			}
+
 			for (idx_t i = 0; i < child_cands.size(); i++) {
 				const auto &child = child_cands[i];
 				if (!worker_ok || !child.prop.IsPartitioned()) {
@@ -1308,13 +1447,79 @@ private:
 					cand.decision.preferred_hash_columns = child.prop.hash_columns;
 					AddParetoCandidate(candidates, std::move(cand));
 				} else {
-					DPCandidate cand;
-					cand.prop = {PhysicalDistKind::PARTITIONED, part_cols};
-					cand.cost = child.cost + cost_model.RepartitionCost(child_rows, child_bytes);
-					cand.child_indices = {i};
-					cand.decision.preferred_hash_columns = part_cols;
-					AddParetoCandidate(candidates, std::move(cand));
+					const double repart_cost = cost_model.RepartitionCost(child_rows, child_bytes);
+					{
+						DPCandidate cand;
+						cand.prop = {PhysicalDistKind::PARTITIONED, part_cols};
+						cand.cost = child.cost + repart_cost;
+						cand.child_indices = {i};
+						cand.decision.preferred_hash_columns = part_cols;
+						AddParetoCandidate(candidates, std::move(cand));
+					}
+					for (const auto &narrow : narrow_targets) {
+						DPCandidate cand;
+						cand.prop = {PhysicalDistKind::PARTITIONED, narrow};
+						cand.cost = child.cost + repart_cost + NARROW_SUBSET_EPSILON;
+						cand.child_indices = {i};
+						cand.decision.preferred_hash_columns = narrow;
+						AddParetoCandidate(candidates, std::move(cand));
+					}
 				}
+			}
+			break;
+		}
+		case PhysicalOperatorType::ORDER_BY: {
+			const auto &child_cands = BuildDP(op.children[0].get());
+			const double child_rows = static_cast<double>(op.children[0].get().estimated_cardinality);
+			const double child_bytes = result.EstimateOpBytes(op.children[0].get());
+			for (idx_t i = 0; i < child_cands.size(); i++) {
+				const auto &child = child_cands[i];
+				DPCandidate cand;
+				if (worker_ok && child.prop.IsPartitioned() && cost_model.WorkerCount() > 1) {
+					cand.prop = {PhysicalDistKind::PARTITIONED, {}};
+					cand.cost = child.cost + cost_model.RepartitionCost(child_rows, child_bytes);
+				} else {
+					cand.prop = {worker_ok && child.prop.kind != PhysicalDistKind::SINGLE_COORD
+					                 ? PhysicalDistKind::SINGLE_WORKER
+					                 : PhysicalDistKind::SINGLE_COORD,
+					             {}};
+					cand.cost =
+					    child.cost + (child.prop.IsPartitioned()
+					                      ? cost_model.GatherCost(child_rows, child_bytes,
+					                                              cand.prop.kind == PhysicalDistKind::SINGLE_COORD)
+					                      : 0.0);
+				}
+				cand.child_indices = {i};
+				AddParetoCandidate(candidates, std::move(cand));
+			}
+			break;
+		}
+		case PhysicalOperatorType::TOP_N:
+		case PhysicalOperatorType::LIMIT:
+		case PhysicalOperatorType::STREAMING_LIMIT: {
+			const auto &child_cands = BuildDP(op.children[0].get());
+			const double child_rows = static_cast<double>(op.children[0].get().estimated_cardinality);
+			const double child_bytes = result.EstimateOpBytes(op.children[0].get());
+			const double bounded_rows = MinValue(rows, child_rows);
+			const double bounded_bytes = MinValue(bytes, child_bytes);
+			for (idx_t i = 0; i < child_cands.size(); i++) {
+				const auto &child = child_cands[i];
+				DPCandidate cand;
+				if (!worker_ok || child.prop.kind == PhysicalDistKind::SINGLE_COORD) {
+					cand.prop = {PhysicalDistKind::SINGLE_COORD, {}};
+					cand.cost = child.cost +
+					            (child.prop.IsPartitioned() ? cost_model.GatherCost(child_rows, child_bytes) : 0.0);
+				} else if (child.prop.IsPartitioned()) {
+					// Partial TOP_N / LIMIT pushdown bounds what each Worker gathers.
+					cand.prop = {PhysicalDistKind::SINGLE_WORKER, {}};
+					cand.cost =
+					    child.cost + cost_model.GatherCost(bounded_rows, bounded_bytes, /*to_coordinator=*/false);
+				} else {
+					cand.prop = {PhysicalDistKind::SINGLE_WORKER, {}};
+					cand.cost = child.cost;
+				}
+				cand.child_indices = {i};
+				AddParetoCandidate(candidates, std::move(cand));
 			}
 			break;
 		}
@@ -1327,7 +1532,7 @@ private:
 			const auto &copy = op.Cast<PhysicalCopyToFile>();
 			const auto &child_cands = BuildDP(op.children[0].get());
 			const double child_rows = static_cast<double>(op.children[0].get().estimated_cardinality);
-			const double child_bytes = EstimateBytes(op.children[0].get());
+			const double child_bytes = result.EstimateOpBytes(op.children[0].get());
 			const bool can_split = IsSharedCopyTarget(copy) && CanDistributeCopy(context, copy);
 			const auto align_cols =
 			    can_split ? GetCopyPartitionAlignmentColumns(copy, op.children[0].get()) : vector<idx_t>();
@@ -1351,13 +1556,16 @@ private:
 			break;
 		}
 		default: {
-			// Generic operator: pick cheapest child candidate for each child.
+			// Generic operator: pick cheapest child candidate for each child and charge GatherCost when pulling a
+			// PARTITIONED child onto the Coordinator.
 			double total = 0.0;
 			vector<idx_t> indices;
+			vector<const vector<DPCandidate> *> child_lists;
 			bool any_coord = !worker_ok;
 			bool any_part = false;
 			for (auto &child : op.children) {
 				const auto &cands = BuildDP(child.get());
+				child_lists.push_back(&cands);
 				idx_t best_i = 0;
 				for (idx_t i = 1; i < cands.size(); i++) {
 					if (cands[i].cost < cands[best_i].cost) {
@@ -1368,6 +1576,14 @@ private:
 				any_coord |= cands[best_i].prop.kind == PhysicalDistKind::SINGLE_COORD;
 				any_part |= cands[best_i].prop.IsPartitioned();
 				indices.push_back(best_i);
+			}
+			if (any_coord) {
+				for (idx_t c = 0; c < op.children.size(); c++) {
+					if ((*child_lists[c])[indices[c]].prop.IsPartitioned()) {
+						total += cost_model.GatherCost(static_cast<double>(op.children[c].get().estimated_cardinality),
+						                               result.EstimateOpBytes(op.children[c].get()));
+					}
+				}
 			}
 			DPCandidate cand;
 			cand.prop = {any_coord ? PhysicalDistKind::SINGLE_COORD
@@ -1392,8 +1608,7 @@ private:
 			return;
 		}
 		const auto &chosen = it->second[cand_idx];
-		if (!chosen.decision.preferred_hash_columns.empty() || !chosen.decision.union_target_hash.empty() ||
-		    chosen.decision.prefer_broadcast_child.IsValid()) {
+		if (!chosen.decision.preferred_hash_columns.empty() || !chosen.decision.union_target_hash.empty()) {
 			result.op_decisions[&op] = chosen.decision;
 		}
 		for (idx_t c = 0; c < chosen.child_indices.size() && c < op.children.size(); c++) {
@@ -1407,7 +1622,7 @@ private:
 			return;
 		}
 		const double root_rows = static_cast<double>(root.estimated_cardinality);
-		const double root_bytes = EstimateBytes(root);
+		const double root_bytes = result.EstimateOpBytes(root);
 		idx_t best_idx = 0;
 		double best_cost = DP_IMPOSSIBLE;
 		for (idx_t i = 0; i < it->second.size(); i++) {
@@ -1436,6 +1651,10 @@ private:
 	const DistributedCostModel &cost_model;
 	bool reads_local_files = false;
 	PhysicalDPPlan result;
+	ParquetWidthCache local_width_cache;
+	ParquetWidthCache &width_cache;
+	unordered_map<const PhysicalOperator *, ColumnMeta> op_meta_cache;
+	unordered_map<TableIndex, ColumnMeta> cte_meta;
 	unordered_map<TableIndex, CTEDemandSummary> cte_demands;
 	unordered_map<TableIndex, DistributionProperty> active_cte_props;
 	unordered_map<const PhysicalOperator *, vector<vector<idx_t>>> interesting_keysets;
@@ -1445,8 +1664,7 @@ private:
 } // namespace
 
 bool DistributionProperty::SatisfiesSubset(const vector<idx_t> &required) const {
-	return kind == PhysicalDistKind::PARTITIONED && !hash_columns.empty() &&
-	       std::all_of(hash_columns.begin(), hash_columns.end(), [&](idx_t col) { return ContainsCol(required, col); });
+	return kind == PhysicalDistKind::PARTITIONED && IsColumnSubset(hash_columns, required);
 }
 
 const CTEDecision *PhysicalDPPlan::FindCTEDecision(const PhysicalOperator &op) const {
@@ -1471,9 +1689,41 @@ const string *PhysicalDPPlan::FindSharedBroadcastKey(const PhysicalOperator &op)
 	return &it->second;
 }
 
+double PhysicalDPPlan::EstimateRowBytes(const PhysicalOperator &op) const {
+	const auto it = op_column_bytes.find(&op);
+	if (it != op_column_bytes.end()) {
+		double sum = 0.0;
+		for (const double b : it->second) {
+			sum += b;
+		}
+		return sum;
+	}
+	double sum = 0.0;
+	for (const auto &type : op.types) {
+		sum += EstimateValueBytes(type);
+	}
+	return sum;
+}
+
+double PhysicalDPPlan::EstimateOpBytes(const PhysicalOperator &op) const {
+	return static_cast<double>(op.estimated_cardinality) * EstimateRowBytes(op);
+}
+
+bool PhysicalDPPlan::AreAllLowCardinality(const PhysicalOperator &op, const vector<idx_t> &cols) const {
+	if (cols.empty()) {
+		return false;
+	}
+	const auto it = op_low_card_cols.find(&op);
+	if (it == op_low_card_cols.end()) {
+		return AreAllBoolean(op.types, cols);
+	}
+	return std::all_of(cols.begin(), cols.end(),
+	                   [&](idx_t col) { return col < it->second.size() && static_cast<bool>(it->second[col]); });
+}
+
 PhysicalDPPlan PhysicalDPPlanner::Analyze(ClientContext &context, PhysicalOperator &root,
-                                          const DistributedCostModel &cost_model) {
-	PhysicalDPAnalyzer analyzer(context, cost_model);
+                                          const DistributedCostModel &cost_model, ParquetWidthCache *width_cache) {
+	PhysicalDPAnalyzer analyzer(context, cost_model, width_cache);
 	return analyzer.Run(root);
 }
 

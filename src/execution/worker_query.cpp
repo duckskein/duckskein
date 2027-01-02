@@ -802,6 +802,14 @@ private:
 						              StageFinishedMessage {task.stage, output->RowsSent(), output->BytesSent()}));
 					}
 				}
+				// Close any direct streaming input exchanges this cancelled stage was reading so upstream producers
+				// receive EXCHANGE_CLOSE instead of stalling on the credit window.
+				for (const auto input_id : direct_input_exchanges) {
+					const auto opened = query.exchanges.OpenInput(input_id);
+					if (opened.input) {
+						opened.input->CloseAll();
+					}
+				}
 				if (stage_started && !already_sent) {
 					metrics->RecordWorkerStageCompleted();
 				}
@@ -900,6 +908,14 @@ private:
 		vector<reference<PhysicalTableScan>> scans;
 		CollectTableScans(*restored_root, scans);
 		for (auto &scan : scans) {
+			if (const auto source = TryGetExchangeSource(scan.get())) {
+				const auto &in_ex = query.exchanges.Get(source->exchange);
+				if (in_ex.kind != ExchangeKind::MATERIALIZED && !in_ex.spooled &&
+				    std::find(direct_input_exchanges.begin(), direct_input_exchanges.end(), source->exchange) ==
+				        direct_input_exchanges.end()) {
+					direct_input_exchanges.push_back(source->exchange);
+				}
+			}
 			if (const auto files = dynamic_cast<const MultiFileBindData *>(scan.get().bind_data.get())) {
 				VerifyScanFiles(context, *files);
 			}
@@ -1419,6 +1435,8 @@ private:
 	unique_ptr<QueryResult> result;
 	shared_ptr<StageWakeHandle> wake_handle;
 	shared_ptr<std::atomic<bool>> stage_finished_sent;
+	// Direct streaming (non-MATERIALIZED, non-spooled) input exchanges read by this stage, closed on cancel.
+	vector<uint32_t> direct_input_exchanges;
 	unique_ptr<ColumnDataCollection> collected;
 	unique_ptr<RangeRouter> range_router;
 };

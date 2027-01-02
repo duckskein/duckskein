@@ -591,22 +591,29 @@ TEST_CASE("duckskein_exchange_mode selects direct, object_store, and auto spooli
 		                            coordinator, auto_selected));
 		REQUIRE(auto_selected);
 
-		// AUTO at exact fanout threshold (8 * 8 = 64) auto-spools even with 0 estimated bytes.
+		// AUTO at exact fanout threshold (8 * 8 = 64) requires meaningful volume (>= AUTO_SPOOL_FANOUT_MIN_BYTES) so
+		// tiny exchanges stay direct (preserving AQE eligibility on W >= 8 clusters).
 		Exchange high_fanout;
 		high_fanout.kind = ExchangeKind::REPARTITION;
 		high_fanout.producers = {0, 1, 2, 3, 4, 5, 6, 7};
 		high_fanout.consumers = {0, 1, 2, 3, 4, 5, 6, 7};
-		REQUIRE(
+		REQUIRE_FALSE(
 		    ShouldSpoolExchange(high_fanout, 0, ExchangeMode::AUTO, "/tmp/spool", /*coordinator=*/8, auto_selected));
+		REQUIRE_FALSE(auto_selected);
+		REQUIRE_FALSE(ShouldSpoolExchange(high_fanout, DistributedCostModel::AUTO_SPOOL_FANOUT_MIN_BYTES - 1,
+		                                  ExchangeMode::AUTO, "/tmp/spool", /*coordinator=*/8, auto_selected));
+		REQUIRE_FALSE(auto_selected);
+		REQUIRE(ShouldSpoolExchange(high_fanout, DistributedCostModel::AUTO_SPOOL_FANOUT_MIN_BYTES, ExchangeMode::AUTO,
+		                            "/tmp/spool", /*coordinator=*/8, auto_selected));
 		REQUIRE(auto_selected);
 
-		// AUTO below fanout threshold (7 * 9 = 63) stays direct.
+		// AUTO below fanout threshold (7 * 9 = 63) stays direct even above AUTO_SPOOL_FANOUT_MIN_BYTES.
 		Exchange below_fanout;
 		below_fanout.kind = ExchangeKind::REPARTITION;
 		below_fanout.producers = {0, 1, 2, 3, 4, 5, 6};
 		below_fanout.consumers = {0, 1, 2, 3, 4, 5, 6, 7, 8};
-		REQUIRE_FALSE(
-		    ShouldSpoolExchange(below_fanout, 0, ExchangeMode::AUTO, "/tmp/spool", /*coordinator=*/9, auto_selected));
+		REQUIRE_FALSE(ShouldSpoolExchange(below_fanout, DistributedCostModel::AUTO_SPOOL_FANOUT_MIN_BYTES,
+		                                  ExchangeMode::AUTO, "/tmp/spool", /*coordinator=*/9, auto_selected));
 		REQUIRE_FALSE(auto_selected);
 
 		// Ineligible exchanges (Coordinator consumer/producer, local MATERIALIZED, empty) never spool.
@@ -649,18 +656,42 @@ TEST_CASE("duckskein_exchange_mode selects direct, object_store, and auto spooli
 		Run(coord, "SET duckskein_exchange_mode = 'object_store'");
 		REQUIRE_THAT(cluster.FailDistributed(group_sql), Contains("MISSING_SPOOL_URI"));
 
-		// Verify DistributedCostModel::FromContext reflects exchange_mode.
+		// Verify DistributedCostModel::FromContext reflects exchange_mode and unified ShouldAutoSpool thresholds.
 		{
 			auto &ctx = *coord.context;
-			REQUIRE(DistributedCostModel::FromContext(ctx, 3).IsSpooled());
+			const auto forced_model = DistributedCostModel::FromContext(ctx, 3);
+			REQUIRE(forced_model.IsSpooled());
+			REQUIRE(forced_model.WillSpool(1024.0, 3, 3));
+
 			Run(coord, "SET duckskein_exchange_mode = 'direct'");
-			REQUIRE_FALSE(DistributedCostModel::FromContext(ctx, 8).IsSpooled());
+			const auto direct_model = DistributedCostModel::FromContext(ctx, 8);
+			REQUIRE_FALSE(direct_model.IsSpooled());
+			REQUIRE_FALSE(direct_model.IsAutoSpoolEnabled());
+			REQUIRE_FALSE(direct_model.WillSpool(double(DistributedCostModel::AUTO_SPOOL_MIN_BYTES), 8, 8));
+
 			Run(coord, "SET duckskein_exchange_mode = 'auto'");
 			Run(coord, "SET duckskein_exchange_spool_uri = '" + dir.Path("cost_spool") + "'");
-			REQUIRE_FALSE(DistributedCostModel::FromContext(ctx, 3).IsSpooled());
-			REQUIRE(DistributedCostModel::FromContext(ctx, 8).IsSpooled());
-			// Large worker counts must not overflow worker_count * worker_count.
-			REQUIRE(DistributedCostModel::FromContext(ctx, 1ULL << 32).IsSpooled());
+			const auto auto_w3 = DistributedCostModel::FromContext(ctx, 3);
+			const auto auto_w8 = DistributedCostModel::FromContext(ctx, 8);
+			const auto auto_huge = DistributedCostModel::FromContext(ctx, 1ULL << 32);
+			// In auto mode, IsSpooled() is false (never forces spooling for tiny exchanges on W >= 8).
+			REQUIRE_FALSE(auto_w3.IsSpooled());
+			REQUIRE_FALSE(auto_w8.IsSpooled());
+			REQUIRE(auto_w3.IsAutoSpoolEnabled());
+			REQUIRE(auto_w8.IsAutoSpoolEnabled());
+			// Low fanout (W=3): only spools >= AUTO_SPOOL_MIN_BYTES (64 MiB).
+			REQUIRE_FALSE(auto_w3.WillSpool(double(DistributedCostModel::AUTO_SPOOL_FANOUT_MIN_BYTES), 3, 3));
+			REQUIRE(auto_w3.WillSpool(double(DistributedCostModel::AUTO_SPOOL_MIN_BYTES), 3, 3));
+			// High fanout (W=8, 8*8 >= 64): tiny exchanges stay direct (preserving AQE), >= 4 MiB auto-spools.
+			REQUIRE_FALSE(auto_w8.WillSpool(1024.0, 8, 8));
+			REQUIRE_FALSE(auto_w8.WillSpool(double(DistributedCostModel::AUTO_SPOOL_FANOUT_MIN_BYTES - 1), 8, 8));
+			REQUIRE(auto_w8.WillSpool(double(DistributedCostModel::AUTO_SPOOL_FANOUT_MIN_BYTES), 8, 8));
+			REQUIRE(auto_w8.EffectiveNetCostPerByte(double(DistributedCostModel::AUTO_SPOOL_FANOUT_MIN_BYTES), 8, 8) >
+			        auto_w8.EffectiveNetCostPerByte(1024.0, 8, 8));
+			// Large worker counts must not overflow producers * consumers.
+			REQUIRE_FALSE(auto_huge.WillSpool(1024.0, 1ULL << 32, 1ULL << 32));
+			REQUIRE(
+			    auto_huge.WillSpool(double(DistributedCostModel::AUTO_SPOOL_FANOUT_MIN_BYTES), 1ULL << 32, 1ULL << 32));
 		}
 
 		// 2. direct ignores spool_uri completely.

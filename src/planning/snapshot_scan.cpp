@@ -2495,12 +2495,56 @@ bool TryFreezeSnapshotScan(ClientContext &context, const PhysicalTableScan &scan
 		return false;
 	}
 
+	// Isolate freezing onto a working MultiFileBindData copy so that failing or throwing midway never leaves the
+	// Coordinator's scan.bind_data mutated when falling back to local execution. Preserve exact dynamic types when
+	// base MultiFileList::Copy() or MultiFileReader::Copy() would slice a custom subclass.
+	MultiFileBindData work_bind;
+	work_bind.bind_data = unique_ptr_cast<FunctionData, TableFunctionData>(bind_data.bind_data->Copy());
+	work_bind.interface = bind_data.interface->Copy();
+	work_bind.columns = bind_data.columns;
+	work_bind.reader_bind = bind_data.reader_bind;
+	work_bind.file_options = bind_data.file_options;
+	work_bind.types = bind_data.types;
+	work_bind.names = bind_data.names;
+	work_bind.virtual_columns = bind_data.virtual_columns;
+	work_bind.table_columns = bind_data.table_columns;
+	if (auto copied_list = bind_data.file_list->Copy()) {
+		const auto &orig_list = *bind_data.file_list;
+		const auto &copy_list = *copied_list;
+		work_bind.file_list = typeid(copy_list) == typeid(orig_list) ? shared_ptr<MultiFileList>(std::move(copied_list))
+		                                                             : bind_data.file_list;
+	} else {
+		work_bind.file_list = bind_data.file_list;
+	}
+	bool borrowed_reader = false;
+	if (auto copied_reader = bind_data.multi_file_reader->Copy()) {
+		const auto &orig_reader = *bind_data.multi_file_reader;
+		const auto &copy_reader = *copied_reader;
+		if (typeid(copy_reader) == typeid(orig_reader)) {
+			work_bind.multi_file_reader = std::move(copied_reader);
+		}
+	}
+	if (!work_bind.multi_file_reader) {
+		work_bind.multi_file_reader = std::move(bind_data.multi_file_reader);
+		borrowed_reader = true;
+	}
+	struct RestoreBorrowedReader {
+		MultiFileBindData &orig;
+		MultiFileBindData &work;
+		bool active = false;
+		~RestoreBorrowedReader() {
+			if (active && work.multi_file_reader) {
+				orig.multi_file_reader = std::move(work.multi_file_reader);
+			}
+		}
+	} reader_guard {bind_data, work_bind, borrowed_reader};
+
 	const auto &global_columns =
-	    bind_data.reader_bind.schema.empty() ? bind_data.columns : bind_data.reader_bind.schema;
-	MultiFileGlobalState temp_gstate(*bind_data.file_list);
+	    work_bind.reader_bind.schema.empty() ? work_bind.columns : work_bind.reader_bind.schema;
+	MultiFileGlobalState temp_gstate(*work_bind.file_list);
 	temp_gstate.file_list.InitializeScan(temp_gstate.file_list_scan);
-	temp_gstate.multi_file_reader_state = bind_data.multi_file_reader->InitializeGlobalState(
-	    context, bind_data.file_options, bind_data.reader_bind, temp_gstate.file_list, global_columns, scan.column_ids);
+	temp_gstate.multi_file_reader_state = work_bind.multi_file_reader->InitializeGlobalState(
+	    context, work_bind.file_options, work_bind.reader_bind, temp_gstate.file_list, global_columns, scan.column_ids);
 	if (temp_gstate.multi_file_reader_state && temp_gstate.multi_file_reader_state->RequiresExtraColumns()) {
 		obstacle = "lakehouse scan requires catalog-dependent extra columns";
 		return false;
@@ -2508,19 +2552,19 @@ bool TryFreezeSnapshotScan(ClientContext &context, const PhysicalTableScan &scan
 	temp_gstate.column_indexes = scan.column_ids;
 	temp_gstate.filters = scan.table_filters.get();
 	temp_gstate.op = &scan;
-	temp_gstate.global_state = bind_data.interface->InitializeGlobalState(context, bind_data, temp_gstate);
+	temp_gstate.global_state = work_bind.interface->InitializeGlobalState(context, work_bind, temp_gstate);
 
-	const auto all_files = bind_data.file_list->GetAllFiles();
+	const auto all_files = work_bind.file_list->GetAllFiles();
 
 	FrozenSnapshotScan frozen;
 	frozen.function = BoundTableFunction(snapshot_fn);
-	frozen.file_options = bind_data.file_options;
-	frozen.reader_bind = bind_data.reader_bind;
-	frozen.columns = bind_data.columns;
-	frozen.types = bind_data.types;
-	frozen.names = bind_data.names;
-	frozen.virtual_columns = bind_data.virtual_columns;
-	frozen.table_columns = bind_data.table_columns;
+	frozen.file_options = work_bind.file_options;
+	frozen.reader_bind = work_bind.reader_bind;
+	frozen.columns = work_bind.columns;
+	frozen.types = work_bind.types;
+	frozen.names = work_bind.names;
+	frozen.virtual_columns = work_bind.virtual_columns;
+	frozen.table_columns = work_bind.table_columns;
 	frozen.named_parameters = source_tf_data->options.named_parameters;
 	frozen.multi_file_scan = source_tf_data->options.multi_file_scan;
 
@@ -2553,8 +2597,8 @@ bool TryFreezeSnapshotScan(ClientContext &context, const PhysicalTableScan &scan
 			return false;
 		}
 		MultiFileReaderData reader_data(orig_file);
-		reader_data.reader = bind_data.multi_file_reader->CreateReader(context, *temp_gstate.global_state, orig_file,
-		                                                               file_idx, bind_data);
+		reader_data.reader = work_bind.multi_file_reader->CreateReader(context, *temp_gstate.global_state, orig_file,
+		                                                               file_idx, work_bind);
 		const auto *file_reader = dynamic_cast<const TableFunctionFileReader *>(reader_data.reader.get());
 		if (!file_reader || !StringUtil::CIEquals(file_reader->GetReaderType(), "parquet") ||
 		    file_reader->GetFunction().bind != snapshot_info->function.bind) {
@@ -2592,8 +2636,8 @@ bool TryFreezeSnapshotScan(ClientContext &context, const PhysicalTableScan &scan
 		const bool use_cast_map = file_reader->UseCastMap();
 
 		reader_data.reader->file_list_idx = file_idx;
-		const auto init_result = bind_data.multi_file_reader->InitializeReader(
-		    reader_data, bind_data, global_columns, scan.column_ids, scan.table_filters.get(), context, temp_gstate);
+		const auto init_result = work_bind.multi_file_reader->InitializeReader(
+		    reader_data, work_bind, global_columns, scan.column_ids, scan.table_filters.get(), context, temp_gstate);
 		if (init_result == ReaderInitializeType::SKIP_READING_FILE) {
 			continue;
 		}
@@ -2605,7 +2649,7 @@ bool TryFreezeSnapshotScan(ClientContext &context, const PhysicalTableScan &scan
 		SnapshotFileEntry snapshot_entry;
 		snapshot_entry.file = file_reader->file;
 		uint64_t size_bytes = UNKNOWN_FILE_BYTES;
-		if (!ResolveSnapshotFile(context, scan, bind_data, snapshot_entry.file, size_bytes)) {
+		if (!ResolveSnapshotFile(context, scan, work_bind, snapshot_entry.file, size_bytes)) {
 			obstacle = "Workers cannot open the files of a scan under the names that the statement uses";
 			return false;
 		}
@@ -2678,7 +2722,7 @@ bool TryFreezeSnapshotScan(ClientContext &context, const PhysicalTableScan &scan
 		}
 		// Verify that Worker-side SnapshotMultiFileReader (base CreateMapping + frozen constant_columns) will produce
 		// the exact same filters, expressions, expression_map, column_indexes, and virtual column bindings.
-		if (!VerifyMatchesReferenceMapping(context, scan, bind_data, global_columns, temp_gstate, *file_reader,
+		if (!VerifyMatchesReferenceMapping(context, scan, work_bind, global_columns, temp_gstate, *file_reader,
 		                                   reader_data, orig_columns, use_cast_map, file_idx, snapshot_entry,
 		                                   obstacle)) {
 			return false;
@@ -2719,7 +2763,7 @@ bool TryFreezeSnapshotScan(ClientContext &context, const PhysicalTableScan &scan
 						hive_parsed = true;
 					}
 					const auto it = parsed_hive.find(hp.value);
-					if (it == parsed_hive.end() || bind_data.file_options.GetHivePartitionValue(
+					if (it == parsed_hive.end() || work_bind.file_options.GetHivePartitionValue(
 					                                   it->second, hp.value, context) != constant.second) {
 						conflicting_hive_cols.insert(hp.index);
 					}

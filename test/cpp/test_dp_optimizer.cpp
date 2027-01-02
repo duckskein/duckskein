@@ -59,10 +59,14 @@ TEST_CASE("DistributedCostModel satisfies analytical calibration invariants (DSK
 	REQUIRE(!compressed.IsSpooled());
 	REQUIRE(compressed.WorkerCount() == 4);
 	REQUIRE(compressed.MaxBroadcastBytes() == Approx(64.0 * 1024.0 * 1024.0));
+	REQUIRE(compressed.MaxQueryBroadcastBytes() == Approx(128.0 * 1024.0 * 1024.0));
 	REQUIRE(compressed.CanBroadcastBytes(1024.0));
 	REQUIRE(!compressed.CanBroadcastBytes(128.0 * 1024.0 * 1024.0));
+	REQUIRE(compressed.CanBroadcastWithinBudget(60.0 * 1024.0 * 1024.0, 60.0 * 1024.0 * 1024.0));
+	REQUIRE(!compressed.CanBroadcastWithinBudget(60.0 * 1024.0 * 1024.0, 80.0 * 1024.0 * 1024.0));
 
-	// Coordinator broadcast scales linearly with worker_count (no quadratic W^2 scaling bug).
+	// Coordinator broadcast prices single-NIC Coordinator egress super-linearly (W^2 * bytes * net in W * wall_time
+	// units), so doubling W from 4 to 8 increases cost by ~3.7x instead of ~2x.
 	DistributedCostConfig w4_cfg = cfg;
 	DistributedCostConfig w8_cfg = cfg;
 	w8_cfg.worker_count = 8;
@@ -71,8 +75,8 @@ TEST_CASE("DistributedCostModel satisfies analytical calibration invariants (DSK
 	const double cb4 = m4.CoordinatorBroadcastCost(10000.0, 1000000.0) - DistributedCostModel::STAGE_STARTUP_COST;
 	const double cb8 = m8.CoordinatorBroadcastCost(10000.0, 1000000.0) - DistributedCostModel::STAGE_STARTUP_COST;
 	const double ratio = cb8 / cb4;
-	REQUIRE(ratio > 1.9);
-	REQUIRE(ratio < 2.2);
+	REQUIRE(ratio > 3.2);
+	REQUIRE(ratio < 4.0);
 
 	// Single-worker cluster incurs zero inter-worker repartition or broadcast cost.
 	DistributedCostConfig single_cfg;
@@ -102,6 +106,37 @@ TEST_CASE("DistributedCostModel satisfies analytical calibration invariants (DSK
 	REQUIRE(compressed.RuntimeFilterFactor(50.0, 1000.0, 100.0, false) < 1.0);
 	REQUIRE(compressed.RuntimeFilterFactor(500.0, 1000.0, 100.0, true) < 1.0);
 	REQUIRE(compressed.RuntimeFilterFactor(1.0, 100000.0, 1.0, true) >= 0.15);
+
+	// Coordinator-involved exchanges never spool: CoordinatorBroadcastCost and Coordinator-target GatherCost must stay
+	// invariant across direct, auto-spool, and object_store modes, while Worker-to-single-Worker GatherCost reflects
+	// spooling overhead once WillSpool triggers.
+	DistributedCostConfig direct_8;
+	direct_8.worker_count = 8;
+	direct_8.compression_enabled = true;
+	direct_8.spooled = false;
+	direct_8.auto_spool_enabled = false;
+	DistributedCostConfig auto_8 = direct_8;
+	auto_8.auto_spool_enabled = true;
+	DistributedCostConfig obj_8 = direct_8;
+	obj_8.spooled = true;
+	const DistributedCostModel m_direct(direct_8);
+	const DistributedCostModel m_auto(auto_8);
+	const DistributedCostModel m_obj(obj_8);
+	const double large_bytes = 128.0 * 1024.0 * 1024.0;
+	REQUIRE(m_direct.DirectNetCostPerByte() == Approx(m_auto.DirectNetCostPerByte()));
+	REQUIRE(m_direct.DirectNetCostPerByte() == Approx(m_obj.DirectNetCostPerByte()));
+	REQUIRE(m_direct.CoordinatorBroadcastCost(100000.0, large_bytes) ==
+	        Approx(m_auto.CoordinatorBroadcastCost(100000.0, large_bytes)));
+	REQUIRE(m_direct.CoordinatorBroadcastCost(100000.0, large_bytes) ==
+	        Approx(m_obj.CoordinatorBroadcastCost(100000.0, large_bytes)));
+	REQUIRE(m_direct.GatherCost(100000.0, large_bytes) == Approx(m_auto.GatherCost(100000.0, large_bytes)));
+	REQUIRE(m_direct.GatherCost(100000.0, large_bytes) == Approx(m_obj.GatherCost(100000.0, large_bytes)));
+	REQUIRE(m_auto.GatherCost(100000.0, large_bytes, /*to_coordinator=*/false) >
+	        m_direct.GatherCost(100000.0, large_bytes, /*to_coordinator=*/false));
+	REQUIRE(m_obj.GatherCost(100000.0, large_bytes, /*to_coordinator=*/false) >
+	        m_direct.GatherCost(100000.0, large_bytes, /*to_coordinator=*/false));
+	REQUIRE(m_auto.GatherCost(100000.0, large_bytes, /*to_coordinator=*/false) ==
+	        Approx(m_obj.GatherCost(100000.0, large_bytes, /*to_coordinator=*/false)));
 }
 
 TEST_CASE("Replicated MATERIALIZED exchange round-trips and validates wire invariants (DSK-EXCHANGE-020)",

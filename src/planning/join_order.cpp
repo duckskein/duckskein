@@ -33,7 +33,7 @@ struct StatementInfo {
 	struct Column {
 		double bytes = 0;
 		idx_t uses = 0;
-		bool is_boolean = false;
+		bool is_low_cardinality = false;
 	};
 	// Partitioning required by a LogicalAggregate (GROUP BY) or LogicalWindow (PARTITION BY) above a subtree.
 	struct RequiredDistribution {
@@ -175,11 +175,13 @@ public:
 				continue;
 			}
 			const auto &zest = z_it->second;
-			if (!zest.used_zonemap && zest.column_domains.empty()) {
+			auto &rstats = relation_stats[entry.second.index];
+			const bool has_refined_card =
+			    zest.used_zonemap || (zest.base_cardinality > 0 && zest.estimated_cardinality < rstats.cardinality);
+			if (!has_refined_card && zest.column_domains.empty()) {
 				continue;
 			}
-			auto &rstats = relation_stats[entry.second.index];
-			if (zest.used_zonemap) {
+			if (has_refined_card) {
 				zonemap_filtered_relations.insert(entry.second.index);
 				rstats.cardinality = zest.estimated_cardinality;
 				rstats.row_retention = zest.row_retention;
@@ -307,6 +309,32 @@ public:
 			}
 		}
 
+		const idx_t low_card_threshold = LowCardinalityKeyThreshold(dist_cost.WorkerCount());
+		for (const auto &rstats : relation_stats) {
+			for (const auto &col : rstats.columns) {
+				if (col.total_domain.source == DistinctCountSource::CARDINALITY ||
+				    col.total_domain.distinct_count == 0 || col.total_domain.distinct_count > low_card_threshold) {
+					continue;
+				}
+				ColumnBinding normalized;
+				if (TryNormalize(col.binding, normalized)) {
+					const auto bit_it = key_bits.find(normalized);
+					if (bit_it != key_bits.end()) {
+						low_cardinality_bits |= bit_it->second;
+					}
+				}
+			}
+		}
+		if (low_cardinality_bits != 0) {
+			interesting_keysets.erase(std::remove_if(interesting_keysets.begin(), interesting_keysets.end(),
+			                                         [&](KeySet set) { return (set & ~low_cardinality_bits) == 0; }),
+			                          interesting_keysets.end());
+			if ((root_required_keys & ~low_cardinality_bits) == 0) {
+				root_required_keys = 0;
+				root_full_repartition = false;
+			}
+		}
+
 		auto &estimator = cost_model.GetCardinalityEstimator();
 		estimator.Initialize(relation_stats, query_graph_manager.GetJoinOperators());
 		for (idx_t i = 0; i < relation_stats.size(); i++) {
@@ -376,7 +404,7 @@ public:
 				if (all_known && bits != 0) {
 					const auto &leaf = *result.candidates[0].node;
 					AddCandidate(result, leaf, Placement {false, bits}, Placement {}, Placement {});
-					if ((bits & ~boolean_bits) != 0) {
+					if ((bits & ~low_cardinality_bits) != 0) {
 						AddInterestingKeySet(bits);
 					}
 				}
@@ -476,7 +504,7 @@ protected:
 					continue;
 				}
 				const bool right_on_coord = right_input->placement.on_coordinator;
-				if (keys.found && !right_on_coord && !dist_cost.CanBroadcastBytes(right_bytes)) {
+				if (keys.found && !dist_cost.CanBroadcastBytes(right_bytes)) {
 					continue;
 				}
 				const double bcast_cost = right_on_coord ? dist_cost.CoordinatorBroadcastCost(right_rows, right_bytes)
@@ -495,7 +523,7 @@ protected:
 					continue;
 				}
 				const bool left_on_coord = left_input->placement.on_coordinator;
-				if (keys.found && !left_on_coord && !dist_cost.CanBroadcastBytes(left_bytes)) {
+				if (keys.found && !dist_cost.CanBroadcastBytes(left_bytes)) {
 					continue;
 				}
 				const double bcast_cost = left_on_coord ? dist_cost.CoordinatorBroadcastCost(left_rows, left_bytes)
@@ -543,7 +571,7 @@ protected:
 				idx_t emitted_count = 0;
 				for (const auto target : interesting_keysets) {
 					const KeySet sub = target & all_left;
-					if (sub == 0 || sub == all_left || (sub & ~boolean_bits) == 0) {
+					if (sub == 0 || sub == all_left || (sub & ~low_cardinality_bits) == 0) {
 						continue;
 					}
 					if (std::find(emitted.begin(), emitted.begin() + emitted_count, sub) !=
@@ -782,20 +810,20 @@ private:
 			}
 		}
 		for (const auto &col_entry : statement.columns) {
-			if (!col_entry.second.is_boolean) {
+			if (!col_entry.second.is_low_cardinality) {
 				continue;
 			}
 			ColumnBinding normalized;
 			if (TryNormalize(col_entry.first, normalized)) {
 				const auto bit_it = key_bits.find(normalized);
 				if (bit_it != key_bits.end()) {
-					boolean_bits |= bit_it->second;
+					low_cardinality_bits |= bit_it->second;
 				}
 			}
 		}
 		for (const auto &edge : edge_keys) {
 			for (const auto &rel_entry : edge.second) {
-				if ((rel_entry.second & ~boolean_bits) != 0) {
+				if ((rel_entry.second & ~low_cardinality_bits) != 0) {
 					AddInterestingKeySet(rel_entry.second);
 				}
 			}
@@ -814,7 +842,7 @@ private:
 					req_bits |= bit_it->second;
 				}
 			}
-			if (!all_normalized || req_bits == 0 || (req_bits & ~boolean_bits) == 0) {
+			if (!all_normalized || req_bits == 0 || (req_bits & ~low_cardinality_bits) == 0) {
 				continue;
 			}
 			AddInterestingKeySet(req_bits);
@@ -830,7 +858,7 @@ private:
 		for (idx_t i = 0; i < base_count && interesting_keysets.size() < MAX_INTERESTING_KEYSETS; i++) {
 			for (idx_t j = i + 1; j < base_count && interesting_keysets.size() < MAX_INTERESTING_KEYSETS; j++) {
 				const KeySet inter = interesting_keysets[i] & interesting_keysets[j];
-				if (inter != 0 && (inter & ~boolean_bits) != 0) {
+				if (inter != 0 && (inter & ~low_cardinality_bits) != 0) {
 					AddInterestingKeySet(inter);
 				}
 			}
@@ -838,9 +866,6 @@ private:
 	}
 
 	bool IsFiltered(const JoinRelationSet &set) const {
-		if (set.count > 1) {
-			return true;
-		}
 		for (idx_t i = 0; i < set.count; i++) {
 			if (filtered_relations.count(set.relations[i].index)) {
 				return true;
@@ -869,7 +894,7 @@ private:
 	vector<Column> columns;
 	column_binding_map_t<KeySet> key_bits;
 	KeySet next_key_bit = 1;
-	KeySet boolean_bits = 0;
+	KeySet low_cardinality_bits = 0;
 	vector<KeySet> interesting_keysets;
 	KeySet root_required_keys = 0;
 	bool root_full_repartition = false;
@@ -879,9 +904,11 @@ private:
 class ClusterJoinOrderSearch : public JoinOrderSearch {
 public:
 	ClusterJoinOrderSearch(ClientContext &context_p, const LogicalOperator &plan,
-	                       const DistributedCostModel &dist_cost_p)
-	    : context(context_p), dist_cost(dist_cost_p) {
+	                       const DistributedCostModel &dist_cost_p, shared_ptr<ParquetWidthCache> width_cache_p)
+	    : context(context_p), dist_cost(dist_cost_p),
+	      parquet_width_cache(width_cache_p ? std::move(width_cache_p) : make_shared_ptr<ParquetWidthCache>()) {
 		ReadStatement(plan);
+		EnrichColumnMetadata();
 	}
 
 	unique_ptr<PlanEnumerator> CreateEnumerator(QueryGraphManager &query_graph_manager, CostModel &cost_model,
@@ -960,6 +987,31 @@ private:
 		return mapped;
 	}
 
+	void EnrichColumnMetadata() {
+		for (auto &entry : statement.columns) {
+			ColumnBinding resolved = entry.first;
+			for (idx_t hops = 0; hops < 64; hops++) {
+				const auto alias_it = statement.projection_aliases.find(resolved);
+				if (alias_it == statement.projection_aliases.end()) {
+					break;
+				}
+				resolved = alias_it->second;
+			}
+			const auto z_it = statement.zonemap_estimates.find(resolved.table_index);
+			if (z_it == statement.zonemap_estimates.end()) {
+				continue;
+			}
+			const auto &zest = z_it->second;
+			const auto w_it = zest.column_widths.find(resolved);
+			if (w_it != zest.column_widths.end()) {
+				entry.second.bytes = MaxValue(entry.second.bytes, w_it->second);
+			}
+			if (zest.low_cardinality_columns.count(resolved) > 0) {
+				entry.second.is_low_cardinality = true;
+			}
+		}
+	}
+
 	// Walks the logical plan bottom-up to collect Coordinator-bound tables, column widths, and single-table Hive
 	// partition placements (propagated through row-wise filters and views/projections).
 	SubtreeInfo ReadStatement(const LogicalOperator &op) {
@@ -967,17 +1019,27 @@ private:
 		if (op.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE) {
 			const auto &cte = op.Cast<LogicalMaterializedCTE>();
 			const auto body_info = ReadStatement(*cte.children[0]);
-			const auto prev = cte_on_coordinator.find(cte.table_index);
-			const bool had_prev = prev != cte_on_coordinator.end();
-			const bool prev_val = had_prev ? prev->second : false;
+			const auto prev_coord = cte_on_coordinator.find(cte.table_index);
+			const bool had_prev_coord = prev_coord != cte_on_coordinator.end();
+			const bool prev_coord_val = had_prev_coord ? prev_coord->second : false;
+			const auto prev_filt = cte_is_filtered.find(cte.table_index);
+			const bool had_prev_filt = prev_filt != cte_is_filtered.end();
+			const bool prev_filt_val = had_prev_filt ? prev_filt->second : false;
 			cte_on_coordinator[cte.table_index] = body_info.on_coordinator;
+			cte_is_filtered[cte.table_index] = body_info.is_filtered;
 			const auto consumer_info = ReadStatement(*cte.children[1]);
-			if (had_prev) {
-				cte_on_coordinator[cte.table_index] = prev_val;
+			if (had_prev_coord) {
+				cte_on_coordinator[cte.table_index] = prev_coord_val;
 			} else {
 				cte_on_coordinator.erase(cte.table_index);
 			}
+			if (had_prev_filt) {
+				cte_is_filtered[cte.table_index] = prev_filt_val;
+			} else {
+				cte_is_filtered.erase(cte.table_index);
+			}
 			info.on_coordinator = body_info.on_coordinator || consumer_info.on_coordinator;
+			info.is_filtered = consumer_info.is_filtered;
 			info.tables.insert(info.tables.end(), body_info.tables.begin(), body_info.tables.end());
 			info.tables.insert(info.tables.end(), consumer_info.tables.begin(), consumer_info.tables.end());
 			info.output_tables = consumer_info.output_tables;
@@ -988,7 +1050,6 @@ private:
 			for (const auto &child : op.children) {
 				child_infos.push_back(ReadStatement(*child));
 				info.on_coordinator |= child_infos.back().on_coordinator;
-				info.is_filtered |= child_infos.back().is_filtered;
 				info.tables.insert(info.tables.end(), child_infos.back().tables.begin(),
 				                   child_infos.back().tables.end());
 			}
@@ -1000,12 +1061,16 @@ private:
 			switch (op.type) {
 			case LogicalOperatorType::LOGICAL_GET: {
 				const auto &get = op.Cast<LogicalGet>();
-				info.is_filtered = get.table_filters.HasFilters();
+				info.is_filtered = get.table_filters.HasFilters() || get.table_filters.HasMultiColumnFilters();
 				info.on_coordinator = !ReadsFiles(op);
 				if (!info.on_coordinator) {
 					EstimateRowsByFileSize(context, get);
-					auto zest = EstimateParquetZonemapScan(context, get);
-					if (zest.used_zonemap || !zest.column_domains.empty()) {
+					auto zest = EstimateParquetZonemapScan(context, get, {}, dist_cost.WorkerCount(),
+					                                       parquet_width_cache.get());
+					if (zest.used_zonemap ||
+					    (zest.base_cardinality > 0 && zest.estimated_cardinality < zest.base_cardinality) ||
+					    !zest.column_domains.empty() || !zest.column_widths.empty() ||
+					    !zest.low_cardinality_columns.empty()) {
 						statement.zonemap_estimates[get.table_index] = std::move(zest);
 					}
 					info.partition_keys =
@@ -1030,8 +1095,12 @@ private:
 						for (const auto &expr : filter.expressions) {
 							extra.push_back(expr.get());
 						}
-						auto zest = EstimateParquetZonemapScan(context, get, extra);
-						if (zest.used_zonemap || !zest.column_domains.empty()) {
+						auto zest = EstimateParquetZonemapScan(context, get, extra, dist_cost.WorkerCount(),
+						                                       parquet_width_cache.get());
+						if (zest.used_zonemap ||
+						    (zest.base_cardinality > 0 && zest.estimated_cardinality < zest.base_cardinality) ||
+						    !zest.column_domains.empty() || !zest.column_widths.empty() ||
+						    !zest.low_cardinality_columns.empty()) {
 							statement.zonemap_estimates[get.table_index] = std::move(zest);
 						}
 					}
@@ -1042,6 +1111,7 @@ private:
 				break;
 			case LogicalOperatorType::LOGICAL_SECURE_VIEW:
 				if (!child_infos.empty()) {
+					info.is_filtered = child_infos[0].is_filtered;
 					info.partition_keys = std::move(child_infos[0].partition_keys);
 					info.output_tables = std::move(child_infos[0].output_tables);
 					info.direct_tables = std::move(child_infos[0].direct_tables);
@@ -1057,6 +1127,7 @@ private:
 					}
 				}
 				if (child_infos.size() == 1) {
+					info.is_filtered = child_infos[0].is_filtered;
 					info.direct_tables = std::move(child_infos[0].direct_tables);
 					if (!child_infos[0].partition_keys.empty()) {
 						info.partition_keys = ProjectPartitionKeys(proj, child_infos[0].partition_keys);
@@ -1083,6 +1154,9 @@ private:
 						    {std::move(bindings), child_infos[0].direct_tables, full_repartition});
 					}
 				}
+				if (child_infos.size() == 1) {
+					info.is_filtered = child_infos[0].is_filtered;
+				}
 				for (const auto &index : op.GetTableIndex()) {
 					info.output_tables.insert(index);
 				}
@@ -1090,6 +1164,7 @@ private:
 			}
 			case LogicalOperatorType::LOGICAL_WINDOW: {
 				if (child_infos.size() == 1) {
+					info.is_filtered = child_infos[0].is_filtered;
 					bool recorded_direct = false;
 					for (const auto &expr : op.expressions) {
 						const auto &wexpr = expr->Cast<BoundWindowExpression>();
@@ -1120,6 +1195,12 @@ private:
 			case LogicalOperatorType::LOGICAL_TOP_N:
 			case LogicalOperatorType::LOGICAL_ORDER_BY:
 			case LogicalOperatorType::LOGICAL_DISTINCT:
+				if (op.type == LogicalOperatorType::LOGICAL_LIMIT || op.type == LogicalOperatorType::LOGICAL_SAMPLE ||
+				    op.type == LogicalOperatorType::LOGICAL_TOP_N) {
+					info.is_filtered = true;
+				} else if (child_infos.size() == 1) {
+					info.is_filtered = child_infos[0].is_filtered;
+				}
 				// An ordering, deduplicating, or row-slicing operator directly over a single scan (not over a join)
 				// breaks its file partitioning.
 				if (child_infos.size() == 1 && !child_infos[0].partition_keys.empty()) {
@@ -1153,6 +1234,7 @@ private:
 					const bool left_only = join_type == JoinType::SEMI || join_type == JoinType::ANTI;
 					const bool right_only = join_type == JoinType::RIGHT_SEMI || join_type == JoinType::RIGHT_ANTI;
 					if (left_only || right_only) {
+						info.is_filtered = true;
 						const idx_t kept = left_only ? 0 : 1;
 						const idx_t dropped = left_only ? 1 : 0;
 						if (!child_infos[kept].partition_keys.empty() && !child_infos[dropped].tables.empty()) {
@@ -1179,6 +1261,8 @@ private:
 				const auto &ref = op.Cast<LogicalCTERef>();
 				const auto it = cte_on_coordinator.find(ref.cte_index);
 				info.on_coordinator = it == cte_on_coordinator.end() ? true : it->second;
+				const auto fit = cte_is_filtered.find(ref.cte_index);
+				info.is_filtered = fit != cte_is_filtered.end() && fit->second;
 				info.output_tables.insert(ref.table_index);
 				break;
 			}
@@ -1208,11 +1292,14 @@ private:
 			}
 		}
 		if (info.is_filtered) {
-			for (const auto &index : op.GetTableIndex()) {
+			// Record only this operator's own table index (or the sole table below a single-table filter/limit) so
+			// binary joins never propagate `filtered` virally to unrelated sibling tables.
+			const auto own = op.GetTableIndex();
+			for (const auto &index : own) {
 				statement.filtered_tables.insert(index);
 			}
-			for (const auto &index : info.output_tables) {
-				statement.filtered_tables.insert(index);
+			if (own.empty() && info.output_tables.size() == 1) {
+				statement.filtered_tables.insert(*info.output_tables.begin());
 			}
 		}
 		LogicalOperatorVisitor::EnumerateExpressions(op, [&](const unique_ptr<Expression> *expression) {
@@ -1221,7 +1308,7 @@ private:
 				    auto &used = statement.columns[column.Binding()];
 				    used.bytes = EstimateValueBytes(column.GetReturnType());
 				    used.uses++;
-				    used.is_boolean |= column.GetReturnType().id() == LogicalTypeId::BOOLEAN;
+				    used.is_low_cardinality |= column.GetReturnType().id() == LogicalTypeId::BOOLEAN;
 			    });
 		});
 		return info;
@@ -1230,14 +1317,17 @@ private:
 	ClientContext &context;
 	const DistributedCostModel dist_cost;
 	StatementInfo statement;
+	shared_ptr<ParquetWidthCache> parquet_width_cache;
 	unordered_map<TableIndex, bool> cte_on_coordinator;
+	unordered_map<TableIndex, bool> cte_is_filtered;
 };
 
 } // namespace
 
 unique_ptr<JoinOrderSearch> MakeJoinOrderSearch(ClientContext &context, const LogicalOperator &statement,
-                                                const DistributedCostModel &cost_model) {
-	return make_uniq<ClusterJoinOrderSearch>(context, statement, cost_model);
+                                                const DistributedCostModel &cost_model,
+                                                shared_ptr<ParquetWidthCache> width_cache) {
+	return make_uniq<ClusterJoinOrderSearch>(context, statement, cost_model, std::move(width_cache));
 }
 
 } // namespace duckskein
