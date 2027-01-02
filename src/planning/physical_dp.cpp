@@ -218,7 +218,11 @@ public:
 	PhysicalDPPlan Run(PhysicalOperator &root) {
 		reads_local_files = SubtreeReadsLocalFiles(root);
 		// Pass 0: Bottom-up Parquet column-width & verified low-cardinality metadata propagation.
-		AnalyzeColumnMetadata(root);
+		// Skip extra Parquet footer inspection on simple scan/filter/projection/ungrouped-aggregate/limit plans
+		// where no operator compares broadcast vs shuffle costs or inspects low-cardinality skew.
+		if (PlanNeedsScanColumnMetadata(root)) {
+			AnalyzeColumnMetadata(root);
+		}
 		// Pass 1: Top-down demand analysis + global CTE optimization (handles arbitrarily nested CTEs in O(N)).
 		CollectDemands(root, /*preferred=*/ {}, /*as_broadcast_side=*/false, /*in_secure_view=*/false,
 		               /*order_matters=*/true);
@@ -230,6 +234,42 @@ public:
 	}
 
 private:
+	static bool HasExchangeChoosingOperator(const PhysicalOperator &op) {
+		switch (op.type) {
+		case PhysicalOperatorType::TABLE_SCAN:
+		case PhysicalOperatorType::PROJECTION:
+		case PhysicalOperatorType::FILTER:
+		case PhysicalOperatorType::SECURE_VIEW:
+		case PhysicalOperatorType::UNGROUPED_AGGREGATE:
+		case PhysicalOperatorType::LIMIT:
+		case PhysicalOperatorType::STREAMING_LIMIT:
+		case PhysicalOperatorType::TOP_N:
+		case PhysicalOperatorType::DUMMY_SCAN:
+		case PhysicalOperatorType::EMPTY_RESULT:
+		case PhysicalOperatorType::COLUMN_DATA_SCAN:
+			break;
+		default:
+			return true;
+		}
+		for (const auto &child : op.children) {
+			if (HasExchangeChoosingOperator(child.get())) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	static bool PlanNeedsScanColumnMetadata(const PhysicalOperator &root) {
+		if (HasExchangeChoosingOperator(root)) {
+			return true;
+		}
+		// Simple gather-only queries still need scan varlen widths when variable-size columns cross the root Gather
+		// exchange (e.g. for accurate auto-spool byte estimates), but not when an ungrouped aggregate or projection
+		// collapses them into fixed-size scalars locally on each Worker.
+		return std::any_of(root.types.begin(), root.types.end(),
+		                   [](const LogicalType &t) { return !TypeIsConstantSize(t.InternalType()); });
+	}
+
 	struct ColumnMeta {
 		vector<double> bytes;
 		vector<bool> low_card;

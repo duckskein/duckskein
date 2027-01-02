@@ -463,9 +463,30 @@ bool HasPhysicalPlan(const LogicalOperator &plan) {
 	}
 }
 
+bool HasLogicalJoin(const LogicalOperator &op) {
+	switch (op.type) {
+	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+	case LogicalOperatorType::LOGICAL_ANY_JOIN:
+	case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
+	case LogicalOperatorType::LOGICAL_ASOF_JOIN:
+	case LogicalOperatorType::LOGICAL_DELIM_JOIN:
+	case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
+	case LogicalOperatorType::LOGICAL_POSITIONAL_JOIN:
+		return true;
+	default:
+		break;
+	}
+	for (const auto &child : op.children) {
+		if (HasLogicalJoin(*child)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 unique_ptr<JoinOrderSearch> SearchJoinOrder(OptimizerExtensionInput &input, const LogicalOperator &plan) {
 	StatementPlacement placement;
-	if (!HasPhysicalPlan(plan) || !FindRefusal(plan).empty()) {
+	if (!HasPhysicalPlan(plan) || !HasLogicalJoin(plan) || !FindRefusal(plan).empty()) {
 		return nullptr;
 	}
 	placement.settings = QuerySettings::Read(input.context);

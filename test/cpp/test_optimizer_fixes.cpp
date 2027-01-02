@@ -18,6 +18,7 @@
 #include "duckskein/planning/plan_operators.hpp"
 #include "duckskein/planning/runtime_filter_planner.hpp"
 
+#include <fstream>
 #include <limits>
 
 using namespace duckdb;
@@ -661,5 +662,44 @@ TEST_CASE("General-OLAP: Wide Parquet column widths, query-wide broadcast budget
 		REQUIRE(CountSubstr(plan_wide, "Kind: BROADCAST") == 0);
 		REQUIRE(CountSubstr(plan_wide, "Kind: REPARTITION") >= 2);
 		Run(con, "RESET memory_limit");
+	}
+
+	SECTION("Simple scan/ungrouped-aggregate plans skip redundant Parquet footer inspection") {
+		TestDirectory dir;
+		TestCluster cluster(2, 1);
+		auto &con = cluster.Coordinator();
+
+		const string pq_path = dir.Path("prefetch_overlap.parquet");
+		const string prof_path = dir.Path("prefetch_overlap.json");
+		Run(con, "SET threads = 1");
+		Run(con, "SET parquet_prefetch_column_gap = 16384");
+		Run(con, "SET enable_external_file_cache = false");
+		Run(con, "COPY (SELECT hash(i)::VARCHAR AS a, CASE WHEN i % 100 = 50 THEN 51 ELSE i % 100 END AS c, "
+		         "             hash(i + 1)::VARCHAR AS b FROM range(12288) t(i)) TO '" +
+		             pq_path +
+		             "' (FORMAT PARQUET, ROW_GROUP_SIZE 2048, COMPRESSION 'uncompressed', WRITE_BLOOM_FILTER FALSE)");
+
+		Run(con, "SET enable_profiling = 'json'");
+		Run(con, "SET profiling_output = '" + prof_path + "'");
+		Run(con, "SET tracked_metrics = ['io.total_bytes_read']");
+		auto res = con.Query("SELECT sum(length(a) + length(b)) FROM read_parquet('" + pq_path + "') WHERE c = 50");
+		REQUIRE(!res->HasError());
+		auto chunk = res->Fetch();
+		REQUIRE(chunk);
+		REQUIRE(chunk->size() == 1);
+		REQUIRE(chunk->GetValue(0, 0).IsNull());
+		Run(con, "PRAGMA disable_profiling");
+
+		// Parse io.total_bytes_read from the profiling JSON without requiring the json extension.
+		std::ifstream in(prof_path);
+		REQUIRE(in.good());
+		const string json((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+		INFO(json);
+		const auto pos = json.find("\"total_bytes_read\"");
+		REQUIRE(pos != string::npos);
+		const auto colon = json.find(':', pos);
+		REQUIRE(colon != string::npos);
+		const auto bytes_read = std::stoull(json.substr(colon + 1));
+		REQUIRE(bytes_read < 40000ULL);
 	}
 }
