@@ -1,5 +1,6 @@
 #include "duckskein/planning/snapshot_scan.hpp"
 
+#include "duckskein/common/path_util.hpp"
 #include "duckskein/exchange/exchange.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
@@ -163,10 +164,6 @@ void ValidateSnapshotValueImpl(const Value &value, idx_t depth) {
 	default:
 		break;
 	}
-}
-
-bool IsLocalPath(const string &path) {
-	return !FileSystem::IsRemoteFile(path) && Path::FromString(path).IsLocal();
 }
 
 bool ReadsColumn(const PhysicalTableScan &scan, column_t column_id) {

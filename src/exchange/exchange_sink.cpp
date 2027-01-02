@@ -11,6 +11,7 @@
 #include "duckdb/main/prepared_statement_data.hpp"
 #include "duckdb/parallel/event.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
+#include "duckskein/common/wake_util.hpp"
 #include "duckskein/exchange/row_batch.hpp"
 #include "duckskein/planning/plan_operators.hpp"
 
@@ -38,9 +39,7 @@ bool AdaptiveRouteGate::SetDecision(AdaptiveRouteMode mode_p, vector<uint64_t> h
 		decided = true;
 		to_wake.swap(waiters);
 	}
-	for (auto &w : to_wake) {
-		w.Callback();
-	}
+	WakeWaiters(to_wake);
 	return true;
 }
 
@@ -54,9 +53,7 @@ void AdaptiveRouteGate::Cancel() {
 		cancelled = true;
 		to_wake.swap(waiters);
 	}
-	for (auto &w : to_wake) {
-		w.Callback();
-	}
+	WakeWaiters(to_wake);
 }
 
 bool AdaptiveRouteGate::TryGetDecision(AdaptiveRouteMode &mode_out, const InterruptState &interrupt_state,
@@ -234,6 +231,49 @@ public:
 
 // Shared RowBatch::ChooseCreditStepRows replaces local allocation-only step sizing.
 
+bool HasNullKey(const vector<UnifiedVectorFormat> &nullable_keys, idx_t row) {
+	return std::any_of(nullable_keys.begin(), nullable_keys.end(), [&](const UnifiedVectorFormat &key) {
+		return !key.validity.RowIsValid(key.sel->get_index(row));
+	});
+}
+
+// Scans the next buffered adaptive chunk into `out_chunk` under `state_lock` while keeping the ColumnDataCollection
+// alive outside the lock. Returns true iff a non-empty chunk was populated; false when draining is complete.
+bool PullNextAdaptiveChunk(ExchangeSinkGlobalState &gstate, Allocator &allocator, const vector<LogicalType> &types,
+                           AdaptiveRouteMode mode, DataChunk &out_chunk, idx_t &out_offset, bool &out_has_pending) {
+	shared_ptr<ColumnDataCollection> keep_alive;
+	std::lock_guard<std::mutex> guard(gstate.state_lock);
+	if (gstate.buffer_flushed) {
+		return false;
+	}
+	gstate.decided_mode.store(mode, std::memory_order_relaxed);
+	if (!gstate.buffered || gstate.buffered->Count() == 0) {
+		gstate.buffered.reset();
+		gstate.buffer_flushed = true;
+		gstate.streaming_ready.store(true, std::memory_order_release);
+		return false;
+	}
+	keep_alive = gstate.buffered;
+	if (!gstate.flush_initialized) {
+		gstate.buffered_append = ColumnDataAppendState {};
+		// DISALLOW_ZERO_COPY ensures `out_chunk` owns independent copies of vector data and string buffers so parallel
+		// flush threads scanning `gstate.flush_scan` cannot unpin or unswizzle another thread's block.
+		keep_alive->InitializeScan(gstate.flush_scan, ColumnDataScanProperties::DISALLOW_ZERO_COPY);
+		gstate.flush_initialized = true;
+	}
+	out_chunk.Destroy();
+	out_chunk.Initialize(allocator, types);
+	if (!keep_alive->Scan(gstate.flush_scan, out_chunk) || out_chunk.size() == 0) {
+		gstate.buffered.reset();
+		gstate.buffer_flushed = true;
+		gstate.streaming_ready.store(true, std::memory_order_release);
+		return false;
+	}
+	out_offset = 0;
+	out_has_pending = true;
+	return true;
+}
+
 void UpdateSpaceSaving(unordered_map<uint64_t, idx_t> &sketch, uint64_t hash) {
 	const auto it = sketch.find(hash);
 	if (it != sketch.end()) {
@@ -336,15 +376,6 @@ public:
 	vector<InterruptState> send_waiters;
 };
 
-void WakeAllNoThrow(vector<InterruptState> &waiters) noexcept {
-	for (auto &w : waiters) {
-		try {
-			w.Callback();
-		} catch (...) {
-		}
-	}
-}
-
 void ClearAndWakeOnClosed(OrderedExchangeSinkGlobalState &gstate) noexcept {
 	vector<InterruptState> to_wake;
 	{
@@ -355,7 +386,14 @@ void ClearAndWakeOnClosed(OrderedExchangeSinkGlobalState &gstate) noexcept {
 		gstate.buffered_bytes = 0;
 		to_wake.swap(gstate.send_waiters);
 	}
-	WakeAllNoThrow(to_wake);
+	WakeWaitersNoThrow(to_wake);
+}
+
+void AppendOrderedChunkLocked(OrderedExchangeSinkGlobalState &gstate, idx_t batch_idx, unique_ptr<DataChunk> rows);
+
+void HandOverOrderedChunk(OrderedExchangeSinkGlobalState &gstate, idx_t batch_idx, unique_ptr<DataChunk> &rows) {
+	std::lock_guard<std::mutex> guard(gstate.state_lock);
+	AppendOrderedChunkLocked(gstate, batch_idx, std::move(rows));
 }
 
 void AppendOrderedChunkLocked(OrderedExchangeSinkGlobalState &gstate, idx_t batch_idx, unique_ptr<DataChunk> rows) {
@@ -469,7 +507,7 @@ bool DrainReadyToSend(OrderedExchangeSinkGlobalState &gstate, ExchangeOutput &ou
 					gstate.sending = false;
 					to_wake.swap(gstate.send_waiters);
 				}
-				WakeAllNoThrow(to_wake);
+				WakeWaitersNoThrow(to_wake);
 			}
 		} send_guard {gstate};
 		if (next_src.chunk) {
@@ -661,11 +699,6 @@ void ExchangeSink::RouteChunk(DataChunk &chunk, LocalSinkState &local_state, Ada
 	}
 
 	ComputeHashesAndNulls(chunk, state);
-	const auto has_null_key = [&](idx_t row) {
-		return std::any_of(state.nullable_keys.begin(), state.nullable_keys.end(), [&](const UnifiedVectorFormat &key) {
-			return !key.validity.RowIsValid(key.sel->get_index(row));
-		});
-	};
 
 	// Dynamic Shuffle->Broadcast routing: BUILD broadcasts every non-dropped row to all consumers; PROBE keeps every
 	// non-dropped row on `self_consumer` (zero network bytes).
@@ -673,7 +706,7 @@ void ExchangeSink::RouteChunk(DataChunk &chunk, LocalSinkState &local_state, Ada
 		if (null_keys == NullKeys::NOWHERE && !state.nullable_keys.empty()) {
 			idx_t keep_count = 0;
 			for (idx_t row = 0; row < chunk.size(); row++) {
-				if (!has_null_key(row)) {
+				if (!HasNullKey(state.nullable_keys, row)) {
 					state.broadcast_rows.set_index(keep_count++, row);
 				}
 			}
@@ -704,7 +737,7 @@ void ExchangeSink::RouteChunk(DataChunk &chunk, LocalSinkState &local_state, Ada
 	const bool hybrid_skew =
 	    mode == AdaptiveRouteMode::HYBRID_SKEW && adaptive.role != AdaptiveRole::NONE && adaptive.route != nullptr;
 	for (idx_t row = 0; row < chunk.size(); row++) {
-		if (has_null_key(row)) {
+		if (HasNullKey(state.nullable_keys, row)) {
 			if (null_keys == NullKeys::NOWHERE) {
 				continue;
 			}
@@ -735,6 +768,36 @@ void ExchangeSink::RouteChunk(DataChunk &chunk, LocalSinkState &local_state, Ada
 	}
 }
 
+SinkResultType ExchangeSink::RoutePacedChunk(DataChunk &src, idx_t &offset, LocalSinkState &local_state,
+                                             AdaptiveRouteMode mode, const InterruptState &interrupt_state) const {
+	while (offset < src.size()) {
+		if (output->IsClosed()) {
+			offset = 0;
+			return SinkResultType::FINISHED;
+		}
+		const idx_t step = RowBatch::ChooseCreditStepRows(src, offset, RowBatch::MAX_BYTES);
+		auto permit = output->TryAcquireSendPermit(RowBatch::MAX_BYTES, interrupt_state);
+		if (!permit) {
+			return SinkResultType::BLOCKED;
+		}
+		if (offset == 0 && step == src.size()) {
+			RouteChunk(src, local_state, mode);
+		} else {
+			DataChunk slice;
+			slice.InitializeEmpty(src.GetTypes());
+			SelectionVector sel(step);
+			for (idx_t i = 0; i < step; i++) {
+				sel.set_index(i, offset + i);
+			}
+			slice.Slice(src, sel, step);
+			RouteChunk(slice, local_state, mode);
+		}
+		offset += step;
+	}
+	offset = 0;
+	return SinkResultType::NEED_MORE_INPUT;
+}
+
 SinkResultType ExchangeSink::Sink(ExecutionContext &context, DataChunk &chunk, OperatorSinkInput &input) const {
 	auto &state = input.local_state.Cast<ExchangeSinkLocalState>();
 	auto &gstate = input.global_state.Cast<ExchangeSinkGlobalState>();
@@ -745,46 +808,18 @@ SinkResultType ExchangeSink::Sink(ExecutionContext &context, DataChunk &chunk, O
 		return SinkResultType::FINISHED;
 	}
 
-	const auto route_paced = [&](DataChunk &src, idx_t &offset, AdaptiveRouteMode route_mode) -> SinkResultType {
-		while (offset < src.size()) {
-			if (output->IsClosed()) {
-				offset = 0;
-				return SinkResultType::FINISHED;
-			}
-			const idx_t step = RowBatch::ChooseCreditStepRows(src, offset, RowBatch::MAX_BYTES);
-			auto permit = output->TryAcquireSendPermit(RowBatch::MAX_BYTES, input.interrupt_state);
-			if (!permit) {
-				return SinkResultType::BLOCKED;
-			}
-			if (offset == 0 && step == src.size()) {
-				RouteChunk(src, state, route_mode);
-			} else {
-				DataChunk slice;
-				slice.InitializeEmpty(src.GetTypes());
-				SelectionVector sel(step);
-				for (idx_t i = 0; i < step; i++) {
-					sel.set_index(i, offset + i);
-				}
-				slice.Slice(src, sel, step);
-				RouteChunk(slice, state, route_mode);
-			}
-			offset += step;
-		}
-		offset = 0;
-		return SinkResultType::NEED_MORE_INPUT;
-	};
-
 	// Steady-state fast path (non-adaptive exchanges, or adaptive exchanges after route decision + buffer flush).
 	if (gstate.streaming_ready.load(std::memory_order_acquire)) {
+		const auto decided = gstate.decided_mode.load(std::memory_order_relaxed);
 		if (state.has_pending_adaptive) {
-			const auto res = route_paced(state.pending_adaptive_chunk, state.pending_adaptive_offset,
-			                             gstate.decided_mode.load(std::memory_order_relaxed));
+			const auto res = RoutePacedChunk(state.pending_adaptive_chunk, state.pending_adaptive_offset, state,
+			                                 decided, input.interrupt_state);
 			if (res != SinkResultType::NEED_MORE_INPUT) {
 				return res;
 			}
 			state.has_pending_adaptive = false;
 		}
-		return route_paced(chunk, state.pending_chunk_offset, gstate.decided_mode.load(std::memory_order_relaxed));
+		return RoutePacedChunk(chunk, state.pending_chunk_offset, state, decided, input.interrupt_state);
 	}
 
 	// Adaptive buffering / sampling phase.
@@ -808,17 +843,11 @@ SinkResultType ExchangeSink::Sink(ExecutionContext &context, DataChunk &chunk, O
 				gstate.buffered_bytes = gstate.buffered->SizeInBytes();
 				if (adaptive.role == AdaptiveRole::PROBE && !hash_columns.empty()) {
 					ComputeHashesAndNulls(chunk, state);
-					const auto has_null_key = [&](idx_t row) {
-						return std::any_of(state.nullable_keys.begin(), state.nullable_keys.end(),
-						                   [&](const UnifiedVectorFormat &key) {
-							                   return !key.validity.RowIsValid(key.sel->get_index(row));
-						                   });
-					};
 					UnifiedVectorFormat format;
 					state.hashes.ToUnifiedFormat(format);
 					const auto hashes = UnifiedVectorFormat::GetData<hash_t>(format);
 					for (idx_t row = 0; row < chunk.size(); row++) {
-						if (has_null_key(row)) {
+						if (HasNullKey(state.nullable_keys, row)) {
 							continue;
 						}
 						UpdateSpaceSaving(gstate.space_saving,
@@ -864,7 +893,8 @@ SinkResultType ExchangeSink::Sink(ExecutionContext &context, DataChunk &chunk, O
 
 	while (state.has_pending_adaptive || !gstate.streaming_ready.load(std::memory_order_acquire)) {
 		if (state.has_pending_adaptive) {
-			const auto res = route_paced(state.pending_adaptive_chunk, state.pending_adaptive_offset, mode);
+			const auto res = RoutePacedChunk(state.pending_adaptive_chunk, state.pending_adaptive_offset, state, mode,
+			                                 input.interrupt_state);
 			if (res != SinkResultType::NEED_MORE_INPUT) {
 				return res;
 			}
@@ -877,43 +907,14 @@ SinkResultType ExchangeSink::Sink(ExecutionContext &context, DataChunk &chunk, O
 		if (!output->CanSend(input.interrupt_state)) {
 			return SinkResultType::BLOCKED;
 		}
-		shared_ptr<ColumnDataCollection> keep_alive;
-		{
-			std::lock_guard<std::mutex> guard(gstate.state_lock);
-			if (gstate.buffer_flushed) {
-				break;
-			}
-			gstate.decided_mode.store(mode, std::memory_order_relaxed);
-			if (!gstate.buffered || gstate.buffered->Count() == 0) {
-				gstate.buffered.reset();
-				gstate.buffer_flushed = true;
-				gstate.streaming_ready.store(true, std::memory_order_release);
-				break;
-			}
-			keep_alive = gstate.buffered;
-			if (!gstate.flush_initialized) {
-				gstate.buffered_append = ColumnDataAppendState {};
-				// DISALLOW_ZERO_COPY ensures `pending_adaptive_chunk` owns independent copies of vector data and string
-				// buffers so parallel flush threads scanning `gstate.flush_scan` cannot unpin or unswizzle another
-				// thread's block.
-				keep_alive->InitializeScan(gstate.flush_scan, ColumnDataScanProperties::DISALLOW_ZERO_COPY);
-				gstate.flush_initialized = true;
-			}
-			state.pending_adaptive_chunk.Destroy();
-			state.pending_adaptive_chunk.Initialize(BufferAllocator::Get(context.client), plan.types);
-			if (!keep_alive->Scan(gstate.flush_scan, state.pending_adaptive_chunk) ||
-			    state.pending_adaptive_chunk.size() == 0) {
-				gstate.buffered.reset();
-				gstate.buffer_flushed = true;
-				gstate.streaming_ready.store(true, std::memory_order_release);
-				break;
-			}
-			state.pending_adaptive_offset = 0;
-			state.has_pending_adaptive = true;
+		if (!PullNextAdaptiveChunk(gstate, BufferAllocator::Get(context.client), plan.types, mode,
+		                           state.pending_adaptive_chunk, state.pending_adaptive_offset,
+		                           state.has_pending_adaptive)) {
+			break;
 		}
 	}
 
-	return route_paced(chunk, state.pending_chunk_offset, mode);
+	return RoutePacedChunk(chunk, state.pending_chunk_offset, state, mode, input.interrupt_state);
 }
 
 SinkCombineResultType ExchangeSink::Combine(ExecutionContext &, OperatorSinkCombineInput &input) const {
@@ -1012,64 +1013,21 @@ SinkFinalizeType ExchangeSink::Finalize(Pipeline &, Event &event, ClientContext 
 				return SinkFinalizeType::READY;
 			}
 			if (gstate.finalize_has_pending) {
-				while (gstate.finalize_pending_offset < gstate.finalize_pending_chunk.size()) {
-					if (output->IsClosed()) {
-						break;
-					}
-					const idx_t step = RowBatch::ChooseCreditStepRows(
-					    gstate.finalize_pending_chunk, gstate.finalize_pending_offset, RowBatch::MAX_BYTES);
-					auto permit = output->TryAcquireSendPermit(RowBatch::MAX_BYTES, input.interrupt_state);
-					if (!permit) {
-						return SinkFinalizeType::BLOCKED;
-					}
-					if (gstate.finalize_pending_offset == 0 && step == gstate.finalize_pending_chunk.size()) {
-						RouteChunk(gstate.finalize_pending_chunk, *gstate.finalize_local, mode);
-					} else {
-						DataChunk slice;
-						slice.InitializeEmpty(gstate.finalize_pending_chunk.GetTypes());
-						SelectionVector sel(step);
-						for (idx_t i = 0; i < step; i++) {
-							sel.set_index(i, gstate.finalize_pending_offset + i);
-						}
-						slice.Slice(gstate.finalize_pending_chunk, sel, step);
-						RouteChunk(slice, *gstate.finalize_local, mode);
-					}
-					gstate.finalize_pending_offset += step;
+				const auto res = RoutePacedChunk(gstate.finalize_pending_chunk, gstate.finalize_pending_offset,
+				                                 *gstate.finalize_local, mode, input.interrupt_state);
+				if (res == SinkResultType::BLOCKED) {
+					return SinkFinalizeType::BLOCKED;
 				}
-				gstate.finalize_pending_offset = 0;
 				gstate.finalize_has_pending = false;
 				continue;
 			}
 			if (!output->CanSend(input.interrupt_state)) {
 				return SinkFinalizeType::BLOCKED;
 			}
-			shared_ptr<ColumnDataCollection> keep_alive;
-			{
-				std::lock_guard<std::mutex> guard(gstate.state_lock);
-				gstate.decided_mode.store(mode, std::memory_order_relaxed);
-				if (!gstate.buffered || gstate.buffered->Count() == 0) {
-					gstate.buffered.reset();
-					gstate.buffer_flushed = true;
-					gstate.streaming_ready.store(true, std::memory_order_release);
-					break;
-				}
-				keep_alive = gstate.buffered;
-				if (!gstate.flush_initialized) {
-					gstate.buffered_append = ColumnDataAppendState {};
-					keep_alive->InitializeScan(gstate.flush_scan, ColumnDataScanProperties::DISALLOW_ZERO_COPY);
-					gstate.flush_initialized = true;
-				}
-				gstate.finalize_pending_chunk.Destroy();
-				gstate.finalize_pending_chunk.Initialize(BufferAllocator::Get(context), plan.types);
-				if (!keep_alive->Scan(gstate.flush_scan, gstate.finalize_pending_chunk) ||
-				    gstate.finalize_pending_chunk.size() == 0) {
-					gstate.buffered.reset();
-					gstate.buffer_flushed = true;
-					gstate.streaming_ready.store(true, std::memory_order_release);
-					break;
-				}
-				gstate.finalize_pending_offset = 0;
-				gstate.finalize_has_pending = true;
+			if (!PullNextAdaptiveChunk(gstate, BufferAllocator::Get(context), plan.types, mode,
+			                           gstate.finalize_pending_chunk, gstate.finalize_pending_offset,
+			                           gstate.finalize_has_pending)) {
+				break;
 			}
 		}
 		if (!output->IsClosed() && gstate.finalize_local->broadcast_batch.HasPending()) {
@@ -1185,14 +1143,10 @@ SinkResultType OrderedExchangeSink::Sink(ExecutionContext &, DataChunk &chunk, O
 		AdvanceMinBatchLocked(gstate, new_min);
 	}
 
-	auto hand_over = [&](unique_ptr<DataChunk> &rows) {
-		std::lock_guard<std::mutex> guard(gstate.state_lock);
-		AppendOrderedChunkLocked(gstate, batch_idx, std::move(rows));
-	};
-
 	if (!lstate.chunk_appended) {
 		if (chunk.size() > 0) {
-			lstate.batch.Append(chunk, *FlatVector::IncrementalSelectionVector(), chunk.size(), hand_over);
+			lstate.batch.Append(chunk, *FlatVector::IncrementalSelectionVector(), chunk.size(),
+			                    [&](unique_ptr<DataChunk> &rows) { HandOverOrderedChunk(gstate, batch_idx, rows); });
 		}
 		lstate.chunk_appended = true;
 	}
@@ -1223,10 +1177,7 @@ SinkNextBatchType OrderedExchangeSink::NextBatch(ExecutionContext &, OperatorSin
 		const bool had_prior_batch = lstate.has_batch;
 		const idx_t finished_batch =
 		    had_prior_batch ? lstate.current_batch : lstate.partition_info.batch_index.GetIndex();
-		lstate.batch.Flush([&](unique_ptr<DataChunk> &rows) {
-			std::lock_guard<std::mutex> guard(gstate.state_lock);
-			AppendOrderedChunkLocked(gstate, finished_batch, std::move(rows));
-		});
+		lstate.batch.Flush([&](unique_ptr<DataChunk> &rows) { HandOverOrderedChunk(gstate, finished_batch, rows); });
 		const idx_t new_min = lstate.partition_info.min_batch_index.GetIndex();
 		{
 			std::lock_guard<std::mutex> guard(gstate.state_lock);
@@ -1284,10 +1235,7 @@ SinkCombineResultType OrderedExchangeSink::Combine(ExecutionContext &, OperatorS
 
 	const bool had_batch = lstate.has_batch;
 	const idx_t batch_idx = had_batch ? lstate.current_batch : 0;
-	lstate.batch.Flush([&](unique_ptr<DataChunk> &rows) {
-		std::lock_guard<std::mutex> guard(gstate.state_lock);
-		AppendOrderedChunkLocked(gstate, batch_idx, std::move(rows));
-	});
+	lstate.batch.Flush([&](unique_ptr<DataChunk> &rows) { HandOverOrderedChunk(gstate, batch_idx, rows); });
 	lstate.has_batch = false;
 	const idx_t new_min = lstate.partition_info.min_batch_index.GetIndex();
 	{

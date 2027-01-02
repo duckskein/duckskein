@@ -1,3 +1,5 @@
+#include "duckskein/execution/window_exchange.hpp"
+
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/execution/physical_plan_codec.hpp"
 #include "duckdb/function/lambda_functions.hpp"
@@ -6,7 +8,6 @@
 #include "duckdb/planner/expression/bound_lambda_expression.hpp"
 #include "duckdb/planner/filter/table_filter_functions.hpp"
 #include "duckskein/planning/snapshot_scan.hpp"
-#include "duckskein/execution/window_exchange.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/operator/add.hpp"
@@ -480,22 +481,6 @@ void EncodeRowSlice(const ColumnDataCollection &collection, idx_t begin_row, idx
 		cur += take;
 	}
 	batch.Flush(flush);
-}
-
-// Decodes a list of ChunkCodec-encoded chunks into a ColumnDataCollection.
-unique_ptr<ColumnDataCollection> DecodeChunksToCollection(const vector<string> &chunks,
-                                                          const vector<LogicalType> &types, Allocator &allocator) {
-	auto coll = make_uniq<ColumnDataCollection>(allocator, types);
-	ColumnDataAppendState append_state;
-	coll->InitializeAppend(append_state);
-	for (const auto &bytes : chunks) {
-		DataChunk decoded;
-		ChunkCodec::DecodeRows(const_data_ptr_cast(bytes.data()), bytes.size(), types, decoded, allocator);
-		if (decoded.size() > 0) {
-			coll->Append(append_state, decoded);
-		}
-	}
-	return coll;
 }
 
 // Hoists scan/eval/sort-key buffers across repeated single-row sort-key evaluations during binary search.
@@ -1779,26 +1764,6 @@ WindowHaloDelivery ComputeRowHaloDelivery(const WindowHaloSpec &spec, idx_t targ
 	return delivery;
 }
 
-vector<WindowHaloDelivery> ComputeRowHaloDeliveries(const WindowHaloSpec &spec, const vector<WindowHaloInfoData> &infos,
-                                                    Allocator &allocator, bool compressed) {
-	const idx_t producer_count = infos.size();
-	vector<idx_t> row_counts(producer_count);
-	vector<unique_ptr<ColumnDataCollection>> heads;
-	vector<unique_ptr<ColumnDataCollection>> tails;
-	heads.reserve(producer_count);
-	tails.reserve(producer_count);
-	for (idx_t p = 0; p < producer_count; p++) {
-		row_counts[p] = infos[p].row_count;
-		heads.push_back(DecodeChunksToCollection(infos[p].head_chunks, spec.input_types, allocator));
-		tails.push_back(DecodeChunksToCollection(infos[p].tail_chunks, spec.input_types, allocator));
-	}
-	vector<WindowHaloDelivery> deliveries(producer_count);
-	for (idx_t target = 0; target < producer_count; target++) {
-		deliveries[target] = ComputeRowHaloDelivery(spec, target, row_counts, heads, tails, allocator, compressed);
-	}
-	return deliveries;
-}
-
 vector<vector<WindowHaloRangeSliceRequest>> ComputeRangeHaloRequests(const WindowHaloSpec &spec,
                                                                      const vector<WindowHaloInfoData> &infos) {
 	const idx_t producer_count = infos.size();
@@ -1906,13 +1871,6 @@ vector<vector<string>> ExtractRangeHaloSlices(ClientContext &context, const Colu
 	return results;
 }
 
-vector<string> ExtractRangeHaloSlice(ClientContext &context, const ColumnDataCollection &collection,
-                                     const WindowHaloSpec &spec, const WindowHaloRangeSliceRequest &request,
-                                     Allocator &allocator, bool compressed) {
-	auto slices = ExtractRangeHaloSlices(context, collection, spec, {request}, allocator, compressed);
-	return std::move(slices[0]);
-}
-
 unique_ptr<ColumnDataCollection> AssembleWindowHaloCollection(const ColumnDataCollection &local_rows,
                                                               const ColumnDataCollection &leading_rows,
                                                               const ColumnDataCollection &trailing_rows,
@@ -1966,20 +1924,6 @@ unique_ptr<ColumnDataCollection> AssembleWindowHaloCollection(const ColumnDataCo
 	append_collection(local_rows, /*is_local=*/true);
 	append_collection(trailing_rows, /*is_local=*/false);
 	return result;
-}
-
-unique_ptr<ColumnDataCollection> AssembleWindowHaloCollection(const ColumnDataCollection &local_rows,
-                                                              const WindowHaloDelivery &delivery,
-                                                              const vector<LogicalType> &output_types,
-                                                              BufferManager &buffer_manager) {
-	if (local_rows.Count() == 0) {
-		return make_uniq<ColumnDataCollection>(buffer_manager, output_types);
-	}
-	auto &allocator = buffer_manager.GetBufferAllocator();
-	const auto &input_types = local_rows.Types();
-	auto leading = DecodeChunksToCollection(delivery.leading_chunks, input_types, allocator);
-	auto trailing = DecodeChunksToCollection(delivery.trailing_chunks, input_types, allocator);
-	return AssembleWindowHaloCollection(local_rows, *leading, *trailing, output_types, buffer_manager);
 }
 
 } // namespace duckskein

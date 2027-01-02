@@ -1,5 +1,6 @@
 #include "test_certificates.hpp"
 #include "test_cluster.hpp"
+#include "test_transport_helpers.hpp"
 
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/local_file_system.hpp"

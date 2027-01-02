@@ -1,6 +1,7 @@
 #include "duckskein/planning/scan_files.hpp"
 
 #include "duckskein/common/error.hpp"
+#include "duckskein/common/path_util.hpp"
 #include "duckskein/planning/plan_operators.hpp"
 
 #include "duckdb/common/file_opener.hpp"
@@ -371,10 +372,6 @@ SplitScanFilesUnordered(const vector<ScanFile> &files, const vector<string> &wor
 		lists.push_back(make_shared_ptr<SimpleMultiFileList>(std::move(part)));
 	}
 	return lists;
-}
-
-bool IsLocalPath(const string &path) {
-	return !FileSystem::IsRemoteFile(path) && Path::FromString(path).IsLocal();
 }
 
 bool ReadsVirtualColumn(const PhysicalTableScan &scan, column_t virtual_column) {

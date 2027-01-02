@@ -26,6 +26,7 @@
 #include "duckdb/function/variant/variant_shredding.hpp"
 #include "duckskein/common/bytes_read_stream.hpp"
 #include "duckskein/common/error.hpp"
+#include "duckskein/common/math_util.hpp"
 #include "duckskein/exchange/exchange.hpp"
 #include "lz4.hpp"
 
@@ -396,17 +397,6 @@ idx_t VariantFixedPayloadSize(VariantLogicalType type_id) {
 	default:
 		return DConstants::INVALID_INDEX;
 	}
-}
-
-idx_t SaturatingAdd(idx_t a, idx_t b) {
-	return a > NumericLimits<idx_t>::Maximum() - b ? NumericLimits<idx_t>::Maximum() : a + b;
-}
-
-idx_t SaturatingMul(idx_t a, idx_t b) {
-	if (a == 0 || b == 0) {
-		return 0;
-	}
-	return a > NumericLimits<idx_t>::Maximum() / b ? NumericLimits<idx_t>::Maximum() : a * b;
 }
 
 // Wire-size-scaled validation budget that prevents quadratic/cubic CPU amplification on overlapping list entries

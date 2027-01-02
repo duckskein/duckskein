@@ -78,6 +78,7 @@ jobs:
           fi
           make test
           make test_artifact
+          make test_official_extensions
 
       - name: Package release archive
         env:
@@ -98,7 +99,7 @@ jobs:
           path: dist/duckskein-*.tar.gz
 
   build-wheels-linux:
-    name: Compute Build Wheel (${{ matrix.platform }})
+    name: Compute Build Wheel (${{ matrix.platform }}, ${{ matrix.py }})
     runs-on: ${{ matrix.runner }}
     container:
       image: quay.io/pypa/manylinux_2_28_${{ matrix.arch }}
@@ -109,9 +110,27 @@ jobs:
           - platform: linux-x86_64
             runner: ubuntu-24.04
             arch: x86_64
+            py: cp311
+            python_bin: /opt/python/cp311-cp311/bin/python3
+            abi_check_python: ""
+          - platform: linux-x86_64
+            runner: ubuntu-24.04
+            arch: x86_64
+            py: cp312-abi3
+            python_bin: /opt/python/cp312-cp312/bin/python3
+            abi_check_python: /opt/python/cp313-cp313/bin/python3
           - platform: linux-arm64
             runner: ubuntu-24.04-arm
             arch: aarch64
+            py: cp311
+            python_bin: /opt/python/cp311-cp311/bin/python3
+            abi_check_python: ""
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+            arch: aarch64
+            py: cp312-abi3
+            python_bin: /opt/python/cp312-cp312/bin/python3
+            abi_check_python: /opt/python/cp313-cp313/bin/python3
     steps:
       - name: Configure git safe directories
         run: git config --global --add safe.directory '*'
@@ -127,29 +146,61 @@ jobs:
           dnf install -y openssl-devel pkgconf-pkg-config ccache
 
       - name: Build and repair manylinux Compute Build wheel
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
         run: |
-          PYTHON=/opt/python/cp312-cp312/bin/python3
+          PYTHON="${{ matrix.python_bin }}"
           "$PYTHON" -m pip install --upgrade pip ninja
-          "$PYTHON" scripts/build_python_wheel.py --python "$PYTHON" --output-dir dist/raw-wheels
+          "$PYTHON" scripts/build_python_wheel.py \
+            --python "$PYTHON" \
+            --release-tag "$RELEASE_TAG" \
+            --output-dir dist/raw-wheels
           auditwheel repair --plat "manylinux_2_28_${{ matrix.arch }}" -w dist/wheels dist/raw-wheels/duckdb-*.whl
           auditwheel show dist/wheels/*.whl
 
       - name: Test repaired Linux wheel end to end
         run: |
-          /opt/python/cp312-cp312/bin/python3 -m venv /tmp/duckskein-wheel-test
+          "${{ matrix.python_bin }}" -m venv /tmp/duckskein-wheel-test
           /tmp/duckskein-wheel-test/bin/pip install --upgrade pip pytest pyarrow pandas numpy fsspec
           /tmp/duckskein-wheel-test/bin/pip install dist/wheels/duckdb-*.whl
           /tmp/duckskein-wheel-test/bin/pytest -v test/python/
+          HOME="$(mktemp -d)" /tmp/duckskein-wheel-test/bin/python3 -c "
+          import duckdb
+          con = duckdb.connect()
+          assert con.execute('PRAGMA version').fetchone()[0] == 'v2.0.1'
+          con.execute('INSTALL httpfs; LOAD httpfs; INSTALL ducklake; LOAD ducklake;')
+          loaded = dict(con.execute(\"SELECT extension_name, loaded FROM duckdb_extensions() WHERE extension_name IN ('duckskein', 'httpfs', 'ducklake')\").fetchall())
+          assert loaded == {'duckskein': True, 'httpfs': True, 'ducklake': True}, loaded
+          "
+          if [ -n "${{ matrix.abi_check_python }}" ] && [ -x "${{ matrix.abi_check_python }}" ]; then
+            "${{ matrix.abi_check_python }}" -m venv /tmp/duckskein-abi3-check
+            /tmp/duckskein-abi3-check/bin/pip install --upgrade pip
+            /tmp/duckskein-abi3-check/bin/pip install dist/wheels/duckdb-*.whl
+            /tmp/duckskein-abi3-check/bin/python3 -c "
+            import duckdb
+            con = duckdb.connect()
+            con.load_extension('duckskein')
+            assert con.execute('PRAGMA version').fetchone()[0] == 'v2.0.1'
+            "
+          fi
 
       - name: Upload Linux Python wheel
         uses: actions/upload-artifact@v4
         with:
-          name: wheel-${{ matrix.platform }}
+          name: wheel-${{ matrix.platform }}-${{ matrix.py }}
           path: dist/wheels/*.whl
 
   build-wheels-macos:
-    name: Compute Build Wheel (macos-arm64)
+    name: Compute Build Wheel (macos-arm64, ${{ matrix.py }})
     runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - py: cp311
+            python_version: "3.11"
+          - py: cp312-abi3
+            python_version: "3.12"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -157,10 +208,10 @@ jobs:
           fetch-depth: 0
           submodules: true
 
-      - name: Set up Python 3.12
+      - name: Set up Python ${{ matrix.python_version }}
         uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python_version }}
 
       - name: Install macOS wheel build dependencies
         run: brew install ninja cmake ccache openssl@3
@@ -168,9 +219,13 @@ jobs:
       - name: Build portable macOS Compute Build wheel
         env:
           MACOSX_DEPLOYMENT_TARGET: "15.0"
+          RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
         run: |
           python3 -m pip install --upgrade pip
-          python3 scripts/build_python_wheel.py --deployment-target 15.0 --output-dir dist/wheels
+          python3 scripts/build_python_wheel.py \
+            --deployment-target 15.0 \
+            --release-tag "$RELEASE_TAG" \
+            --output-dir dist/wheels
 
       - name: Test built macOS wheel end to end
         run: |
@@ -178,11 +233,19 @@ jobs:
           /tmp/duckskein-wheel-test/bin/pip install --upgrade pip pytest pyarrow pandas numpy fsspec
           /tmp/duckskein-wheel-test/bin/pip install dist/wheels/duckdb-*.whl
           /tmp/duckskein-wheel-test/bin/pytest -v test/python/
+          HOME="$(mktemp -d)" /tmp/duckskein-wheel-test/bin/python3 -c "
+          import duckdb
+          con = duckdb.connect()
+          assert con.execute('PRAGMA version').fetchone()[0] == 'v2.0.1'
+          con.execute('INSTALL httpfs; LOAD httpfs; INSTALL ducklake; LOAD ducklake;')
+          loaded = dict(con.execute(\"SELECT extension_name, loaded FROM duckdb_extensions() WHERE extension_name IN ('duckskein', 'httpfs', 'ducklake')\").fetchall())
+          assert loaded == {'duckskein': True, 'httpfs': True, 'ducklake': True}, loaded
+          "
 
       - name: Upload macOS Python wheel
         uses: actions/upload-artifact@v4
         with:
-          name: wheel-macos-arm64
+          name: wheel-macos-arm64-${{ matrix.py }}
           path: dist/wheels/*.whl
 
   build-docker:

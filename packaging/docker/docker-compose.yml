@@ -1,4 +1,16 @@
-# Example 3-node local development DuckSkein cluster.
+# Example 3-worker local development DuckSkein cluster with an interactive Coordinator CLI container.
+#
+# Usage (works identically on Linux, macOS, and Windows Docker Desktop):
+#   docker compose -f packaging/docker/docker-compose.yml up -d
+#   docker compose -f packaging/docker/docker-compose.yml run --rm coordinator
+#
+# Inside the Coordinator CLI:
+#   LOAD '/usr/local/lib/duckskein/duckskein.duckdb_extension';
+#   SET GLOBAL duckskein_insecure_plaintext = true;
+#   CALL duckskein_create_cluster('dev');
+#   CALL duckskein_add_worker('dev', '172.28.0.11:7400');
+#   CALL duckskein_add_worker('dev', '172.28.0.12:7400');
+#   CALL duckskein_add_worker('dev', '172.28.0.13:7400');
 #
 # WARNING: This template enables DUCKSKEIN_INSECURE_PLAINTEXT=true for local development on an
 # isolated Docker bridge network. For production deployments, remove DUCKSKEIN_INSECURE_PLAINTEXT,
@@ -60,6 +72,30 @@ services:
     networks:
       duckskein_net:
         ipv4_address: 172.28.0.13
+
+  coordinator:
+    profiles: ["cli"]
+    build:
+      context: ../..
+      dockerfile: packaging/docker/Dockerfile
+    entrypoint: ["/usr/local/bin/duckdb", "-unsigned"]
+    stdin_open: true
+    tty: true
+    depends_on:
+      worker1:
+        condition: service_healthy
+      worker2:
+        condition: service_healthy
+      worker3:
+        condition: service_healthy
+    environment:
+      DUCKSKEIN_INSECURE_PLAINTEXT: "true"
+    volumes:
+      - ./data:/data
+      # - ./certs:/etc/duckskein/certs:ro
+    networks:
+      duckskein_net:
+        ipv4_address: 172.28.0.10
 
 networks:
   duckskein_net:

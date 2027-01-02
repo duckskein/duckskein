@@ -4,15 +4,18 @@
 Results of distributed execution are compared, in order, with `duckskein_execution = 'off'` on the same files.
 """
 
+import json
 import os
+import shutil
 import signal
+import subprocess
 import tempfile
 import threading
 import time
 import unittest
 from pathlib import Path
 
-from cluster import Cluster, Session, SqlError
+from cluster import CLI, EXTENSION, ROOT, Cluster, Session, SqlError, start_worker
 
 FILES = 6
 ROWS_PER_FILE = 20_000
@@ -272,6 +275,121 @@ class RelativePaths(unittest.TestCase):
         finally:
             self.cluster.coordinator.execute("RESET duckskein_exchange_spool_uri;")
             self.cluster.coordinator.execute("RESET duckskein_exchange_mode;")
+
+
+class WorkerHealthcheck(unittest.TestCase):
+    """Protocol-aware HELLO healthcheck in packaging/docker/duckskein-worker.sh (M5-A9)."""
+
+    SCRIPT = ROOT / "packaging" / "docker" / "duckskein-worker.sh"
+
+    def _run_healthcheck(self, env_extra):
+        env = dict(os.environ)
+        for key in (
+            "DUCKDB_BIN",
+            "DUCKSKEIN_EXTENSION_PATH",
+            "DUCKSKEIN_ENDPOINT",
+            "DUCKSKEIN_CLUSTER_CONFIG",
+            "DUCKSKEIN_TLS_CERT_PATH",
+            "DUCKSKEIN_TLS_KEY_PATH",
+            "DUCKSKEIN_TLS_CA_PATH",
+            "DUCKSKEIN_INSECURE_PLAINTEXT",
+        ):
+            env.pop(key, None)
+        env["DUCKDB_BIN"] = str(CLI)
+        env["DUCKSKEIN_EXTENSION_PATH"] = str(EXTENSION)
+        env.update(env_extra)
+        return subprocess.run(
+            ["bash", str(self.SCRIPT), "--healthcheck"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    def test_healthcheck_reports_healthy_stopped_and_mtls_workers(self):
+        # Healthy plaintext loopback Worker passes protocol HELLO healthcheck.
+        worker = Session()
+        self.addCleanup(worker.kill)
+        endpoint = start_worker(worker)
+
+        ok = self._run_healthcheck({"DUCKSKEIN_ENDPOINT": endpoint})
+        self.assertEqual(ok.returncode, 0, f"healthy worker failed healthcheck: {ok.stderr}")
+
+        # Stopped Worker fails healthcheck cleanly.
+        worker.execute("CALL duckskein_stop_worker(1000);")
+        stopped = self._run_healthcheck({"DUCKSKEIN_ENDPOINT": endpoint})
+        self.assertNotEqual(stopped.returncode, 0, "stopped worker unexpectedly passed healthcheck")
+
+        # mTLS Worker configured via DUCKSKEIN_CLUSTER_CONFIG passes HELLO healthcheck without TLS errors.
+        if not shutil.which("openssl"):
+            return
+        temp = tempfile.TemporaryDirectory(prefix="duckskein_hc_tls_")
+        self.addCleanup(temp.cleanup)
+        tdir = Path(temp.name)
+        ext_cfg = tdir / "san.cnf"
+        ext_cfg.write_text(
+            "[req]\ndistinguished_name=dn\nx509_extensions=v3\nprompt=no\n"
+            "[dn]\nCN=127.0.0.1\n"
+            "[v3]\nsubjectAltName=IP:127.0.0.1\n",
+            encoding="utf-8",
+        )
+        key_path = tdir / "node.key"
+        cert_path = tdir / "node.pem"
+        subprocess.run(
+            [
+                "openssl",
+                "req",
+                "-x509",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:prime256v1",
+                "-nodes",
+                "-days",
+                "1",
+                "-keyout",
+                str(key_path),
+                "-out",
+                str(cert_path),
+                "-config",
+                str(ext_cfg),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+        tls_worker = Session()
+        self.addCleanup(tls_worker.kill)
+        tls_worker.execute(f"SET GLOBAL duckskein_tls_cert_path = '{cert_path}';")
+        tls_worker.execute(f"SET GLOBAL duckskein_tls_key_path = '{key_path}';")
+        tls_worker.execute(f"SET GLOBAL duckskein_tls_ca_path = '{cert_path}';")
+        tls_endpoint = start_worker(tls_worker)
+
+        cfg_path = tdir / "cluster.json"
+        cfg_path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "worker_endpoint": tls_endpoint,
+                    "tls": {
+                        "cert_path": str(cert_path),
+                        "key_path": str(key_path),
+                        "ca_path": str(cert_path),
+                        "insecure_plaintext": False,
+                    },
+                    "clusters": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        mtls_ok = self._run_healthcheck({"DUCKSKEIN_CLUSTER_CONFIG": str(cfg_path)})
+        self.assertEqual(mtls_ok.returncode, 0, f"mTLS healthcheck failed: {mtls_ok.stderr}")
+
+        # Missing TLS credentials against an mTLS Worker must fail healthcheck.
+        mtls_bad = self._run_healthcheck({"DUCKSKEIN_ENDPOINT": tls_endpoint})
+        self.assertNotEqual(mtls_bad.returncode, 0, "plaintext probe unexpectedly passed against mTLS worker")
 
 
 if __name__ == "__main__":

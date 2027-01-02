@@ -66,9 +66,6 @@ public:
 	TcpStream(const TcpStream &) = delete;
 	TcpStream &operator=(const TcpStream &) = delete;
 
-	// The server side of the TLS handshake, which must come before everything else on an accepted connection.
-	void AcceptTls(uint32_t timeout_ms = CONNECT_TIMEOUT_MS);
-
 	void WriteFrame(uint16_t type, const_data_ptr_t payload, idx_t payload_bytes, uint32_t timeout_ms,
 	                uint64_t stream_id = 0);
 	// Reads the next frame into memory of `allocator` (growing incrementally as bytes arrive). Returns false if either
@@ -78,14 +75,6 @@ public:
 
 	// Any thread may close the connection. Threads that read or write return at once.
 	void Close();
-
-	// Non-blocking liveness check for an idle pooled stream: true only if neither closed nor errored and no unexpected
-	// bytes are pending on the socket or TLS buffer.
-	bool IsIdleHealthy() const;
-
-	// Blocks until bytes/EOF/error arrive on the socket (or buffered TLS data is pending), Close() is called, or
-	// `timeout_ms` elapses. Returns true when the stream is ready to read, false on timeout or local close.
-	bool WaitReadable(uint32_t timeout_ms) const;
 
 	//===--------------------------------------------------------------------===//
 	// Non-blocking reactor primitives (must be called only on the owning reactor thread)

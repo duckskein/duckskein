@@ -11,14 +11,17 @@
 **DuckSkein lets several [DuckDB](https://duckdb.org) processes run one query together.** Same SQL, same semantics, native DuckDB operators on every node.
 
 - 🦆 **Still DuckDB.** One physical plan is built on the Coordinator and restored directly on Workers — no SQL rewriting.
-- 🪶 **No extra service.** Any DuckDB process (CLI, C/C++, or Python) can coordinate queries, run as a Worker, or both.
-- 🌊 **Compressed streaming exchange.** Native `DataChunk`s stream directly over pooled persistent connections with vector-encoding-preserving adaptive LZ4 compression, memory-bounded credit flow control, and adaptive shared-storage spooling.
+- 🪶 **No extra service.** Any DuckSkein Compute Build process (CLI, C/C++, or Python) can coordinate queries, run as a Worker, or both.
+- 🌊 **Compressed streaming exchange.** Native `DataChunk`s stream directly over multiplexed persistent connections with vector-encoding-preserving adaptive LZ4 compression, memory-bounded credit flow control, and adaptive shared-storage spooling.
 - 🎯 **Less to read.** Join build-side runtime filters prune scans across stages, and Parquet-backed lakehouse snapshots (DuckLake, Iceberg, Delta) run statelessly on Workers.
 - 🔒 **Production ready.** Mutual TLS between nodes, admission control, live SQL metrics, cluster persistence, Docker Compose, and a self-contained Python wheel.
 
+> [!NOTE]
+> **Compute Build & Upstream Extension ABI Compatibility:** DuckSkein ships as an **ABI-compatible DuckDB `v2.0.1` Compute Build** (`duckdb` binary / Python wheel + `duckskein` extension). Stock upstream DuckDB binaries cannot load `duckskein.duckdb_extension` (it fails with `UNSUPPORTED_DUCKDB_BUILD`). Because DuckSkein's Core seams preserve binary ABI compatibility with DuckDB `v2.0.1`, official signed upstream `v2.0.1` extensions (`httpfs`, `aws`, `avro`, `iceberg`, `ducklake`, etc.) work out of the box via plain `INSTALL` and `LOAD`.
+
 ## Quick start
 
-### From source (CLI)
+### 2-Worker quick start (CLI)
 
 You need CMake, Ninja, a C++17 compiler, and OpenSSL.
 
@@ -28,32 +31,48 @@ git submodule update --init
 make release
 ```
 
-Start `./build/release/duckdb -unsigned` in two terminals. The first becomes a Worker:
+Start `./build/release/duckdb -unsigned` in **three** terminals.
+
+Terminal 1 (Worker 1):
 
 ```sql
 LOAD 'build/release/extension/duckskein/duckskein.duckdb_extension';
 CALL duckskein_start_worker('127.0.0.1:7401');
 ```
 
-The second builds a cluster and runs a distributed query on it:
+Terminal 2 (Worker 2):
+
+```sql
+LOAD 'build/release/extension/duckskein/duckskein.duckdb_extension';
+CALL duckskein_start_worker('127.0.0.1:7402');
+```
+
+Terminal 3 (Coordinator — creates a 2-Worker cluster, writes a Parquet file, runs a distributed aggregation, and verifies placement):
 
 ```sql
 LOAD 'build/release/extension/duckskein/duckskein.duckdb_extension';
 CALL duckskein_create_cluster('demo');
 CALL duckskein_add_worker('demo', '127.0.0.1:7401');
+CALL duckskein_add_worker('demo', '127.0.0.1:7402');
 
 COPY (SELECT range AS id, range % 100 AS k FROM range(10_000_000)) TO 'numbers.parquet';
-EXPLAIN ANALYZE SELECT k, count(*), sum(id) FROM 'numbers.parquet' GROUP BY k;
+EXPLAIN SELECT k, count(*), sum(id) FROM 'numbers.parquet' GROUP BY k;
+SELECT k, count(*), sum(id) FROM 'numbers.parquet' GROUP BY k ORDER BY k LIMIT 5;
+SELECT * FROM duckskein_last_placement();
 ```
+
+`duckskein_last_placement()` reports `execution_mode = 'distributed'` and `workers_used = 2`. Under default `duckskein_execution = 'on'`, a cluster needs at least two Workers to distribute work; single-Worker clusters execute locally.
 
 ### Python wheel
 
-Build and install the self-contained Compute Build wheel (with `duckskein` statically linked):
+Build and install the self-contained Compute Build wheel (tagged `2.0.1+duckskein` with `duckskein` statically linked):
 
 ```bash
 make wheel
 pip install dist/duckdb-*.whl
 ```
+
+With the two Workers above running on `127.0.0.1:7401` and `127.0.0.1:7402`:
 
 ```python
 import duckdb
@@ -61,15 +80,18 @@ import duckdb
 con = duckdb.connect()
 con.execute("CALL duckskein_create_cluster('demo')")
 con.execute("CALL duckskein_add_worker('demo', '127.0.0.1:7401')")
-print(con.execute("SELECT k, count(*) FROM 'numbers.parquet' GROUP BY k").fetchall())
+con.execute("CALL duckskein_add_worker('demo', '127.0.0.1:7402')")
+print(con.execute("SELECT k, count(*) FROM 'numbers.parquet' GROUP BY k ORDER BY k LIMIT 5").fetchall())
+print(con.execute("SELECT execution_mode, workers_used FROM duckskein_last_placement()").fetchall())
 ```
 
 ### Docker Compose
 
-Start a 3-worker development cluster with [`packaging/docker/docker-compose.yml`](packaging/docker/docker-compose.yml):
+Start a 3-Worker development cluster and open a Coordinator CLI on the same Docker network (works on Linux, macOS, and Windows Docker Desktop) using [`packaging/docker/docker-compose.yml`](packaging/docker/docker-compose.yml):
 
 ```bash
 docker compose -f packaging/docker/docker-compose.yml up -d
+docker compose -f packaging/docker/docker-compose.yml run --rm coordinator
 ```
 
 ## How it works

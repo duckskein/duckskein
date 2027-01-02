@@ -14,6 +14,7 @@
 #include "duckdb/storage/buffer_manager.hpp"
 #include "duckdb/storage/statistics/base_statistics.hpp"
 #include "duckskein/common/error.hpp"
+#include "duckskein/common/path_util.hpp"
 #include "duckskein/execution/coordinator_query.hpp"
 #include "duckskein/planning/plan_operators.hpp"
 
@@ -118,10 +119,6 @@ bool HasCopyEncryptionConfig(const PhysicalCopyToFile &copy) {
 	}
 	return HasSerializedEncryptionConfig(
 	    [&](Serializer &serializer) { copy.function.serialize(serializer, *copy.bind_data, copy.function); });
-}
-
-bool IsLocalPath(const string &path) {
-	return !FileSystem::IsRemoteFile(path) && Path::FromString(path).IsLocal();
 }
 
 bool IsConstantOutputColumn(const PhysicalOperator &op, idx_t col) {

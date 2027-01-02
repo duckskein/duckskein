@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.metadata
 import json
 import os
 import subprocess
@@ -152,8 +153,16 @@ def cluster(tmp_path: Path):
 
 
 def test_builtin_duckskein_surface() -> None:
+    expected_core_version = (
+        (Path(__file__).resolve().parents[2] / "patches" / "core" / "UPSTREAM_BASE")
+        .read_text(encoding="utf-8")
+        .splitlines()[0]
+        .split()[1]
+    )
+    assert "+duckskein" in importlib.metadata.version("duckdb")
     con = duckdb.connect()
     try:
+        assert con.execute("PRAGMA version").fetchone()[0] == expected_core_version
         # Statically linked duckskein is already loaded and load_extension is idempotent.
         con.load_extension("duckskein")
         settings = [

@@ -1,4 +1,5 @@
 #include "test_cluster.hpp"
+#include "test_transport_helpers.hpp"
 
 #include "duckdb/common/json_document.hpp"
 #include "duckdb/execution/operator/scan/physical_table_scan.hpp"

@@ -1,5 +1,6 @@
 #include "catch.hpp"
 #include "test_cluster.hpp"
+#include "test_transport_helpers.hpp"
 
 #include "duckdb/common/extension_type_info.hpp"
 #include "duckdb/common/local_file_system.hpp"
@@ -40,7 +41,6 @@
 #include "duckskein/exchange/range_partition.hpp"
 #include "duckskein/execution/adaptive_partial_aggregate.hpp"
 #include "duckskein/execution/query_messages.hpp"
-#include "duckskein/execution/worker_connection.hpp"
 #include "duckskein/execution/worker_server.hpp"
 #include "duckskein/network/endpoint.hpp"
 #include "duckskein/network/tcp_transport.hpp"
@@ -1311,7 +1311,8 @@ TEST_CASE("Worker and Coordinator reject malformed AQE/DPP control messages and 
 		auto send_and_expect_fail = [&](StartQueryMessage start, MessageType msg_type,
 		                                const shared_ptr<const MemoryStream> &payload,
 		                                const shared_ptr<const MemoryStream> &second_payload = nullptr) {
-			auto stream = ConnectToWorker(ep, TransportSettings(), MessageType::START_QUERY, *EncodeMessage(start));
+			auto stream = TcpStream::Connect(Endpoint::Parse(ep), TransportSettings());
+			WriteMessage(*stream, MessageType::START_QUERY, start);
 			Frame f;
 			REQUIRE(stream->ReadFrame(Allocator::DefaultAllocator(), f, Link::DEFAULT_TIMEOUT_MS));
 			REQUIRE(static_cast<MessageType>(f.type) == MessageType::QUERY_READY);

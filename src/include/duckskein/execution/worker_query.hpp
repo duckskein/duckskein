@@ -6,6 +6,7 @@
 #include "duckdb/parallel/task.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/storage/object_cache.hpp"
+#include "duckskein/common/callback_gate.hpp"
 #include "duckskein/exchange/query_exchanges.hpp"
 #include "duckskein/execution/query_messages.hpp"
 
@@ -221,41 +222,6 @@ private:
 	class StageRunner;
 	class ReplicatedDrainTask;
 	class CoordinatorLifecycleTask;
-
-	struct CallbackGate {
-		std::mutex lock;
-		std::condition_variable cv;
-		idx_t in_flight = 0;
-		bool closed = false;
-
-		struct Guard {
-			shared_ptr<CallbackGate> gate;
-			bool active = false;
-			explicit Guard(shared_ptr<CallbackGate> g) : gate(std::move(g)) {
-				std::lock_guard<std::mutex> l(gate->lock);
-				if (!gate->closed) {
-					gate->in_flight++;
-					active = true;
-				}
-			}
-			~Guard() {
-				if (!active) {
-					return;
-				}
-				std::lock_guard<std::mutex> l(gate->lock);
-				gate->in_flight--;
-				if (gate->in_flight == 0 && gate->closed) {
-					gate->cv.notify_all();
-				}
-			}
-		};
-
-		void CloseAndWait() {
-			std::unique_lock<std::mutex> guard(lock);
-			closed = true;
-			cv.wait(guard, [this]() { return in_flight == 0; });
-		}
-	};
 
 	struct PeerCloseGuard {
 		WorkerQuery &query;

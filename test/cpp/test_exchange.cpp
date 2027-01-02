@@ -1710,10 +1710,40 @@ TEST_CASE("Class C window halo transfers respect exchange compression (DSK-EXCHA
 	const auto coll0 = make_collection(0, 64);
 	const auto coll1 = make_collection(64, 64);
 
+	const auto decode_collection = [&](const vector<string> &chunks, const vector<LogicalType> &types_p) {
+		auto coll = make_uniq<ColumnDataCollection>(allocator, types_p);
+		ColumnDataAppendState append_state;
+		coll->InitializeAppend(append_state);
+		for (const auto &raw : chunks) {
+			DataChunk decoded;
+			ChunkCodec::DecodeRows(const_data_ptr_cast(raw.data()), raw.size(), types_p, decoded, allocator);
+			if (decoded.size() > 0) {
+				coll->Append(append_state, decoded);
+			}
+		}
+		return coll;
+	};
+	const auto compute_deliveries = [&](const WindowHaloSpec &spec_p, const vector<WindowHaloInfoData> &infos,
+	                                    bool compressed_p) {
+		vector<idx_t> row_counts(infos.size());
+		vector<unique_ptr<ColumnDataCollection>> heads;
+		vector<unique_ptr<ColumnDataCollection>> tails;
+		for (idx_t p = 0; p < infos.size(); p++) {
+			row_counts[p] = infos[p].row_count;
+			heads.push_back(decode_collection(infos[p].head_chunks, spec_p.input_types));
+			tails.push_back(decode_collection(infos[p].tail_chunks, spec_p.input_types));
+		}
+		vector<WindowHaloDelivery> deliveries(infos.size());
+		for (idx_t t = 0; t < infos.size(); t++) {
+			deliveries[t] = ComputeRowHaloDelivery(spec_p, t, row_counts, heads, tails, allocator, compressed_p);
+		}
+		return deliveries;
+	};
+
 	for (const bool compressed : {false, true}) {
 		const uint8_t expected_codec = compressed ? ChunkCodec::CODEC_LZ4 : ChunkCodec::CODEC_RAW;
 
-		// ExtractWindowHaloInfo + ComputeRowHaloDelivery / ComputeRowHaloDeliveries (rows_preceding / rows_following).
+		// ExtractWindowHaloInfo + ComputeRowHaloDelivery (rows_preceding / rows_following).
 		WindowHaloSpec row_spec;
 		row_spec.enabled = true;
 		row_spec.input_types = types;
@@ -1726,7 +1756,7 @@ TEST_CASE("Class C window halo transfers respect exchange compression (DSK-EXCHA
 		require_codec_and_ids(info1.head_chunks, expected_codec, 64, 32);
 		require_codec_and_ids(info1.tail_chunks, expected_codec, 96, 32);
 
-		const auto deliveries = ComputeRowHaloDeliveries(row_spec, {info0, info1}, allocator, compressed);
+		const auto deliveries = compute_deliveries(row_spec, {info0, info1}, compressed);
 		REQUIRE(deliveries[0].leading_chunks.empty());
 		require_codec_and_ids(deliveries[0].trailing_chunks, expected_codec, 64, 32);
 		require_codec_and_ids(deliveries[1].leading_chunks, expected_codec, 32, 32);
@@ -1740,7 +1770,7 @@ TEST_CASE("Class C window halo transfers respect exchange compression (DSK-EXCHA
 		global_spec.global_last_rows = 32;
 		const auto ginfo0 = ExtractWindowHaloInfo(*conn.context, *coll0, global_spec, allocator, compressed);
 		const auto ginfo1 = ExtractWindowHaloInfo(*conn.context, *coll1, global_spec, allocator, compressed);
-		const auto gdel = ComputeRowHaloDeliveries(global_spec, {ginfo0, ginfo1}, allocator, compressed);
+		const auto gdel = compute_deliveries(global_spec, {ginfo0, ginfo1}, compressed);
 		require_codec_and_ids(gdel[0].trailing_chunks, expected_codec, 96, 32);
 		require_codec_and_ids(gdel[1].leading_chunks, expected_codec, 0, 32);
 
@@ -1751,11 +1781,11 @@ TEST_CASE("Class C window halo transfers respect exchange compression (DSK-EXCHA
 		nth_spec.global_first_needs_trailing = true;
 		const auto ninfo0 = ExtractWindowHaloInfo(*conn.context, *coll0, nth_spec, allocator, compressed);
 		const auto ninfo1 = ExtractWindowHaloInfo(*conn.context, *coll1, nth_spec, allocator, compressed);
-		const auto ndel = ComputeRowHaloDeliveries(nth_spec, {ninfo0, ninfo1}, allocator, compressed);
+		const auto ndel = compute_deliveries(nth_spec, {ninfo0, ninfo1}, compressed);
 		require_codec_and_ids(ndel[0].trailing_chunks, expected_codec, 64, 32);
 		require_codec_and_ids(ndel[1].leading_chunks, expected_codec, 0, 64);
 
-		// ExtractRangeHaloSlices and ExtractRangeHaloSlice.
+		// ExtractRangeHaloSlices.
 		WindowHaloSpec range_spec;
 		range_spec.enabled = true;
 		range_spec.input_types = types;
@@ -1768,8 +1798,6 @@ TEST_CASE("Class C window halo transfers respect exchange compression (DSK-EXCHA
 		const auto slices = ExtractRangeHaloSlices(*conn.context, *coll0, range_spec, {req}, allocator, compressed);
 		REQUIRE(slices.size() == 1);
 		require_codec_and_ids(slices[0], expected_codec, 0, 64);
-		const auto single_slice = ExtractRangeHaloSlice(*conn.context, *coll0, range_spec, req, allocator, compressed);
-		require_codec_and_ids(single_slice, expected_codec, 0, 64);
 	}
 
 	// Live distributed Class C sliding window queries (row-count, global, and range halos) under 'none' and 'auto'.

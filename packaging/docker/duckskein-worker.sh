@@ -38,6 +38,23 @@ validate_uint() {
     fi
 }
 
+parse_bool_env() {
+    local value="$1"
+    local lower=""
+    lower="$(printf "%s" "$value" | tr '[:upper:]' '[:lower:]')"
+    case "$lower" in
+        true|1)
+            printf "true"
+            ;;
+        false|0)
+            printf "false"
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
 resolve_local_config_path() {
     local cfg="$1"
     case "$cfg" in
@@ -156,27 +173,271 @@ extract_config_worker_endpoint() {
     fi
 }
 
-if [ "${1:-}" = "--healthcheck" ]; then
-    ep="${DUCKSKEIN_ENDPOINT:-}"
+extract_config_tls_field() {
+    local cfg="$1"
+    local target="$2"
+    local resolved=""
+    resolved="$(resolve_local_config_path "$cfg")" || return 0
+    if [ -f "$resolved" ] && [ -r "$resolved" ]; then
+        awk -v target="$target" '
+        BEGIN {
+            depth = 0; seen_root = 0; in_str = 0; esc = 0; str = "";
+            expect_key = 0; expect_colon = 0; expect_val = 0; matched_tls = 0;
+            in_tls = 0; tls_expect_key = 0; tls_expect_colon = 0; tls_expect_val = 0;
+            tls_matched = 0; bare = ""; in_bare = 0;
+        }
+        function flush_bare() {
+            if (in_bare) {
+                if (in_tls && depth == 2 && tls_expect_val && tls_matched) {
+                    print bare;
+                    exit 0;
+                }
+                in_bare = 0;
+                bare = "";
+                if (in_tls && depth == 2 && tls_expect_val) {
+                    tls_expect_val = 0;
+                    tls_matched = 0;
+                }
+            }
+        }
+        {
+            n = length($0);
+            for (i = 1; i <= n; i++) {
+                ch = substr($0, i, 1);
+                if (in_str) {
+                    if (esc) {
+                        str = str ch;
+                        esc = 0;
+                    } else if (ch == "\\") {
+                        esc = 1;
+                    } else if (ch == "\"") {
+                        in_str = 0;
+                        if (depth == 1) {
+                            if (expect_key) {
+                                matched_tls = (str == "tls");
+                                expect_key = 0;
+                                expect_colon = 1;
+                            } else if (expect_val) {
+                                expect_val = 0;
+                                matched_tls = 0;
+                            }
+                        } else if (in_tls && depth == 2) {
+                            if (tls_expect_key) {
+                                tls_matched = (str == target);
+                                tls_expect_key = 0;
+                                tls_expect_colon = 1;
+                            } else if (tls_expect_val) {
+                                if (tls_matched) {
+                                    print str;
+                                    exit 0;
+                                }
+                                tls_expect_val = 0;
+                                tls_matched = 0;
+                            }
+                        }
+                    } else {
+                        str = str ch;
+                    }
+                    continue;
+                }
+                if (ch == " " || ch == "\t" || ch == "\r" || ch == "\n") {
+                    flush_bare();
+                    continue;
+                }
+                if (ch == "\"") {
+                    flush_bare();
+                    in_str = 1;
+                    esc = 0;
+                    str = "";
+                } else if (ch == "{") {
+                    flush_bare();
+                    if (!seen_root) {
+                        seen_root = 1;
+                        depth = 1;
+                        expect_key = 1;
+                    } else if (depth == 1 && expect_val && matched_tls) {
+                        depth = 2;
+                        in_tls = 1;
+                        tls_expect_key = 1;
+                        tls_expect_colon = 0;
+                        tls_expect_val = 0;
+                        tls_matched = 0;
+                        expect_val = 0;
+                        matched_tls = 0;
+                    } else {
+                        if (depth == 1 && expect_val) {
+                            expect_val = 0;
+                            matched_tls = 0;
+                        } else if (in_tls && depth == 2 && tls_expect_val) {
+                            tls_expect_val = 0;
+                            tls_matched = 0;
+                        }
+                        depth++;
+                    }
+                } else if (ch == "[") {
+                    flush_bare();
+                    if (!seen_root) {
+                        exit 0;
+                    }
+                    if (depth == 1 && expect_val) {
+                        expect_val = 0;
+                        matched_tls = 0;
+                    } else if (in_tls && depth == 2 && tls_expect_val) {
+                        tls_expect_val = 0;
+                        tls_matched = 0;
+                    }
+                    depth++;
+                } else if (ch == "}" || ch == "]") {
+                    flush_bare();
+                    if (in_tls && depth == 2) {
+                        exit 0;
+                    }
+                    depth--;
+                    if (depth <= 0) {
+                        exit 0;
+                    }
+                } else if (depth == 1) {
+                    if (ch == ":" && expect_colon) {
+                        expect_colon = 0;
+                        expect_val = 1;
+                    } else if (ch == ",") {
+                        expect_key = 1;
+                        expect_colon = 0;
+                        expect_val = 0;
+                        matched_tls = 0;
+                    } else if (expect_val) {
+                        expect_val = 0;
+                        matched_tls = 0;
+                    }
+                } else if (in_tls && depth == 2) {
+                    if (ch == ":" && tls_expect_colon) {
+                        tls_expect_colon = 0;
+                        tls_expect_val = 1;
+                    } else if (ch == ",") {
+                        flush_bare();
+                        tls_expect_key = 1;
+                        tls_expect_colon = 0;
+                        tls_expect_val = 0;
+                        tls_matched = 0;
+                    } else if (tls_expect_val) {
+                        in_bare = 1;
+                        bare = bare ch;
+                    }
+                }
+            }
+            flush_bare();
+        }
+        ' "$resolved"
+    fi
+}
+
+normalize_probe_endpoint() {
+    local ep="$1"
+    local host=""
+    local port=""
+    if [[ "$ep" == \[*\]:* ]]; then
+        host="${ep#\[}"
+        host="${host%%\]:*}"
+        port="${ep##*\]:}"
+        if [ -z "$host" ] || [[ ! "$port" =~ ^[0-9]+$ ]]; then
+            return 1
+        fi
+        if [ "$host" = "::" ]; then
+            host="::1"
+        fi
+        printf "[%s]:%s" "$host" "$port"
+        return 0
+    fi
+    if [[ "$ep" != *:* ]]; then
+        return 1
+    fi
+    host="${ep%:*}"
+    port="${ep##*:}"
+    if [ -z "$host" ] || [[ ! "$port" =~ ^[0-9]+$ ]]; then
+        return 1
+    fi
+    if [ "$host" = "0.0.0.0" ]; then
+        host="127.0.0.1"
+    fi
+    printf "%s:%s" "$host" "$port"
+}
+
+run_healthcheck() {
+    if [ ! -x "$DUCKDB_BIN" ] || [ ! -f "$DUCKSKEIN_EXTENSION_PATH" ]; then
+        exit 1
+    fi
+
+    local ep="${DUCKSKEIN_ENDPOINT:-}"
     if [ -z "$ep" ] && [ -n "${DUCKSKEIN_CLUSTER_CONFIG:-}" ]; then
         ep="$(extract_config_worker_endpoint "$DUCKSKEIN_CLUSTER_CONFIG")"
     fi
     ep="${ep:-127.0.0.1:7400}"
-    host="${ep%:*}"
-    host="${host#[}"
-    host="${host%]}"
-    if [ "$host" = "0.0.0.0" ]; then
-        host="127.0.0.1"
-    elif [ "$host" = "::" ]; then
-        host="::1"
+
+    local probe_ep=""
+    probe_ep="$(normalize_probe_endpoint "$ep")" || exit 1
+
+    # Merge JSON cluster-config TLS settings with environment overrides matching ClusterConfigEnvOverrides semantics.
+    local cert_path=""
+    local key_path=""
+    local ca_path=""
+    local insecure_val=""
+    if [ -n "${DUCKSKEIN_CLUSTER_CONFIG:-}" ]; then
+        cert_path="$(extract_config_tls_field "$DUCKSKEIN_CLUSTER_CONFIG" "cert_path")"
+        key_path="$(extract_config_tls_field "$DUCKSKEIN_CLUSTER_CONFIG" "key_path")"
+        ca_path="$(extract_config_tls_field "$DUCKSKEIN_CLUSTER_CONFIG" "ca_path")"
+        insecure_val="$(extract_config_tls_field "$DUCKSKEIN_CLUSTER_CONFIG" "insecure_plaintext")"
     fi
-    port="${ep##*:}"
-    if [ -z "$host" ] || [ -z "$port" ] || [ "$host" = "$ep" ]; then
-        exit 1
+
+    local has_tls_path_override=0
+    if [ -n "${DUCKSKEIN_TLS_CERT_PATH:-}" ]; then
+        cert_path="${DUCKSKEIN_TLS_CERT_PATH}"
+        has_tls_path_override=1
     fi
-    exec 3<>"/dev/tcp/${host}/${port}"
-    exec 3>&-
-    exit 0
+    if [ -n "${DUCKSKEIN_TLS_KEY_PATH:-}" ]; then
+        key_path="${DUCKSKEIN_TLS_KEY_PATH}"
+        has_tls_path_override=1
+    fi
+    if [ -n "${DUCKSKEIN_TLS_CA_PATH:-}" ]; then
+        ca_path="${DUCKSKEIN_TLS_CA_PATH}"
+        has_tls_path_override=1
+    fi
+    if [ -n "${DUCKSKEIN_INSECURE_PLAINTEXT:-}" ]; then
+        insecure_val="$(parse_bool_env "${DUCKSKEIN_INSECURE_PLAINTEXT}")" || exit 1
+        if [ "$insecure_val" = "true" ] && [ "$has_tls_path_override" -eq 0 ]; then
+            cert_path=""
+            key_path=""
+            ca_path=""
+        fi
+    fi
+
+    local probe_sql=""
+    probe_sql="$(
+        printf "LOAD '%s';\n" "$(sql_escape "$DUCKSKEIN_EXTENSION_PATH")"
+        if [ -n "$cert_path" ]; then
+            printf "SET GLOBAL duckskein_tls_cert_path = '%s';\n" "$(sql_escape "$cert_path")"
+        fi
+        if [ -n "$key_path" ]; then
+            printf "SET GLOBAL duckskein_tls_key_path = '%s';\n" "$(sql_escape "$key_path")"
+        fi
+        if [ -n "$ca_path" ]; then
+            printf "SET GLOBAL duckskein_tls_ca_path = '%s';\n" "$(sql_escape "$ca_path")"
+        fi
+        if [ "$insecure_val" = "true" ] || [ "$insecure_val" = "false" ]; then
+            printf "SET GLOBAL duckskein_insecure_plaintext = %s;\n" "$insecure_val"
+        fi
+        # duckskein_add_worker sends a protocol HELLO (with mTLS when configured) and fails if the Worker is
+        # unreachable, reports a mismatched build_id, is invalidated, or is draining/stopping.
+        printf "CALL duckskein_create_cluster('_healthcheck');\n"
+        printf "CALL duckskein_add_worker('_healthcheck', '%s');\n" "$(sql_escape "$probe_ep")"
+    )"
+
+    # Clear DUCKSKEIN_CLUSTER_CONFIG so the probe process does not auto-bind the Worker's own endpoint on LOAD.
+    printf "%s\n" "$probe_sql" | DUCKSKEIN_CLUSTER_CONFIG="" "$DUCKDB_BIN" -no-agent -unsigned -bail >/dev/null
+}
+
+if [ "${1:-}" = "--healthcheck" ]; then
+    run_healthcheck
+    exit $?
 fi
 
 if [ ! -x "$DUCKDB_BIN" ]; then
@@ -193,19 +454,10 @@ if [ -n "${DUCKSKEIN_MAX_CONCURRENT_QUERIES:-}" ]; then
 fi
 insecure_sql=""
 if [ -n "${DUCKSKEIN_INSECURE_PLAINTEXT:-}" ]; then
-    insecure_lower="$(printf "%s" "${DUCKSKEIN_INSECURE_PLAINTEXT}" | tr '[:upper:]' '[:lower:]')"
-    case "$insecure_lower" in
-        true|1)
-            insecure_sql="true"
-            ;;
-        false|0)
-            insecure_sql="false"
-            ;;
-        *)
-            echo "duckskein-worker: DUCKSKEIN_INSECURE_PLAINTEXT must be true or false" >&2
-            exit 2
-            ;;
-    esac
+    if ! insecure_sql="$(parse_bool_env "${DUCKSKEIN_INSECURE_PLAINTEXT}")"; then
+        echo "duckskein-worker: DUCKSKEIN_INSECURE_PLAINTEXT must be true or false" >&2
+        exit 2
+    fi
 fi
 
 cluster_config="${DUCKSKEIN_CLUSTER_CONFIG:-}"

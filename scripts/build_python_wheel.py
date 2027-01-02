@@ -2,15 +2,20 @@
 """Build a self-contained DuckSkein Compute Build Python wheel.
 
 Stages `third_party/duckdb-python` into an out-of-tree build directory (keeping the
-submodule completely untouched), binds it to the forked DuckDB Core in
-`third_party/duckdb`, statically links `core_functions`, `json`, `parquet`, `icu`, and
-`duckskein` into `_duckdb`, and writes the resulting `.whl` to `--output-dir`.
+submodule completely untouched), binds it to the ABI-compatible DuckDB Core fork in
+`third_party/duckdb` pinned to the upstream base version from `patches/core/UPSTREAM_BASE`,
+statically links `core_functions`, `json`, `parquet`, `icu`, and `duckskein` into `_duckdb`,
+tags the wheel with a PEP 440 `+duckskein` local version to prevent PyPI `duckdb` collisions,
+verifies the resulting wheel metadata/ABI/portability, and writes the `.whl` to `--output-dir`.
 """
+
+from __future__ import annotations
 
 import argparse
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -23,6 +28,13 @@ ROOT = Path(__file__).resolve().parents[1]
 DUCKDB_DIR = ROOT / "third_party" / "duckdb"
 DUCKDB_PYTHON_DIR = ROOT / "third_party" / "duckdb-python"
 EXTENSION_CONFIG = ROOT / "extension_config.cmake"
+UPSTREAM_BASE_FILE = ROOT / "patches" / "core" / "UPSTREAM_BASE"
+
+_UPSTREAM_TAG_RE = re.compile(r"^v\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?$")
+_PEP440_PUBLIC_RE = re.compile(
+    r"^(?:\d+!)?\d+(?:\.\d+)*(?:(?:a|b|rc)\d+)?(?:\.post\d+)?(?:\.dev\d+)?$"
+)
+_PEP440_LOCAL_RE = re.compile(r"^[a-z0-9]+(?:\.[a-z0-9]+)*$")
 
 
 def git_head(repo: Path) -> str:
@@ -35,18 +47,43 @@ def read_package_version(python_repo: Path) -> str:
     return str(data["tool"]["duckdb_packaging"]["release_version"])
 
 
-def detect_duckdb_version(duckdb_repo: Path) -> str:
-    env = {
-        key: value
-        for key, value in os.environ.items()
-        if key not in {"OVERRIDE_GIT_DESCRIBE", "DUCKDB_VERSION", "DUCKDB_COMMIT"}
-    }
-    return subprocess.check_output(
-        [sys.executable, "scripts/ci/version.py"],
-        cwd=duckdb_repo,
-        env=env,
-        text=True,
-    ).strip()
+def read_upstream_duckdb_version(upstream_base_file: Path = UPSTREAM_BASE_FILE) -> str:
+    """Read the pinned upstream DuckDB release tag (e.g. 'v2.0.1') from patches/core/UPSTREAM_BASE."""
+    content = upstream_base_file.read_text(encoding="utf-8").strip()
+    if not content:
+        raise ValueError(f"empty upstream base file: {upstream_base_file}")
+    parts = content.splitlines()[0].split()
+    if len(parts) < 2 or not _UPSTREAM_TAG_RE.match(parts[1]):
+        raise ValueError(f"malformed upstream base entry in {upstream_base_file}: {content!r}")
+    return parts[1]
+
+
+def validate_pep440_version(version: str) -> str:
+    """Validate that `version` is a canonical PEP 440 public or public+local version string."""
+    if not version or "+" in version:
+        parts = version.split("+", 1)
+        if len(parts) != 2 or not _PEP440_PUBLIC_RE.match(parts[0]) or not _PEP440_LOCAL_RE.match(parts[1]):
+            raise ValueError(f"invalid PEP 440 version: {version!r}")
+        return version
+    if not _PEP440_PUBLIC_RE.match(version):
+        raise ValueError(f"invalid PEP 440 version: {version!r}")
+    return version
+
+
+def format_duckskein_package_version(base_version: str, release_tag: str | None = None) -> str:
+    """Append a PEP 440 `+duckskein[.<tag>]` local version so Compute Build wheels never collide with PyPI `duckdb`."""
+    public = base_version.strip()
+    if "+" in public or not _PEP440_PUBLIC_RE.match(public):
+        raise ValueError(f"base_version must be a public PEP 440 version without local suffix, got {base_version!r}")
+    if not release_tag or not release_tag.strip():
+        return f"{public}+duckskein"
+    cleaned = release_tag.strip()
+    if cleaned.startswith(("v", "V")) and len(cleaned) > 1 and cleaned[1].isdigit():
+        cleaned = cleaned[1:]
+    segments = [seg.lower() for seg in re.findall(r"[A-Za-z0-9]+", cleaned)]
+    if not segments:
+        raise ValueError(f"release_tag contains no alphanumeric segments: {release_tag!r}")
+    return validate_pep440_version(f"{public}+duckskein.{'.'.join(segments)}")
 
 
 def detect_openssl_root() -> str | None:
@@ -59,21 +96,30 @@ def detect_openssl_root() -> str | None:
     return None
 
 
-def stage_python_tree(stage_src: Path, package_version: str, package_commit: str, duckdb_version: str, duckdb_commit: str) -> None:
+def stage_python_tree(
+    stage_src: Path,
+    package_version: str,
+    package_commit: str,
+    duckdb_version: str,
+    duckdb_commit: str,
+    python_source_dir: Path = DUCKDB_PYTHON_DIR,
+) -> None:
     if stage_src.exists():
         shutil.rmtree(stage_src)
 
+    resolved_src = python_source_dir.resolve()
+
     def ignore_entries(directory: str, names: list[str]) -> set[str]:
-        rel = Path(directory).resolve().relative_to(DUCKDB_PYTHON_DIR.resolve())
+        rel = Path(directory).resolve().relative_to(resolved_src)
         ignored = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
         if rel == Path("."):
             ignored.update({".git", "external", "build", "dist", "tests", "benchmarks"})
         return {name for name in names if name in ignored}
 
-    shutil.copytree(DUCKDB_PYTHON_DIR, stage_src, ignore=ignore_entries, symlinks=True)
+    shutil.copytree(resolved_src, stage_src, ignore=ignore_entries, symlinks=True)
 
     # Supply sdist metadata so duckdb_packaging.build_info uses our exact Core fork commit
-    # instead of probing an uninitialized `external/duckdb` submodule.
+    # and pinned upstream DuckDB version instead of probing an uninitialized `external/duckdb` submodule.
     (stage_src / "PKG-INFO").write_text(
         f"Metadata-Version: 2.1\nName: duckdb\nVersion: {package_version}\n",
         encoding="utf-8",
@@ -108,6 +154,106 @@ def version_exceeds(version: str, target: str) -> bool:
     rhs = parse_version_tuple(target)
     width = max(len(lhs), len(rhs))
     return lhs + (0,) * (width - len(lhs)) > rhs + (0,) * (width - len(rhs))
+
+
+def probe_python_runtime(python_exe: str) -> tuple[str, int, int, bool]:
+    """Return (implementation_name, major, minor, gil_disabled) for the target Python interpreter."""
+    code = (
+        "import json, sys, sysconfig; "
+        "print(json.dumps([sys.implementation.name, sys.version_info[0], sys.version_info[1], "
+        "bool(sysconfig.get_config_var('Py_GIL_DISABLED'))]))"
+    )
+    out = subprocess.check_output([python_exe, "-c", code], text=True).strip()
+    impl, major, minor, gil_disabled = json.loads(out)
+    return str(impl), int(major), int(minor), bool(gil_disabled)
+
+
+def expected_wheel_tags_for_python(impl: str, major: int, minor: int, gil_disabled: bool = False) -> tuple[str, str] | None:
+    """Return expected (python_tag, abi_tag) produced by duckdb-python's scikit-build-core configuration."""
+    if impl != "cpython":
+        return None
+    if gil_disabled:
+        return f"cp{major}{minor}", f"cp{major}{minor}t"
+    if (major, minor) >= (3, 12):
+        # duckdb-python sets wheel.py-api = "cp312" so CPython >= 3.12 emits a single cp312-abi3 stable-ABI wheel.
+        return "cp312", "abi3"
+    return f"cp{major}{minor}", f"cp{major}{minor}"
+
+
+def parse_wheel_filename(wheel_path: Path) -> tuple[str, str, str, str, str]:
+    """Parse PEP 427 wheel filename into (distribution, version, py_tag, abi_tag, platform_tag)."""
+    if wheel_path.suffix != ".whl":
+        raise ValueError(f"not a .whl file: {wheel_path.name}")
+    parts = wheel_path.stem.split("-")
+    if len(parts) not in (5, 6):
+        raise ValueError(f"unexpected PEP 427 wheel filename format: {wheel_path.name}")
+    if len(parts) == 6:
+        return parts[0], parts[1], parts[3], parts[4], parts[5]
+    return parts[0], parts[1], parts[2], parts[3], parts[4]
+
+
+def verify_wheel_archive(
+    wheel_path: Path,
+    expected_version: str | None = None,
+    expected_py_tag: str | None = None,
+    expected_abi_tag: str | None = None,
+    require_duckskein_local: bool = False,
+) -> dict[str, str]:
+    """Verify wheel filename tags, METADATA Name/Version, and WHEEL Tag consistency."""
+    dist, file_version, py_tag, abi_tag, plat_tag = parse_wheel_filename(wheel_path)
+    if dist != "duckdb":
+        raise RuntimeError(f"unexpected distribution name {dist!r} in {wheel_path.name}")
+
+    metadata_fields: dict[str, str] = {}
+    wheel_tags: list[str] = []
+    with zipfile.ZipFile(wheel_path) as zf:
+        names = zf.namelist()
+        meta_candidates = [n for n in names if n.endswith(".dist-info/METADATA")]
+        wheel_candidates = [n for n in names if n.endswith(".dist-info/WHEEL")]
+        if len(meta_candidates) != 1 or len(wheel_candidates) != 1:
+            raise RuntimeError(f"malformed dist-info layout in {wheel_path.name}")
+
+        for line in zf.read(meta_candidates[0]).decode("utf-8").splitlines():
+            if not line:
+                break
+            if ": " in line:
+                key, value = line.split(": ", 1)
+                metadata_fields.setdefault(key, value.strip())
+
+        for line in zf.read(wheel_candidates[0]).decode("utf-8").splitlines():
+            if line.startswith("Tag: "):
+                wheel_tags.append(line.split(": ", 1)[1].strip())
+
+    meta_name = metadata_fields.get("Name", "")
+    meta_version = metadata_fields.get("Version", "")
+    if meta_name != "duckdb":
+        raise RuntimeError(f"unexpected METADATA Name {meta_name!r} in {wheel_path.name}")
+    if not meta_version:
+        raise RuntimeError(f"missing METADATA Version in {wheel_path.name}")
+    if expected_version is not None and meta_version != expected_version:
+        raise RuntimeError(
+            f"wheel METADATA Version {meta_version!r} does not match expected {expected_version!r} ({wheel_path.name})"
+        )
+    if require_duckskein_local and "+duckskein" not in meta_version:
+        raise RuntimeError(f"wheel version {meta_version!r} is missing '+duckskein' local version identifier")
+
+    if expected_py_tag is not None and py_tag != expected_py_tag:
+        raise RuntimeError(f"wheel python tag {py_tag!r} does not match expected {expected_py_tag!r} ({wheel_path.name})")
+    if expected_abi_tag is not None and abi_tag != expected_abi_tag:
+        raise RuntimeError(f"wheel ABI tag {abi_tag!r} does not match expected {expected_abi_tag!r} ({wheel_path.name})")
+
+    expected_tag_entry = f"{py_tag}-{abi_tag}-{plat_tag}"
+    if wheel_tags and expected_tag_entry not in wheel_tags:
+        raise RuntimeError(f"WHEEL tags {wheel_tags!r} do not include filename tag {expected_tag_entry!r}")
+
+    return {
+        "name": meta_name,
+        "version": meta_version,
+        "file_version": file_version,
+        "py_tag": py_tag,
+        "abi_tag": abi_tag,
+        "plat_tag": plat_tag,
+    }
 
 
 def verify_darwin_wheel_portability(wheel_path: Path, max_deployment_target: str | None = None) -> None:
@@ -147,11 +293,31 @@ def verify_darwin_wheel_portability(wheel_path: Path, max_deployment_target: str
                         break
 
 
+def find_built_wheel(output_dir: Path, package_version: str) -> Path:
+    """Locate the wheel matching `package_version` (supporting PEP 427 `+` or `_` escaping)."""
+    escaped = re.sub(r"[^\w\d.]+", "_", package_version)
+    candidates: list[Path] = []
+    for pattern in (f"duckdb-{package_version}-*.whl", f"duckdb-{escaped}-*.whl", "duckdb-*.whl"):
+        matches = sorted(output_dir.glob(pattern), key=lambda p: p.stat().st_mtime)
+        if matches:
+            candidates = matches
+            break
+    if not candidates:
+        raise RuntimeError(f"no wheel found in {output_dir} after build")
+    return candidates[-1]
+
+
 def build_wheel(args: argparse.Namespace) -> Path:
     duckdb_commit = git_head(DUCKDB_DIR)
     package_commit = git_head(DUCKDB_PYTHON_DIR)
-    package_version = args.version or read_package_version(DUCKDB_PYTHON_DIR)
-    duckdb_version = args.duckdb_version or detect_duckdb_version(DUCKDB_DIR)
+    if args.version:
+        package_version = validate_pep440_version(args.version)
+    else:
+        package_version = format_duckskein_package_version(
+            read_package_version(DUCKDB_PYTHON_DIR),
+            release_tag=args.release_tag,
+        )
+    duckdb_version = args.duckdb_version or read_upstream_duckdb_version(UPSTREAM_BASE_FILE)
 
     output_dir = Path(args.output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -172,6 +338,7 @@ def build_wheel(args: argparse.Namespace) -> Path:
         cmake_defines = {
             "DUCKDB_SOURCE_PATH": str(DUCKDB_DIR.resolve()),
             "DUCKDB_EXTENSION_CONFIGS": str(EXTENSION_CONFIG.resolve()),
+            "DUCKDB_EXPLICIT_VERSION": duckdb_version,
             "BUILD_EXTENSIONS": "core_functions;json;parquet;icu",
             "LINK_EXTENSIONS": "core_functions;json;parquet;icu;duckskein",
             "BUILD_SHELL": "OFF",
@@ -211,9 +378,9 @@ def build_wheel(args: argparse.Namespace) -> Path:
         env = dict(os.environ)
         if deployment_target:
             env["MACOSX_DEPLOYMENT_TARGET"] = deployment_target
-        # Clear override vars so build_info.py accepts build_info.json verbatim.
-        env.pop("OVERRIDE_GIT_DESCRIBE", None)
-        env.pop("OVERRIDE_DUCKDB_GIT_DESCRIBE", None)
+        # Clear override vars so build_info.py and DuckDB CMake accept our staged build_info.json verbatim.
+        for key in ("OVERRIDE_GIT_DESCRIBE", "OVERRIDE_DUCKDB_GIT_DESCRIBE", "DUCKDB_VERSION", "DUCKDB_COMMIT"):
+            env.pop(key, None)
 
         print(
             f"[duckskein] Building Compute Build wheel: duckdb {package_version} "
@@ -222,12 +389,15 @@ def build_wheel(args: argparse.Namespace) -> Path:
         )
         subprocess.run(cmd, env=env, check=True)
 
-        wheels = sorted(output_dir.glob(f"duckdb-{package_version}-*.whl"), key=lambda p: p.stat().st_mtime)
-        if not wheels:
-            wheels = sorted(output_dir.glob("duckdb-*.whl"), key=lambda p: p.stat().st_mtime)
-        if not wheels:
-            raise RuntimeError(f"no wheel found in {output_dir} after build")
-        wheel_path = wheels[-1]
+        wheel_path = find_built_wheel(output_dir, package_version)
+        expected_tags = expected_wheel_tags_for_python(*probe_python_runtime(args.python))
+        verify_wheel_archive(
+            wheel_path,
+            expected_version=package_version,
+            expected_py_tag=expected_tags[0] if expected_tags else None,
+            expected_abi_tag=expected_tags[1] if expected_tags else None,
+            require_duckskein_local=(args.version is None),
+        )
         if platform.system() == "Darwin":
             verify_darwin_wheel_portability(wheel_path, deployment_target)
         print(f"[duckskein] Built wheel: {wheel_path}", flush=True)
@@ -243,8 +413,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--output-dir", default=str(ROOT / "dist"), help="Directory where the .whl is written")
     parser.add_argument("--build-dir", default=None, help="Optional persistent staging/CMake build directory")
     parser.add_argument("--build-type", default="Release", help="CMake build type (default: Release)")
-    parser.add_argument("--version", default=None, help="Override PEP 440 package version (default: pyproject.toml)")
-    parser.add_argument("--duckdb-version", default=None, help="Override DuckDB Core version string")
+    parser.add_argument(
+        "--release-tag",
+        default=None,
+        help="Optional DuckSkein release tag (e.g. v0.1.0) appended to the +duckskein PEP 440 local version",
+    )
+    parser.add_argument(
+        "--version",
+        default=None,
+        help="Explicit PEP 440 package version override (default: <release_version>+duckskein[.<release-tag>])",
+    )
+    parser.add_argument(
+        "--duckdb-version",
+        default=None,
+        help="Override DuckDB Core version string (default: pinned tag from patches/core/UPSTREAM_BASE)",
+    )
     parser.add_argument(
         "--deployment-target",
         default=None,

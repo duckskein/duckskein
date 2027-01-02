@@ -131,11 +131,11 @@ def start_worker(session):
 class Cluster:
     """A coordinator, which is also a worker, and `workers - 1` further worker processes on loopback."""
 
-    def __init__(self, workers=3, threads=2, worker_cwd=None, coordinator_cwd=None):
+    def __init__(self, workers=3, threads=2, worker_cwd=None, coordinator_cwd=None, env=None):
         self.sessions = []
         try:
-            self.coordinator = self._start(threads, coordinator_cwd)
-            self.workers = [self._start(threads, worker_cwd) for _ in range(workers - 1)]
+            self.coordinator = self._start(threads, coordinator_cwd, env)
+            self.workers = [self._start(threads, worker_cwd, env) for _ in range(workers - 1)]
             self.coordinator.execute("CALL duckskein_create_cluster('artifact');")
             for worker in self.workers:
                 self.coordinator.execute(f"CALL duckskein_add_worker('artifact', '{worker.endpoint}');")
@@ -144,8 +144,8 @@ class Cluster:
             self.kill()
             raise
 
-    def _start(self, threads, cwd):
-        session = Session(cwd=cwd, threads=threads)
+    def _start(self, threads, cwd, env=None):
+        session = Session(cwd=cwd, threads=threads, env=env)
         self.sessions.append(session)
         session.endpoint = start_worker(session)
         return session

@@ -4,6 +4,7 @@
 #include "duckdb/storage/storage_info.hpp"
 #include "duckskein/common/error.hpp"
 #include "duckskein/common/metrics.hpp"
+#include "duckskein/common/wake_util.hpp"
 #include "duckskein/exchange/chunk_codec.hpp"
 #include "duckskein/exchange/exchange.hpp"
 
@@ -19,9 +20,7 @@ constexpr idx_t MAX_BATCH_ROWS = DEFAULT_ROW_GROUP_SIZE;
 constexpr idx_t MAX_READERS_PER_PRODUCER = 4;
 
 void WakeReaders(const vector<InterruptState> &readers) {
-	for (const auto &reader : readers) {
-		reader.Callback();
-	}
+	WakeWaiters(readers);
 }
 
 } // namespace

@@ -15,6 +15,7 @@
 #include "duckdb/main/secret/secret.hpp"
 #include "duckdb/main/secret/secret_manager.hpp"
 #include "duckskein/common/error.hpp"
+#include "duckskein/common/path_util.hpp"
 
 #include <map>
 #include <set>
@@ -1063,8 +1064,7 @@ vector<string> CollectQuerySecrets(ClientContext &context, const TransportSettin
 		return {};
 	}
 	vector<SecretTarget> targets = plan.secret_targets;
-	if (!spool_directory.empty() &&
-	    (FileSystem::IsRemoteFile(spool_directory) || !Path::FromString(spool_directory).IsLocal())) {
+	if (!spool_directory.empty() && IsRemotePath(spool_directory)) {
 		targets.push_back({spool_directory, string()});
 		const auto dir_probe = DirectorySecretProbeUri(spool_directory);
 		if (dir_probe != spool_directory) {
@@ -1237,6 +1237,15 @@ QuerySecretSession::~QuerySecretSession() {
 
 FileSystem &QuerySecretSession::GetFileSystem() {
 	return FileSystem::GetFileSystem(*connection.context);
+}
+
+unique_ptr<QuerySecretSession> MaybeCreateSpoolSession(DatabaseInstance &db, const TransportSettings &settings,
+                                                       const string &spool_directory,
+                                                       const vector<string> &serialized_secrets) {
+	if (spool_directory.empty() || !IsRemotePath(spool_directory) || serialized_secrets.empty()) {
+		return nullptr;
+	}
+	return make_uniq<QuerySecretSession>(db, settings, serialized_secrets);
 }
 
 } // namespace duckskein

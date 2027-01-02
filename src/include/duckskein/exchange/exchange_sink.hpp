@@ -111,6 +111,8 @@ private:
 	void SendBroadcast(unique_ptr<DataChunk> &rows) const;
 	void ComputeHashesAndNulls(DataChunk &chunk, LocalSinkState &local_state) const;
 	void RouteChunk(DataChunk &chunk, LocalSinkState &local_state, AdaptiveRouteMode mode) const;
+	SinkResultType RoutePacedChunk(DataChunk &src, idx_t &offset, LocalSinkState &local_state, AdaptiveRouteMode mode,
+	                               const InterruptState &interrupt_state) const;
 
 	const ExchangeKind kind;
 	const vector<idx_t> hash_columns;

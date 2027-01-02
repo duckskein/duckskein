@@ -96,9 +96,14 @@ jobs:
             clang-format --dry-run -Werror "${cpp_files[@]}"
           fi
 
-      - name: Validate workflow YAML syntax
+      - name: Validate workflow and Docker Compose YAML syntax
         run: |
-          python3 -c "import glob, yaml; [yaml.safe_load(open(p)) for p in glob.glob('.github/workflows/*.yml')]; print('Workflow YAML OK')"
+          python3 -c "import glob, yaml; [yaml.safe_load(open(p)) for p in glob.glob('.github/workflows/*.yml') + ['packaging/docker/docker-compose.yml']]; print('YAML OK')"
+
+      - name: Run Python syntax checks and packaging unit tests
+        run: |
+          python3 -m py_compile scripts/*.py test/python/*.py test/artifact/*.py
+          python3 -m unittest discover -s test/python -p 'test_build_*.py' -v
 
   core-seams:
     name: Core Seam Patches
@@ -275,6 +280,7 @@ jobs:
           make release
           make test
           make test_artifact
+          make test_official_extensions
           make test_fuzz FUZZ_ARGS="--seed 1 --queries 300"
           make test_native
 
@@ -323,3 +329,4 @@ jobs:
           make release
           make test
           make test_artifact
+          make test_official_extensions
