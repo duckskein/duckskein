@@ -286,15 +286,19 @@ struct OrderedReadySource {
 	unique_ptr<ColumnDataCollection> spilled;
 	ColumnDataScanState scan_state;
 	bool scan_initialized = false;
+	unique_ptr<DataChunk> pending_spilled;
+	idx_t pending_spilled_offset = 0;
 };
 
 class OrderedExchangeSinkLocalState : public LocalSinkState {
 public:
 	OrderedExchangeSinkLocalState(ClientContext &context, const vector<LogicalType> &types)
-	    : batch(BufferAllocator::Get(context), types) {
+	    : batch(BufferAllocator::Get(context), types), slice_sel(STANDARD_VECTOR_SIZE) {
 	}
 
 	RowBatch batch;
+	SelectionVector slice_sel;
+	idx_t pending_offset = 0;
 	idx_t current_batch = 0;
 	bool has_batch = false;
 	bool chunk_appended = false;
@@ -479,16 +483,42 @@ bool DrainReadyToSend(OrderedExchangeSinkGlobalState &gstate, ExchangeOutput &ou
 			}
 			bool need_credit = false;
 			while (true) {
-				auto scanned = make_uniq<DataChunk>();
-				scanned->Initialize(gstate.buffer_manager.GetBufferAllocator(), gstate.types);
-				if (!next_src.spilled->Scan(next_src.scan_state, *scanned)) {
-					break;
+				if (!next_src.pending_spilled) {
+					auto scanned = make_uniq<DataChunk>();
+					scanned->Initialize(gstate.buffer_manager.GetBufferAllocator(), gstate.types);
+					if (!next_src.spilled->Scan(next_src.scan_state, *scanned)) {
+						break;
+					}
+					if (scanned->size() == 0) {
+						continue;
+					}
+					next_src.pending_spilled = std::move(scanned);
+					next_src.pending_spilled_offset = 0;
 				}
-				if (scanned->size() == 0) {
-					continue;
+				const auto &src_chunk = *next_src.pending_spilled;
+				const idx_t step =
+				    RowBatch::ChooseCreditStepRows(src_chunk, next_src.pending_spilled_offset, RowBatch::MAX_BYTES);
+				unique_ptr<DataChunk> to_send;
+				if (next_src.pending_spilled_offset == 0 && step == src_chunk.size()) {
+					to_send = std::move(next_src.pending_spilled);
+					next_src.pending_spilled_offset = 0;
+				} else {
+					SelectionVector slice_sel(step);
+					for (idx_t i = 0; i < step; i++) {
+						slice_sel.set_index(i, next_src.pending_spilled_offset + i);
+					}
+					to_send = make_uniq<DataChunk>();
+					to_send->Initialize(gstate.buffer_manager.GetBufferAllocator(), gstate.types, step);
+					to_send->Append(src_chunk, slice_sel, step);
+					next_src.pending_spilled_offset += step;
+					if (next_src.pending_spilled_offset >= src_chunk.size()) {
+						next_src.pending_spilled.reset();
+						next_src.pending_spilled_offset = 0;
+					}
 				}
-				output.SendToAll(scanned);
+				output.SendToAll(to_send);
 				if (output.IsClosed()) {
+					next_src.pending_spilled.reset();
 					next_src.spilled.reset();
 					break;
 				}
@@ -1125,13 +1155,23 @@ SinkResultType OrderedExchangeSink::Sink(ExecutionContext &, DataChunk &chunk, O
 
 	const bool batch_ordered = ordering == ResultOrdering::BATCH_INDEX_ORDERED;
 	if (!batch_ordered) {
-		if (!output->CanSend(input.interrupt_state)) {
-			return SinkResultType::BLOCKED;
-		}
-		if (chunk.size() > 0) {
-			lstate.batch.Append(chunk, *FlatVector::IncrementalSelectionVector(), chunk.size(),
+		while (lstate.pending_offset < chunk.size()) {
+			if (output->IsClosed()) {
+				lstate.pending_offset = 0;
+				return SinkResultType::FINISHED;
+			}
+			if (!output->CanSend(input.interrupt_state)) {
+				return SinkResultType::BLOCKED;
+			}
+			const idx_t step = RowBatch::ChooseCreditStepRows(chunk, lstate.pending_offset, RowBatch::MAX_BYTES);
+			for (idx_t i = 0; i < step; i++) {
+				lstate.slice_sel.set_index(i, lstate.pending_offset + i);
+			}
+			lstate.batch.Append(chunk, lstate.slice_sel, step,
 			                    [&](unique_ptr<DataChunk> &rows) { output->SendToAll(rows); });
+			lstate.pending_offset += step;
 		}
+		lstate.pending_offset = 0;
 		return SinkResultType::NEED_MORE_INPUT;
 	}
 
